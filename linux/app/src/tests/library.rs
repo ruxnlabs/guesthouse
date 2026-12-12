@@ -90,6 +90,7 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         pictures: Default::default(),
         counters: Default::default(),
         waiting: Default::default(),
+        tools_owed: Default::default(),
         writes_at_look: app.writes,
     })));
     let model = crate::view_model::build(&app);
@@ -245,4 +246,60 @@ fn what_waits_for_a_running_machines_next_start_is_said_on_its_overview() {
     assert_eq!(banner(&app), None);
     app.entry_mut("w11").unwrap().status.state = State::Running;
     assert_eq!(banner(&app).as_deref(), Some(said));
+}
+
+/// A look after the app starts finds a Windows machine that ran on through an update, and has its
+/// tools brought on a job, once for the run of its VM; one whose agent didn't answer is tried again
+/// later, and a look-only run does nothing.
+#[test]
+fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
+    use crate::app::running_tools::{ASK_AGAIN, ToolsKept};
+    use guesthouse_app_core::actions::running_tools::Kept;
+    use guesthouse_app_core::process_stat::Seen;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let context = app.context.clone();
+    let seen = |pid: u32, started: u64| {
+        let folder = context.processes.join(pid.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        let stat = format!("{pid} (qemu) S 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {started} 1 2");
+        std::fs::write(folder.join("stat"), stat).unwrap();
+        Seen::now(&context, pid).unwrap()
+    };
+    let (first, second) = (seen(40, 1000), seen(41, 2000));
+    let look = |app: &mut crate::app::App, qemu: Seen, busy: bool| {
+        let running =
+            Status { state: State::Running, busy, slot: Some(1), qemu: Some(qemu), ..Status::default() };
+        app.update(Message::Looked(Box::new(crate::app::refresh::Report {
+            statuses: [("w11".to_owned(), running)].into(),
+            paused: Vec::new(),
+            left: Default::default(),
+            rebooted: Vec::new(),
+            checked: false,
+            saved: Vec::new(),
+            vm_running: false,
+            deleted: Vec::new(),
+            open_windows: Default::default(),
+            pictures: Default::default(),
+            counters: Default::default(),
+            waiting: Default::default(),
+            tools_owed: ["w11".to_owned()].into(),
+            writes_at_look: app.writes,
+        })));
+        app.jobs.take().into_iter().map(|job| job.what).collect::<Vec<_>>()
+    };
+    // A machine a task works on is left to it.
+    assert!(look(&mut app, first, true).is_empty());
+    assert_eq!(look(&mut app, first, false), ["guest tools w11"]);
+    assert!(look(&mut app, first, false).is_empty(), "one job for the run");
+    app.update(Message::ToolsKept(ToolsKept { id: "w11".into(), qemu: first, kept: Kept::NoAnswer }));
+    assert!(look(&mut app, first, false).is_empty(), "not again at once");
+    let tried = app.watch.tools_tried.get_mut("w11").unwrap();
+    tried.again = Some(std::time::Instant::now() - ASK_AGAIN);
+    assert_eq!(look(&mut app, first, false), ["guest tools w11"], "tried again later");
+    app.update(Message::ToolsKept(ToolsKept { id: "w11".into(), qemu: first, kept: Kept::Behind }));
+    assert!(look(&mut app, first, false).is_empty(), "left behind: the next start tries");
+    assert_eq!(look(&mut app, second, false), ["guest tools w11"], "a new run of the VM");
+    app.look_only = true;
+    assert!(look(&mut app, seen(42, 3000), false).is_empty());
 }

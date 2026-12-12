@@ -34,6 +34,7 @@ mod nvme_move;
 mod own_linux;
 mod recipe;
 mod remote_access;
+pub mod running_tools;
 mod scan_exclusions;
 mod serial_driver;
 mod sign_in;
@@ -336,7 +337,8 @@ fn boot(task: &mut Task) -> Result<()> {
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
     serial_driver::keep_serial_driver(task);
-    guest_tools::keep_guest_tools(task);
+    // A guest left with its tools is noted on the task, which the start says.
+    let _ = guest_tools::keep_guest_tools(task);
     // Before anything here uses the GPU, as it may restart Windows.
     nv_store::refresh_driver_store(task)
 }

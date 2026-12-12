@@ -18,6 +18,7 @@ use crate::failure::Result;
 use crate::log::write_log;
 use crate::text::base64_encode;
 use crate::updates::VERSION;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::time::Duration;
 
@@ -38,6 +39,9 @@ pub(super) const FILES: [&str; 8] = [
     "handover.ps1",
     "uninstall.ps1",
 ];
+/// The guest's window and tray icon, about 30 MB: sent only where the guest's copy isn't this one, so
+/// a start doesn't carry it each time. A build without it sends none, and a guest keeps the one it has.
+const WINDOW_APP: &str = "guesthouse-guest-app.exe";
 /// The scripts the console's work runs, which a guest keeps a copy of from its install: the one that sets
 /// the basic display's mode, and the display driver's take-over. The script writes each only where
 /// the guest has it.
@@ -87,9 +91,10 @@ pub(super) const NOT_UPDATED: &str = "Guesthouse's tools in Windows could not be
 
 /// Brings the guest's tools to this app's, and waits for the agent that comes of it. A guest left
 /// with the tools it had is noted on the task, to be said once the start is done. A script this app
-/// couldn't make is only logged, as the other steps' are: the guest never had it.
-pub(super) fn keep_guest_tools(task: &mut Task) {
-    let Some(mut said) = ask(task) else { return };
+/// couldn't make is only logged, as the other steps' are: the guest never had it. Says whether the
+/// guest has this app's tools now.
+pub(super) fn keep_guest_tools(task: &mut Task) -> bool {
+    let Some(mut said) = ask(task) else { return false };
     // The agent that answers while a hand-over runs may be one it goes on to stop, so only its end
     // says that an agent serves, and nothing else is asked of the guest before it. Once the service
     // runs the new program, the script goes again, for the session's helper to take the old tasks'
@@ -101,11 +106,12 @@ pub(super) fn keep_guest_tools(task: &mut Task) {
         let next = if handed_over && hand_overs <= MOST_HAND_OVERS { ask(task) } else { None };
         let Some(next) = next else {
             task.tools_behind = true;
-            return;
+            return false;
         };
         said = next;
     }
     task.tools_behind = !settled(task, &said);
+    !task.tools_behind
 }
 
 /// Sends the script, logs the answer and gives it back trimmed, or logs why it couldn't be sent.
@@ -162,6 +168,11 @@ fn send(task: &Task) -> Result<String> {
             base64_encode(&fs::read(folder.join(name))?)
         );
     }
+    if let Ok(bytes) = fs::read(folder.join(WINDOW_APP))
+        && !guest_has(task, WINDOW_APP, &bytes)
+    {
+        script += &format!("    '{WINDOW_APP}' = [Convert]::FromBase64String('{}')\n", base64_encode(&bytes));
+    }
     script += "}\n$refresh = @{\n";
     let paths = &task.context.paths;
     for (name, local) in [
@@ -174,6 +185,19 @@ fn send(task: &Task) -> Result<String> {
     }
     script += &format!("}}\n$version = '{VERSION}'\n{}", guest_script(task.context, SCRIPT)?);
     Ok(task.ask_guest(&script, TOOLS_SECONDS))
+}
+
+/// Whether the guest's program folder has the file with these bytes, by its SHA-256.
+fn guest_has(task: &Task, name: &str, bytes: &[u8]) -> bool {
+    let wanted: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let said = task.ask_guest(&has_script(name), ASK_SECONDS);
+    said.trim().eq_ignore_ascii_case(&wanted)
+}
+
+fn has_script(name: &str) -> String {
+    format!(
+        "(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ProgramFiles 'Guesthouse\\{name}') -ea 0).Hash"
+    )
 }
 
 fn note(task: &Task, said: &str) {

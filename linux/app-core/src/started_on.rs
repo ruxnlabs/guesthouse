@@ -5,8 +5,9 @@
 //! graphics driver, and the display driver that came with the app. A machine that stays on through an
 //! update of any of them keeps what it was started with, and nothing said so. A start that succeeds
 //! now leaves a note of the three in the machine's folder, and while the machine runs the note is read
-//! against what this PC has. Nothing is asked of the guest, and nothing is done about it: the next
-//! start brings the new files as it always did.
+//! against what this PC has. Nothing is asked of the guest for it. The app brings a running machine
+//! the guest files of a new build itself (`actions/running_tools.rs`), which the note then names;
+//! the drivers wait for the next start.
 //!
 //! A machine started by a build from before this has no note and gets no notice until its next start.
 
@@ -56,6 +57,15 @@ pub fn note(task: &Task) {
     let brought = now(task.context, &task.machine);
     if let Err(failure) = write_json(&file(task.context, &task.machine), &brought) {
         let _ = write_log(task.context, &format!("started on: could not write the note: {}", failure.0));
+    }
+}
+
+/// Notes that the running machine has this build's guest files, keeping what the note says of the
+/// drivers. A machine with no note gets one that names the build alone.
+pub(crate) fn brought_tools(context: &Context, machine: &Machine) {
+    let noted = StartedOn { app: VERSION.to_owned(), ..read(context, machine).unwrap_or_default() };
+    if let Err(failure) = write_json(&file(context, machine), &noted) {
+        let _ = write_log(context, &format!("started on: could not write the note: {}", failure.0));
     }
 }
 

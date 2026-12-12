@@ -4,6 +4,7 @@
 //! What the controller does with it is `library.rs`.
 
 use guesthouse_app_core::actions::rebooted;
+use guesthouse_app_core::actions::running_tools::owed;
 use guesthouse_app_core::app_windows::open_windows::{OpenProgram, open_in};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::machine::{Kind, Machine, load_all};
@@ -34,6 +35,8 @@ pub struct Watch {
     pub looked: bool,
     /// The count of the app's own machine saves when the look began.
     pub writes_at_look: u64,
+    /// The running machines whose tools were to be brought to this build's (`running_tools.rs`).
+    pub tools_tried: BTreeMap<String, super::running_tools::Tried>,
 }
 
 /// What was asked of the look.
@@ -66,6 +69,8 @@ pub struct Report {
     pub counters: BTreeMap<String, (Instant, Counters)>,
     /// What this PC has got since each running Windows machine's start, that its next start brings it.
     pub waiting: BTreeMap<String, String>,
+    /// The running Windows machines with no task whose tools may be older than this build's.
+    pub tools_owed: BTreeSet<String>,
     pub writes_at_look: u64,
 }
 
@@ -116,6 +121,11 @@ pub fn look(context: &Context, asked: Asked) -> Report {
     Report {
         counters: statuses.iter().filter_map(counted).collect(),
         waiting: machines.iter().filter_map(waiting).collect(),
+        tools_owed: running
+            .iter()
+            .filter(|machine| owed(context, machine))
+            .map(|machine| machine.id.clone())
+            .collect(),
         pictures: machines.iter().filter_map(new_picture).collect(),
         open_windows,
         paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),

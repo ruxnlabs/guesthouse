@@ -52,6 +52,7 @@ impl App {
             self.act_on_checks(&report);
         }
         self.say_what_stopped(&report);
+        self.keep_running_tools(&report);
         for (id, status) in &report.statuses {
             self.take_status(id, status);
             let open = report.open_windows.get(id).cloned().unwrap_or_default();

@@ -14,6 +14,7 @@ mod palette;
 mod questions;
 pub mod refresh;
 mod requests;
+pub mod running_tools;
 pub mod updates;
 
 pub use jobs::Jobs;
@@ -327,6 +328,7 @@ impl App {
             Message::Done(Err(problem)) => self.problem(problem),
             Message::Done(Ok(())) => {}
             Message::Updates(msg) => self.updates_took(msg),
+            Message::ToolsKept(kept) => self.running_tools_kept(kept),
             area => crate::actions::took(self, area),
         }
         if let Ok(mut shown) = self.shown.lock() {
