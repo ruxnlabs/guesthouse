@@ -6,7 +6,7 @@ use crate::app_windows::{
     Caption, Cell, Layout, LinkSettings, Point, Rect, Size, State, Timing, answer_line, forward_word,
     layout_line, set_on,
 };
-use crate::testing::ActingQemu;
+use crate::testing::{ActingQemu, UnheardPort};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,10 +31,6 @@ fn quick() -> LinkSettings {
         },
         patience: Duration::from_secs(2),
     }
-}
-
-fn spare_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -75,6 +71,8 @@ pub(super) struct Rig {
     pub port: u16,
     /// The test process as the machine's QEMU, while the machine is up.
     _qemu: Option<ActingQemu>,
+    /// The port that nothing listens on, held while the rig is, when the helper does not listen.
+    _unheard: Option<UnheardPort>,
 }
 
 /// A Windows machine that runs as pid 40, whose helper is a pretend one on a port of its own, and whose
@@ -116,12 +114,13 @@ pub(super) fn rig_with(
     crate::helper_key::HelperKey::of(&context, None, crate::app_windows::HELPER).keep(&key).unwrap();
     let helper = FakeHelper::start(&key);
     context.app_windows = quick();
-    let port = if listening { helper.port } else { spare_port() };
+    let unheard = (!listening).then(UnheardPort::take);
+    let port = unheard.as_ref().map_or(helper.port, |unheard| unheard.port);
     if on && kind == Kind::Windows {
         set_on(&context, &machine, true).unwrap();
     }
     let qemu = up.then(|| start_process(&context, &machine, port));
-    Rig { context, agent, helper, machine, port, _qemu: qemu }
+    Rig { context, agent, helper, machine, port, _qemu: qemu, _unheard: unheard }
 }
 
 /// The machine's QEMU, as the system would show it, and the test process as the QEMU the link
