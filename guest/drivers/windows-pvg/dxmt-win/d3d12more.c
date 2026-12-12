@@ -9,6 +9,8 @@
 //   frametimes   explicit only: timed Present(1) calls and intervals on the system driver
 //   visibility   explicit only: validate occlusion query results
 //   queuedframes explicit only: compare one and two frames in flight on one swap chain
+//   pacing       explicit only: compare sync intervals with fences around Present
+//   multipass    explicit only: classify raw counts across render passes
 //   queueoverflow explicit only: writes and reset on queue 17 and a replacement
 //   arch         explicit only: system adapter, queues and reserved buffer copies
 //   tiletexture  explicit only: boxed uploads and linear readback of reserved RGBA8 tiles
@@ -681,11 +683,13 @@ static int test_list_reuse(struct ctx *c, BOOL grow)
 
 static int run_named(struct ctx *c, const char *name)
 {
+	if (!strcmp(name, "multipass"))
+		return check_device(c, TRUE) || test_multipass(c);
 	if (!strcmp(name, "queueoverflow"))
 		return check_device(c, TRUE) || test_queue_overflow(c);
 	if (!strcmp(name, "visibility"))
 		return check_device(c, TRUE) || test_visibility(c);
-	if (!strcmp(name, "frametimes") || !strcmp(name, "queuedframes"))
+	if (!strcmp(name, "frametimes") || !strcmp(name, "queuedframes") || !strcmp(name, "pacing"))
 		return check_device(c, TRUE) || test_present(c, more_mode, name);
 	if (!strcmp(name, "arch"))
 		return check_device(c, TRUE) || test_queues(c) || test_copy_tiles(c);
@@ -765,7 +769,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, frametimes, visibility, queuedframes, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.

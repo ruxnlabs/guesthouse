@@ -7,6 +7,8 @@
 //     check the driver's converted surface outside the measurement.
 //   queuedframes: compare one and two frames in flight in ABBA order.
 //     Check the final measured frame and two extra frames after draining.
+//   pacing: keep a single allocator and compare Present(1) with Present(0)
+//     in ABBA order. Signal a separate fence after Execute, before Present.
 // The other tests use FRAMES frames each:
 //   present10, present8, present16f: the back buffer (R10G10B10A2_UNORM,
 //     the Wukong benchmark's format 24; R8G8B8A8_UNORM; R16G16B16A16_FLOAT)
@@ -332,25 +334,24 @@ struct queued_slot {
 };
 
 struct queued_run {
+	UINT depth, sync;
 	struct {
 		unsigned long long present, interval, reuse, signal;
-		UINT ready;
+		unsigned long long pre_signal, pre_wait;
+		UINT ready, pre_ready;
 	} samples[SAMPLES];
 	unsigned long long drain;
 };
 
-static int queued_wait(struct ctx *c, UINT64 value, UINT *ready)
+static int queued_wait(struct ctx *c, ID3D12Fence *fence, UINT64 value, UINT64 completed)
 {
-	UINT64 completed = ID3D12Fence_GetCompletedValue(c->fence);
-
-	*ready = completed >= value;
-	if (!*ready) {
-		CHECK("SetEventOnCompletion", ID3D12Fence_SetEventOnCompletion(c->fence, value, c->event));
+	if (completed < value) {
+		CHECK("SetEventOnCompletion", ID3D12Fence_SetEventOnCompletion(fence, value, c->event));
 		if (WaitForSingleObject(c->event, 10000) != WAIT_OBJECT_0) {
 			printf("queuedframes: fence wait failed\n");
 			return 1;
 		}
-		completed = ID3D12Fence_GetCompletedValue(c->fence);
+		completed = ID3D12Fence_GetCompletedValue(fence);
 	}
 	// A later slot may already have completed. Reject the device-removed sentinel.
 	if (completed < value || completed > c->fence_value) {
@@ -363,7 +364,7 @@ static int queued_wait(struct ctx *c, UINT64 value, UINT *ready)
 // Each return-to-return interval includes the previous signal and this frame's
 // allocator reuse wait. Drain separately before reading the companion surface.
 static int queued_pass(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Resource **bb,
-		       D3D12_CPU_DESCRIPTOR_HANDLE *rtv, struct queued_slot *slots, UINT depth,
+		       D3D12_CPU_DESCRIPTOR_HANDLE *rtv, struct queued_slot *slots, ID3D12Fence *pre,
 		       LARGE_INTEGER hz, companion_fn texels, struct queued_run *run)
 {
 	static const float colours[][4] = { { 1, 0, 0, 1 }, { 0, 0, 1, 1 }, { 0, 1, 0, 1 } };
@@ -372,16 +373,31 @@ static int queued_pass(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 	UINT frame, last_index = 2;
 
 	for (frame = 0; frame < WARMUP + SAMPLES + CHECK_FRAMES; frame++) {
-		struct queued_slot *slot = &slots[frame % depth];
+		struct queued_slot *slot = &slots[frame % run->depth];
 		ID3D12GraphicsCommandList *cl = slot->list;
 		ID3D12CommandList *lists[] = { (ID3D12CommandList *)cl };
 		LARGE_INTEGER start, reused, before, returned, signalled;
-		UINT ready, index, colour = frame % ARRAYSIZE(colours);
+		LARGE_INTEGER pre_start, pre_done, submitted;
+		UINT64 completed;
+		UINT ready, pre_ready = 0, index, colour = frame % ARRAYSIZE(colours);
 		HRESULT hr;
 		MSG msg;
 
-		if (!QueryPerformanceCounter(&start) || queued_wait(c, slot->fence, &ready) ||
-		    !QueryPerformanceCounter(&reused))
+		if (!QueryPerformanceCounter(&start))
+			return 1;
+		completed = ID3D12Fence_GetCompletedValue(c->fence);
+		ready = completed >= slot->fence;
+		if (pre) {
+			// Both markers use the same value. Sample readiness above before
+			// waiting for the previous frame's work ahead of Present.
+			if (completed > c->fence_value || !QueryPerformanceCounter(&pre_start) ||
+			    queued_wait(c, pre, slot->fence, ID3D12Fence_GetCompletedValue(pre)) ||
+			    !QueryPerformanceCounter(&pre_done))
+				return 1;
+			if (!ready)
+				completed = ID3D12Fence_GetCompletedValue(c->fence);
+		}
+		if (queued_wait(c, c->fence, slot->fence, completed) || !QueryPerformanceCounter(&reused))
 			return 1;
 		while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
 			TranslateMessage(&msg);
@@ -400,11 +416,22 @@ static int queued_pass(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 		util_transition(cl, bb[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		CHECK("close frame", ID3D12GraphicsCommandList_Close(cl));
 		ID3D12CommandQueue_ExecuteCommandLists(c->queue, 1, lists);
+		if (pre) {
+			if (!QueryPerformanceCounter(&submitted))
+				return 1;
+			CHECK("pre-present signal", ID3D12CommandQueue_Signal(c->queue, pre, c->fence_value + 1));
+		}
 		if (!QueryPerformanceCounter(&before))
 			return 1;
-		hr = IDXGISwapChain3_Present(sc, 1, 0);
+		hr = IDXGISwapChain3_Present(sc, run->sync, 0);
 		if (!QueryPerformanceCounter(&returned))
 			return 1;
+		if (pre) {
+			completed = ID3D12Fence_GetCompletedValue(pre);
+			if (completed > c->fence_value + 1)
+				return 1;
+			pre_ready = completed == c->fence_value + 1;
+		}
 		if (hr != S_OK) {
 			printf("queuedframes: Present frame %u returned %08lx\n", frame, (unsigned long)hr);
 			return 1;
@@ -413,15 +440,19 @@ static int queued_pass(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 		slot->fence = c->fence_value;
 		if (!QueryPerformanceCounter(&signalled) || start.QuadPart < previous.QuadPart ||
 		    reused.QuadPart < start.QuadPart || before.QuadPart < reused.QuadPart ||
-		    returned.QuadPart <= before.QuadPart || signalled.QuadPart < returned.QuadPart) {
+		    returned.QuadPart <= before.QuadPart || signalled.QuadPart < returned.QuadPart ||
+		    (pre && (pre_start.QuadPart < start.QuadPart || pre_done.QuadPart < pre_start.QuadPart ||
+			     reused.QuadPart < pre_done.QuadPart || submitted.QuadPart < reused.QuadPart ||
+			     before.QuadPart < submitted.QuadPart))) {
 			printf("queuedframes: invalid timestamps at frame %u\n", frame);
 			return 1;
 		}
 		if (frame >= WARMUP + SAMPLES - 1) {
-			UINT out[2] = { 0, 0 }, drain_ready;
+			UINT out[2] = { 0, 0 };
 			LARGE_INTEGER done;
 
-			if (queued_wait(c, slot->fence, &drain_ready) || !QueryPerformanceCounter(&done) ||
+			if (queued_wait(c, c->fence, slot->fence, ID3D12Fence_GetCompletedValue(c->fence)) ||
+			    !QueryPerformanceCounter(&done) ||
 			    done.QuadPart < signalled.QuadPart)
 				return 1;
 			if (frame == WARMUP + SAMPLES - 1)
@@ -441,6 +472,11 @@ static int queued_pass(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 			run->samples[i].reuse = more_ns(start, reused, hz);
 			run->samples[i].signal = more_ns(returned, signalled, hz);
 			run->samples[i].ready = ready;
+			if (pre) {
+				run->samples[i].pre_signal = more_ns(submitted, before, hz);
+				run->samples[i].pre_ready = pre_ready;
+				run->samples[i].pre_wait = more_ns(pre_start, pre_done, hz);
+			}
 		}
 		previous = returned;
 	}
@@ -448,11 +484,14 @@ static int queued_pass(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 }
 
 static int queued_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Resource **bb,
-			 D3D12_CPU_DESCRIPTOR_HANDLE *rtv, ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList *cl)
+			 D3D12_CPU_DESCRIPTOR_HANDLE *rtv, ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList *cl,
+			 BOOL pacing)
 {
-	static const UINT depth[] = { 1, 2, 2, 1 };
+	const char *name = pacing ? "pacing" : "queuedframes";
+	const char *key = pacing ? "sync" : "depth";
 	struct queued_slot slots[2] = { { alloc, cl, 0 } };
-	struct queued_run runs[ARRAYSIZE(depth)];
+	struct queued_run runs[4];
+	ID3D12Fence *pre = NULL;
 	companion_fn texels = companion_reader();
 	LARGE_INTEGER hz;
 	UINT r, i;
@@ -462,11 +501,18 @@ static int queued_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Re
 		printf("queuedframes: missing companion reader, event or clock\n");
 		return 1;
 	}
-	if (util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &slots[1].alloc, &slots[1].list) ||
-	    FAILED(ID3D12GraphicsCommandList_Close(slots[1].list)))
+	if (pacing) {
+		CHECK("pre-present fence", ID3D12Device_CreateFence(c->dev, 0, D3D12_FENCE_FLAG_NONE,
+							     &IID_ID3D12Fence, (void **)&pre));
+	} else if (util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &slots[1].alloc, &slots[1].list) ||
+		   FAILED(ID3D12GraphicsCommandList_Close(slots[1].list)))
 		goto out;
-	for (r = 0; r < ARRAYSIZE(depth); r++) {
-		if (queued_pass(c, hwnd, sc, bb, rtv, slots, depth[r], hz, texels, &runs[r])) {
+	for (r = 0; r < ARRAYSIZE(runs); r++) {
+		BOOL middle = r == 1 || r == 2;
+
+		runs[r].depth = !pacing && middle ? 2 : 1;
+		runs[r].sync = pacing && middle ? 0 : 1;
+		if (queued_pass(c, hwnd, sc, bb, rtv, slots, pre, hz, texels, &runs[r])) {
 			// A failed Present may still have queued work. A timed-out
 			// wait may still signal c->event, so drain on a fresh event.
 			HANDLE drained = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -479,22 +525,31 @@ static int queued_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Re
 			goto out;
 		}
 	}
-	printf("queuedframes v=1 width=%d height=%d format=%d buffers=2 sync=1 order=1221 warmup=%d samples=%d\n",
-	       WIDTH, HEIGHT, DXGI_FORMAT_R8G8B8A8_UNORM, WARMUP, SAMPLES);
-	for (r = 0; r < ARRAYSIZE(depth); r++) {
+	printf("%s v=1 width=%d height=%d format=%d buffers=2 %s warmup=%d samples=%d\n",
+	       name, WIDTH, HEIGHT, DXGI_FORMAT_R8G8B8A8_UNORM, pacing ? "depth=1 order=1001" : "sync=1 order=1221",
+	       WARMUP, SAMPLES);
+	for (r = 0; r < ARRAYSIZE(runs); r++) {
 		struct queued_run *run = &runs[r];
+		UINT value = pacing ? run->sync : run->depth;
 
-		for (i = 0; i < SAMPLES; i++)
-			printf("queuedframes run=%u depth=%u sample=%u present_ns=%llu interval_ns=%llu reuse_ns=%llu signal_ns=%llu ready=%u\n",
-			       r + 1, depth[r], i + 1, run->samples[i].present, run->samples[i].interval,
+		for (i = 0; i < SAMPLES; i++) {
+			printf("%s run=%u %s=%u sample=%u present_ns=%llu interval_ns=%llu reuse_ns=%llu signal_ns=%llu ready=%u",
+			       name, r + 1, key, value, i + 1, run->samples[i].present, run->samples[i].interval,
 			       run->samples[i].reuse, run->samples[i].signal, run->samples[i].ready);
-		printf("queuedframes run=%u depth=%u drain_ns=%llu companion_pixels=%d\n", r + 1, depth[r],
+			if (pacing)
+				printf(" pre_signal_ns=%llu pre_ready=%u pre_wait_ns=%llu",
+				       run->samples[i].pre_signal, run->samples[i].pre_ready, run->samples[i].pre_wait);
+			putchar('\n');
+		}
+		printf("%s run=%u %s=%u drain_ns=%llu companion_pixels=%d\n", name, r + 1, key, value,
 		       run->drain, (CHECK_FRAMES + 1) * 2);
 	}
-	printf("queuedframes PASS presents=%u companion_pixels=%u\n", (UINT)ARRAYSIZE(depth) * (WARMUP + SAMPLES + CHECK_FRAMES),
-	       (UINT)ARRAYSIZE(depth) * (CHECK_FRAMES + 1) * 2);
+	printf("%s PASS presents=%u companion_pixels=%u\n", name, (UINT)ARRAYSIZE(runs) * (WARMUP + SAMPLES + CHECK_FRAMES),
+	       (UINT)ARRAYSIZE(runs) * (CHECK_FRAMES + 1) * 2);
 	failed = 0;
 out:
+	if (pre)
+		ID3D12Fence_Release(pre);
 	if (slots[1].list)
 		ID3D12GraphicsCommandList_Release(slots[1].list);
 	if (slots[1].alloc)
@@ -526,7 +581,8 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 	UINT frame, bytes;
 	ULONG64 left = 0, right = 0, red, want_right;
 	int screen_wrong;
-	BOOL queued = !strcmp(name, "queuedframes");
+	BOOL pacing = !strcmp(name, "pacing");
+	BOOL queued = pacing || !strcmp(name, "queuedframes");
 	BOOL timed = queued || !strcmp(name, "frametimes");
 	BYTE *p;
 
@@ -581,7 +637,7 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 			return 1;
 		CHECK("close", ID3D12GraphicsCommandList_Close(cl));
 		if (queued)
-			failed = queued_frames(c, hwnd, sc3, buffers, views, alloc, cl);
+			failed = queued_frames(c, hwnd, sc3, buffers, views, alloc, cl, pacing);
 		else
 			failed = time_frames(c, hwnd, sc3, buffers, views, alloc, cl);
 		ID3D12GraphicsCommandList_Release(cl);
@@ -711,7 +767,8 @@ int test_present(struct ctx *c, const char *mode, const char *name)
 {
 	if (!strcmp(name, "present10"))
 		return present_test(c, mode, name, DXGI_FORMAT_R10G10B10A2_UNORM, FALSE);
-	if (!strcmp(name, "present8") || !strcmp(name, "frametimes") || !strcmp(name, "queuedframes"))
+	if (!strcmp(name, "present8") || !strcmp(name, "frametimes") || !strcmp(name, "queuedframes") ||
+	    !strcmp(name, "pacing"))
 		return present_test(c, mode, name, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE);
 	if (!strcmp(name, "present16f"))
 		return present_test(c, mode, name, DXGI_FORMAT_R16G16B16A16_FLOAT, FALSE);
