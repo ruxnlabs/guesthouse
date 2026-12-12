@@ -13,10 +13,10 @@ from time import time_ns
 
 
 # Linux FUSE 7.31+ (standard-headers/linux/fuse.h), including Linux open flags.
-OP = dict(LOOKUP=1, GETATTR=3, SETATTR=4, SYMLINK=6, MKDIR=9, UNLINK=10,
+OP = dict(LOOKUP=1, FORGET=2, GETATTR=3, SETATTR=4, SYMLINK=6, MKDIR=9, UNLINK=10,
           RMDIR=11, RENAME=12, LINK=13, OPEN=14, READ=15, WRITE=16, RELEASE=18,
           FSYNC=20, FLUSH=25, INIT=26, OPENDIR=27, READDIR=28, RELEASEDIR=29,
-          FSYNCDIR=30, CREATE=35, DESTROY=38, RENAME2=45)
+          FSYNCDIR=30, CREATE=35, DESTROY=38, BATCH_FORGET=42, RENAME2=45)
 REQUEST = Struct("=IIQQIIII")
 REPLY = Struct("=IiQ")
 DIRENT = Struct("=QQII")
@@ -25,6 +25,7 @@ ROOT = 1
 RDONLY, WRONLY, RDWR, TRUNC = 0, 1, 2, 0o1000
 DIRECT_IO = 1
 NOFLUSH = 1 << 5
+PARALLEL_DIROPS = 1 << 18
 MAX_WRITE = 256 * 1024
 EROFS = -30
 MODE, UID, GID, SIZE, ATIME, MTIME, FH, ATIME_NOW, MTIME_NOW = (1 << i for i in range(9))
@@ -83,7 +84,10 @@ class Fuse:
         self.project = option.startswith("--sandbox-project")
         self.unique = 0
         flags = (1 << 3) | (1 << 5) | (1 << 22)  # ATOMIC_O_TRUNC, BIG_WRITES, MAX_PAGES
+        if requested_minor >= 35:
+            flags |= PARALLEL_DIROPS
         init = self("INIT", 0, pack("=IIII", 7, requested_minor, MAX_WRITE, flags))
+        assert unpack_from("=I", init, 12)[0] & PARALLEL_DIROPS == flags & PARALLEL_DIROPS
         major, minor, max_write = unpack("=II12xI40x", init)
         self.noflush = self.writable and requested_minor >= 35
         assert (major, minor) == (7, 35 if self.noflush else 31), (major, minor)
@@ -340,7 +344,75 @@ def project_files(fs, root, ino):
     project_times(fs, git, root / ".git")
 
 
+def node_reuse(fs, root):
+    """FORGET drops lookup references. Open handles still pin a node."""
+    name = b"x" * 255
+    path = root / name.decode()
+    path.write_bytes(b"pinned")
+    assert name in fs.listing(ROOT)
+    old = node(fs("LOOKUP", ROOT, name + b"\0"))
+    assert node(fs("LOOKUP", ROOT, name + b"\0")) == old
+    fh = fs.open(old, RDONLY)
+    fs("FORGET", old, pack("=Q", 1))
+    fs("GETATTR", old, bytes(16))
+    other = node(fs("LOOKUP", ROOT, b"empty\0"))
+    fs("BATCH_FORGET", 0, pack("=I4xQQQQ", 2, old, 1, other, 1))
+    fs("GETATTR", other, bytes(16), error=-2)
+    assert fs("READ", old, io(fh, 0, 8)) == b"pinned"
+    fs.release(old, fh, RDONLY)
+    fresh = node(fs("LOOKUP", ROOT, name + b"\0"))
+    assert fresh not in (old, other)
+    fs("GETATTR", old, bytes(16), error=-2)
+    fs("BATCH_FORGET", 0, pack("=I4xQQ", 1, old, 1))
+    fs("GETATTR", fresh, bytes(16))
+    fs("FORGET", fresh, pack("=Q", 1))
+    path.unlink()
+
+
+def mixed_reads(fs, root):
+    """Keep four requests in flight. Replies may arrive in any order."""
+    path = root / "mixed"
+    path.write_bytes(b"old")
+    first = fs("LOOKUP", ROOT, b"mixed\0")
+    ino = node(first)
+    fh = fs.open(ino, RDONLY)
+    payload = Random(31).randbytes(256 * 1024)
+    path.write_bytes(payload)
+    refreshed = fs("LOOKUP", ROOT, b"mixed\0")
+    assert node(refreshed) == ino
+    # Entry and attr timeouts stay zero, even when reusing an existing node.
+    assert unpack_from("=QQII", refreshed, 16) == (0, 0, 0, 0)
+    assert unpack_from("=Q", refreshed, 48) == (len(payload),)
+
+    pending = {}
+    frames = bytearray()
+    for offset, size in ((0, len(payload)), (13, 4096), (999, 65537), (len(payload) - 7, 16)):
+        fs.unique += 1
+        data = io(fh, offset, size)
+        frames += REQUEST.pack(REQUEST.size + len(data), OP["READ"], fs.unique,
+                               ino, 0, 0, os.getpid(), 0) + data
+        pending[fs.unique] = payload[offset:offset + size]
+    fs.process.stdin.write(frames)
+    fs.process.stdin.flush()
+    while pending:
+        size, status, token = REPLY.unpack(fs.process.stdout.read(REPLY.size))
+        expected = pending.pop(token)
+        assert status == 0 and size == REPLY.size + len(expected)
+        assert fs.process.stdout.read(len(expected)) == expected
+
+    replacement = root / "replacement"
+    replacement.write_bytes(b"new")
+    replacement.replace(path)
+    assert node(fs("LOOKUP", ROOT, b"mixed\0")) != ino
+    assert fs("READ", ino, io(fh, 0, 4096)) == payload[:4096]
+    fs.release(ino, fh, RDONLY)
+    path.unlink()
+    fs("LOOKUP", ROOT, b"mixed\0", error=-2)
+
+
 def exercise(fs, root):
+    node_reuse(fs, root)
+    mixed_reads(fs, root)
     visible = {b"empty", b".hidden", b".git"} if fs.project else {b"empty"}
     assert fs.listing(ROOT) == visible
     # A host file appearing after INIT must be visible to a new directory stream.

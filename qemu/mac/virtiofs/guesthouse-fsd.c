@@ -26,17 +26,18 @@
 #define MAX_HANDLES 1024
 #define MAX_ENTRIES 8192
 
-typedef struct {
+typedef struct Node {
     uint64_t id, refs, opens;
     ino_t ino;
+    struct Node *next;
     int fd;
     bool dir;
 } Node;
 
 typedef struct {
     ino_t ino;
-    unsigned type;
-    char name[256];
+    uint8_t type, namelen;
+    char name[255]; /* Counted bytes, as in fuse_dirent. */
 } Entry;
 
 typedef struct {
@@ -55,6 +56,8 @@ static bool writable, project, noflush;
 static char export_path[PATH_MAX];
 static Handle handles[MAX_HANDLES];
 static Node nodes[MAX_NODES];
+static Node *by_ino[MAX_NODES];
+static size_t first_free = 1;
 static Listing dirs[MAX_DIRS];
 static dev_t device;
 static uint64_t serial = FUSE_ROOT_ID;
@@ -66,12 +69,19 @@ static struct ghfs_reply reply;
 
 static Node *find_node(uint64_t id)
 {
-    for (size_t i = 0; id && i < MAX_NODES; i++) {
-        if (nodes[i].id == id) {
-            return &nodes[i];
-        }
-    }
-    return NULL;
+    /* A reused slot must never accept its previous ID. */
+    Node *n = id == FUSE_ROOT_ID ? nodes : &nodes[id % MAX_NODES];
+    return id && n->id == id ? n : NULL;
+}
+
+/* All pinned children are on the export device. Only identity is indexed,
+ * never names or attributes, which can change between requests. */
+static void pin_node(Node *n, int fd, const struct stat *st)
+{
+    Node **head = &by_ino[st->st_ino % MAX_NODES];
+    *n = (Node){ .id = ++serial * MAX_NODES + (n - nodes), .ino = st->st_ino,
+                 .fd = fd, .dir = S_ISDIR(st->st_mode), .next = *head };
+    *head = n;
 }
 
 static void forget(Node *n, uint64_t count)
@@ -81,8 +91,17 @@ static void forget(Node *n, uint64_t count)
     }
     n->refs = count < n->refs ? n->refs - count : 0;
     if (!n->refs && !n->opens) {
+        Node **link = &by_ino[n->ino % MAX_NODES];
+        while (*link != n) {
+            link = &(*link)->next;
+        }
+        *link = n->next;
         close(n->fd);
         n->id = 0;
+        size_t slot = n - nodes;
+        if (slot < first_free) {
+            first_free = slot;
+        }
     }
 }
 
@@ -106,6 +125,8 @@ static void reset_nodes(void)
             nodes[i].id = 0;
         }
     }
+    memset(by_ino, 0, sizeof(by_ino));
+    first_free = 1;
     nodes[0].opens = 0;
 }
 
@@ -142,12 +163,10 @@ static bool allowed(const struct stat *st)
 
 static Node *free_node(void)
 {
-    for (size_t i = 1; i < MAX_NODES; i++) {
-        if (!nodes[i].id) {
-            return &nodes[i];
-        }
+    while (first_free < MAX_NODES && nodes[first_free].id) {
+        first_free++;
     }
-    return NULL;
+    return first_free < MAX_NODES ? &nodes[first_free] : NULL;
 }
 
 /* The project option exposes dot names, never relative traversal. */
@@ -157,16 +176,16 @@ static bool visible(const char *name)
                      (project && strcmp(name, ".") && strcmp(name, "..")));
 }
 
-static int lookup(Node *parent, const char *name, Node **result)
+static int lookup(Node *parent, const char *name, Node **result, struct stat *st)
 {
-    struct stat st, opened;
     if (!visible(name) || strchr(name, '/') || !inside(parent) ||
-        fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st)) {
+        fstatat(parent->fd, name, st, AT_SYMLINK_NOFOLLOW) || !allowed(st)) {
         return -2;
     }
-    for (size_t i = 1; i < MAX_NODES; i++) {
-        if (nodes[i].id && nodes[i].ino == st.st_ino) {
-            *result = &nodes[i];
+    ino_t ino = st->st_ino;
+    for (Node *n = by_ino[ino % MAX_NODES]; n; n = n->next) {
+        if (n->ino == ino) {
+            *result = n;
             return 0;
         }
     }
@@ -178,13 +197,32 @@ static int lookup(Node *parent, const char *name, Node **result)
     if (fd < 0) {
         return errno == EMFILE ? -24 : -2;
     }
-    if (fstat(fd, &opened) || opened.st_ino != st.st_ino || !allowed(&opened) || !inside(parent)) {
+    if (fstat(fd, st) || st->st_ino != ino || !allowed(st) || !inside(parent)) {
         close(fd);
         return -2;
     }
-    *slot = (Node){ .id = ++serial, .ino = st.st_ino, .fd = fd, .dir = S_ISDIR(st.st_mode) };
+    pin_node(slot, fd, st);
     *result = slot;
     return 0;
+}
+
+static void fill_attributes(Node *n, const struct stat *st, struct fuse_attr *a)
+{
+    /* Project shares present the Mac owner's bits to the first Linux user.
+     * Keep the original synthetic permissions for ordinary shares. */
+    unsigned mode = project ? st->st_mode & 0700 : n->dir ? 0777 : 0666;
+    if (!writable) {
+        mode &= ~0222u;
+    }
+    *a = (struct fuse_attr) {
+        .ino = n->ino, .size = st->st_size, .blocks = st->st_blocks,
+        .mode = (n->dir ? S_IFDIR : S_IFREG) | mode,
+        .uid = project ? 1000 : 0, .gid = project ? 1000 : 0,
+        .nlink = n->dir ? 2 : 1, .blksize = 4096,
+        .atime = st->st_atimespec.tv_sec, .atimensec = st->st_atimespec.tv_nsec,
+        .mtime = st->st_mtimespec.tv_sec, .mtimensec = st->st_mtimespec.tv_nsec,
+        .ctime = st->st_ctimespec.tv_sec, .ctimensec = st->st_ctimespec.tv_nsec,
+    };
 }
 
 static bool attributes(Node *n, struct fuse_attr *a)
@@ -193,21 +231,7 @@ static bool attributes(Node *n, struct fuse_attr *a)
     if (fstat(n->fd, &st)) {
         return false;
     }
-    /* Project shares present the Mac owner's bits to the first Linux user.
-     * Keep the original synthetic permissions for ordinary shares. */
-    unsigned mode = project ? st.st_mode & 0700 : n->dir ? 0777 : 0666;
-    if (!writable) {
-        mode &= ~0222u;
-    }
-    *a = (struct fuse_attr) {
-        .ino = n->ino, .size = st.st_size, .blocks = st.st_blocks,
-        .mode = (n->dir ? S_IFDIR : S_IFREG) | mode,
-        .uid = project ? 1000 : 0, .gid = project ? 1000 : 0,
-        .nlink = n->dir ? 2 : 1, .blksize = 4096,
-        .atime = st.st_atimespec.tv_sec, .atimensec = st.st_atimespec.tv_nsec,
-        .mtime = st.st_mtimespec.tv_sec, .mtimensec = st.st_mtimespec.tv_nsec,
-        .ctime = st.st_ctimespec.tv_sec, .ctimensec = st.st_ctimespec.tv_nsec,
-    };
+    fill_attributes(n, &st, a);
     return true;
 }
 
@@ -252,8 +276,10 @@ static int snapshot(Node *n, uint64_t *fh)
         const char *name = d->d_name;
         struct stat st;
         bool dot = !strcmp(name, ".") || !strcmp(name, "..");
-        if (!dot && (!visible(name) || strlen(name) > 255 ||
-                     fstatat(n->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st))) {
+        if (d->d_namlen > sizeof(items->name) || (!dot && !visible(name))) {
+            continue;
+        }
+        if (!dot && (fstatat(n->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st))) {
             continue;
         }
         if (count == MAX_ENTRIES) {
@@ -272,7 +298,8 @@ static int snapshot(Node *n, uint64_t *fh)
         Entry *item = &items[count++];
         item->ino = dot ? (!strcmp(name, ".") ? n->ino : 0) : st.st_ino;
         item->type = dot || S_ISDIR(st.st_mode) ? DT_DIR : DT_REG;
-        memcpy(item->name, name, strlen(name) + 1);
+        item->namelen = d->d_namlen;
+        memcpy(item->name, name, item->namelen);
     }
     closedir(dir);
     if (!error && !inside(n)) {
@@ -296,7 +323,7 @@ static int list_dir(Node *n, const struct fuse_read_in *in)
     size_t pos = 0;
     for (size_t i = in->offset; i < s->count; i++) {
         Entry *item = &s->entries[i];
-        size_t len = strlen(item->name);
+        size_t len = item->namelen;
         size_t size = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + len);
         if (pos + size > in->size) {
             break;
@@ -487,13 +514,9 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
         close(fd);
         return -5;
     }
-    *child = (Node){ .id = ++serial, .ino = st.st_ino, .fd = fd, .dir = dir };
+    pin_node(child, fd, &st);
     struct fuse_entry_out entry = { .nodeid = child->id, .generation = 1 };
-    if (!attributes(child, &entry.attr)) {
-        /* A host replacement may now occupy this name. Never unlink it. */
-        forget(child, 0);
-        return -5;
-    }
+    fill_attributes(child, &st, &entry.attr);
     child->refs++;
     memcpy(reply.data, &entry, sizeof(entry));
     if (dir) {
@@ -658,9 +681,12 @@ static int request(const struct fuse_in_header *h, const void *arg,
         }
         reset_nodes();
         noflush = writable && in->minor >= 35;
+        /* The guest can queue concurrent lookups and directory reads.
+         * The dispatcher still serializes all node and listing changes. */
         struct fuse_init_out init = {
             .major = 7, .minor = noflush ? 35 : 31, .max_readahead = in->max_readahead,
             .flags = in->flags & (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAX_PAGES |
+                                  FUSE_PARALLEL_DIROPS |
                                   (writable ? FUSE_ATOMIC_O_TRUNC : 0)),
             .max_write = writable ? GHFS_MAX_WRITE : 8192,
             .max_pages = writable ? 65 : 64, .time_gran = 1,
@@ -715,15 +741,13 @@ static int request(const struct fuse_in_header *h, const void *arg,
             return -22;
         }
         Node *child;
-        int err = lookup(node, arg, &child);
+        struct stat st;
+        int err = lookup(node, arg, &child, &st);
         if (err) {
             return err;
         }
         struct fuse_entry_out out = { .nodeid = child->id, .generation = 1 };
-        if (!attributes(child, &out.attr)) {
-            forget(child, 0);
-            return -5;
-        }
+        fill_attributes(child, &st, &out.attr);
         child->refs++;
         memcpy(reply.data, &out, sizeof(out));
         return sizeof(out);
@@ -965,13 +989,20 @@ static void submit(const struct ghfs_request *r)
         respond(&reply, h->unique, -22);
         return;
     }
+    job.fd = handle_fd(node, f);
+    /* A small read can borrow the handle and dispatcher buffer until
+     * submit returns. Only workers can outlive a subsequent RELEASE. */
+    if (job.in.size <= 8 * 1024) {
+        respond(&reply, h->unique, perform(&job, &reply));
+        return;
+    }
     Job *copy = malloc(sizeof(job));
     if (!copy) {
         respond(&reply, h->unique, -12);
         return;
     }
     *copy = job;
-    copy->fd = dup(handle_fd(node, f));
+    copy->fd = dup(job.fd);
     if (copy->fd < 0) {
         free(copy);
         respond(&reply, h->unique, -24);

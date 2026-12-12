@@ -57,11 +57,15 @@ path, device and inode. These choices leave the mount tag unchanged.
 QEMU keeps the virtqueues and sends up to four FUSE requests over private
 pipes. The helper has no mapping of guest RAM. The dispatcher serializes
 mutations and binds each open file handle to a node and its access mode.
-Workers read from duplicated descriptors. Writable shares use direct I/O
+Reads of up to 8 KiB use the dispatcher's buffer and open descriptor.
+Workers read larger requests from duplicated descriptors. Writable shares use direct I/O
 with positioned writes of up to 256 KiB per request. FLUSH checks the handle.
 With FUSE 7.35 or later, writable shares use FOPEN_NOFLUSH to skip the
 extra request on close. File and directory FSYNC call the Mac's fsync. No crash recovery is promised.
-Entry and attribute timeouts are zero. Each open directory gets a snapshot
+Entry and attribute timeouts are zero. The service indexes live nodes by
+inode and validates each new lookup against the host file system. Linux can
+queue concurrent lookups and directory reads with FUSE_PARALLEL_DIROPS.
+Each open directory gets a snapshot
 of up to 8,192 entries including dot entries. The service supports 32 open
 directory streams, 1,024 open file handles and 2,048 live nodes, subject to
 the process file descriptor limit. A new mount resets its state.
