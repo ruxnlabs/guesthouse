@@ -433,11 +433,15 @@ static void APIENTRY cl_copy_tiles12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOUR
 	if (!r || !buf || !start || !size || buf->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
 		return;
 	if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+		umd12_first(UMD12_ST_TEXTURE_TILES, "CopyTiles format, flags", r->desc.Format, flags);
+		umd12_count(UMD12_ST_TEXTURE_TILES, 1);
 		if (!copy_texture_tiles(hcl, hres, start, size, hbuf, offset, flags) &&
 		    !InterlockedExchange(&texture_logged, 1))
 			umd_logf("umd12 CopyTiles for textures left out");
 		return;
 	}
+	umd12_first(UMD12_ST_BUFFER_TILES, "CopyTiles start, flags", start->X, flags);
+	umd12_count(UMD12_ST_BUFFER_TILES, 1);
 	first = (UINT64)start->X * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
 	bytes = (UINT64)(size->UseBox ? size->Width : size->NumTiles) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
 	if (!bytes || first >= r->desc.Width || offset >= buf->desc.Width)

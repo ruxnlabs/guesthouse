@@ -51,6 +51,8 @@ static const char *const names[UMD12_STATS] = {
 	[UMD12_ST_BOUND_US] = "bound wait us",
 	[UMD12_ST_MARK_TIMEOUTS] = "marks completed by timeout",
 	[UMD12_ST_PRESENT_ORDERS] = "presents ordered on the GPU",
+	[UMD12_ST_BUFFER_TILES] = "CopyTiles buffer calls",
+	[UMD12_ST_TEXTURE_TILES] = "CopyTiles texture calls",
 };
 
 void umd12_stats_init(void)
