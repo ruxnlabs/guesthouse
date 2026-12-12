@@ -189,17 +189,31 @@ static void APIENTRY end_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hq
 	qh->stamps[index] = (UINT64)now.QuadPart;
 }
 
+// Both command-list DDIs reset the same inner object. A recording has a
+// single writer, so it can retain one successful query until destruction.
+static ID3D12GraphicsCommandList2 *immediate_list(UMD12_COMMAND_LIST *cl)
+{
+	ID3D12GraphicsCommandList2 *list;
+
+	if (cl->inner2)
+		return cl->inner2;
+	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(cl->inner, &IID_ID3D12GraphicsCommandList2,
+							    (void **)&list)))
+		return NULL;
+	cl->inner2 = list;
+	return list;
+}
+
 // Timestamps: two 32-bit immediate writes per query, through DXMT's
 // WriteBufferImmediate.
 static void resolve_stamps(UMD12_COMMAND_LIST *cl, UMD12_QUERY_HEAP *qh, UINT start, UINT count,
 			   UMD12_RESOURCE *dst, UINT64 offset)
 {
 	D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[64];
-	ID3D12GraphicsCommandList2 *cl2 = NULL;
+	ID3D12GraphicsCommandList2 *cl2 = immediate_list(cl);
 	D3D12_GPU_VIRTUAL_ADDRESS va;
 
-	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(cl->inner, &IID_ID3D12GraphicsCommandList2,
-							    (void **)&cl2))) {
+	if (!cl2) {
 		umd_logf("umd12 FAIL ResolveQueryData: no WriteBufferImmediate for CPU timestamps");
 		return;
 	}
@@ -220,7 +234,6 @@ static void resolve_stamps(UMD12_COMMAND_LIST *cl, UMD12_QUERY_HEAP *qh, UINT st
 		start += n;
 		count -= n;
 	}
-	ID3D12GraphicsCommandList2_Release(cl2);
 }
 
 static void APIENTRY resolve_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh, D3D12DDI_QUERY_TYPE type,
@@ -277,21 +290,20 @@ static void APIENTRY write_buffer_immediate(D3D12DDI_HCOMMANDLIST hcl, UINT coun
 					    const D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 *modes)
 {
 	UMD12_COMMAND_LIST *cl = cl_of(hcl);
-	ID3D12GraphicsCommandList2 *cl2 = NULL;
+	ID3D12GraphicsCommandList2 *cl2;
 
 	_Static_assert(sizeof(D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032) ==
 		       sizeof(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER), "write-immediate layout");
 	if (!cl || !cl->inner || !params)
 		return;
-	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(cl->inner, &IID_ID3D12GraphicsCommandList2,
-							     (void **)&cl2))) {
+	cl2 = immediate_list(cl);
+	if (!cl2) {
 		umd_logf("umd12 WriteBufferImmediate: inner list has no ID3D12GraphicsCommandList2");
 		return;
 	}
 	ID3D12GraphicsCommandList2_WriteBufferImmediate(cl2, count,
 							(const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *)params,
 							(const D3D12_WRITEBUFFERIMMEDIATE_MODE *)modes);
-	ID3D12GraphicsCommandList2_Release(cl2);
 }
 
 static void APIENTRY resolve_region(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hdst, UINT dst_sub,

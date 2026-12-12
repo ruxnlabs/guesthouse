@@ -73,6 +73,10 @@ void APIENTRY umd12_destroy_cl(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDLIST hcl)
 
 	UNREFERENCED_PARAMETER(h);
 	umd12_tr_list_gone(cl);
+	if (cl && cl->inner2) {
+		ID3D12GraphicsCommandList2_Release(cl->inner2);
+		cl->inner2 = NULL;
+	}
 	if (cl && cl->inner) {
 		ID3D12GraphicsCommandList_Release(cl->inner);
 		cl->inner = NULL;

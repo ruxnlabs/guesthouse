@@ -133,6 +133,7 @@ typedef struct umd12_command_list {
 	BOOL has_present;
 	BOOL closed;
 	struct umd12_tr_list *trace;	// its record and targets (umd12_trace_rec.c)
+	ID3D12GraphicsCommandList2 *inner2;	// owned on first use, retained across Reset
 } UMD12_COMMAND_LIST;
 
 // DDI 0040 and later: a command pool is what an allocator was, without a
