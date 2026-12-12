@@ -104,6 +104,18 @@ if ($publisher) {
     $store.Close()
     "in TrustedPublisher: $(Test-Path "Cert:\LocalMachine\TrustedPublisher\$($publisher.Thumbprint)")"
     "no root added, no key made"
+    # A package this machine signed at an earlier install stays in Windows' store under the same version, and Windows then
+    # says the release's is already there and keeps the old one. So those go first: every package of ours whose catalog,
+    # as Windows holds it, isn't signed by this publisher.
+    $catalogs = "$env:SystemRoot\System32\CatRoot\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}"
+    Get-ChildItem "$env:SystemRoot\INF" -Filter 'oem*.inf' -ErrorAction SilentlyContinue |
+        Where-Object { Select-String -LiteralPath $_.FullName -Pattern '^\s*CatalogFile\s*=\s*GuesthouseDisplay\.cat\s*$' -Quiet } |
+        ForEach-Object {
+            $held = Get-AuthenticodeSignature -LiteralPath "$catalogs\$($_.BaseName).cat" -ErrorAction SilentlyContinue
+            if (-not $held -or -not $held.SignerCertificate -or $held.SignerCertificate.Thumbprint -ne $publisher.Thumbprint) {
+                "package $($_.Name) isn't the publisher's, taken out: $((pnputil /delete-driver $_.Name /force 2>&1 | Select-Object -Last 1))"
+            }
+        }
 } else {
     # The catalog names every file in the folder, so it's made outside and moved in.
     $catalog = "$folder\GuesthouseDisplay.cat"
