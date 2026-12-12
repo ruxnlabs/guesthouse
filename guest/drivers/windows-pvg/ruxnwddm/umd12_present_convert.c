@@ -65,6 +65,32 @@ static ID3D12RootSignature *root;
 static ID3D12PipelineState *pipeline;
 static ID3D12DescriptorHeap *srv_heap, *rtv_heap;
 
+// Heap addresses stay fixed. Only the views in these slots change from
+// frame to frame. The conversion shares one CPU-only RTV across its slots.
+struct present_handles {
+	D3D12_CPU_DESCRIPTOR_HANDLE srv, rtv;
+	D3D12_GPU_DESCRIPTOR_HANDLE table;
+};
+
+static struct present_handles convert_handles[UMD12_OWN_SLOTS], blt_handles[UMD12_BLT_CACHE];
+
+static void init_handles(UMD12_DEVICE *dev, ID3D12DescriptorHeap *srvs, ID3D12DescriptorHeap *rtvs,
+			 struct present_handles *slots, UINT count, BOOL single_rtv)
+{
+	UINT i, step, rstep;
+
+	step = ID3D12Device_GetDescriptorHandleIncrementSize(dev->inner, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	rstep = single_rtv ? 0 : ID3D12Device_GetDescriptorHandleIncrementSize(dev->inner, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(srvs, &slots[0].srv);
+	ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(srvs, &slots[0].table);
+	ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvs, &slots[0].rtv);
+	for (i = 1; i < count; i++) {
+		slots[i].srv.ptr = slots[0].srv.ptr + (SIZE_T)i * step;
+		slots[i].table.ptr = slots[0].table.ptr + (UINT64)i * step;
+		slots[i].rtv.ptr = slots[0].rtv.ptr + (SIZE_T)i * rstep;
+	}
+}
+
 // The typed format a buffer is read as, or UNKNOWN when it is not converted.
 static DXGI_FORMAT read_format(DXGI_FORMAT f)
 {
@@ -122,7 +148,7 @@ HRESULT umd12_present_make_display(UMD12_DEVICE *dev, UMD12_RESOURCE *r)
 }
 
 // The root signature (one table of one texture for the pixel stage), the
-// pipeline and the two one-descriptor heaps, made once for the device.
+// pipeline and the two descriptor heaps, made once for the device.
 static BOOL make_pipeline(UMD12_DEVICE *dev)
 {
 	D3D12_DESCRIPTOR_RANGE1 range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
@@ -186,6 +212,7 @@ static BOOL make_pipeline(UMD12_DEVICE *dev)
 		pipeline = NULL;
 		return FALSE;
 	}
+	init_handles(dev, srv_heap, rtv_heap, convert_handles, hd.NumDescriptors, TRUE);
 	return TRUE;
 }
 
@@ -196,12 +223,10 @@ BOOL umd12_present_convert(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q, UMD12_RESO
 {
 	static volatile LONG said;
 	D3D12_SHADER_RESOURCE_VIEW_DESC sv;
-	D3D12_CPU_DESCRIPTOR_HANDLE srv, rtv;
-	D3D12_GPU_DESCRIPTOR_HANDLE table;
+	const struct present_handles *handles;
 	D3D12_VIEWPORT vp;
 	D3D12_RECT sc;
 	ID3D12GraphicsCommandList *l;
-	UINT slot, step;
 	BOOL ok;
 
 	if (!src || !src->inner || !src->display || !make_pipeline(dev))
@@ -209,20 +234,14 @@ BOOL umd12_present_convert(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q, UMD12_RESO
 	l = umd12_own_list_begin(dev);
 	if (!l)
 		return FALSE;
-	slot = umd12_async_on ? umd12_own_list_slot() : 0;
-	step = ID3D12Device_GetDescriptorHandleIncrementSize(dev->inner, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(srv_heap, &srv);
-	ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(srv_heap, &table);
-	ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtv_heap, &rtv);
-	srv.ptr += (SIZE_T)slot * step;
-	table.ptr += (UINT64)slot * step;
+	handles = &convert_handles[umd12_async_on ? umd12_own_list_slot() : 0];
 	umd_zero(&sv, sizeof(sv));
 	sv.Format = read_format(src->desc.Format);
 	sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 	sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	sv.Texture2D.MipLevels = 1;
-	ID3D12Device_CreateShaderResourceView(dev->inner, src->inner, &sv, srv);
-	ID3D12Device_CreateRenderTargetView(dev->inner, src->display, NULL, rtv);
+	ID3D12Device_CreateShaderResourceView(dev->inner, src->inner, &sv, handles->srv);
+	ID3D12Device_CreateRenderTargetView(dev->inner, src->display, NULL, handles->rtv);
 	vp.TopLeftX = vp.TopLeftY = 0;
 	vp.Width = (FLOAT)(UINT)src->desc.Width;
 	vp.Height = (FLOAT)src->desc.Height;
@@ -233,18 +252,18 @@ BOOL umd12_present_convert(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q, UMD12_RESO
 	sc.bottom = (LONG)src->desc.Height;
 	ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &srv_heap);
 	ID3D12GraphicsCommandList_SetGraphicsRootSignature(l, root);
-	ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(l, 0, table);
+	ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(l, 0, handles->table);
 	ID3D12GraphicsCommandList_SetPipelineState(l, pipeline);
 	ID3D12GraphicsCommandList_RSSetViewports(l, 1, &vp);
 	ID3D12GraphicsCommandList_RSSetScissorRects(l, 1, &sc);
-	ID3D12GraphicsCommandList_OMSetRenderTargets(l, 1, &rtv, FALSE, NULL);
+	ID3D12GraphicsCommandList_OMSetRenderTargets(l, 1, &handles->rtv, FALSE, NULL);
 	ID3D12GraphicsCommandList_IASetPrimitiveTopology(l, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ID3D12GraphicsCommandList_DrawInstanced(l, 3, 1, 0, 0);
 	ok = umd12_own_list_run_marked(q);
 	last_dev = dev;
 	last_queue = q;
 	last_display = src->display;
-	if (!InterlockedExchange(&said, 1))
+	if (!said && !InterlockedExchange(&said, 1))
 		umd_logf("umd12 present conversion: first present of format %u through its BGRA8 texture: %s",
 			 (ULONG64)src->desc.Format, UMD_S(ok ? "drawn" : "FAILED to run"));
 	return ok;
@@ -422,6 +441,7 @@ static BOOL make_blt_pipeline(UMD12_DEVICE *dev)
 		blt_pso = NULL;
 		return FALSE;
 	}
+	init_handles(dev, blt_srv_heap, blt_rtv_heap, blt_handles, sh.NumDescriptors, FALSE);
 	return TRUE;
 }
 
@@ -457,14 +477,17 @@ static struct umd12_blt_hint *query_blt_hint(UMD12_DEVICE *dev, ULONG64 src_tok)
 		umd_zero(&esc, sizeof(esc));
 		esc.pPrivateDriverData = &q;
 		esc.PrivateDriverDataSize = sizeof(q);
-		if (SUCCEEDED(dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc)) && q.dst_token) {
+		if (SUCCEEDED(dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc))) {
+			// A successful lookup can also report that the mapping is gone.
 			h->dst_token = q.dst_token;
+			if (!q.dst_token)
+				return NULL;
 			h->width = q.width;
 			h->height = q.height;
 			h->format = concrete_blt_format(q.format);
 			h->src_rect = (RECT){ q.src_left, q.src_top, q.src_right, q.src_bottom };
 			h->dst_rect = (RECT){ q.dst_left, q.dst_top, q.dst_right, q.dst_bottom };
-			if (!InterlockedExchange(&ask_logged, 1))
+			if (!ask_logged && !InterlockedExchange(&ask_logged, 1))
 				umd_logf("umd12 blt: src %X -> dst %X (%u x %u fmt %u)", src_tok, q.dst_token,
 					 (ULONG64)q.width, (ULONG64)q.height, (ULONG64)h->format);
 		}
@@ -487,11 +510,8 @@ static ID3D12Resource *get_blt_dst(UMD12_DEVICE *dev, ULONG64 dst_tok, UINT w, U
 			blt_dsts[i].last_used = ++blt_clock;
 			return blt_dsts[i].res;
 		}
-		if (!blt_dsts[i].res) {
-			slot = &blt_dsts[i];
-			break;
-		}
-		if (blt_dsts[i].last_used < slot->last_used)
+		// Forgetting a destination can leave a hole before a cache hit.
+		if (slot->res && (!blt_dsts[i].res || blt_dsts[i].last_used < slot->last_used))
 			slot = &blt_dsts[i];
 	}
 	old_res = slot->res;
@@ -588,29 +608,19 @@ static BOOL record_blt(UMD12_DEVICE *dev, ID3D12GraphicsCommandList *l, UMD12_RE
 		return FALSE;
 	{
 		UINT slot = (blt_desc_slot++) & (UMD12_BLT_CACHE - 1);
-		UINT sstep = ID3D12Device_GetDescriptorHandleIncrementSize(
-			dev->inner, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		UINT rstep = ID3D12Device_GetDescriptorHandleIncrementSize(dev->inner, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-		D3D12_CPU_DESCRIPTOR_HANDLE srv, rtv;
-		D3D12_GPU_DESCRIPTOR_HANDLE table;
+		const struct present_handles *handles = &blt_handles[slot];
 		D3D12_SHADER_RESOURCE_VIEW_DESC sv;
 		D3D12_VIEWPORT vp = { (FLOAT)dr.left, (FLOAT)dr.top, (FLOAT)dw, (FLOAT)dh, 0.0f, 1.0f };
 		D3D12_RECT sc = { dr.left, dr.top, dr.right, dr.bottom };
 		float uv[4] = { (float)sr.left / src_w, (float)sr.top / src_h, (float)sw / src_w, (float)sh / src_h };
 
-		ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(blt_srv_heap, &srv);
-		ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(blt_srv_heap, &table);
-		ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(blt_rtv_heap, &rtv);
-		srv.ptr += (SIZE_T)slot * sstep;
-		table.ptr += (UINT64)slot * sstep;
-		rtv.ptr += (SIZE_T)slot * rstep;
 		umd_zero(&sv, sizeof(sv));
 		sv.Format = (DXGI_FORMAT)concrete_blt_format(src_tex_fmt);
 		sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 		sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		sv.Texture2D.MipLevels = 1;
-		ID3D12Device_CreateShaderResourceView(dev->inner, src_res, &sv, srv);
-		ID3D12Device_CreateRenderTargetView(dev->inner, dst_res, NULL, rtv);
+		ID3D12Device_CreateShaderResourceView(dev->inner, src_res, &sv, handles->srv);
+		ID3D12Device_CreateRenderTargetView(dev->inner, dst_res, NULL, handles->rtv);
 		nb = 0;
 		if (src->display)
 			set_barrier(&b[nb++], src->display, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -620,11 +630,11 @@ static BOOL record_blt(UMD12_DEVICE *dev, ID3D12GraphicsCommandList *l, UMD12_RE
 		ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &blt_srv_heap);
 		ID3D12GraphicsCommandList_SetGraphicsRootSignature(l, blt_root);
 		ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(l, 0, 4, uv, 0);
-		ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(l, 1, table);
+		ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(l, 1, handles->table);
 		ID3D12GraphicsCommandList_SetPipelineState(l, blt_pso);
 		ID3D12GraphicsCommandList_RSSetViewports(l, 1, &vp);
 		ID3D12GraphicsCommandList_RSSetScissorRects(l, 1, &sc);
-		ID3D12GraphicsCommandList_OMSetRenderTargets(l, 1, &rtv, FALSE, NULL);
+		ID3D12GraphicsCommandList_OMSetRenderTargets(l, 1, &handles->rtv, FALSE, NULL);
 		ID3D12GraphicsCommandList_IASetPrimitiveTopology(l, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		ID3D12GraphicsCommandList_DrawInstanced(l, 3, 1, 0, 0);
 		nb = 0;
@@ -670,8 +680,12 @@ BOOL umd12_blt_copy_queue(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q, UMD12_RESOU
 		dst_res = get_blt_dst(dev, h->dst_token, h->width, h->height, h->format);
 		if (dst_res && (l = umd12_own_list_begin(dev))) {
 			ok = record_blt(dev, l, src, h, dst_res);
-			if (ok)
+			if (ok) {
 				ok = umd12_own_list_run(q);
+			} else {
+				// Reset requires a closed list even when the blt was clipped away.
+				ID3D12GraphicsCommandList_Close(l);
+			}
 		}
 	}
 	ReleaseSRWLockExclusive(&blt_lock);
