@@ -372,6 +372,33 @@ def node_reuse(fs, root):
     path.unlink()
 
 
+def handle_reuse(fs, ino):
+    """Recycling a slot must not revive an old file or directory handle."""
+    files = [fs.open(ino, RDONLY) for _ in range(1024)]
+    assert len(set(files)) == len(files)
+    fs("OPEN", ino, bytes(8), error=-24)
+    for slot in (1023, 0, 511):
+        old = files[slot]
+        fs.release(ino, old, RDONLY)
+        files[slot] = fs.open(ino, RDONLY)
+        fs("READ", ino, io(old, 0, 8), error=-9)
+        fs("RELEASE", ino, pack("=Q16x", old), error=-9)
+        assert fs("READ", ino, io(files[slot], 0, 8)) == b"original"
+    for fh in files:
+        fs.release(ino, fh, RDONLY)
+
+    def opendir():
+        return unpack("=Q8x", fs("OPENDIR", ROOT, bytes(8)))[0]
+
+    old = opendir()
+    fs("RELEASEDIR", ROOT, pack("=Q16x", old))
+    current = opendir()
+    fs("READDIR", ROOT, io(old, 0, 4096), error=-22)
+    fs("RELEASEDIR", ROOT, pack("=Q16x", old), error=-9)
+    assert fs("READDIR", ROOT, io(current, 0, 4096))
+    fs("RELEASEDIR", ROOT, pack("=Q16x", current))
+
+
 def mixed_reads(fs, root):
     """Keep four requests in flight. Replies may arrive in any order."""
     path = root / "mixed"
@@ -389,7 +416,7 @@ def mixed_reads(fs, root):
 
     pending = {}
     frames = bytearray()
-    for offset, size in ((0, len(payload)), (13, 4096), (999, 65537), (len(payload) - 7, 16)):
+    for offset, size in ((0, len(payload)), (13, 65536), (999, 65537), (len(payload) - 7, 16)):
         fs.unique += 1
         data = io(fh, offset, size)
         frames += REQUEST.pack(REQUEST.size + len(data), OP["READ"], fs.unique,
@@ -435,6 +462,8 @@ def exercise(fs, root):
     (root / "file").chmod(0o644)
     assert fs.listing(ROOT) == visible | {b"file"}
     ino = node(fs("LOOKUP", ROOT, b"file\0"))
+    if fs.project and fs.writable and fs.noflush:
+        handle_reuse(fs, ino)
     reader = fs.open(ino, RDONLY)
     assert fs("READ", ino, io(reader, 0, 32)) == b"original"
     denied = [b".\0", b"..\0", b"symbolic\0", b"internal\0", b"hard\0", b"../outside\0"]

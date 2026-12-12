@@ -55,11 +55,13 @@ typedef struct {
 static bool writable, project, noflush;
 static char export_path[PATH_MAX];
 static Handle handles[MAX_HANDLES];
+static size_t first_handle;
 static Node nodes[MAX_NODES];
 static Node *by_ino[MAX_NODES];
 static size_t first_free = 1;
 static Listing dirs[MAX_DIRS];
 static dev_t device;
+static uid_t owner;
 static uint64_t serial = FUSE_ROOT_ID;
 static dispatch_group_t group;
 static dispatch_queue_t workers[FS_DEPTH];
@@ -127,6 +129,7 @@ static void reset_nodes(void)
     }
     memset(by_ino, 0, sizeof(by_ino));
     first_free = 1;
+    first_handle = 0;
     nodes[0].opens = 0;
 }
 
@@ -152,12 +155,12 @@ static bool inside(Node *parent)
     char path[PATH_MAX];
     struct stat st;
     return parent && parent->dir && current_path(parent, path) &&
-           !fstat(parent->fd, &st) && st.st_uid == getuid() && st.st_dev == device;
+           !fstat(parent->fd, &st) && st.st_uid == owner && st.st_dev == device;
 }
 
 static bool allowed(const struct stat *st)
 {
-    return st->st_dev == device && st->st_uid == getuid() &&
+    return st->st_dev == device && st->st_uid == owner &&
         (S_ISDIR(st->st_mode) || (S_ISREG(st->st_mode) && st->st_nlink == 1));
 }
 
@@ -235,14 +238,19 @@ static bool attributes(Node *n, struct fuse_attr *a)
     return true;
 }
 
+/* Directory and file handles share a sequence, each with a slot index.
+ * The full ID and the owning node are checked on every use. */
+static uint64_t next_handle(size_t slot)
+{
+    _Static_assert(MAX_DIRS <= MAX_HANDLES, "directory index must fit");
+    return ++serial * MAX_HANDLES + slot;
+}
+
 static Listing *listing(Node *n, uint64_t fh)
 {
-    for (size_t i = 0; i < MAX_DIRS; i++) {
-        if (dirs[i].node == n->id && dirs[i].fh == fh) {
-            return &dirs[i];
-        }
-    }
-    return NULL;
+    size_t i = fh % MAX_HANDLES;
+    return fh && i < MAX_DIRS && dirs[i].fh == fh && dirs[i].node == n->id
+           ? &dirs[i] : NULL;
 }
 
 /* Freeze the order for this one open stream. Cookies are entry indices. */
@@ -309,7 +317,7 @@ static int snapshot(Node *n, uint64_t *fh)
         free(items);
         return error;
     }
-    *fh = ++serial;
+    *fh = next_handle(i);
     dirs[i] = (Listing){ .fh = *fh, .node = n->id, .entries = items, .count = count };
     return 0;
 }
@@ -362,12 +370,8 @@ static int file_error(void)
 
 static Handle *handle(Node *node, uint64_t fh)
 {
-    for (size_t i = 0; fh && i < MAX_HANDLES; i++) {
-        if (handles[i].fh == fh && handles[i].node == node->id) {
-            return &handles[i];
-        }
-    }
-    return NULL;
+    Handle *f = &handles[fh % MAX_HANDLES];
+    return fh && f->fh == fh && f->node == node->id ? f : NULL;
 }
 
 static int handle_fd(Node *node, Handle *f)
@@ -377,12 +381,10 @@ static int handle_fd(Node *node, Handle *f)
 
 static Handle *free_handle(void)
 {
-    for (size_t i = 0; i < MAX_HANDLES; i++) {
-        if (!handles[i].fh) {
-            return &handles[i];
-        }
+    while (first_handle < MAX_HANDLES && handles[first_handle].fh) {
+        first_handle++;
     }
-    return NULL;
+    return first_handle < MAX_HANDLES ? &handles[first_handle] : NULL;
 }
 
 static bool same_file(Node *n, int fd)
@@ -425,7 +427,7 @@ static int resize_file(Node *node, int fd, uint64_t size)
 static void bind_handle(Handle *f, Node *node, unsigned access, int fd,
                         struct fuse_open_out *out)
 {
-    *f = (Handle){ .fh = ++serial, .node = node->id, .access = access,
+    *f = (Handle){ .fh = next_handle(f - handles), .node = node->id, .access = access,
                    .writer = fd == node->fd ? -1 : fd };
     out->fh = f->fh;
     out->open_flags = writable ? FOPEN_DIRECT_IO : 0;
@@ -809,6 +811,10 @@ static int request(const struct fuse_in_header *h, const void *arg,
                 close(f->writer);
             }
             f->fh = 0;
+            size_t slot = f - handles;
+            if (slot < first_handle) {
+                first_handle = slot;
+            }
         }
         node->opens--;
         forget(node, 0);
@@ -992,7 +998,7 @@ static void submit(const struct ghfs_request *r)
     job.fd = handle_fd(node, f);
     /* A small read can borrow the handle and dispatcher buffer until
      * submit returns. Only workers can outlive a subsequent RELEASE. */
-    if (job.in.size <= 8 * 1024) {
+    if (job.in.size <= 64 * 1024) {
         respond(&reply, h->unique, perform(&job, &reply));
         return;
     }
@@ -1062,6 +1068,9 @@ int main(int argc, char **argv)
     }
     nodes[0] = (Node){ .id = FUSE_ROOT_ID, .ino = st.st_ino, .fd = fd, .dir = true };
     device = st.st_dev;
+    /* The helper never changes credentials. Compare each fresh stat
+     * against the owner verified at startup. */
+    owner = st.st_uid;
     group = dispatch_group_create();
     for (unsigned i = 0; i < FS_DEPTH; i++) {
         workers[i] = dispatch_queue_create("guesthouse-fsd.io", DISPATCH_QUEUE_SERIAL);

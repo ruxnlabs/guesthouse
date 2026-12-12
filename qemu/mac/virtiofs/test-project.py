@@ -88,6 +88,19 @@ def parallel(root):
     print("4 concurrent writers, 512 atomic saves and readbacks passed")
 
 
+def scattered_read(handle, payload, offset):
+    # Cross the 512 KiB request boundary and guard both ends of each iovec.
+    sizes = (7, 4093, 65543, 512 * 1024 + 3, 33)
+    blocks = [bytearray(b"\xa5") * (size + 2) for size in sizes]
+    buffers = [memoryview(block)[1:-1] for block in blocks]
+    expected = payload[offset:offset + sum(sizes)]
+    count = os.preadv(handle.fileno(), buffers, offset)
+    assert count == len(expected), (offset, count, len(expected))
+    for block, size in zip(blocks, sizes):
+        data, expected = expected[:size], expected[size:]
+        assert block == b"\xa5" + data + b"\xa5" * (size - len(data) + 1), (offset, size)
+
+
 def transfers(root):
     # Exercise pipe backpressure, partial frames, concurrent requests and
     # unaligned offsets on both sides of the negotiated page limit.
@@ -104,6 +117,14 @@ def transfers(root):
                 payload = payload[:4093] + chunk + payload[4093 + len(chunk):]
                 os.fsync(writer.fileno())
                 assert os.pread(reader.fileno(), len(payload), 0) == payload
+                # Both opens are readable. A short read ends in the fourth
+                # buffer and must leave the fifth and all unused bytes intact.
+                reader.seek(13)
+                writer.seek(29)
+                scattered_read(reader, payload, 4093)
+                scattered_read(writer, payload, len(payload) - 131071)
+                scattered_read(reader, payload, len(payload))
+                assert (reader.tell(), writer.tell()) == (13, 29)
         assert path.read_bytes() == payload
         with path.open("rb", buffering=0) as reader:
             with path.open("wb", buffering=0) as writer:
@@ -114,7 +135,7 @@ def transfers(root):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(worker, range(4)))
-    print("4 concurrent transfers, unaligned I/O, mixed handles and truncate passed")
+    print("4 concurrent transfers, unaligned I/O, preadv, short reads, EOF and truncate passed")
 
 
 if __name__ == "__main__":

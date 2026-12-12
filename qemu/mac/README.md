@@ -55,11 +55,14 @@ with guest UID and GID 1000. The host settings bind each grant to the selected
 path, device and inode. These choices leave the mount tag unchanged.
 
 QEMU keeps the virtqueues and sends up to four FUSE requests over private
-pipes. It drains up to four complete replies per callback. The helper can
-read multiple requests at once and retains incomplete frames between reads.
+pipes. It can read several replies at once and drains up to four per callback.
+It validates each reply in a private buffer before copying it into the guest.
+Both ends retain incomplete frames between reads.
 The helper has no mapping of guest RAM. The dispatcher serializes
 mutations and binds each open file handle to a node and its access mode.
-Reads of up to 8 KiB use the dispatcher's buffer and open descriptor.
+File and directory handles identify a table slot. The service checks the
+full handle and owning node so that stale handles cannot reuse a freed slot.
+Reads of up to 64 KiB use the dispatcher's buffer and open descriptor.
 Workers read larger requests from duplicated descriptors. With FUSE_MAX_PAGES
 the helper offers up to 128 pages per request (512 KiB with 4 KiB pages).
 Both ends accept read replies up to 8 MiB for guests with 64 KiB pages.
@@ -129,6 +132,7 @@ installed. Run `python3 -IB test-project.py /mnt/Guesthouse`. The test creates
 a temporary repository, exercises editor saves, timestamps and executable
 bits, verifies Git objects and runs four concurrent writers. It also checks
 large transfers, unaligned I/O and truncation with the reader still open.
+Vectored reads check short replies at EOF and untouched buffer tails.
 
 ## Building it
 

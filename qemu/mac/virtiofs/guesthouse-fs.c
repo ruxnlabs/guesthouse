@@ -130,14 +130,11 @@ static void receive_reply(void *opaque)
     bool refill = outstanding == FS_DEPTH;
 
     for (;;) {
-        size_t want;
-        if (fs->received >= sizeof(*out)) {
-            want = out->len;
-        } else {
-            /* With one possible reply we cannot consume the next header. */
-            want = outstanding == 1 ? sizeof(*fs->reply) : sizeof(*out);
-        }
-        ssize_t n = read(fs->rx, (uint8_t *)fs->reply + fs->received, want - fs->received);
+        /* Read ahead on the private pipe, even with multiple replies in
+         * flight. Only a validated, incomplete frame needs a bounded tail. */
+        uint8_t *bytes = (uint8_t *)fs->reply;
+        size_t want = fs->received < sizeof(*out) ? sizeof(*fs->reply) : out->len;
+        ssize_t n = read(fs->rx, bytes + fs->received, want - fs->received);
         if (n < 0 && errno == EINTR) {
             continue;
         }
@@ -149,25 +146,32 @@ static void receive_reply(void *opaque)
             return;
         }
         fs->received += n;
-        if (fs->received < sizeof(*out)) {
-            continue;
-        }
-        Pending *p = &fs->slots[out->unique % FS_DEPTH];
-        if (!p->elem || p == fs->sending || out->unique != p->token ||
-            out->len < fs->received || out->len > sizeof(*fs->reply) || out->error > 0 ||
-            ((out->error || p->forget) && out->len != sizeof(*out))) {
-            failed(fs);
-            return;
-        }
-        if (fs->received == out->len) {
-            fs->received = 0;
-            if (p->init) {
-                fs->mounted = !out->error && out->len <= p->capacity;
+        while (fs->received >= sizeof(*out)) {
+            Pending *p = &fs->slots[out->unique % FS_DEPTH];
+            size_t len = out->len;
+            if (!p->elem || p == fs->sending || out->unique != p->token ||
+                len < sizeof(*out) || len > sizeof(*fs->reply) || out->error > 0 ||
+                ((out->error || p->forget) && len != sizeof(*out)) ||
+                (outstanding == 1 && len < fs->received)) {
+                failed(fs);
+                return;
             }
-            finish(fs, p, out->len > p->capacity ? -5 : 0);
-            if (--outstanding == 0) {
+            if (fs->received < len) {
                 break;
             }
+            if (p->init) {
+                fs->mounted = !out->error && len <= p->capacity;
+            }
+            finish(fs, p, len > p->capacity ? -5 : 0);
+            outstanding--;
+            fs->received -= len;
+            if (fs->received) {
+                /* An odd-length reply can split or misalign the next header. */
+                memmove(bytes, bytes + len, fs->received);
+            }
+        }
+        if (!outstanding) {
+            break;
         }
     }
     if (refill && fs->count < FS_DEPTH) {
