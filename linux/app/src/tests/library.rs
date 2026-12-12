@@ -159,3 +159,37 @@ fn a_plain_machine_has_no_network_or_apps_tab_but_its_ports_are_kept() {
     // A plain machine has the Network card and port forwards, and no app windows.
     assert!(model.tabs().contains(&Network) && !model.tabs().contains(&Apps), "{:?}", model.tabs());
 }
+
+#[test]
+fn the_network_and_access_tiles_say_what_is_set() {
+    use guesthouse_app_core::network::{Forward, Mode, Protocol};
+    let scratch = Scratch::new();
+    let mut made = machines(&scratch);
+    made[0].clipboard = false;
+    let app = app_with(&scratch, made.clone());
+    let model = crate::view_model::build(&app);
+    assert_eq!(model.machines[0].network_detail, "Intel network card");
+    assert_eq!(model.machines[0].access_detail, "Nothing shared");
+    // Ubuntu's network is fixed, and it has no Sharing page.
+    assert_eq!(model.machines[1].network_detail, "virtio network card");
+    assert_eq!(model.machines[1].access_detail, "Nothing shared");
+
+    made[0].clipboard = true;
+    made[0].share = "/home/someone/Shared".into();
+    made[0].forwards = vec![Forward::new(Protocol::ALL[0], 8080, 80)];
+    made[1].share = "/ignored".into();
+    let app = app_with(&scratch, made.clone());
+    let model = crate::view_model::build(&app);
+    assert_eq!(model.machines[0].network_detail, "1 port forward");
+    assert_eq!(model.machines[0].access_detail, "Shares the clipboard and a folder");
+    assert_eq!(model.machines[1].access_detail, "Nothing shared");
+
+    made[0].network_mode = Mode::Bridged;
+    made[0].bridge = "br0".into();
+    made[0].mac = "52:54:00:12:34:56".into();
+    let model = crate::view_model::build(&app_with(&scratch, made.clone()));
+    assert_eq!(model.machines[0].network_detail, "On br0", "a bridged machine's forwards are not counted");
+    made[0].network_mode = Mode::None;
+    let model = crate::view_model::build(&app_with(&scratch, made));
+    assert_eq!(model.machines[0].network_detail, "No internet");
+}
