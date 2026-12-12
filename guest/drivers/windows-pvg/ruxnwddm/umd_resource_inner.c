@@ -597,7 +597,11 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 		return;
 	}
 	if (FAILED(hr)) {
-		if (hr != DXGI_ERROR_WAS_STILL_DRAWING)
+		// A nonblocking Map that would wait uses a different HRESULT
+		// on the inner D3D11 API and the runtime's DDI.
+		if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+			hr = DXGI_DDI_ERR_WASSTILLDRAWING;
+		else
 			umd_log("Map failed", (ULONG)hr);
 		dev->core->pfnSetErrorCb(dev->core_layer, umd_runtime_error(hr));
 		return;
@@ -612,6 +616,15 @@ static void APIENTRY unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *r = resource_of(hres);
 
+	// Our pinned DXMT (faa73e4, d3d11_context_imm.cpp) renames dynamic
+	// buffers at Map. Its Unmap acts only on staging resources and
+	// dynamic textures. Keep the CPU store barrier for mapped writes
+	// without taking both context locks on every buffer upload.
+	if (r->usage == D3D10_DDI_USAGE_DYNAMIC &&
+	    (r->type == D3D10DDIRESOURCE_BUFFER || r->type == D3D11DDIRESOURCE_BUFFEREX)) {
+		MemoryBarrier();
+		return;
+	}
 	if (r->format == DXGI_FORMAT_NV12 && r->cpu) {
 		if (r->inner && r->inner_uv) {
 			UINT pitch = nv12_pitch(r->width);
