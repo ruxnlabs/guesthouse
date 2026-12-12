@@ -216,8 +216,11 @@ static int time_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 	static const float colours[][4] = { { 1, 0, 0, 1 }, { 0, 0, 1, 1 }, { 0, 1, 0, 1 } };
 	static const UINT bgra[] = { 0xffff0000u, 0xff0000ffu, 0xff00ff00u };
 	companion_fn texels = companion_reader();
-	LARGE_INTEGER hz, before, returned, done, previous = { 0 };
-	struct { unsigned long long present, interval, wait; } samples[SAMPLES];
+	LARGE_INTEGER hz, before, returned, signalled, done, previous = { 0 };
+	struct {
+		unsigned long long present, interval, wait, signal;
+		UINT ready;
+	} samples[SAMPLES];
 	ID3D12CommandList *lists[] = { (ID3D12CommandList *)cl };
 	UINT frame, seen = 0;
 
@@ -227,6 +230,8 @@ static int time_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 	}
 	for (frame = 0; frame < WARMUP + SAMPLES + CHECK_FRAMES; frame++) {
 		UINT index, colour = frame % ARRAYSIZE(colours);
+		UINT64 completed;
+		UINT ready;
 		HRESULT hr;
 		MSG msg;
 
@@ -257,11 +262,29 @@ static int time_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 			return 1;
 		}
 		CHECK("signal", ID3D12CommandQueue_Signal(c->queue, c->fence, ++c->fence_value));
-		if (util_wait(c->fence, c->fence_value, c->event) || !QueryPerformanceCounter(&done))
+		if (!QueryPerformanceCounter(&signalled))
+			return 1;
+		// Record the same decision as util_wait with one initial fence read.
+		// The event may already be signalled when the wait starts.
+		completed = ID3D12Fence_GetCompletedValue(c->fence);
+		if (completed > c->fence_value) {
+			printf("frametimes: unexpected fence value at frame %u\n", frame);
+			return 1;
+		}
+		ready = completed == c->fence_value;
+		if (!ready) {
+			CHECK("SetEventOnCompletion", ID3D12Fence_SetEventOnCompletion(c->fence, c->fence_value, c->event));
+			if (WaitForSingleObject(c->event, 10000) != WAIT_OBJECT_0) {
+				printf("frametimes: fence wait failed at frame %u\n", frame);
+				return 1;
+			}
+		}
+		if (!QueryPerformanceCounter(&done))
 			return 1;
 		CHECK("device", ID3D12Device_GetDeviceRemovedReason(c->dev));
 		if (ID3D12Fence_GetCompletedValue(c->fence) != c->fence_value || before.QuadPart < previous.QuadPart ||
-		    returned.QuadPart <= before.QuadPart || done.QuadPart < returned.QuadPart) {
+		    returned.QuadPart <= before.QuadPart || signalled.QuadPart < returned.QuadPart ||
+		    done.QuadPart < signalled.QuadPart) {
 			printf("frametimes: incomplete fence or invalid timestamps at frame %u\n", frame);
 			return 1;
 		}
@@ -280,6 +303,8 @@ static int time_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 			samples[i].present = more_ns(before, returned, hz);
 			samples[i].interval = more_ns(previous, returned, hz);
 			samples[i].wait = more_ns(returned, done, hz);
+			samples[i].signal = more_ns(returned, signalled, hz);
+			samples[i].ready = ready;
 		}
 		previous = returned;
 	}
@@ -288,11 +313,12 @@ static int time_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Reso
 		printf("frametimes: both buffers must rotate through readback\n");
 		return 1;
 	}
-	printf("frametimes v=1 width=%d height=%d format=%d buffers=2 sync=1 warmup=%d samples=%d\n",
+	printf("frametimes v=2 width=%d height=%d format=%d buffers=2 sync=1 warmup=%d samples=%d\n",
 	       WIDTH, HEIGHT, DXGI_FORMAT_R8G8B8A8_UNORM, WARMUP, SAMPLES);
 	for (frame = 0; frame < SAMPLES; frame++)
-		printf("frametimes sample=%u present_ns=%llu interval_ns=%llu wait_ns=%llu\n",
-		       frame + 1, samples[frame].present, samples[frame].interval, samples[frame].wait);
+		printf("frametimes sample=%u present_ns=%llu interval_ns=%llu wait_ns=%llu signal_ns=%llu ready=%u\n",
+		       frame + 1, samples[frame].present, samples[frame].interval, samples[frame].wait,
+		       samples[frame].signal, samples[frame].ready);
 	printf("frametimes PASS presents=%d companion_pixels=%d\n", WARMUP + SAMPLES + CHECK_FRAMES, CHECK_FRAMES * 2);
 	return 0;
 }
