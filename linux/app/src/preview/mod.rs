@@ -126,6 +126,13 @@ pub fn machines() -> Vec<Machine> {
 fn set_state(app: &mut App, id: &str, state: State) {
     if let Some(entry) = app.entry_mut(id) {
         entry.status = Status { state, slot: Some(1), ..Status::default() };
+        // Made-up figures, so Overview's card for them shows.
+        entry.taking = (state == State::Running).then_some(guesthouse_app_core::machine_use::Use {
+            cpu_percent: Some(37),
+            memory_bytes: Some(11 << 30),
+            read_per_second: Some(42_300_000),
+            written_per_second: Some(6_100_000),
+        });
     }
 }
 

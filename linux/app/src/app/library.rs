@@ -7,6 +7,7 @@ use super::{App, Entry, Message, Question};
 use guesthouse_app_core::ending;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{MACHINE_FILE, Machine};
+use guesthouse_app_core::machine_use;
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::screen;
 use guesthouse_app_core::setup::checks::{machine_card_warning, machine_gpu_warning};
@@ -54,8 +55,20 @@ impl App {
         for (id, status) in &report.statuses {
             self.take_status(id, status);
             let open = report.open_windows.get(id).cloned().unwrap_or_default();
+            let counted = report.counters.get(id).copied();
             if let Some(entry) = self.entry_mut(id) {
                 entry.open = open;
+                entry.taking = counted.map(|(at, now)| {
+                    let before = entry.counters.as_ref();
+                    let elapsed = before.map_or_else(Default::default, |(then, _)| at.duration_since(*then));
+                    machine_use::between(
+                        before.map(|(_, counters)| counters),
+                        &now,
+                        elapsed,
+                        entry.machine.cores,
+                    )
+                });
+                entry.counters = counted;
             }
         }
         for (id, (written, png)) in report.pictures {

@@ -69,6 +69,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         preview_age: entry.picture.as_ref().and_then(|(written, _)| age(*written)),
         activity_lines: lines,
         log_problem_count: usize::from(!status.error.is_empty()),
+        use_rows: super::taking::rows(app, entry),
         ..MachineVm::default()
     }
 }

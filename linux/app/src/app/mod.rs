@@ -28,12 +28,13 @@ use guesthouse_app_core::app_windows::open_windows::OpenProgram;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Machine, load};
+use guesthouse_app_core::machine_use::{Counters, Use};
 use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
 use guesthouse_app_core::tasks::Status;
 use guesthouse_ui::{AppModel, TabId, UiImage};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// One machine in the library, as the app knows it.
 pub struct Entry {
@@ -44,11 +45,21 @@ pub struct Entry {
     pub open: Vec<OpenProgram>,
     /// The last picture its screen left, and when it was written.
     pub picture: Option<(SystemTime, Arc<UiImage>)>,
+    /// What its QEMU had taken at the last look, and from that and the look before, what it takes now.
+    pub counters: Option<(Instant, Counters)>,
+    pub taking: Option<Use>,
 }
 
 impl Entry {
     pub fn new(machine: Machine) -> Self {
-        Self { machine, status: Status::default(), open: Vec::new(), picture: None }
+        Self {
+            machine,
+            status: Status::default(),
+            open: Vec::new(),
+            picture: None,
+            counters: None,
+            taking: None,
+        }
     }
 }
 

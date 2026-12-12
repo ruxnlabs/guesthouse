@@ -19,7 +19,7 @@ pub use hardware::HardwareDraftVm;
 pub use host::HostText;
 pub use library::{
     ConsoleVm, CredentialsVm, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
-    MachineVm, OverviewBannerVm, ResourceMonitorVm, ServiceView,
+    MachineVm, OverviewBannerVm, ResourceMonitorVm, ServiceView, UseRowVm,
 };
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};

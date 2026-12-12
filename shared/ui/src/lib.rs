@@ -30,6 +30,7 @@ pub mod new_machine_modal;
 pub mod new_machine_sections;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod overview;
+mod overview_use;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod preview_release;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -72,7 +73,7 @@ pub use model::{
     HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
     MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm,
     PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView,
-    SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
+    SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use std::sync::Arc;
