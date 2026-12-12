@@ -10,7 +10,11 @@ param(
     [string[]]$Data = @((Join-Path $env:ProgramData 'Guesthouse'), 'C:\gpupv'),
     [string]$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools',
     [string]$RunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
-    [string]$SessionKey = 'HKLM:\SOFTWARE\Guesthouse\Session'
+    [string]$SessionKey = 'HKLM:\SOFTWARE\Guesthouse\Session',
+    # What the window app keeps for each person: its log and timeline, and that it showed its welcome
+    # and moved its icon out of the overflow.
+    [string[]]$PersonFolders = @(Get-ChildItem -Path (Join-Path $env:SystemDrive 'Users\*\AppData\Local\Guesthouse') -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object FullName),
+    [string[]]$PersonKeys = @(Get-ChildItem -Path 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | ForEach-Object { "Registry::$($_.Name)\Software\Guesthouse\GuestApp" })
 )
 $principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -72,6 +76,12 @@ if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseSession' -
     'removed the session helper from sign-in'
 }
 
+# The window app's, likewise; it is stopped with the rest below.
+if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseApp' -ErrorAction SilentlyContinue)) {
+    Remove-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseApp' -Force -ErrorAction SilentlyContinue
+    'removed the window app from sign-in'
+}
+
 # Guesthouse's tasks have its names, or run something in its folders. What they run is stopped with
 # the rest below, as stopping a task could stop this.
 foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
@@ -124,6 +134,13 @@ namespace Guesthouse {
         "$folder goes when Windows restarts"
     }
 }
+foreach ($key in $PersonKeys) {
+    if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue }
+}
+foreach ($folder in $PersonFolders) {
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+}
+if ($PersonFolders) { "removed the window app's folders of $($PersonFolders.Count) people" }
 Remove-Item -LiteralPath $UninstallKey -Recurse -Force -ErrorAction SilentlyContinue
 'Guesthouse guest tools are uninstalled'
 if (-not $Quiet) { Start-Sleep -Seconds 5 }

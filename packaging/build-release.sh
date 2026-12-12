@@ -613,6 +613,34 @@ stage_guest_app() {
         "${CARGO_TARGET_DIR:-$REPO/target}/$target/release/guesthouse-guest.exe"
 }
 
+# The guest's own window and tray icon (guest/windows/tray). GPUI draws with Direct3D 11 and takes
+# its shaders compiled: fxc.exe does that only on Windows, so here vkd3d's compiler makes the same
+# objects from GPUI's own HLSL, for the same profile and entry points as GPUI's build script names.
+# Without that compiler the release has no window app, and a guest goes on without one.
+stage_guest_window_app() {
+    target=x86_64-pc-windows-gnu
+    if ! command -v vkd3d-compiler >/dev/null; then
+        say "No vkd3d-compiler (package vkd3d): this release has no window app for the guest."
+        return 0
+    fi
+    hlsl=$(cd "$REPO" && cargo metadata --locked --format-version 1 --filter-platform "$target" |
+        python3 -c 'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "gpui_renderer_d3d11"))')
+    hlsl="$(dirname "$hlsl")/src/shaders.hlsl"
+    [ -f "$hlsl" ] || die "GPUI's shaders aren't at $hlsl."
+    shaders="$OUT/gpui-shaders"
+    mkdir -p "$shaders"
+    for module in quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite; do
+        vkd3d-compiler -x hlsl -b dxbc-tpf -p vs_4_1 -e "${module}_vertex" -o "$shaders/${module}_vs.cso" "$hlsl" ||
+            die "GPUI's shader ${module}_vertex didn't compile."
+        vkd3d-compiler -x hlsl -b dxbc-tpf -p ps_4_1 -e "${module}_fragment" -o "$shaders/${module}_ps.cso" "$hlsl" ||
+            die "GPUI's shader ${module}_fragment didn't compile."
+    done
+    (cd "$REPO" && GPUI_SHADERS_DIR="$shaders" cargo build --release --locked --target "$target" -p guesthouse-guest-app) ||
+        die "The guest's window app didn't build."
+    x86_64-w64-mingw32-strip -o "$OUT/stage/guest/guesthouse-guest-app.exe" \
+        "${CARGO_TARGET_DIR:-$REPO/target}/$target/release/guesthouse-guest-app.exe"
+}
+
 # A build that isn't really one would only show up in a guest, much later.
 check_display_driver() {
     for name in $DRIVER_BUILT; do
@@ -718,6 +746,7 @@ stage_payload() {
     copy_guest_files
     stage_nvapi_shim
     stage_guest_app
+    stage_guest_window_app
     copy_display_driver
     fetch_openssh
     fetch_from_virtio_win "$SERIAL_DRIVER_FOLDER" "$SERIAL_DRIVER_FILES" "virtio-win's serial driver" \

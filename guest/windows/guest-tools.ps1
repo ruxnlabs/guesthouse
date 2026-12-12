@@ -1,7 +1,8 @@
 # Guesthouse's own part of the guest: the agent, the service that runs it, the script that hands the
 # agent over to that service, the helper Windows starts in each user's session, and the uninstaller,
 # in Program Files, where only SYSTEM and administrators can change them, with an entry in Apps &
-# features. Setup runs it from the disc, and the host sends it at every start, through the agent.
+# features. Setup runs it from the disc where the disc has no Guesthouse Tools setup to run, that
+# setup runs it from its install folder, and the host sends it at every start, through the agent.
 # The agent is Guesthouse's own program, guesthouse-guest.exe, where the host has it to send, and
 # agent.ps1 where it hasn't: the service, a copy of the same program, runs it when it is there.
 # What comes first: $files, each file's name and its bytes, and $version, the app's, which setup
@@ -44,6 +45,7 @@ $handoverTask = 'guesthouse-handover'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $sessionValue = 'GuesthouseSession'
+$windowAppValue = 'GuesthouseApp'
 # The service and the session's helper are both Guesthouse's own program, each a copy of its own.
 $guestProgram = 'guesthouse-guest.exe'
 # What ran as one account before, and the session's helper does now.
@@ -320,15 +322,39 @@ try {
         $notes += @(Stop-LegacyHelpers)
     }
 
-    New-Item -Path $uninstallKey -Force | Out-Null
-    $uninstall = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $program 'uninstall.ps1')
-    foreach ($entry in @(
+    # The window and tray icon start at each sign-in, where the host has sent one.
+    $windowApp = Join-Path $program 'guesthouse-guest-app.exe'
+    if (Test-Path -LiteralPath $windowApp) {
+        $command = '"{0}" --tray' -f $windowApp
+        if ((Get-ItemProperty -LiteralPath $runKey -Name $windowAppValue -ErrorAction SilentlyContinue).$windowAppValue -ne $command) {
+            New-ItemProperty -Path $runKey -Name $windowAppValue -Value $command -PropertyType String -Force | Out-Null
+            $notes += 'the window app starts at sign-in'
+        }
+    }
+
+    # Made once and then only written to, so what the setup put in it stays.
+    if (-not (Test-Path -LiteralPath $uninstallKey)) { New-Item -Path $uninstallKey -Force | Out-Null }
+    $setupUninstaller = Join-Path $program 'uninstall.exe'
+    if (Test-Path -LiteralPath $setupUninstaller) {
+        # Guesthouse Tools' setup installed them here: removing them is its uninstaller's, which runs
+        # uninstall.ps1 too.
+        $entries = @(
+            @('DisplayName', 'Guesthouse Tools', 'String'),
+            @('Publisher', 'RUXN LLC', 'String'),
+            @('DisplayIcon', "$setupUninstaller,0", 'String'),
+            @('UninstallString', ('"{0}" --uninstall' -f $setupUninstaller), 'String'),
+            @('QuietUninstallString', ('"{0}" --uninstall --silent' -f $setupUninstaller), 'String'))
+    } else {
+        $uninstall = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $program 'uninstall.ps1')
+        $entries = @(
             @('DisplayName', 'Guesthouse guest tools', 'String'),
-            @('DisplayVersion', "$version", 'String'),
             @('Publisher', 'Guesthouse', 'String'),
-            @('InstallLocation', $program, 'String'),
             @('UninstallString', $uninstall, 'String'),
-            @('QuietUninstallString', "$uninstall -Quiet", 'String'),
+            @('QuietUninstallString', "$uninstall -Quiet", 'String'))
+    }
+    foreach ($entry in $entries + @(
+            @('DisplayVersion', "$version", 'String'),
+            @('InstallLocation', $program, 'String'),
             @('NoModify', 1, 'DWord'),
             @('NoRepair', 1, 'DWord'))) {
         New-ItemProperty -Path $uninstallKey -Name $entry[0] -Value $entry[1] -PropertyType $entry[2] -Force | Out-Null
