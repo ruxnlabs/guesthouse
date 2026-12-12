@@ -1,6 +1,6 @@
 //! The Linux host's snapshot rules. A snapshot is kept inside the machine's qcow2 disk under a tag of
 //! ours, with files beside the disk named after the tag; the one ending `.json` says what the snapshot
-//! is called and whether Guesthouse took it by itself.
+//! is called, whether Guesthouse took it by itself, and where the disk and network card were.
 
 use serde_json::{Value, json};
 
@@ -40,10 +40,29 @@ pub fn name_taken<'a>(name: &str, names: impl IntoIterator<Item = &'a str>) -> b
     names.into_iter().any(|taken| taken == name)
 }
 
+/// Where a machine's disk and network card are. A start moves them once Windows has the driver for
+/// the new place, and the Windows on the disk then boots and finds its network only there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The disk is on NVMe rather than SATA.
+    pub nvme: bool,
+    /// The disk is on virtio rather than NVMe.
+    pub virtio_disk: bool,
+    /// The network card is virtio's rather than Intel's.
+    pub virtio_net: bool,
+}
+
 /// What is written in the file beside a snapshot: its name, whether Guesthouse took it by itself,
-/// and whether the machine's disk was on NVMe then.
-pub fn note_text(name: &str, automatic: bool, nvme: bool) -> String {
-    guesthouse_basics::json_text::compact(&json!({"name": name, "auto": automatic, "nvme": nvme}))
+/// and where the machine's disk and network card were then. Each of these is written, off or on, so
+/// a file without `virtio_disk` is one from before they were.
+pub fn note_text(name: &str, automatic: bool, place: Place) -> String {
+    guesthouse_basics::json_text::compact(&json!({
+        "name": name,
+        "auto": automatic,
+        "nvme": place.nvme,
+        "virtio_disk": place.virtio_disk,
+        "virtio_net": place.virtio_net,
+    }))
 }
 
 /// What is read from the file beside a snapshot.

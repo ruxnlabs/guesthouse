@@ -69,7 +69,7 @@ pub(crate) use nvme_move::{pending as nvme_pending, state_files as nvme_state_fi
 use remote_access::apply_remote_access;
 pub(crate) use virtio_disk::{
     pending as virtio_disk_pending, scratch_disk as virtio_scratch_disk,
-    state_files as virtio_disk_state_files,
+    state_files as virtio_disk_state_files, try_after_going_back as try_virtio_disk_after_going_back,
 };
 pub(crate) use virtio_net::state_files as virtio_net_state_files;
 use window_speed::apply_window_speed;

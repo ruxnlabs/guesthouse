@@ -12,7 +12,7 @@ use crate::settings::with_suffix;
 use crate::snapshot_state;
 pub use guesthouse_snapshot_core::linux_host::{MAX_SNAPSHOT_NAME, SNAPSHOT_TAG};
 use guesthouse_snapshot_core::linux_host::{
-    NAME_TAKEN, TAG_RANDOM_BYTES, checked_name, name_taken, note_text, read_note,
+    NAME_TAKEN, Place, TAG_RANDOM_BYTES, checked_name, name_taken, note_text, read_note,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -144,7 +144,9 @@ pub(crate) fn make_snapshot(task: &mut Task, name: &str, automatic: bool) -> Res
         copy_tree(&tpm, &snapshot_file(context, &machine, &tag, ".tpm"))?;
     }
     snapshot_state::keep(context, &machine, &snapshot_file(context, &machine, &tag, ".state"))?;
-    fs::write(snapshot_file(context, &machine, &tag, ".json"), note_text(name, automatic, machine.nvme))?;
+    let place =
+        Place { nvme: machine.nvme, virtio_disk: machine.virtio_disk, virtio_net: machine.virtio_net };
+    fs::write(snapshot_file(context, &machine, &tag, ".json"), note_text(name, automatic, place))?;
     let made = auto_snapshot::record::keeping_back_to(context, &machine, || {
         change_snapshots(context, &machine, &["-c", &tag])
     });

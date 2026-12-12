@@ -496,3 +496,51 @@ fn the_note_about_files_left_out_counts_them_and_says_one_file_for_one() {
     );
     assert_eq!(left_out_note(3), "3 files of the other PC's that this app doesn't take here were left out.");
 }
+
+/// Windows boots only from the controller its disk was readied for, so a Windows machine comes across
+/// with its disk and card where they were, its snapshots' notes say where theirs were, and the marks
+/// of a move come across as the NVMe move's do.
+#[test]
+fn a_windows_machine_comes_across_with_its_disk_and_card_where_they_were() {
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+    let machine = Machine {
+        kind: Kind::Windows,
+        nvme: true,
+        virtio_disk: true,
+        virtio_net: true,
+        cores: 2,
+        ram_gib: 4,
+        ..exportable(&here, &from)
+    };
+    machine.save_disk_place(&from).unwrap();
+    let (folder, kept) = (machine.folder(&from), machine.folder(&from).join("snapshots"));
+    let marks = ["virtio-disk-trial", "virtio-disk-refused", "virtio-net-trial", "virtio-net-refused"];
+    for mark in marks {
+        here.write(&format!("{}/{mark}", folder.display()), "why\n");
+        here.write(&format!("{}/guesthouse-0a1b2c3d.state/{mark}", kept.display()), "why\n");
+    }
+    let after = r#"{"name":"After","nvme":true,"virtio_disk":true,"virtio_net":false}"#;
+    let notes = [
+        ("guesthouse-0a1b2c3d", after),
+        ("guesthouse-0a1b2c3e", r#"{"name":"Older","nvme":true}"#),
+        ("guesthouse-0a1b2c3f", r#"{"name":"Odd","nvme":true,"virtio_disk":"yes","virtio_net":1}"#),
+    ];
+    for (tag, note) in notes {
+        here.write(&format!("{}/{tag}.json", kept.display()), note);
+    }
+    let file = here.path("windows.guesthouse");
+    exported(&from, &machine, &file).unwrap();
+    let copy = imported(&to, &file, None).unwrap().machine;
+    assert!(copy.nvme && copy.virtio_disk && copy.virtio_net, "{copy:?}");
+    let folder = copy.folder(&to);
+    let note = |tag: &str| fs::read_to_string(folder.join(format!("snapshots/{tag}.json"))).unwrap();
+    assert_eq!(note("guesthouse-0a1b2c3d"), after);
+    assert_eq!(note("guesthouse-0a1b2c3e"), r#"{"name":"Older","nvme":true}"#, "an older note stays older");
+    assert_eq!(note("guesthouse-0a1b2c3f"), r#"{"name":"Odd","nvme":true}"#);
+    for mark in marks {
+        assert_eq!(fs::read_to_string(folder.join(mark)).unwrap(), "", "{mark}");
+        let in_snapshot = folder.join(format!("snapshots/guesthouse-0a1b2c3d.state/{mark}"));
+        assert_eq!(fs::read_to_string(in_snapshot).unwrap(), "", "{mark}");
+    }
+}

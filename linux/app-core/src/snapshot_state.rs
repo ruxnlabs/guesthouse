@@ -4,7 +4,9 @@
 //! machine left showing a vendor ID whose driver package the old disk never had starts with no GPU.
 //! A throwaway's disk is its clean state, so its clean notes are the ones kept and put back.
 
-use crate::actions::{nvme_state_files, virtio_disk_state_files, virtio_net_state_files};
+use crate::actions::{
+    nvme_state_files, try_virtio_disk_after_going_back, virtio_disk_state_files, virtio_net_state_files,
+};
 use crate::context::Context;
 use crate::display;
 use crate::failure::Result;
@@ -79,34 +81,42 @@ pub fn restore(context: &Context, machine: &Machine, folder: &Path) -> Result<()
     Ok(())
 }
 
-/// Puts the disk back on the controller it was on, as a disk from before the move to NVMe has
-/// Windows' key that keeps its driver from loading, and one on NVMe would not boot. A Windows machine's
-/// network card and a disk moved to virtio go back too, as a disk from before those moves has no
-/// driver for them.
+/// Puts the disk and a Windows machine's network card back where they were when the snapshot was
+/// taken, as the note beside it says: Windows boots only from the controller its disk was readied for
+/// and has drivers only for the cards it has met. A disk from before the move to NVMe has Windows' key
+/// that keeps its driver from loading, one from before the move to virtio has no driver for it, and one
+/// from after that move boots only from virtio.
+///
+/// A note from before the app wrote where the disk and card were says only whether the disk was on
+/// NVMe. The card goes back to Intel's, which every Windows has a driver for, and the next start moves
+/// it to virtio again if it was there. A disk on virtio now stays there if the note has it on NVMe and
+/// the snapshot's notes don't have it kept off virtio, but on trial: a Windows that doesn't come up
+/// there is from before the move, and the start goes on with the disk on NVMe and moves it again.
 pub fn restore_disk_place(context: &Context, machine: &mut Machine, saved: PathBuf) -> Result<()> {
     let text = fs::read_to_string(saved).unwrap_or_default();
-    let saved = serde_json::from_str::<Value>(&text).ok();
-    let mut changed = false;
-    if let Some(nvme) = saved.as_ref().and_then(|saved| saved["nvme"].as_bool())
-        && nvme != machine.nvme
-    {
+    let Ok(saved) = serde_json::from_str::<Value>(&text) else { return Ok(()) };
+    let was = (machine.nvme, machine.virtio_disk, machine.virtio_net);
+    if let Some(nvme) = saved["nvme"].as_bool() {
         machine.nvme = nvme;
-        changed = true;
     }
-    // These two are left out of the file when off.
-    if let Some(virtio_disk) = saved.as_ref().map(|saved| saved["virtio_disk"].as_bool().unwrap_or(false))
-        && virtio_disk != machine.virtio_disk
-    {
-        machine.virtio_disk = virtio_disk;
-        changed = true;
+    match saved["virtio_disk"].as_bool() {
+        Some(virtio_disk) => machine.virtio_disk = virtio_disk,
+        None => {
+            // The snapshot's own notes are back in place by now.
+            let [trial, refused] = virtio_disk_state_files(context, machine);
+            machine.virtio_disk &= saved["nvme"] == true && !refused.exists();
+            if machine.virtio_disk && !trial.exists() {
+                try_virtio_disk_after_going_back(context, machine)?;
+            }
+        }
     }
-    let card = saved.as_ref().map(|saved| saved["virtio_net"].as_bool().unwrap_or(false));
-    if machine.kind == crate::machine::Kind::Windows
-        && let Some(virtio_net) = card
-        && virtio_net != machine.virtio_net
-    {
-        machine.virtio_net = virtio_net;
-        changed = true;
+    if machine.kind == crate::machine::Kind::Windows {
+        machine.virtio_net = saved["virtio_net"].as_bool().unwrap_or(false);
     }
-    if changed { machine.save_disk_place(context) } else { Ok(()) }
+    let now = (machine.nvme, machine.virtio_disk, machine.virtio_net);
+    if now == was { Ok(()) } else { machine.save_disk_place(context) }
 }
+
+#[cfg(test)]
+#[path = "snapshot_state_tests.rs"]
+mod tests;

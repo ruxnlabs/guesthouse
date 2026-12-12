@@ -42,6 +42,9 @@ const SCRATCH_BYTES: u64 = 1 << 20;
 const TRIAL_FILE: &str = "virtio-disk-trial";
 /// The machine stays on NVMe, and this says why.
 const REFUSED_FILE: &str = "virtio-disk-refused";
+/// What the trial file holds when the disk is on virtio for a Windows that may be from before the
+/// move, as going back to a snapshot can leave it: see [`try_after_going_back`].
+const UNSURE: &str = "unsure";
 pub(super) const MOVING: &str = "Moving the disk to virtio";
 pub(super) const BACK_ON_NVME: &str =
     "Windows did not start from the virtio disk, so this machine is back on NVMe.";
@@ -85,6 +88,14 @@ fn due(context: &Context, machine: &Machine) -> bool {
 /// Whether this start is the machine's first on virtio since it moved there.
 pub(super) fn on_trial(context: &Context, machine: &Machine) -> bool {
     machine.virtio_disk && machine.system_drive.is_none() && trial_file(context, machine).is_file()
+}
+
+/// Puts the disk's next start on virtio on trial, for a Windows that may be from before the move. If it
+/// doesn't come up there, the disk goes back to NVMe as any trial's does, but nothing keeps it there:
+/// that Windows is one from before the move, and the start moves it again.
+pub(crate) fn try_after_going_back(context: &Context, machine: &Machine) -> Result<()> {
+    fs::write(trial_file(context, machine), UNSURE)?;
+    Ok(())
 }
 
 /// What of the move a start will find to do, if anything, for a snapshot to be made first.
@@ -168,12 +179,16 @@ pub(super) fn passed(task: &Task) {
 }
 
 /// Windows didn't come up on its first start on virtio, for `why`. The machine goes back to NVMe and
-/// stays there.
+/// stays there, unless the trial was of a Windows that may be from before the move.
 pub(super) fn give_up(task: &mut Task, why: &str) -> Result<()> {
+    let trial = trial_file(task.context, &task.machine);
+    let unsure = fs::read_to_string(&trial).is_ok_and(|held| held == UNSURE);
     task.machine.virtio_disk = false;
     task.machine.save_disk_place(task.context)?;
-    let _ = fs::remove_file(trial_file(task.context, &task.machine));
-    fs::write(refused_file(task.context, &task.machine), format!("{why}\n"))?;
+    let _ = fs::remove_file(trial);
+    if !unsure {
+        fs::write(refused_file(task.context, &task.machine), format!("{why}\n"))?;
+    }
     write_log(
         task.context,
         &format!("virtio disk: back on NVMe, as Windows did not start from virtio: {why}"),
