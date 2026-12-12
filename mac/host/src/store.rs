@@ -552,7 +552,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
                     folder,
                     settings.graphics_device.as_deref(),
                     settings.guest_graphics.as_deref(),
-                    settings.installer.is_some(),
+                    settings.default_graphics_device.as_deref(),
                 ),
                 _ => false,
             },

@@ -7,9 +7,12 @@
 //! guest whose kernel module does not know it has no desktop there, only the firmware's
 //! framebuffer. So a machine moves to it only once its guest is known to have a module that does:
 //! the driver version the guest last reported (`driver_version`: at the end of its install and
-//! after each driver request) is `KOSM_SINCE` or newer. Until then, and for a machine that never
-//! reported, it keeps Apple's device, where every module works. A machine that is being installed
-//! keeps it too, since an installer has no module at all.
+//! after each driver request) is `KOSM_SINCE` or newer. A machine whose guest reported an older one
+//! keeps Apple's device, where every module works. One that never reported, as while it is being
+//! installed, has the device its install chose (`default_graphics_device`): an install of the app's
+//! chooses Kosmodrom's, whose option ROM gives the installer its firmware framebuffer, so Apple's
+//! device and its guard of one macOS build are needed by no new machine. Without that word it keeps
+//! Apple's device, as a machine made before it did.
 //!
 //! Two words of the person's come first. `"graphics_device": "pvg"` or `"kosm"` in the machine's
 //! `machine.json` says the device and is never changed here. And a machine whose programs were sent
@@ -46,8 +49,9 @@ pub struct Facts<'a> {
     pub setting: Option<&'a str>,
     /// `machine.json`'s `guest_graphics`, if it says one.
     pub guest_graphics: Option<&'a str>,
-    /// The machine has an installer disc in it.
-    pub installing: bool,
+    /// `machine.json`'s `default_graphics_device`: what its install chose, for while its guest has
+    /// reported nothing.
+    pub default: Option<&'a str>,
     /// The driver version the guest last reported.
     pub reported: Option<&'a str>,
 }
@@ -57,9 +61,11 @@ pub fn wanted(facts: &Facts) -> bool {
     match facts.setting {
         Some(setting) => setting == KOSM,
         None => {
-            !facts.installing
-                && facts.guest_graphics != Some(PVG)
-                && facts.reported.is_some_and(|reported| !newer(KOSM_SINCE, reported))
+            facts.guest_graphics != Some(PVG)
+                && match facts.reported {
+                    Some(reported) => !newer(KOSM_SINCE, reported),
+                    None => facts.default == Some(KOSM),
+                }
         }
     }
 }
@@ -69,10 +75,10 @@ pub fn wanted_in(
     folder: &Path,
     setting: Option<&str>,
     guest_graphics: Option<&str>,
-    installing: bool,
+    default: Option<&str>,
 ) -> bool {
     let reported = driver_version::reported_version(folder);
-    wanted(&Facts { setting, guest_graphics, installing, reported: reported.as_deref() })
+    wanted(&Facts { setting, guest_graphics, default, reported: reported.as_deref() })
 }
 
 /// Why this start cannot make the device with Kosmodrom alone, if it cannot: QEMU's `pvg-fwd` has
@@ -96,7 +102,7 @@ mod tests {
     use super::*;
 
     fn facts<'a>(setting: Option<&'a str>, reported: Option<&'a str>) -> Facts<'a> {
-        Facts { setting, guest_graphics: Some(KOSM), installing: false, reported }
+        Facts { setting, guest_graphics: Some(KOSM), default: None, reported }
     }
 
     #[test]
@@ -115,9 +121,21 @@ mod tests {
     }
 
     #[test]
-    fn an_install_and_programs_sent_through_the_device_keep_apples_device() {
+    fn an_install_of_the_apps_has_the_device_until_its_guest_reports() {
+        let installed = Facts { default: Some(KOSM), ..facts(None, None) };
+        assert!(wanted(&installed), "while installing, and until the guest reports");
+        assert!(wanted(&Facts { reported: Some(KOSM_SINCE), ..installed }));
+        assert!(
+            !wanted(&Facts { reported: Some("0.1.15"), ..installed }),
+            "an older module keeps Apple's device"
+        );
+        assert!(!wanted(&Facts { guest_graphics: Some(PVG), ..installed }));
+        assert!(!wanted(&Facts { setting: Some(PVG), ..installed }));
+    }
+
+    #[test]
+    fn programs_sent_through_the_device_keep_apples_device() {
         let new = Some("0.2.0");
-        assert!(!wanted(&Facts { installing: true, ..facts(None, new) }));
         assert!(!wanted(&Facts { guest_graphics: Some(PVG), ..facts(None, new) }));
         assert!(wanted(&Facts { guest_graphics: None, ..facts(None, new) }));
     }
@@ -127,12 +145,13 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("gh-graphics-device-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        assert!(!wanted_in(&folder, None, Some(KOSM), false));
+        assert!(!wanted_in(&folder, None, Some(KOSM), None));
+        assert!(wanted_in(&folder, None, Some(KOSM), Some(KOSM)));
         driver_version::record_reported(&folder, "0.1.15").unwrap();
-        assert!(!wanted_in(&folder, None, Some(KOSM), false));
+        assert!(!wanted_in(&folder, None, Some(KOSM), Some(KOSM)));
         driver_version::record_reported(&folder, KOSM_SINCE).unwrap();
-        assert!(wanted_in(&folder, None, Some(KOSM), false));
-        assert!(!wanted_in(&folder, Some(PVG), Some(KOSM), false));
+        assert!(wanted_in(&folder, None, Some(KOSM), None));
+        assert!(!wanted_in(&folder, Some(PVG), Some(KOSM), None));
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -148,6 +167,11 @@ mod tests {
             ("pvg", "linux", r#", "graphics_device": "pvg""#),
             ("none", "linux", ""),
             ("installing", "linux", r#", "installer": "installer.iso""#),
+            (
+                "installing-new",
+                "linux",
+                r#", "installer": "installer.iso", "default_graphics_device": "kosm""#,
+            ),
             ("qemu", "linux", r#", "graphics_device": "kosm", "graphics": "qemu""#),
             ("win", "windows", r#", "graphics_device": "kosm""#),
             ("plain-win", "windows", ""),
@@ -160,7 +184,7 @@ mod tests {
             );
             std::fs::create_dir_all(machines.join(id)).unwrap();
             std::fs::write(machines.join(id).join(MACHINE_FILE), text).unwrap();
-            if id != "bundled-win" {
+            if id != "bundled-win" && id != "installing" && id != "installing-new" {
                 driver_version::record_reported(&machines.join(id), KOSM_SINCE).unwrap();
             }
         }
@@ -169,7 +193,8 @@ mod tests {
         assert_eq!(got("kosm"), (Some("kosm".into()), true));
         assert_eq!(got("pvg"), (Some("pvg".into()), false));
         assert_eq!(got("none"), (None, true));
-        assert_eq!(got("installing"), (None, false));
+        assert_eq!(got("installing"), (None, false), "made before installs chose the device");
+        assert_eq!(got("installing-new"), (None, true));
         assert_eq!(got("qemu"), (Some("kosm".into()), false));
         assert_eq!(got("win"), (Some("kosm".into()), true));
         assert_eq!(got("plain-win"), (None, false));

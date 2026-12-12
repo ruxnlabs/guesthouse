@@ -485,6 +485,7 @@ impl RealSteps<'_> {
                 "GPUPV_SETUP"
             }
             Guest::Ubuntu => {
+                set_keys(&folder, &[("default_graphics_device", Some(crate::guest_graphics::KOSM))])?;
                 self.ubuntu_answers(&answers, &account, &secret)?;
                 // Its kernel from the installer the fetch named; a machine whose file names
                 // none starts as its file says.
@@ -494,6 +495,9 @@ impl RealSteps<'_> {
                 "CIDATA"
             }
             Guest::Debian | Guest::Fedora => {
+                // Kosmodrom's device from the installer on (`graphics_device`): its option ROM is
+                // the installer's screen, and the driver package's module knows the device.
+                set_keys(&folder, &[("default_graphics_device", Some(crate::guest_graphics::KOSM))])?;
                 self.cloud_answers(&answers, &account, &secret)?;
                 "CIDATA"
             }
@@ -724,8 +728,10 @@ impl RealSteps<'_> {
                 }
             }
             Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
-                set_keys(&folder, &[("stick", None)])?;
                 let with_driver = info.status_of(Step::InstallDriver) == StepStatus::Done;
+                // Without the driver no module knows Kosmodrom's device: Apple's, as before.
+                let default = with_driver.then_some(crate::guest_graphics::KOSM);
+                set_keys(&folder, &[("stick", None), ("default_graphics_device", default)])?;
                 self.linux_first_start(with_driver, progress)
             }
         }
