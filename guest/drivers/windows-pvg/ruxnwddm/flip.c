@@ -44,6 +44,15 @@ enum { ADDRESS_MODE_CHANGE = 1, ADDRESS_FROM_CONTEXT = 2 };
 // colour no desktop has, so a picture from it could never pass for ours.
 #define EFB_MARKER		0x00ff00ffU	// magenta, as B, G, R, A bytes
 
+// A tick-rounded reading can add most of a clock tick to the relative
+// wait for an absolute deadline. Match the timestamp in kosm_display_dpc.
+static LONGLONG vsync_now_100ns(RUXNWDDM_ADAPTER *a)
+{
+	ULONG64 qpc;
+
+	return (LONGLONG)(a->kosm_only ? KeQueryInterruptTimePrecise(&qpc) : KeQueryInterruptTime());
+}
+
 static LONGLONG vsync_period_100ns(RUXNWDDM_ADAPTER *a)
 {
 	LONG hz = InterlockedCompareExchange(&a->active_refresh_hz, 0, 0);
@@ -143,7 +152,7 @@ static EXT_CALLBACK vsync_high_res;
 // more than two periods late (or shifted across a rate change) moves the schedule on.
 static void vsync_arm(RUXNWDDM_ADAPTER *a)
 {
-	LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+	LONGLONG now = vsync_now_100ns(a);
 	LONGLONG period = vsync_period_100ns(a);
 	LONGLONG catch_up = min(VSYNC_CATCH_UP_100NS, period / 4);
 	LONGLONG wait;
@@ -545,7 +554,7 @@ NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a)
 	a->flip.vsyncs_resynced = 0;
 	a->flip.high_res_timer = ExAllocateTimer(vsync_high_res, a, EX_TIMER_HIGH_RESOLUTION);
 	if (a->flip.high_res_timer) {
-		a->flip.next_due = (LONGLONG)KeQueryInterruptTime();
+		a->flip.next_due = vsync_now_100ns(a);
 		vsync_arm(a);
 	} else {
 		KeInitializeDpc(&a->flip.dpc, vsync_dpc, a);
@@ -757,7 +766,7 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 
 NTSTATUS ruxnwddm_get_scan_line(RUXNWDDM_ADAPTER *a, DXGKARG_GETSCANLINE *args)
 {
-	LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+	LONGLONG now = vsync_now_100ns(a);
 	LONGLONG period = vsync_period_100ns(a);
 	LONGLONG due = a->flip.next_due;
 	LONGLONG elapsed, active;
