@@ -529,6 +529,136 @@ int test_tile_texture(struct ctx *c, BOOL columns)
 	return 0;
 }
 
+struct remap_test {
+	ID3D12Heap *heap;
+	ID3D12Resource *image, *src, *rb;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *cl;
+};
+
+// Use the very same heap tile before and after the NULL mapping. There
+// are no aliases or intervening writes. Keep the texture in COMMON at
+// each mapping change and fence each phase before starting the next.
+static int remap_run(struct ctx *c, struct remap_test *t)
+{
+	enum { SIDE = 128, W = SIDE * 3, H = SIDE * 2, TARGET = 4, PHASES = 3,
+	       GUARD = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT / sizeof(UINT),
+	       STRIDE = W * H + 2 * GUARD, CHECKED = PHASES * STRIDE };
+	D3D12_FEATURE_DATA_D3D12_OPTIONS options = { 0 };
+	D3D12_RESOURCE_DESC rd = { 0 };
+	D3D12_HEAP_DESC hd = { 0 };
+	D3D12_TILE_SHAPE shape = { 0 };
+	D3D12_TEXTURE_COPY_LOCATION tex = { 0 }, linear = { 0 };
+	UINT total = 0, *map, i, phase, wrong = 0;
+
+	CHECK("tileremap options", ID3D12Device_CheckFeatureSupport(c->dev, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
+	if (options.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2) {
+		printf("tileremap: NULL reads require tier 2, got %u\n", (UINT)options.TiledResourcesTier);
+		return 1;
+	}
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rd.Width = W;
+	rd.Height = H;
+	rd.DepthOrArraySize = rd.MipLevels = 1;
+	rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rd.SampleDesc.Count = 1;
+	rd.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+	CHECK("tileremap texture", ID3D12Device_CreateReservedResource(c->dev, &rd, D3D12_RESOURCE_STATE_COMMON,
+								      NULL, &IID_ID3D12Resource, (void **)&t->image));
+	ID3D12Device_GetResourceTiling(c->dev, t->image, &total, NULL, &shape, NULL, 0, NULL);
+	if (total != 6 || shape.WidthInTexels != SIDE || shape.HeightInTexels != SIDE || shape.DepthInTexels != 1) {
+		printf("tileremap: unexpected tiling %u tiles %ux%ux%u\n", total, shape.WidthInTexels,
+		       shape.HeightInTexels, shape.DepthInTexels);
+		return 1;
+	}
+	hd.SizeInBytes = total * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+	hd.Properties = util_default_heap;
+	hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+	CHECK("tileremap heap", ID3D12Device_CreateHeap(c->dev, &hd, &IID_ID3D12Heap, (void **)&t->heap));
+	if (util_buffer(c, &util_upload_heap, W * H * sizeof(UINT), D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_GENERIC_READ, &t->src) ||
+	    util_buffer(c, &util_readback_heap, CHECKED * sizeof(UINT), D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_COPY_DEST, &t->rb) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &t->alloc, &t->cl))
+		return 1;
+	CHECK("tileremap upload", ID3D12Resource_Map(t->src, 0, NULL, (void **)&map));
+	for (i = 0; i < W * H; i++)
+		map[i] = 0xff000000u | i;
+	ID3D12Resource_Unmap(t->src, 0, NULL);
+	CHECK("tileremap guards", ID3D12Resource_Map(t->rb, 0, NULL, (void **)&map));
+	memset(map, 0xa5, CHECKED * sizeof(UINT));
+	ID3D12Resource_Unmap(t->rb, 0, NULL);
+
+	tex.pResource = t->image;
+	tex.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	linear.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){ rd.Format, W, H, 1, W * sizeof(UINT) };
+	for (phase = 0; phase < PHASES; phase++) {
+		UINT offset = phase ? TARGET : 0, count = phase ? 1 : total;
+		D3D12_TILED_RESOURCE_COORDINATE start = { offset % 3, offset / 3, 0, 0 };
+		D3D12_TILE_REGION_SIZE size = { count, FALSE, 0, 0, 0 };
+		D3D12_TILE_RANGE_FLAGS flags = phase == 1 ? D3D12_TILE_RANGE_FLAG_NULL : D3D12_TILE_RANGE_FLAG_NONE;
+
+		if (phase) {
+			CHECK("tileremap allocator", ID3D12CommandAllocator_Reset(t->alloc));
+			CHECK("tileremap list", ID3D12GraphicsCommandList_Reset(t->cl, t->alloc, NULL));
+		}
+		ID3D12CommandQueue_UpdateTileMappings(c->queue, t->image, 1, &start, &size, phase == 1 ? NULL : t->heap,
+						      1, &flags, phase == 1 ? NULL : &offset, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+		if (!phase) {
+			linear.pResource = t->src;
+			util_transition(t->cl, t->image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+			ID3D12GraphicsCommandList_CopyTextureRegion(t->cl, &tex, 0, 0, 0, &linear, NULL);
+		}
+		util_transition(t->cl, t->image, phase ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
+				D3D12_RESOURCE_STATE_COPY_SOURCE);
+		linear.pResource = t->rb;
+		linear.PlacedFootprint.Offset = (phase * STRIDE + GUARD) * sizeof(UINT);
+		ID3D12GraphicsCommandList_CopyTextureRegion(t->cl, &linear, 0, 0, 0, &tex, NULL);
+		util_transition(t->cl, t->image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+		if (util_run(c, t->cl))
+			return 1;
+		CHECK("tileremap device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	}
+	CHECK("tileremap readback", ID3D12Resource_Map(t->rb, 0, NULL, (void **)&map));
+	for (i = 0; i < CHECKED; i++) {
+		UINT p = i % STRIDE, expected = 0xa5a5a5a5u;
+
+		if (p >= GUARD && p < GUARD + W * H) {
+			p -= GUARD;
+			expected = 0xff000000u | p;
+			if (i / STRIDE == 1 && (p / W / SIDE) * 3 + p % W / SIDE == TARGET)
+				expected = 0;
+		}
+		if (map[i] != expected && !wrong++)
+			printf("tileremap: phase %u word %u got %08x expected %08x\n", i / STRIDE, i % STRIDE, map[i], expected);
+	}
+	ID3D12Resource_Unmap(t->rb, 0, NULL);
+	printf("tileremap %s format=%u width=%u height=%u tile=%u phases=%u checked_words=%u wrong=%u\n",
+	       wrong ? "FAIL" : "PASS", (UINT)rd.Format, (UINT)W, (UINT)H, (UINT)TARGET, (UINT)PHASES, (UINT)CHECKED, wrong);
+	return wrong != 0;
+}
+
+int test_tile_remap(struct ctx *c)
+{
+	struct remap_test t = { 0 };
+	int failed = remap_run(c, &t);
+
+	if (t.cl)
+		ID3D12GraphicsCommandList_Release(t.cl);
+	if (t.alloc)
+		ID3D12CommandAllocator_Release(t.alloc);
+	if (t.rb)
+		ID3D12Resource_Release(t.rb);
+	if (t.src)
+		ID3D12Resource_Release(t.src);
+	if (t.image)
+		ID3D12Resource_Release(t.image);
+	if (t.heap)
+		ID3D12Heap_Release(t.heap);
+	return failed;
+}
+
 // Both locations are pitched buffer footprints. Copy two boxes with
 // opposite pitch ratios and a dense region, then inspect every padding
 // word as well as the three destinations.

@@ -25,6 +25,7 @@ int test_resolve(struct ctx *c);
 int test_queues(struct ctx *c);
 int test_copy_tiles(struct ctx *c);
 int test_tile_texture(struct ctx *c, BOOL columns);
+int test_tile_remap(struct ctx *c);
 int test_footprints(struct ctx *c);
 int test_occlusion(struct ctx *c);
 int test_multipass(struct ctx *c);

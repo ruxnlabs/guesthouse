@@ -14,6 +14,7 @@
 //   queueoverflow explicit only: writes and reset on queue 17 and a replacement
 //   arch         explicit only: system adapter, queues and reserved buffer copies
 //   tiletexture  explicit only: boxed uploads and linear readback of reserved RGBA8 tiles
+//   tileremap    explicit only: detach and restore a reserved RGBA8 tile on the system adapter or WARP
 //   copyregions  explicit only: tile columns and pitched copies between two buffers
 //   footprints   explicit only: pitched buffer copies on the system adapter or WARP
 //   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
@@ -699,7 +700,7 @@ static int run_named(struct ctx *c, const char *name)
 		return check_device(c, TRUE) || test_tile_texture(c, FALSE);
 	if (!strcmp(name, "copyregions"))
 		return check_device(c, TRUE) || test_tile_texture(c, TRUE) || test_footprints(c);
-	if (!strcmp(name, "footprints")) {
+	if (!strcmp(name, "footprints") || !strcmp(name, "tileremap")) {
 		if (!strcmp(more_mode, "warp")) {
 			IDXGIAdapter1 *adapter = util_warp_adapter();
 			DXGI_ADAPTER_DESC1 desc;
@@ -713,11 +714,11 @@ static int run_named(struct ctx *c, const char *name)
 			if (FAILED(hr) || !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
 			    luid.LowPart != desc.AdapterLuid.LowPart || luid.HighPart != desc.AdapterLuid.HighPart)
 				return 1;
-			printf("footprints adapter=warp software=1\n");
+			printf("%s adapter=warp software=1\n", name);
 		} else if (check_device(c, TRUE)) {
 			return 1;
 		}
-		return test_footprints(c);
+		return !strcmp(name, "tileremap") ? test_tile_remap(c) : test_footprints(c);
 	}
 	if (!strcmp(name, "listreuse"))
 		return test_list_reuse(c, FALSE);
@@ -793,7 +794,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.
