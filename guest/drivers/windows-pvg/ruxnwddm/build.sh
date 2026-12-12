@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Builds ruxnwddm.sys, the WDDM display miniport, and wddmtool.exe for
-# Windows on arm64 with clang and lld-link, as ruxnpvg/build.sh does: marks
+# Windows on arm64 with clang and lld-link: marks
 # the driver's sections not paged, and signs what it builds when SIGN_CERT
 # and SIGN_KEY name a certificate (PEM) and its key; otherwise the outputs
 # are left unsigned under their usual names. With STICK=1 it also gathers
@@ -33,7 +33,7 @@ version=10.0.28000.0
 
 mkdir -p "$out"
 
-# Microsoft's C dialect for arm64, as for ruxnpvg. Their headers trip a few
+# Microsoft's C dialect for arm64. Their headers trip a few
 # warnings our own code does not, and only those are silenced.
 base="--target=aarch64-pc-windows-msvc -fms-extensions -fms-compatibility
 	-fms-compatibility-version=19.40 -ffreestanding -nostdinc
@@ -270,8 +270,8 @@ if [ "${STICK:-0}" = 1 ]; then
 		wow64_stick="$out/ruxnumd32.dll"
 	fi
 	# shellcheck disable=SC2086
-	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/ruxnwddm.inf" "$src/wddm.ps1" \
-		"$src/wddm-install.cmd" "$src/wddm-check.cmd" "$src/wddm-ring.cmd" "$src/wddm-solo.cmd" "$src/wddm-full.cmd" "$src/wddm-dxdiag.cmd" "$src/wddm-umd.cmd" "$src/wddm-collect.cmd" "$src/wddm-dwm.cmd" "$src/wddm-trace.cmd" "$src/wddm-dwmrun.cmd" "$src/ruxnwddm-full.inf" \
+	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/wddm.ps1" \
+		"$src/wddm-install.cmd" "$src/wddm-check.cmd" "$src/wddm-solo.cmd" "$src/wddm-full.cmd" "$src/wddm-dxdiag.cmd" "$src/wddm-umd.cmd" "$src/wddm-collect.cmd" "$src/wddm-dwm.cmd" "$src/wddm-trace.cmd" "$src/wddm-dwmrun.cmd" "$src/ruxnwddm-full.inf" \
 		${STICK_EXTRA:-} "$out/stick/"
 	echo "built $out/ruxnwddm.sys and wddmtool.exe; for the stick: $out/stick/"
 else
