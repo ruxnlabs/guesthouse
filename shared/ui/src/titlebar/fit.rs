@@ -1,5 +1,6 @@
 //! How the titlebar fits the window's width. The tabs are never cut: first the search pill becomes
-//! an icon and the actions tighten, then the tabs take a row of their own under the titlebar.
+//! an icon, Open Screen becomes Screen and the actions tighten, then the tabs take a row of their own
+//! under the titlebar.
 //!
 //! Widths are worked out from the labels, a little wide on purpose, so a mode is left before
 //! anything in it would be clipped. Where everything fits (the Windows app's five tabs at its
@@ -19,9 +20,12 @@ pub const BUTTON_PAD_TIGHT: f32 = 8.0;
 /// A tab's side padding, as drawn and when tightened beside the actions (on their own row the
 /// tabs keep theirs).
 pub const TAB_PAD: f32 = 10.0;
-pub const TAB_PAD_TIGHT: f32 = 7.0;
+pub const TAB_PAD_TIGHT: f32 = 6.0;
 /// The ··· button and the search icon are squares of this side.
 pub const SQUARE: f32 = 28.0;
+/// What the screen's button says, and when tightened.
+pub const SCREEN: &str = "Open Screen";
+pub const SCREEN_TIGHT: &str = "Screen";
 /// Height of the tabs' own row, when they have one.
 pub const TAB_ROW_HEIGHT: f32 = 40.0;
 
@@ -73,7 +77,7 @@ fn actions_w(model: &AppModel, tight: bool) -> f32 {
     };
     let button = |label: &str| text_w(label, 12.5) + 2.0 * pad + 2.0;
     let power = if m.can_stop { button(&m.stop_label) } else { button("Start") };
-    search + power + button("Open Screen") + SQUARE + 3.0 * gap
+    search + power + button(if tight { SCREEN_TIGHT } else { SCREEN }) + SQUARE + 3.0 * gap
 }
 
 /// The window's buttons on the right, with their margins, or the distance kept from the edge.
@@ -177,6 +181,21 @@ mod tests {
             Fit { tight: true, tab_row: false }
         );
         assert!(fit(&linux_model(true), &chrome(&close, 900.0), true).tab_row);
+    }
+
+    // A desktop that says nothing of its buttons gets all three, which take more of the row.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_default_window_keeps_one_row_with_every_window_button_too() {
+        let all = ButtonLayout::default();
+        assert_eq!(all.right.len(), 3);
+        let one_row = Fit { tight: true, tab_row: false };
+        let mut model = linux_model(true);
+        assert_eq!(fit(&model, &chrome(&all, 1140.0), true), one_row, "running, Shut Down");
+        model.machines[0].stop_label = "Force Off".into();
+        assert_eq!(fit(&model, &chrome(&all, 1140.0), true), one_row);
+        model.machines[0].can_stop = false;
+        assert_eq!(fit(&model, &chrome(&all, 1140.0), true), one_row, "off, Start");
     }
 
     #[test]

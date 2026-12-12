@@ -314,7 +314,7 @@ pub fn render_titlebar(
 
         right_actions = right_actions.child(tighten(clickable_btn(
             "tb-screen",
-            "Open Screen",
+            if fit.tight { fit::SCREEN_TIGHT } else { fit::SCREEN },
             BtnKind::Primary,
             m.can_screen,
             p,
