@@ -641,6 +641,47 @@ fn a_running_guest_shows_host_advice_on_automatic_and_manual_checks() {
     assert!(!row.buttons[0].enabled);
 }
 
+#[test]
+fn virtiofs_toggle_preserves_read_only_and_allows_rollback_without_helper() {
+    use crate::actions::network::virtiofs_toggle_enabled;
+    let support = tempfile::tempdir().unwrap();
+    let share = tempfile::tempdir().unwrap();
+    write_test_machine(support.path(), "fedora", "Fedora", "linux");
+    guesthouse_core::store::set_shared_folder(
+        &support.path().join("Machines"),
+        "fedora",
+        share.path().to_str(),
+        false,
+    )
+    .unwrap();
+    let mut app = make_test_app(support.path(), Arc::new(MockShell::new()));
+    let enabled = |app: &App| virtiofs_toggle_enabled(app, app.current().unwrap());
+    use std::os::unix::fs::PermissionsExt;
+    let qemu = support.path().join("qemu-system-aarch64");
+    let helper = support.path().join("guesthouse-fsd");
+    std::fs::write(&qemu, "").unwrap();
+    app.prefs.qemu_path_override = qemu.display().to_string();
+    assert_eq!(enabled(&app), None);
+    std::fs::write(&helper, "").unwrap();
+    assert_eq!(enabled(&app), None);
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(enabled(&app), Some(false));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert_eq!(enabled(&app), Some(true));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleVirtioFs)));
+    assert!(app.current().unwrap().machine.shared_folder_virtiofs);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
+    std::fs::remove_file(helper).unwrap();
+    app.machines[0].state = "running".into();
+    assert_eq!(enabled(&app), Some(false));
+    app.machines[0].state = "off".into();
+    assert_eq!(enabled(&app), Some(true));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleVirtioFs)));
+    assert_eq!(enabled(&app), None);
+    assert!(!app.current().unwrap().machine.shared_folder_virtiofs);
+}
+
 mod blocking;
 mod install;
 mod rename;

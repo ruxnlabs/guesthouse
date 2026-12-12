@@ -279,6 +279,7 @@ mod tests {
             remote_port: None,
             shared_folder: None,
             shared_folder_read_only: false,
+            shared_folder_virtiofs: false,
             share_address: None,
             throwaway: false,
             delete_when_stopped: false,

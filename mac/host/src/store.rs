@@ -136,6 +136,9 @@ struct Settings {
     /// Whether the guest can only read the shared folder.
     #[serde(default)]
     shared_folder_read_only: bool,
+    /// Opt in to the experimental read-only Mac VirtIO-FS device.
+    #[serde(default)]
+    shared_folder_virtiofs: bool,
     /// Whether each start runs on disposable APFS clones without keeping changes.
     #[serde(default)]
     throwaway: bool,
@@ -209,6 +212,8 @@ pub struct Machine {
     pub shared_folder: Option<String>,
     /// Whether the shared folder is read-only to the guest.
     pub shared_folder_read_only: bool,
+    /// Whether a Linux guest uses VirtIO-FS instead of 9p.
+    pub shared_folder_virtiofs: bool,
     /// WebDAV URL inside Windows (`http://10.0.2.4/<key>/`) when sharing is set up.
     pub share_address: Option<String>,
     /// Whether each start runs on disposable clones so disk/NVRAM changes are discarded on stop.
@@ -340,6 +345,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only: settings.shared_folder_read_only,
+        shared_folder_virtiofs: settings.shared_folder_virtiofs,
         share_address,
         throwaway: settings.throwaway,
         delete_when_stopped,
@@ -402,6 +408,26 @@ pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> 
     })
 }
 
+/// Select the transport without changing the existing folder or increasing its permissions.
+pub fn set_share_virtiofs(machines: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &machine)?;
+    update_settings_json(machines, id, |settings| {
+        if enabled {
+            if settings["kind"] != crate::launch::LINUX
+                || settings["shared_folder_read_only"] != true
+                || settings["shared_folder"].as_str().is_none_or(str::is_empty)
+            {
+                return Err("Choose a shared folder on a Linux machine and turn on Read Only first.".into());
+            }
+            settings["shared_folder_virtiofs"] = true.into();
+        } else if let Some(fields) = settings.as_object_mut() {
+            fields.remove("shared_folder_virtiofs");
+        }
+        Ok(())
+    })
+}
+
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
 /// ensures `share.key` exists so the in-guest WebDAV address is known immediately.
 pub fn set_shared_folder(
@@ -422,9 +448,16 @@ pub fn set_shared_folder(
     let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
-    match clean {
-        Some(folder) => settings["shared_folder"] = folder.into(),
-        None => settings["shared_folder"] = serde_json::Value::Null,
+    if let Some(folder) = clean {
+        if settings["shared_folder_virtiofs"] == true && !read_only {
+            return Err("Turn off VirtIO-FS before allowing writes to the shared folder.".into());
+        }
+        settings["shared_folder"] = folder.into();
+    } else {
+        settings["shared_folder"] = serde_json::Value::Null;
+        if let Some(fields) = settings.as_object_mut() {
+            fields.remove("shared_folder_virtiofs");
+        }
     }
     settings["shared_folder_read_only"] = read_only.into();
     guesthouse_basics::json_file::write_json(&file, &settings)

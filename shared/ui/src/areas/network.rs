@@ -151,6 +151,13 @@ pub struct SharingVm {
     pub has_folder: bool,
     pub read_only: bool,
     pub can_edit: bool,
+    pub virtiofs: Option<VirtioFsVm>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VirtioFsVm {
+    pub on: bool,
+    pub can_toggle: bool,
 }
 
 /// The AI / MCP group (GTK `settings/mcp.rs`).
@@ -214,6 +221,7 @@ pub enum NetworkAction {
     ChooseFolder,
     ClearFolder,
     ToggleReadOnly,
+    ToggleVirtioFs,
     ToggleMcp,
     RemoteView(RemoteViewAction),
 }

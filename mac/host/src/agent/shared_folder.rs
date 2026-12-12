@@ -29,6 +29,24 @@ impl Agent {
         {
             return Err(problem);
         }
+        if machine.shared_folder_virtiofs {
+            use std::os::unix::fs::MetadataExt;
+            if launch.kind != launch::LINUX || !machine.shared_folder_read_only {
+                return Err("VirtIO-FS requires a read-only Linux share.".into());
+            }
+            let path = Path::new(folder).canonicalize().map_err(|e| e.to_string())?;
+            // SAFETY: getuid reads the calling process's real user ID without arguments.
+            let owner = unsafe { libc::getuid() };
+            if path.to_str().is_none() || path.metadata().map_err(|e| e.to_string())?.uid() != owner {
+                return Err("Choose a folder owned by your Mac account with a UTF-8 path.".into());
+            }
+            if !tools::has_virtiofs_helper(qemu) || !crate::probe::qemu_has_device(qemu, "guesthouse-fs-pci")
+            {
+                return Err("VirtIO-FS needs a compatible QEMU and guesthouse-fsd beside it. Turn off VirtIO-FS to use 9p.".into());
+            }
+            launch.shared_folder = Some(SharedFolder { path, read_only: true, way: ShareWay::VirtioFs });
+            return Ok(());
+        }
         match launch.kind.as_str() {
             launch::WINDOWS => {
                 let program = match share_program.filter(|path| !path.is_empty()) {
@@ -181,5 +199,21 @@ mod tests {
             lin_launch.shared_folder,
             Some(SharedFolder { read_only: true, way: ShareWay::Virtio9p { .. }, .. })
         ));
+
+        let fs_qemu = fake_script(&scratch.0, "qemu-fs", r#"echo 'name "guesthouse-fs-pci"'"#);
+        assert!(store::set_share_virtiofs(&machines, "win", true).is_err());
+        store::set_share_virtiofs(&machines, "lin", true).unwrap();
+        let lin = store::find(&machines, "lin").unwrap();
+        assert!(lin.shared_folder_virtiofs);
+        assert!(store::set_shared_folder(&machines, "lin", lin.shared_folder.as_deref(), false).is_err());
+        let mut launch = lin.launch.clone().unwrap();
+        assert!(agent.resolve_shared_folder("lin", &lin, &fs_qemu, None, &mut launch).is_err());
+        fake_script(&scratch.0, "guesthouse-fsd", "exit 0");
+        assert!(agent.resolve_shared_folder("lin", &lin, &yes_9p_qemu, None, &mut launch).is_err());
+        agent.resolve_shared_folder("lin", &lin, &fs_qemu, None, &mut launch).unwrap();
+        assert_eq!(launch.shared_folder.unwrap().way, ShareWay::VirtioFs);
+        store::set_shared_folder(&machines, "lin", None, false).unwrap();
+        assert!(!store::find(&machines, "lin").unwrap().shared_folder_virtiofs);
+        assert!(store::set_share_virtiofs(&machines, "lin", true).is_err());
     }
 }

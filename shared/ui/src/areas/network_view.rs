@@ -25,6 +25,7 @@ const ACCESS_NOTE: &str = "Only a port forward from this PC reaches them, whatev
                            to the guest port each one says.";
 const TOKEN_NOTE: &str = "This machine was installed before each machine had its own token. Choose the token file \
                           it was installed with.";
+const VIRTIOFS_NOTE: &str = "The Linux guest needs the updated guesthouse-share.service.";
 const MCP_NOTE: &str = "Off by default. When turned on, local AI tools using ruxn-mcp can see this machine, take \
                         screenshots, and send keyboard and mouse input while it runs.";
 const FIELD_WIDTH: f32 = 220.0;
@@ -349,10 +350,39 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
     card = card.child(setting_row("Shared Folder", &sharing.folder, buttons.into_any_element(), cx.p));
     card = card.child(note(&format!("The guest sees it {}.", sharing.folder_place), cx));
     if sharing.has_folder {
-        let toggle =
-            switch("network-read-only", sharing.read_only, edit, act(NetworkAction::ToggleReadOnly), cx);
-        let line = "The guest can open the folder's files and not change them";
+        let virtiofs_on = sharing.virtiofs.as_ref().is_some_and(|virtiofs| virtiofs.on);
+        let toggle = switch(
+            "network-read-only",
+            sharing.read_only,
+            edit && !virtiofs_on,
+            act(NetworkAction::ToggleReadOnly),
+            cx,
+        );
+        let line = if virtiofs_on {
+            "VirtIO-FS requires a read-only share"
+        } else {
+            "The guest can open the folder's files and not change them"
+        };
         card = card.child(setting_row("Read Only", line, toggle, cx.p));
+    }
+    if let Some(virtiofs) = &sharing.virtiofs {
+        let toggle = switch(
+            "network-virtiofs",
+            virtiofs.on,
+            virtiofs.can_toggle,
+            act(NetworkAction::ToggleVirtioFs),
+            cx,
+        );
+        let line = if virtiofs.can_toggle {
+            "Applies on the next boot."
+        } else if virtiofs.on {
+            "Shut down the machine to change the shared folder transport."
+        } else {
+            "Shut down the VM and turn on Read Only to enable VirtIO-FS."
+        };
+        card = card
+            .child(setting_row("VirtIO-FS (Experimental)", line, toggle, cx.p))
+            .child(note(VIRTIOFS_NOTE, cx));
     }
     card
 }

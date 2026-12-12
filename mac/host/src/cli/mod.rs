@@ -43,8 +43,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
   set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
-                             auto-snapshot, throwaway, share, share-read-only, tpm,
-                             secure-boot, remote-desktop, ssh, allow-mcp, disk-flush
+                             auto-snapshot, throwaway, share, share-read-only,
+                             share-virtiofs, tpm, secure-boot, remote-desktop,
+                             ssh, allow-mcp, disk-flush
   set MACHINE disk-flush full|fsync|none
                              default fsync. none ignores flushes and risks data loss
   forward MACHINE add|remove tcp|udp HOST GUEST
@@ -270,6 +271,7 @@ fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) {
         return;
     };
     let way = match launch.kind.as_str() {
+        launch::LINUX if machine.shared_folder_virtiofs => launch::ShareWay::VirtioFs,
         launch::LINUX => launch::ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_owned() },
         launch::WINDOWS => {
             let Some(program) = find_share_program() else { return };
@@ -280,7 +282,11 @@ fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) {
         _ => return,
     };
     launch.shared_folder = Some(launch::SharedFolder {
-        path: std::path::PathBuf::from(folder),
+        path: if way == launch::ShareWay::VirtioFs {
+            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into())
+        } else {
+            folder.into()
+        },
         read_only: machine.shared_folder_read_only,
         way,
     });

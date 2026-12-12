@@ -567,6 +567,25 @@ fn linux_shared_folder_adds_fw_cfg_and_virtio_9p_device() {
 }
 
 #[test]
+fn virtiofs_replaces_9p_only_for_read_only_linux_shares() {
+    let mut vm = Launch { kind: LINUX.into(), ..launch() };
+    vm.shared_folder = Some(SharedFolder {
+        path: PathBuf::from("/Users/alex/Shared, Files"),
+        read_only: true,
+        way: ShareWay::VirtioFs,
+    });
+    let args = qemu_args(&vm);
+    assert!(args.contains(&format!("name={SHARE_FILE},string=guesthouse-fs")));
+    assert!(args.contains(&"guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files".to_string()));
+    assert!(!args.iter().any(|a| a.contains("virtio-9p") || a == "-fsdev"));
+    vm.shared_folder.as_mut().unwrap().read_only = false;
+    assert!(!qemu_args(&vm).iter().any(|a| a.contains(VIRTIOFS_TAG)));
+    vm.shared_folder.as_mut().unwrap().read_only = true;
+    vm.kind = WINDOWS.into();
+    assert!(!qemu_args(&vm).iter().any(|a| a.contains(VIRTIOFS_TAG)));
+}
+
+#[test]
 fn extra_disks_append_nvme_drives_after_existing_devices() {
     let mut vm = launch();
     vm.extra_disks = vec![

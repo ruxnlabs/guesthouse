@@ -19,6 +19,7 @@ const DROP_KEYS: &[&str] = &[
     "disk_folder",
     "shared_folder",
     "shared_folder_read_only",
+    "shared_folder_virtiofs",
     "allow_remote_view",
     "remote_port",
     "start_with_pc",

@@ -32,6 +32,26 @@ Patch `0022` adds `file.full-fsync=on` to `-drive format=raw,...`. A flush for t
 
 The Mac host leaves the option out for the default `fsync` mode. It uses QEMU's existing `cache.no-flush=on` for `none`, which risks data loss. See the [Mac host settings](../../mac/README.md).
 
+## Experimental VirtIO-FS
+
+Run `QEMU_VIRTIOFS=enabled sh qemu/mac/build.sh` from the repository root to
+build `guesthouse-fs-pci` alongside 9p. This adds `guesthouse-fsd` beside QEMU
+and the [Linux mount service](../../mac/README.md#experimental-read-only-virtio-fs-for-linux)
+under `Resources/virtiofs/` in the helpers folder. The default build leaves out
+the device and removes these optional files from a reused helpers folder.
+
+The guest uses the Linux VirtIO-FS driver and the tag `guesthouse-fs`. QEMU
+keeps the virtqueues and sends up to four FUSE requests over private pipes.
+The read-only service runs with the Mac user's privileges, without a sandbox
+or access to guest RAM. Use a trusted guest and folder. Avoid moving the
+export root or moving subtrees out of the export while in use.
+
+Each open directory gets a snapshot of up to 8,192 entries including dot
+entries. The service supports 32 open directory streams and 2,048 live nodes,
+subject to the process file descriptor limit. A new mount resets its state.
+After a service failure, a five-second request timeout or a device reset with
+requests in flight, stop the machine and start it again to recreate the service.
+
 ## Building it
 
 ```sh
