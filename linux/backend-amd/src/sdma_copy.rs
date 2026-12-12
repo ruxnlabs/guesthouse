@@ -100,6 +100,27 @@ impl LinearCopy {
         })
     }
 
+    /// The copy for a whole tiled surface into another laid out the same way: the same size, pitch,
+    /// format and tiling, with the tile swizzle in it. Their bytes then lie alike, so the picture is
+    /// one run of bytes, moved as it is with no walk through the tiles. Windows copies the screen
+    /// this way for a program that duplicates it. `None` for any other pair, a part of a surface, or
+    /// a card whose tiles aren't known here.
+    pub fn of_same_tiles(copy: &StagingCopy, gfx: GfxVersion) -> Option<Self> {
+        let (source, target) = (&copy.source, &copy.target);
+        let layout = Layout::of(source.tiling?);
+        let alike = source.tiling == target.tiling
+            && (source.width, source.height, source.pitch) == (target.width, target.height, target.pitch)
+            && (source.format, source.colour) == (target.format, target.colour);
+        let whole = (copy.left, copy.top, copy.target_left, copy.target_top) == (0, 0, 0, 0)
+            && u32::try_from(copy.right) == Ok(source.width)
+            && u32::try_from(copy.bottom) == Ok(source.height);
+        if !alike || !whole {
+            return None;
+        }
+        let bytes = surface_bytes(source.pitch, source.height, layout.swizzle_mode, gfx)?;
+        Some(Self { source_address: copy.source_address, target_address: copy.target_address, bytes })
+    }
+
     /// The command buffer for one engine: one plain copy for each piece, padded to the engine's
     /// alignment.
     pub fn commands(&self, form: EngineForm) -> Vec<u32> {
@@ -436,6 +457,55 @@ mod tests {
         assert!(TiledCopy::of(&copy(shape(640, 400, None), shape(640, 400, None)), RDNA2).is_none());
         assert!(TiledCopy::of(&copy(shape(640, 400, Some(27)), shape(640, 400, Some(27))), RDNA2).is_none());
         assert!(TiledCopy::of(&copy(shape(640, 400, Some(0)), shape(640, 400, None)), RDNA2).is_none());
+    }
+
+    /// Windows' copy of the screen for a program that duplicates it, as the R9700's guest sent it.
+    #[test]
+    fn a_whole_surface_into_one_tiled_alike_is_one_run_of_its_bytes() {
+        let screen = SurfaceShape { pitch: 10240, ..shape(2560, 1440, Some(3)) };
+        let whole = StagingCopy { right: 2560, bottom: 1440, ..copy(screen, screen) };
+        assert_eq!(
+            LinearCopy::of_same_tiles(&whole, RDNA4),
+            Some(LinearCopy {
+                source_address: 0x1_2345_0000,
+                target_address: 0x2_0000_0000,
+                bytes: 0xf0_0000
+            })
+        );
+        assert!(TiledCopy::of(&whole, RDNA4).is_none() && CopyPlan::of(&whole).is_none());
+    }
+
+    #[test]
+    fn tiles_that_differ_or_a_part_of_a_surface_are_not_one_run() {
+        let screen = shape(640, 400, Some(3));
+        let whole = |source, target| StagingCopy { right: 640, bottom: 400, ..copy(source, target) };
+        assert!(LinearCopy::of_same_tiles(&whole(screen, screen), RDNA4).is_some());
+        for other in [
+            shape(640, 400, Some(2)),
+            shape(640, 400, None),
+            shape(640, 464, Some(3)),
+            SurfaceShape { pitch: 2816, ..screen },
+            SurfaceShape { colour: 22, ..screen },
+        ] {
+            assert_eq!(LinearCopy::of_same_tiles(&whole(screen, other), RDNA4), None, "{other:?}");
+            assert_eq!(LinearCopy::of_same_tiles(&whole(other, screen), RDNA4), None, "{other:?}");
+        }
+        assert_eq!(
+            LinearCopy::of_same_tiles(&whole(shape(640, 400, None), shape(640, 400, None)), RDNA4),
+            None
+        );
+        for part in [
+            StagingCopy { right: 320, ..whole(screen, screen) },
+            StagingCopy { top: 8, ..whole(screen, screen) },
+            StagingCopy { target_left: 8, ..whole(screen, screen) },
+        ] {
+            assert_eq!(LinearCopy::of_same_tiles(&part, RDNA4), None, "{part:?}");
+        }
+        // A 3D mode of GFX12's, whose blocks aren't known here.
+        assert_eq!(
+            LinearCopy::of_same_tiles(&whole(shape(640, 400, Some(5)), shape(640, 400, Some(5))), RDNA4),
+            None
+        );
     }
 
     #[test]
