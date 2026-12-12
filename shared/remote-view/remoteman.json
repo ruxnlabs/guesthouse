@@ -1,12 +1,12 @@
 {
-  "version": "0.1.13",
+  "version": "0.1.25",
   "base": "https://files.ruxn.com/p/remoteman/",
   "host_setup": {
-    "file": "remoteman-host-setup-0.1.13.exe",
-    "sha256": "e2e70692ab4288ac3c7fa323e33934b3b3c08782e6a4e871c13d8349fb84f6ed"
+    "file": "remoteman-host-setup-0.1.25.exe",
+    "sha256": "b09452c89009770e8a5facff3f4607175185e26ce913beb20e4713624cd0e62b"
   },
   "viewer_zip": {
-    "file": "remoteman-viewer-windows-0.1.13.zip",
-    "sha256": "facc51470ea48fc1d917ad20f4daa0d078e94fe3e5d3f0e5c7ae4babaa0b0c21"
+    "file": "remoteman-viewer-windows-0.1.25.zip",
+    "sha256": "fda27368a852cb3c0edccecf5fb9fa90936ed31f7753f9154a7b8e25b542605c"
   }
 }
