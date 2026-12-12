@@ -8,8 +8,13 @@
 //!   two dies without V-Cache: the cores of one group, the one AMD's driver ranks highest where
 //!   it ranks them (`cpufreq/amd_pstate_prefcore_ranking`), and the first otherwise.
 //!
-//! A CPU of one kind of core under one L3 has nothing to pin to. Which CPU of the set each vCPU
-//! gets, and where QEMU's own threads go, is [`crate::pin_layout`]'s to say.
+//! A CPU of one kind of core under one L3 has no set better than the rest. There a machine is pinned
+//! to all its cores but the first two, which this PC keeps for itself and for QEMU's own threads, so
+//! what the PC does and what the guest does are not on the same cores. A CPU with fewer than six
+//! cores has too few to split and nothing to pin to.
+//!
+//! Which CPU of the set each vCPU gets, and where QEMU's own threads go, is [`crate::pin_layout`]'s
+//! to say.
 
 use crate::host::{cpu_list, cpu_numbers, vcache_cpus};
 use std::collections::BTreeMap;
@@ -25,7 +30,14 @@ pub enum Group {
     Performance,
     /// The cores under one of several L3 caches of the same size.
     OneCache,
+    /// Every core but the ones this PC keeps, on a CPU whose cores are all alike.
+    AllButKept,
 }
+
+/// The cores this PC keeps on a CPU whose cores are all alike, and the fewest such a CPU has to have
+/// for a machine to be pinned to the rest.
+pub const KEPT_CORES: usize = 2;
+const FEWEST_CORES_TO_SPLIT: usize = 6;
 
 impl Group {
     /// What the cores are, to follow "On" or "The".
@@ -34,6 +46,7 @@ impl Group {
             Group::VCache => "V-Cache cores",
             Group::Performance => "performance cores",
             Group::OneCache => "cores that share one cache",
+            Group::AllButKept => "cores this PC doesn't keep for itself",
         }
     }
 }
@@ -60,6 +73,7 @@ pub fn preferred(root: &Path) -> Option<Preferred> {
     found(Group::VCache, vcache_cpus(root))
         .or_else(|| found(Group::Performance, performance_cpus(root)))
         .or_else(|| found(Group::OneCache, one_cache_cpus(root)))
+        .or_else(|| found(Group::AllButKept, all_but_kept_cpus(root)))
 }
 
 /// The CPUs to pin to, or none.
@@ -121,6 +135,20 @@ fn one_cache_cpus(root: &Path) -> Vec<u32> {
     groups.into_iter().find(|(_, rank)| *rank == best).map(|(cpus, _)| cpus).unwrap_or_default()
 }
 
+/// Every core but the first [`KEPT_CORES`], both threads of each, on a CPU with cores enough. The
+/// first are the ones kept: the kernel's own work leans on CPU 0.
+fn all_but_kept_cpus(root: &Path) -> Vec<u32> {
+    let mut there = cpu_numbers(root);
+    there.sort_unstable();
+    let cores = crate::pin_layout::cores_of(root, &there);
+    if cores.len() < FEWEST_CORES_TO_SPLIT {
+        return Vec::new();
+    }
+    let mut cpus: Vec<u32> = cores.into_iter().skip(KEPT_CORES).flatten().collect();
+    cpus.sort_unstable();
+    cpus
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,9 +191,10 @@ mod tests {
     fn a_cpu_of_two_kinds_of_core_pins_to_its_performance_cores() {
         let scratch = Scratch::new();
         let root = cpus(&scratch, "hybrid", &[(30720, "0-7", None); 8]);
-        assert_eq!(preferred(&root), None, "one L3 and no word of two kinds");
+        let group = |root: &Path| preferred(root).map(|found| found.group);
+        assert_eq!(group(&root), Some(Group::AllButKept), "one L3 and no word of two kinds");
         scratch.write("hybrid/cpu_core/cpus", "0-3\n");
-        assert_eq!(preferred(&root), None, "a CPU of performance cores alone has nothing to choose");
+        assert_eq!(group(&root), Some(Group::AllButKept), "performance cores alone are all alike");
         scratch.write("hybrid/cpu_atom/cpus", "4-7\n");
         let found = preferred(&root).unwrap();
         assert_eq!((found.group, found.cpus.as_slice()), (Group::Performance, [0, 1, 2, 3].as_slice()));
@@ -189,10 +218,27 @@ mod tests {
     }
 
     #[test]
-    fn one_cache_for_every_core_is_nothing_to_pin_to() {
+    fn one_cache_for_every_core_pins_to_all_but_the_two_this_pc_keeps() {
         let scratch = Scratch::new();
-        assert_eq!(preferred(&cpus(&scratch, "one", &[(98304, "0-7", None); 8])), None);
-        // A PC whose kernel says nothing of its caches, as some VMs.
+        // Eight cores of two threads each, numbered as AMD and Intel do: 0-7 and their second threads.
+        let root = cpus(&scratch, "one", &[(32768, "0-15", None); 16]);
+        for cpu in 0..16 {
+            let threads = format!("{},{}\n", cpu % 8, cpu % 8 + 8);
+            scratch.write(&format!("one/system/cpu/cpu{cpu}/topology/core_cpus_list"), threads);
+        }
+        let found = preferred(&root).unwrap();
+        assert_eq!(found.group, Group::AllButKept);
+        assert_eq!(found.cpus, [2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(found.said(), "On the cores this PC doesn't keep for itself, CPUs 2-7,10-15");
+    }
+
+    #[test]
+    fn a_cpu_of_few_cores_has_nothing_to_pin_to() {
+        let scratch = Scratch::new();
+        // A kernel that says nothing of threads has each CPU as a core: five are too few to split.
+        assert_eq!(preferred(&cpus(&scratch, "five", &[(16384, "0-4", None); 5])), None);
+        assert_eq!(preferred_cpus(&cpus(&scratch, "six", &[(16384, "0-5", None); 6])), [2, 3, 4, 5]);
+        // A PC whose kernel says nothing of its CPUs.
         assert_eq!(preferred(&scratch.path("nothing/system/cpu")), None);
     }
 }
