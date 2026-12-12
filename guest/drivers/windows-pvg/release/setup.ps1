@@ -84,8 +84,11 @@ function Trust-TestSigned {
     if (-not (Test-CodeSigningOnly $certificate)) {
         Fail 0x800b0109 'The package''s certificate is for more than signing code, so it is not trusted'
     }
+    # certutil with -f, not Import-Certificate: a new Windows has no Trusted Publishers store for the
+    # machine yet, and Import-Certificate is refused there (0x80070005) where certutil makes it.
     foreach ($store in 'Root', 'TrustedPublisher') {
-        Import-Certificate -FilePath $certificate -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+        $said = (certutil -f -addstore $store $certificate) -join ' '
+        if ($LASTEXITCODE -ne 0) { Fail $LASTEXITCODE "Windows would not trust the package's certificate ($store): $said" }
     }
     Say 'The package is test signed: its certificate is trusted for drivers on this machine'
     $current = (bcdedit /enum '{current}') -join "`n"
