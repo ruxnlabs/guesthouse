@@ -15,6 +15,8 @@
 //                             without drawing or writing a picture
 //   d3d11tri uploads          check dynamic buffer uploads on the system device
 //   d3d11tri nv12             read back both planes of NV12 staging arrays
+//   d3d11tri copies           check full and boxed texture array copies
+//   d3d11tri nv12copy         check both planes of staging and GPU copies
 //
 // With "quad" after the mode, the triangle's target is then sampled by a
 // second draw: a quad from a vertex buffer, with an input layout, a
@@ -441,9 +443,50 @@ done:
 	return failed;
 }
 
-// The driver's NV12 rows are aligned to 16 bytes. At each width supply
-// one tight slice and one padded slice. At width 24 even the mapped rows
-// have padding. Only the active bytes of each Y and UV row are defined.
+// Check only active bytes. Mapped row padding is unspecified. NV12 has
+// height Y rows followed by height/2 UV rows with the same byte width.
+static int check_rows(ID3D11DeviceContext *context, ID3D11Texture2D *texture, const char *label,
+		      const D3D11_SUBRESOURCE_DATA expected[2], UINT width, UINT rows)
+{
+	UINT slice, row, x;
+
+	for (slice = 0; slice < 2; slice++) {
+		D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
+		UINT pitch = expected[slice].SysMemPitch;
+		int failed = 0;
+		HRESULT hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)texture, slice, D3D11_MAP_READ, 0, &mapped);
+
+		if (FAILED(hr)) {
+			printf("d3d11tri: %s Map READ slice %u failed, 0x%08lx\n", label, slice, hr);
+			return 1;
+		}
+		printf("d3d11tri: %s width %u slice %u source pitch %u mapped pitch %u\n",
+		       label, width, slice, pitch, mapped.RowPitch);
+		if (!mapped.pData || mapped.RowPitch < width) {
+			printf("d3d11tri: %s invalid mapping, data %p\n", label, mapped.pData);
+			failed = 1;
+		}
+		for (row = 0; !failed && row < rows; row++) {
+			const BYTE *actual = (const BYTE *)mapped.pData + (SIZE_T)row * mapped.RowPitch;
+			const BYTE *want = (const BYTE *)expected[slice].pSysMem + row * pitch;
+
+			for (x = 0; x < width; x++)
+				if (actual[x] != want[x]) {
+					printf("d3d11tri: %s slice %u row %u byte %u: got %02x, expected %02x\n",
+					       label, slice, row, x, actual[x], want[x]);
+					failed = 1;
+					break;
+				}
+		}
+		ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)texture, slice);
+		if (failed)
+			return 1;
+	}
+	return 0;
+}
+
+// At each width supply one tight slice and one padded slice. At width
+// 24 even the mapped rows have padding, since the driver aligns to 16.
 static int nv12_array(ID3D11Device *device, ID3D11DeviceContext *context, UINT width)
 {
 	enum { HEIGHT = 10, ROWS = HEIGHT + HEIGHT / 2, SLICES = 2, MAX_PITCH = 48 };
@@ -453,7 +496,7 @@ static int nv12_array(ID3D11Device *device, ID3D11DeviceContext *context, UINT w
 				     D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
 	ID3D11Texture2D *texture;
 	UINT slice, row, x;
-	HRESULT hr;
+	int failed;
 
 	memset(pixels, 0xdd, sizeof(pixels));
 	for (slice = 0; slice < SLICES; slice++) {
@@ -466,46 +509,10 @@ static int nv12_array(ID3D11Device *device, ID3D11DeviceContext *context, UINT w
 			for (x = 0; x < width; x++)
 				pixels[slice][row * pitch + x] = (BYTE)(1 + 113 * slice + 19 * row + 7 * x);
 	}
-	hr = ID3D11Device_CreateTexture2D(device, &desc, initial, &texture);
-	if (FAILED(hr)) {
-		printf("d3d11tri: NV12 CreateTexture2D %ux%u array %u failed, 0x%08lx\n", width, HEIGHT, SLICES, hr);
-		return 1;
-	}
-	for (slice = 0; slice < SLICES; slice++) {
-		D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
-		UINT pitch = initial[slice].SysMemPitch;
-		int failed = 0;
-
-		hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)texture, slice, D3D11_MAP_READ, 0, &mapped);
-		if (FAILED(hr)) {
-			printf("d3d11tri: NV12 Map READ width %u slice %u failed, 0x%08lx\n", width, slice, hr);
-			break;
-		}
-		printf("d3d11tri: NV12 width %u slice %u source pitch %u mapped pitch %u\n",
-		       width, slice, pitch, mapped.RowPitch);
-		if (!mapped.pData || mapped.RowPitch < width) {
-			printf("d3d11tri: NV12 invalid mapping, data %p\n", mapped.pData);
-			failed = 1;
-		}
-		for (row = 0; !failed && row < ROWS; row++) {
-			const BYTE *actual = (const BYTE *)mapped.pData + (SIZE_T)row * mapped.RowPitch;
-			const BYTE *expected = pixels[slice] + row * pitch;
-
-			for (x = 0; x < width; x++)
-				if (actual[x] != expected[x]) {
-					printf("d3d11tri: NV12 slice %u %s row %u byte %u: got %02x, expected %02x\n",
-					       slice, row < HEIGHT ? "Y" : "UV", row < HEIGHT ? row : row - HEIGHT,
-					       x, actual[x], expected[x]);
-					failed = 1;
-					break;
-				}
-		}
-		ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)texture, slice);
-		if (failed)
-			break;
-	}
+	CHECK("NV12 CreateTexture2D", ID3D11Device_CreateTexture2D(device, &desc, initial, &texture));
+	failed = check_rows(context, texture, "NV12", initial, width, ROWS);
 	ID3D11Texture2D_Release(texture);
-	return slice != SLICES;
+	return failed;
 }
 
 static int run_nv12(ID3D11Device *device, ID3D11DeviceContext *context)
@@ -521,6 +528,107 @@ static int run_nv12(ID3D11Device *device, ID3D11DeviceContext *context)
 		failed = nv12_array(device, context, 32) || nv12_array(device, context, 24);
 	CHECK("NV12 device status", ID3D11Device_GetDeviceRemovedReason(device));
 	printf("d3d11tri: NV12 staging %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
+// Copy a two-slice array, then replace one rectangle in each slice from
+// the opposite slice of a smaller array. Every byte outside it is a guard.
+static int copy_array(ID3D11Device *device, ID3D11DeviceContext *context, DXGI_FORMAT format, UINT bpp, BOOL gpu)
+{
+	enum { WIDTH = 42, HEIGHT = 20, PW = 24, PH = 14, MAX_PITCH = WIDTH * 4 + 16 };
+	const D3D11_BOX box = { 4, 2, 0, 20, 10, 1 };
+	BOOL planar = format == DXGI_FORMAT_NV12;
+	UINT rows = planar ? HEIGHT + HEIGHT / 2 : HEIGHT;
+	BYTE pixels[2][2][MAX_PITCH * (HEIGHT + HEIGHT / 2)];
+	D3D11_SUBRESOURCE_DATA data[2][2];
+	D3D11_TEXTURE2D_DESC desc = { WIDTH, HEIGHT, 1, 2, format, { 1, 0 },
+				     D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+	ID3D11Texture2D *seed = NULL, *target = NULL, *transfer = NULL, *patch = NULL;
+	UINT image, slice, row, x;
+	int failed = 1;
+	HRESULT hr;
+
+	printf("d3d11tri: format %u via %s\n", format, gpu ? "DEFAULT" : "STAGING");
+	memset(pixels, 0xdd, sizeof(pixels));
+	for (image = 0; image < 2; image++)
+		for (slice = 0; slice < 2; slice++) {
+			UINT bytes = (image ? PW : WIDTH) * bpp;
+			UINT pitch = bytes + 8 + 8 * slice;
+			UINT height = image ? PH : HEIGHT;
+			UINT count = planar ? height + height / 2 : height;
+
+			data[image][slice] = (D3D11_SUBRESOURCE_DATA){ pixels[image][slice], pitch, pitch * count };
+			for (row = 0; row < count; row++)
+				for (x = 0; x < bytes; x++)
+					pixels[image][slice][row * pitch + x] = (BYTE)(53 * image + 113 * slice + 19 * row + 7 * x);
+		}
+	hr = ID3D11Device_CreateTexture2D(device, &desc, data[0], &seed);
+	if (FAILED(hr))
+		goto done;
+	hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &target);
+	if (FAILED(hr))
+		goto done;
+	if (gpu) {
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.CPUAccessFlags = 0;
+		hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &transfer);
+		if (FAILED(hr))
+			goto done;
+		ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)transfer, (ID3D11Resource *)seed);
+	}
+	ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)target, (ID3D11Resource *)(gpu ? transfer : seed));
+	if (check_rows(context, target, "CopyResource", data[0], WIDTH * bpp, rows))
+		goto done;
+
+	desc.Width = PW;
+	desc.Height = PH;
+	hr = ID3D11Device_CreateTexture2D(device, &desc, data[1], &patch);
+	if (FAILED(hr))
+		goto done;
+	for (slice = 0; slice < 2; slice++) {
+		UINT dx = 8 + 4 * slice, dy = 6 + 2 * slice;
+		UINT dst_pitch = data[0][slice].SysMemPitch, src_pitch = data[1][1 - slice].SysMemPitch;
+
+		ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)target, slice, dx, dy, 0,
+							 (ID3D11Resource *)patch, 1 - slice, &box);
+		for (row = 0; row < (planar ? 12u : 8u); row++) {
+			UINT src_row = row < 8 ? 2 + row : PH + 1 + (row - 8);
+			UINT dst_row = row < 8 ? dy + row : HEIGHT + dy / 2 + (row - 8);
+
+			memcpy(pixels[0][slice] + dst_row * dst_pitch + dx * bpp,
+			       pixels[1][1 - slice] + src_row * src_pitch + 4 * bpp, 16 * bpp);
+		}
+	}
+	failed = check_rows(context, target, "CopySubresourceRegion", data[0], WIDTH * bpp, rows);
+done:
+	if (FAILED(hr))
+		printf("d3d11tri: texture creation failed, 0x%08lx\n", hr);
+	if (patch)
+		ID3D11Texture2D_Release(patch);
+	if (transfer)
+		ID3D11Texture2D_Release(transfer);
+	if (target)
+		ID3D11Texture2D_Release(target);
+	if (seed)
+		ID3D11Texture2D_Release(seed);
+	return failed;
+}
+
+static int run_copies(ID3D11Device *device, ID3D11DeviceContext *context, BOOL planar)
+{
+	int failed;
+
+	if (planar) {
+		failed = copy_array(device, context, DXGI_FORMAT_NV12, 1, FALSE);
+		failed |= copy_array(device, context, DXGI_FORMAT_NV12, 1, TRUE);
+	} else {
+		failed = copy_array(device, context, DXGI_FORMAT_B8G8R8A8_UNORM, 4, TRUE);
+		failed |= copy_array(device, context, DXGI_FORMAT_R8G8B8A8_UNORM, 4, TRUE);
+		failed |= copy_array(device, context, DXGI_FORMAT_R8_UNORM, 1, TRUE);
+		failed |= copy_array(device, context, DXGI_FORMAT_R8G8_UNORM, 2, TRUE);
+	}
+	CHECK("copy device status", ID3D11Device_GetDeviceRemovedReason(device));
+	printf("d3d11tri: %s copies %s\n", planar ? "NV12" : "texture", failed ? "FAIL" : "PASS");
 	return failed;
 }
 
@@ -600,11 +708,14 @@ int main(int argc, char **argv)
 	BOOL system, quad, clearview, compute;
 	const char *out;
 
-	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads") || !strcmp(argv[1], "nv12"))) {
+	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads") || !strcmp(argv[1], "nv12") ||
+			  !strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))) {
 		int failed;
 
 		CHECK("D3D11CreateDevice", system_device(&device, &level, &context));
-		if (!strcmp(argv[1], "nv12"))
+		if (!strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))
+			failed = run_copies(device, context, !strcmp(argv[1], "nv12copy"));
+		else if (!strcmp(argv[1], "nv12"))
 			failed = run_nv12(device, context);
 		else if (!strcmp(argv[1], "uploads"))
 			failed = run_uploads(device, context);
@@ -621,7 +732,7 @@ int main(int argc, char **argv)
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
 	if ((argc != 3 && !quad && !clearview && !compute) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system"))) {
-		printf("usage: d3d11tri timestamps | uploads | nv12 | dxmt|system [quad|clearview|compute] OUT.ppm\n");
+		printf("usage: d3d11tri timestamps | uploads | nv12 | copies | nv12copy | dxmt|system [quad|clearview|compute] OUT.ppm\n");
 		return 2;
 	}
 	out = argv[argc - 1];
