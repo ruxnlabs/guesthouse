@@ -955,6 +955,8 @@ mod tests {
     /// Installing over an install: the files are replaced, and what an earlier app had and this
     /// one doesn't is deleted.
     #[test]
+    // The PC's folders (app, viewer, screen), which only the host product keeps to itself.
+    #[cfg(not(any(feature = "guest", feature = "tools")))]
     fn files_go_over_an_install() {
         let _serial = SERIAL.lock().unwrap();
         let dir = folder("files");
@@ -1002,8 +1004,8 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(r"app\guesthouse-app.exe")).unwrap(), b"new app");
         assert_eq!(std::fs::read(dir.join(r"app\a.dll")).unwrap(), b"runtime dll");
         assert!(!dir.join(r"app\old.dll").exists());
-        assert_eq!(std::fs::read(dir.join(SCREEN_HOST_SETUP)).unwrap(), b"new host setup");
-        assert_eq!(std::fs::read(dir.join(VIEWER_EXE)).unwrap(), b"new viewer");
+        assert_eq!(std::fs::read(dir.join(product::SCREEN_HOST_SETUP)).unwrap(), b"new host setup");
+        assert_eq!(std::fs::read(dir.join(product::VIEWER_EXE)).unwrap(), b"new viewer");
         assert_eq!(std::fs::read(dir.join(r"viewer\a.dll")).unwrap(), b"runtime dll");
         assert!(!dir.join(r"viewer\old.dll").exists());
         assert!(!dir.join(r"screen\remoteman-host").exists());
