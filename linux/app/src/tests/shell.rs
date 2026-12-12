@@ -135,6 +135,7 @@ fn look_only_starts_nothing_by_itself_but_a_click_still_acts() {
         open_windows: Default::default(),
         pictures: Default::default(),
         counters: Default::default(),
+        waiting: Default::default(),
         writes_at_look: app.writes,
     })));
     assert!(!app.jobs.whats().iter().any(|what| what.starts_with("resume")));

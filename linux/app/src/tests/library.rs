@@ -89,6 +89,7 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         open_windows: Default::default(),
         pictures: Default::default(),
         counters: Default::default(),
+        waiting: Default::default(),
         writes_at_look: app.writes,
     })));
     let model = crate::view_model::build(&app);
@@ -228,4 +229,20 @@ fn overview_says_what_a_running_machine_takes_and_nothing_of_one_that_is_off() {
     // What it took is not said once it has stopped.
     app.entry_mut("w11").expect("w11").status.state = State::Off;
     assert!(crate::view_model::build(&app).machines[0].use_rows.is_empty());
+}
+
+#[test]
+fn what_waits_for_a_running_machines_next_start_is_said_on_its_overview() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let banner =
+        |app: &crate::app::App| crate::view_model::build(app).machines[0].needs_restart_banner.clone();
+    assert_eq!(banner(&app), None);
+    let said = "This machine's next start brings it a newer display driver. Restart it when it suits you.";
+    let entry = app.entry_mut("w11").unwrap();
+    entry.waiting = Some(said.to_owned());
+    // A machine that is off gets it at its start: nothing to say.
+    assert_eq!(banner(&app), None);
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    assert_eq!(banner(&app).as_deref(), Some(said));
 }

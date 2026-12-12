@@ -64,6 +64,8 @@ pub struct Report {
     pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
     /// What the kernel had counted for each running machine's QEMU, and when it was read.
     pub counters: BTreeMap<String, (Instant, Counters)>,
+    /// What this PC has got since each running Windows machine's start, that its next start brings it.
+    pub waiting: BTreeMap<String, String>,
     pub writes_at_look: u64,
 }
 
@@ -106,8 +108,14 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         let qemu = found.qemu.filter(|_| found.state == State::Running)?;
         Some((id.clone(), (Instant::now(), machine_use::read(context, qemu.pid)?)))
     };
+    let waiting = |machine: &Machine| {
+        let running = statuses[&machine.id].state == State::Running;
+        let said = guesthouse_app_core::started_on::waiting(context, machine).filter(|_| running)?;
+        Some((machine.id.clone(), said))
+    };
     Report {
         counters: statuses.iter().filter_map(counted).collect(),
+        waiting: machines.iter().filter_map(waiting).collect(),
         pictures: machines.iter().filter_map(new_picture).collect(),
         open_windows,
         paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),

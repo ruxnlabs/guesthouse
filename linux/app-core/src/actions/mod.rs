@@ -289,6 +289,7 @@ pub fn start(task: &mut Task) -> Result<()> {
     auto_snapshot::before_start(task);
     boot(task)?;
     auto_snapshot::start_succeeded(task);
+    crate::started_on::note(task);
     if !task.auto.note.is_empty() {
         task.error = [task.auto.note.as_str(), &task.error].join(" ").trim().to_owned();
     }

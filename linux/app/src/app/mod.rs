@@ -48,6 +48,8 @@ pub struct Entry {
     /// What its QEMU had taken at the last look, and from that and the look before, what it takes now.
     pub counters: Option<(Instant, Counters)>,
     pub taking: Option<Use>,
+    /// What its next start brings it that this PC got while it ran, in a sentence.
+    pub waiting: Option<String>,
 }
 
 impl Entry {
@@ -59,6 +61,7 @@ impl Entry {
             picture: None,
             counters: None,
             taking: None,
+            waiting: None,
         }
     }
 }
