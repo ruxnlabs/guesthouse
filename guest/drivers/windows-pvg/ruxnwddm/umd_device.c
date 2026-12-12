@@ -254,8 +254,16 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 		// Only the WDDM 2.0 table, which the runtime asks for on this
 		// build, has the drawing way; a process that does not get it,
 		// or whose inner device cannot be made, counts.
-		if (umd_inner_wanted() && SUCCEEDED(umd_inner_create(dev)))
-			umd_log("CreateDevice drawing", 1);
+		if (umd_inner_wanted()) {
+			hr = umd_inner_create(dev);
+			if (SUCCEEDED(hr))
+				umd_log("CreateDevice drawing", 1);
+			else if (umd_log_on())
+				umd_logf("CreateDevice pid=%u counting after inner creation failed hr=%x",
+					 GetCurrentProcessId(), (ULONG)hr);
+		} else if (umd_log_on()) {
+			umd_logf("CreateDevice pid=%u counting with drawing disabled", GetCurrentProcessId());
+		}
 		fill_device_funcs_wddm2_0(args->pWDDM2_0DeviceFuncs, dev->inner != NULL);
 		break;
 	default:
