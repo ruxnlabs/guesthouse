@@ -3,8 +3,10 @@
 //! keyboard shortcuts inhibit (`zwp_keyboard_shortcuts_inhibit_manager_v1`), and custom guest cursor.
 
 use crate::frames::guest_cursor::CursorPicture;
+use crate::wayland::key_repeat::{KeyRepeat, repeats_without_keymap};
 use crate::wayland::shm_pool::{ShmBufferTag, ShmPool};
 use std::os::fd::OwnedFd;
+use std::time::Instant;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard::WlKeyboard, wl_pointer::WlPointer,
     wl_seat::WlSeat, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
@@ -101,6 +103,14 @@ impl KeyboardState {
         }
         match_evdev_fallback(evdev_code)
     }
+
+    /// Whether the keymap has this key repeat while held. Modifiers and locks don't.
+    pub fn key_repeats(&self, evdev_code: u32) -> bool {
+        match &self.keymap {
+            Some(keymap) => keymap.key_repeats(xkb::Keycode::new(evdev_code + 8)),
+            None => repeats_without_keymap(evdev_code),
+        }
+    }
 }
 
 impl Default for KeyboardState {
@@ -147,6 +157,7 @@ pub struct SeatInput {
     pub locked_pointer: Option<ZwpLockedPointerV1>,
     pub shortcuts_inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
     pub kbd: KeyboardState,
+    pub repeat: KeyRepeat,
     pub last_enter_serial: u32,
     pub last_input_serial: u32,
     pub pointer_x: f64,
@@ -173,6 +184,7 @@ impl SeatInput {
             locked_pointer: None,
             shortcuts_inhibitor: None,
             kbd: KeyboardState::new(),
+            repeat: KeyRepeat::new(),
             last_enter_serial: 0,
             last_input_serial: 0,
             pointer_x: 0.0,
@@ -186,6 +198,15 @@ impl SeatInput {
             cursor_gen: 0,
             applied_cursor: AppliedCursor::None,
             applied_enter_serial: 0,
+        }
+    }
+
+    /// A key that goes to the guest went down or up, for the repeat to follow.
+    pub fn note_key(&mut self, evdev_code: u32, down: bool) {
+        if down {
+            self.repeat.pressed(evdev_code, self.kbd.key_repeats(evdev_code), Instant::now());
+        } else {
+            self.repeat.released(evdev_code);
         }
     }
 
