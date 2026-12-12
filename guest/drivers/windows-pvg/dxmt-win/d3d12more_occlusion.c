@@ -211,7 +211,7 @@ struct multipass_readback {
 	struct multipass_record records[QUERIES];
 };
 
-static int check_multipass(const struct multipass_readback *rb)
+static int check_multipass(const struct multipass_readback *rb, BOOL real)
 {
 	// Each bit covers eight consecutive columns of the 64-pixel image.
 	static const UINT masks[CASES] = { 0x3f, 0x3f, 0x03, 0x3c, 0, 0x7f };
@@ -235,8 +235,8 @@ static int check_multipass(const struct multipass_readback *rb)
 		splits += record->split[0] != markers[0];
 		splits += record->split[1] != (i / 2 == CASES - 1 ? markers[1] : guard);
 	}
-	printf("multipass v=1 mode=raw cases=%u pixels=%u pixel_errors=%u guard_errors=%u split_errors=%u\n",
-	       (UINT)CASES, (UINT)(QUERIES * SIZE * SIZE), pixels, guards, splits);
+	printf("multipass v=1 mode=%s cases=%u pixels=%u pixel_errors=%u guard_errors=%u split_errors=%u\n",
+	       real ? "real" : "raw", (UINT)CASES, (UINT)(QUERIES * SIZE * SIZE), pixels, guards, splits);
 	for (i = 0; i < CASES; i++)
 		printf("multipass case=%u count=%llu binary=%llu\n", i + 1,
 		       (unsigned long long)rb->records[2 * i].result, (unsigned long long)rb->records[2 * i + 1].result);
@@ -248,7 +248,9 @@ static int check_multipass(const struct multipass_readback *rb)
 			    rb->records[2 * i + 1].result != (counts[j][i] != 0))
 				break;
 		if (i == CASES) {
-			// A diagnostic success identifies the behavior. Only ADD is exact.
+			// Raw classifies the device. Real must add every pass.
+			if (real && j != 0)
+				return 1;
 			printf("multipass result=%s\n", names[j]);
 			return 0;
 		}
@@ -266,7 +268,7 @@ struct multipass_scene {
 	ID3D12GraphicsCommandList *cl;
 };
 
-static int run_multipass(struct ctx *c, struct multipass_scene *s)
+static int run_multipass(struct ctx *c, struct multipass_scene *s, BOOL real)
 {
 	D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0 };
 	D3D12_QUERY_HEAP_DESC qd = { D3D12_QUERY_HEAP_TYPE_OCCLUSION, QUERIES, 0 };
@@ -347,7 +349,7 @@ static int run_multipass(struct ctx *c, struct multipass_scene *s)
 		return 1;
 	CHECK("multipass device", ID3D12Device_GetDeviceRemovedReason(c->dev));
 	CHECK("map", ID3D12Resource_Map(s->rb, 0, NULL, &p));
-	result = check_multipass(p);
+	result = check_multipass(p, real);
 	ID3D12Resource_Unmap(s->rb, 0, &empty);
 	return result;
 }
@@ -356,13 +358,15 @@ int test_multipass(struct ctx *c)
 {
 	struct multipass_scene s = { 0 };
 	char value[16];
+	DWORD n = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value));
+	BOOL real = n == 4 && !lstrcmpiA(value, "real");
 	int failed;
 
-	if (GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value)) != 3 || lstrcmpiA(value, "raw")) {
-		printf("multipass requires RUXNUMD_OCCLUSION=raw\n");
+	if (!real && (n != 3 || lstrcmpiA(value, "raw"))) {
+		printf("multipass requires RUXNUMD_OCCLUSION=raw or real\n");
 		return 1;
 	}
-	failed = run_multipass(c, &s);
+	failed = run_multipass(c, &s, real);
 	if (s.cl) ID3D12GraphicsCommandList_Release(s.cl);
 	if (s.alloc) ID3D12CommandAllocator_Release(s.alloc);
 	if (s.pso) ID3D12PipelineState_Release(s.pso);
