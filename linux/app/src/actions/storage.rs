@@ -185,6 +185,10 @@ pub fn act(app: &mut App, action: StorageAction) {
             let on = !machine.auto_snapshot_on();
             app.change_machine(&id, "auto snapshot", move |machine| machine.auto_snapshot = Some(on));
         }
+        StorageAction::KeepStartSnapshots(kept) => {
+            let kept = kept.min(guesthouse_app_core::auto_snapshot::MOST_KEPT);
+            app.change_machine(&id, "start snapshots", move |machine| machine.start_snapshots = kept);
+        }
         StorageAction::Duplicate => copies::plan_duplicate(app, &machine),
         StorageAction::ToggleCopyThrowaway | StorageAction::ToggleCopyDelete => {
             copies::toggle(app, &id, &action)

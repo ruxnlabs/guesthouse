@@ -277,6 +277,17 @@ fn snapshots_card(
         let words = ("st-auto", "Snapshot Before Risky Changes", auto.subtitle.as_str(), AUTO_NOTE);
         card = card.child(row_with_info(words, switch.into_any_element(), open, cx));
     }
+    if let Some(each) = &snaps.each_start {
+        let counts = super::storage::EACH_START_CHOICES;
+        let labels: Vec<String> =
+            counts.iter().map(|kept| if *kept == 0 { "Off".to_owned() } else { kept.to_string() }).collect();
+        let chosen = counts.iter().position(|kept| *kept == each.kept).unwrap_or(usize::MAX);
+        let chips = cx.choices("st-each-start", &labels, chosen, each.can_change, |n| {
+            act(StorageAction::KeepStartSnapshots(counts[n]))
+        });
+        let words = ("st-each", "Snapshot Before Every Start", each.subtitle.as_str(), EACH_NOTE);
+        card = card.child(row_with_info(words, chips.into_any_element(), open, cx));
+    }
     match &snaps.snapshots {
         // One line each, not a row: a row keeps room for a subtitle and a control these don't have.
         None => card = card.children(why(&Some("Reading the disk".to_owned()), cx)),
@@ -383,6 +394,10 @@ const DRIVES_HELP: &str = "Disks of this PC, whole or some of their partitions. 
                            VM starts.";
 const DISKS_HELP: &str = "Additional virtual disks kept as qcow2 files. Up to 3 extra disks (including host drives) \
                           can be attached. Snapshots and Throwaway apply to the main disk only.";
+const EACH_NOTE: &str = "As each start begins, Guesthouse takes a snapshot of its own and keeps the last few, \
+                         the number you choose. The oldest goes as a new one comes, and yours stay. If a start \
+                         fails, you can go back to the one before it. Each holds what the guest has changed \
+                         since, so the disk file is larger for them.";
 const AUTO_NOTE: &str = "Before a start that changes Windows in a way it might not come back from, Guesthouse takes \
                          a snapshot of its own. It replaces the last one, and yours stay. If that start fails, you \
                          can go back to it.";

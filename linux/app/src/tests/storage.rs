@@ -301,6 +301,25 @@ fn add_drive_lists_this_pc_s_drives_and_the_auto_snapshot_switch_saves() {
 }
 
 #[test]
+fn how_many_start_snapshots_to_keep_is_chosen_and_saved() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = crate::view_model::build(&app);
+    let each = area(&model, 0).snapshots.as_ref().unwrap().each_start.clone().unwrap();
+    assert_eq!((each.kept, each.subtitle.as_str()), (0, "Off"));
+    act(&mut app, storage(StorageAction::KeepStartSnapshots(5)));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "w11").unwrap().start_snapshots, 5);
+    let model = crate::view_model::build(&app);
+    let each = area(&model, 0).snapshots.as_ref().unwrap().each_start.clone().unwrap();
+    assert_eq!((each.kept, each.subtitle.as_str()), (5, "Keeps the last 5"));
+    // More than the most a machine keeps is brought down to it.
+    act(&mut app, storage(StorageAction::KeepStartSnapshots(900)));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "w11").unwrap().start_snapshots, 30);
+}
+
+#[test]
 fn an_info_button_opens_its_words_and_a_second_press_closes_them() {
     let scratch = Scratch::new();
     let mut app = with_disk(&scratch);
