@@ -38,7 +38,7 @@ pub const STAGES: &[Stage] = &[
         app.tab = on(CardId::Processor);
         made_up(app, "w11");
         if let Some(facts) = app.areas.devices.facts.as_mut() {
-            facts.vcache = "0-7,16-23".into();
+            facts.vcache = "On the V-Cache cores, CPUs 0-7,16-23".into();
         }
     }),
     ("devices-usb", |app| {

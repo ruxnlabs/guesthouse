@@ -100,7 +100,7 @@ pub fn shared_problems(machine: &MachineFacts, others: &[MachineFacts], facts: &
     }
     let pinned: u32 = others.iter().filter(|other| other.vcache_pin).map(|other| other.cores).sum();
     if machine.vcache_pin && pinned + machine.cores > facts.vcache_cpus {
-        found.push("The V-Cache cores are taken by the machines running.".to_owned());
+        found.push("The cores it is pinned to are taken by the machines running.".to_owned());
     }
     found
 }
@@ -197,10 +197,10 @@ pub fn judge(facts: &StartFacts) -> Vec<String> {
     if machine.vcache_pin {
         let cpus = facts.vcache_threads;
         if cpus == 0 {
-            found.push("This CPU has no V-Cache cores to pin to.".to_owned());
+            found.push("This CPU has no set of cores to pin a machine to.".to_owned());
         } else if machine.cores as usize > cpus {
             found.push(format!(
-                "The V-Cache cores run {} threads, too few for {} cores.",
+                "The cores to pin to run {} threads, too few for {} cores.",
                 cpus, machine.cores
             ));
         }

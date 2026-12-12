@@ -5,10 +5,11 @@
 //! rows shows, and again every few seconds (the GTK app read them as each refresh came).
 
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::host::{cpu_list, one_l3_mib, physical_cores, vcache_cpus};
+use guesthouse_app_core::host::{one_l3_mib, physical_cores};
 use guesthouse_app_core::library::folders_text;
 use guesthouse_app_core::limits::{cores_range, ram_field};
 use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::pin_cores::preferred;
 use guesthouse_app_core::recipe::{origin_and_outcome, read_chosen, what_it_will_run};
 use guesthouse_app_core::settings::max_vram_gib_for;
 use guesthouse_app_core::{lean, scan_exclusions};
@@ -24,7 +25,8 @@ pub struct DevicesFacts {
     pub most_ram: u32,
     /// What the RAM row says: the figure, then the reasons behind it.
     pub ram_said: String,
-    /// The V-Cache cores, as a list to read; empty on a CPU with none.
+    /// Where a pinned machine runs, as the row says it ("On the V-Cache cores, CPUs 0-7,16-23");
+    /// empty on a CPU with no set of cores better than the rest.
     pub vcache: String,
     /// The L3 every core has, in MiB, when they all have the same one.
     pub one_l3_mib: Option<u64>,
@@ -79,7 +81,6 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
     let (least_cores, most_cores) = cores_range(context, machine);
     let ram = ram_field(context, machine);
     let wanted = u64::from(machine.ram_gib);
-    let vcache = vcache_cpus(&context.cpus);
     DevicesFacts {
         machine: machine.id.clone(),
         host_cores: physical_cores(&context.cpus),
@@ -89,7 +90,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         // What it has stays, so a setting that no longer fits isn't changed behind the user's back.
         most_ram: u32::try_from(ram.upper.max(wanted)).unwrap_or(u32::MAX),
         ram_said: ram.subtitle,
-        vcache: if vcache.is_empty() { String::new() } else { cpu_list(&vcache) },
+        vcache: preferred(&context.cpus).map(|found| found.said()).unwrap_or_default(),
         one_l3_mib: one_l3_mib(&context.cpus),
         most_vram: max_vram_gib_for(context, machine),
         recipe: read_chosen(context, machine).map(|chosen| RecipeFacts {
