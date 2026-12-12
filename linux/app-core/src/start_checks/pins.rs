@@ -125,7 +125,9 @@ fn startable(scratch: &Scratch, sizes: &[u32]) -> (Context, Machine) {
 #[test]
 fn a_plain_machine_with_everything_wrong_says_so_in_this_order() {
     let scratch = Scratch::new();
-    let (context, machine) = startable(&scratch, &[32768; 16]);
+    let (context, machine) = startable(&scratch, &[32768; 4]);
+    // Four CPUs are two cores, too few for a set to pin to.
+    let machine = Machine { cores: 2, ..machine };
     let gone = |name: &str| scratch.path(name).display().to_string();
     let wrong = Machine {
         disk: gone("gone.qcow2"),
@@ -144,7 +146,7 @@ fn a_plain_machine_with_everything_wrong_says_so_in_this_order() {
             format!("{} is missing.", gone("gone.fd")),
             format!("{} is missing. Eject it in the settings to boot from the disk.", gone("gone.iso")),
             format!("{} is missing. Choose another shared folder in the settings.", gone("gone-folder")),
-            "This PC has 8 cores, so a machine can have that many at most.".to_owned(),
+            "This PC has 2 cores, so a machine can have that many at most.".to_owned(),
             "This PC can give a machine 79 GiB at most right now.".to_owned(),
             NO_VCACHE.to_owned(),
         ]
@@ -233,7 +235,9 @@ fn a_gpu_machine_says_its_card_its_token_a_second_instance_and_taken_memory_in_t
 #[test]
 fn what_runs_beside_it_is_said_last_in_this_order() {
     let scratch = Scratch::new();
-    let (context, machine) = startable(&scratch, &[32768; 16]);
+    let (context, machine) = startable(&scratch, &[32768; 4]);
+    // Four CPUs are two cores, too few for a set to pin to.
+    let machine = Machine { cores: 2, ..machine };
     let qemu = context.paths.qemu.display().to_string();
     let run = |slot| format!("unix:{}/qmp.sock,server=on", context.paths.run_folder(slot).display());
     let drive = format!("file={},format=qcow2", machine.disk);

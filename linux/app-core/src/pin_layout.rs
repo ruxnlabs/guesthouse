@@ -37,7 +37,7 @@ pub struct Layout {
 }
 
 /// The CPUs of `set` by core: each core's threads, in order, cores in the order of their first CPU.
-fn cores_of(root: &Path, set: &[u32]) -> Vec<Vec<u32>> {
+pub(crate) fn cores_of(root: &Path, set: &[u32]) -> Vec<Vec<u32>> {
     let mut cores: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for &cpu in set {
         let file = root.join(format!("cpu{cpu}/topology/core_cpus_list"));

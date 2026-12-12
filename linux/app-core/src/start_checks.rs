@@ -479,8 +479,12 @@ mod tests {
     #[test]
     fn pinning_needs_vcache_cores() {
         let scratch = Scratch::new();
-        let (context, machine) = startable(&scratch);
-        let found = start_problems(&context, &Machine { vcache_pin: true, ..machine }).unwrap();
+        let (mut context, machine) = startable(&scratch);
+        let pinned = Machine { vcache_pin: true, ..machine };
+        // Sixteen cores that are all alike: all but the two this PC keeps.
+        assert!(!says(&start_problems(&context, &pinned).unwrap(), "no set of cores"));
+        context.cpus = fake_cpus(&scratch, "few", &[32768; 4]);
+        let found = start_problems(&context, &Machine { cores: 2, ..pinned }).unwrap();
         assert!(says(&found, "no set of cores"));
     }
 

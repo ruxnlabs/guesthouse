@@ -25,7 +25,8 @@ const SOUND_NOTE: &str = "Off, the guest's sound card plays nothing, and QEMU ge
 const VRAM_NOTE: &str = "The most video memory one program in Windows can have. A program that goes past it loses \
                          its GPU device, and others carry on. 0 is no cap.";
 const PIN_NOTE: &str = "Keeps the VM on the CPU's best cores for a game: the ones beside its 3D V-Cache, its performance cores, \
-     or the cores that share one cache. The other cores are left to this PC.";
+     or the cores that share one cache. The other cores are left to this PC. Where every core is alike, \
+     this PC keeps the first two and the VM has the rest.";
 const START_NOTE: &str =
     "Starts this machine when Guesthouse starts at login. That is turned on in Preferences.";
 const WINDOWS_ACCOUNT: &str =
@@ -184,7 +185,7 @@ fn vcache_said(vcache: &str, one_l3_mib: Option<u64>) -> String {
         Some(mib) if mib >= VCACHE_L3_MIB => {
             format!("Every core has the same {mib} MiB of L3: nothing to pin to")
         }
-        _ => "Every core of this CPU is alike: nothing to pin to".to_owned(),
+        _ => "This CPU has too few cores to keep some for this PC: nothing to pin to".to_owned(),
     }
 }
 
@@ -419,7 +420,13 @@ mod tests {
             "On the performance cores, CPUs 0-15"
         );
         assert_eq!(vcache_said("", Some(96)), "Every core has the same 96 MiB of L3: nothing to pin to");
-        assert_eq!(vcache_said("", Some(32)), "Every core of this CPU is alike: nothing to pin to");
-        assert_eq!(vcache_said("", None), "Every core of this CPU is alike: nothing to pin to");
+        assert_eq!(
+            vcache_said("", Some(32)),
+            "This CPU has too few cores to keep some for this PC: nothing to pin to"
+        );
+        assert_eq!(
+            vcache_said("", None),
+            "This CPU has too few cores to keep some for this PC: nothing to pin to"
+        );
     }
 }
