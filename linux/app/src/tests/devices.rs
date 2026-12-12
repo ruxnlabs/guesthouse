@@ -11,7 +11,7 @@ use guesthouse_ui::areas::devices::{
     CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesRow, DevicesStepper, DevicesSwitch,
     NoteVm, StepperVm,
 };
-use guesthouse_ui::{TabId, UiAction};
+use guesthouse_ui::{GuestKind, MachineGlyph, MachineIcon, MachineTint, TabId, UiAction};
 
 fn area(app: &App, n: usize) -> DevicesArea {
     crate::view_model::build(app).machines[n].areas.devices.clone()
@@ -347,4 +347,30 @@ fn a_profile_writes_cores_memory_and_pinning_and_is_chosen_while_they_stay() {
     assert!(!profile_row(&app).can_edit);
     act(&mut app, devices(DevicesAction::Choose(DevicesChoice::Profile, 0)));
     assert!(app.jobs.whats().is_empty(), "nothing is saved while it runs");
+}
+
+#[test]
+fn an_icon_picked_on_its_card_is_saved_shown_in_the_sidebar_and_reset_to_the_kind_s() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let windows = MachineIcon::default_for(GuestKind::Windows);
+    let picker = area(&app, 0).icon.unwrap();
+    assert_eq!((picker.current, picker.default), (windows, windows));
+    assert_eq!(picker.reset_label, "Reset to the Windows Icon");
+    assert_eq!(crate::view_model::build(&app).machines[1].icon, MachineIcon::default_for(GuestKind::Linux));
+    // A running machine's icon changes too: it is only how the app shows it.
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    act(&mut app, devices(DevicesAction::IconGlyph(MachineGlyph::Gamepad)));
+    act(&mut app, devices(DevicesAction::IconTint(MachineTint::Mauve)));
+    run_jobs(&mut app);
+    let machine = load(&app.context, "w11").unwrap();
+    assert_eq!((machine.icon.as_deref(), machine.icon_color.as_deref()), (Some("gamepad"), Some("mauve")));
+    let gamepad = MachineIcon { glyph: MachineGlyph::Gamepad, tint: MachineTint::Mauve };
+    assert_eq!(crate::view_model::build(&app).machines[0].icon, gamepad);
+    assert_eq!(area(&app, 0).icon.unwrap().current, gamepad);
+    act(&mut app, devices(DevicesAction::ResetIcon));
+    run_jobs(&mut app);
+    let machine = load(&app.context, "w11").unwrap();
+    assert_eq!((machine.icon, machine.icon_color), (None, None));
+    assert_eq!(crate::view_model::build(&app).machines[0].icon, windows);
 }

@@ -3,6 +3,7 @@
 mod actions;
 mod hardware;
 mod host;
+mod icon;
 mod library;
 mod modals;
 mod network;
@@ -17,6 +18,7 @@ mod tests;
 pub use actions::UiAction;
 pub use hardware::HardwareDraftVm;
 pub use host::HostText;
+pub use icon::{GuestKind, MachineGlyph, MachineIcon, MachineTint, glyph_svg};
 pub use library::{
     ConsoleVm, CredentialsVm, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
     MachineVm, OverviewBannerVm, ResourceMonitorVm, ServiceView, UseRowVm,

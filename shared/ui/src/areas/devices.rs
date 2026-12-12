@@ -11,13 +11,15 @@
 
 pub use super::display::{ButtonVm, CardVm, ChoiceVm, NoteVm, SwitchVm};
 use crate::UiImage;
-use crate::model::{AppModel, UiAction};
+use crate::model::{AppModel, MachineGlyph, MachineIcon, MachineTint, UiAction};
 use std::sync::Arc;
 
 /// What the area shows for one machine, in `MachineVm::areas.devices`. Each section is an `Option`: a host that
 /// leaves it `None` (the Windows app leaves all of them) shows nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DevicesArea {
+    /// The machine's icon in the sidebar, and the picker for another.
+    pub icon: Option<IconPickerVm>,
     /// Processor and Memory: cores, RAM, V-Cache pinning.
     pub processor: Option<CardVm<DevicesRow>>,
     /// Windows' video memory cap.
@@ -38,6 +40,17 @@ pub struct DevicesArea {
     pub apps: Option<AppsVm>,
     /// The row whose longer explanation is open (`DevicesAction::Explain`), by its id.
     pub explained: Option<String>,
+}
+
+/// The Icon card: the machine's tile as the sidebar shows it, the glyphs and colours to pick from,
+/// and a way back to its kind's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconPickerVm {
+    pub current: MachineIcon,
+    /// Its kind's own icon, which Reset goes back to.
+    pub default: MachineIcon,
+    /// "Reset to Windows's Icon", naming the kind.
+    pub reset_label: String,
 }
 
 /// A row of the Devices area's cards.
@@ -153,6 +166,11 @@ pub enum DevicesStepper {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevicesAction {
     Toggle(DevicesSwitch),
+    /// The machine's icon takes this glyph, or this colour, keeping the other.
+    IconGlyph(MachineGlyph),
+    IconTint(MachineTint),
+    /// The machine's icon goes back to its kind's own.
+    ResetIcon,
     Step(DevicesStepper, i32),
     /// The chip with this index of a row of them.
     Choose(DevicesChoice, usize),

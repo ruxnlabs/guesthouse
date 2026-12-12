@@ -1,22 +1,32 @@
 //! The Devices, apps and advanced area, drawn: its cards, on the tabs `placement.rs` gives them.
 
-use super::devices::{AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, ProgramVm, StepperVm};
+use super::devices::{
+    AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, IconPickerVm, ProgramVm, StepperVm,
+};
 use super::display_view::rows::{
     Explain, RowText, buttons, card_line, choice_row, first_row, note_row, question, row, switch_row,
     titled_card,
 };
 use super::placement::CardId;
 use super::{Cards, PageCx, SharedEmit};
-use crate::components::{BtnKind, card, clickable_btn, stepper, toggle_switch};
-use crate::model::{TabId, UiAction};
+use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, stepper, toggle_switch};
+use crate::icon_tiles;
+use crate::model::{MachineGlyph, MachineIcon, MachineTint, TabId, UiAction};
 use crate::theme::Palette;
 use gpui::{
     AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
-    ParentElement, SharedString, Styled, StyledImage, div, img, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// The Icon card's tile, its glyph buttons and the glyph in them, and its colour dots.
+const ICON_PREVIEW: f32 = 48.0;
+const ICON_BUTTON: f32 = 34.0;
+const ICON_GLYPH: f32 = 18.0;
+const TINT_HOLDER: f32 = 28.0;
+const TINT_DOT: f32 = 20.0;
 
 /// App lists longer than this render inside a virtualized viewport so "Show All" stays smooth.
 const VIRTUAL_APPS_THRESHOLD: usize = 12;
@@ -63,6 +73,7 @@ fn explain_action(id: String) -> UiAction {
 /// Adds the area's cards that `placement.rs` puts on `tab`.
 pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Cards) {
     let explain = Explain { open: area.explained.as_deref(), action: &explain_action };
+    out.put(tab, CardId::Icon, || area.icon.as_ref().map(|vm| icon_card(vm, cx)));
     let plain = [
         (CardId::Processor, &area.processor),
         (CardId::VideoMemory, &area.video_memory),
@@ -83,6 +94,71 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ca
         }
         page
     });
+}
+
+/// The Icon card: the tile as the sidebar shows it, then the glyphs and the colours to pick from. A
+/// pick shows at once, in the sidebar too.
+fn icon_card(vm: &IconPickerVm, cx: &PageCx) -> Div {
+    let p = cx.p;
+    let current = vm.current;
+    let label = |text: &str| {
+        div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(text.to_owned())
+    };
+    let glyphs = div().flex().flex_wrap().gap(px(6.0)).children(MachineGlyph::ALL.into_iter().map(|glyph| {
+        let chosen = glyph == current.glyph;
+        let picture = if chosen {
+            img(icon_tiles::tile(MachineIcon { glyph, tint: current.tint })).size(px(ICON_BUTTON))
+        } else {
+            img(icon_tiles::glyph(glyph, p.subtext)).size(px(ICON_GLYPH))
+        };
+        div()
+            .id(SharedString::from(format!("icon-glyph-{}", glyph.id())))
+            .size(px(ICON_BUTTON))
+            .rounded(px(9.0))
+            .when(!chosen, |d| d.bg(p.surface0).border_1().border_color(p.border).hover(|s| s.bg(p.hover_bg)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.on(act(DevicesAction::IconGlyph(glyph))))
+            .child(picture)
+    }));
+    let tints = div().flex().flex_wrap().gap(px(6.0)).children(MachineTint::ALL.into_iter().map(|tint| {
+        let chosen = tint == current.tint;
+        div()
+            .id(SharedString::from(format!("icon-tint-{}", tint.id())))
+            .size(px(TINT_HOLDER))
+            .rounded_full()
+            .border_2()
+            .border_color(if chosen { p.text } else { gpui::rgba(0x00000000) })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.on(act(DevicesAction::IconTint(tint))))
+            .child(div().size(px(TINT_DOT)).rounded_full().bg(rgb(tint.rgb())))
+    }));
+    titled_card(cx, "Icon", "")
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(img(icon_tiles::tile(current)).size(px(ICON_PREVIEW)))
+                .child(card_line(cx, "Shown beside the machine's name in the sidebar.", false)),
+        )
+        .child(label("GLYPH"))
+        .child(glyphs)
+        .child(label("COLOUR"))
+        .child(tints)
+        .child(div().flex().child(clickable_btn(
+            "icon-reset",
+            &vm.reset_label,
+            BtnKind::Secondary,
+            current != vm.default,
+            p,
+            cx.on(act(DevicesAction::ResetIcon)),
+        )))
 }
 
 fn card_of(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {

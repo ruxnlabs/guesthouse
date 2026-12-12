@@ -1,6 +1,6 @@
 //! The service, the machine list and a machine's Overview: what every host shows.
 
-use super::{HardwareDraftVm, NetworkDraftVm, SharingVm, StorageVm};
+use super::{HardwareDraftVm, MachineIcon, NetworkDraftVm, SharingVm, StorageVm};
 use crate::areas::MachineAreas;
 use std::sync::Arc;
 
@@ -154,6 +154,8 @@ pub struct MachineVm {
     pub name: String,
     pub system_label: String,
     pub short_tag: String,
+    /// The sidebar's tile for it: its kind's own glyph and colour, or the ones picked for it.
+    pub icon: MachineIcon,
     pub is_windows: bool,
     pub status: MachineStatus,
     pub is_drive: bool,

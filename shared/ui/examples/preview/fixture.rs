@@ -13,10 +13,11 @@
 //!   console, and what the areas have so far (the Display tab's Screen Size); opens on Display.
 
 use guesthouse_ui::{
-    AppModel, BackdropMode, ConsoleVm, CredentialsVm, DialogKind, DialogVm, HardwareDraftVm, HostText,
-    MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm,
-    PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm,
-    SharingVm, SnapshotVm, StorageVm, TabId, ThemeFlavor, ToastVm, areas::display::ScreenSizeVm,
+    AppModel, BackdropMode, ConsoleVm, CredentialsVm, DialogKind, DialogVm, GuestKind, HardwareDraftVm,
+    HostText, MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, NetworkDraftVm, NewMachineVm,
+    NewSystemOption, PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm, RemoteDeviceVm,
+    ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ThemeFlavor,
+    ToastVm, areas::devices::IconPickerVm, areas::display::ScreenSizeVm,
 };
 
 const STATE: &str = "GUESTHOUSE_APP_PREVIEW";
@@ -31,7 +32,11 @@ pub fn model_from_env() -> AppModel {
         title_version: "0.17.0".to_owned(),
         sidebar_open: true,
         service: ServiceView::Ready,
-        machines: vec![windows("win11", MachineStatus::Running), linux("ubuntu"), stopped("build-box")],
+        machines: vec![
+            picked(windows("win11", MachineStatus::Running)),
+            linux("ubuntu"),
+            stopped("build-box"),
+        ],
         selected_machine: Some("win11".to_owned()),
         settings: settings(),
         ..AppModel::default()
@@ -178,7 +183,19 @@ fn windows(name: &str, status: MachineStatus) -> MachineVm {
 
 fn linux(name: &str) -> MachineVm {
     let mut m = base(name, "Ubuntu 26.04", "UB", MachineStatus::Running);
+    m.icon = MachineIcon::default_for(GuestKind::Linux);
     m.ssh_lines = vec![("SSH".to_owned(), "ssh -p 2222 guest@localhost".to_owned())];
+    m
+}
+
+/// A machine whose icon was picked in its Icon card, rather than its kind's own.
+fn picked(mut m: MachineVm) -> MachineVm {
+    m.icon = MachineIcon { glyph: MachineGlyph::Gamepad, tint: MachineTint::Mauve };
+    m.areas.devices.icon = Some(IconPickerVm {
+        current: m.icon,
+        default: MachineIcon::default_for(GuestKind::Windows),
+        reset_label: "Reset to the Windows Icon".to_owned(),
+    });
     m
 }
 

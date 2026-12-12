@@ -148,6 +148,18 @@ pub fn act(app: &mut App, action: DevicesAction) {
         | DevicesAction::Choose(..)
             if !off => {}
         DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
+        DevicesAction::IconGlyph(glyph) => {
+            let word = glyph.id().to_owned();
+            save(app, &id, "icon", move |machine| machine.icon = Some(word));
+        }
+        DevicesAction::IconTint(tint) => {
+            let word = tint.id().to_owned();
+            save(app, &id, "icon colour", move |machine| machine.icon_color = Some(word));
+        }
+        DevicesAction::ResetIcon => save(app, &id, "icon", |machine| {
+            machine.icon = None;
+            machine.icon_color = None;
+        }),
         DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
         DevicesAction::Choose(DevicesChoice::Profile, n) => choose_profile(app, &machine, n),
         DevicesAction::Explain(row) => {

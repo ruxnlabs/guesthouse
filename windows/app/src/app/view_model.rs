@@ -3,8 +3,9 @@
 use guesthouse_basics::words::memory_as_given as say_memory;
 use guesthouse_control::{Card, HyperV, Machine, NetworkMode, State, Support, System};
 use guesthouse_ui::{
-    AppModel, ConsoleVm, CredentialsVm, HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm,
-    PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, ToastVm,
+    AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
+    NetworkDraftVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm,
+    StorageVm, ToastVm,
 };
 
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm};
@@ -194,6 +195,11 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         name: m.name.clone(),
         system_label,
         short_tag,
+        icon: MachineIcon::default_for(if m.system == System::Windows {
+            GuestKind::Windows
+        } else {
+            GuestKind::Linux
+        }),
         is_windows: m.system == System::Windows,
         status,
         is_drive: m.drive.is_some(),

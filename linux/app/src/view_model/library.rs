@@ -5,7 +5,7 @@ use crate::app::{App, Entry};
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::start_checks::SECOND_INSTANCE_REFUSAL;
 use guesthouse_app_core::tasks::{State, Status, no_slot_text};
-use guesthouse_ui::{CredentialsVm, MachineStatus, MachineVm};
+use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, MachineVm};
 use std::time::SystemTime;
 
 pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
@@ -28,6 +28,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         // The hero puts the graphics beside it, so Windows' own name doesn't say GPU-PV again.
         system_label: if windows { "Windows" } else { machine.kind_name() }.to_owned(),
         short_tag: short_tag(machine),
+        icon: icon(machine),
         is_windows: windows,
         status: machine_status(machine, status),
         can_start: off && !status.busy && !blocked && !second,
@@ -120,6 +121,23 @@ fn machine_status(machine: &Machine, status: &Status) -> MachineStatus {
         State::Running => MachineStatus::Running,
         State::Stopping | State::StoppingStalled => MachineStatus::Stopping,
     }
+}
+
+/// What the machine is, for the icon it starts with: as the GTK app's card picked its icon.
+pub fn guest_kind(machine: &Machine) -> GuestKind {
+    match machine.kind {
+        Kind::Windows => GuestKind::Windows,
+        Kind::Linux => GuestKind::Linux,
+        Kind::Plain if machine.android() => GuestKind::Android,
+        Kind::Plain if machine.macos() => GuestKind::MacOs,
+        Kind::Plain if machine.linux_gpu => GuestKind::Linux,
+        Kind::Plain => GuestKind::Plain,
+    }
+}
+
+/// The machine's icon: the one picked for it, or its kind's own.
+pub fn icon(machine: &Machine) -> MachineIcon {
+    MachineIcon::chosen(guest_kind(machine), machine.icon.as_deref(), machine.icon_color.as_deref())
 }
 
 fn short_tag(machine: &Machine) -> String {

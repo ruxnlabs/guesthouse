@@ -1,14 +1,39 @@
-//! Collapsible 244px sidebar listing machines, running status, New Machine, Settings, and Report.
+//! Collapsible 244px sidebar listing machines with their icons and running status, New Machine,
+//! Settings, and Report.
 
 use crate::components::{DivWhenExt, pill_badge};
-use crate::model::{AppModel, ServiceView, UiAction};
+use crate::icon_tiles;
+use crate::model::{AppModel, MachineStatus, MachineVm, ServiceView, UiAction};
 use crate::theme::Palette;
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, img, px,
 };
 
 const SIDEBAR_WIDTH: f32 = 244.0;
+/// The machine's tile, and what holds it with room for the ring round it.
+const TILE: f32 = 28.0;
+const TILE_HOLDER: f32 = 34.0;
+/// How much of a tile shows while its machine is off.
+const OFF_OPACITY: f32 = 0.72;
+
+/// The machine's tile: its glyph on its colour. A ring of the running colour goes round it while the
+/// machine runs or starts, and a machine that is off is a little faded, so the live ones stand out.
+/// The holder keeps one size whether the ring shows or not, so nothing moves when it comes.
+fn icon_tile(m: &MachineVm, p: &Palette) -> Div {
+    let ring = if m.status.is_active() { p.green } else { gpui::rgba(0x00000000) };
+    div()
+        .size(px(TILE_HOLDER))
+        .flex_shrink_0()
+        .rounded(px(11.0))
+        .border_2()
+        .border_color(ring)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(m.status == MachineStatus::Off, |d| d.opacity(OFF_OPACITY))
+        .child(img(icon_tiles::tile(m.icon)).size(px(TILE)))
+}
 
 /// Renders the left navigation sidebar when open.
 pub fn render_sidebar(
@@ -105,22 +130,7 @@ pub fn render_sidebar(
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(
-                div()
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(8.0))
-                    .bg(p.surface0)
-                    .border_1()
-                    .border_color(p.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(m.short_tag.clone()),
-            )
+            .child(icon_tile(m, p))
             .child(
                 div().flex_1().flex().flex_col().gap(px(2.0)).child(title_row).child(
                     div()

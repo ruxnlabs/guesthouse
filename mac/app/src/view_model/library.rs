@@ -8,7 +8,7 @@ use guesthouse_core::{auto_snapshot, network};
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, ResourceMonitorVm,
 };
-use guesthouse_ui::{CredentialsVm, MachineStatus, MachineVm};
+use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, MachineVm};
 
 use crate::app::{App, MachineEntry};
 
@@ -130,6 +130,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         name: m.name.clone(),
         system_label: if is_windows { "Windows".into() } else { "Linux".into() },
         short_tag: if is_windows { "WIN".into() } else { "LNX".into() },
+        icon: MachineIcon::default_for(if is_windows { GuestKind::Windows } else { GuestKind::Linux }),
         is_windows,
         status: status.clone(),
         can_start,
