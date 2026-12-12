@@ -22,6 +22,7 @@
 // tritonTranslateUsage (tritonResource.c, MIT, Copyright Turing Software
 // LLC); the code is ours.
 
+#include <stddef.h>
 #include "umd_inner.h"
 
 #define BYTES_PER_PIXEL		4
@@ -184,6 +185,11 @@ static void nv12_copy_init(UMD_RESOURCE *r, const D3D11_SUBRESOURCE_DATA *data)
 
 		if (!src || !src_pitch)
 			continue;
+		// With no row padding, the Y and UV planes form one span.
+		if (src_pitch == spitch && spitch == r->width) {
+			umd_copy(dst, src, sbytes);
+			continue;
+		}
 		for (row = 0; row < r->height; row++)
 			umd_copy(dst + (SIZE_T)row * spitch, src + (SIZE_T)row * src_pitch, r->width);
 		for (row = 0; row < uv_h; row++)
@@ -572,16 +578,23 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 	HRESULT hr;
 
 	if (r->format == DXGI_FORMAT_NV12 && r->cpu) {
-		UINT pitch = nv12_pitch(r->width);
-		SIZE_T sbytes = nv12_slice_bytes(r);
-		UINT slice = sub < r->array_size ? sub : 0;
+		SIZE_T sbytes;
+		UINT pitch, slice;
 
+		if (umd_inner_work_lost(dev)) {
+			umd_zero(mapped, sizeof(*mapped));
+			return;
+		}
+		pitch = nv12_pitch(r->width);
+		sbytes = nv12_slice_bytes(r);
+		slice = sub < r->array_size ? sub : 0;
 		mapped->pData = (BYTE *)r->cpu + (SIZE_T)slice * sbytes;
 		mapped->RowPitch = pitch;
 		mapped->DepthPitch = (UINT)sbytes;
 		return;
 	}
 	if (!r->inner) {
+		umd_zero(mapped, sizeof(*mapped));
 		umd_error(dev, E_INVALIDARG, "Map: no inner resource");
 		return;
 	}
@@ -593,10 +606,11 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 		umd_lock(dev);
 		ID3D11DeviceContext1_Unmap(dev->context_inner, r->inner, sub);
 		umd_unlock(dev);
-		mapped->pData = NULL;
+		umd_zero(mapped, sizeof(*mapped));
 		return;
 	}
 	if (FAILED(hr)) {
+		umd_zero(mapped, sizeof(*mapped));
 		// A nonblocking Map that would wait uses a different HRESULT
 		// on the inner D3D11 API and the runtime's DDI.
 		if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
@@ -606,9 +620,13 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 		dev->core->pfnSetErrorCb(dev->core_layer, umd_runtime_error(hr));
 		return;
 	}
-	mapped->pData = m.pData;
-	mapped->RowPitch = m.RowPitch;
-	mapped->DepthPitch = m.DepthPitch;
+	// Publish the result after the work-loss check in one 16-byte copy on ARM64.
+	_Static_assert(sizeof(*mapped) == sizeof(m) &&
+		       offsetof(D3D10DDI_MAPPED_SUBRESOURCE, pData) == offsetof(D3D11_MAPPED_SUBRESOURCE, pData) &&
+		       offsetof(D3D10DDI_MAPPED_SUBRESOURCE, RowPitch) == offsetof(D3D11_MAPPED_SUBRESOURCE, RowPitch) &&
+		       offsetof(D3D10DDI_MAPPED_SUBRESOURCE, DepthPitch) == offsetof(D3D11_MAPPED_SUBRESOURCE, DepthPitch),
+		       "mapped subresource layout");
+	__builtin_memcpy(mapped, &m, sizeof(m));
 }
 
 static void APIENTRY unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub)
