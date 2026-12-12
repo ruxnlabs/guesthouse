@@ -6,7 +6,8 @@
 //! Not the driver store, which may restart Windows, nor the serial port's driver, which Windows takes
 //! only at a boot. Once for each build of the app: the started-on note (`started_on.rs`) says which
 //! build's tools the machine has, so a machine with this build's costs nothing, and one with no note
-//! costs one question, the version its tools have, before anything is sent.
+//! costs one question, the version its tools have, before anything is sent. Tools of a later version
+//! than this build's, as Guesthouse Tools' setup run by hand installs, are left as they are.
 
 use super::{Task, guest_tools, install};
 use crate::context::Context;
@@ -16,6 +17,9 @@ use crate::started_on;
 use crate::updates::VERSION;
 use crate::vm_host::LocalHost;
 use guesthouse_daemon::slot::Slot;
+use guesthouse_update_check::later_build;
+
+pub use super::guest_tools::newer_tools_note;
 
 /// What the tools in the guest say their version is, which guest-tools.ps1 writes in their entry in
 /// Apps & features, after a word that says an agent answered. A guest with no entry says the word alone.
@@ -25,7 +29,7 @@ const VERSION_WORD: &str = "version";
 const ASK_SECONDS: u64 = 5;
 
 /// How it went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kept {
     /// No agent answered, as while Windows starts or restarts. Nothing was sent, and a later look
     /// may try again.
@@ -36,6 +40,8 @@ pub enum Kept {
     Updated,
     /// The guest keeps the tools it had. The log says why, and its next start tries again.
     Behind,
+    /// The guest's tools are this later version, and stay as they are: this build is the older one.
+    Newer(String),
 }
 
 /// Whether a running machine may have tools older than this build's: a Windows machine whose note
@@ -59,6 +65,16 @@ pub fn keep_running_tools(context: &Context, machine: &Machine, slot: Slot) -> K
     if has == VERSION {
         started_on::brought_tools(&context, machine);
         return Kept::Current;
+    }
+    if later_build(has, VERSION) {
+        let _ = write_log(
+            &context,
+            &format!(
+                "{}: guest tools: it runs with {has}'s, later than {VERSION}'s, so they stay as they are",
+                machine.id
+            ),
+        );
+        return Kept::Newer(has.to_owned());
     }
     let had = if has.is_empty() { "tools that name no version".to_owned() } else { format!("{has}'s tools") };
     let _ = write_log(

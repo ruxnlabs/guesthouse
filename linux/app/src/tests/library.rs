@@ -299,6 +299,16 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
     assert_eq!(look(&mut app, first, false), ["guest tools w11"], "tried again later");
     app.update(Message::ToolsKept(ToolsKept { id: "w11".into(), qemu: first, kept: Kept::Behind }));
     assert!(look(&mut app, first, false).is_empty(), "left behind: the next start tries");
+    assert!(app.toast.is_none());
+    // Tools later than this build's: the user is told this build is the older one, once for the run.
+    app.update(Message::ToolsKept(ToolsKept {
+        id: "w11".into(),
+        qemu: first,
+        kept: Kept::Newer("99.0.0".into()),
+    }));
+    let toast = app.toast.take().expect("a note");
+    assert!(toast.text.contains("Guesthouse Tools 99.0.0") && !toast.bad, "{}", toast.text);
+    assert!(look(&mut app, first, false).is_empty());
     assert_eq!(look(&mut app, second, false), ["guest tools w11"], "a new run of the VM");
     app.look_only = true;
     assert!(look(&mut app, seen(42, 3000), false).is_empty());

@@ -119,6 +119,18 @@ fn tools_left_behind_leave_the_note() {
     assert!(owed(&run.context, &run.machine));
 }
 
+/// Tools of a later version than this build's, as Guesthouse Tools' setup run by hand installs, are
+/// sent nothing, and the note stays, so the window still says what a start would bring.
+#[test]
+fn later_tools_are_sent_nothing() {
+    let scratch = Scratch::new();
+    let run = kept(&scratch, &["version 99.0.0\r\n"], Some(older()));
+    assert_eq!(run.kept, Kept::Newer("99.0.0".into()));
+    assert_eq!(run.asked, [VERSION_SCRIPT]);
+    assert!(run.log.contains("x: guest tools: it runs with 99.0.0's, later than"), "{}", run.log);
+    assert_eq!(read(&run.context, &run.machine).unwrap(), older());
+}
+
 /// Every question goes to the agent of the machine's own VM, whatever slot the app's process has.
 #[test]
 fn the_guest_is_asked_through_its_own_slot() {

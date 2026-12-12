@@ -13,3 +13,5 @@ workspace = true
 [dev-dependencies]
 # The serial ctl channel's grammar and format, which the guest's report must agree with.
 guesthouse-remote-view-core.workspace = true
+# How the hosts tell a later build, which guest-tools.ps1 must agree with.
+guesthouse-update-check.workspace = true

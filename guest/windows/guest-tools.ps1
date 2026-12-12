@@ -10,6 +10,10 @@
 # are written only where the guest has a copy. Setup starts the service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
 # ProgramData.
 #
+# Tools of a later version than $version, as Guesthouse Tools' setup run by hand installs, are left as
+# they are: the answer says so, and the host says it is the older one. Of the same version, a program
+# the setup installed signed isn't replaced by one that isn't; a later version replaces it either way.
+#
 # A guest made before this runs the agent from the gpupv-agent task. The agent can't hand itself
 # over while it runs, so the service is set up here and left stopped, and a task of its own runs
 # handover.ps1 once this request has its answer. Until that has the service's agent up, the task's
@@ -74,6 +78,51 @@ function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
 function Remove-SetAside {
     foreach ($aside in @(Get-ChildItem -LiteralPath $program -Filter '*.exe.old-*' -ErrorAction SilentlyContinue)) {
         Remove-Item -LiteralPath $aside.FullName -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Whether $Build is a later build than $Than, by semver's order, as the hosts tell it (update-check's
+# later_build): three numbers, then a pre-release (0.20.0-dev) before the release it leads to and after
+# the one before it, its parts numbers before words; build metadata (+abc) counts for nothing. What
+# isn't a version is never later, and nothing is later than it.
+function Test-LaterBuild([string]$Build, [string]$Than) {
+    $pattern = '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+    $a = ($Build.Trim() -replace '\+.*$', '') | Select-String -Pattern $pattern -CaseSensitive
+    $b = ($Than.Trim() -replace '\+.*$', '') | Select-String -Pattern $pattern -CaseSensitive
+    if (-not $a -or -not $b) { return $false }
+    $a = $a.Matches[0].Groups; $b = $b.Matches[0].Groups
+    foreach ($i in 1..3) {
+        if ([decimal]$a[$i].Value -ne [decimal]$b[$i].Value) { return [decimal]$a[$i].Value -gt [decimal]$b[$i].Value }
+    }
+    # A release is later than any pre-release of its numbers.
+    if (-not $a[4].Success -or -not $b[4].Success) { return $b[4].Success -and -not $a[4].Success }
+    $aParts = $a[4].Value.Split('.'); $bParts = $b[4].Value.Split('.')
+    for ($i = 0; $i -lt [Math]::Min($aParts.Count, $bParts.Count); $i++) {
+        $aNumber = $aParts[$i] -match '^\d+$'; $bNumber = $bParts[$i] -match '^\d+$'
+        if ($aNumber -and $bNumber) {
+            if ([decimal]$aParts[$i] -ne [decimal]$bParts[$i]) { return [decimal]$aParts[$i] -gt [decimal]$bParts[$i] }
+        } elseif ($aNumber -ne $bNumber) {
+            return $bNumber
+        } elseif ($aParts[$i] -cne $bParts[$i]) {
+            return [string]::CompareOrdinal($aParts[$i], $bParts[$i]) -gt 0
+        }
+    }
+    $aParts.Count -gt $bParts.Count
+}
+
+# Whether the program at $Path, signed, stays where these bytes of the same version aren't: only a
+# later version than the tools' replaces a signed program with one that isn't.
+function Test-KeepSigned([string]$Path, [byte[]]$Bytes) {
+    if ($Path -notlike '*.exe' -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    if (Test-LaterBuild $version $installedVersion) { return $false }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -eq [Convert]::ToBase64String($Bytes)) { return $false }
+    if ((Get-AuthenticodeSignature -FilePath $Path).Status -ne 'Valid') { return $false }
+    $incoming = Join-Path ([IO.Path]::GetTempPath()) ('guesthouse-incoming-{0}.exe' -f [guid]::NewGuid())
+    try {
+        [IO.File]::WriteAllBytes($incoming, $Bytes)
+        (Get-AuthenticodeSignature -FilePath $incoming).Status -ne 'Valid'
+    } finally {
+        Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -260,12 +309,18 @@ function Get-ServiceProgram([string]$Name) {
 
 $notes = @()
 try {
+    # The version the tools here have, which their entry in Apps & features says.
+    $installedVersion = "$((Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion)"
+    if ($version -and (Test-LaterBuild $installedVersion "$version")) { "tools newer $installedVersion (agent $PID)"; return }
     New-Item -ItemType Directory -Force -Path $program, $data | Out-Null
     if (Test-Path -LiteralPath $old) { $notes += @(Move-OldFolder) }
     Remove-SetAside
     $changed = @{}
-    foreach ($name in $files.Keys) {
-        if (Set-FileBytes (Join-Path $program $name) $files[$name]) { $changed[$name] = $true }
+    foreach ($name in @($files.Keys)) {
+        $path = Join-Path $program $name
+        # The copies of the program are made from the signed one that stays.
+        if (Test-KeepSigned $path $files[$name]) { $files[$name] = [IO.File]::ReadAllBytes($path); $notes += "kept the signed $name"; continue }
+        if (Set-FileBytes $path $files[$name]) { $changed[$name] = $true }
     }
     if ($refresh) {
         foreach ($name in $refresh.Keys) {

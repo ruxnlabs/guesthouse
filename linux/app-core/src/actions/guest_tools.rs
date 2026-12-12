@@ -9,7 +9,8 @@
 //! guest's older tasks once the service runs the new program: after a hand-over the script is sent
 //! again for that. What the guest says goes to the log, and the start goes on with whichever agent
 //! answers. One whose tools couldn't be brought up to date keeps the ones it had, and the start
-//! says so.
+//! says so. One with tools of a later version than this app, as Guesthouse Tools' setup run by hand
+//! installs, keeps them too: the script leaves them, and the start says this app is the older one.
 
 use super::Task;
 use super::desktop::in_data;
@@ -63,6 +64,8 @@ const HANDOVER_BEGUN: &str = " handing over";
 const HANDED_OVER: &str = " handed over";
 /// The answers of a guest whose tools are this app's now.
 const UP_TO_DATE: [&str; 3] = ["tools installed", "tools current", AGENT_UPDATED];
+/// The answer of a guest whose tools are a later version than this app's, which it names.
+const TOOLS_NEWER: &str = "tools newer ";
 /// The service's agent ends itself for a new one after this answer.
 const AGENT_UPDATED: &str = "agent updated";
 /// What follows every answer: the process of the agent that ran it.
@@ -93,6 +96,21 @@ pub(super) const NOT_UPDATED: &str = "Guesthouse's tools in Windows could not be
      sharing the clipboard and files, app windows, the window's size and setting up the display may not \
      work. The log says why, and the next start tries again.";
 
+/// What a start or the app says when the guest's tools, of version `has`, are later than this app.
+/// They stay as they are, and everything else goes on as with this app's own.
+pub fn newer_tools_note(has: &str) -> String {
+    format!(
+        "Windows has Guesthouse Tools {has}, which is newer than this Guesthouse ({VERSION}), so they were \
+         left as they are. Update Guesthouse on this computer to {has} or later."
+    )
+}
+
+/// The version a guest's answer says its later tools have.
+fn newer_in_guest(said: &str) -> Option<String> {
+    let rest = said.strip_prefix(TOOLS_NEWER)?;
+    Some(rest.split(AGENT_MARK).next().unwrap_or_default().trim().to_owned())
+}
+
 /// Brings the guest's tools to this app's, and waits for the agent that comes of it. A guest left
 /// with the tools it had is noted on the task, to be said once the start is done. A script this app
 /// couldn't make is only logged, as the other steps' are: the guest never had it. Says whether the
@@ -113,6 +131,11 @@ pub(super) fn keep_guest_tools(task: &mut Task) -> bool {
             return false;
         };
         said = next;
+    }
+    if let Some(has) = newer_in_guest(&said) {
+        note(task, &format!("they are {has}'s, later than {VERSION}'s, so they stay as they are"));
+        task.tools_newer = Some(has);
+        return false;
     }
     task.tools_behind = !settled(task, &said);
     !task.tools_behind

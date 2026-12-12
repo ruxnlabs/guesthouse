@@ -345,3 +345,29 @@ fn the_tools_setup_carries_and_sends_what_a_start_does() {
     let release = fs::read_to_string(repo.join("packaging/build-release.sh")).unwrap();
     assert!(release.contains(&format!("TOOLS_SETUP={TOOLS_SETUP}")));
 }
+
+/// Tools of a later version than this app's, as Guesthouse Tools' setup run by hand installs, are left
+/// as they are: the start isn't told they are behind, but that this app is the older one.
+#[test]
+fn later_tools_are_left_and_the_start_says_this_app_is_older() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    scratch.write("program/guest/guest-tools.ps1", "keep the tools");
+    for name in FILES {
+        scratch.write(&format!("program/guest/{name}"), format!("the {name}"));
+    }
+    let agent = Arc::new(ScriptedAgent::answering(&["tools newer 99.0.0 (agent 4)\r\n"]));
+    context.agent = agent.clone();
+    let vm = machine(&context);
+    crate::agent::make_token(&context, &vm).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "start", vm);
+    assert!(!keep_guest_tools(&mut task));
+    assert!(!task.tools_behind);
+    assert_eq!(task.tools_newer.as_deref(), Some("99.0.0"));
+    assert_eq!(agent.requests.lock().unwrap().len(), 1, "nothing is waited for");
+    let log = fs::read_to_string(context.paths.log_file()).unwrap();
+    assert!(log.contains(&format!("guest tools: they are 99.0.0's, later than {VERSION}'s")), "{log}");
+    let note = newer_tools_note("99.0.0");
+    assert!(note.contains("Guesthouse Tools 99.0.0") && note.contains(VERSION), "{note}");
+}

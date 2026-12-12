@@ -10,6 +10,8 @@ use std::fs;
 /// script's argument, a firewall rule Guesthouse didn't
 /// make, and what the Mac host keeps in the same folders, with its task and its running helper. The
 /// uninstall runs from Guesthouse's folder too, and neither it nor what started it is stopped.
+/// Guesthouse's display driver goes once its take-over is gone: its device, then its package, and a
+/// restart Windows asks for is said last. The Mac host's graphics driver and the serial port's stay.
 #[test]
 fn guesthouses_part_goes_and_nothing_else() {
     let Some(shell) = shell() else { return };
@@ -27,6 +29,11 @@ fn guesthouses_part_goes_and_nothing_else() {
     fs::write(old.join("cap/setmode.txt"), "mode").unwrap();
     fs::write(program.join("guesthouse-clipboard.exe"), "the Mac's helper").unwrap();
     fs::write(data.join("guesthouse-start.ps1"), "the Mac's start task").unwrap();
+    let inf = scratch.path("inf");
+    fs::create_dir_all(&inf).unwrap();
+    fs::write(inf.join("oem3.inf"), "[Version]\nCatalogFile=GuesthouseDisplay.cat\n").unwrap();
+    fs::write(inf.join("oem4.inf"), "[Version]\nCatalogFile = ruxnwddm.cat\n").unwrap();
+    fs::write(inf.join("oem5.inf"), "[Version]\nCatalogFile=vioser.cat\n").unwrap();
     // The admin check is Windows' own; the test runs as if it said yes.
     let text = fs::read_to_string(guest_script("uninstall.ps1")).unwrap().replace("\r\n", "\n");
     let check = "if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {";
@@ -77,7 +84,17 @@ fn guesthouses_part_goes_and_nothing_else() {
                 if ($LiteralPath -eq 'run key' -and $Name -in 'GuesthouseSession', 'GuesthouseClipboard') {{ [pscustomobject]@{{ $Name = 'a program' }} }}
             }}
             function Remove-ItemProperty {{ [CmdletBinding()] param($LiteralPath, $Name, [switch]$Force) Note \"remove value $Name\" }}
-            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key} -RunKey 'run key' -SessionKey {session}
+            function Get-PnpDevice {{
+                [CmdletBinding()] param($Class)
+                [pscustomobject]@{{ InstanceId = 'ROOT\\DISPLAY\\0000' }}
+                [pscustomobject]@{{ InstanceId = 'ROOT\\DISPLAY\\0001' }}
+            }}
+            function Get-PnpDeviceProperty {{
+                [CmdletBinding()] param($InstanceId, $KeyName)
+                [pscustomobject]@{{ Data = $(if ($InstanceId -like '*0000') {{ @('Root\\GuesthouseDisplay') }} else {{ @('Root\\RuxnWddm') }}) }}
+            }}
+            function pnputil {{ Note \"pnputil $args\"; $global:LASTEXITCODE = $(if ($args[0] -eq '/delete-driver') {{ 3010 }} else {{ 0 }}) }}
+            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key} -RunKey 'run key' -SessionKey {session} -InfFolder {inf}
             $global:did | ForEach-Object {{ \"did: $_\" }}",
             root = quote(&scratch.path("")),
             old_in = quote(&old),
@@ -89,6 +106,7 @@ fn guesthouses_part_goes_and_nothing_else() {
             old = quote(&old),
             key = quote(&key),
             session = quote(&session),
+            inf = quote(&inf),
         ),
     );
     let lines = said.lines();
@@ -107,6 +125,8 @@ fn guesthouses_part_goes_and_nothing_else() {
             "end process 40",
             "end process 45",
             "end process 47",
+            "pnputil /remove-device ROOT\\DISPLAY\\0000",
+            "pnputil /delete-driver oem3.inf /uninstall /force",
             "remove rule gpupv-agent",
             "remove rule gpupv-app-windows",
         ],
@@ -120,4 +140,11 @@ fn guesthouses_part_goes_and_nothing_else() {
         assert_eq!(names, [left], "{said}");
     }
     assert!(lines.contains(&"Guesthouse guest tools are uninstalled"), "{said}");
+    assert!(lines.contains(&"removed the display device ROOT\\DISPLAY\\0000"), "{said}");
+    assert!(lines.contains(&"removed the display driver (oem3.inf)"), "{said}");
+    let restart = "Windows has to restart to finish taking the display driver out";
+    assert_eq!(lines.iter().rfind(|line| !line.starts_with("did: ")), Some(&restart), "{said}");
+    // Guesthouse Tools' uninstaller knows the line it exits for a restart with.
+    let setup = fs::read_to_string(guest_script("../windows-tools/setup.ps1")).unwrap();
+    assert!(setup.contains(&format!("$restartLine = '{restart}'")));
 }

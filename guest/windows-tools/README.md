@@ -9,7 +9,7 @@ One setup program, `guesthouse-tools-setup-VERSION.exe`, for an x64 Windows mach
 
 Windows setup runs it when the PC installs Windows (`guest/windows/setup.ps1`), where the install disc has a copy Windows reads as validly signed; otherwise, and on any failure, the disc's scripts do the same as before. The PC goes on sending its updates at each start, into the same folder; `guest-tools.ps1` then keeps the entry pointing at this setup's uninstaller.
 
-Removing it takes out the display driver, the publisher it trusted, and everything `guest/windows/uninstall.ps1` removes: the service, the helpers at sign-in, Guesthouse's tasks, firewall rules and folders, its token among them. The PC's Guesthouse can't reach the machine after that.
+Removing it runs `guest/windows/uninstall.ps1`, as Settings > Apps did before this setup: it takes out the service, the helpers at sign-in, Guesthouse's tasks, firewall rules and folders, its token among them, and the display driver with the publisher it trusted. Windows may need a restart to go back to the basic display. The serial port's driver and NVIDIA's stay. The PC's Guesthouse can't reach the machine after that.
 
 ## Building it
 

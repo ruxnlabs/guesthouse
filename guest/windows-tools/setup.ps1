@@ -23,9 +23,11 @@
 #            left as it is. GUESTHOUSE_DISPLAY_DRIVER=off, as Windows setup on an Intel card's machine
 #            sets it, leaves the driver out: its host keeps it out there. A driver that won't go in is
 #            said and doesn't fail the setup: the host tries again at the machine's next start.
-# uninstall: removes the driver's device and its packages from Windows, the publisher this added, a
-#            screen helper task that runs the helper from here, and then everything uninstall.ps1 takes
-#            out: the service, the helpers at sign-in, Guesthouse's tasks, rules and folders.
+# uninstall: removes a screen helper task that runs the helper from here, and then everything
+#            uninstall.ps1 takes out, as Settings > Apps did before this setup: the service, the helpers at
+#            sign-in, Guesthouse's tasks, rules and folders, and the display driver, its device, packages
+#            and the publisher this added, the same way whichever runs it. Exits 3010 where uninstall.ps1
+#            says Windows has to restart to finish taking the driver out.
 # The screen helper and the NVAPI wrapper are the host's to use: the Windows host starts the helper with
 # a task of its own (windows/host/guest/display.ps1), and the NVAPI wrapper goes in System32 only on an
 # NVIDIA card and only while the machine's switch for it is on (linux/app-core/src/actions/guest_files.rs).
@@ -55,6 +57,8 @@ $toolsFiles = 'guesthouse-guest.exe', 'agent.ps1', 'session.ps1', 'helper-link.p
 # The size the take-over runs at until the host says the machine's own.
 $takeOverSize = 1920, 1080, 60
 $restartNeeded = 3010
+# What uninstall.ps1 says last when Windows has to restart to finish taking the display driver out.
+$restartLine = 'Windows has to restart to finish taking the display driver out'
 
 # The setup program writes to the same file between this script's lines, so each line is written
 # sharing the file and tried again if it's busy. A line that can't be written is lost: the log is
@@ -69,10 +73,6 @@ function Say([string]$line) {
         } catch { Start-Sleep -Milliseconds 50 }
     }
 }
-
-# Windows' error codes are 32 bits and most have the top bit set, which PowerShell reads as a
-# negative number; the low 32 bits are what is said.
-function Hex([long]$code) { '0x{0:x8}' -f ($code -band 4294967295) }
 
 # The thumbprint of whoever signed the build's catalog, when Windows reads that signature as valid.
 function Get-CatalogSigner {
@@ -97,18 +97,6 @@ function Test-RunsFrom([string]$Folder, $Task) {
         if ("$($action.Execute)".Trim('"').StartsWith($inside, [StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
     $false
-}
-
-# The names Windows published our driver under (oemN.inf), found by the catalog each names, which
-# reads the same in every language (pnputil's own list does not).
-function Get-PublishedInfs {
-    $found = @()
-    foreach ($file in Get-ChildItem -Path (Join-Path $env:windir 'INF') -Filter 'oem*.inf' -ErrorAction SilentlyContinue) {
-        if (Select-String -LiteralPath $file.FullName -Pattern "^\s*CatalogFile\s*=\s*$([regex]::Escape($catalogName))\s*$" -Quiet) {
-            $found += $file.Name
-        }
-    }
-    return $found
 }
 
 # The build in pkg\, by its DLL's and INF's hashes.
@@ -217,37 +205,15 @@ function Uninstall {
         Say 'The screen helper''s task is removed'
     }
     $restart = $false
-    foreach ($device in Get-DisplayDevices) {
-        $said = (pnputil /remove-device $device.InstanceId) -join ' '
-        $code = $LASTEXITCODE
-        if ($code -ne 0 -and $code -ne $restartNeeded) {
-            throw "Windows would not remove the display device with error $(Hex $code): $said"
-        }
-        if ($code -eq $restartNeeded) { $restart = $true }
-        Say "The display device $($device.InstanceId) is removed"
-    }
-    foreach ($name in Get-PublishedInfs) {
-        $said = (pnputil /delete-driver $name /uninstall /force) -join ' '
-        $code = $LASTEXITCODE
-        if ($code -ne 0 -and $code -ne $restartNeeded) {
-            throw "Windows would not remove the display driver ($name) with error $(Hex $code): $said"
-        }
-        if ($code -eq $restartNeeded) { $restart = $true }
-        Say "The display driver ($name) is out of Windows"
-    }
-    $added = "$(Get-Content -LiteralPath $publisherFile -TotalCount 1 -ErrorAction SilentlyContinue)".Trim()
-    if ($added -match '^[0-9A-Fa-f]{40}$' -and (Test-Path -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$added")) {
-        Remove-Item -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$added"
-        Say "The publisher this trusted ($added) is no longer trusted"
-    }
-    # The rest is what Settings > Apps removed before this setup: its own PowerShell, which ends what runs
-    # from Guesthouse's folders but this and what started it.
+    # The rest is what Settings > Apps removes: its own PowerShell, which ends what runs from Guesthouse's
+    # folders but this and what started it, and says last when Windows has to restart.
     $remover = Join-Path $app 'uninstall.ps1'
     if (Test-Path -LiteralPath $remover) {
         $ErrorActionPreference = 'Continue'
         $said = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $remover -Quiet 2>&1 | ForEach-Object { "$_" })
         $ErrorActionPreference = 'Stop'
         foreach ($line in $said) { if ($line.Trim()) { Say "  $($line.Trim())" } }
+        $restart = $said -contains $restartLine
     }
     if ($restart) { exit $restartNeeded }
 }

@@ -56,7 +56,7 @@ pub const SETUP_TITLE: &str = "The agent and the display driver";
 pub const SETUP_CAPTION: &str = "setup.ps1 sets up the agent's service and the helpers at sign-in, and gives Windows the display driver, trusting the publisher that signed it";
 pub const UNSETUP_TITLE: &str = "The agent and the display driver";
 pub fn unsetup_caption(_delete_machines: bool) -> &'static str {
-    "setup.ps1 takes the display driver out of Windows, and uninstall.ps1 the agent's service, the helpers and what Guesthouse kept here"
+    "uninstall.ps1 takes the agent's service, the helpers, the display driver and what Guesthouse kept here out of Windows"
 }
 /// What a dry run shows where setup.ps1 would have run.
 pub const DRY_INSTALL: &str = "(dry run) the agent's service set up and the display driver given to Windows";

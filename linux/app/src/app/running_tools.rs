@@ -3,11 +3,13 @@
 //! (`running_tools::owed`), and the controller has each brought up to date on a job's thread, once for
 //! each run of its VM, as the window never waits for it. A machine whose agent didn't answer, as
 //! while Windows restarts, is tried again a minute later. What came of it is in the log, and the
-//! machine's line about what its next start brings loses the guest files once it has them.
+//! machine's line about what its next start brings loses the guest files once it has them. A machine
+//! whose tools are a later version than this build is left with them, and the user is told this
+//! build is the older one.
 
 use super::refresh::Report;
 use super::{App, Message};
-use guesthouse_app_core::actions::running_tools::{Kept, keep_running_tools};
+use guesthouse_app_core::actions::running_tools::{Kept, keep_running_tools, newer_tools_note};
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::slots;
 use guesthouse_app_core::tasks::State;
@@ -58,8 +60,14 @@ impl App {
         }
     }
 
-    /// A machine whose agent didn't answer is tried again later, if its VM still runs.
+    /// A machine whose agent didn't answer is tried again later, if its VM still runs. One whose tools
+    /// are later than this build's is told of.
     pub(super) fn running_tools_kept(&mut self, kept: ToolsKept) {
+        if let Kept::Newer(has) = &kept.kept {
+            let name = self.entry(&kept.id).map_or(kept.id.clone(), |entry| entry.machine.name.clone());
+            self.toast(format!("{name}: {}", newer_tools_note(has)));
+            return;
+        }
         if kept.kept != Kept::NoAnswer {
             return;
         }

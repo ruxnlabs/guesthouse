@@ -140,6 +140,8 @@ pub struct Task<'a> {
     pub(crate) auto: AutoStart,
     /// The guest's tools could not be brought to this app's, which the start says once it is done.
     tools_behind: bool,
+    /// The version of the guest's tools, where they are later than this app's and were left as they are.
+    tools_newer: Option<String>,
     /// Every step said, in order, as the log has them.
     #[cfg(test)]
     pub(crate) said: std::sync::Mutex<Vec<String>>,
@@ -158,6 +160,7 @@ impl<'a> Task<'a> {
             desktop_owed: false,
             auto: AutoStart::default(),
             tools_behind: false,
+            tools_newer: None,
             #[cfg(test)]
             said: std::sync::Mutex::default(),
         }
@@ -327,6 +330,11 @@ fn boot(task: &mut Task) -> Result<()> {
     }
     if ready.is_ok() && task.tools_behind {
         task.error = [guest_tools::NOT_UPDATED, &task.error].join(" ").trim().to_owned();
+    }
+    if ready.is_ok()
+        && let Some(has) = &task.tools_newer
+    {
+        task.error = [guest_tools::newer_tools_note(has).as_str(), &task.error].join(" ").trim().to_owned();
     }
     ready
 }
