@@ -42,6 +42,7 @@ int test_tessellation(struct ctx *c, const char *name);
 HRESULT more_serialize_rs(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob, ID3DBlob **err);
 int more_root_sig_ia(struct ctx *c, ID3D12RootSignature **out);
 HRESULT more_create_factory(REFIID riid, void **out);
+unsigned long long more_ns(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER hz);
 int test_present(struct ctx *c, const char *mode, const char *name);
 int test_fences(struct ctx *c, const char *mode, const char *name);
 

@@ -6,6 +6,7 @@
 //                a dispatch limited by a count buffer; and a dispatch with a
 //                root constant per command (an SM 6.0 shader, sm6/)
 //   queries      occlusion and timestamp queries resolved to a buffer
+//   frametimes   explicit only: timed Present(1) calls and intervals on the system driver
 //   arch         explicit only: system adapter, queues and reserved buffer copies
 //   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
 //   listgrow     explicit only: cross 64 recordings on one allocator
@@ -506,7 +507,7 @@ static int check_device(struct ctx *c, BOOL arch)
 	return 0;
 }
 
-static unsigned long long reuse_ns(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER hz)
+unsigned long long more_ns(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER hz)
 {
 	return (unsigned long long)((end.QuadPart - start.QuadPart) * 1.0e9 / hz.QuadPart + 0.5);
 }
@@ -636,8 +637,8 @@ static int reuse_batches(struct ctx *c, struct reuse_state *s, BOOL grow)
 			total += n;
 			if (round)
 				printf("listreuse sample round=%u lists=%u record_ns=%llu submit_ns=%llu wait_ns=%llu\n",
-				       round, n, reuse_ns(start, recorded, hz), reuse_ns(recorded, submitted, hz),
-				       reuse_ns(submitted, done, hz));
+				       round, n, more_ns(start, recorded, hz), more_ns(recorded, submitted, hz),
+				       more_ns(submitted, done, hz));
 		}
 		memory.cb = sizeof(memory);
 		if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof(memory))) {
@@ -676,6 +677,8 @@ static int test_list_reuse(struct ctx *c, BOOL grow)
 
 static int run_named(struct ctx *c, const char *name)
 {
+	if (!strcmp(name, "frametimes"))
+		return check_device(c, TRUE) || test_present(c, more_mode, name);
 	if (!strcmp(name, "arch"))
 		return check_device(c, TRUE) || test_queues(c) || test_copy_tiles(c);
 	if (!strcmp(name, "listreuse"))
@@ -752,7 +755,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, frametimes, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.

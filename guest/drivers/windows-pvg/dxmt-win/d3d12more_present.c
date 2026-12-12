@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 //
 // d3d12more's present tests (only when named), through a real window and
-// flip swap chain, FRAMES frames each:
+// flip swap chain:
+//   frametimes: measure the time spent in Present(1) and the intervals
+//     between returns, with a fence after every present. Two extra frames
+//     check the driver's converted surface outside the measurement.
+// The other tests use FRAMES frames each:
 //   present10, present8, present16f: the back buffer (R10G10B10A2_UNORM,
 //     the Wukong benchmark's format 24; R8G8B8A8_UNORM; R16G16B16A16_FLOAT)
 //     cleared blue and the left half drawn red into it directly;
@@ -103,22 +107,25 @@ static char *read_log(void)
 
 // The screen side: the BGRA8 companion the driver drew at the last present
 // (or native 'RGhA' direct HDR scanout for R16G16B16A16_FLOAT).
+typedef unsigned(__cdecl *companion_fn)(unsigned, unsigned, unsigned, unsigned, unsigned *);
+
+static companion_fn companion_reader(void)
+{
+	HMODULE umd = GetModuleHandleA(sizeof(void *) == 8 ? "ruxnumd.dll" : "ruxnumd32.dll");
+
+	return umd ? (companion_fn)(void *)GetProcAddress(umd, "RuxnPresentCompanionTexels") : NULL;
+}
+
 static int check_companion(const char *mode, const char *name, DXGI_FORMAT format, BOOL via_copy)
 {
-	unsigned(__cdecl *texels)(unsigned, unsigned, unsigned, unsigned, unsigned *);
+	companion_fn texels;
 	unsigned out[2] = { 0, 0 }, want_left = 0xffff0000u, want_right = via_copy ? 0u : 0xff0000ffu;
-	HMODULE umd;
 
 	if (strcmp(mode, "system")) {
 		printf("%s: the screen side not judged (the companion is the system driver's)\n", name);
 		return 0;
 	}
-	umd = GetModuleHandleA("ruxnumd.dll");
-	if (!umd)
-		umd = GetModuleHandleA("ruxnumd32.dll");
-	texels = umd ? (unsigned(__cdecl *)(unsigned, unsigned, unsigned, unsigned, unsigned *))(void *)
-			       GetProcAddress(umd, "RuxnPresentCompanionTexels")
-		     : NULL;
+	texels = companion_reader();
 	if (!texels || !texels(8, SIDE / 2, SIDE - 8, SIDE / 2, out)) {
 		if (texels && format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
 			printf("%s: presented natively over an RGhA surface (no BGRA8 companion needed)\n", name);
@@ -197,6 +204,99 @@ static int colours(DXGI_FORMAT f, ULONG64 *red, ULONG64 *blue, UINT *bytes)
 	}
 }
 
+enum { WIDTH = 640, HEIGHT = 360, WARMUP = 5, SAMPLES = 31, CHECK_FRAMES = 2 };
+
+// One frame in flight, like present_test. Report the wait following
+// each Present separately. Only the previous wait is part of the current
+// interval. These are QPC times at the application, not scanout times.
+static int time_frames(struct ctx *c, HWND hwnd, IDXGISwapChain3 *sc, ID3D12Resource **bb,
+		       D3D12_CPU_DESCRIPTOR_HANDLE *rtv, ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList *cl)
+{
+	// Three colours on two buffers so reusing a stale buffer is observable.
+	static const float colours[][4] = { { 1, 0, 0, 1 }, { 0, 0, 1, 1 }, { 0, 1, 0, 1 } };
+	static const UINT bgra[] = { 0xffff0000u, 0xff0000ffu, 0xff00ff00u };
+	companion_fn texels = companion_reader();
+	LARGE_INTEGER hz, before, returned, done, previous = { 0 };
+	struct { unsigned long long present, interval, wait; } samples[SAMPLES];
+	ID3D12CommandList *lists[] = { (ID3D12CommandList *)cl };
+	UINT frame, seen = 0;
+
+	if (!texels || !c->event || !QueryPerformanceFrequency(&hz) || hz.QuadPart <= 0) {
+		printf("frametimes: missing companion reader, event or clock\n");
+		return 1;
+	}
+	for (frame = 0; frame < WARMUP + SAMPLES + CHECK_FRAMES; frame++) {
+		UINT index, colour = frame % ARRAYSIZE(colours);
+		HRESULT hr;
+		MSG msg;
+
+		while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+		index = IDXGISwapChain3_GetCurrentBackBufferIndex(sc);
+		if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || index >= 2) {
+			printf("frametimes: hidden window or invalid buffer %u\n", index);
+			return 1;
+		}
+		CHECK("allocator reset", ID3D12CommandAllocator_Reset(alloc));
+		CHECK("list reset", ID3D12GraphicsCommandList_Reset(cl, alloc, NULL));
+		util_transition(cl, bb[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		ID3D12GraphicsCommandList_ClearRenderTargetView(cl, rtv[index], colours[colour], 0, NULL);
+		util_transition(cl, bb[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+		CHECK("close frame", ID3D12GraphicsCommandList_Close(cl));
+		ID3D12CommandQueue_ExecuteCommandLists(c->queue, 1, lists);
+		if (!QueryPerformanceCounter(&before))
+			return 1;
+		hr = IDXGISwapChain3_Present(sc, 1, 0);
+		if (!QueryPerformanceCounter(&returned))
+			return 1;
+		if (hr != S_OK) {
+			printf("frametimes: Present frame %u returned %08lx%s\n", frame, (unsigned long)hr,
+			       hr == DXGI_STATUS_OCCLUDED ? " (occluded)" : "");
+			return 1;
+		}
+		CHECK("signal", ID3D12CommandQueue_Signal(c->queue, c->fence, ++c->fence_value));
+		if (util_wait(c->fence, c->fence_value, c->event) || !QueryPerformanceCounter(&done))
+			return 1;
+		CHECK("device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+		if (ID3D12Fence_GetCompletedValue(c->fence) != c->fence_value || before.QuadPart < previous.QuadPart ||
+		    returned.QuadPart <= before.QuadPart || done.QuadPart < returned.QuadPart) {
+			printf("frametimes: incomplete fence or invalid timestamps at frame %u\n", frame);
+			return 1;
+		}
+		if (frame >= WARMUP + SAMPLES) {
+			UINT out[2] = { 0, 0 };
+
+			if (!texels(8, 8, WIDTH - 9, HEIGHT - 9, out) || out[0] != bgra[colour] || out[1] != bgra[colour]) {
+				printf("frametimes: companion frame %u got %08x %08x expected %08x\n",
+				       frame, out[0], out[1], bgra[colour]);
+				return 1;
+			}
+			seen |= 1u << index;
+		} else if (frame >= WARMUP) {
+			UINT i = frame - WARMUP;
+
+			samples[i].present = more_ns(before, returned, hz);
+			samples[i].interval = more_ns(previous, returned, hz);
+			samples[i].wait = more_ns(returned, done, hz);
+		}
+		previous = returned;
+	}
+	CHECK("readback device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	if (seen != 3) {
+		printf("frametimes: both buffers must rotate through readback\n");
+		return 1;
+	}
+	printf("frametimes v=1 width=%d height=%d format=%d buffers=2 sync=1 warmup=%d samples=%d\n",
+	       WIDTH, HEIGHT, DXGI_FORMAT_R8G8B8A8_UNORM, WARMUP, SAMPLES);
+	for (frame = 0; frame < SAMPLES; frame++)
+		printf("frametimes sample=%u present_ns=%llu interval_ns=%llu wait_ns=%llu\n",
+		       frame + 1, samples[frame].present, samples[frame].interval, samples[frame].wait);
+	printf("frametimes PASS presents=%d companion_pixels=%d\n", WARMUP + SAMPLES + CHECK_FRAMES, CHECK_FRAMES * 2);
+	return 0;
+}
+
 static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_FORMAT format, BOOL via_copy)
 {
 	static const float zero[4] = { 0, 0, 0, 0 }, blue[4] = { 0, 0, 1, 1 };
@@ -221,6 +321,7 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 	UINT frame, bytes;
 	ULONG64 left = 0, right = 0, red, want_right;
 	int screen_wrong;
+	BOOL timed = !strcmp(name, "frametimes");
 	BYTE *p;
 
 	if (colours(format, &red, &want_right, &bytes))
@@ -233,7 +334,7 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 	wc.lpszClassName = L"d3d12morePresent";
 	RegisterClassW(&wc);
 	hwnd = CreateWindowExW(0, wc.lpszClassName, L"d3d12more present", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 64, 64,
-			       SIDE * 4, SIDE * 4, NULL, NULL, wc.hInstance, NULL);
+			       timed ? WIDTH : SIDE * 4, timed ? HEIGHT : SIDE * 4, NULL, NULL, wc.hInstance, NULL);
 	if (!hwnd) {
 		printf("%s: no window\n", name);
 		return 1;
@@ -241,8 +342,8 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 	SetForegroundWindow(hwnd);
 	CHECK("factory", more_create_factory(&IID_IDXGIFactory4, (void **)&fac));
 	memset(&sd, 0, sizeof(sd));
-	sd.Width = SIDE;
-	sd.Height = SIDE;
+	sd.Width = timed ? WIDTH : SIDE;
+	sd.Height = timed ? HEIGHT : SIDE;
 	sd.Format = format;
 	sd.SampleDesc.Count = 1;
 	sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -255,8 +356,36 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 		return 1;
 	}
 	CHECK("swap chain 3", IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&sc3));
+	if (timed)
+		hd.NumDescriptors = sd.BufferCount;
 	CHECK("RTV heap", ID3D12Device_CreateDescriptorHeap(c->dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap));
 	rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+	if (timed) {
+		D3D12_CPU_DESCRIPTOR_HANDLE views[2] = { rtv, rtv };
+		ID3D12Resource *buffers[2];
+		UINT i;
+		int failed;
+
+		views[1].ptr += ID3D12Device_GetDescriptorHandleIncrementSize(c->dev, hd.Type);
+		for (i = 0; i < ARRAYSIZE(buffers); i++) {
+			CHECK("GetBuffer", IDXGISwapChain3_GetBuffer(sc3, i, &IID_ID3D12Resource, (void **)&buffers[i]));
+			ID3D12Device_CreateRenderTargetView(c->dev, buffers[i], NULL, views[i]);
+		}
+		if (util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
+			return 1;
+		CHECK("close", ID3D12GraphicsCommandList_Close(cl));
+		failed = time_frames(c, hwnd, sc3, buffers, views, alloc, cl);
+		ID3D12GraphicsCommandList_Release(cl);
+		ID3D12CommandAllocator_Release(alloc);
+		for (i = 0; i < ARRAYSIZE(buffers); i++)
+			ID3D12Resource_Release(buffers[i]);
+		ID3D12DescriptorHeap_Release(heap);
+		IDXGISwapChain3_Release(sc3);
+		IDXGISwapChain1_Release(sc1);
+		IDXGIFactory4_Release(fac);
+		DestroyWindow(hwnd);
+		return failed;
+	}
 	if (via_copy) {
 		memset(&rd, 0, sizeof(rd));
 		rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -373,7 +502,7 @@ int test_present(struct ctx *c, const char *mode, const char *name)
 {
 	if (!strcmp(name, "present10"))
 		return present_test(c, mode, name, DXGI_FORMAT_R10G10B10A2_UNORM, FALSE);
-	if (!strcmp(name, "present8"))
+	if (!strcmp(name, "present8") || !strcmp(name, "frametimes"))
 		return present_test(c, mode, name, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE);
 	if (!strcmp(name, "present16f"))
 		return present_test(c, mode, name, DXGI_FORMAT_R16G16B16A16_FLOAT, FALSE);
