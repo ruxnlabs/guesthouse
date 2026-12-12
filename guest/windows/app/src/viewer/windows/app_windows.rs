@@ -12,13 +12,14 @@
 //! ways. The messages are described in the app's notes on app windows. Everything that touches a window
 //! runs on the UI thread. The threads that read and write the socket only hand it work.
 //!
-//! The parts are as the C# was split, by job: form (the overlay and its events), state, scan, place,
-//! popups, link (messages, connection and requests), display and apps, with what C#'s library did
-//! for it in json, xml, picture and com. It ends, with the port unheard, if it cannot listen, so the
-//! next start can try again.
+//! The parts are as the C# was split, by job: form (the overlay and its events), state, scan, place
+//! (with cure and work), popups, link (messages, connection and requests), display and apps, with
+//! what C#'s library did for it in json, xml, picture and com. It ends, with the port unheard, if it
+//! cannot listen, so the next start can try again.
 
 mod apps;
 mod com;
+mod cure;
 mod display;
 mod form;
 mod json;
@@ -31,6 +32,7 @@ mod scan;
 mod state;
 #[cfg(test)]
 mod tests;
+mod work;
 mod xml;
 
 pub fn run() -> i32 {
