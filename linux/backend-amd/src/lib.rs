@@ -702,21 +702,6 @@ impl AmdBackend {
         Ok(())
     }
 
-    /// A copy to the screen or a slot: tiled surfaces by the DMA engine, rows by the CPU. All move
-    /// bytes as they are, so a target whose red and blue lie the other way round is put right after.
-    fn copy_staging(&mut self, copy: &StagingCopy) -> Result<(), String> {
-        // A late copy to the same surface must not land on top of this one.
-        self.finish_copy_on_card();
-        let gfx = self.device.info().details.gfx_version;
-        match (TiledCopy::of(copy, gfx), LinearCopy::of_same_tiles(copy, gfx)) {
-            (Some(plan), _) => self.copy_with_dma(copy.own_space, &plan)?,
-            (None, Some(run)) => self.run_linear_dma(copy.own_space, &run)?,
-            (None, None) => self.copy_with_cpu(copy)?,
-        }
-        self.after_copy(copy);
-        Ok(())
-    }
-
     /// Puts right what a finished copy wrote to a target whose red and blue lie the other way round.
     fn after_copy(&mut self, copy: &StagingCopy) {
         if channel_order::differs(&copy.source, &copy.target) {
