@@ -237,6 +237,8 @@ impl LocalHost<'_> {
         let answered = self.wait_for_monitor(&mut qemu);
         if answered.is_err() {
             self.end_qemu(&mut qemu);
+        } else {
+            crate::vcpu_pin::pin(self.context, plan);
         }
         answered
     }
@@ -388,6 +390,11 @@ impl LocalHost<'_> {
         let mut daemon = start.spawn(&plan.run_folder, &memory)?;
         self.wait_for_daemon(&mut daemon)?;
         let mut qemu = self.spawn_qemu(&plan, Some(&memory), handed)?;
+        // Before Windows is up, so it boots where it will run. A monitor that doesn't answer is
+        // the agent's wait to say.
+        if !plan.vcpu_pins.is_empty() && self.wait_for_monitor(&mut qemu).is_ok() {
+            crate::vcpu_pin::pin(self.context, &plan);
+        }
         let answered = self.wait_for_agent(machine, &mut qemu, &mut daemon);
         if answered.is_err() {
             if machine.system_drive.is_some() {

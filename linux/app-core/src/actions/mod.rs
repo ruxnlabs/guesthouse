@@ -221,9 +221,25 @@ pub fn plan_for(context: &Context, machine: &Machine, boot: Boot) -> VmPlan {
     let cap = video_cap(machine, &mates, max_vram_gib_for(context, machine));
     let mut plan = VmPlan::new(context, machine, boot, context.slot, cap);
     if machine.vcache_pin {
-        plan.pin = Some(cpu_list(&preferred_cpus(&context.cpus)));
+        pin(context, machine, &mut plan);
     }
     plan
+}
+
+/// Keeps a pinned machine's plan to its cores: a CPU for each vCPU and the rest for QEMU's own
+/// threads where that can be had, and the whole set otherwise. Only the plain and the Windows
+/// machine's guest is told of threads: the others' own arguments say one thread to a core.
+fn pin(context: &Context, machine: &Machine, plan: &mut VmPlan) {
+    let set = preferred_cpus(&context.cpus);
+    plan.pin = Some(cpu_list(&set));
+    let pairs = machine.kind != Kind::Linux && !machine.macos() && !machine.android();
+    let taken = crate::pin_layout::taken_cpus(context);
+    if let Some(layout) = crate::pin_layout::layout(&context.cpus, &set, machine.cores, &taken, pairs) {
+        plan.pin = Some(cpu_list(&layout.rest));
+        plan.thread_pairs = layout.pairs;
+        plan.topoext = layout.pairs && crate::pin_layout::has_topoext(&context.processes);
+        plan.vcpu_pins = layout.vcpus;
+    }
 }
 
 /// A VM's memory comes back a few seconds after it stops, once the daemon has really gone. If it's
