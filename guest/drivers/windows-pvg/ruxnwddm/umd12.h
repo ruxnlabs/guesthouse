@@ -207,6 +207,7 @@ enum umd12_stat {
 	UMD12_STATS
 };
 extern BOOL umd12_stats_on;
+extern BOOL umd12_profile_on; // Application counters without diagnostic pixel readbacks.
 extern volatile LONG umd12_stat_counts[UMD12_STATS];
 void umd12_stats_init(void);
 void umd12_stat_most(enum umd12_stat s, UINT value);

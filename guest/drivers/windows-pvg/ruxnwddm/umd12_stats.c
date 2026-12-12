@@ -12,6 +12,7 @@
 #define FRAME_EVERY	120
 
 BOOL umd12_stats_on;
+BOOL umd12_profile_on;
 volatile LONG umd12_stat_counts[UMD12_STATS];
 static volatile LONG firsts[UMD12_STATS];
 static volatile LONG frames;
@@ -58,6 +59,7 @@ void umd12_stats_init(void)
 
 	umd12_stats_on = GetEnvironmentVariableA("RUXNUMD_FRAME_STATS", value, sizeof(value)) == 1 &&
 			 value[0] == '1';
+	umd12_profile_on = umd12_stats_on && GetEnvironmentVariableW(L"RUXNUMD_PROFILE_DIR", NULL, 0) > 1;
 	QueryPerformanceFrequency(&frequency);
 }
 
@@ -110,7 +112,7 @@ static void say_objects(LONG frame)
 // At each present: the counts since the last one, then zero.
 BOOL umd12_stats_frame(LONG *frame_out)
 {
-	char line[480];
+	char line[1024];
 	LARGE_INTEGER now;
 	LONG frame;
 	UINT i, n = 0;
@@ -132,13 +134,14 @@ BOOL umd12_stats_frame(LONG *frame_out)
 			InterlockedExchange(&umd12_stat_counts[i], 0);
 		return FALSE;
 	}
-	for (i = 0; i < UMD12_STATS && n < sizeof(line) - 48; i++) {
-		LONG v = InterlockedExchange(&umd12_stat_counts[i], 0);
+	for (i = 0; i < UMD12_STATS; i++) {
+		ULONG v = (ULONG)InterlockedExchange(&umd12_stat_counts[i], 0);
 		const char *s = names[i];
 		char digits[12];
 		UINT d = 0;
 
-		if (!v)
+		// Always reset every counter, even if a future field cannot fit.
+		if (!v || n >= sizeof(line) - 48)
 			continue;
 		while (*s && n < sizeof(line) - 24)
 			line[n++] = *s++;
