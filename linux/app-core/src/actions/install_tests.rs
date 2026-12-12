@@ -201,7 +201,7 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
         "/setup.ps1",
         "/guest-tools.ps1",
         "/agent.ps1",
-        "/agent-service.cs",
+        "/guesthouse-guest.exe",
         "/handover.ps1",
         "/uninstall.ps1",
         "/setmode.ps1",

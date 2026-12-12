@@ -396,40 +396,9 @@ fn controller_here() -> bool {
         if attempt > 0 {
             std::thread::sleep(CONTROLLER_WAIT);
         }
-        if pci_devices().iter().any(|id| super::is_serial_controller(id)) {
+        if crate::controller::here() == Some(true) {
             return true;
         }
     }
     false
-}
-
-/// The IDs of the PCI devices Windows has now.
-fn pci_devices() -> Vec<String> {
-    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW,
-        CM_Get_Device_ID_ListW, CR_SUCCESS,
-    };
-    let filter: Vec<u16> = "PCI\0".encode_utf16().collect();
-    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
-    for _ in 0..2 {
-        let mut size = 0u32;
-        // SAFETY: the filter ends with a nul, and size is written by the call.
-        if unsafe { CM_Get_Device_ID_List_SizeW(&mut size, filter.as_ptr(), flags) } != CR_SUCCESS {
-            return Vec::new();
-        }
-        let mut buffer = vec![0u16; size as usize + 1];
-        // SAFETY: the buffer holds as many characters as its length says.
-        let listed = unsafe {
-            CM_Get_Device_ID_ListW(filter.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32, flags)
-        };
-        if listed != CR_SUCCESS {
-            continue;
-        }
-        return String::from_utf16_lossy(&buffer)
-            .split('\0')
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .collect();
-    }
-    Vec::new()
 }

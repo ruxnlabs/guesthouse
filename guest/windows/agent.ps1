@@ -401,7 +401,7 @@ function Serve-PortLine($Line) {
 }
 
 # What this file was when the agent started, and when it next looks, with Guesthouse's own program
-# beside it: the service runs that in this one's place once a new one comes (agent-service.cs).
+# beside it: once a new one comes, the service runs that in this one's place.
 function Get-Stamp {
     $file = Get-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue
     if (-not $file) { return }

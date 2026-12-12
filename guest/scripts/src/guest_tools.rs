@@ -1,8 +1,8 @@
 //! guest/windows/guest-tools.ps1, which setup runs and every start sends, with Windows' services,
-//! tasks, registry and C# compiler stood in, and Program Files, ProgramData and the folder of a guest
-//! from before them in a scratch folder. Also the service's C#, compiled by the shell under test.
+//! tasks and registry stood in, and Program Files, ProgramData and the folder of a guest from before
+//! them in a scratch folder.
 
-use crate::{Said, Scratch, guest_script, quote, run, service_base_stand_in, shell};
+use crate::{Said, Scratch, guest_script, quote, run, shell};
 use std::fs;
 use std::path::PathBuf;
 
@@ -22,9 +22,6 @@ struct Guest {
     /// The service a hand-over tries a new program under, which one cut short leaves.
     trial_left: bool,
     hand_over_running: bool,
-    compiler_refuses: bool,
-    /// Whether it refuses the session's helper alone.
-    compiler_refuses_helper: bool,
     /// Its PowerShell processes, by number, with their parent's number and their command line.
     processes: Vec<(u32, u32, String)>,
     /// The numbers of the sessions' helpers that run.
@@ -48,7 +45,7 @@ impl Tools {
         self.scratch.path("pd").join("Guesthouse")
     }
 
-    /// The service's program, named for its source.
+    /// The service's copies of the program, named for its bytes.
     fn programs(&self) -> Vec<String> {
         let mut found: Vec<_> = fs::read_dir(self.program())
             .unwrap()
@@ -195,12 +192,6 @@ impl Tools {
                     [CmdletBinding()] param($LiteralPath, $Name)
                     if ($Name -eq 'GuesthouseSession' -and (Test-Path -LiteralPath $global:runFile)) {{ [pscustomobject]@{{ GuesthouseSession = Get-Content -Raw -LiteralPath $global:runFile }} }}
                 }}
-                function Add-Type {{
-                    [CmdletBinding()] param($Path, $ReferencedAssemblies, $OutputAssembly, $OutputType, [switch]$IgnoreWarnings)
-                    if (${compiler_refuses} -or (${compiler_refuses_helper} -and $OutputAssembly -like '*guesthouse-session*')) {{ throw 'the compiler said no' }}
-                    [IO.File]::WriteAllText($OutputAssembly, (($Path | ForEach-Object {{ Get-Content -Raw -LiteralPath $_ }}) -join ' + '))
-                    Note \"compiled $(Split-Path -Leaf $OutputAssembly) as $OutputType with $ReferencedAssemblies\"
-                }}
                 $files = @{{ {files}}}
                 $refresh = @{{ {refresh}}}
                 $version = '9.9.9'
@@ -218,8 +209,6 @@ impl Tools {
                 service_file = quote(&self.scratch.path("service.txt")),
                 run_file = quote(&self.scratch.path("run.txt")),
                 trial_left = guest.trial_left,
-                compiler_refuses = guest.compiler_refuses,
-                compiler_refuses_helper = guest.compiler_refuses_helper,
                 processes = processes,
                 session_helpers = session_helpers,
                 script = quote(&script),
@@ -232,15 +221,11 @@ fn did(said: &Said) -> Vec<&str> {
     said.lines().into_iter().filter_map(|line| line.strip_prefix("did: ")).collect()
 }
 
-/// What a start sends, the first time. The agent's client of the service only notes what it is asked.
-const FIRST: [(&str, &str); 13] = [
+/// What a start sends, the first time, with stand-in bytes for the program. The agent's client of the
+/// service only notes what it is asked.
+const FIRST: [(&str, &str); 8] = [
+    ("guesthouse-guest.exe", "program 1"),
     ("agent.ps1", "agent 1"),
-    ("agent-service.cs", "service 1"),
-    ("session-broker.cs", "broker 1"),
-    ("session-pipes.cs", "pipes 1"),
-    ("session-windows.cs", "windows 1"),
-    ("serial-controller.cs", "controller 1"),
-    ("session-helper.cs", "helper 1"),
     ("helper-link.ps1", "link 1"),
     ("helper-proof.cs", "proof 1"),
     ("session.ps1", "function Send-SessionRequest { Note \"asked $args\" }"),
@@ -249,7 +234,7 @@ const FIRST: [(&str, &str); 13] = [
     ("uninstall.ps1", "take it out"),
 ];
 
-/// The programs named for their sources that a run left in Program Files.
+/// The copies of the program for one part, named for its bytes, that a run left in Program Files.
 fn made(tools: &Tools, name: &str) -> Vec<String> {
     let mut found: Vec<_> = fs::read_dir(tools.program())
         .unwrap()
@@ -292,32 +277,29 @@ fn an_older_guest_gets_the_service_and_a_hand_over() {
         "{programs:?}"
     );
     let exe = tools.program().join(&programs[0]);
-    assert_eq!(
-        fs::read_to_string(&exe).unwrap(),
-        "service 1 + broker 1 + pipes 1 + windows 1 + controller 1",
-        "its sources"
-    );
+    assert_eq!(fs::read_to_string(&exe).unwrap(), "program 1", "a copy of the program");
     let helpers = made(&tools, "guesthouse-session");
     assert_eq!(helpers.len(), 1, "{helpers:?}");
+    assert_eq!(helpers[0].strip_prefix("guesthouse-session-"), programs[0].strip_prefix("guesthouse-agent-"));
     let helper = tools.program().join(&helpers[0]);
-    assert_eq!(fs::read_to_string(&helper).unwrap(), "helper 1 + controller 1");
+    assert_eq!(fs::read_to_string(&helper).unwrap(), "program 1", "a copy of the program");
+    assert!(
+        !tools.program().join("guesthouse-agent-new.exe").exists()
+            && !tools.program().join("guesthouse-session-new.exe").exists()
+    );
     let did: Vec<_> = did(&said).into_iter().filter(|line| !line.starts_with("icacls")).collect();
     assert_eq!(
-        did[..3],
+        did[..2],
         [
-            "compiled guesthouse-agent-new.exe as ConsoleApplication with System.ServiceProcess System.Core",
-            "compiled guesthouse-session-new.exe as WindowsApplication with System.Core",
-            &format!(
+            format!(
                 "new service GuesthouseAgent Manual \"{}\" \"{}\"",
                 exe.display(),
                 tools.data().display()
-            ),
+            )
+            .as_str(),
+            "sc failure GuesthouseAgent reset= 86400 actions= restart/5000/restart/10000/restart/30000"
         ],
         "{said}"
-    );
-    assert_eq!(
-        did[3],
-        "sc failure GuesthouseAgent reset= 86400 actions= restart/5000/restart/10000/restart/30000"
     );
     assert!(!did_any_of(&did, "entry GuesthouseSession") && !did_any_of(&did, "asked"), "{said}");
     let uninstall = format!(
@@ -369,14 +351,44 @@ fn a_new_guest_gets_the_service_and_the_next_start_changes_nothing() {
     let said = tools.run(&Guest::default(), &FIRST);
     assert!(answer(&said).starts_with("tools installed; the session helper is new (agent "), "{said}");
     let did = did(&said);
-    assert!(did[2].starts_with("new service GuesthouseAgent Automatic "), "{said}");
+    assert!(did[0].starts_with("new service GuesthouseAgent Automatic "), "{said}");
     assert!(!did.iter().any(|line| line.contains("guesthouse-handover")), "{said}");
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &FIRST);
     assert!(answer(&said).starts_with("tools current (agent "), "{said}");
-    assert!(
-        !did_any(&said, "compiled") && !did_any(&said, "new service") && !did_any(&said, "start "),
-        "{said}"
-    );
+    assert!(!did_any(&said, "new service") && !did_any(&said, "start "), "{said}");
+}
+
+/// Marks each copy of the program a run left, so a run that makes it again shows.
+fn mark_copies(tools: &Tools) -> Vec<String> {
+    let mut copies = made(tools, "guesthouse-agent");
+    copies.extend(made(tools, "guesthouse-session"));
+    for copy in &copies {
+        fs::write(tools.program().join(copy), "kept").unwrap();
+    }
+    copies
+}
+
+/// Whether each copy marked is there as it was marked, and no other.
+fn copies_kept(tools: &Tools, copies: &[String]) -> bool {
+    let mut now = made(tools, "guesthouse-agent");
+    now.extend(made(tools, "guesthouse-session"));
+    now == copies
+        && copies.iter().all(|copy| fs::read_to_string(tools.program().join(copy)).unwrap() == "kept")
+}
+
+/// The same program's bytes keep the copies there are: none is written again, and no other is made.
+#[test]
+fn the_same_bytes_keep_the_same_copies() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    tools.run(&Guest::default(), &FIRST);
+    let copies = mark_copies(&tools);
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    let said = tools.run(&Guest { service: true, ..Guest::default() }, &FIRST);
+    assert!(answer(&said).starts_with("tools current (agent "), "{said}");
+    assert!(copies_kept(&tools, &copies), "{said}");
 }
 
 fn did_any(said: &Said, start: &str) -> bool {
@@ -395,18 +407,20 @@ fn a_new_agent_alone_needs_no_hand_over() {
     }
     let tools = Tools::new();
     tools.run(&Guest::default(), &FIRST);
+    let copies = mark_copies(&tools);
     let mut files = FIRST;
-    files[0].1 = "agent 2";
+    files[1].1 = "agent 2";
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
     assert!(answer(&said).starts_with("agent updated (agent "), "{said}");
     assert_eq!(fs::read_to_string(tools.program().join("agent.ps1")).unwrap(), "agent 2");
-    assert!(!did_any(&said, "compiled") && !did_any(&said, "register"), "{said}");
+    assert!(copies_kept(&tools, &copies) && !did_any(&said, "register"), "{said}");
 }
 
-/// New source for the service makes a program of its own beside the one the service runs, which
-/// the hand-over then has the service run. Until it has, each start hands over again.
+/// A new program makes copies of its own, named for its bytes, beside the ones that run, and the
+/// hand-over then has the service run the new one. Until it has, each start hands over again, with
+/// the copies made the first time.
 #[test]
-fn new_service_source_is_made_beside_and_handed_over() {
+fn a_new_program_makes_new_copies_and_is_handed_over() {
     if shell().is_none() {
         return;
     }
@@ -414,15 +428,18 @@ fn new_service_source_is_made_beside_and_handed_over() {
     tools.run(&Guest::default(), &FIRST);
     let first = tools.programs();
     let mut files = FIRST;
-    files[1].1 = "service 2";
+    files[0].1 = "program 2";
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
     assert!(answer(&said).starts_with("handing over (agent "), "{said}");
+    assert_eq!(fs::read_to_string(tools.program().join("guesthouse-guest.exe")).unwrap(), "program 2");
     let programs = tools.programs();
     assert_eq!(programs.len(), 2, "{programs:?}");
     let new = programs.iter().find(|name| !first.contains(name)).unwrap();
+    assert_eq!(fs::read_to_string(tools.program().join(new)).unwrap(), "program 2");
     assert_eq!(
-        fs::read_to_string(tools.program().join(new)).unwrap(),
-        "service 2 + broker 1 + pipes 1 + windows 1 + controller 1"
+        fs::read_to_string(tools.program().join(&first[0])).unwrap(),
+        "program 1",
+        "the one that runs"
     );
     let to = format!("-Program \"{}\"", tools.program().join(new).display());
     assert!(
@@ -430,9 +447,10 @@ fn new_service_source_is_made_beside_and_handed_over() {
         "{said}"
     );
     assert!(!did_any(&said, "new service"), "{said}");
+    let copies = mark_copies(&tools);
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
     assert!(answer(&said).starts_with("handing over (agent "), "{said}");
-    assert!(!did_any(&said, "compiled"), "made once: {said}");
+    assert!(copies_kept(&tools, &copies), "made once: {said}");
     tools.hand_over_to(new);
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
     assert!(answer(&said).starts_with("tools current"), "{said}");
@@ -452,9 +470,9 @@ fn a_trial_service_left_behind_goes() {
     assert_eq!(did[..2], ["stop service GuesthouseAgentTrial", "sc delete GuesthouseAgentTrial"], "{said}");
 }
 
-/// A new program for the session's helper takes the place of the one Windows starts at sign-in, has
-/// the helpers that run the one before end, and that one goes. The same program changes nothing, but
-/// takes away an older one that was left.
+/// Once the service runs a new program, the session's helper's copy of it takes the place of the one
+/// Windows starts at sign-in, has the helpers that run the one before end, and that one goes. The
+/// same program changes nothing, but takes away an older one that was left.
 #[test]
 fn a_new_session_helper_has_the_old_ones_end() {
     if shell().is_none() {
@@ -467,7 +485,10 @@ fn a_new_session_helper_has_the_old_ones_end() {
     assert!(answer(&said).starts_with("tools current (agent "), "{said}");
     assert!(!did_any(&said, "entry GuesthouseSession") && !did_any(&said, "asked"), "{said}");
     let mut files = FIRST;
-    files[6].1 = "helper 2";
+    files[0].1 = "program 2";
+    let service = tools.programs();
+    tools.run(&Guest { service: true, ..Guest::default() }, &files);
+    tools.hand_over_to(tools.programs().iter().find(|name| !service.contains(name)).unwrap());
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
     assert!(answer(&said).starts_with("tools current; the session helper is new (agent "), "{said}");
     let now = made(&tools, "guesthouse-session");
@@ -478,7 +499,6 @@ fn a_new_session_helper_has_the_old_ones_end() {
     let entry = format!("entry GuesthouseSession=\"{}\"", helper.display());
     let set = did.iter().position(|line| *line == entry).unwrap();
     assert_eq!(did[set + 1], "asked quit", "{said}");
-    assert!(!did_any_of(&did, "compiled guesthouse-agent"), "the service stays: {said}");
     // One a helper still held at that start goes at a later one.
     fs::write(tools.program().join("guesthouse-session-0123456789ab.exe"), "held").unwrap();
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
@@ -572,22 +592,46 @@ fn the_helpers_tasks_started_end_with_them() {
     assert!(answer(&said).contains("; ended 2 helpers from before"), "{said}");
 }
 
-/// A program that couldn't be made leaves no service, and the agent that serves goes on: the next
-/// start tries again.
+/// A start without the program makes no service and changes no task, so the agent that serves goes
+/// on, and the next start, with the program, tries again. A guest whose service runs the program
+/// keeps it, its tasks and its Run value as they were.
 #[test]
-fn a_compiler_that_refuses_makes_no_service() {
+fn without_the_program_nothing_changes() {
     if shell().is_none() {
         return;
     }
     let tools = Tools::new();
-    let said = tools.run(&Guest { old_task: true, compiler_refuses: true, ..Guest::default() }, &FIRST);
-    assert!(answer(&said).starts_with("FAILED: the compiler said no (agent "), "{said}");
+    let said = tools.run(&Guest { old_task: true, ..Guest::default() }, &FIRST[1..]);
+    assert!(
+        answer(&said).starts_with("FAILED: no guesthouse-guest.exe to run the service with (agent "),
+        "{said}"
+    );
     assert!(!did_any(&said, "new service") && !did_any(&said, "register"), "{said}");
+    assert!(tools.programs().is_empty() && made(&tools, "guesthouse-session").is_empty());
     let said = tools.run(&Guest { old_task: true, ..Guest::default() }, &FIRST);
-    assert!(did_any(&said, "compiled guesthouse-agent-new.exe as"), "{said}");
+    assert!(did_any(&said, "new service GuesthouseAgent Manual"), "{said}");
+
+    let tools = Tools::new();
+    tools.run(&Guest::default(), &FIRST);
+    let copies = mark_copies(&tools);
+    let guest = Guest {
+        service: true,
+        other_tasks: vec![(
+            "gpupv-setmode".to_owned(),
+            "--headless powershell.exe -File setmode.ps1".to_owned(),
+        )],
+        ..Guest::default()
+    };
+    let said = tools.run(&guest, &FIRST[1..]);
+    assert!(answer(&said).starts_with("FAILED: no guesthouse-guest.exe"), "{said}");
+    for left in ["unregister", "entry GuesthouseSession", "register", "new service", "stop service", "asked"]
+    {
+        assert!(!did_any(&said, left), "{left}: {said}");
+    }
+    assert!(copies_kept(&tools, &copies), "{said}");
 }
 
-/// Until the service runs the program made from the new sources, the session's helper has nothing to
+/// Until the service runs the new program, the session's helper's copy of it has nothing to
 /// reach, so the tasks it replaces, and the viewer's helpers they started, stay as they are, and Windows
 /// isn't told to start the new helper. A hand-over that fails leaves the guest working as it was. The
 /// run after one that worked, which the host sends, makes the change.
@@ -600,8 +644,7 @@ fn the_tasks_stay_until_the_service_runs_the_new_program() {
     tools.run(&Guest::default(), &FIRST);
     let first = tools.programs();
     let mut files = FIRST;
-    files[1].1 = "service 2";
-    files[6].1 = "helper 2";
+    files[0].1 = "program 2";
     let clipboard = "powershell.exe -NoProfile -STA -File \"C:\\Program Files\\Guesthouse\\clipboard.ps1\"";
     let guest = Guest {
         service: true,
@@ -631,7 +674,8 @@ fn the_tasks_stay_until_the_service_runs_the_new_program() {
     assert_eq!(made(&tools, "guesthouse-session").len(), 1, "{said}");
 }
 
-/// A session's helper that can't be made leaves the tasks, the Run key and the service as they were.
+/// A copy for the session's helper that can't be written leaves the tasks, the Run key and the service
+/// as they were, though the service's copy was made.
 #[test]
 fn a_helper_that_cant_be_made_changes_nothing() {
     if shell().is_none() {
@@ -639,9 +683,14 @@ fn a_helper_that_cant_be_made_changes_nothing() {
     }
     let tools = Tools::new();
     tools.run(&Guest::default(), &FIRST);
+    let first = tools.programs();
+    let helpers = made(&tools, "guesthouse-session");
+    // Where the copy is written first, a folder with something in it, which the script can't clear.
+    let blocked = tools.program().join("guesthouse-session-new.exe");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("held"), "held").unwrap();
     let guest = Guest {
         service: true,
-        compiler_refuses_helper: true,
         other_tasks: vec![(
             "gpupv-setmode".to_owned(),
             "--headless powershell.exe -File setmode.ps1".to_owned(),
@@ -649,12 +698,19 @@ fn a_helper_that_cant_be_made_changes_nothing() {
         ..Guest::default()
     };
     let mut files = FIRST;
-    files[6].1 = "helper 2";
+    files[0].1 = "program 2";
     let said = tools.run(&guest, &files);
-    assert!(answer(&said).starts_with("FAILED: the compiler said no (agent "), "{said}");
+    assert!(answer(&said).starts_with("FAILED: "), "{said}");
     for left in ["unregister", "entry GuesthouseSession", "register", "new service", "stop service"] {
         assert!(!did_any(&said, left), "{left}: {said}");
     }
+    assert_eq!(tools.programs().len(), 2, "the service's copy is made: {said}");
+    assert_eq!(
+        made(&tools, "guesthouse-session"),
+        [helpers, vec!["guesthouse-session-new.exe".to_owned()]].concat(),
+        "{said}"
+    );
+    assert!(first.iter().all(|name| tools.programs().contains(name)));
 }
 
 /// A hand-over still under way is left to finish.
@@ -897,43 +953,4 @@ fn what_is_left_of_the_old_folder_goes_later() {
     assert!(!tools.old().exists());
     assert_eq!(fs::read_to_string(tools.data().join("token.txt")).unwrap(), "the token");
     assert!(!did_any(&said, "icacls"), "{said}");
-}
-
-/// Windows PowerShell compiles the service, of its three sources, and the session's helper with .NET
-/// Framework's C# 5 compiler, which this checks under that shell. pwsh has no ServiceBase, so there a
-/// stand-in for it checks the rest compiles.
-#[test]
-fn the_service_and_the_session_helper_compile_in_the_guests_shell() {
-    let Some(shell) = shell() else { return };
-    let scratch = Scratch::new();
-    let stand = service_base_stand_in(&scratch);
-    let said = run(
-        shell,
-        &format!(
-            "$ErrorActionPreference = 'Stop'
-            $service = {service}, {broker}, {pipes}, {windows}, {controller}
-            $helper = {helper}, {controller}
-            if ($PSVersionTable.PSEdition -eq 'Desktop') {{
-                Add-Type -Path $service -ReferencedAssemblies System.ServiceProcess, System.Core -OutputAssembly {exe} -OutputType ConsoleApplication
-                Add-Type -Path $helper -ReferencedAssemblies System.Core -OutputAssembly {helper_exe} -OutputType WindowsApplication
-                $types = [Reflection.Assembly]::LoadFile({exe}).GetType('Guesthouse.AgentService'), [Reflection.Assembly]::LoadFile({helper_exe}).GetType('Guesthouse.SessionHelper')
-            }} else {{
-                # One assembly, as the two programs share the controller's source.
-                Add-Type -Path ($service + {stand} + {session_helper})
-                $types = [Guesthouse.AgentService], [Guesthouse.SessionHelper]
-            }}
-            $types | ForEach-Object {{ $_.GetMethod('Main').ToString() }}",
-            service = quote(&guest_script("agent-service.cs")),
-            broker = quote(&guest_script("session-broker.cs")),
-            pipes = quote(&guest_script("session-pipes.cs")),
-            windows = quote(&guest_script("session-windows.cs")),
-            controller = quote(&guest_script("serial-controller.cs")),
-            helper = quote(&guest_script("session-helper.cs")),
-            session_helper = quote(&guest_script("session-helper.cs")),
-            stand = quote(&stand),
-            exe = quote(&scratch.path("guesthouse-agent.exe")),
-            helper_exe = quote(&scratch.path("guesthouse-session.exe")),
-        ),
-    );
-    assert_eq!(said.lines(), ["Void Main(System.String[])"; 2], "{said}");
 }

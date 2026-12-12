@@ -3,7 +3,7 @@
 # in Program Files, where only SYSTEM and administrators can change them, with an entry in Apps &
 # features. Setup runs it from the disc, and the host sends it at every start, through the agent.
 # The agent is Guesthouse's own program, guesthouse-guest.exe, where the host has it to send, and
-# agent.ps1 where it hasn't: the service runs the program when it is there (agent-service.cs).
+# agent.ps1 where it hasn't: the service, a copy of the same program, runs it when it is there.
 # What comes first: $files, each file's name and its bytes, and $version, the app's, which setup
 # doesn't have; from a start also $refresh, scripts that the console's work runs (console.ps1), which
 # are written only where the guest has a copy. Setup starts the service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
@@ -24,7 +24,7 @@
 # later start what was left in it. Until then everything from before is where it was, so a guest
 # whose move failed goes on as before, and the next start tries again.
 #
-# The helper in each session (session-helper.cs) does what tasks registered for one account did
+# The helper in each session, another copy of the program, does what tasks registered for one account did
 # before: the sign-in tasks gpupv-setmode and guesthouse-display, the tasks the viewer's helpers ran
 # in, and the ones a start ran its scripts on the desktop with. Those go, and the viewer's helpers
 # they started with them. Windows starts the helper at each sign-in from the Run key; a new program
@@ -44,10 +44,8 @@ $handoverTask = 'guesthouse-handover'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $sessionValue = 'GuesthouseSession'
-# The service and the session's helper are made of these sources, which share how either tells the VM
-# from a PC.
-$serviceSources = 'agent-service.cs', 'session-broker.cs', 'session-pipes.cs', 'session-windows.cs', 'serial-controller.cs'
-$helperSources = 'session-helper.cs', 'serial-controller.cs'
+# The service and the session's helper are both Guesthouse's own program, each a copy of its own.
+$guestProgram = 'guesthouse-guest.exe'
 # What ran as one account before, and the session's helper does now.
 $replacedTasks = 'gpupv-setmode', 'guesthouse-display', 'gpupv-clipboard', 'gpupv-files', 'gpupv-window-size',
     'gpupv-app-windows', 'gpupv-idle-input', 'gpupv-share', 'ghdisplay', 'ghsetmode', 'ghapply-display'
@@ -80,15 +78,18 @@ function Remove-SetAside {
 # What else this did, after what it says.
 function Get-Notes { if ($notes) { '; ' + ($notes -join '; ') } }
 
-# A program compiled from sources in the program folder, named for them, unless it is there already.
-function Get-Program([string]$Name, [string[]]$Sources, [string]$Kind, [string[]]$References) {
-    $bytes = [byte[]]@(foreach ($source in $Sources) { $files[$source] })
+# A copy of Guesthouse's program for one part of it, named for the part and the program's bytes,
+# unless it is there already: a new program makes copies of its own, beside the ones that run, and
+# the copy goes by its name (guesthouse-guest.exe's main). The C# programs had the same names, made
+# from their source.
+function Get-Program([string]$Name) {
+    $bytes = $files[$guestProgram]
+    if (-not $bytes) { throw "no $guestProgram to run the service with" }
     $made = Join-Path $program ('{0}-{1}.exe' -f $Name, (Get-Hash $bytes).Substring(0, 12).ToLowerInvariant())
     if (-not (Test-Path -LiteralPath $made)) {
         $making = Join-Path $program "$Name-new.exe"
         Remove-Item -LiteralPath $making -Force -ErrorAction SilentlyContinue
-        Add-Type -Path @($Sources | ForEach-Object { Join-Path $program $_ }) -ReferencedAssemblies $References `
-            -OutputAssembly $making -OutputType $Kind -IgnoreWarnings
+        [IO.File]::WriteAllBytes($making, $bytes)
         Move-Item -LiteralPath $making -Destination $made -Force
     }
     $made
@@ -287,11 +288,11 @@ try {
         & sc.exe delete $trialName | Out-Null
     }
 
-    # The service's program is named for its source, so new source makes a program of its own, beside
-    # the one the service runs, which the hand-over then has the service run. Both programs are made
+    # The service's program is named for its bytes, so a new program makes a copy of its own, beside
+    # the one the service runs, which the hand-over then has the service run. Both copies are made
     # before anything else changes, so one that can't be made leaves everything as it was.
-    $serviceProgram = Get-Program 'guesthouse-agent' $serviceSources ConsoleApplication System.ServiceProcess, System.Core
-    $helperProgram = Get-Program 'guesthouse-session' $helperSources WindowsApplication System.Core
+    $serviceProgram = Get-Program 'guesthouse-agent'
+    $helperProgram = Get-Program 'guesthouse-session'
 
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
     $installed = -not $service

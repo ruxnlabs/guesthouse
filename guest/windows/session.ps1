@@ -1,7 +1,7 @@
 # The agent's way to the users' sessions, which the agent's scripts dot-source. The agent runs as SYSTEM,
 # in a session with no desktop, so what has to run on a user's desktop goes to the agent's service on
-# its control pipe, and the service passes it to the helper in that user's session (session-broker.cs,
-# session-helper.cs). A session is named by its number, or as 'console': the one at Windows' console,
+# its control pipe, and the service passes it to the helper in that user's session (both are
+# guesthouse-guest.exe). A session is named by its number, or as 'console': the one at Windows' console,
 # or else the lowest-numbered one that someone is using, as by Remote Desktop, and only then one that
 # was left disconnected. A session with no helper yet, as right after a sign-in or after the start
 # that installs the helper, gets one started by the service, as its user, before the request.
@@ -61,7 +61,7 @@ function Get-GuestSession {
     }
 }
 
-# What the service answered for one session (session-broker.cs). When it Ran: the session's number and
+# What the service answered for one session (guesthouse-guest.exe's broker). When it Ran: the session's number and
 # account, the script's exit code (its process for a start) and what it wrote. When not: the Trouble,
 # whether that was Nobody signed in, and whether it MayHaveRun all the same, as when the request went
 # on to the helper and no answer came back.

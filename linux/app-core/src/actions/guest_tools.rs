@@ -22,18 +22,15 @@ use std::fs;
 use std::time::Duration;
 
 const SCRIPT: &str = "guest-tools.ps1";
-/// What the script puts in Program Files, as the program folder and the install disc keep them: the
-/// service's sources and the session's helper's, which share how either tells the VM from a PC, with
-/// what the agent's scripts reach the sessions by, what the viewer's helpers and the agent show each
-/// other their key with, and what the helper runs in the session at the console.
-pub(super) const FILES: [&str; 13] = [
+/// What the script puts in Program Files, as the program folder and the install disc keep them:
+/// Guesthouse's own program, which is the agent, the service and the session's helper, with
+/// `agent.ps1`, which the service runs where the program won't, what the agent's scripts reach the
+/// sessions by, what the viewer's helpers and the agent show each other their key with, and what the
+/// helper runs in the session at the console. A build of the repo that hasn't built the program for
+/// Windows can't send them, which is logged, and the guest keeps the tools it has.
+pub(super) const FILES: [&str; 8] = [
+    "guesthouse-guest.exe",
     "agent.ps1",
-    "agent-service.cs",
-    "session-broker.cs",
-    "session-pipes.cs",
-    "session-windows.cs",
-    "serial-controller.cs",
-    "session-helper.cs",
     "session.ps1",
     "helper-link.ps1",
     "helper-proof.cs",
@@ -44,13 +41,9 @@ pub(super) const FILES: [&str; 13] = [
 /// The scripts the console's work runs, which a guest keeps a copy of from its install: the one that sets
 /// the basic display's mode, and the display driver's take-over. The script writes each only where
 /// the guest has it.
-/// Guesthouse's own program, which the service runs as its agent in place of `agent.ps1`. A program
-/// folder from before it, or a build of the repo that hasn't built it for Windows, has none, and the
-/// guest keeps running `agent.ps1`.
-const GUEST_APP: &str = "guesthouse-guest.exe";
 const SETMODE: &str = "setmode.ps1";
 const TAKE_OVER: &str = "take-over-display.ps1";
-/// The service's program is compiled in the guest, which takes a few seconds.
+/// Copying the program and the services' hand-over's start take a few seconds.
 const TOOLS_SECONDS: u64 = 120;
 /// The answers after which a hand-over runs: one this start began, and one a start before began.
 const HAND_OVER_UNDER_WAY: [&str; 2] = ["handing over", HANDOVER_RUNNING];
@@ -168,9 +161,6 @@ fn send(task: &Task) -> Result<String> {
             "    '{name}' = [Convert]::FromBase64String('{}')\n",
             base64_encode(&fs::read(folder.join(name))?)
         );
-    }
-    if let Ok(bytes) = fs::read(folder.join(GUEST_APP)) {
-        script += &format!("    '{GUEST_APP}' = [Convert]::FromBase64String('{}')\n", base64_encode(&bytes));
     }
     script += "}\n$refresh = @{\n";
     let paths = &task.context.paths;

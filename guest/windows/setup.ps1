@@ -11,13 +11,13 @@ Copy-Item (Join-Path $PSScriptRoot 'setmode.ps1') (Join-Path $program 'setmode.p
 . (Join-Path $PSScriptRoot 'logon-secret.ps1')
 & (Join-Path $PSScriptRoot 'guest-rights.ps1')
 New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP -LocalPort 8765 -RemoteAddress 10.0.2.2 -Action Allow | Out-Null
-# The agent, the service that runs it, the helper in each session and the uninstaller, as a start
-# sends them. A guest whose
+# Guesthouse's program, which is the agent, the service that runs it and the helper in each session,
+# with the uninstaller, as a start sends them. A guest whose
 # service could not be made runs the agent from a task at each boot, as before, and a start hands it
 # over to the service once it can.
 $files = @{}
-foreach ($name in 'agent.ps1', 'agent-service.cs', 'session-broker.cs', 'session-pipes.cs', 'session-windows.cs', 'serial-controller.cs',
-    'session-helper.cs', 'session.ps1', 'helper-link.ps1', 'helper-proof.cs', 'console.ps1', 'handover.ps1', 'uninstall.ps1') {
+foreach ($name in 'guesthouse-guest.exe', 'agent.ps1', 'session.ps1', 'helper-link.ps1', 'helper-proof.cs', 'console.ps1',
+    'handover.ps1', 'uninstall.ps1') {
     $files[$name] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))
 }
 $tools = & (Join-Path $PSScriptRoot 'guest-tools.ps1')

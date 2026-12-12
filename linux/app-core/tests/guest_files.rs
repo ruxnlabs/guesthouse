@@ -6,9 +6,8 @@ use guesthouse_app_core::app_windows::source::{SOURCE_PARTS, read_source};
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 52] = [
+const SENT_TO_THE_GUEST: [&str; 46] = [
     "SetupComplete.cmd",
-    "agent-service.cs",
     "agent.ps1",
     "amd-media-foundation.ps1",
     "app-windows-start.ps1",
@@ -45,11 +44,6 @@ const SENT_TO_THE_GUEST: [&str; 52] = [
     "nvme-ready.ps1",
     "scan-exclusions.ps1",
     "serial-driver.ps1",
-    "serial-controller.cs",
-    "session-broker.cs",
-    "session-helper.cs",
-    "session-pipes.cs",
-    "session-windows.cs",
     "session.ps1",
     "setmode.ps1",
     "setup.ps1",

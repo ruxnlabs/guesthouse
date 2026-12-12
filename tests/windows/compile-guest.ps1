@@ -9,6 +9,8 @@
 #   Add-Type's sources  in the other scripts, found in each script's syntax tree, with what a script
 #                       puts after its own ($appended).
 #   api-check.ps1       by its own -SelfCheck, which compiles every probe and checks the struct sizes.
+# The agent's service and the helper in each session are no C#: they are guesthouse-guest.exe, which is
+# Rust (guest/windows/app), and guest-tools.ps1 only copies it.
 # CI runs it on Windows. With -ListOnly it says what it would compile and compiles nothing, which works
 # under pwsh on any system.
 param([switch]$ListOnly)
@@ -30,14 +32,6 @@ $readFromFile = @{ 'app-windows.ps1' = $appWindowsParts }
 # Scripts that put another file's C# after their own before Add-Type: the viewer's helpers, with how
 # each end of a connection shows the other it has the key.
 $appended = @{ 'app-windows.ps1' = @('helper-proof.cs'); 'files.ps1' = @('helper-proof.cs') }
-# Scripts that compile programs from sources the host sends them, which their Add-Type names only by
-# variables: guest-tools.ps1 makes the agent's service, of five sources, and the helper in each session.
-$programs = @{
-    'guest-tools.ps1' = @(
-        @{ Files = @('agent-service.cs', 'session-broker.cs', 'session-pipes.cs', 'session-windows.cs', 'serial-controller.cs'); References = @('System.ServiceProcess', 'System.Core') },
-        @{ Files = @('session-helper.cs', 'serial-controller.cs'); References = @('System.Core') }
-    )
-}
 $selfChecked = @('api-check.ps1')
 
 function Say-Problem([string]$file, [int]$line, [string]$message) {
@@ -95,18 +89,6 @@ function Get-GuestSources {
                 param($node)
                 $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Add-Type'
             }, $true)
-        if ($programs.ContainsKey($file.Name)) {
-            if (@($calls).Count -eq 0) { Say-Problem $script 0 'compiles no program any more. Update $programs in tests/windows/compile-guest.ps1.'; continue }
-            $line = @($calls)[0].Extent.StartLineNumber
-            foreach ($made in $programs[$file.Name]) {
-                $paths = @($made.Files | ForEach-Object { "guest/windows/$_" })
-                foreach ($path in $paths) {
-                    if (-not (Test-Path -LiteralPath (Join-Path $repo $path))) { Say-Problem $script $line "compiles $path, which is not there" }
-                }
-                [pscustomobject]@{ Name = $paths -join ' + '; Script = $script; Line = $line; Source = ''; Files = $paths; References = $made.References; Offset = 0 }
-            }
-            continue
-        }
         foreach ($call in $calls) {
             $bound = [Management.Automation.Language.StaticParameterBinder]::BindCommand($call, $true).BoundParameters
             if ($bound.ContainsKey('AssemblyName')) { continue }
@@ -149,7 +131,7 @@ function Get-GuestSources {
                 Say-Problem $script $line 'Add-Type compiles something this check cannot find in the script. Teach tests/windows/compile-guest.ps1 where it is.'
                 continue
             }
-            [pscustomobject]@{ Name = $name; Script = $script; Line = $line; Source = $source; Files = $null; References = $references; Offset = $offset }
+            [pscustomobject]@{ Name = $name; Script = $script; Line = $line; Source = $source; References = $references; Offset = $offset }
         }
     }
 }
@@ -157,11 +139,6 @@ function Get-GuestSources {
 $sources = @(Get-GuestSources)
 if ($ListOnly) {
     foreach ($item in $sources) {
-        if ($item.Files) {
-            $size = ($item.Files | ForEach-Object { (Get-Item -LiteralPath (Join-Path $repo $_)).Length } | Measure-Object -Sum).Sum
-            "$($item.Script):$($item.Line) compiles $($item.Name), $size bytes, references: $($item.References -join ', ')"
-            continue
-        }
         "$($item.Script):$($item.Line) compiles $($item.Name) from line $($item.Offset + 1), $($item.Source.Length) characters, references: $($item.References -join ', ')"
     }
     foreach ($name in $selfChecked) { "guest/windows/${name} compiles its own probes with -SelfCheck" }
@@ -200,15 +177,13 @@ if (-not $appWindowsParts) {
 # Each source with Add-Type, in a PowerShell of its own.
 $child = Join-Path $work 'add-type.ps1'
 Set-Content -LiteralPath $child -Encoding UTF8 -Value @'
-param([string]$SourceFile, [string]$References, [string]$Files)
+param([string]$SourceFile, [string]$References)
 # Every compiler message is printed, and only then does it fail.
 $ErrorActionPreference = 'Continue'
 $failed = $false
 try {
     & {
-        if ($Files) {
-            Add-Type -ReferencedAssemblies ($References -split '\|') -Path ($Files -split '\|')
-        } elseif ($References) {
+        if ($References) {
             Add-Type -ReferencedAssemblies ($References -split '\|') -TypeDefinition ([IO.File]::ReadAllText($SourceFile, [Text.Encoding]::UTF8))
         } else {
             Add-Type -TypeDefinition ([IO.File]::ReadAllText($SourceFile, [Text.Encoding]::UTF8))
@@ -229,7 +204,6 @@ foreach ($item in $sources) {
     # Windows PowerShell drops an empty argument on its way to a program, so no -References is given
     # when there are none.
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $child, '-SourceFile', $sourceFile)
-    if ($item.Files) { $arguments += @('-Files', (($item.Files | ForEach-Object { Join-Path $repo $_ }) -join '|')) }
     if ($item.References) { $arguments += @('-References', ($item.References -join '|')) }
     $said = Invoke-Native powershell.exe $arguments
     if ($LASTEXITCODE -eq 0) { "ok   Add-Type $label"; continue }
@@ -241,7 +215,6 @@ foreach ($item in $sources) {
     if (-not $lines) { Say-Problem $item.Script $item.Line "Add-Type failed: $($said -join ' ')" }
     foreach ($found in $lines) {
         $file = if ($item.Name -eq $item.Script) { $item.Script } else { $item.Name }
-        if ($item.Files -and $found.Groups['file'].Success) { $file = "guest/windows/$($found.Groups['file'].Value.Trim()).cs" }
         Say-Problem $file ([int]$found.Groups['line'].Value + $item.Offset) "Add-Type: $($found.Groups['message'].Value.Trim())"
     }
 }
