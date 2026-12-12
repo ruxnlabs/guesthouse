@@ -294,7 +294,10 @@ HRESULT umd_runtime_error(HRESULT hr)
 // A call that returns nothing reports its failure through the runtime.
 void umd_error(UMD_DEVICE *dev, HRESULT hr, const char *what)
 {
-	umd_log(what, (ULONG)hr);
+	if (dev->stats.id)
+		umd_logf("umd11 FAIL %s hr=%x runtime=%x", UMD_S(what), (ULONG)hr, (ULONG)umd_runtime_error(hr));
+	else
+		umd_log(what, (ULONG)hr);
 	umd_note(dev, UMD_NOTE_FAILED, (unsigned int)hr);
 	if (dev->core && dev->core->pfnSetErrorCb)
 		dev->core->pfnSetErrorCb(dev->core_layer, umd_runtime_error(hr));

@@ -199,8 +199,10 @@ static void resolve_stamps(UMD12_COMMAND_LIST *cl, UMD12_QUERY_HEAP *qh, UINT st
 	D3D12_GPU_VIRTUAL_ADDRESS va;
 
 	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(cl->inner, &IID_ID3D12GraphicsCommandList2,
-							    (void **)&cl2)))
+							    (void **)&cl2))) {
+		umd_logf("umd12 FAIL ResolveQueryData: no WriteBufferImmediate for CPU timestamps");
 		return;
+	}
 	va = ID3D12Resource_GetGPUVirtualAddress(dst->inner) + offset;
 	while (count) {
 		UINT i, n = count < ARRAYSIZE(params) / 2 ? count : ARRAYSIZE(params) / 2;
@@ -242,6 +244,18 @@ static void APIENTRY resolve_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEA
 		ID3D12GraphicsCommandList_ResolveQueryData(cl->inner, qh->inner, (D3D12_QUERY_TYPE)type, start, count,
 							   dst->inner, offset);
 		return;
+	}
+	// Allocating a heap alone does not mean the application resolved
+	// a query. Record the first use of each substitute answer separately.
+	if (umd12_profile_on) {
+		static volatile LONG seen;
+		LONG bit = qh->stamps ? 1 : (2 << region);
+		const char *kind = qh->stamps ? "cpu_timestamp" :
+			region == REGION_OCCLUSION ? "occlusion" :
+			region == REGION_BINARY ? "binary_occlusion" : "zero_statistics";
+
+		if (!(seen & bit) && !(InterlockedOr(&seen, bit) & bit))
+			umd_logf("umd12 fallback ResolveQueryData %s", UMD_S(kind));
 	}
 	if (qh->stamps) {
 		resolve_stamps(cl, qh, start, count, dst, offset);
