@@ -68,7 +68,7 @@ void umd12_tiles_queue_free(UMD12_COMMAND_QUEUE *q)
 
 // One allocator and zero page per queue. Lists can reset immediately,
 // allocators only after their last submission has completed.
-static BOOL begin_tiles(UMD12_COMMAND_QUEUE *q)
+static BOOL begin_tiles(UMD12_COMMAND_QUEUE *q, UINT64 done)
 {
 	struct tile_commands *c = q->tiles;
 	ID3D12Device *dev = q->dev->inner;
@@ -76,12 +76,8 @@ static BOOL begin_tiles(UMD12_COMMAND_QUEUE *q)
 	D3D12_RESOURCE_DESC rd = { 0 };
 	void *map;
 
-	if (umd12_inner_work_lost(q->dev))
-		return FALSE;
 	if (c) {
-		UINT64 done = ID3D12Fence_GetCompletedValue(q->internal_fence);
-
-		if (c->failed || done == ~0ull)
+		if (c->failed)
 			return FALSE;
 		// Avoid accumulating recordings forever under continuous load.
 		if (done >= c->last || c->submissions >= 32) {
@@ -168,9 +164,12 @@ static BOOL execute_tiles(UMD12_COMMAND_QUEUE *q, UMD12_RESOURCE *r, const struc
 	struct tile_mapping *m = r->tiles;
 	struct tile_commands *c;
 	ID3D12CommandList *list;
+	UINT64 done = ID3D12Fence_GetCompletedValue(q->internal_fence);
 	UINT j;
 
-	if ((!m->saved && !make_storage(q, r)) || !begin_tiles(q))
+	if (done == ~0ull || umd12_inner_work_lost(q->dev))
+		return FALSE;
+	if ((!m->saved && !make_storage(q, r)) || !begin_tiles(q, done))
 		return FALSE;
 	c = q->tiles;
 	if (p->saved) {
