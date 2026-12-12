@@ -39,6 +39,10 @@ pub(super) const FILES: [&str; 8] = [
     "handover.ps1",
     "uninstall.ps1",
 ];
+/// Guesthouse Tools' setup, signed (guest/windows-tools), which installs all of the above with the
+/// window app and the display driver. Windows setup runs it from the install disc where the program
+/// folder has it; a release has it, a build from source doesn't.
+pub(super) const TOOLS_SETUP: &str = "guesthouse-tools-setup.exe";
 /// The guest's window and tray icon, about 30 MB: sent only where the guest's copy isn't this one, so
 /// a start doesn't carry it each time. A build without it sends none, and a guest keeps the one it has.
 const WINDOW_APP: &str = "guesthouse-guest-app.exe";

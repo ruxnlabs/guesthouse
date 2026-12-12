@@ -338,8 +338,10 @@ impl Run<'_> {
     /// its own files. The service is never ended by force: that would cut off machines that are
     /// still shutting down, so one that won't stop fails the step, and the person is told.
     fn stop(&mut self) -> StepResult {
-        // Windows 10 is refused here, before anything is changed. setup.ps1 checks again.
+        // Windows 10 is refused here, before anything is changed, where the product needs 11.
+        // setup.ps1 checks again.
         if self.ctx.mode == Mode::Install
+            && product::NEEDS_WINDOWS_11
             && !self.ctx.dry_run
             && let Some(build) = system::windows_build()
             && build < FIRST_WINDOWS_11
@@ -392,6 +394,11 @@ impl Run<'_> {
             ));
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Programs an earlier run set aside, as something ran them, once nothing does.
+        let aside = archive::remove_set_aside(&dir);
+        if aside > 0 {
+            log::say(&format!("  {aside} files an earlier install set aside deleted"));
+        }
 
         // The app's, the viewer's and the screen's folders hold only this version's files: what an
         // earlier one had and this one doesn't is deleted, and a folder left empty with it (the

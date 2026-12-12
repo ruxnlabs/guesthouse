@@ -27,6 +27,12 @@
 # names the folder holding what guest/drivers/windows-display/BUILDING.md builds: GuesthouseDisplay.dll and
 # GuesthouseDisplay.inf. GUESTHOUSE_DISPLAY_DRIVER does the same. Without it a build for this PC still
 # works, and its Windows machines stay on the basic display. The source stage refuses, as that's a release.
+#
+# GUESTHOUSE_TOOLS names a folder holding Guesthouse Tools for the x64 guest, signed (guest/windows-tools):
+# the signed payload as payload/ and the signed setup as guesthouse-tools-setup.exe. The payload stage then
+# gives the guests those same signed files in place of what it builds, the display driver among them when
+# --display-driver names none, and the install disc runs the setup. Without it Windows guests are set up
+# by the scripts, with the unsigned builds.
 set -eu
 
 QEMU_TAG=v11.1.3
@@ -50,6 +56,10 @@ VIRGL_SERVER=virgl_render_server
 APP_ID=io.github.xnixy.Guesthouse
 ARCH=x86_64
 DISPLAY_DRIVER=${GUESTHOUSE_DISPLAY_DRIVER:-}
+TOOLS=${GUESTHOUSE_TOOLS:-}
+TOOLS_SETUP=guesthouse-tools-setup.exe
+# What the guest's start sends from the program folder that Guesthouse Tools has signed copies of.
+TOOLS_SIGNED='guesthouse-guest.exe guesthouse-guest-app.exe nvapi64.dll'
 DRIVER_SOURCE=guest/drivers/windows-display
 # What the app wants in the program folder, in app-core's display.rs.
 DRIVER_FOLDER=display-driver
@@ -641,6 +651,26 @@ stage_guest_window_app() {
         "${CARGO_TARGET_DIR:-$REPO/target}/$target/release/guesthouse-guest-app.exe"
 }
 
+# The signed setup and its signed copies of what the stages above built, over those (GUESTHOUSE_TOOLS).
+stage_signed_tools() {
+    if [ -z "$TOOLS" ]; then
+        say "there's no Guesthouse Tools setup in this build, so its Windows machines are set up by the scripts"
+        return 0
+    fi
+    [ -s "$TOOLS/$TOOLS_SETUP" ] || die "$TOOLS has no $TOOLS_SETUP."
+    [ -s "$TOOLS/payload/guesthouse-guest.exe" ] || die "$TOOLS has no payload/ with the guest's program."
+    cp "$TOOLS/$TOOLS_SETUP" "$OUT/stage/guest/$TOOLS_SETUP"
+    for name in $TOOLS_SIGNED; do
+        [ ! -f "$TOOLS/payload/$name" ] || cp "$TOOLS/payload/$name" "$OUT/stage/guest/$name"
+    done
+    if [ -z "$DISPLAY_DRIVER" ]; then
+        DISPLAY_DRIVER=$TOOLS/payload/idd/pkg
+    elif ! cmp -s "$DISPLAY_DRIVER/GuesthouseDisplay.dll" "$TOOLS/payload/idd/pkg/GuesthouseDisplay.dll"; then
+        say "--display-driver isn't the build in Guesthouse Tools: guests that have the setup's get this one installed over it"
+    fi
+    say "Guesthouse Tools is $OUT/stage/guest/$TOOLS_SETUP"
+}
+
 # A build that isn't really one would only show up in a guest, much later.
 check_display_driver() {
     for name in $DRIVER_BUILT; do
@@ -665,6 +695,8 @@ copy_display_driver() {
     for name in $DRIVER_BUILT; do
         cp "$DISPLAY_DRIVER/$name" "$target/"
     done
+    # A catalog the release signed, so guests trust its publisher and make no certificate of their own.
+    [ ! -f "$DISPLAY_DRIVER/GuesthouseDisplay.cat" ] || cp "$DISPLAY_DRIVER/GuesthouseDisplay.cat" "$target/"
     for name in $DRIVER_SETUP; do
         cp "$REPO/$DRIVER_SOURCE/setup/$name" "$target/"
     done
@@ -747,6 +779,7 @@ stage_payload() {
     stage_nvapi_shim
     stage_guest_app
     stage_guest_window_app
+    stage_signed_tools
     copy_display_driver
     fetch_openssh
     fetch_from_virtio_win "$SERIAL_DRIVER_FOLDER" "$SERIAL_DRIVER_FILES" "virtio-win's serial driver" \

@@ -6,6 +6,10 @@
 //!
 //! The driver is a build's DLL and INF, which aren't in git: a program folder without them still
 //! gives the helper, and says the guest has no screen of ours.
+//!
+//! A guest with Guesthouse Tools (guest/windows-tools) has the driver and the helper, signed, in
+//! `C:\Program Files\Guesthouse`. Where those are the very files the host would give, none are
+//! given, a copy given before goes, and `display.ps1` uses the installed ones.
 
 use std::path::Path;
 
@@ -30,6 +34,10 @@ const SCRIPT_NAME: &str = "display.ps1";
 const HELPER_NAME: &str = "guesthouse-screen-helper.exe";
 /// The driver's files in the guest's folder, where `sign-and-install.ps1` looks for them.
 const PACKAGE: &str = "pkg";
+/// Where Guesthouse Tools installs, from the root of the guest's volume: the helper in it, the
+/// driver's folder as the Linux host lays it out, with `pkg` in it.
+const INSTALLED: &str = r"Program Files\Guesthouse";
+const INSTALLED_DRIVER: &str = r"Program Files\Guesthouse\idd";
 
 /// Gives the guest what its screen needs, from the folder the program is in.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
@@ -49,11 +57,27 @@ fn give_from(beside: Option<&Path>, guest: &GuestVolume, sink: &dyn Sink) -> Res
     guest.write(folder.join("sign-and-install.ps1"), INSTALLER).map_err(said)?;
     guest.write(folder.join("vdd_settings.xml"), SETTINGS).map_err(said)?;
     let source = |from: &str| beside.map(|beside| beside.join(from)).filter(|path| path.is_file());
-    let mut copies =
-        vec![(source(HELPER), folder.join(HELPER_NAME), HELPER.to_owned(), "the screen's helper")];
+    let mut copies = Vec::new();
+    let helper = source(HELPER);
+    if helper
+        .as_deref()
+        .is_some_and(|from| installed_is(guest, from, &Path::new(INSTALLED).join(HELPER_NAME)))
+    {
+        installed_instead(guest, &[folder.join(HELPER_NAME)], "the screen's helper", sink);
+    } else {
+        copies.push((helper, folder.join(HELPER_NAME), HELPER.to_owned(), "the screen's helper"));
+    }
     let driver: Vec<_> =
         DRIVER_FILES.iter().map(|name| source(&format!(r"{DRIVER_FOLDER}\{name}"))).collect();
-    if driver.iter().all(Option::is_some) {
+    let installed_driver = DRIVER_FILES.iter().zip(&driver).all(|(name, from)| {
+        from.as_deref().is_some_and(|from| {
+            installed_is(guest, from, &Path::new(INSTALLED_DRIVER).join(PACKAGE).join(name))
+        })
+    });
+    if installed_driver {
+        let given: Vec<_> = DRIVER_FILES.iter().map(|name| folder.join(PACKAGE).join(name)).collect();
+        installed_instead(guest, &given, "Guesthouse's display driver", sink);
+    } else if driver.iter().all(Option::is_some) {
         for (name, from) in DRIVER_FILES.iter().zip(driver) {
             let named = format!(r"{DRIVER_FOLDER}\{name}");
             copies.push((from, folder.join(PACKAGE).join(name), named, "Guesthouse's display driver"));
@@ -78,6 +102,28 @@ fn give_from(beside: Option<&Path>, guest: &GuestVolume, sink: &dyn Sink) -> Res
         }
     }
     Ok(())
+}
+
+/// Whether the guest's install has `from`'s very bytes at `installed`.
+#[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
+fn installed_is(guest: &GuestVolume, from: &Path, installed: &Path) -> bool {
+    let Ok(given) = std::fs::read(from) else { return false };
+    guest.read(installed, given.len() as u64 + 1).is_ok_and(|kept| kept == given)
+}
+
+/// The guest's install has these files as the host would give them: a copy given before goes, so
+/// `display.ps1` takes the installed one.
+fn installed_instead(guest: &GuestVolume, given: &[std::path::PathBuf], what: &str, sink: &dyn Sink) {
+    let mut removed = false;
+    for file in given.iter().filter(|file| guest.is_file(file)) {
+        match guest.remove_file(file) {
+            Ok(()) => removed = true,
+            Err(error) => sink.problem(format!("The guest's screen: {what} given before stays: {error}")),
+        }
+    }
+    if removed {
+        sink.note(format!("The guest has {what} from Guesthouse Tools, the same as this build's."));
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +182,45 @@ mod tests {
     }
 
     #[test]
+    fn what_guesthouse_tools_installed_is_used_and_not_given_again() {
+        let (program, volume) = scratch("installed");
+        std::fs::write(program.join(HELPER), "helper").unwrap();
+        for name in DRIVER_FILES {
+            std::fs::write(program.join(DRIVER_FOLDER).join(name), name).unwrap();
+        }
+        let guest = GuestVolume::open(&volume).unwrap();
+        let sink = Kept::default();
+        give_from(Some(&program), &guest, &sink).unwrap();
+        let folder = volume.join(GUEST_FOLDER);
+        assert!(folder.join(HELPER_NAME).is_file() && folder.join(PACKAGE).join(DRIVER_FILES[0]).is_file());
+        // The same files installed: those given before go, and nothing is given.
+        let installed = volume.join(INSTALLED_DRIVER).join(PACKAGE);
+        std::fs::create_dir_all(&installed).unwrap();
+        for name in DRIVER_FILES {
+            std::fs::write(installed.join(name), name).unwrap();
+        }
+        std::fs::write(volume.join(INSTALLED).join(HELPER_NAME), "helper").unwrap();
+        give_from(Some(&program), &guest, &sink).unwrap();
+        assert!(!folder.join(HELPER_NAME).exists());
+        for name in DRIVER_FILES {
+            assert!(!folder.join(PACKAGE).join(name).exists(), "{name}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(folder.join(SCRIPT_NAME)).unwrap(),
+            SCRIPT,
+            "the script still goes"
+        );
+        // A newer build than the installed one is given again.
+        std::fs::write(program.join(DRIVER_FOLDER).join(DRIVER_FILES[0]), "newer").unwrap();
+        give_from(Some(&program), &guest, &sink).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join(PACKAGE).join(DRIVER_FILES[0])).unwrap(), "newer");
+        assert!(folder.join(PACKAGE).join(DRIVER_FILES[1]).is_file(), "a build goes whole");
+        assert!(!folder.join(HELPER_NAME).exists());
+        assert_eq!(problems(&sink), 0);
+        let _ = std::fs::remove_dir_all(program.parent().unwrap());
+    }
+
+    #[test]
     fn the_scripts_agree_on_where_things_are() {
         let report = crate::guest::REPORT;
         assert!(report.contains(&format!(r"'C:\{GUEST_FOLDER}\{SCRIPT_NAME}'")));
@@ -147,5 +232,14 @@ mod tests {
         }
         // The helper's own word for the mode the task starts it in.
         assert!(SCRIPT.contains("'--follow-session'"));
+        // Where Guesthouse Tools installs (guest/windows-tools/payload.sh), and what it says it installed.
+        assert!(SCRIPT.contains("Join-Path $env:ProgramFiles 'Guesthouse'"));
+        assert!(SCRIPT.contains("'idd'") && SCRIPT.contains("'installed.txt'"));
+        let payload = include_str!("../../../../guest/windows-tools/payload.sh");
+        assert!(
+            payload.contains(&format!("\"$out/{HELPER_NAME}\"")) && payload.contains("$out/idd/pkg/$name")
+        );
+        let setup = include_str!("../../../../guest/windows-tools/setup.ps1");
+        assert!(setup.contains("$installedFile = Join-Path $driver 'installed.txt'"));
     }
 }

@@ -4,7 +4,7 @@
 //! `Test-RunsFrom` in setup.ps1, which decides whether the screen helper's task is its to remove.
 //! Certificates are made in memory, so no certificate store or account's rights are involved.
 
-use crate::{functions_from, quote, run, shell};
+use crate::{Scratch, functions_from, quote, run, shell};
 use std::path::{Path, PathBuf};
 
 fn install_script() -> PathBuf {
@@ -95,7 +95,7 @@ fn a_signature_windows_does_not_trust_is_not() {
 #[test]
 fn only_a_task_that_runs_from_its_folder_is_its_own() {
     let Some(shell) = shell() else { return };
-    let folder = r"C:\Program Files\Guesthouse Tools";
+    let folder = r"C:\Program Files\Guesthouse";
     let task = |execute: &str| {
         format!("([pscustomobject]@{{ Actions = @([pscustomobject]@{{ Execute = '{execute}' }}) }})")
     };
@@ -108,10 +108,10 @@ fn only_a_task_that_runs_from_its_folder_is_its_own() {
              Test-RunsFrom '{folder}' {}\n\
              Test-RunsFrom '{folder}' {}",
             functions_from(&tools_script("setup.ps1"), &["Test-RunsFrom"]),
-            task(r"C:\Program Files\Guesthouse Tools\guesthouse-screen-helper.exe"),
-            task(r#""C:\Program Files\Guesthouse Tools\guesthouse-screen-helper.exe""#),
+            task(r"C:\Program Files\Guesthouse\guesthouse-screen-helper.exe"),
+            task(r#""C:\Program Files\Guesthouse\guesthouse-screen-helper.exe""#),
             task(r"C:\Guesthouse\display\guesthouse-screen-helper.exe"),
-            task(r"C:\Program Files\Guesthouse Tools Old\guesthouse-screen-helper.exe"),
+            task(r"C:\Program Files\Guesthouse Tools\guesthouse-screen-helper.exe"),
         ),
     );
     assert_eq!(said.code, Some(0), "{said}");
@@ -132,4 +132,96 @@ fn its_scripts_parse() {
         let said = run(shell, &command);
         assert_eq!(said.last(), "parsed", "{}: {said}", script.display());
     }
+}
+
+/// What guest-tools.ps1 answers when the agent's service is set up, or on its way through a hand-over,
+/// is a setup that worked; a failure, or no answer, is not.
+#[test]
+fn the_setup_takes_the_guest_tools_answers_a_start_takes() {
+    let Some(shell) = shell() else { return };
+    let said = run(
+        shell,
+        &format!(
+            "$ErrorActionPreference = 'Stop'\n{}\
+             foreach ($answer in 'tools installed; the session helper is new (agent 4)', 'tools current (agent 4)',
+                 'agent updated (agent 4)', 'handing over (agent 4)', 'handover running (agent 4)',
+                 'FAILED: no guesthouse-guest.exe to run the service with (agent 4)', '') {{ Test-ToolsAnswer $answer }}",
+            functions_from(&tools_script("setup.ps1"), &["Test-ToolsAnswer"]),
+        ),
+    );
+    assert_eq!(said.code, Some(0), "{said}");
+    assert_eq!(said.lines(), ["True", "True", "True", "True", "True", "False", "False"], "{said}");
+}
+
+/// The setup's run of sign-and-install.ps1, with Windows stood in: a build it installed and whose device
+/// works is left alone; another one is installed, written down as installed, and given the take-over at
+/// the default size where the host gave none; a restart Windows asks for is said.
+#[test]
+fn the_setup_installs_a_driver_build_once() {
+    let Some(shell) = shell() else { return };
+    let scratch = Scratch::new();
+    let driver = scratch.path("idd");
+    std::fs::create_dir_all(driver.join("pkg")).unwrap();
+    for name in ["GuesthouseDisplay.dll", "GuesthouseDisplay.inf"] {
+        std::fs::write(driver.join("pkg").join(name), name).unwrap();
+    }
+    std::fs::write(driver.join("vdd_settings.xml"), "settings").unwrap();
+    std::fs::write(
+        driver.join("sign-and-install.ps1"),
+        "param($Folder)\n'Added driver packages:  1'\n'update True error 0 reboot True'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        driver.join("install-take-over.ps1"),
+        "param([int]$Width, [int]$Height, [int]$Hz)\n\"the take-over runs at ${Width}x$Height $Hz Hz\"\n",
+    )
+    .unwrap();
+    let pd = scratch.path("pd");
+    std::fs::create_dir_all(pd.join("Guesthouse")).unwrap();
+    let install = |device: &str| {
+        run(
+            shell,
+            &format!(
+                "$ErrorActionPreference = 'Stop'\n{}\
+                 $env:ProgramData = {pd}
+                 $driver = {driver}
+                 $installer = Join-Path $driver 'sign-and-install.ps1'
+                 $takeOver = Join-Path $driver 'install-take-over.ps1'
+                 $package = Join-Path $driver 'pkg'
+                 $buildFiles = 'GuesthouseDisplay.dll', 'GuesthouseDisplay.inf'
+                 $installedFile = Join-Path $driver 'installed.txt'
+                 $publisherFile = Join-Path $driver 'publisher.txt'
+                 $takeOverSize = 1920, 1080, 60
+                 function Say([string]$Line) {{ \"said: $Line\" | Out-Host }}
+                 function Get-CatalogSigner {{ $null }}
+                 $global:device = '{device}'
+                 function Get-DisplayDevices {{ [pscustomobject]@{{ Status = $global:device }} }}
+                 function powershell.exe {{ $global:device = 'OK'; & $args[4] $args[5] }}
+                 \"restart $(Install-Driver)\"",
+                functions_from(&tools_script("setup.ps1"), &["Install-Driver", "Get-DriverBuild"]),
+                pd = quote(&pd),
+                driver = quote(&driver),
+            ),
+        )
+    };
+    let said = install("OK");
+    assert_eq!(said.code, Some(0), "{said}");
+    assert_eq!(said.last(), "restart True", "{said}");
+    assert!(
+        said.stdout.contains("said: Windows has the display driver, and its device is working"),
+        "{said}"
+    );
+    assert!(said.stdout.contains("said:   the take-over runs at 1920x1080 60 Hz"), "{said}");
+    let build = std::fs::read_to_string(driver.join("installed.txt")).unwrap();
+    assert!(build.trim().contains('-'), "{build}");
+    let said = install("OK");
+    assert_eq!(said.last(), "restart False", "{said}");
+    assert!(said.stdout.contains("said: Windows has this display driver already"), "{said}");
+    assert!(!said.stdout.contains("Added driver packages"), "{said}");
+    // A device that stopped working gets the build again; a size the host gave stays.
+    std::fs::write(pd.join("Guesthouse").join("take-over.txt"), "2560 1440 144").unwrap();
+    let said = install("Error");
+    assert_eq!(said.code, Some(0), "{said}");
+    assert!(said.stdout.contains("Added driver packages"), "{said}");
+    assert!(!said.stdout.contains("the take-over runs"), "{said}");
 }

@@ -12,19 +12,24 @@
 #                                        driver, over a folder holding those two files and nothing else:
 #                                        powershell -File guest/drivers/windows-display/setup/make-catalog.ps1 FOLDER
 #                                        Without one the guest signs the build itself, as the hosts do now.
+#                guesthouse-guest.exe           cargo build --release -p guesthouse-guest (Windows)
+#                guesthouse-guest-app.exe       optional, the window app: packaging/build-release.sh's
+#                                               stage_guest_window_app says how it builds off Windows
 #                guesthouse-screen-helper.exe   cargo build --release -p guesthouse-screen-helper (Windows)
 #                nvapi64.dll                    guest/nvapi-shim/nvapi-shim.sh
 #                uninstall.exe   optional: guesthouse-setup --pack --uninstaller --exe TOOLS_EXE --version V
 #                                --out BUILD_DIR/uninstall.exe, so that the signing below covers it too
-#   OUT_DIR    is made new:
+#   OUT_DIR    is made new, in the layout of the guest tools' folder, C:\Program Files\Guesthouse, which a
+#              start writes to as well (guest/windows/guest-tools.ps1, linux/app-core's display.rs):
 #                setup.ps1                      from beside this script
-#                driver/sign-and-install.ps1    the driver's install script, which both the hosts and this run
-#                driver/vdd_settings.xml
-#                driver/pkg/GuesthouseDisplay.dll, .inf, .cat
+#                guest-tools.ps1 and the scripts a start sends it with, setmode.ps1   guest/windows
+#                guesthouse-guest.exe, guesthouse-guest-app.exe
+#                idd/sign-and-install.ps1, install-take-over.ps1, take-over-display.ps1, vdd_settings.xml
+#                idd/pkg/GuesthouseDisplay.dll, .inf, .cat
 #                guesthouse-screen-helper.exe
 #                nvapi64.dll
 #                uninstall.exe                  when BUILD_DIR has one
-#                LICENSE, driver/LICENSE, driver/LICENSE-MS-PL
+#                LICENSE, idd/LICENSE, idd/LICENSE-MS-PL
 #
 # Signing, in two hand-offs to the signing PC (scripts/sign/sign.sh in the lab; it signs .exe .dll .cat in
 # place and leaves alone what already carries a signature):
@@ -38,17 +43,24 @@
 #      where TOOLS_EXE is windows/setup built for x86_64-pc-windows-msvc with --features tools, and
 #      guesthouse-setup the packer built for the machine that packs. Signing the packed exe changes nothing
 #      the program reads; guesthouse-setup --check FILE reads the signed copy back.
+# The signed OUT_DIR and the signed setup then go to packaging/build-release.sh (GUESTHOUSE_TOOLS), so
+# what a Linux host sends at a start is these same signed bytes.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 display=$repo/guest/drivers/windows-display
+guest=$repo/guest/windows
 build=${1:?usage: payload.sh BUILD_DIR OUT_DIR}
 out=${2:?usage: payload.sh BUILD_DIR OUT_DIR}
 die() {
 	echo "payload.sh: $*" >&2
 	exit 1
 }
+
+# What a start sends guest-tools.ps1 with (linux/app-core/src/actions/guest_tools.rs, FILES), but the
+# program, which is built, and setmode.ps1, which the console's work runs.
+scripts='agent.ps1 session.ps1 helper-link.ps1 helper-proof.cs console.ps1 handover.ps1 uninstall.ps1 guest-tools.ps1 setmode.ps1'
 
 # A package never carries a private key, whoever made it.
 for file in "$build"/*; do
@@ -57,12 +69,17 @@ for file in "$build"/*; do
 	esac
 done
 
-for name in GuesthouseDisplay.dll GuesthouseDisplay.inf guesthouse-screen-helper.exe nvapi64.dll; do
+for name in GuesthouseDisplay.dll GuesthouseDisplay.inf guesthouse-guest.exe guesthouse-screen-helper.exe nvapi64.dll; do
 	[ -s "$build/$name" ] || die "$build/$name is not there."
 done
-for name in GuesthouseDisplay.dll guesthouse-screen-helper.exe nvapi64.dll; do
+for name in GuesthouseDisplay.dll guesthouse-guest.exe guesthouse-screen-helper.exe nvapi64.dll; do
 	[ "$(head -c 2 "$build/$name")" = MZ ] || die "$build/$name isn't a Windows program."
 done
+if [ -f "$build/guesthouse-guest-app.exe" ]; then
+	[ "$(head -c 2 "$build/guesthouse-guest-app.exe")" = MZ ] || die "$build/guesthouse-guest-app.exe isn't a Windows program."
+else
+	echo "payload.sh: no guesthouse-guest-app.exe in $build: the guests get no window app from this setup" >&2
+fi
 ! grep -q '\$ARCH\$\|\$UMDFVERSION\$' "$build/GuesthouseDisplay.inf" ||
 	die "$build/GuesthouseDisplay.inf is the source's, not the build's."
 if [ -f "$build/GuesthouseDisplay.cat" ]; then
@@ -78,12 +95,18 @@ else
 fi
 
 [ ! -e "$out" ] || die "$out is there already; name a new folder."
-mkdir -p "$out/driver/pkg"
+mkdir -p "$out/idd/pkg"
 cp "$here/setup.ps1" "$out/setup.ps1"
-cp "$display/setup/sign-and-install.ps1" "$display/vdd_settings.xml" "$display/LICENSE" "$display/LICENSE-MS-PL" "$out/driver/"
-for name in GuesthouseDisplay.dll GuesthouseDisplay.inf GuesthouseDisplay.cat; do
-	if [ -f "$build/$name" ]; then cp "$build/$name" "$out/driver/pkg/$name"; fi
+for name in $scripts; do
+	cp "$guest/$name" "$out/$name"
 done
+cp "$display/setup/sign-and-install.ps1" "$display/setup/install-take-over.ps1" "$display/setup/take-over-display.ps1" \
+	"$display/vdd_settings.xml" "$display/LICENSE" "$display/LICENSE-MS-PL" "$out/idd/"
+for name in GuesthouseDisplay.dll GuesthouseDisplay.inf GuesthouseDisplay.cat; do
+	if [ -f "$build/$name" ]; then cp "$build/$name" "$out/idd/pkg/$name"; fi
+done
+cp "$build/guesthouse-guest.exe" "$out/guesthouse-guest.exe"
+if [ -f "$build/guesthouse-guest-app.exe" ]; then cp "$build/guesthouse-guest-app.exe" "$out/guesthouse-guest-app.exe"; fi
 cp "$build/guesthouse-screen-helper.exe" "$out/guesthouse-screen-helper.exe"
 cp "$build/nvapi64.dll" "$out/nvapi64.dll"
 if [ -f "$build/uninstall.exe" ]; then cp "$build/uninstall.exe" "$out/uninstall.exe"; fi

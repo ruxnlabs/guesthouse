@@ -65,6 +65,8 @@ const NVAPI_FOLDER: &str = "System32";
 const NVAPI_SECONDS: u64 = 30;
 const NVAPI_KEPT: &str = "nvapi kept";
 const NVAPI_NEEDED: &str = "nvapi needed";
+/// The guest's program folder has this copy already, as Guesthouse Tools' setup puts it there.
+const NVAPI_STAGED: &str = "nvapi staged";
 const NVAPI_PLACED: &str = "nvapi placed";
 const NVAPI_RESTORED: &str = "nvapi restored";
 const NVAPI_NO_SOURCE: &str = "nvapi no source";
@@ -301,11 +303,14 @@ fn without_nvapi(list: &str) -> String {
     list.lines().filter(|line| !is_nvapi(line)).map(|line| format!("{line}\n")).collect()
 }
 
-fn nvapi_check_script(hash: &str) -> String {
+/// Whether System32 has this copy, and if not, whether the program folder has it to place from.
+fn nvapi_check_script(hash: &str, staged: &str) -> String {
     format!(
-        "$t = Join-Path $env:windir '{NVAPI_FOLDER}\\{NVAPI_WRAPPER}'; \
+        "$t = Join-Path $env:windir '{NVAPI_FOLDER}\\{NVAPI_WRAPPER}'; $s = {}; \
          if ((Test-Path -LiteralPath $t) -and (Get-FileHash -LiteralPath $t -Algorithm SHA256).Hash -eq '{hash}') \
-         {{ '{NVAPI_KEPT}' }} else {{ '{NVAPI_NEEDED}' }}"
+         {{ '{NVAPI_KEPT}' }} elseif ((Test-Path -LiteralPath $s) -and (Get-FileHash -LiteralPath $s -Algorithm SHA256).Hash -eq '{hash}') \
+         {{ '{NVAPI_STAGED}' }} else {{ '{NVAPI_NEEDED}' }}",
+        quoted(staged)
     )
 }
 
@@ -365,11 +370,13 @@ pub(super) fn place_nvapi_wrapper(task: &mut Task) -> Result<()> {
         return Ok(());
     };
     let hash: String = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02X}")).collect();
-    let said = task.ask_guest(&nvapi_check_script(&hash), NVAPI_SECONDS);
+    let staged = in_program(NVAPI_WRAPPER);
+    let said = task.ask_guest(&nvapi_check_script(&hash, &staged), NVAPI_SECONDS);
     if said.contains(NVAPI_KEPT) {
         return Ok(());
     }
-    if !said.contains(NVAPI_NEEDED) {
+    let has_it = said.contains(NVAPI_STAGED);
+    if !has_it && !said.contains(NVAPI_NEEDED) {
         write_log(
             task.context,
             &format!("nvapi wrapper: the guest didn't say what it has: {}", said.trim()),
@@ -377,8 +384,8 @@ pub(super) fn place_nvapi_wrapper(task: &mut Task) -> Result<()> {
         return Ok(());
     }
     task.step("Placing the NVAPI wrapper");
-    let staged = in_program(NVAPI_WRAPPER);
-    if !put_big_file(task, &local, &staged)? {
+    // The copy Guesthouse Tools' setup installed is this one, signed with the rest: nothing is sent.
+    if !has_it && !put_big_file(task, &local, &staged)? {
         write_log(task.context, "nvapi wrapper: it didn't reach the guest")?;
         task.error = "The NVAPI wrapper did not reach Windows, so DLSS may not find the card.".to_owned();
         return Ok(());

@@ -660,6 +660,29 @@ fn a_guest_with_this_copy_of_the_wrapper_gets_nothing_sent() {
 }
 
 #[test]
+fn the_wrapper_the_tools_setup_installed_goes_to_system32_with_nothing_sent() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    scratch.write("program/guest/nvapi64.dll", "wrapper");
+    let guest = Arc::new(FilesGuest::default());
+    *guest.other_answer.lock().unwrap() = "nvapi staged\r\nnvapi placed\r\n".into();
+    context.agent = guest.clone();
+    let host = RecordingHost::default();
+    let mut task = placing_task(&context, &host);
+    place_nvapi_wrapper(&mut task).unwrap();
+    assert_eq!(task.error, "");
+    assert!(guest.files.lock().unwrap().is_empty(), "the wrapper isn't sent");
+    let requests = guest.requests.lock().unwrap();
+    assert!(requests[0].contains(r"'C:\Program Files\Guesthouse\nvapi64.dll'"), "{}", requests[0]);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1].contains("Copy-Item -LiteralPath 'C:\\Program Files\\Guesthouse\\nvapi64.dll'"),
+        "{}",
+        requests[1]
+    );
+}
+
+#[test]
 fn with_the_wrapper_turned_off_nvidias_nvapi_stays_in_the_list() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);

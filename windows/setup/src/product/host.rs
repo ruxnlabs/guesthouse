@@ -8,6 +8,8 @@ pub const FOLDER: &str = "Guesthouse";
 pub const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Guesthouse";
 /// The service setup.ps1 registers, stopped before its files are replaced.
 pub const SERVICE: Option<&str> = Some("Guesthouse");
+/// Windows 10 is refused: setup.ps1 checks for Windows 11 too.
+pub const NEEDS_WINDOWS_11: bool = true;
 /// What the welcome page says it is.
 pub const SUMMARY: &str = "Windows and Linux machines that use your graphics card.";
 

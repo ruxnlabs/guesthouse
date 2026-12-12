@@ -4,22 +4,26 @@
 use super::Task;
 use super::desktop::{SessionScript, apply_screen, in_program, put_file, run_in_session_text};
 use crate::agent::guest_script;
+use crate::context::Context;
 use crate::display::{
-    DisplayState, Driver, DriverPackage, PACKAGE_FILES, RunningScreen, SUPPORT_FILES, read_state, ring_in,
-    screen_hdr, write_state,
+    CATALOG_FILE, DisplayState, Driver, DriverPackage, PACKAGE_FILES, RunningScreen, SUPPORT_FILES,
+    read_state, ring_in, screen_hdr, write_state,
 };
 use crate::driver_modes::{DriverModes, SETTINGS_FILE, with_rate};
 use crate::failure::Result;
 use crate::gpu_maker::GpuMaker;
 use crate::intel_desktop;
 use crate::log::write_log;
-use crate::machine::REFRESH_RATES;
+use crate::machine::{Machine, REFRESH_RATES};
 use crate::screen_gpu::memory_frames;
 use crate::text::base64_encode;
 use crate::updates::VERSION;
 use guesthouse_daemon::display_note::ScreenNote;
 use guesthouse_daemon::gpu_note::read_note as read_gpu_note;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const APPLY_SCRIPT: &str = include_str!("../../data/apply-display.ps1");
@@ -59,6 +63,8 @@ const HARDWARE_ID: &str = r"Root\GuesthouseDisplay";
 /// The name the INF gives the device, which the install prints beside its state.
 const HARDWARE_NAME: &str = "RDPUDD Chained DD";
 const DEVICE_MARK: &str = "device ";
+/// How the guest starts each line about a file of the driver's it has.
+const FILE_MARK: &str = "file ";
 const WORKING: &str = "working";
 const PLACED_MARK: &str = "placed";
 const INSTALLED_LINE_START: &str = "OK ";
@@ -172,16 +178,77 @@ fn device(task: &Task) -> Option<Device> {
     }
 }
 
-/// Says whether everything got there.
-fn send_package(task: &Task, package: &DriverPackage) -> Result<bool> {
-    let folder = guest_file("pkg");
-    let made = format!("New-Item -ItemType Directory -Force '{folder}' | Out-Null; '{PLACED_MARK}'");
-    let mut placed = task.ask_guest(&made, FOLDER_SECONDS).contains(PLACED_MARK);
+/// The driver's files the guest has in its folder, by their path inside it in lower case
+/// (`pkg\guesthousedisplay.dll`), with each one's SHA-256: what Guesthouse Tools' setup installed
+/// there, or a start before sent. A guest that doesn't answer has none.
+fn guest_driver_files(task: &Task) -> HashMap<String, String> {
+    let folder = guest_file("").trim_end_matches('\\').to_owned();
+    let script = format!(
+        "$f = '{folder}'; Get-ChildItem -LiteralPath $f -Recurse -File -ea 0 | ForEach-Object {{ \
+         '{FILE_MARK}' + (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash + ' ' + \
+         $_.FullName.Substring($f.Length + 1) }}"
+    );
+    let said = task.ask_guest(&script, CHECK_SECONDS);
+    said.lines()
+        .filter_map(|line| line.trim().strip_prefix(FILE_MARK)?.split_once(' '))
+        .map(|(hash, inside)| (inside.trim().to_lowercase(), hash.to_uppercase()))
+        .collect()
+}
+
+fn sha256(file: &Path) -> Result<String> {
+    Ok(Sha256::digest(fs::read(file)?).iter().map(|byte| format!("{byte:02X}")).collect())
+}
+
+/// Whether the guest has this file, with these bytes, at this path inside the driver's folder.
+fn guest_has(has: &HashMap<String, String>, inside: &str, local: &Path) -> Result<bool> {
+    let wanted = sha256(local)?;
+    Ok(has.get(&inside.to_lowercase()).is_some_and(|hash| *hash == wanted))
+}
+
+/// Whether the build in the guest's folder is this one: its DLL and INF, and its catalog when it has one.
+fn guest_has_build(package: &DriverPackage, has: &HashMap<String, String>) -> Result<bool> {
     for name in PACKAGE_FILES {
-        placed &= put_file(task, &package.folder.join(name), &format!("{folder}\\{name}"))?;
+        if !guest_has(has, &format!("pkg\\{name}"), &package.folder.join(name))? {
+            return Ok(false);
+        }
     }
-    for name in SUPPORT_FILES {
-        placed &= put_file(task, &package.folder.join(name), &guest_file(name))?;
+    match package.catalog() {
+        Some(catalog) => guest_has(has, &format!("pkg\\{CATALOG_FILE}"), &catalog),
+        None => Ok(true),
+    }
+}
+
+/// Sends what the guest's folder doesn't have already, and says whether everything got there. A
+/// catalog left there by another build goes when this one has none, as it can't cover this build.
+fn send_package(task: &Task, package: &DriverPackage, has: &HashMap<String, String>) -> Result<bool> {
+    let folder = guest_file("pkg");
+    let mut files: Vec<(PathBuf, String)> = PACKAGE_FILES
+        .iter()
+        .map(|name| (package.folder.join(name), format!("pkg\\{name}")))
+        .chain(package.catalog().map(|catalog| (catalog, format!("pkg\\{CATALOG_FILE}"))))
+        .collect();
+    let new_build = !guest_has_build(package, has)?;
+    let stale_catalog = new_build
+        && package.catalog().is_none()
+        && has.contains_key(&format!("pkg\\{CATALOG_FILE}").to_lowercase());
+    files.extend(SUPPORT_FILES.iter().map(|name| (package.folder.join(name), (*name).to_owned())));
+    let remove = if stale_catalog {
+        format!("Remove-Item -LiteralPath '{folder}\\{CATALOG_FILE}' -Force -ErrorAction Stop; ")
+    } else {
+        String::new()
+    };
+    let made = format!("New-Item -ItemType Directory -Force '{folder}' | Out-Null; {remove}'{PLACED_MARK}'");
+    let mut placed = task.ask_guest(&made, FOLDER_SECONDS).contains(PLACED_MARK);
+    let mut kept = 0;
+    for (local, inside) in files {
+        if guest_has(has, &inside, &local)? {
+            kept += 1;
+            continue;
+        }
+        placed &= put_file(task, &local, &guest_file(&inside))?;
+    }
+    if kept > 0 {
+        write_log(task.context, &format!("display driver: {kept} of its files are in the guest already"))?;
     }
     Ok(placed)
 }
@@ -198,9 +265,15 @@ fn went_in(said: &str) -> bool {
 /// Signs the driver on this machine, installs it, and leaves a task that makes it the display at logon.
 /// This boot's take-over is `apply-display.ps1`'s: two scripts at it together can leave the screen at 800x600.
 /// A lost upload changes nothing here: whatever is in Windows goes on working, and the next boot tries.
-fn install(task: &Task, package: &DriverPackage, state: &mut DisplayState, found: Device) -> Result<()> {
+fn install(
+    task: &Task,
+    package: &DriverPackage,
+    state: &mut DisplayState,
+    found: Device,
+    has: &HashMap<String, String>,
+) -> Result<()> {
     task.step("Installing the display driver");
-    if !send_package(task, package)? {
+    if !send_package(task, package, has)? {
         write_log(task.context, "display driver: the files did not all arrive")?;
         if found != Device::Working {
             state.reason = NOT_REACHED.to_owned();
@@ -216,11 +289,24 @@ fn install(task: &Task, package: &DriverPackage, state: &mut DisplayState, found
         mark_failed(state, package.id.clone());
         return fail(task, state, DID_NOT_INSTALL, "the install did not finish");
     }
+    take_over(task);
+    now_installed(state, package);
+    state.restart_owed = said.contains(RESTART_MARK);
+    state.swapped_in = found == Device::Working;
+    Ok(())
+}
+
+/// Has the helper at the console make the driver's display the only one, at this machine's size.
+fn take_over(task: &Task) {
     let wanted = Wanted::of(task);
     let hz = if REFRESH_RATES.contains(&wanted.hz) { wanted.hz } else { SAFE_HZ };
     let (width, height) = (wanted.width, wanted.height);
     let script = format!("& '{}' {width} {height} {hz}", guest_file("install-take-over.ps1"));
     task.ask_guest(&script, TAKE_OVER_SECONDS);
+}
+
+/// `package` went in, and has yet to show a picture.
+fn now_installed(state: &mut DisplayState, package: &DriverPackage) {
     state.driver = Driver::Installed;
     state.package.clone_from(&package.id);
     state.failed_package.clear();
@@ -228,10 +314,20 @@ fn install(task: &Task, package: &DriverPackage, state: &mut DisplayState, found
     state.reason.clear();
     state.shown_frames = false;
     state.blank_boots = 0;
-    state.restart_owed = said.contains(RESTART_MARK);
-    state.swapped_in = found == Device::Working;
-    // The install put the shipped settings back in Windows.
+    state.restart_owed = false;
+    state.swapped_in = false;
+    // An install puts the shipped settings back in Windows.
     state.offered_hz = 0;
+}
+
+/// Windows has this build working already, from the guest's own folder, as Guesthouse Tools' setup
+/// installs it: it counts as this app's install, with no second one, and only the take-over is
+/// given this machine's size. Its first boot decides on it as on any new one.
+fn take_as_installed(task: &Task, package: &DriverPackage, state: &mut DisplayState) -> Result<()> {
+    task.step("Taking the display driver Windows has");
+    write_log(task.context, "display driver: Windows has this build already, from the guest's own folder")?;
+    take_over(task);
+    now_installed(state, package);
     Ok(())
 }
 
@@ -278,8 +374,14 @@ fn take_out(task: &Task) -> Result<()> {
 /// Whether this machine's driver stays out of Windows: an Intel card's, unless the stage gives it the
 /// hardware desktop. Windows would have its compositor draw the driver's display on the card.
 fn kept_off(task: &Task) -> bool {
-    task.machine.windows_maker() == Some(GpuMaker::Intel)
-        && !intel_desktop::for_start(task.context, &task.machine).has_display_driver()
+    keeps_driver_out(task.context, &task.machine)
+}
+
+/// The same, for a machine that isn't starting yet: the install disc's, whose setup leaves the driver
+/// out then.
+pub(super) fn keeps_driver_out(context: &Context, machine: &Machine) -> bool {
+    machine.windows_maker() == Some(GpuMaker::Intel)
+        && !intel_desktop::for_start(context, machine).has_display_driver()
 }
 
 /// Takes the driver out if Windows has it, and says why it stays out.
@@ -326,7 +428,12 @@ fn make_sure_of_driver(task: &Task, state: &mut DisplayState, again: bool) -> Re
         _ => again || state.failed_package != package.id,
     };
     if wanted {
-        install(task, &package, state, found)?;
+        let has = guest_driver_files(task);
+        if found == Device::Working && guest_has_build(&package, &has)? {
+            take_as_installed(task, &package, state)?;
+        } else {
+            install(task, &package, state, found, &has)?;
+        }
     }
     Ok(())
 }

@@ -243,6 +243,53 @@ fn the_answer_disc_has_the_agents_port_driver_when_the_program_folder_has_it() {
     }
 }
 
+#[test]
+fn the_answer_disc_has_the_tools_setup_when_the_program_folder_has_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_install_files(&scratch, &context);
+    let vm = machine(&context);
+    let listing = |context: &Context| {
+        make_answer_disc(context, &vm).unwrap();
+        let path = answer_disc_path(context, &vm);
+        let listing = Command::new("isoinfo").args(["-J", "-f", "-i"]).arg(&path).output().unwrap().stdout;
+        String::from_utf8_lossy(&listing).into_owned()
+    };
+    let setup = format!("/{}", super::guest_tools::TOOLS_SETUP);
+    assert!(!listing(&context).lines().any(|line| line == setup), "a build from source has none");
+    scratch.write(&format!("program/guest/{}", super::guest_tools::TOOLS_SETUP), "MZ signed");
+    let listing = listing(&context);
+    assert!(listing.lines().any(|line| line == setup), "{listing}");
+    assert!(
+        listing.lines().any(|line| line == "/guest-tools.ps1"),
+        "the scripts stay, for a setup that fails"
+    );
+    assert!(!listing.contains(DISPLAY_DRIVER_OFF), "an NVIDIA machine's setup puts the driver in");
+    // The disc's setup.ps1 is what runs it, and tells it the same.
+    let setup_ps1 =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows/setup.ps1"))
+            .unwrap();
+    assert!(setup_ps1.contains(&format!("'{}'", super::guest_tools::TOOLS_SETUP)));
+    assert!(setup_ps1.contains(&format!("'{DISPLAY_DRIVER_OFF}'")));
+    let tools_setup =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows-tools/setup.ps1"))
+            .unwrap();
+    assert!(setup_ps1.contains("$env:GUESTHOUSE_DISPLAY_DRIVER = 'off'"));
+    assert!(tools_setup.contains("$env:GUESTHOUSE_DISPLAY_DRIVER -eq 'off'"));
+}
+
+#[test]
+fn an_intel_machine_in_the_software_desktop_is_set_up_without_the_display_driver() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut vm = machine(&context);
+    assert!(!super::display::keeps_driver_out(&context, &vm));
+    vm.use_windows_card(crate::gpu_maker::GpuMaker::Intel, "0000:03:00.0");
+    fs::create_dir_all(vm.folder(&context)).unwrap();
+    crate::intel_desktop::fall_back(&context, &vm, "a test of the software desktop").unwrap();
+    assert!(super::display::keeps_driver_out(&context, &vm));
+}
+
 /// As in NixOS's store, where the program folder's files can't be written.
 fn make_read_only(folder: &Path) {
     for entry in fs::read_dir(folder).unwrap().flatten() {

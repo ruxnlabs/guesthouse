@@ -25,6 +25,9 @@ const PACKAGE_ID_FILE: &str = "package.txt";
 /// What goes in the folder the driver is signed from, and what goes in `pkg` inside it. The catalog
 /// names every file in `pkg`, so nothing else goes there.
 pub const PACKAGE_FILES: [&str; 2] = ["GuesthouseDisplay.dll", "GuesthouseDisplay.inf"];
+/// The catalog a release makes for those two and signs, which goes in `pkg` with them when the build
+/// has one. Without one, the guest signs the build itself (sign-and-install.ps1).
+pub const CATALOG_FILE: &str = "GuesthouseDisplay.cat";
 /// The licences go along with the driver, wherever it goes.
 pub const SUPPORT_FILES: [&str; 6] = [
     "vdd_settings.xml",
@@ -251,6 +254,11 @@ impl DriverPackage {
             PACKAGE_FILES.iter().chain(&SUPPORT_FILES).all(|name| is_readable(&folder.join(name)));
         let id = fs::read_to_string(folder.join(PACKAGE_ID_FILE)).ok()?.trim().to_owned();
         (all_there && !id.is_empty()).then_some(Self { folder, id })
+    }
+
+    /// The build's signed catalog, when it has one.
+    pub fn catalog(&self) -> Option<PathBuf> {
+        Some(self.folder.join(CATALOG_FILE)).filter(|file| is_readable(file))
     }
 }
 

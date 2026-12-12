@@ -954,3 +954,29 @@ fn what_is_left_of_the_old_folder_goes_later() {
     assert_eq!(fs::read_to_string(tools.data().join("token.txt")).unwrap(), "the token");
     assert!(!did_any(&said, "icacls"), "{said}");
 }
+
+/// The entry in Settings > Apps removes the tools with uninstall.ps1, until Guesthouse Tools' setup has
+/// installed them: then it is the setup's, and a start keeps it so, with only its version and place.
+#[test]
+fn the_entry_is_the_setups_once_the_setup_installed_the_tools() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    let said = tools.run(&Guest::default(), &FIRST);
+    let first = did(&said);
+    assert!(first.contains(&"entry DisplayName=Guesthouse guest tools"), "{said}");
+    assert!(first.iter().any(|line| line.starts_with("entry UninstallString=powershell.exe ")), "{said}");
+    fs::write(tools.program().join("uninstall.exe"), "the setup's").unwrap();
+    let said = tools.run(&Guest { service: true, ..Guest::default() }, &FIRST);
+    let did = did(&said);
+    let uninstaller = tools.program().join("uninstall.exe");
+    assert!(did.contains(&"entry DisplayName=Guesthouse Tools"), "{said}");
+    assert!(did.contains(&"entry Publisher=RUXN LLC"), "{said}");
+    let uninstall = format!("entry UninstallString=\"{}\" --uninstall", uninstaller.display());
+    assert!(did.contains(&uninstall.as_str()), "{said}");
+    let quiet = format!("entry QuietUninstallString=\"{}\" --uninstall --silent", uninstaller.display());
+    assert!(did.contains(&quiet.as_str()), "{said}");
+    assert!(did.contains(&"entry DisplayVersion=9.9.9"), "{said}");
+    assert!(!did.iter().any(|line| line.contains("powershell.exe")), "{said}");
+}

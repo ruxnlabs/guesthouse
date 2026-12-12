@@ -1,5 +1,6 @@
-# Runs as SYSTEM at the end of Windows setup. It installs the agent, stops the machine going to sleep,
-# and puts the driver where the guest looks for it. finish.ps1 does the part that needs the account.
+# Runs as SYSTEM at the end of Windows setup. It installs the agent, through Guesthouse Tools' setup
+# where the disc has it, stops the machine going to sleep, and puts the driver where the guest looks
+# for it. finish.ps1 does the part that needs the account.
 $ErrorActionPreference = 'Continue'
 $program = Join-Path $env:ProgramFiles 'Guesthouse'
 $data = Join-Path $env:ProgramData 'Guesthouse'
@@ -12,16 +13,35 @@ Copy-Item (Join-Path $PSScriptRoot 'setmode.ps1') (Join-Path $program 'setmode.p
 & (Join-Path $PSScriptRoot 'guest-rights.ps1')
 New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP -LocalPort 8765 -RemoteAddress 10.0.2.2 -Action Allow | Out-Null
 # Guesthouse's program, which is the agent, the service that runs it and the helper in each session,
-# with the uninstaller, as a start sends them. A guest whose
-# service could not be made runs the agent from a task at each boot, as before, and a start hands it
-# over to the service once it can.
-$files = @{}
-foreach ($name in 'guesthouse-guest.exe', 'agent.ps1', 'session.ps1', 'helper-link.ps1', 'helper-proof.cs', 'console.ps1',
-    'handover.ps1', 'uninstall.ps1') {
-    $files[$name] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))
+# with the uninstaller, as a start sends them. Guesthouse Tools' setup installs them, with the window
+# app and the display driver, where the disc has one Windows reads as validly signed; a machine on an
+# Intel card is set up without the driver, which its host keeps out. Without that setup, or where it
+# fails, the scripts beside it install the same but the window app and the driver, which the host's
+# first start brings. A guest whose service could not be made runs the agent from a task at each boot,
+# as before, and a start hands it over to the service once it can.
+$toolsLog = Join-Path $data 'guest-tools.log'
+$toolsSetup = Join-Path $PSScriptRoot 'guesthouse-tools-setup.exe'
+$setUp = $false
+if (Test-Path -LiteralPath $toolsSetup) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $toolsSetup
+    if ($signature.Status -eq 'Valid') {
+        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'display-driver-off')) { $env:GUESTHOUSE_DISPLAY_DRIVER = 'off' }
+        $run = Start-Process -FilePath $toolsSetup -ArgumentList '--silent', '--log', ('"{0}"' -f (Join-Path $data 'tools-setup.log')) -Wait -PassThru
+        $setUp = $run.ExitCode -in 0, 3010
+        "Guesthouse Tools' setup, signed by $($signature.SignerCertificate.Subject), ended with $($run.ExitCode)" | Out-File $toolsLog
+    } else {
+        "Guesthouse Tools' setup is not validly signed here ($($signature.Status)), so the scripts set up the tools" | Out-File $toolsLog
+    }
 }
-$tools = & (Join-Path $PSScriptRoot 'guest-tools.ps1')
-$tools | Out-File (Join-Path $data 'guest-tools.log')
+if (-not $setUp) {
+    $files = @{}
+    foreach ($name in 'guesthouse-guest.exe', 'agent.ps1', 'session.ps1', 'helper-link.ps1', 'helper-proof.cs', 'console.ps1',
+        'handover.ps1', 'uninstall.ps1') {
+        $files[$name] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))
+    }
+    $tools = & (Join-Path $PSScriptRoot 'guest-tools.ps1')
+    $tools | Out-File -Append $toolsLog
+}
 if (-not (Get-Service -Name 'GuesthouseAgent' -ErrorAction SilentlyContinue)) {
     $agent = Join-Path $program 'agent.ps1'
     if (-not (Test-Path -LiteralPath $agent)) { Copy-Item (Join-Path $PSScriptRoot 'agent.ps1') $agent -Force }

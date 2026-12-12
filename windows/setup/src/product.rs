@@ -5,7 +5,7 @@
 //!
 //! Without a feature it is Guesthouse for a Windows PC (src/product/host.rs). With `guest` it is
 //! the graphics driver for a Windows machine on a Mac (src/product/guest.rs). With `tools` it is
-//! the display driver and helpers for an x64 Windows machine on a Linux or Windows PC
+//! everything Guesthouse runs in an x64 Windows machine on a Linux or Windows PC
 //! (src/product/tools.rs).
 
 #[cfg(all(feature = "guest", feature = "tools"))]

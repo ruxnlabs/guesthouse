@@ -2,6 +2,7 @@
 
 use super::complete_host_driver;
 use super::desktop::{BOOT_LINE, SERIAL_FILE, count, wait_for_desktop};
+use super::display;
 use super::guest_tools;
 use super::identity::set_up_identity;
 use super::recipe;
@@ -59,6 +60,8 @@ pub(super) const RIGHTS_SCRIPT: &str = "guest-rights.ps1";
 /// The sign-in step every Windows guest shares, which goes before the rights script.
 pub(super) const LOGON_SECRET_SCRIPT: &str = "logon-secret.ps1";
 const TOKEN_ON_DISC: &str = "token.txt";
+/// On the disc of a machine whose display driver stays out, for setup.ps1 to tell Guesthouse Tools' setup.
+pub(super) const DISPLAY_DRIVER_OFF: &str = "display-driver-off";
 
 /// How long the guest gets to put its folder's rights right. A guest made before the rights were set
 /// has every file in the folder looked at once.
@@ -141,6 +144,15 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
         copy_writable(context.paths.guest_files().join(name), files.join(name))?;
     }
     copy_writable(context.paths.guest_files().join(SETMODE_FILE), files.join(SETMODE_FILE))?;
+    // Setup runs Guesthouse Tools' setup in their place, where it reads as validly signed, and the
+    // scripts above where it doesn't. It leaves the display driver out where a start would.
+    let tools_setup = context.paths.guest_files().join(guest_tools::TOOLS_SETUP);
+    if tools_setup.is_file() {
+        copy_writable(tools_setup, files.join(guest_tools::TOOLS_SETUP))?;
+        if display::keeps_driver_out(context, machine) {
+            fs::write(files.join(DISPLAY_DRIVER_OFF), "")?;
+        }
+    }
     copy_writable(context.paths.guest_files().join(RIGHTS_SCRIPT), files.join(RIGHTS_SCRIPT))?;
     copy_writable(context.paths.guest_files().join(LOGON_SECRET_SCRIPT), files.join(LOGON_SECRET_SCRIPT))?;
     if machine.windows_maker() == Some(GpuMaker::Intel) {

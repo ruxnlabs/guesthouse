@@ -274,7 +274,7 @@ fn write_checked(from: &mut dyn Read, path: &Path) -> io::Result<(u64, String)> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = retry(|| File::create(path), path)?;
+    let file = retry(|| create(path), path)?;
     let mut to = BufWriter::with_capacity(1 << 20, file);
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
@@ -290,6 +290,53 @@ fn write_checked(from: &mut dyn Read, path: &Path) -> io::Result<(u64, String)> 
     }
     to.flush().map_err(|e| in_path(e, path))?;
     Ok((size, hex(&hash.finalize())))
+}
+
+/// Opens `path` to be written anew. A program that runs from it can't be written over (Windows'
+/// sharing violation, 32), but can be renamed: it goes aside and the new file takes its name, as
+/// the guest tools' agent runs from the install folder while this replaces it. One that can't be
+/// renamed either gives the first error.
+fn create(path: &Path) -> io::Result<File> {
+    match File::create(path) {
+        Err(e) if e.raw_os_error() == Some(32) && path.is_file() => match set_aside(path) {
+            Ok(_) => File::create(path),
+            Err(_) => Err(e),
+        },
+        other => other,
+    }
+}
+
+/// What a file set aside is called: its name with `.old-` and a number, the same as
+/// guest/windows/guest-tools.ps1 names the programs it sets aside, so either takes away the other's.
+const SET_ASIDE: &str = ".old-";
+
+/// Renames `path` to a name of its own beside it, and gives that name.
+pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!("{SET_ASIDE}{}", stamp.as_nanos()));
+    let aside = path.with_file_name(name);
+    std::fs::rename(path, &aside)?;
+    Ok(aside)
+}
+
+/// Deletes the files set aside in `dir` (not in its folders) once nothing runs them: those still
+/// in use stay until a later run. How many went.
+pub fn remove_set_aside(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((_, number)) = name.rsplit_once(SET_ASIDE) else { continue };
+        let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        if numbered
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// A file that is held open for a moment (an antivirus scanning it) is tried again for a few
@@ -617,6 +664,29 @@ fn pack_usage() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file set aside keeps its name with a number after it, beside where it was, and only such
+    /// files go again: not the new one, not a file whose name only looks like one, not a folder.
+    #[test]
+    fn a_file_set_aside_goes_at_the_next_run() {
+        let dir = std::env::temp_dir().join(format!("rm-aside-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("idd.old-1")).unwrap();
+        let program = dir.join("guesthouse-guest.exe");
+        std::fs::write(&program, b"running").unwrap();
+        let aside = set_aside(&program).unwrap();
+        assert!(!program.exists());
+        assert_eq!(aside.parent(), Some(dir.as_path()));
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("guesthouse-guest.exe.old-"), "{name}");
+        std::fs::write(&program, b"new").unwrap();
+        std::fs::write(dir.join("notes.old-first"), b"not one").unwrap();
+        assert_eq!(remove_set_aside(&dir), 1);
+        assert!(!aside.exists());
+        assert_eq!(std::fs::read(&program).unwrap(), b"new");
+        assert!(dir.join("notes.old-first").exists() && dir.join("idd.old-1").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tree(root: &Path, files: &[(&str, &[u8])]) {
         for (path, bytes) in files {

@@ -56,7 +56,8 @@ winresource = "0.1"
 # Windows PC (src/product.rs). The same program with other names, words and files.
 guest = []
 # Guesthouse Tools, for an x64 Windows machine on a Linux or Windows PC: the display driver with a
-# catalog signed at release, and the signed helpers (src/product/tools.rs). Not with `guest`.
+# catalog signed at release, the agent and its service, the window app and the signed helpers, in the
+# guest tools' own folder (src/product/tools.rs). Not with `guest`.
 tools = []
 
 [lints]

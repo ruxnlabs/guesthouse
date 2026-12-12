@@ -2,10 +2,14 @@
 # and the helper that gives the viewer's keys and pointer to Windows. report.ps1 runs this as SYSTEM
 # at every start, and Send-Line is its. The host puts all of it in C:\Guesthouse\display before each
 # start: this script, the helper, and, when it has a build of the driver, pkg\ with its DLL and INF,
-# vdd_settings.xml and sign-and-install.ps1, whose top says what its certificate means.
+# vdd_settings.xml and sign-and-install.ps1, whose top says what its certificate means. Where Guesthouse
+# Tools has installed the same helper or the same build in C:\Program Files\Guesthouse, signed, the host
+# gives none of it, and this uses the installed one: the driver's folder there is idd\, with its own
+# sign-and-install.ps1 and the release's catalog.
 $displayFolder = 'C:\Guesthouse\display'
-$displayPackage = Join-Path $displayFolder 'pkg'
-$displayInstaller = Join-Path $displayFolder 'sign-and-install.ps1'
+$installed = Join-Path $env:ProgramFiles 'Guesthouse'
+$installedDriver = Join-Path $installed 'idd'
+$driverFiles = 'GuesthouseDisplay.dll', 'GuesthouseDisplay.inf'
 # The build that was installed, or tried: "BUILD installed" or "BUILD tried N".
 $displayMark = Join-Path $displayFolder 'installed.txt'
 $displayLog = Join-Path $displayFolder 'install.log'
@@ -13,15 +17,25 @@ $displayHardwareId = 'Root\GuesthouseDisplay'
 # A build that won't go in is tried at this many starts, then left.
 $displayTries = 3
 $helperProgram = Join-Path $displayFolder 'guesthouse-screen-helper.exe'
+if (-not (Test-Path -LiteralPath $helperProgram)) { $helperProgram = Join-Path $installed 'guesthouse-screen-helper.exe' }
 $helperTask = 'Guesthouse screen helper'
 # One helper as SYSTEM, which keeps another in whichever session has the screen, so the viewer
 # reaches the sign-in screen and Windows' own questions too.
 $helperArguments = '--follow-session'
 
+# The folder the driver is installed from, with pkg\ in it: the one the host gave, or the installed one.
+function Get-DriverFolder {
+    foreach ($folder in $displayFolder, $installedDriver) {
+        $given = (Test-Path -LiteralPath (Join-Path $folder 'sign-and-install.ps1')) -and (Test-Path -LiteralPath (Join-Path $folder 'vdd_settings.xml'))
+        foreach ($name in $driverFiles) { $given = $given -and (Test-Path -LiteralPath (Join-Path (Join-Path $folder 'pkg') $name)) }
+        if ($given) { return $folder }
+    }
+}
+
 # A build is its DLL and INF: a new one has a new name here, and is installed over the old.
-function Get-DisplayBuild {
-    $hashes = foreach ($name in 'GuesthouseDisplay.dll', 'GuesthouseDisplay.inf') {
-        (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $displayPackage $name)).Hash
+function Get-DisplayBuild([string]$Folder) {
+    $hashes = foreach ($name in $driverFiles) {
+        (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path (Join-Path $Folder 'pkg') $name)).Hash
     }
     $hashes -join '-'
 }
@@ -37,22 +51,25 @@ function Test-DisplayDevice {
 
 # Installs the build the host gave, once: gives what to say of it.
 function Install-Display {
-    $given = (Test-Path -LiteralPath $displayInstaller) -and (Test-Path -LiteralPath (Join-Path $displayFolder 'vdd_settings.xml'))
-    foreach ($name in 'GuesthouseDisplay.dll', 'GuesthouseDisplay.inf') {
-        $given = $given -and (Test-Path -LiteralPath (Join-Path $displayPackage $name))
-    }
-    if (-not $given) {
+    $folder = Get-DriverFolder
+    if (-not $folder) {
         if (Test-DisplayDevice) { return 'driver in place; the host gave none' }
         return 'no driver: the host had none to give'
     }
-    $build = Get-DisplayBuild
+    $build = Get-DisplayBuild $folder
     $was = @("$(Get-Content -LiteralPath $displayMark -TotalCount 1 -ErrorAction SilentlyContinue)" -split '\s+')
     $same = $was.Count -ge 2 -and $was[0] -eq $build
     if ($same -and $was[1] -eq 'installed' -and (Test-DisplayDevice)) { return 'driver in place' }
+    # Guesthouse Tools' setup writes the build it installed, as this does.
+    $setupInstalled = "$(Get-Content -LiteralPath (Join-Path $installedDriver 'installed.txt') -TotalCount 1 -ErrorAction SilentlyContinue)".Trim()
+    if ($setupInstalled -eq $build -and (Test-DisplayDevice)) {
+        Set-Content -LiteralPath $displayMark -Value "$build installed" -Encoding ascii
+        return 'driver in place, from Guesthouse Tools'
+    }
     $tries = if ($same -and $was[1] -eq 'tried' -and $was.Count -eq 3) { [int]$was[2] } else { 0 }
     if ($tries -ge $displayTries) { return "driver not installed, after $tries tries: see $displayLog" }
     Set-Content -LiteralPath $displayMark -Value "$build tried $($tries + 1)" -Encoding ascii
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $displayInstaller $displayFolder *> $displayLog
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $folder 'sign-and-install.ps1') $folder *> $displayLog
     if (-not (Test-DisplayDevice)) { return "driver not installed (try $($tries + 1) of $displayTries): see $displayLog" }
     Set-Content -LiteralPath $displayMark -Value "$build installed" -Encoding ascii
     'driver installed'

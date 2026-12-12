@@ -317,3 +317,31 @@ fn a_start_says_the_tools_are_behind() {
     boot(&mut task).unwrap();
     assert_eq!(task.error, NOT_UPDATED);
 }
+
+/// Guesthouse Tools' setup carries what a start sends, and runs guest-tools.ps1 with the same files, so
+/// a guest it installed and a start find the same folder.
+#[test]
+fn the_tools_setup_carries_and_sends_what_a_start_does() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let payload = fs::read_to_string(repo.join("guest/windows-tools/payload.sh")).unwrap();
+    let setup = fs::read_to_string(repo.join("guest/windows-tools/setup.ps1")).unwrap();
+    let scripts: Vec<&str> = payload
+        .lines()
+        .find_map(|line| line.strip_prefix("scripts='")?.strip_suffix('\''))
+        .unwrap()
+        .split(' ')
+        .collect();
+    for name in FILES {
+        assert!(setup.contains(&format!("'{name}'")), "setup.ps1 sends {name}");
+        let built = name == "guesthouse-guest.exe";
+        assert!(
+            scripts.contains(&name) || built && payload.contains(&format!("\"$build/{name}\"")),
+            "payload.sh carries {name}"
+        );
+    }
+    assert!(scripts.contains(&SCRIPT) && scripts.contains(&SETMODE), "{scripts:?}");
+    assert!(payload.contains(&format!("\"$build/{WINDOW_APP}\"")));
+    assert!(payload.contains(&format!("$display/setup/{TAKE_OVER}")));
+    let release = fs::read_to_string(repo.join("packaging/build-release.sh")).unwrap();
+    assert!(release.contains(&format!("TOOLS_SETUP={TOOLS_SETUP}")));
+}
