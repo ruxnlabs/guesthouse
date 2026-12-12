@@ -195,3 +195,27 @@ fn the_scratch_disk_is_read_only_on_virtio_and_the_moved_disk_boots_from_virtio(
     assert!(arguments.iter().any(|word| word == "virtio-blk-pci,drive=hd0,bootindex=1"), "{arguments:?}");
     assert!(!arguments.iter().any(|word| word.contains("scratch")));
 }
+
+/// Going back to a snapshot whose note says nothing of virtio leaves the disk there on an unsure trial.
+/// A Windows from before the move fails it: the disk goes back to NVMe, nothing keeps it there, and the
+/// same start begins the move again.
+#[test]
+fn an_unsure_trial_that_fails_goes_back_to_nvme_and_moves_again() {
+    let rig =
+        rig(NEEDS, STAGED_NOW, "FAILED virtio disk: Windows did not put viostor on the scratch disk\r\n");
+    *rig.host.virtio_disk_failure.lock().unwrap() =
+        Some(Failure::new("The VM did not start: the agent never answered."));
+    let mut task = rig.task();
+    task.machine.virtio_disk = true;
+    task.machine.save_disk_place(&rig.context).unwrap();
+    try_after_going_back(&rig.context, &task.machine).unwrap();
+    boot(&mut task).unwrap();
+    assert_eq!(
+        rig.disks_started(),
+        [(true, false), (false, false), (false, true)],
+        "on virtio, then on NVMe, then with the scratch disk for the move"
+    );
+    let saved = rig.saved(&task);
+    assert!(!saved.virtio_disk && !on_trial(&rig.context, &saved));
+    assert!(!refused_file(&rig.context, &saved).exists(), "the next start moves it again");
+}

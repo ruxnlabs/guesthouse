@@ -112,14 +112,24 @@ fn a_snapshot_is_kept_under_a_tag_with_its_file_beside_it_in_these_bytes() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     for (nvme, automatic, name, bytes) in [
-        (false, false, "first", r#"{"auto":false,"name":"first","nvme":false}"#),
+        (
+            false,
+            false,
+            "first",
+            r#"{"auto":false,"name":"first","nvme":false,"virtio_disk":false,"virtio_net":false}"#,
+        ),
         (
             false,
             true,
             "Automatic: before \"x\"",
-            r#"{"auto":true,"name":"Automatic: before \"x\"","nvme":false}"#,
+            r#"{"auto":true,"name":"Automatic: before \"x\"","nvme":false,"virtio_disk":false,"virtio_net":false}"#,
         ),
-        (true, false, " Ünï\tcødé ", r#"{"auto":false,"name":"Ünï\tcødé","nvme":true}"#),
+        (
+            true,
+            false,
+            " Ünï\tcødé ",
+            r#"{"auto":false,"name":"Ünï\tcødé","nvme":true,"virtio_disk":false,"virtio_net":false}"#,
+        ),
     ] {
         let machine = machine(&context, &scratch, nvme);
         let host = RecordingHost::default();
