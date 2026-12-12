@@ -108,19 +108,23 @@ static void APIENTRY cl_reset12(D3D12DDI_HCOMMANDLIST hcl,
 	UMD12_COMMAND_ALLOCATOR *ca;
 	HRESULT hr;
 
-	if (!cl || !cl->inner || !args)
+	if (!cl)
 		return;
-	ca = args->hDrvCommandAllocator.pDrvPrivate;
+	ca = args ? args->hDrvCommandAllocator.pDrvPrivate : NULL;
+	hr = cl->inner && ca && ca->inner ? ID3D12GraphicsCommandList_Reset(cl->inner, ca->inner, NULL)
+					   : E_INVALIDARG;
+	if (FAILED(hr)) {
+		if (cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListErrorCb)
+			cl->dev->core->pfnSetCommandListErrorCb(cl->runtime, hr);
+		return;
+	}
 	cl->has_present = FALSE;
 	cl->closed = FALSE;
 	if (umd12_views_on)
 		umd12_tr_reset(cl);
-	hr = ID3D12GraphicsCommandList_Reset(cl->inner, ca ? ca->inner : NULL, NULL);
-	if (SUCCEEDED(hr) && cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListDDITableCb &&
+	if (cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListDDITableCb &&
 	    cl->dev->adapter && cl->dev->adapter->cl_table.handle)
 		cl->dev->core->pfnSetCommandListDDITableCb(cl->runtime, cl->dev->adapter->cl_table);
-	if (FAILED(hr) && cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListErrorCb)
-		cl->dev->core->pfnSetCommandListErrorCb(cl->runtime, hr);
 }
 
 static void APIENTRY cl_draw12(D3D12DDI_HCOMMANDLIST hcl, UINT vtx_count, UINT inst_count,
