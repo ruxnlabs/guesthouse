@@ -7,6 +7,7 @@ Only the new temporary directory is modified. Requires Git and util-linux.
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+from random import Random
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,35 @@ def parallel(root):
     print("4 concurrent writers, 512 atomic saves and readbacks passed")
 
 
+def transfers(root):
+    # Exercise pipe backpressure, partial frames, concurrent requests and
+    # unaligned offsets on both sides of the negotiated page limit.
+    def worker(index):
+        path = root / f"transfer-{index}"
+        payload = Random(index).randbytes(2 * 1024**2 + 17)
+        path.write_bytes(payload)
+        for first, second in (("rb", "r+b"), ("r+b", "rb")):
+            with path.open(first, buffering=0) as a, path.open(second, buffering=0) as b:
+                reader, writer = (a, b) if first == "rb" else (b, a)
+                assert os.pread(reader.fileno(), len(payload), 0) == payload
+                chunk = Random(index + len(first)).randbytes(512 * 1024 + 19)
+                assert os.pwrite(writer.fileno(), chunk, 4093) == len(chunk)
+                payload = payload[:4093] + chunk + payload[4093 + len(chunk):]
+                os.fsync(writer.fileno())
+                assert os.pread(reader.fileno(), len(payload), 0) == payload
+        assert path.read_bytes() == payload
+        with path.open("rb", buffering=0) as reader:
+            with path.open("wb", buffering=0) as writer:
+                assert reader.read(1) == b""
+                assert writer.write(payload[:8193]) == 8193
+                os.ftruncate(writer.fileno(), 8191)
+                assert os.pread(reader.fileno(), 8193, 0) == payload[:8191]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(worker, range(4)))
+    print("4 concurrent transfers, unaligned I/O, mixed handles and truncate passed")
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not __debug__:
         sys.exit(__doc__)
@@ -95,3 +125,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=mount) as tmp:
         project(Path(tmp))
         parallel(Path(tmp))
+        transfers(Path(tmp))

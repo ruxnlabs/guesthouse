@@ -27,6 +27,8 @@ DIRECT_IO = 1
 NOFLUSH = 1 << 5
 PARALLEL_DIROPS = 1 << 18
 MAX_WRITE = 256 * 1024
+MAX_PAGES = 128
+MAX_READ = MAX_PAGES * 65536
 EROFS = -30
 MODE, UID, GID, SIZE, ATIME, MTIME, FH, ATIME_NOW, MTIME_NOW = (1 << i for i in range(9))
 SECOND = 10**9
@@ -89,7 +91,8 @@ class Fuse:
         init = self("INIT", 0, pack("=IIII", 7, requested_minor, MAX_WRITE, flags))
         assert unpack_from("=I", init, 12)[0] & PARALLEL_DIROPS == flags & PARALLEL_DIROPS
         major, minor, max_write = unpack("=II12xI40x", init)
-        self.noflush = self.writable and requested_minor >= 35
+        assert unpack_from("=H", init, 28) == (MAX_PAGES,)
+        self.noflush = requested_minor >= 35
         assert (major, minor) == (7, 35 if self.noflush else 31), (major, minor)
         if self.writable:
             assert max_write == MAX_WRITE, max_write
@@ -105,7 +108,7 @@ class Fuse:
         header = self.process.stdout.read(REPLY.size)
         assert len(header) == REPLY.size, f"{label}: short reply header"
         size, status, token = REPLY.unpack(header)
-        assert token == self.unique and REPLY.size <= size <= REPLY.size + 2**20, label
+        assert token == self.unique and REPLY.size <= size <= REPLY.size + MAX_READ, label
         if not (status < 0 if error is None else status == error):
             expected = "an error" if error is None else error
             raise AssertionError(f"{label}: got {status}, expected {expected}")
@@ -376,7 +379,7 @@ def mixed_reads(fs, root):
     first = fs("LOOKUP", ROOT, b"mixed\0")
     ino = node(first)
     fh = fs.open(ino, RDONLY)
-    payload = Random(31).randbytes(256 * 1024)
+    payload = Random(31).randbytes(MAX_PAGES * 4096)
     path.write_bytes(payload)
     refreshed = fs("LOOKUP", ROOT, b"mixed\0")
     assert node(refreshed) == ino
@@ -392,13 +395,25 @@ def mixed_reads(fs, root):
         frames += REQUEST.pack(REQUEST.size + len(data), OP["READ"], fs.unique,
                                ino, 0, 0, os.getpid(), 0) + data
         pending[fs.unique] = payload[offset:offset + size]
-    fs.process.stdin.write(frames)
+    # Leave only part of a fifth header in the pipe. It must survive the
+    # preceding batch and must not hold up any of its four replies.
+    fs.unique += 1
+    header = REQUEST.pack(REQUEST.size + 16, OP["GETATTR"], fs.unique,
+                          ino, 0, 0, os.getpid(), 0)
+    fs.process.stdin.write(frames + header[:11])
     fs.process.stdin.flush()
     while pending:
         size, status, token = REPLY.unpack(fs.process.stdout.read(REPLY.size))
         expected = pending.pop(token)
         assert status == 0 and size == REPLY.size + len(expected)
         assert fs.process.stdout.read(len(expected)) == expected
+
+    fs.process.stdin.write(header[11:] + bytes(16))
+    fs.process.stdin.flush()
+    assert REPLY.unpack(fs.process.stdout.read(REPLY.size)) == (REPLY.size + 104, 0, fs.unique)
+    assert unpack_from("=Q", fs.process.stdout.read(104), 24) == (len(payload),)
+    assert fs("READ", ino, io(fh, 0, MAX_READ)) == payload
+    fs("READ", ino, io(fh, 0, MAX_READ + 1), error=-22)
 
     replacement = root / "replacement"
     replacement.write_bytes(b"new")

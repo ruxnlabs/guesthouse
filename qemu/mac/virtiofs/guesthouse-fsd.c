@@ -680,7 +680,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
             return -22;
         }
         reset_nodes();
-        noflush = writable && in->minor >= 35;
+        noflush = in->minor >= 35;
         /* The guest can queue concurrent lookups and directory reads.
          * The dispatcher still serializes all node and listing changes. */
         struct fuse_init_out init = {
@@ -689,7 +689,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
                                   FUSE_PARALLEL_DIROPS |
                                   (writable ? FUSE_ATOMIC_O_TRUNC : 0)),
             .max_write = writable ? GHFS_MAX_WRITE : 8192,
-            .max_pages = writable ? 65 : 64, .time_gran = 1,
+            .max_pages = GHFS_MAX_PAGES, .time_gran = 1,
             .max_background = 16, .congestion_threshold = 12,
         };
         memcpy(reply.data, &init, sizeof(init));
@@ -1066,13 +1066,37 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < FS_DEPTH; i++) {
         workers[i] = dispatch_queue_create("guesthouse-fsd.io", DISPATCH_QUEUE_SERIAL);
     }
+    /* A single pipe read usually contains the entire request. Keep any
+     * following frames aligned and only read the missing tail of a large
+     * write. submit() never retains pointers into the request. */
     static struct ghfs_request r;
-    while (transfer(false, &r.h, sizeof(r.h))) {
-        if (r.h.len < sizeof(r.h) || r.h.len > sizeof(r) ||
-            !transfer(false, r.args, r.h.len - sizeof(r.h))) {
+    uint8_t *bytes = (uint8_t *)&r;
+    size_t used = 0;
+    for (;;) {
+        while (used < sizeof(r.h)) {
+            ssize_t n = read(STDIN_FILENO, bytes + used, 8192 - used);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                return n == 0 && !used ? 0 : 1;
+            }
+            used += n;
+        }
+        size_t len = r.h.len;
+        if (len < sizeof(r.h) || len > sizeof(r)) {
             return 1;
         }
+        if (used < len) {
+            if (!transfer(false, bytes + used, len - used)) {
+                return 1;
+            }
+            used = len;
+        }
         submit(&r);
+        used -= len;
+        if (used) {
+            memmove(bytes, bytes + len, used);
+        }
     }
-    return 0;
 }

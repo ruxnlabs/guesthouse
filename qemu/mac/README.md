@@ -55,13 +55,19 @@ with guest UID and GID 1000. The host settings bind each grant to the selected
 path, device and inode. These choices leave the mount tag unchanged.
 
 QEMU keeps the virtqueues and sends up to four FUSE requests over private
-pipes. The helper has no mapping of guest RAM. The dispatcher serializes
+pipes. It drains up to four complete replies per callback. The helper can
+read multiple requests at once and retains incomplete frames between reads.
+The helper has no mapping of guest RAM. The dispatcher serializes
 mutations and binds each open file handle to a node and its access mode.
 Reads of up to 8 KiB use the dispatcher's buffer and open descriptor.
-Workers read larger requests from duplicated descriptors. Writable shares use direct I/O
-with positioned writes of up to 256 KiB per request. FLUSH checks the handle.
-With FUSE 7.35 or later, writable shares use FOPEN_NOFLUSH to skip the
-extra request on close. File and directory FSYNC call the Mac's fsync. No crash recovery is promised.
+Workers read larger requests from duplicated descriptors. With FUSE_MAX_PAGES
+the helper offers up to 128 pages per request (512 KiB with 4 KiB pages).
+Both ends accept read replies up to 8 MiB for guests with 64 KiB pages.
+Always upgrade QEMU and the helper together.
+Writable shares use direct I/O with positioned writes of up to 256 KiB per
+request. FLUSH checks the handle. With FUSE 7.35 or later, FOPEN_NOFLUSH
+skips the extra request on close. File and directory FSYNC call the Mac's
+fsync. No crash recovery is promised.
 Entry and attribute timeouts are zero. The service indexes live nodes by
 inode and validates each new lookup against the host file system. Linux can
 queue concurrent lookups and directory reads with FUSE_PARALLEL_DIROPS.
@@ -121,7 +127,8 @@ For the Linux check, use a disposable writable Project Files mount and
 run [test-project.py](virtiofs/test-project.py) as guest UID 1000 with Git
 installed. Run `python3 -IB test-project.py /mnt/Guesthouse`. The test creates
 a temporary repository, exercises editor saves, timestamps and executable
-bits, verifies Git objects and runs four concurrent writers.
+bits, verifies Git objects and runs four concurrent writers. It also checks
+large transfers, unaligned I/O and truncation with the reader still open.
 
 ## Building it
 

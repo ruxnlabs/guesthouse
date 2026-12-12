@@ -56,22 +56,6 @@ static void disconnect_service(GuesthouseFS *fs)
     fs->mounted = false;
 }
 
-static void arm(GuesthouseFS *fs)
-{
-    int64_t when = INT64_MAX;
-    for (unsigned i = 0; i < FS_DEPTH; i++) {
-        Pending *p = &fs->slots[i];
-        if (p->elem) {
-            when = MIN(when, p->expires);
-        }
-    }
-    if (fs->count) {
-        timer_mod(fs->deadline, when);
-    } else {
-        timer_del(fs->deadline);
-    }
-}
-
 /* A local error must never overwrite a partially received reply. */
 static void finish(GuesthouseFS *fs, Pending *p, int error)
 {
@@ -113,20 +97,54 @@ static void failed(void *opaque)
     pump(fs);
 }
 
+/* Deadlines only move forward. Leave the first timer armed across
+ * completions and check which requests are still live when it fires. */
+static void watchdog(void *opaque)
+{
+    GuesthouseFS *fs = opaque;
+    int64_t when = INT64_MAX;
+
+    if (!fs->count) {
+        return;
+    }
+    for (unsigned i = 0; i < FS_DEPTH; i++) {
+        Pending *p = &fs->slots[i];
+        if (p->elem) {
+            when = MIN(when, p->expires);
+        }
+    }
+    if (when <= qemu_clock_get_ms(QEMU_CLOCK_REALTIME)) {
+        failed(fs);
+    } else {
+        timer_mod(fs->deadline, when);
+    }
+}
+
 static void receive_reply(void *opaque)
 {
     GuesthouseFS *fs = opaque;
     struct fuse_out_header *out = &fs->reply->h;
+    /* Drain at most the requests already sent. Only a full set of slots
+     * can have stopped pump() without a writable callback pending. */
+    unsigned outstanding = fs->count - (fs->sending != NULL);
+    bool refill = outstanding == FS_DEPTH;
+
     for (;;) {
-        size_t want = fs->received < sizeof(*out) ? sizeof(*out) : out->len;
+        size_t want;
+        if (fs->received >= sizeof(*out)) {
+            want = out->len;
+        } else {
+            /* With one possible reply we cannot consume the next header. */
+            want = outstanding == 1 ? sizeof(*fs->reply) : sizeof(*out);
+        }
         ssize_t n = read(fs->rx, (uint8_t *)fs->reply + fs->received, want - fs->received);
         if (n < 0 && errno == EINTR) {
             continue;
         }
         if (n < 0 && errno == EAGAIN) {
-            return;
+            break;
         }
-        if (n <= 0) {
+        if (n <= 0 || !outstanding) {
             failed(fs);
             return;
         }
@@ -136,7 +154,7 @@ static void receive_reply(void *opaque)
         }
         Pending *p = &fs->slots[out->unique % FS_DEPTH];
         if (!p->elem || p == fs->sending || out->unique != p->token ||
-            out->len < sizeof(*out) || out->len > sizeof(*fs->reply) || out->error > 0 ||
+            out->len < fs->received || out->len > sizeof(*fs->reply) || out->error > 0 ||
             ((out->error || p->forget) && out->len != sizeof(*out))) {
             failed(fs);
             return;
@@ -147,9 +165,13 @@ static void receive_reply(void *opaque)
                 fs->mounted = !out->error && out->len <= p->capacity;
             }
             finish(fs, p, out->len > p->capacity ? -5 : 0);
-            pump(fs);
-            return;
+            if (--outstanding == 0) {
+                break;
+            }
         }
+    }
+    if (refill && fs->count < FS_DEPTH) {
+        pump(fs);
     }
 }
 
@@ -159,6 +181,8 @@ static void pump(void *opaque)
 {
     GuesthouseFS *fs = opaque;
     struct fuse_in_header *h = &fs->req->h;
+    bool was_blocked = fs->sending != NULL;
+
     while (fs->sending || fs->count < FS_DEPTH) {
         if (fs->sending) {
             ssize_t n = write(fs->tx, (uint8_t *)fs->req + fs->sent, h->len - fs->sent);
@@ -166,7 +190,6 @@ static void pump(void *opaque)
                 continue;
             }
             if (n < 0 && errno == EAGAIN) {
-                qemu_set_fd_handler(fs->tx, NULL, pump, fs);
                 break;
             }
             if (n <= 0) {
@@ -176,7 +199,6 @@ static void pump(void *opaque)
             fs->sent += n;
             if (fs->sent == h->len) {
                 fs->sending = NULL;
-                qemu_set_fd_handler(fs->tx, NULL, NULL, NULL);
             }
             continue;
         }
@@ -219,16 +241,27 @@ static void pump(void *opaque)
             }
             p->token = h->unique = ++fs->sequence * FS_DEPTH + slot;
             p->expires = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 5000;
+            if (!timer_pending(fs->deadline)) {
+                timer_mod(fs->deadline, p->expires);
+            }
             fs->sent = 0;
             fs->sending = p;
         }
     }
-    arm(fs);
+    /* Keep the same handler across partial writes and consecutive stalls. */
+    if (fs->sending && !was_blocked) {
+        qemu_set_fd_handler(fs->tx, NULL, pump, fs);
+    } else if (!fs->sending && was_blocked) {
+        qemu_set_fd_handler(fs->tx, NULL, NULL, NULL);
+    }
 }
 
 static void handle(VirtIODevice *vdev, VirtQueue *vq)
 {
-    pump((GuesthouseFS *)vdev);
+    GuesthouseFS *fs = (GuesthouseFS *)vdev;
+    if (!fs->sending && fs->count < FS_DEPTH) {
+        pump(fs);
+    }
 }
 
 static void ghfs_reset(VirtIODevice *vdev)
@@ -237,9 +270,9 @@ static void ghfs_reset(VirtIODevice *vdev)
     /* With no partial frames, INIT can reset the child on the same
      * pinned directory even if the guest skipped DESTROY. */
     fs->mounted = false;
+    timer_del(fs->deadline);
     if (fs->count) {
         disconnect_service(fs);
-        timer_del(fs->deadline);
         for (unsigned i = 0; i < FS_DEPTH; i++) {
             if (fs->slots[i].elem) {
                 detach(fs, &fs->slots[i]);
@@ -307,11 +340,12 @@ static void realize(DeviceState *dev, Error **errp)
     g_autofree char *service = g_build_filename(dir, "guesthouse-fsd", NULL);
     /* Older helpers without a sandbox reject this argument. GLib closes
      * unrelated descriptors. Do not pass along QEMU's environment either. */
-    char *mode = fs->writable ? "--sandbox-rw" : "--sandbox";
+    const char *mode = fs->writable ? "--sandbox-rw" : "--sandbox";
     if (fs->project) {
         mode = fs->writable ? "--sandbox-project-rw" : "--sandbox-project";
     }
-    char *args[] = { service, mode, fs->path, NULL };
+    g_autofree char *mode_arg = g_strdup(mode);
+    char *args[] = { service, mode_arg, fs->path, NULL };
     char *env[] = { NULL };
     if (!g_spawn_async_with_pipes("/", args, env,
                                   G_SPAWN_CLOEXEC_PIPES | G_SPAWN_DO_NOT_REAP_CHILD,
@@ -327,7 +361,7 @@ static void realize(DeviceState *dev, Error **errp)
     }
     fs->req = g_new0(struct ghfs_request, 1);
     fs->reply = g_new(struct ghfs_reply, 1);
-    fs->deadline = timer_new_ms(QEMU_CLOCK_REALTIME, failed, fs);
+    fs->deadline = timer_new_ms(QEMU_CLOCK_REALTIME, watchdog, fs);
     virtio_init(vdev, VIRTIO_ID_FS, sizeof(struct virtio_fs_config));
     fs->queues[0] = virtio_add_queue(vdev, 256, handle);
     fs->queues[1] = virtio_add_queue(vdev, 256, handle);
