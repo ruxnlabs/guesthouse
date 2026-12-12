@@ -8,8 +8,8 @@
 //!   two dies without V-Cache: the cores of one group, the one AMD's driver ranks highest where
 //!   it ranks them (`cpufreq/amd_pstate_prefcore_ranking`), and the first otherwise.
 //!
-//! A CPU of one kind of core under one L3 has nothing to pin to. The whole VM is kept on the set,
-//! as `taskset` does it: which vCPU runs on which of the cores is still the kernel's to say.
+//! A CPU of one kind of core under one L3 has nothing to pin to. Which CPU of the set each vCPU
+//! gets, and where QEMU's own threads go, is [`crate::pin_layout`]'s to say.
 
 use crate::host::{cpu_list, cpu_numbers, vcache_cpus};
 use std::collections::BTreeMap;
@@ -69,7 +69,7 @@ pub fn preferred_cpus(root: &Path) -> Vec<u32> {
 
 /// Reads CPUs as the kernel lists them: `0-7,16-23`. A word that isn't a number or a range is
 /// left out.
-fn parse_list(text: &str) -> Vec<u32> {
+pub(crate) fn parse_list(text: &str) -> Vec<u32> {
     let mut cpus = Vec::new();
     for part in text.trim().split(',') {
         let (first, last) = part.split_once('-').unwrap_or((part, part));

@@ -87,6 +87,21 @@ impl VmPlan {
         ])
     }
 
+    /// The guest's CPUs: each a core of its own, or two threads to a core where its vCPUs are
+    /// pinned to both threads of the host's cores.
+    fn smp(&self) -> String {
+        if self.thread_pairs && self.cores.is_multiple_of(2) {
+            format!("{},sockets=1,cores={},threads=2", self.cores, self.cores / 2)
+        } else {
+            format!("{0},sockets=1,cores={0}", self.cores)
+        }
+    }
+
+    /// An AMD CPU's guest learns of threads only with this, and QEMU leaves it out unless asked.
+    fn topoext_word(&self) -> &'static str {
+        if self.thread_pairs && self.topoext { ",topoext=on" } else { "" }
+    }
+
     fn common_arguments(&self) -> Vec<String> {
         let mut hyperv = HYPERV_FEATURES.replace(' ', "");
         if self.tpm.is_some() {
@@ -100,9 +115,9 @@ impl VmPlan {
             "-machine",
             "q35,accel=kvm,smm=on",
             "-cpu",
-            &format!("host,{hyperv}"),
+            &format!("host,{hyperv}{}", self.topoext_word()),
             "-smp",
-            &format!("{0},sockets=1,cores={0}", self.cores),
+            &self.smp(),
             "-m",
             &self.ram,
         ]);

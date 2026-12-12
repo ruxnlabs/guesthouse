@@ -192,8 +192,16 @@ pub struct VmPlan {
     pub vars: String,
     /// The folder of the machine's virtual TPM.
     pub tpm: Option<PathBuf>,
-    /// CPUs to run on, as taskset takes them.
+    /// CPUs QEMU starts on, as taskset takes them: all of a pinned machine's, or with `vcpu_pins`
+    /// those of QEMU's own threads.
     pub pin: Option<String>,
+    /// The host CPU of each vCPU, which it is moved to once QEMU is up: see [`crate::pin_layout`].
+    /// Empty leaves the vCPUs where QEMU started.
+    pub vcpu_pins: Vec<u32>,
+    /// The guest's cores have two threads each, as its vCPUs are pinned two to a host core.
+    pub thread_pairs: bool,
+    /// This PC's CPU tells a guest of its threads only when asked to (AMD's `topoext`).
+    pub topoext: bool,
     pub share: Option<String>,
     /// The key the share is served under: see [`crate::agent::share_key`].
     pub share_key: String,
@@ -323,6 +331,9 @@ impl VmPlan {
             vars: machine.vars.clone(),
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
+            vcpu_pins: Vec::new(),
+            thread_pairs: false,
+            topoext: false,
             share: Some(machine.share.clone()).filter(|share| !share.is_empty()),
             // Without its key the share's program serves nothing, and the guest is told the folder
             // didn't come: see `apply_share`, which makes the key the same way.

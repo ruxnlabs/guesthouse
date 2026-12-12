@@ -542,6 +542,22 @@ fn pinning_runs_qemu_through_taskset() {
 }
 
 #[test]
+fn a_guest_pinned_two_to_a_core_is_told_its_cores_have_two_threads() {
+    let (_scratch, mut plan) = plan(&windows(), Boot::Gpu);
+    plan.cores = 8;
+    assert_eq!(value_after(&plan.qemu_arguments(), "-smp"), "8,sockets=1,cores=8");
+    assert!(!value_after(&plan.qemu_arguments(), "-cpu").contains("topoext"));
+    plan.thread_pairs = true;
+    assert_eq!(value_after(&plan.qemu_arguments(), "-smp"), "8,sockets=1,cores=4,threads=2");
+    assert!(!value_after(&plan.qemu_arguments(), "-cpu").contains("topoext"), "only where the CPU has it");
+    plan.topoext = true;
+    assert!(value_after(&plan.qemu_arguments(), "-cpu").ends_with(",topoext=on"));
+    // An odd number can't be in pairs, whatever the plan says.
+    plan.cores = 7;
+    assert_eq!(value_after(&plan.qemu_arguments(), "-smp"), "7,sockets=1,cores=7");
+}
+
+#[test]
 fn sound_is_only_asked_for_when_it_can_work() {
     let (_scratch, mut plan) = plan(&windows(), Boot::Gpu);
     assert_eq!(value_after(&plan.qemu_arguments(), "-audiodev"), "none,id=silent");
