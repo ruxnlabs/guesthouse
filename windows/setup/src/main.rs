@@ -45,6 +45,11 @@
 //! `uninstall.exe`, it takes the place of the one written at the install, which no signature covers.
 //! `--exe FILE` packs onto another build of this program instead of onto itself, which is how the
 //! guest's setup is packed on a Mac (there this program does nothing else).
+//!
+//!     guesthouse-setup --check FILE
+//!
+//! reads a packed setup back on any system, writing nothing: its version and files, each checked
+//! against its SHA-256. The signing PC runs it on a setup it has just signed.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 // On another system only the packer is built; the rest of what it shares is unused there.
@@ -70,10 +75,15 @@ mod ui_pages;
 #[cfg(not(windows))]
 fn main() {
     let args = Args::parse(std::env::args().skip(1));
+    if let Some(file) = &args.check {
+        std::process::exit(archive::check_command(file));
+    }
     if args.pack {
         std::process::exit(archive::pack_command(&args));
     }
-    eprintln!("guesthouse-setup installs on Windows and runs only there; here it only packs (--pack)");
+    eprintln!(
+        "guesthouse-setup installs on Windows and runs only there; here it only packs (--pack) and reads a setup back (--check)"
+    );
     std::process::exit(1);
 }
 
@@ -106,6 +116,8 @@ pub struct Args {
     pub payload: Option<std::path::PathBuf>,
     pub version: Option<String>,
     pub out: Option<std::path::PathBuf>,
+    /// A packed setup to read back (`--check FILE`).
+    pub check: Option<std::path::PathBuf>,
 }
 
 impl Args {
@@ -131,6 +143,7 @@ impl Args {
                 "--payload" => a.payload = args.next().map(Into::into),
                 "--version" => a.version = args.next(),
                 "--out" => a.out = args.next().map(Into::into),
+                "--check" => a.check = args.next().map(Into::into),
                 _ => {}
             }
         }
@@ -176,7 +189,9 @@ fn main() {
     // With no console, a panic would otherwise leave nothing behind.
     std::panic::set_hook(Box::new(|info| log::say(&format!("panic: {info}"))));
 
-    let code = if args.pack {
+    let code = if let Some(file) = &args.check {
+        archive::check_command(file)
+    } else if args.pack {
         archive::pack_command(&args)
     } else if args.ui {
         ui::run(&args)

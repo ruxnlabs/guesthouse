@@ -212,6 +212,63 @@ impl Archive {
     }
 }
 
+impl Archive {
+    /// Reads every stream through and checks each blob against the index, writing nothing: what
+    /// a signed copy is read back with on the signing PC, which isn't Windows. The total size.
+    pub fn verify(&self) -> io::Result<u64> {
+        let mut source = File::open(&self.file)?;
+        let mut total = 0;
+        for stream in &self.index.streams {
+            source.seek(SeekFrom::Start(stream.offset))?;
+            let packed = BufReader::with_capacity(1 << 20, (&mut source).take(stream.packed));
+            let mut xz = XzReader::new(packed, false);
+            for blob in &stream.blobs {
+                let mut hash = Sha256::new();
+                let size = io::copy(&mut (&mut xz).take(blob.size), &mut HashWriter(&mut hash))?;
+                if size != blob.size || hex(&hash.finalize()) != blob.sha256 {
+                    return Err(damaged("a file does not match its index"));
+                }
+                total += size;
+            }
+        }
+        let blobs: std::collections::HashSet<&str> =
+            self.index.streams.iter().flat_map(|s| s.blobs.iter().map(|b| b.sha256.as_str())).collect();
+        if let Some(lost) =
+            self.index.payload.iter().chain(&self.index.ui).find(|e| !blobs.contains(e.sha256.as_str()))
+        {
+            return Err(damaged(format!("{} has no content", lost.path)));
+        }
+        Ok(total)
+    }
+}
+
+/// `--check FILE`: what a packed setup holds, each file read back, on any system. 0 when it
+/// reads whole, 1 when not.
+pub fn check_command(file: &Path) -> i32 {
+    #[cfg(windows)]
+    crate::system::attach_console();
+    let checked = Archive::open(file).and_then(|archive| archive.verify().map(|bytes| (archive, bytes)));
+    match checked {
+        Ok((archive, bytes)) => {
+            println!(
+                "{}: version {}, {} files to install, {:.1} MB, each read back and matching its index",
+                file.display(),
+                archive.index.version,
+                archive.index.payload.len(),
+                bytes as f64 / 1_048_576.0
+            );
+            for entry in &archive.index.payload {
+                println!("  {}  {}", entry.sha256, entry.path);
+            }
+            0
+        }
+        Err(e) => {
+            println!("{}: {e}", file.display());
+            1
+        }
+    }
+}
+
 /// Writes `from` to `path` (making its folder), returning its size and SHA-256.
 fn write_checked(from: &mut dyn Read, path: &Path) -> io::Result<(u64, String)> {
     if let Some(parent) = path.parent() {
@@ -366,6 +423,8 @@ pub struct PackReport {
 /// A blob to pack: its size, a file that has it, and that file's name.
 type Source = (u64, PathBuf, String);
 
+/// What the tests pack with; the command packs with `pack_onto`.
+#[cfg(test)]
 pub fn pack(
     exe: &Path,
     runtime: Option<&Path>,
@@ -374,18 +433,6 @@ pub fn pack(
     out: &Path,
 ) -> io::Result<PackReport> {
     pack_onto(exe, runtime, Some(payload), version, out)
-}
-
-/// The uninstaller, made at the build and not at the install, so that it can be signed: `exe`,
-/// `runtime` and no files to install, which is what `Archive::write_uninstaller` writes. A payload
-/// that carries it as `uninstall.exe` puts it over the one written at the install.
-pub fn pack_uninstaller(
-    exe: &Path,
-    runtime: Option<&Path>,
-    version: &str,
-    out: &Path,
-) -> io::Result<PackReport> {
-    pack_onto(exe, runtime, None, version, out)
 }
 
 fn pack_onto(
@@ -563,6 +610,7 @@ fn pack_usage() -> i32 {
     println!(
         "       guesthouse-setup --pack --uninstaller [--exe FILE] [--runtime DIR] --version V --out FILE"
     );
+    println!("       guesthouse-setup --check FILE");
     2
 }
 
@@ -655,7 +703,8 @@ mod tests {
     fn packs_and_unpacks_without_runtime() {
         let dir = std::env::temp_dir().join(format!("rm-archive-noruntime-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        tree(&dir.join("payload"), &[("setup.ps1", b"param()"), (r"app\guesthouse-app.exe", b"app")]);
+        // The product's own app, whichever product this is built as.
+        tree(&dir.join("payload"), &[("setup.ps1", b"param()"), (crate::product::APP_EXE, b"app")]);
         tree(&dir, &[("stub.exe", b"MZ bare")]);
         let out = dir.join("setup.exe");
         let report = pack(&dir.join("stub.exe"), None, &dir.join("payload"), "1.0.0", &out).unwrap();
@@ -670,6 +719,49 @@ mod tests {
         assert!(small.index.ui.is_empty());
         assert!(small.index.payload.is_empty());
         assert!(small.index.streams.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A setup signed after it was packed (a signature is appended, and the PE header's
+    /// certificate table names it) still reads back whole; a byte changed in a file's stream
+    /// does not.
+    #[test]
+    fn a_signed_setup_reads_back() {
+        let dir = std::env::temp_dir().join(format!("rm-archive-signed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir.join("payload"), &[("setup.ps1", b"param()"), ("driver/pkg/a.dll", b"MZ driver")]);
+        // A bare PE32+ header: the PE header at 0x40, an optional header of 240 bytes.
+        let mut stub = vec![0u8; 0x200];
+        stub[..2].copy_from_slice(b"MZ");
+        stub[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        stub[0x40..0x44].copy_from_slice(b"PE\0\0");
+        stub[0x40 + 20..0x40 + 22].copy_from_slice(&240u16.to_le_bytes());
+        stub[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        std::fs::write(dir.join("stub.exe"), &stub).unwrap();
+        let out = dir.join("setup.exe");
+        pack(&dir.join("stub.exe"), None, &dir.join("payload"), "2.0.0", &out).unwrap();
+        let unsigned = Archive::open(&out).unwrap();
+        assert_eq!(unsigned.verify().unwrap(), 7 + 9);
+
+        let mut bytes = std::fs::read(&out).unwrap();
+        let table = 0x58 + 112 + 4 * 8;
+        let signature = vec![0xa5u8; 1024];
+        let end = bytes.len() as u32;
+        bytes[table..table + 4].copy_from_slice(&end.to_le_bytes());
+        bytes[table + 4..table + 8].copy_from_slice(&(signature.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&signature);
+        std::fs::write(&out, &bytes).unwrap();
+        let signed = Archive::open(&out).unwrap();
+        assert_eq!(signed.index.version, "2.0.0");
+        assert_eq!(signed.index.payload.len(), 2);
+        assert_eq!(signed.verify().unwrap(), 7 + 9);
+        assert_eq!(check_command(&out), 0);
+
+        let at = signed.index.streams[0].offset as usize + 30;
+        bytes[at] ^= 0x55;
+        std::fs::write(&out, &bytes).unwrap();
+        assert!(Archive::open(&out).unwrap().verify().is_err());
+        assert_eq!(check_command(&out), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
