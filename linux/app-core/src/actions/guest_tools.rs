@@ -9,7 +9,8 @@
 //! guest's older tasks once the service runs the new program: after a hand-over the script is sent
 //! again for that. What the guest says goes to the log, and the start goes on with whichever agent
 //! answers. One whose tools couldn't be brought up to date keeps the ones it had, and the start
-//! says so.
+//! says so. One with tools of a later version than this app, as Guesthouse Tools' setup run by hand
+//! installs, keeps them too: the script leaves them, and the start says this app is the older one.
 
 use super::Task;
 use super::desktop::in_data;
@@ -18,35 +19,40 @@ use crate::failure::Result;
 use crate::log::write_log;
 use crate::text::base64_encode;
 use crate::updates::VERSION;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::time::Duration;
 
 const SCRIPT: &str = "guest-tools.ps1";
-/// What the script puts in Program Files, as the program folder and the install disc keep them: the
-/// service's sources and the session's helper's, which share how either tells the VM from a PC, with
-/// what the agent's scripts reach the sessions by, what the viewer's helpers and the agent show each
-/// other their key with, and what the helper runs in the session at the console.
-pub(super) const FILES: [&str; 13] = [
+/// What the script puts in Program Files, as the program folder keeps them:
+/// Guesthouse's own program, which is the agent, the service and the session's helper, with
+/// `agent.ps1`, which the service runs where the program won't, what the agent's scripts reach the
+/// sessions by, what the agent's asks of the viewer's helpers show them their key with, and what the
+/// helper runs in the session at the console. The viewer's helpers are the program's own. A build of the repo that hasn't built the program for
+/// Windows can't send them, which is logged, and the guest keeps the tools it has.
+pub(super) const FILES: [&str; 7] = [
+    "guesthouse-guest.exe",
     "agent.ps1",
-    "agent-service.cs",
-    "session-broker.cs",
-    "session-pipes.cs",
-    "session-windows.cs",
-    "serial-controller.cs",
-    "session-helper.cs",
     "session.ps1",
     "helper-link.ps1",
-    "helper-proof.cs",
     "console.ps1",
     "handover.ps1",
     "uninstall.ps1",
 ];
+/// Guesthouse Tools' setup (guest/windows-tools), which installs all of the above with the window app
+/// and the display driver where the build has one. Windows setup runs it from the install disc, signed
+/// or not: a release packs it from what it built, or takes the signed one, and a build of the repo gets
+/// it from guest/windows-tools/unsigned.sh.
+pub(super) const TOOLS_SETUP: &str = "guesthouse-tools-setup.exe";
+/// The guest's window and tray icon, about 30 MB: sent only where the guest's copy isn't this one, so
+/// a start doesn't carry it each time. A build without it sends none, and a guest keeps the one it has.
+const WINDOW_APP: &str = "guesthouse-guest-app.exe";
 /// The scripts the console's work runs, which a guest keeps a copy of from its install: the one that sets
 /// the basic display's mode, and the display driver's take-over. The script writes each only where
 /// the guest has it.
 const SETMODE: &str = "setmode.ps1";
 const TAKE_OVER: &str = "take-over-display.ps1";
-/// The service's program is compiled in the guest, which takes a few seconds.
+/// Copying the program and the services' hand-over's start take a few seconds.
 const TOOLS_SECONDS: u64 = 120;
 /// The answers after which a hand-over runs: one this start began, and one a start before began.
 const HAND_OVER_UNDER_WAY: [&str; 2] = ["handing over", HANDOVER_RUNNING];
@@ -58,6 +64,8 @@ const HANDOVER_BEGUN: &str = " handing over";
 const HANDED_OVER: &str = " handed over";
 /// The answers of a guest whose tools are this app's now.
 const UP_TO_DATE: [&str; 3] = ["tools installed", "tools current", AGENT_UPDATED];
+/// The answer of a guest whose tools are a later version than this app's, which it names.
+const TOOLS_NEWER: &str = "tools newer ";
 /// The service's agent ends itself for a new one after this answer.
 const AGENT_UPDATED: &str = "agent updated";
 /// What follows every answer: the process of the agent that ran it.
@@ -88,11 +96,27 @@ pub(super) const NOT_UPDATED: &str = "Guesthouse's tools in Windows could not be
      sharing the clipboard and files, app windows, the window's size and setting up the display may not \
      work. The log says why, and the next start tries again.";
 
+/// What a start or the app says when the guest's tools, of version `has`, are later than this app.
+/// They stay as they are, and everything else goes on as with this app's own.
+pub fn newer_tools_note(has: &str) -> String {
+    format!(
+        "Windows has Guesthouse Tools {has}, which is newer than this Guesthouse ({VERSION}), so they were \
+         left as they are. Update Guesthouse on this computer to {has} or later."
+    )
+}
+
+/// The version a guest's answer says its later tools have.
+fn newer_in_guest(said: &str) -> Option<String> {
+    let rest = said.strip_prefix(TOOLS_NEWER)?;
+    Some(rest.split(AGENT_MARK).next().unwrap_or_default().trim().to_owned())
+}
+
 /// Brings the guest's tools to this app's, and waits for the agent that comes of it. A guest left
 /// with the tools it had is noted on the task, to be said once the start is done. A script this app
-/// couldn't make is only logged, as the other steps' are: the guest never had it.
-pub(super) fn keep_guest_tools(task: &mut Task) {
-    let Some(mut said) = ask(task) else { return };
+/// couldn't make is only logged, as the other steps' are: the guest never had it. Says whether the
+/// guest has this app's tools now.
+pub(super) fn keep_guest_tools(task: &mut Task) -> bool {
+    let Some(mut said) = ask(task) else { return false };
     // The agent that answers while a hand-over runs may be one it goes on to stop, so only its end
     // says that an agent serves, and nothing else is asked of the guest before it. Once the service
     // runs the new program, the script goes again, for the session's helper to take the old tasks'
@@ -104,11 +128,17 @@ pub(super) fn keep_guest_tools(task: &mut Task) {
         let next = if handed_over && hand_overs <= MOST_HAND_OVERS { ask(task) } else { None };
         let Some(next) = next else {
             task.tools_behind = true;
-            return;
+            return false;
         };
         said = next;
     }
+    if let Some(has) = newer_in_guest(&said) {
+        note(task, &format!("they are {has}'s, later than {VERSION}'s, so they stay as they are"));
+        task.tools_newer = Some(has);
+        return false;
+    }
     task.tools_behind = !settled(task, &said);
+    !task.tools_behind
 }
 
 /// Sends the script, logs the answer and gives it back trimmed, or logs why it couldn't be sent.
@@ -165,6 +195,11 @@ fn send(task: &Task) -> Result<String> {
             base64_encode(&fs::read(folder.join(name))?)
         );
     }
+    if let Ok(bytes) = fs::read(folder.join(WINDOW_APP))
+        && !guest_has(task, WINDOW_APP, &bytes)
+    {
+        script += &format!("    '{WINDOW_APP}' = [Convert]::FromBase64String('{}')\n", base64_encode(&bytes));
+    }
     script += "}\n$refresh = @{\n";
     let paths = &task.context.paths;
     for (name, local) in [
@@ -177,6 +212,19 @@ fn send(task: &Task) -> Result<String> {
     }
     script += &format!("}}\n$version = '{VERSION}'\n{}", guest_script(task.context, SCRIPT)?);
     Ok(task.ask_guest(&script, TOOLS_SECONDS))
+}
+
+/// Whether the guest's program folder has the file with these bytes, by its SHA-256.
+fn guest_has(task: &Task, name: &str, bytes: &[u8]) -> bool {
+    let wanted: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let said = task.ask_guest(&has_script(name), ASK_SECONDS);
+    said.trim().eq_ignore_ascii_case(&wanted)
+}
+
+fn has_script(name: &str) -> String {
+    format!(
+        "(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ProgramFiles 'Guesthouse\\{name}') -ea 0).Hash"
+    )
 }
 
 fn note(task: &Task, said: &str) {

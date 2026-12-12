@@ -19,10 +19,12 @@ mod guest_rights;
 mod guest_tools;
 mod handover;
 mod host_rules;
+mod install_disc;
 mod nv_files;
 mod nv_profiles;
 mod nv_store;
 mod pair_answer;
+mod release_catalog;
 mod screen;
 mod serial_driver;
 mod session;
@@ -139,23 +141,6 @@ fn functions_from(script: &Path, functions: &[&str]) -> String {
         ",
         quote(script)
     )
-}
-
-/// A stand-in for ServiceBase, which pwsh doesn't have, written in `scratch`, so the service's
-/// sources compile there.
-fn service_base_stand_in(scratch: &Scratch) -> PathBuf {
-    let stand = scratch.path("service-base.cs");
-    fs::write(
-        &stand,
-        "namespace System.ServiceProcess { public class ServiceBase { public string ServiceName; public bool CanStop; public bool CanShutdown; \
-         public bool CanHandleSessionChangeEvent; protected virtual void OnStart(string[] args) { } protected virtual void OnStop() { } \
-         protected virtual void OnShutdown() { } protected virtual void OnSessionChange(SessionChangeDescription change) { } \
-         public static void Run(ServiceBase service) { } } \
-         public enum SessionChangeReason { ConsoleConnect = 1, ConsoleDisconnect = 2 } \
-         public struct SessionChangeDescription { public SessionChangeReason Reason { get { return 0; } } public int SessionId { get { return 0; } } } }",
-    )
-    .unwrap();
-    stand
 }
 
 static NEXT: AtomicU32 = AtomicU32::new(0);

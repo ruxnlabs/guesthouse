@@ -43,6 +43,8 @@ struct Guest {
     loses_uploads: AtomicBool,
     /// What the driver's control device answers, and whether Windows then shows 180 Hz.
     control: Mutex<&'static str>,
+    /// What the guest says it has in the driver's folder, as Guesthouse Tools' setup leaves it.
+    folder: Mutex<String>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -57,6 +59,7 @@ impl Guest {
             lands_frames: AtomicBool::new(true),
             loses_uploads: AtomicBool::new(false),
             control: Mutex::new("sent"),
+            folder: Mutex::default(),
             asked: Mutex::default(),
         })
     }
@@ -78,6 +81,9 @@ impl GuestAgent for Guest {
         self.asked.lock().unwrap().push(script.to_owned());
         if script.contains("idd\\") && self.loses_uploads.load(Ordering::Relaxed) {
             return String::new();
+        }
+        if script.contains("Get-FileHash") {
+            return self.folder.lock().unwrap().clone();
         }
         if script.contains("DriverControl") {
             let answer = *self.control.lock().unwrap();
@@ -771,4 +777,122 @@ fn a_driver_an_older_app_took_out_comes_back_when_it_shows_a_picture() {
     assert_eq!((state.driver, state.shown_frames), (Driver::Installed, true));
     assert_eq!((state.failed_package.as_str(), state.reason.as_str()), ("", ""));
     assert_eq!(guest.asked_for("take it out"), 0);
+}
+
+/// What a guest says of the driver's folder when it holds these files of the program folder's build,
+/// each at its path inside it.
+fn folder_holding(rig: &Rig, files: &[(&str, &str)]) -> String {
+    let package = rig.scratch.path("program/display-driver");
+    files
+        .iter()
+        .map(|(name, inside)| {
+            format!("file {} {inside}\r\n", sha256(&package.join(name)).unwrap().to_lowercase())
+        })
+        .collect()
+}
+
+/// The build's own files and where Guesthouse Tools' setup puts them.
+const SETUP_LAYOUT: [(&str, &str); 4] = [
+    ("GuesthouseDisplay.dll", "pkg\\GuesthouseDisplay.dll"),
+    ("GuesthouseDisplay.inf", "pkg\\GuesthouseDisplay.inf"),
+    ("vdd_settings.xml", "vdd_settings.xml"),
+    ("sign-and-install.ps1", "sign-and-install.ps1"),
+];
+
+#[test]
+fn a_build_the_setup_installed_is_taken_as_it_is() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, true));
+    fake_package(&rig.scratch, "build 1");
+    *guest.folder.lock().unwrap() = folder_holding(&rig, &SETUP_LAYOUT);
+    let state = rig.run(boot_display);
+    assert_eq!(state.driver, Driver::Installed);
+    assert_eq!(state.package, "build 1");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0, "no second install");
+    assert_eq!(guest.asked_for("WriteAllBytes('C:\\Program Files\\Guesthouse\\idd"), 0, "nothing sent");
+    assert_eq!(guest.asked_for("install-take-over.ps1' 1920 1080 144"), 1, "at this machine's size");
+    assert!(state.running.unwrap().on_driver);
+    assert!(state.shown_frames);
+    // A start after that is any start with this build in.
+    rig.run(boot_display);
+    assert_eq!(guest.asked_for("Get-FileHash"), 1);
+}
+
+#[test]
+fn a_build_the_guest_has_but_windows_hasnt_is_installed_from_there() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
+    fake_package(&rig.scratch, "build 1");
+    *guest.folder.lock().unwrap() = folder_holding(&rig, &SETUP_LAYOUT);
+    let state = rig.run(boot_display);
+    assert_eq!(state.package, "build 1");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.asked_for("idd\\pkg\\GuesthouseDisplay"), 0, "the build isn't sent again");
+    assert_eq!(guest.asked_for("idd\\vdd_settings.xml"), 0);
+    assert_eq!(guest.asked_for("idd\\LICENSE-MS-PL"), 1, "what it lacks is sent");
+}
+
+#[test]
+fn another_build_in_windows_is_replaced_and_its_catalog_goes() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, true));
+    fake_package(&rig.scratch, "build 2");
+    let mut folder = folder_holding(&rig, &SETUP_LAYOUT[2..]);
+    folder += "file 00 pkg\\GuesthouseDisplay.dll\r\nfile 11 pkg\\GuesthouseDisplay.inf\r\nfile 22 pkg\\GuesthouseDisplay.cat\r\n";
+    *guest.folder.lock().unwrap() = folder;
+    assert_eq!(rig.run(boot_display).package, "build 2");
+    assert_eq!(
+        guest.asked_for(
+            "Remove-Item -LiteralPath 'C:\\Program Files\\Guesthouse\\idd\\pkg\\GuesthouseDisplay.cat'"
+        ),
+        1
+    );
+    assert_eq!(guest.asked_for("idd\\pkg\\GuesthouseDisplay.dll'"), 1);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+}
+
+#[test]
+fn a_build_with_a_signed_catalog_sends_it_and_keeps_the_one_that_covers_it() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
+    fake_package(&rig.scratch, "build 1");
+    rig.scratch.write("program/display-driver/GuesthouseDisplay.cat", "signed for release");
+    rig.run(boot_display);
+    assert_eq!(guest.asked_for("idd\\pkg\\GuesthouseDisplay.cat'"), 1);
+    assert_eq!(guest.asked_for("Remove-Item"), 0);
+    // The setup's own copy of the same build, catalog and all, is taken as it is.
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "working", INSTALLED, true));
+    fake_package(&rig.scratch, "build 1");
+    rig.scratch.write("program/display-driver/GuesthouseDisplay.cat", "signed for release");
+    let mut layout = SETUP_LAYOUT.to_vec();
+    layout.push(("GuesthouseDisplay.cat", "pkg\\GuesthouseDisplay.cat"));
+    *guest.folder.lock().unwrap() = folder_holding(&rig, &layout);
+    rig.run(boot_display);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0);
+    // One whose catalog isn't this build's is installed again.
+    *guest.folder.lock().unwrap() = folder_holding(&rig, &SETUP_LAYOUT);
+    rig.say_this_build_is_in("build 0");
+    rig.run(boot_display);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(guest.asked_for("Remove-Item"), 0);
+}
+
+/// A boot of a guest whose Guesthouse Tools are later than this app, as `keep_guest_tools` finds them.
+fn boot_beside_newer_tools(task: &mut Task) -> Result<()> {
+    task.tools_newer = Some("99.0.0".to_owned());
+    set_up_display(task);
+    Ok(())
+}
+
+#[test]
+fn a_guest_with_later_tools_keeps_their_driver_and_gets_none_of_this_apps() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
+    fake_package(&rig.scratch, "build 1");
+    let state = rig.run(boot_beside_newer_tools);
+    assert_eq!(guest.asked_for("DEVPKEY"), 0, "the driver isn't checked");
+    assert_eq!(guest.asked_for("Get-FileHash"), 0);
+    assert_eq!(guest.asked_for("sign-and-install"), 0, "nor installed");
+    assert_eq!(guest.asked_for("WriteAllBytes('C:\\Program Files\\Guesthouse\\idd"), 0, "nor sent");
+    assert_eq!(state.package, "");
+    let log = fs::read_to_string(rig.context.paths.log_file()).unwrap();
+    assert!(log.contains("display driver: left as it is, as Guesthouse Tools 99.0.0"), "{log}");
+    // The same start of a guest with this app's tools gets the driver.
+    rig.run(boot_display);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
 }

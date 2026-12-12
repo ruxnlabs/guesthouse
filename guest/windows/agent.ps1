@@ -2,8 +2,8 @@
 # where the gateway of that network is the only address it talks to. Each request has to carry this
 # machine's token. A guest runs it with what is set here. A test runs it on its own loopback, with a
 # token file, a display key and a port of its own, and with -AnyMachine. The guest's service runs it
-# with -RestartOnChange: it then ends, between requests, once this file has changed, and the service
-# starts the new one.
+# with -RestartOnChange: it then ends, between requests, once this file or Guesthouse's own program
+# beside it has changed, and the service starts the new one.
 param(
     [string]$TokenFile = 'C:\ProgramData\Guesthouse\token.txt',
     [string]$HostAddress = '10.0.2.2',
@@ -400,10 +400,13 @@ function Serve-PortLine($Line) {
     }
 }
 
-# What this file was when the agent started, and when it next looks.
+# What this file was when the agent started, and when it next looks, with Guesthouse's own program
+# beside it: once a new one comes, the service runs that in this one's place.
 function Get-Stamp {
     $file = Get-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue
-    if ($file) { "$($file.LastWriteTimeUtc.Ticks) $($file.Length)" }
+    if (-not $file) { return }
+    $program = Get-Item -LiteralPath (Join-Path (Split-Path -Parent $PSCommandPath) 'guesthouse-guest.exe') -ErrorAction SilentlyContinue
+    "$($file.LastWriteTimeUtc.Ticks) $($file.Length) $(if ($program) { "$($program.LastWriteTimeUtc.Ticks) $($program.Length)" })"
 }
 $stamp = if ($RestartOnChange -and $PSCommandPath) { Get-Stamp }
 $stampNextLook = [DateTime]::MinValue

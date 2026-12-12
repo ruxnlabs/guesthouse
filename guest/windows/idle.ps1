@@ -1,6 +1,8 @@
-# Sent by the host through the agent to read how busy this Windows is, with $helper, the file
-# idle-input.ps1 in Base64, put first. It only reads. The one thing it does is have the helper in the
-# user's session run idle-input.ps1 there: only a program there can see that session's input.
+# Sent by the host through the agent to read how busy this Windows is. It only reads. The one thing it
+# does is have the helper in the user's session read that session's input, as only a program there can
+# see it: Guesthouse's program does that where it is asked for idle-input.ps1 (guesthouse-guest.exe
+# viewer idle-input), which is no file. A session's helper from before the program has nothing to run
+# for it, and the input is then 'failed'.
 # Everything it says is in lines of our own, as Windows' words change with its language, and the host
 # takes the layout and no word of Windows' own:
 #   sessions ok|failed, then s|ID|STATE|STATION for each session, by Windows' numbers and station names
@@ -57,11 +59,8 @@ try {
 
 try {
     . 'C:\Program Files\Guesthouse\session.ps1'
-    [IO.File]::WriteAllBytes($idleHelper, [Convert]::FromBase64String($helper))
     $idleRun = Invoke-SessionScript -File $idleHelper -Seconds 10
     $idleSeconds = "$($idleRun.Output)".Trim()
     # Only nobody signed in is 'nobody': a session whose helper couldn't be reached may have someone in it.
     if ($idleRun.Nobody) { 'input nobody' } elseif ($idleRun.Ran -and $idleSeconds -match '^[0-9]+$') { "input $idleSeconds" } else { 'input failed' }
-} catch { 'input failed' } finally {
-    Remove-Item -LiteralPath $idleHelper -ea 0
-}
+} catch { 'input failed' }

@@ -34,6 +34,7 @@ mod nvme_move;
 mod own_linux;
 mod recipe;
 mod remote_access;
+pub mod running_tools;
 mod scan_exclusions;
 mod serial_driver;
 mod sign_in;
@@ -139,6 +140,8 @@ pub struct Task<'a> {
     pub(crate) auto: AutoStart,
     /// The guest's tools could not be brought to this app's, which the start says once it is done.
     tools_behind: bool,
+    /// The version of the guest's tools, where they are later than this app's and were left as they are.
+    tools_newer: Option<String>,
     /// Every step said, in order, as the log has them.
     #[cfg(test)]
     pub(crate) said: std::sync::Mutex<Vec<String>>,
@@ -157,6 +160,7 @@ impl<'a> Task<'a> {
             desktop_owed: false,
             auto: AutoStart::default(),
             tools_behind: false,
+            tools_newer: None,
             #[cfg(test)]
             said: std::sync::Mutex::default(),
         }
@@ -327,6 +331,11 @@ fn boot(task: &mut Task) -> Result<()> {
     if ready.is_ok() && task.tools_behind {
         task.error = [guest_tools::NOT_UPDATED, &task.error].join(" ").trim().to_owned();
     }
+    if ready.is_ok()
+        && let Some(has) = &task.tools_newer
+    {
+        task.error = [guest_tools::newer_tools_note(has).as_str(), &task.error].join(" ").trim().to_owned();
+    }
     ready
 }
 
@@ -336,7 +345,8 @@ fn boot(task: &mut Task) -> Result<()> {
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
     serial_driver::keep_serial_driver(task);
-    guest_tools::keep_guest_tools(task);
+    // A guest left with its tools is noted on the task, which the start says.
+    let _ = guest_tools::keep_guest_tools(task);
     // Before anything here uses the GPU, as it may restart Windows.
     nv_store::refresh_driver_store(task)
 }
@@ -846,6 +856,8 @@ fn keep_ended_run(context: &Context, action: &str) {
     }
 }
 
+#[cfg(test)]
+mod nvapi_wrapper_tests;
 #[cfg(test)]
 mod system_drive_tests;
 #[cfg(test)]

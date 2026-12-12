@@ -1,11 +1,18 @@
 # Guesthouse's own part of the guest: the agent, the service that runs it, the script that hands the
 # agent over to that service, the helper Windows starts in each user's session, and the uninstaller,
 # in Program Files, where only SYSTEM and administrators can change them, with an entry in Apps &
-# features. Setup runs it from the disc, and the host sends it at every start, through the agent.
+# features. Setup runs it from the disc where the disc has no Guesthouse Tools setup to run, that
+# setup runs it from its install folder, and the host sends it at every start, through the agent.
+# The agent is Guesthouse's own program, guesthouse-guest.exe, where the host has it to send, and
+# agent.ps1 where it hasn't: the service, a copy of the same program, runs it when it is there.
 # What comes first: $files, each file's name and its bytes, and $version, the app's, which setup
 # doesn't have; from a start also $refresh, scripts that the console's work runs (console.ps1), which
 # are written only where the guest has a copy. Setup starts the service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
 # ProgramData.
+#
+# Tools of a later version than $version, as Guesthouse Tools' setup run by hand installs, are left as
+# they are: the answer says so, and the host says it is the older one. Of the same version, a program
+# the setup installed signed isn't replaced by one that isn't; a later version replaces it either way.
 #
 # A guest made before this runs the agent from the gpupv-agent task. The agent can't hand itself
 # over while it runs, so the service is set up here and left stopped, and a task of its own runs
@@ -22,7 +29,7 @@
 # later start what was left in it. Until then everything from before is where it was, so a guest
 # whose move failed goes on as before, and the next start tries again.
 #
-# The helper in each session (session-helper.cs) does what tasks registered for one account did
+# The helper in each session, another copy of the program, does what tasks registered for one account did
 # before: the sign-in tasks gpupv-setmode and guesthouse-display, the tasks the viewer's helpers ran
 # in, and the ones a start ran its scripts on the desktop with. Those go, and the viewer's helpers
 # they started with them. Windows starts the helper at each sign-in from the Run key; a new program
@@ -42,10 +49,9 @@ $handoverTask = 'guesthouse-handover'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $sessionValue = 'GuesthouseSession'
-# The service and the session's helper are made of these sources, which share how either tells the VM
-# from a PC.
-$serviceSources = 'agent-service.cs', 'session-broker.cs', 'session-pipes.cs', 'session-windows.cs', 'serial-controller.cs'
-$helperSources = 'session-helper.cs', 'serial-controller.cs'
+$windowAppValue = 'GuesthouseApp'
+# The service and the session's helper are both Guesthouse's own program, each a copy of its own.
+$guestProgram = 'guesthouse-guest.exe'
 # What ran as one account before, and the session's helper does now.
 $replacedTasks = 'gpupv-setmode', 'guesthouse-display', 'gpupv-clipboard', 'gpupv-files', 'gpupv-window-size',
     'gpupv-app-windows', 'gpupv-idle-input', 'gpupv-share', 'ghdisplay', 'ghsetmode', 'ghapply-display'
@@ -59,22 +65,82 @@ function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
     [IO.File]::WriteAllBytes("$Path.new", $Bytes)
     # A copy from the install disc keeps the disc's read-only mark.
     if (Test-Path -LiteralPath $Path) { (Get-Item -LiteralPath $Path).IsReadOnly = $false }
+    # A program that runs, as the agent's does, can't be written over but can be renamed: it goes
+    # aside, and Remove-SetAside takes it away once nothing runs it.
+    if ($Path -like '*.exe' -and (Test-Path -LiteralPath $Path)) {
+        Move-Item -LiteralPath $Path -Destination ('{0}.old-{1}' -f $Path, [DateTime]::UtcNow.Ticks) -Force
+    }
     Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
     $true
+}
+
+# Programs Set-FileBytes set aside, which go once nothing runs them.
+function Remove-SetAside {
+    foreach ($aside in @(Get-ChildItem -LiteralPath $program -Filter '*.exe.old-*' -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $aside.FullName -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Whether $Build is a later build than $Than, by semver's order, as the hosts tell it (update-check's
+# later_build): three numbers, then a pre-release (0.20.0-dev) before the release it leads to and after
+# the one before it, its parts numbers before words; build metadata (+abc) counts for nothing. What
+# isn't a version is never later, and nothing is later than it.
+function Test-LaterBuild([string]$Build, [string]$Than) {
+    $pattern = '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+    $a = ($Build.Trim() -replace '\+.*$', '') | Select-String -Pattern $pattern -CaseSensitive
+    $b = ($Than.Trim() -replace '\+.*$', '') | Select-String -Pattern $pattern -CaseSensitive
+    if (-not $a -or -not $b) { return $false }
+    $a = $a.Matches[0].Groups; $b = $b.Matches[0].Groups
+    foreach ($i in 1..3) {
+        if ([decimal]$a[$i].Value -ne [decimal]$b[$i].Value) { return [decimal]$a[$i].Value -gt [decimal]$b[$i].Value }
+    }
+    # A release is later than any pre-release of its numbers.
+    if (-not $a[4].Success -or -not $b[4].Success) { return $b[4].Success -and -not $a[4].Success }
+    $aParts = $a[4].Value.Split('.'); $bParts = $b[4].Value.Split('.')
+    for ($i = 0; $i -lt [Math]::Min($aParts.Count, $bParts.Count); $i++) {
+        $aNumber = $aParts[$i] -match '^\d+$'; $bNumber = $bParts[$i] -match '^\d+$'
+        if ($aNumber -and $bNumber) {
+            if ([decimal]$aParts[$i] -ne [decimal]$bParts[$i]) { return [decimal]$aParts[$i] -gt [decimal]$bParts[$i] }
+        } elseif ($aNumber -ne $bNumber) {
+            return $bNumber
+        } elseif ($aParts[$i] -cne $bParts[$i]) {
+            return [string]::CompareOrdinal($aParts[$i], $bParts[$i]) -gt 0
+        }
+    }
+    $aParts.Count -gt $bParts.Count
+}
+
+# Whether the program at $Path, signed, stays where these bytes of the same version aren't: only a
+# later version than the tools' replaces a signed program with one that isn't.
+function Test-KeepSigned([string]$Path, [byte[]]$Bytes) {
+    if ($Path -notlike '*.exe' -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    if (Test-LaterBuild $version $installedVersion) { return $false }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -eq [Convert]::ToBase64String($Bytes)) { return $false }
+    if ((Get-AuthenticodeSignature -FilePath $Path).Status -ne 'Valid') { return $false }
+    $incoming = Join-Path ([IO.Path]::GetTempPath()) ('guesthouse-incoming-{0}.exe' -f [guid]::NewGuid())
+    try {
+        [IO.File]::WriteAllBytes($incoming, $Bytes)
+        (Get-AuthenticodeSignature -FilePath $incoming).Status -ne 'Valid'
+    } finally {
+        Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # What else this did, after what it says.
 function Get-Notes { if ($notes) { '; ' + ($notes -join '; ') } }
 
-# A program compiled from sources in the program folder, named for them, unless it is there already.
-function Get-Program([string]$Name, [string[]]$Sources, [string]$Kind, [string[]]$References) {
-    $bytes = [byte[]]@(foreach ($source in $Sources) { $files[$source] })
+# A copy of Guesthouse's program for one part of it, named for the part and the program's bytes,
+# unless it is there already: a new program makes copies of its own, beside the ones that run, and
+# the copy goes by its name (guesthouse-guest.exe's main). The C# programs had the same names, made
+# from their source.
+function Get-Program([string]$Name) {
+    $bytes = $files[$guestProgram]
+    if (-not $bytes) { throw "no $guestProgram to run the service with" }
     $made = Join-Path $program ('{0}-{1}.exe' -f $Name, (Get-Hash $bytes).Substring(0, 12).ToLowerInvariant())
     if (-not (Test-Path -LiteralPath $made)) {
         $making = Join-Path $program "$Name-new.exe"
         Remove-Item -LiteralPath $making -Force -ErrorAction SilentlyContinue
-        Add-Type -Path @($Sources | ForEach-Object { Join-Path $program $_ }) -ReferencedAssemblies $References `
-            -OutputAssembly $making -OutputType $Kind -IgnoreWarnings
+        [IO.File]::WriteAllBytes($making, $bytes)
         Move-Item -LiteralPath $making -Destination $made -Force
     }
     $made
@@ -243,11 +309,18 @@ function Get-ServiceProgram([string]$Name) {
 
 $notes = @()
 try {
+    # The version the tools here have, which their entry in Apps & features says.
+    $installedVersion = "$((Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion)"
+    if ($version -and (Test-LaterBuild $installedVersion "$version")) { "tools newer $installedVersion (agent $PID)"; return }
     New-Item -ItemType Directory -Force -Path $program, $data | Out-Null
     if (Test-Path -LiteralPath $old) { $notes += @(Move-OldFolder) }
+    Remove-SetAside
     $changed = @{}
-    foreach ($name in $files.Keys) {
-        if (Set-FileBytes (Join-Path $program $name) $files[$name]) { $changed[$name] = $true }
+    foreach ($name in @($files.Keys)) {
+        $path = Join-Path $program $name
+        # The copies of the program are made from the signed one that stays.
+        if (Test-KeepSigned $path $files[$name]) { $files[$name] = [IO.File]::ReadAllBytes($path); $notes += "kept the signed $name"; continue }
+        if (Set-FileBytes $path $files[$name]) { $changed[$name] = $true }
     }
     if ($refresh) {
         foreach ($name in $refresh.Keys) {
@@ -272,11 +345,11 @@ try {
         & sc.exe delete $trialName | Out-Null
     }
 
-    # The service's program is named for its source, so new source makes a program of its own, beside
-    # the one the service runs, which the hand-over then has the service run. Both programs are made
+    # The service's program is named for its bytes, so a new program makes a copy of its own, beside
+    # the one the service runs, which the hand-over then has the service run. Both copies are made
     # before anything else changes, so one that can't be made leaves everything as it was.
-    $serviceProgram = Get-Program 'guesthouse-agent' $serviceSources ConsoleApplication System.ServiceProcess, System.Core
-    $helperProgram = Get-Program 'guesthouse-session' $helperSources WindowsApplication System.Core
+    $serviceProgram = Get-Program 'guesthouse-agent'
+    $helperProgram = Get-Program 'guesthouse-session'
 
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
     $installed = -not $service
@@ -304,15 +377,39 @@ try {
         $notes += @(Stop-LegacyHelpers)
     }
 
-    New-Item -Path $uninstallKey -Force | Out-Null
-    $uninstall = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $program 'uninstall.ps1')
-    foreach ($entry in @(
+    # The window and tray icon start at each sign-in, where the host has sent one.
+    $windowApp = Join-Path $program 'guesthouse-guest-app.exe'
+    if (Test-Path -LiteralPath $windowApp) {
+        $command = '"{0}" --tray' -f $windowApp
+        if ((Get-ItemProperty -LiteralPath $runKey -Name $windowAppValue -ErrorAction SilentlyContinue).$windowAppValue -ne $command) {
+            New-ItemProperty -Path $runKey -Name $windowAppValue -Value $command -PropertyType String -Force | Out-Null
+            $notes += 'the window app starts at sign-in'
+        }
+    }
+
+    # Made once and then only written to, so what the setup put in it stays.
+    if (-not (Test-Path -LiteralPath $uninstallKey)) { New-Item -Path $uninstallKey -Force | Out-Null }
+    $setupUninstaller = Join-Path $program 'uninstall.exe'
+    if (Test-Path -LiteralPath $setupUninstaller) {
+        # Guesthouse Tools' setup installed them here: removing them is its uninstaller's, which runs
+        # uninstall.ps1 too.
+        $entries = @(
+            @('DisplayName', 'Guesthouse Tools', 'String'),
+            @('Publisher', 'RUXN LLC', 'String'),
+            @('DisplayIcon', "$setupUninstaller,0", 'String'),
+            @('UninstallString', ('"{0}" --uninstall' -f $setupUninstaller), 'String'),
+            @('QuietUninstallString', ('"{0}" --uninstall --silent' -f $setupUninstaller), 'String'))
+    } else {
+        $uninstall = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $program 'uninstall.ps1')
+        $entries = @(
             @('DisplayName', 'Guesthouse guest tools', 'String'),
-            @('DisplayVersion', "$version", 'String'),
             @('Publisher', 'Guesthouse', 'String'),
-            @('InstallLocation', $program, 'String'),
             @('UninstallString', $uninstall, 'String'),
-            @('QuietUninstallString', "$uninstall -Quiet", 'String'),
+            @('QuietUninstallString', "$uninstall -Quiet", 'String'))
+    }
+    foreach ($entry in $entries + @(
+            @('DisplayVersion', "$version", 'String'),
+            @('InstallLocation', $program, 'String'),
             @('NoModify', 1, 'DWord'),
             @('NoRepair', 1, 'DWord'))) {
         New-ItemProperty -Path $uninstallKey -Name $entry[0] -Value $entry[1] -PropertyType $entry[2] -Force | Out-Null
@@ -335,7 +432,7 @@ try {
         Register-ScheduledTask -TaskName $handoverTask -Action $action -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $handoverTask
         "handing over$(Get-Notes) (agent $PID)"
-    } elseif ($changed['agent.ps1']) {
+    } elseif ($changed['agent.ps1'] -or $changed['guesthouse-guest.exe']) {
         "agent updated$(Get-Notes) (agent $PID)"
     } else {
         "tools current$(Get-Notes) (agent $PID)"

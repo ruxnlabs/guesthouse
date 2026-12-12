@@ -1,7 +1,7 @@
 //! App windows: one Windows program shown as a window of its own on the Linux desktop. This is the
-//! host's half that needs no display. The guest's half is a helper in the user's session
-//! (`guest/windows/app-windows.ps1`) that parks each program's window in its own cell of the guest's screen and
-//! reports the cells. The viewer shows each cell as a host window cropped from the one frame.
+//! host's half that needs no display. The guest's half is a helper in the user's session (Guesthouse's
+//! program in the guest, `guesthouse-guest.exe viewer app-windows`, from `guest/windows/app`) that
+//! parks each program's window in its own cell of the guest's screen and reports the cells. The viewer shows each cell as a host window cropped from the one frame.
 //!
 //! How the pieces fit, from the wire up:
 //!
@@ -58,7 +58,6 @@ mod opening_tests;
 pub mod page;
 #[cfg(test)]
 mod page_tests;
-pub mod source;
 pub mod stand_in;
 mod start;
 #[cfg(test)]

@@ -1,17 +1,25 @@
 //! What this build of the setup program installs: its names, where it goes, and the words the
 //! steps and the pages say about it. The steps themselves (src/engine.rs) and the pages
-//! (src/ui_pages.rs) are the same for both; what the system is asked to do is in the setup.ps1
-//! the files to install carry.
+//! (src/ui_pages.rs) are the same for all of them; what the system is asked to do is in the
+//! setup.ps1 the files to install carry.
 //!
 //! Without a feature it is Guesthouse for a Windows PC (src/product/host.rs). With `guest` it is
-//! the graphics driver for a Windows machine on a Mac (src/product/guest.rs).
+//! the graphics driver for a Windows machine on a Mac (src/product/guest.rs). With `tools` it is
+//! everything Guesthouse runs in an x64 Windows machine on a Linux or Windows PC
+//! (src/product/tools.rs).
 
-#[cfg(not(feature = "guest"))]
+// One product at a time; with both features, as `--all-features` builds it, it is `guest`.
+#[cfg(not(any(feature = "guest", feature = "tools")))]
 mod host;
-#[cfg(not(feature = "guest"))]
+#[cfg(not(any(feature = "guest", feature = "tools")))]
 pub use host::*;
 
 #[cfg(feature = "guest")]
 mod guest;
 #[cfg(feature = "guest")]
 pub use guest::*;
+
+#[cfg(all(feature = "tools", not(feature = "guest")))]
+mod tools;
+#[cfg(all(feature = "tools", not(feature = "guest")))]
+pub use tools::*;

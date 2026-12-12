@@ -106,6 +106,58 @@ fn numbers(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(found)
 }
 
+/// Whether `build` is a later build than `than`, by semver's order: three numbers, then a build with
+/// a pre-release (`0.20.0-dev`, `0.20.0-rc.2`) before the release it leads to, and after the one
+/// before it. Build metadata (`+abc`) counts for nothing. A version that isn't one is never later,
+/// and nothing is later than it.
+pub fn later_build(build: &str, than: &str) -> bool {
+    match (Build::of(build), Build::of(than)) {
+        (Some(build), Some(than)) => build > than,
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Build<'a> {
+    numbers: [u64; 3],
+    /// No pre-release comes after every pre-release of the same numbers.
+    release: bool,
+    pre: Vec<Part<'a>>,
+}
+
+/// A dot-separated part of a pre-release: numbers come before words, and compare as numbers.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part<'a> {
+    Number(u64),
+    Word(&'a str),
+}
+
+impl<'a> Build<'a> {
+    fn of(version: &'a str) -> Option<Self> {
+        let version = version.trim();
+        let version = version.split_once('+').map_or(version, |(version, _)| version);
+        let (three, pre) = match version.split_once('-') {
+            Some((three, pre)) => (three, Some(pre)),
+            None => (version, None),
+        };
+        let pre = match pre {
+            None => Vec::new(),
+            Some(pre) => pre
+                .split('.')
+                .map(|part| match part.parse() {
+                    _ if part.is_empty() => None,
+                    Ok(number) if part.bytes().all(|b| b.is_ascii_digit()) => Some(Part::Number(number)),
+                    _ => part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        .then_some(Part::Word(part)),
+                })
+                .collect::<Option<_>>()?,
+        };
+        Some(Self { numbers: numbers(three)?, release: pre.is_empty(), pre })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +203,28 @@ mod tests {
             Method::Apt.updates_in_app() && Method::Dnf.updates_in_app() && Method::Script.updates_in_app()
         );
         assert!(!Method::Pacman.updates_in_app(), "no partial upgrades on Arch");
+    }
+
+    #[test]
+    fn a_later_build_is_told_by_semvers_order() {
+        assert!(later_build("0.20.0", "0.19.2"));
+        assert!(later_build("0.10.0", "0.9.9"), "by number, not by text");
+        assert!(!later_build("0.19.2", "0.19.2"));
+        assert!(!later_build("0.19.1", "0.19.2"));
+        // A pre-release comes after the release before it and before the one it leads to.
+        assert!(later_build("0.20.0-dev", "0.19.2"));
+        assert!(later_build("0.20.0", "0.20.0-dev"));
+        assert!(!later_build("0.20.0-dev", "0.20.0"));
+        assert!(!later_build("0.20.0-dev", "0.20.0-dev"));
+        assert!(later_build("0.20.0-rc.10", "0.20.0-rc.9"), "numbers as numbers");
+        assert!(later_build("0.20.0-rc", "0.20.0-dev"), "words as text");
+        assert!(later_build("0.20.0-rc.1", "0.20.0-rc"), "more parts after fewer");
+        assert!(!later_build("0.20.0+abc", "0.20.0+def"), "build metadata counts for nothing");
+        // What isn't a version is never later, and nothing is later than it.
+        for garbled in ["", "0.20", "tools", "0.20.0-", "0.20.0-a..b", " "] {
+            assert!(!later_build(garbled, "0.19.2"), "{garbled:?}");
+            assert!(!later_build("0.20.0", garbled), "{garbled:?}");
+        }
     }
 
     #[test]

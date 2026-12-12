@@ -8,12 +8,9 @@ use crate::agent::guest_script;
 use crate::context::Context;
 use crate::machine::{Kind, Machine};
 use crate::slots;
-use crate::text::base64_encode;
-use std::fs;
 
 const SCRIPT: &str = "idle.ps1";
-const HELPER: &str = "idle-input.ps1";
-/// It starts a task in the user's session and waits up to ten seconds for it.
+/// It runs Guesthouse's program in the user's session and waits up to ten seconds for it.
 const SCRIPT_SECONDS: u64 = 30;
 
 /// Reads the machine that runs in `slot` as the QEMU of `qemu_pid`. The CPU time is a rate over the
@@ -44,11 +41,10 @@ pub fn take(context: &Context, machine: &Machine, slot: u8, qemu_pid: u32) -> Id
     IdleReading { kind, input, remote_sessions, power_requests, vcpu_cores, vcpu_window_seconds }
 }
 
-/// What the idle script said. Nothing when the script or its helper can't be found here, or the agent
-/// didn't answer, which the parser reads the same way.
+/// What the idle script said. Nothing when the script can't be found here, or the agent didn't
+/// answer, which the parser reads the same way.
 fn ask(context: &Context, machine: &Machine, slot: u8) -> Option<String> {
-    let helper = fs::read(context.paths.guest_files().join(HELPER)).ok()?;
-    let script = format!("$helper = '{}'\n{}", base64_encode(&helper), guest_script(context, SCRIPT).ok()?);
+    let script = guest_script(context, SCRIPT).ok()?;
     Some(context.ask_guest(machine, &script, SCRIPT_SECONDS, Some(slots::number(slot))))
 }
 
@@ -77,7 +73,6 @@ mod tests {
         context.agent = agent.clone();
         context.clock = Arc::new(Ticking::default());
         scratch.write("program/guest/idle.ps1", "read it");
-        scratch.write("program/guest/idle-input.ps1", "the helper");
         let machine = Machine { kind, ..Machine::new("m", "M", "/d", "/v") };
         machine.save(&context).unwrap();
         make_token(&context, &machine).unwrap();
@@ -103,7 +98,7 @@ mod tests {
         assert_eq!(asked.len(), 1, "one call to the guest");
         let monitor = context.run_folder(Some(slots::number(1))).join(crate::monitor::MAIN_SOCKET);
         assert_eq!(asked[0].0, monitor, "through the slot it runs in");
-        assert!(asked[0].2.starts_with("$helper = 'dGhlIGhlbHBlcg=='\nread it"), "{}", asked[0].2);
+        assert_eq!(asked[0].2, "read it", "the guest has the helper itself");
     }
 
     #[test]
@@ -118,13 +113,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_scripts_are_signals_not_read_and_not_quiet() {
+    fn a_missing_script_is_signals_not_read_and_not_quiet() {
         let scratch = Scratch::new();
         let (context, machine, agent) = rig(&scratch, ScriptedAgent::answering(&["x"]), Kind::Windows);
-        std::fs::remove_file(context.paths.guest_files().join(HELPER)).unwrap();
+        std::fs::remove_file(context.paths.guest_files().join(SCRIPT)).unwrap();
         let reading = take(&context, &machine, 0, 800);
         assert!(reading.input.is_err() && reading.power_requests.is_err());
-        assert!(agent.requests.lock().unwrap().is_empty(), "nothing was sent without the helper");
+        assert!(agent.requests.lock().unwrap().is_empty(), "nothing was sent without the script");
     }
 
     #[test]

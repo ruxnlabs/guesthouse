@@ -20,6 +20,9 @@ $logs = [ordered]@{
     'nv-files.log' = 'C:\ProgramData\Guesthouse\nv-files.log'
     'agent-service.log' = 'C:\ProgramData\Guesthouse\agent-service.log'
     'console.log' = 'C:\ProgramData\Guesthouse\cap\console.log'
+    # The window app's timeline: the host's link, the display driver and GPU resets, with no names.
+    'timeline.1.log' = 'C:\ProgramData\Guesthouse\timeline.1.log'
+    'timeline.log' = 'C:\ProgramData\Guesthouse\timeline.log'
 }
 # Who writes about the display stack in the System log. 4101 is a driver that stopped answering and
 # was recovered, the timeout and reset a device-removed error follows from.

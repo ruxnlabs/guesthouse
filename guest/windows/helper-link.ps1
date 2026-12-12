@@ -5,9 +5,10 @@
 # the helper wasn't there learns nothing and can't answer for it, and a caller without the key gets
 # nothing. A proof is HMAC-SHA256, under the key, of words with both nonces in, so none counts twice:
 #   caller: "caller HELPER-NONCE CALLER-NONCE"    helper: "helper CALLER-NONCE HELPER-NONCE"
-# Nonces are 16 random bytes and proofs 32, both in lowercase hex. The clipboard's and the window
-# size's helpers and the agent's asks of them dot-source this; the host's end is in the app
-# (helper_key.rs), and the files' and app windows' helpers share theirs in C#, helper-proof.cs.
+# Nonces are 16 random bytes and proofs 32, both in lowercase hex. The agent's asks of the clipboard's
+# and the window size's helpers dot-source this; the helpers' end is Guesthouse's program's
+# (guest/windows/app, viewer.rs), and the host's is in the app (helper_key.rs). Confirm-HelperCaller is
+# the helpers' end as the scripts had it, which the tests hold the caller's end to.
 
 function New-HelperNonce {
     $bytes = [byte[]]::new(16)

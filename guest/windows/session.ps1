@@ -1,7 +1,7 @@
 # The agent's way to the users' sessions, which the agent's scripts dot-source. The agent runs as SYSTEM,
 # in a session with no desktop, so what has to run on a user's desktop goes to the agent's service on
-# its control pipe, and the service passes it to the helper in that user's session (session-broker.cs,
-# session-helper.cs). A session is named by its number, or as 'console': the one at Windows' console,
+# its control pipe, and the service passes it to the helper in that user's session (both are
+# guesthouse-guest.exe). A session is named by its number, or as 'console': the one at Windows' console,
 # or else the lowest-numbered one that someone is using, as by Remote Desktop, and only then one that
 # was left disconnected. A session with no helper yet, as right after a sign-in or after the start
 # that installs the helper, gets one started by the service, as its user, before the request.
@@ -61,7 +61,7 @@ function Get-GuestSession {
     }
 }
 
-# What the service answered for one session (session-broker.cs). When it Ran: the session's number and
+# What the service answered for one session (guesthouse-guest.exe's broker). When it Ran: the session's number and
 # account, the script's exit code (its process for a start) and what it wrote. When not: the Trouble,
 # whether that was Nobody signed in, and whether it MayHaveRun all the same, as when the request went
 # on to the helper and no answer came back.
@@ -175,7 +175,9 @@ function Stop-ViewerHelper([string]$Name, [int]$GraceMilliseconds = 0, $Deadline
 # it, and with -Tell the answer has it, for a helper the host reaches itself. Nothing else carries it,
 # so no script, and no log of one, has it written in. Says 'started' once the helper this started
 # listens on its port, or why not; a helper that doesn't listen in time, or whose start's answer
-# didn't come, is ended, so none runs with a key no one kept.
+# didn't come, is ended, so none runs with a key no one kept. The helper is Guesthouse's program, which
+# the session's helper runs where it is asked for the script of the helper's name in this folder,
+# though no such file is there (helper-start.ps1).
 function Start-ViewerHelper([string]$Name, [int]$Port, $Deadline = (New-HelperDeadline 0), [switch]$Sta, [switch]$Tell) {
     # What is kept back from the deadline: for the service's answer to come first, and to end a start
     # that came too late.

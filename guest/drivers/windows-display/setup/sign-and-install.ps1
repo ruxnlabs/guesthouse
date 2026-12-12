@@ -1,6 +1,10 @@
-# Signs a build on this machine and installs it. The certificate is made here, trusted only here, and its private key is deleted
-# before the install, so nothing can be signed with it afterwards. BUILDING.md says what that means for the machine.
-# Usage, as an administrator: sign-and-install.ps1 FOLDER, which holds vdd_settings.xml, and pkg with GuesthouseDisplay.dll and GuesthouseDisplay.inf.
+# Installs a build of the driver. A build whose pkg carries GuesthouseDisplay.cat signed by a publisher Windows already trusts the
+# chain of (a release, signed on the signing PC) is installed as it is: that publisher, and nothing else, goes in the machine's
+# Trusted Publishers, so Windows installs it without asking; no root is added and no key made. Any other build is signed on this
+# machine: the certificate is made here, trusted only here, and its private key is deleted before the install, so nothing can be
+# signed with it afterwards. BUILDING.md says what that means for the machine.
+# Usage, as an administrator: sign-and-install.ps1 FOLDER, which holds vdd_settings.xml, and pkg with GuesthouseDisplay.dll and
+# GuesthouseDisplay.inf, and GuesthouseDisplay.cat when the build has a signed one.
 param([Parameter(Mandatory)][string]$Folder)
 $ErrorActionPreference = 'Continue'
 $folder = $Folder
@@ -61,34 +65,72 @@ function Set-SettingsFolder([string]$Path, [string[]]$Owners = ('S-1-5-18', 'S-1
     & icacls.exe "$Path\*" /reset /T /Q 2>$null | Out-Null
 }
 
+# Whether a catalog's signature is a release's: Windows trusts its chain already, without a root of ours; its certificate is for
+# signing code; and it did not sign itself, as the one this script makes on a machine does.
+function Test-ReleaseSigner([string]$Status, $Signer) {
+    if ($Status -ne 'Valid' -or -not $Signer -or $Signer.Subject -eq $Signer.Issuer) { return $false }
+    foreach ($extension in $Signer.Extensions) {
+        if ($extension -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+            return @($extension.EnhancedKeyUsages | ForEach-Object Value) -contains '1.3.6.1.5.5.7.3.3'
+        }
+    }
+    $false
+}
+
 Set-SettingsFolder $settingsFolder
 Copy-Item "$folder\vdd_settings.xml" $settingsFolder -Force
 
-# The catalog names every file in the folder, so it's made outside and moved in.
-$catalog = "$folder\GuesthouseDisplay.cat"
-Remove-Item "$package\GuesthouseDisplay.cat", $catalog -ErrorAction SilentlyContinue
-New-FileCatalog -Path $package -CatalogFilePath $catalog -CatalogVersion 2.0 | Out-Null
-Move-Item $catalog "$package\GuesthouseDisplay.cat" -Force
+# A catalog that came with the build, signed by a publisher whose chain Windows trusts already. One this machine made at an
+# earlier run is not it: its certificate went from the stores above, and it signed itself.
+$catalogFile = "$package\GuesthouseDisplay.cat"
+$publisher = $null
+if (Test-Path -LiteralPath $catalogFile) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $catalogFile
+    $signer = $signature.SignerCertificate
+    if (Test-ReleaseSigner "$($signature.Status)" $signer) {
+        $publisher = $signer
+    } else {
+        "catalog in the build not used: $($signature.Status), $(if ($signer) { $signer.Subject } else { 'no signer' })"
+    }
+}
 
-$certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My `
-    -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddYears($yearsValid)
-"certificate: $($certificate.Thumbprint)"
-$public = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, $certificate.Export('Cert'))
-
-if (-not (Test-Path $storeKey)) { New-Item -Path $storeKey -Force | Out-Null }
-foreach ($name in 'Root', 'TrustedPublisher') {
-    $store = New-Object Security.Cryptography.X509Certificates.X509Store $name, 'LocalMachine'
+if ($publisher) {
+    "catalog signed by: $($publisher.Subject), $($publisher.Thumbprint)"
+    if (-not (Test-Path $storeKey)) { New-Item -Path $storeKey -Force | Out-Null }
+    $public = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, $publisher.Export('Cert'))
+    $store = New-Object Security.Cryptography.X509Certificates.X509Store 'TrustedPublisher', 'LocalMachine'
     $store.Open('ReadWrite')
     $store.Add($public)
     $store.Close()
-}
-"in Root: $(Test-Path "Cert:\LocalMachine\Root\$($certificate.Thumbprint)")"
-"in TrustedPublisher: $(Test-Path "Cert:\LocalMachine\TrustedPublisher\$($certificate.Thumbprint)")"
+    "in TrustedPublisher: $(Test-Path "Cert:\LocalMachine\TrustedPublisher\$($publisher.Thumbprint)")"
+    "no root added, no key made"
+} else {
+    # The catalog names every file in the folder, so it's made outside and moved in.
+    $catalog = "$folder\GuesthouseDisplay.cat"
+    Remove-Item "$package\GuesthouseDisplay.cat", $catalog -ErrorAction SilentlyContinue
+    New-FileCatalog -Path $package -CatalogFilePath $catalog -CatalogVersion 2.0 | Out-Null
+    Move-Item $catalog "$package\GuesthouseDisplay.cat" -Force
 
-$signed = Set-AuthenticodeSignature -FilePath "$package\GuesthouseDisplay.cat" -Certificate $certificate -HashAlgorithm SHA256
-"signing: $($signed.Status) $($signed.StatusMessage)"
-Remove-Item "Cert:\LocalMachine\My\$($certificate.Thumbprint)" -DeleteKey
-"private key still there: $(Test-Path "Cert:\LocalMachine\My\$($certificate.Thumbprint)")"
+    $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My `
+        -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddYears($yearsValid)
+    "certificate: $($certificate.Thumbprint)"
+    $public = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, $certificate.Export('Cert'))
+
+    if (-not (Test-Path $storeKey)) { New-Item -Path $storeKey -Force | Out-Null }
+    foreach ($name in 'Root', 'TrustedPublisher') {
+        $store = New-Object Security.Cryptography.X509Certificates.X509Store $name, 'LocalMachine'
+        $store.Open('ReadWrite')
+        $store.Add($public)
+        $store.Close()
+    }
+    "in Root: $(Test-Path "Cert:\LocalMachine\Root\$($certificate.Thumbprint)")"
+    "in TrustedPublisher: $(Test-Path "Cert:\LocalMachine\TrustedPublisher\$($certificate.Thumbprint)")"
+
+    $signed = Set-AuthenticodeSignature -FilePath "$package\GuesthouseDisplay.cat" -Certificate $certificate -HashAlgorithm SHA256
+    "signing: $($signed.Status) $($signed.StatusMessage)"
+    Remove-Item "Cert:\LocalMachine\My\$($certificate.Thumbprint)" -DeleteKey
+    "private key still there: $(Test-Path "Cert:\LocalMachine\My\$($certificate.Thumbprint)")"
+}
 
 $source = @'
 using System; using System.Runtime.InteropServices;

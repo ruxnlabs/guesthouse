@@ -27,7 +27,6 @@ fn rig(scratch: &Scratch, kind: Kind, answers: &[&str]) -> (Context, Machine) {
     context.clock = Arc::new(Ticking::default());
     context.agent = Arc::new(ScriptedAgent::answering(answers));
     scratch.write("program/guest/idle.ps1", "read it");
-    scratch.write("program/guest/idle-input.ps1", "the helper");
     let machine = make(&context, "work", "Office PC", kind);
     make_token(&context, &machine).unwrap();
     running(&context, &machine, 40);

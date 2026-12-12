@@ -35,14 +35,20 @@ fn windows_only() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon(icon.to_str().expect("icon path"));
     // The UAC prompt names the program by its description.
-    // The `guest` feature makes the graphics driver's setup for a Windows machine on a Mac
-    // (src/product.rs).
-    let guest = std::env::var_os("CARGO_FEATURE_GUEST").is_some();
-    res.set("ProductName", if guest { "Guesthouse Graphics" } else { "Guesthouse" });
-    res.set("FileDescription", if guest { "Guesthouse Graphics setup" } else { "Guesthouse setup" });
+    // The `guest` feature makes the graphics driver's setup for a Windows machine on a Mac, and
+    // `tools` Guesthouse Tools for an x64 Windows machine on a PC (src/product.rs).
+    let (product, file) = if std::env::var_os("CARGO_FEATURE_GUEST").is_some() {
+        ("Guesthouse Graphics", "guesthouse-guest-setup")
+    } else if std::env::var_os("CARGO_FEATURE_TOOLS").is_some() {
+        ("Guesthouse Tools", "guesthouse-tools-setup")
+    } else {
+        ("Guesthouse", "guesthouse-setup")
+    };
+    res.set("ProductName", product);
+    res.set("FileDescription", &format!("{product} setup"));
     res.set("CompanyName", "RUXN LLC");
     res.set("LegalCopyright", "Copyright (C) 2026 RUXN LLC and contributors");
-    res.set("OriginalFilename", if guest { "guesthouse-guest-setup.exe" } else { "guesthouse-setup.exe" });
-    res.set("InternalName", if guest { "guesthouse-guest-setup" } else { "guesthouse-setup" });
+    res.set("OriginalFilename", &format!("{file}.exe"));
+    res.set("InternalName", file);
     res.compile().expect("embed the installer's icon");
 }

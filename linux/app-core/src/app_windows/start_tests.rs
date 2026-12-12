@@ -1,4 +1,3 @@
-use super::source::SOURCE_PARTS;
 use super::stand_in::FakeHelper;
 use super::*;
 use crate::agent::make_token;
@@ -8,7 +7,6 @@ use crate::helper_key::HelperKey;
 use crate::machine::{Kind, Machine};
 use crate::processes::stand_in::fake_process;
 use crate::testing::{Scratch, scratch_context};
-use crate::text::base64_encode;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,15 +44,8 @@ fn started_key(context: &Context) -> String {
 fn rig(scratch: &Scratch, answers: &[&str], on: bool) -> (Arc<Context>, Machine, Arc<ScriptedAgent>) {
     let mut context = scratch_context(scratch);
     context.app_windows = quick();
-    for (name, text) in [
-        ("app-windows.ps1", "the helper"),
-        ("app-windows-start.ps1", "start it"),
-        ("helper-stop.ps1", "stop it"),
-    ] {
+    for (name, text) in [("helper-start.ps1", "start it"), ("helper-stop.ps1", "stop it")] {
         scratch.write(&format!("program/guest/{name}"), text);
-    }
-    for name in SOURCE_PARTS {
-        scratch.write(&format!("program/guest/{name}"), format!("part {name}\n"));
     }
     let agent = Arc::new(ScriptedAgent::answering(answers));
     context.agent = agent.clone();
@@ -115,7 +106,7 @@ fn a_helper_that_is_running_is_never_started() {
 }
 
 #[test]
-fn a_helper_that_is_not_running_is_started_with_its_script_its_source_and_its_start_script() {
+fn a_helper_that_is_not_running_is_started_by_its_name_alone() {
     let scratch = Scratch::new();
     let (context, machine, agent) =
         rig(&scratch, &["started 0123456789abcdef0123456789abcdef\r\n", ""], true);
@@ -124,13 +115,10 @@ fn a_helper_that_is_not_running_is_started_with_its_script_its_source_and_its_st
     assert!(link.wait_ready().is_err(), "the pretend start left nothing listening");
     let requests = agent.requests.lock().unwrap().clone();
     let start = &requests[0].2;
-    let source: String = SOURCE_PARTS.iter().map(|name| format!("part {name}\n")).collect();
-    let expected = format!(
-        "$helperName = 'app-windows'\n$helperSeconds = 30\nstop it\n$helper = '{}'\n$source = '{}'\nstart it",
-        base64_encode(b"the helper"),
-        base64_encode(source.as_bytes())
+    assert_eq!(
+        start, "$helperName = 'app-windows'\n$helperSeconds = 30\nstop it\nstart it",
+        "no key goes to the guest, and no helper: the guest has its own"
     );
-    assert_eq!(start, &expected, "no key goes to the guest");
     assert_eq!(
         HelperKey::of(&context, None, HELPER).read().as_deref(),
         Some("0123456789abcdef0123456789abcdef"),
@@ -189,6 +177,7 @@ fn a_start_that_cannot_be_done_says_why_at_once() {
         ("nobody is logged in\r\n", "Nobody is logged in to vm"),
         ("", "agent did not answer"),
         ("not listening\r\n", "did not start in vm"),
+        ("not available: update Guesthouse Tools\r\n", "Guesthouse Tools in vm are too old for app windows"),
     ] {
         let (context, machine, _) = rig(&scratch, &[said], true);
         let mut link = connect(&context, &machine, None).unwrap();
@@ -225,7 +214,7 @@ fn a_machine_that_has_the_forward_is_started_for_as_usual() {
 fn an_older_program_folder_without_the_helper_files_is_told_in_words() {
     let scratch = Scratch::new();
     let (context, machine, agent) = rig(&scratch, &["started\r\n"], true);
-    fs::remove_file(context.paths.guest_files().join("app-windows.ps1")).unwrap();
+    fs::remove_file(context.paths.guest_files().join("helper-start.ps1")).unwrap();
     let mut link = connect(&context, &machine, None).unwrap();
     let failure = link.wait_ready().unwrap_err();
     assert_eq!(failure.0, "This program folder has no app windows helper for the guest. Update Guesthouse.");

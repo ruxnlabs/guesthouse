@@ -27,6 +27,13 @@
 # names the folder holding what guest/drivers/windows-display/BUILDING.md builds: GuesthouseDisplay.dll and
 # GuesthouseDisplay.inf. GUESTHOUSE_DISPLAY_DRIVER does the same. Without it a build for this PC still
 # works, and its Windows machines stay on the basic display. The source stage refuses, as that's a release.
+#
+# GUESTHOUSE_TOOLS names a folder holding Guesthouse Tools for the x64 guest, signed (guest/windows-tools):
+# the signed payload as payload/ and the signed setup as guesthouse-tools-setup.exe. The payload stage then
+# gives the guests those same signed files in place of what it builds, the display driver among them when
+# --display-driver names none. Without it the payload stage packs the setup itself, unsigned, from what it
+# built (guest/windows-tools/unsigned.sh), with the display driver only where --display-driver names one.
+# The install disc runs the setup either way.
 set -eu
 
 QEMU_TAG=v11.1.3
@@ -50,6 +57,10 @@ VIRGL_SERVER=virgl_render_server
 APP_ID=io.github.xnixy.Guesthouse
 ARCH=x86_64
 DISPLAY_DRIVER=${GUESTHOUSE_DISPLAY_DRIVER:-}
+TOOLS=${GUESTHOUSE_TOOLS:-}
+TOOLS_SETUP=guesthouse-tools-setup.exe
+# What the guest's start sends from the program folder that Guesthouse Tools has signed copies of.
+TOOLS_SIGNED='guesthouse-guest.exe guesthouse-guest-app.exe nvapi64.dll'
 DRIVER_SOURCE=guest/drivers/windows-display
 # What the app wants in the program folder, in app-core's display.rs.
 DRIVER_FOLDER=display-driver
@@ -603,6 +614,61 @@ stage_nvapi_shim() {
     "$REPO/guest/nvapi-shim/nvapi-shim.sh" "$OUT/stage/guest/nvapi64.dll" || die "The NVAPI wrapper didn't build."
 }
 
+# Guesthouse's own program in a Windows guest, the agent the guest's service runs in place of
+# agent.ps1. It goes beside the guest's scripts, which the app sends from there.
+stage_guest_app() {
+    target=x86_64-pc-windows-gnu
+    (cd "$REPO" && cargo build --release --locked --target "$target" -p guesthouse-guest) ||
+        die "The guest's program didn't build."
+    x86_64-w64-mingw32-strip -o "$OUT/stage/guest/guesthouse-guest.exe" \
+        "${CARGO_TARGET_DIR:-$REPO/target}/$target/release/guesthouse-guest.exe"
+}
+
+# The guest's own window and tray icon (guest/windows/tray). GPUI draws with Direct3D 11 and takes
+# its shaders compiled: fxc.exe does that only on Windows, so here vkd3d's compiler makes the same
+# objects from GPUI's own HLSL (guest/windows-tools/unsigned.sh shaders). Without that compiler the
+# release has no window app, and a guest goes on without one.
+stage_guest_window_app() {
+    target=x86_64-pc-windows-gnu
+    shaders="$OUT/gpui-shaders"
+    if ! "$REPO/guest/windows-tools/unsigned.sh" shaders "$shaders"; then
+        say "No vkd3d-compiler (package vkd3d): this release has no window app for the guest."
+        return 0
+    fi
+    (cd "$REPO" && GPUI_SHADERS_DIR="$shaders" cargo build --release --locked --target "$target" -p guesthouse-guest-app) ||
+        die "The guest's window app didn't build."
+    x86_64-w64-mingw32-strip -o "$OUT/stage/guest/guesthouse-guest-app.exe" \
+        "${CARGO_TARGET_DIR:-$REPO/target}/$target/release/guesthouse-guest-app.exe"
+}
+
+# The signed setup and its signed copies of what the stages above built, over those (GUESTHOUSE_TOOLS).
+stage_signed_tools() {
+    [ -n "$TOOLS" ] || return 0
+    [ -s "$TOOLS/$TOOLS_SETUP" ] || die "$TOOLS has no $TOOLS_SETUP."
+    [ -s "$TOOLS/payload/guesthouse-guest.exe" ] || die "$TOOLS has no payload/ with the guest's program."
+    cp "$TOOLS/$TOOLS_SETUP" "$OUT/stage/guest/$TOOLS_SETUP"
+    for name in $TOOLS_SIGNED; do
+        [ ! -f "$TOOLS/payload/$name" ] || cp "$TOOLS/payload/$name" "$OUT/stage/guest/$name"
+    done
+    if [ -z "$DISPLAY_DRIVER" ]; then
+        DISPLAY_DRIVER=$TOOLS/payload/idd/pkg
+    elif ! cmp -s "$DISPLAY_DRIVER/GuesthouseDisplay.dll" "$TOOLS/payload/idd/pkg/GuesthouseDisplay.dll"; then
+        say "--display-driver isn't the build in Guesthouse Tools: guests that have the setup's get this one installed over it"
+    fi
+    say "Guesthouse Tools is $OUT/stage/guest/$TOOLS_SETUP"
+}
+
+# Without GUESTHOUSE_TOOLS, the setup packed here from what the stages above built, unsigned, with the
+# display driver when the build has one. The install disc runs it either way.
+stage_unsigned_tools() {
+    [ -z "$TOOLS" ] || return 0
+    driver=$OUT/stage/$DRIVER_FOLDER
+    [ -d "$driver" ] || driver=
+    "$REPO/guest/windows-tools/unsigned.sh" "$OUT/stage/guest" ${driver:+"$driver"} ||
+        die "Guesthouse Tools' setup didn't build."
+    say "Guesthouse Tools is $OUT/stage/guest/$TOOLS_SETUP, unsigned"
+}
+
 # A build that isn't really one would only show up in a guest, much later.
 check_display_driver() {
     for name in $DRIVER_BUILT; do
@@ -627,6 +693,8 @@ copy_display_driver() {
     for name in $DRIVER_BUILT; do
         cp "$DISPLAY_DRIVER/$name" "$target/"
     done
+    # A catalog the release signed, so guests trust its publisher and make no certificate of their own.
+    [ ! -f "$DISPLAY_DRIVER/GuesthouseDisplay.cat" ] || cp "$DISPLAY_DRIVER/GuesthouseDisplay.cat" "$target/"
     for name in $DRIVER_SETUP; do
         cp "$REPO/$DRIVER_SOURCE/setup/$name" "$target/"
     done
@@ -707,7 +775,11 @@ stage_payload() {
     version=$(release_version)
     copy_guest_files
     stage_nvapi_shim
+    stage_guest_app
+    stage_guest_window_app
+    stage_signed_tools
     copy_display_driver
+    stage_unsigned_tools
     fetch_openssh
     fetch_from_virtio_win "$SERIAL_DRIVER_FOLDER" "$SERIAL_DRIVER_FILES" "virtio-win's serial driver" \
         "this build's Windows machines reach their agent through QEMU's network only"

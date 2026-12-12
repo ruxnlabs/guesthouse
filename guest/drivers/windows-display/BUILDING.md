@@ -52,6 +52,8 @@ Every install makes its own certificate, so there's nothing shared between machi
 
 If you want it gone, remove the driver with `pnputil`, then delete the certificate named "Guesthouse display driver, this machine only" from both stores in `certlm.msc`.
 
+A release can carry a catalog signed once, for every machine: `setup/make-catalog.ps1` makes it unsigned where the driver is built, and it is signed with the publisher's certificate before it ships. When `pkg` holds a `GuesthouseDisplay.cat` that Windows reads as validly signed, by a certificate issued for signing code by a CA Windows already trusts, `sign-and-install.ps1` uses it as it is: it puts that publisher's certificate in Trusted Publishers, so Windows installs the driver without asking, and skips steps 1 to 4. No root is added and no key is made. A catalog the machine signed itself never counts as one. Guesthouse Tools (`guest/windows-tools`) installs the driver this way.
+
 This has only ever been done in a VM, and that's what it's for. I wouldn't run it on a machine that isn't a guest.
 
 ## Secure Boot

@@ -2,6 +2,7 @@
 //! answers of the jobs it started. One thread takes them in order (`super::run`).
 
 use super::refresh::Report;
+use super::running_tools::ToolsKept;
 use super::updates::UpdateMsg;
 use crate::actions::{devices, dialogs, display, network, new_machine, storage};
 use crate::instance::Asked;
@@ -30,6 +31,8 @@ pub enum Message {
     /// A job that has nothing to say but a failure.
     Done(Result<(), String>),
     Updates(UpdateMsg),
+    /// What a job that brought a running machine this build's tools found.
+    ToolsKept(ToolsKept),
     /// Each area's own answers, from the jobs it started (`actions/AREA.rs`).
     #[allow(dead_code, reason = "each area's registration, there before the area uses it (README.md)")]
     Display(display::DisplayMsg),

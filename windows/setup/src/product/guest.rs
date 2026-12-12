@@ -10,6 +10,8 @@ pub const FOLDER: &str = r"Guesthouse\Graphics";
 pub const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGraphics";
 /// It has no service of its own: the driver is Windows' to start.
 pub const SERVICE: Option<&str> = None;
+/// Windows 10 is refused, as it always was.
+pub const NEEDS_WINDOWS_11: bool = true;
 /// What the welcome page says it is.
 pub const SUMMARY: &str = "The graphics driver for this Windows machine on your Mac.";
 

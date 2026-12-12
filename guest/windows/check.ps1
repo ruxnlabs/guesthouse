@@ -2,6 +2,11 @@
 # sent, and $store_folder, the host driver store folder they went to, and the account's name in.
 $user = '@USER@'
 $missing = @()
+# What setup.ps1 wrote of Guesthouse Tools' setup, which installs the agent and the rest: a setup that
+# failed is said first, as what else is missing follows from it.
+$tools = "$(Get-Content -LiteralPath 'C:\ProgramData\Guesthouse\tools-setup.txt' -TotalCount 1 -ea 0)".Trim()
+if (-not $tools) { $missing += "Guesthouse Tools' setup: setup.ps1 said nothing of it" }
+elseif ($tools.StartsWith('FAILED: ')) { $missing += $tools.Substring(8) }
 $store = Join-Path 'C:\Windows\System32\HostDriverStore\FileRepository' $store_folder
 $count = @(Get-ChildItem $store -Recurse -File -ea 0).Count
 if ($count -ne $expected) { $missing += "driver files: $count of $expected" }

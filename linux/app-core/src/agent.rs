@@ -6,6 +6,7 @@ use crate::failure::{Failure, Result};
 use crate::guest_end::GuestEnd;
 use crate::guest_files::Helper;
 use crate::helper_key::HelperKey;
+use crate::log::write_log;
 use crate::machine::Machine;
 use crate::random::random_hex;
 use crate::text::{base64_decode, base64_encode};
@@ -35,11 +36,13 @@ const SIZE_SET: &str = "set";
 const SIZE_HELD: &str = "held";
 /// The first start on a machine also opens the helper's port in Windows' firewall.
 const FILES_START_SECONDS: u64 = 30;
-/// The helpers in the user's session, by the name their file, start script and task share.
+/// The helpers in the user's session, by the name the guest knows them by.
 const CLIPBOARD_HELPER: &str = "clipboard";
 const FILES_HELPER: &str = "files";
 const WINDOW_SIZE_HELPER: &str = "window-size";
 const HELPER_STOP_SCRIPT: &str = "helper-stop.ps1";
+/// What starts any of them, after the stop, which names it.
+const HELPER_START_SCRIPT: &str = "helper-start.ps1";
 
 pub trait GuestAgent: Send + Sync {
     /// Runs PowerShell in the guest, and returns what it said. Nothing if the agent isn't up yet, or
@@ -182,6 +185,9 @@ pub(crate) enum HelperStart {
     Started,
     /// Nobody is signed in, so there is no session to start it in.
     Nobody,
+    /// The guest's tools are from before the helpers were Guesthouse's program, and the start that
+    /// brings them up to date hasn't managed it.
+    ToolsBehind,
     /// Anything else, as the guest said it: nothing when the agent didn't answer.
     Failed(String),
 }
@@ -189,12 +195,12 @@ pub(crate) enum HelperStart {
 /// What a helper's start said, as the guest's last line of it.
 const STARTED: &str = "started";
 const NOBODY: &str = "nobody is logged in";
+const TOOLS_BEHIND: &str = "not available: update Guesthouse Tools";
 
 /// Starts a helper in the guest user's session: any helper of the same name is ended first, as one
 /// left by an earlier viewer holds the port the new one needs, and the new one gets a key of its own,
-/// made in the guest. The start sends the helper's own file in Base64, and `more`, each a variable
-/// the start script finds set and what it holds, in Base64. A key the answer has is kept, for the
-/// helpers the app reaches itself. One start of a helper goes at a time, among all the app's
+/// made in the guest. The helper is Guesthouse's program in the guest, so the start carries no more
+/// than its name. A key the answer has is kept, for the helpers the app reaches itself. One start of a helper goes at a time, among all the app's
 /// processes, so the key kept is the last one's. The guest ends the whole start, the stop before it
 /// too, within `seconds`, and ends a helper that doesn't listen by then, so none goes on running with
 /// a key the app never kept.
@@ -203,16 +209,10 @@ pub(crate) fn start_helper(
     machine: &Machine,
     slot: Option<Slot>,
     name: &str,
-    more: &[(&str, &[u8])],
     seconds: u64,
 ) -> Result<HelperStart> {
-    let helper = base64_encode(&fs::read(context.paths.guest_files().join(format!("{name}.ps1")))?);
-    let start = guest_script(context, &format!("{name}-start.ps1"))?;
-    let mut extra = String::new();
-    for (variable, data) in more {
-        extra += &format!("${variable} = '{}'\n", base64_encode(data));
-    }
-    let script = format!("{}\n$helper = '{helper}'\n{extra}{start}", helper_stop(context, name, seconds)?);
+    let start = guest_script(context, HELPER_START_SCRIPT)?;
+    let script = format!("{}\n{start}", helper_stop(context, name, seconds)?);
     let key = HelperKey::of(context, slot, name);
     let _hold = key.hold_starts()?;
     let said = context.ask_guest(machine, &script, seconds, slot);
@@ -226,6 +226,9 @@ pub(crate) fn start_helper(
         }
     } else if last == NOBODY {
         HelperStart::Nobody
+    } else if last == TOOLS_BEHIND {
+        let _ = write_log(context, &format!("{}: {name} helper: {TOOLS_BEHIND}", machine.id));
+        HelperStart::ToolsBehind
     } else {
         HelperStart::Failed(said)
     })
@@ -246,7 +249,7 @@ pub(crate) fn stop_helper(context: &Context, machine: &Machine, slot: Option<Slo
 
 /// Says whether the helper is running in the user's session.
 pub fn start_guest_clipboard(context: &Context, machine: &Machine, slot: Option<Slot>) -> Result<bool> {
-    let started = start_helper(context, machine, slot, CLIPBOARD_HELPER, &[], CLIPBOARD_START_SECONDS)?;
+    let started = start_helper(context, machine, slot, CLIPBOARD_HELPER, CLIPBOARD_START_SECONDS)?;
     Ok(started == HelperStart::Started)
 }
 
@@ -257,7 +260,7 @@ pub fn stop_guest_clipboard(context: &Context, machine: &Machine, slot: Option<S
 /// Says whether the helper for dropped and dragged files was started in the user's session and
 /// listens.
 pub fn start_guest_files(context: &Context, machine: &Machine, slot: Option<Slot>) -> Result<bool> {
-    let started = start_helper(context, machine, slot, FILES_HELPER, &[], FILES_START_SECONDS)?;
+    let started = start_helper(context, machine, slot, FILES_HELPER, FILES_START_SECONDS)?;
     Ok(started == HelperStart::Started)
 }
 
@@ -290,7 +293,7 @@ fn ask_guest_clipboard(
 
 /// Says whether the helper that sizes the screen is running in the user's session.
 pub fn start_guest_window_size(context: &Context, machine: &Machine, slot: Option<Slot>) -> Result<bool> {
-    let started = start_helper(context, machine, slot, WINDOW_SIZE_HELPER, &[], WINDOW_SIZE_START_SECONDS)?;
+    let started = start_helper(context, machine, slot, WINDOW_SIZE_HELPER, WINDOW_SIZE_START_SECONDS)?;
     Ok(started == HelperStart::Started)
 }
 
@@ -409,8 +412,7 @@ mod tests {
     }
 
     fn with_guest_files(scratch: &Scratch) {
-        scratch.write("program/guest/clipboard.ps1", "the helper");
-        scratch.write("program/guest/clipboard-start.ps1", "start it");
+        scratch.write("program/guest/helper-start.ps1", "start it");
         scratch.write("program/guest/clipboard-ask.ps1", "ask it");
         scratch.write("program/guest/helper-stop.ps1", "stop it");
     }
@@ -430,18 +432,14 @@ mod tests {
             "started\r\n",
             "not started: it said it started\r\n",
             "nobody is logged in\r\n",
+            "not available: update Guesthouse Tools\r\n",
             "started NOT-A-KEY\r\n",
             "",
         ]));
         context.agent = agent.clone();
         let vm = machine(&context, "vm");
         make_token(&context, &vm).unwrap();
-        let start = || {
-            start_helper(&context, &vm, None, FILES_HELPER, &[("source", b"the helper".as_slice())], 5)
-                .unwrap()
-        };
-        scratch.write("program/guest/files.ps1", "the files helper");
-        scratch.write("program/guest/files-start.ps1", "start it");
+        let start = || start_helper(&context, &vm, None, FILES_HELPER, 5).unwrap();
         assert_eq!(start(), HelperStart::Started);
         let kept = HelperKey::of(&context, None, FILES_HELPER);
         assert_eq!(kept.read().as_deref(), Some(key), "the key the guest made is kept");
@@ -451,17 +449,14 @@ mod tests {
             "only the very word counts"
         );
         assert_eq!(start(), HelperStart::Nobody);
+        assert_eq!(start(), HelperStart::ToolsBehind, "a guest whose tools couldn't be brought up to date");
         assert!(matches!(start(), HelperStart::Failed(_)), "an answer with no key in it");
         assert_eq!(start(), HelperStart::Failed(String::new()));
         assert_eq!(kept.read().as_deref(), Some(key), "a start that failed leaves the last key");
         let requests = agent.requests.lock().unwrap();
-        let helper = base64_encode(b"the files helper");
-        let source = base64_encode(b"the helper");
         assert_eq!(
-            requests[0].2,
-            format!(
-                "$helperName = 'files'\n$helperSeconds = 5\nstop it\n$helper = '{helper}'\n$source = '{source}'\nstart it"
-            )
+            requests[0].2, "$helperName = 'files'\n$helperSeconds = 5\nstop it\nstart it",
+            "the guest has the helper itself"
         );
         assert!(!requests[0].2.contains(&vm_token(&context, &vm)), "a start never has the agent's token");
     }
@@ -659,15 +654,13 @@ mod tests {
         let requests = agent.requests.lock().unwrap();
         assert_eq!(requests[0].2, "$request = 'get'\nask it");
         assert_eq!(requests[4].2, format!("$request = '{encoded}'\nask it"));
-        let start = requests[6]
-            .2
-            .strip_prefix(&format!(
-                "$helperName = 'clipboard'\n$helperSeconds = {CLIPBOARD_START_SECONDS}\nstop it\n"
-            ))
-            .unwrap();
-        let helper = start.strip_prefix("$helper = '").unwrap().split('\'').next().unwrap();
-        assert_eq!(base64_decode(helper).unwrap(), b"the helper");
-        assert!(!start.contains(&vm_token(&context, &vm)), "a start never has the agent's token");
+        assert_eq!(
+            requests[6].2,
+            format!(
+                "$helperName = 'clipboard'\n$helperSeconds = {CLIPBOARD_START_SECONDS}\nstop it\nstart it"
+            )
+        );
+        assert!(!requests[6].2.contains(&vm_token(&context, &vm)), "a start never has the agent's token");
         assert_eq!(
             HelperKey::of(&context, None, CLIPBOARD_HELPER).read(),
             None,
