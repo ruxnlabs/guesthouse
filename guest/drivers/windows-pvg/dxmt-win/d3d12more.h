@@ -25,6 +25,7 @@ int test_queues(struct ctx *c);
 int test_copy_tiles(struct ctx *c);
 int test_tile_texture(struct ctx *c);
 int test_occlusion(struct ctx *c);
+int test_visibility(struct ctx *c);
 int test_pipeline_library(struct ctx *c);
 int test_layered(struct ctx *c);
 int test_draws(struct ctx *c, const char *name);

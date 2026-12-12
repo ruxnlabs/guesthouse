@@ -7,6 +7,8 @@
 //                root constant per command (an SM 6.0 shader, sm6/)
 //   queries      occlusion and timestamp queries resolved to a buffer
 //   frametimes   explicit only: timed Present(1) calls and intervals on the system driver
+//   visibility   explicit only: validate occlusion query results
+//   queuedframes explicit only: compare one and two frames in flight on one swap chain
 //   arch         explicit only: system adapter, queues and reserved buffer copies
 //   tiletexture  explicit only: boxed uploads and linear readback of reserved RGBA8 tiles
 //   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
@@ -678,7 +680,9 @@ static int test_list_reuse(struct ctx *c, BOOL grow)
 
 static int run_named(struct ctx *c, const char *name)
 {
-	if (!strcmp(name, "frametimes"))
+	if (!strcmp(name, "visibility"))
+		return check_device(c, TRUE) || test_visibility(c);
+	if (!strcmp(name, "frametimes") || !strcmp(name, "queuedframes"))
 		return check_device(c, TRUE) || test_present(c, more_mode, name);
 	if (!strcmp(name, "arch"))
 		return check_device(c, TRUE) || test_queues(c) || test_copy_tiles(c);
@@ -758,7 +762,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, frametimes, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, frametimes, visibility, queuedframes, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.
