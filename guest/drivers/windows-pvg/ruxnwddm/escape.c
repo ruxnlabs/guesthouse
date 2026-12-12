@@ -56,6 +56,7 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 	info->source_visible = a->source_visible;
 	info->commits = a->commits;
 	info->power_state = (unsigned int)a->adapter_power;
+	info->irqs = (unsigned long long)a->irqs;
 	info->vsync_enabled = a->flip.vsync_enabled;
 	info->devices = (unsigned long long)a->counts.devices;
 	info->contexts = (unsigned long long)a->counts.contexts;
@@ -103,18 +104,18 @@ static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *
 {
 	const RUXNWDDM_SURFACE_COUNTS *c = &a->pvg->counts;
 
-	info->tasks.open_files = pvg_open_clients(a->pvg);
-	info->display.surfaces = (ULONG64)c->surfaces;
-	info->display.surfaces_freed = (ULONG64)c->surfaces_freed;
-	info->display.surfaces_kept = (ULONG64)c->surfaces_kept;
-	info->display.surface_bytes = (ULONG64)c->surface_bytes;
-	info->display.exports = (ULONG64)c->exports;
-	info->display.imports = (ULONG64)c->imports;
-	info->display.imports_refused = (ULONG64)c->imports_refused;
-	info->display.import_releases = (ULONG64)c->import_releases;
-	info->display.exported_now = (ULONG64)c->exported_now;
-	info->display.holders_now = (ULONG64)c->holders_now;
-	info->display.outlived_maker = (ULONG64)c->outlived_maker;
+	info->open_clients = pvg_open_clients(a->pvg);
+	info->surfaces = (ULONG64)c->surfaces;
+	info->surfaces_freed = (ULONG64)c->surfaces_freed;
+	info->surfaces_kept = (ULONG64)c->surfaces_kept;
+	info->surface_bytes = (ULONG64)c->surface_bytes;
+	info->exports = (ULONG64)c->exports;
+	info->imports = (ULONG64)c->imports;
+	info->imports_refused = (ULONG64)c->imports_refused;
+	info->import_releases = (ULONG64)c->import_releases;
+	info->exported_now = (ULONG64)c->exported_now;
+	info->holders_now = (ULONG64)c->holders_now;
+	info->outlived_maker = (ULONG64)c->outlived_maker;
 	info->flips_shown = a->flip.shown_count;
 	info->flip_failures = a->flip.failures;
 	info->surface_allocations = (unsigned long long)a->counts.surface_allocations;
