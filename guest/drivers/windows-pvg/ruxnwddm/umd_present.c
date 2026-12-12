@@ -154,82 +154,35 @@ static void copy_identity(UMD_RESOURCE *to, const UMD_RESOURCE *from)
 	to->inner_token = from->inner_token;
 }
 
-// When every buffer has one identical Texture2D RTV, its existing inner
-// view can travel with the texture. Ownership rotates without AddRef/Release.
-static BOOL matching_rtvs(const DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
-{
-	const UMD_VIEW *first = ((UMD_RESOURCE *)args->pResources[0])->views;
-	UINT i;
-
-	if (!first)
-		return FALSE;
-	for (i = 0; i < args->Resources; i++) {
-		const UMD_VIEW *v = ((UMD_RESOURCE *)args->pResources[i])->views;
-
-		if (!v || v->next || !v->inner || v->kind != UMD_VIEW_RENDER_TARGET ||
-		    v->desc.rtv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
-		    v->desc.rtv.Format != first->desc.rtv.Format ||
-		    v->desc.rtv.Texture2D.MipSlice != first->desc.rtv.Texture2D.MipSlice)
-			return FALSE;
-	}
-	return TRUE;
-}
-
-static BOOL bound_output(UMD_DEVICE *dev, UMD_VIEW *v)
-{
-	UINT i;
-
-	if (dev->bound_dsv == v)
-		return TRUE;
-	for (i = 0; i < dev->bound_rtv_count; i++)
-		if (dev->bound_rtvs[i] == v)
-			return TRUE;
-	return FALSE;
-}
-
 // Resource i takes the identity of resource i + 1, the last that of the
 // first. Serialize both the backing change and the view update with make().
 static HRESULT APIENTRY rotate_identities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
 {
 	UMD_DEVICE *dev = device_of(args->hDevice);
 	UMD_RESOURCE first, *to;
-	ID3D11View *first_rtv = NULL;
-	BOOL rebind = FALSE;
 	UINT i;
 
 	if (args->Resources < 2)
 		return S_OK;
 	to = (UMD_RESOURCE *)args->pResources[0];
-	if (dev->inner) {
+	if (dev->inner)
 		umd_lock(dev);
-		if (matching_rtvs(args))
-			first_rtv = to->views->inner;
-	}
 	copy_identity(&first, to);
 	for (i = 1; i < args->Resources; i++) {
 		UMD_RESOURCE *from = (UMD_RESOURCE *)args->pResources[i];
 
 		copy_identity(to, from);
-		if (first_rtv)
-			to->views->inner = from->views->inner;
 		to = from;
 	}
 	copy_identity(to, &first);
-	if (first_rtv)
-		to->views->inner = first_rtv;
 	if (dev->inner) {
 		for (i = 0; i < args->Resources; i++) {
 			UMD_VIEW *v;
 
-			for (v = ((UMD_RESOURCE *)args->pResources[i])->views; v; v = v->next) {
-				if (!first_rtv)
-					umd_view_remake(dev, v);
-				if (!rebind && bound_output(dev, v))
-					rebind = TRUE;
-			}
+			for (v = ((UMD_RESOURCE *)args->pResources[i])->views; v; v = v->next)
+				umd_view_remake(dev, v);
 		}
-		if (rebind)
-			umd_view_rebind(dev);
+		umd_view_rebind(dev);
 		umd_unlock(dev);
 	}
 	return S_OK;
