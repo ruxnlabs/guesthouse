@@ -99,6 +99,15 @@ check_bundled_source() {
         die "SHA256SUMS has no bundled source, and a release can't go out without it."
 }
 
+# A PC's own build goes on without a vkd3d that compiles GPUI's shaders, and its guests without the
+# window app. Here the shaders image compiles them before the payload, so a payload that lacks the
+# window app means that step broke.
+check_guest_window_app() {
+    [ -f "$OUT/stage/guest/guesthouse-guest.exe" ] || return 0
+    [ -f "$OUT/stage/guest/guesthouse-guest-app.exe" ] ||
+        die "this payload has no window app for the guest, guest/guesthouse-guest-app.exe."
+}
+
 # The app's window is a stage of its own, so a payload named without it would go out with no app.
 refuse_a_payload_with_no_app() {
     named=" $* "
@@ -151,12 +160,16 @@ main() {
     QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
     APP_IMAGE=$(make_image app Containerfile)
     WINDOW_IMAGE=$(make_image window Containerfile.window)
+    SHADERS_IMAGE=$(make_image shaders Containerfile.shaders)
     mkdir -p "$OUT/home"
     find_tree
     for stage in "$@"; do
+        # The payload's window app for the guest takes GPUI's shaders compiled, which only this image does.
+        [ "$stage" != payload ] || in_image "$SHADERS_IMAGE" guest-shaders
         in_image "$(image_for "$stage")" "$stage"
     done
     check_glibc_ceiling
+    check_guest_window_app
     check_bundled_source
 }
 

@@ -61,11 +61,13 @@ Below, `VERSION` is the version with no `v`, like `0.2.0`, and `BUILD_FOLDER` is
 
    If nothing compiled in `guest/drivers/windows-display` has changed since my last build, I reuse that build and skip Windows. `git diff LAST_BUILD vVERSION -- guest/drivers/windows-display` shows it. The docs, the licences, `vdd_settings.xml` and the scripts in `setup/` don't count, as step 4 takes those from the tree.
 
-4. **Build it in the images.** It needs podman or docker and no root, and takes a commit with nothing uncommitted. It stops if the release needs a glibc above 2.39, if the bundled source is missing, if it has no display driver, if it couldn't download OpenSSH for Windows, or if an archive has a link that points nowhere. The driver's licences go in beside it.
+4. **Build it in the images.** It needs podman or docker and no root, and takes a commit with nothing uncommitted. It stops if the release needs a glibc above 2.39, if the bundled source is missing, if it has no display driver, if it couldn't download OpenSSH for Windows, if the guest's window app didn't build, or if an archive has a link that points nowhere. The driver's licences go in beside it.
 
    ```sh
-   packaging/build-in-images.sh --out BUILD_FOLDER --display-driver DRIVER_FOLDER
+   packaging/build-in-images.sh --out BUILD_FOLDER --display-driver DRIVER_FOLDER --mcp-dir MCP_FOLDER
    ```
+
+   `MCP_FOLDER` holds `ruxn-mcp`, the file [shared/mcp/mcp.json](shared/mcp/mcp.json) names for `linux_x86_64`, downloaded from its `base`, checked against its `sha256` and made executable. Without `--mcp-dir` the build goes through and the release has no `ruxn-mcp`.
 
    The last lines it prints are the version and two hashes for step 7.
 
