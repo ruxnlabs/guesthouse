@@ -240,6 +240,7 @@ HRESULT APIENTRY umd12_create_queue(D3D12DDI_HDEVICE h,
 
 	umd_zero(&desc, sizeof(desc));
 	desc.Type = umd12_cl_type(D3D12DDI_COMMAND_LIST_TYPE_DIRECT, args->QueueFlags);
+	q->type = desc.Type;
 	desc.NodeMask = args->NodeMask ? args->NodeMask : 1;
 	hr = ID3D12Device_CreateCommandQueue(dev->inner, &desc, &IID_ID3D12CommandQueue,
 					     (void **)&q->inner);
@@ -287,6 +288,8 @@ static void APIENTRY destroy_queue12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDQUEUE 
 		return;
 	umd12_queue_drain(q);
 	umd12_async_queue_stop(q);
+	if (q->tiles)
+		umd12_tiles_queue_free(q);
 	if (dev && dev->last_queue == q)
 		dev->last_queue = NULL;
 	if (q->kernel_ctx && dev && dev->core && dev->core->pfnDestroyContextCb) {

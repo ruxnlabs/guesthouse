@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT
 //
-// Tiled (reserved) resources, tier 2, as a stand-in: Metal over the wire
-// has no sparse textures we can use, so a reserved resource is made fully
-// committed, every tile backed by memory from the start. Tile mappings then
-// change nothing and are only counted in the log; GetMipPacking answers
-// from the standard tile shapes so the runtime's GetResourceTiling sums are
-// right. What an application cannot tell apart: a tile it never mapped
-// reads as whatever was last written there rather than zero, and
-// CheckAccessFullyMapped is always true. What it can: memory use is the
-// whole resource's, however little is mapped.
+// Reserved resources still have committed backing. The optional mapping
+// path in umd12_remap.c handles a limited set of NULL transitions.
+// All other mappings retain the committed fallback. GetMipPacking uses
+// the standard tile shapes for the runtime's GetResourceTiling sums.
 
 #include "umd12.h"
 
@@ -145,8 +140,10 @@ HRESULT umd12_create_reserved(UMD12_DEVICE *dev, UMD12_RESOURCE *r,
 	hr = ID3D12Device_CreateCommittedResource(dev->inner, &hp, D3D12_HEAP_FLAG_NONE, &r->desc,
 						  umd12_res_states(res_args->InitialResourceState),
 						  NULL, &IID_ID3D12Resource, (void **)&r->inner);
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
 		r->owns_inner = TRUE;
+		umd12_tiles_init(r);
+	}
 	umd_logf("umd12 reserved resource %ux%ux%u format %u made committed (stand-in) hr=%x",
 		 (ULONG64)r->desc.Width, (ULONG64)r->desc.Height, (ULONG64)r->desc.DepthOrArraySize,
 		 (ULONG64)r->desc.Format, (ULONG64)(ULONG)hr);
@@ -164,15 +161,12 @@ static void APIENTRY update_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_
 					    const UINT *heap_offsets, const UINT *tile_counts,
 					    D3D12DDI_TILE_MAPPING_FLAGS flags)
 {
-	UNREFERENCED_PARAMETER(hq);
-	UNREFERENCED_PARAMETER(hres);
-	UNREFERENCED_PARAMETER(starts);
-	UNREFERENCED_PARAMETER(sizes);
-	UNREFERENCED_PARAMETER(heap);
-	UNREFERENCED_PARAMETER(range_flags);
-	UNREFERENCED_PARAMETER(heap_offsets);
-	UNREFERENCED_PARAMETER(tile_counts);
-	UNREFERENCED_PARAMETER(flags);
+	UMD12_RESOURCE *r = hres.pDrvPrivate;
+
+	if (r && r->tiles && hq.pDrvPrivate &&
+	    umd12_tiles_update(hq.pDrvPrivate, r, regions, starts, sizes, heap.pDrvPrivate,
+				ranges, range_flags, heap_offsets, tile_counts, flags))
+		return;
 	if (InterlockedIncrement(&mappings_logged) <= 16)
 		umd_logf("umd12 UpdateTileMappings regions %u ranges %u (all committed, nothing to do)",
 			 (ULONG64)regions, (ULONG64)ranges);
@@ -185,10 +179,9 @@ static void APIENTRY copy_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_HR
 					  const D3D12DDI_TILE_REGION_SIZE *size,
 					  D3D12DDI_TILE_MAPPING_FLAGS flags)
 {
-	UNREFERENCED_PARAMETER(hq);
-	UNREFERENCED_PARAMETER(dst);
+	umd12_tiles_invalidate(hq.pDrvPrivate, dst.pDrvPrivate);
+	umd12_tiles_invalidate(hq.pDrvPrivate, src.pDrvPrivate);
 	UNREFERENCED_PARAMETER(dst_start);
-	UNREFERENCED_PARAMETER(src);
 	UNREFERENCED_PARAMETER(src_start);
 	UNREFERENCED_PARAMETER(size);
 	UNREFERENCED_PARAMETER(flags);

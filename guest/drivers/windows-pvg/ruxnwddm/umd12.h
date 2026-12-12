@@ -74,6 +74,7 @@ typedef struct umd12_resource {
 	// A swap chain buffer the display cannot show as it is: the BGRA8
 	// texture over its surface, drawn at each present (umd12_present_convert.c).
 	ID3D12Resource *display;
+	struct tile_mapping *tiles;
 } UMD12_RESOURCE;
 
 typedef struct umd12_descriptor_heap {
@@ -157,6 +158,8 @@ typedef struct umd12_command_queue {
 	HANDLE kernel_ctx;
 	D3D12DDI_HRTCOMMANDQUEUE runtime;
 	UMD12_DEVICE *dev;
+	D3D12_COMMAND_LIST_TYPE type;
+	struct tile_commands *tiles;
 	struct umd12_async *async;	// NULL: drained after every submit (umd12_async.c)
 } UMD12_COMMAND_QUEUE;
 
@@ -341,6 +344,14 @@ BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q);
 void umd12_fill_pipeline_library(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
 
 // umd12_tiled.c: tiled resources tier 2 over fully committed memory.
+BOOL umd12_tiles_update(UMD12_COMMAND_QUEUE *q, UMD12_RESOURCE *r, UINT regions,
+			 const D3D12DDI_TILED_RESOURCE_COORDINATE *starts, const D3D12DDI_TILE_REGION_SIZE *sizes,
+			 UMD12_HEAP *heap, UINT ranges, const D3D12DDI_TILE_RANGE_FLAGS *modes,
+			 const UINT *offsets, const UINT *counts, D3D12DDI_TILE_MAPPING_FLAGS flags);
+void umd12_tiles_invalidate(UMD12_COMMAND_QUEUE *q, UMD12_RESOURCE *r);
+void umd12_tiles_init(UMD12_RESOURCE *r);
+void umd12_tiles_free(UMD12_RESOURCE *r);
+void umd12_tiles_queue_free(UMD12_COMMAND_QUEUE *q);
 HRESULT umd12_create_reserved(UMD12_DEVICE *dev, UMD12_RESOURCE *r,
 			      const D3D12DDIARG_CREATERESOURCE_0003 *res_args);
 void umd12_fill_tiled_device(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
