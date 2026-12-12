@@ -334,7 +334,7 @@ void umd12_async_init(void);
 void umd12_async_queue_start(UMD12_COMMAND_QUEUE *q);
 void umd12_async_queue_stop(UMD12_COMMAND_QUEUE *q);
 UINT64 umd12_async_mark(UMD12_COMMAND_QUEUE *q);
-void umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event);
+BOOL umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event);
 BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q);
 
 // umd12_pipelib.c: pipeline libraries, kept empty.

@@ -349,12 +349,30 @@ void umd12_async_queue_stop(UMD12_COMMAND_QUEUE *q)
 
 // Waits on the CPU until the queue's internal fence reaches value, at most
 // the drain's 10 s. event: the caller's own auto-reset event.
-void umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event)
+BOOL umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event)
 {
-	if (!q || !q->internal_fence || !event || ID3D12Fence_GetCompletedValue(q->internal_fence) >= value)
-		return;
-	if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->internal_fence, value, event)))
-		WaitForSingleObject(event, ASYNC_TIMEOUT_MS);
+	UINT64 done;
+	DWORD start;
+
+	if (!q || !q->internal_fence)
+		return FALSE;
+	done = ID3D12Fence_GetCompletedValue(q->internal_fence);
+	if (done >= value)
+		return done != ~0ull;	// device removed
+	start = GetTickCount();
+	if (!event || FAILED(ID3D12Fence_SetEventOnCompletion(q->internal_fence, value, event)))
+		return FALSE;
+	// A registration from a timed-out wait can signal late. The target
+	// stays registered, so keep the original deadline and check the fence.
+	for (;;) {
+		DWORD elapsed = GetTickCount() - start;
+
+		if (elapsed >= ASYNC_TIMEOUT_MS || WaitForSingleObject(event, ASYNC_TIMEOUT_MS - elapsed) != WAIT_OBJECT_0)
+			return FALSE;
+		done = ID3D12Fence_GetCompletedValue(q->internal_fence);
+		if (done >= value)
+			return done != ~0ull;
+	}
 }
 
 // At the end of an ExecuteCommandLists, in place of the drain: the value

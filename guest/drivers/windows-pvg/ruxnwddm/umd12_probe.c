@@ -66,7 +66,8 @@ static ID3D12CommandAllocator *own_next(UMD12_DEVICE *dev)
 	if (own_queue[s]) {
 		if (!own_event)
 			own_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-		umd12_async_wait(own_queue[s], own_value[s], own_event);
+		if (!umd12_async_wait(own_queue[s], own_value[s], own_event))
+			return NULL;
 		own_queue[s] = NULL;
 	}
 	return own_alloc[s];
