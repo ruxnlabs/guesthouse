@@ -12,10 +12,18 @@ bool wm_shader_standin(void);
 // Whether the bytes are one of the stand-in's two libraries.
 bool wm_shader_standin_library(const void *data, unsigned long long length);
 
-// Shared by winemetal_pvg.c and wm_surface.c: the task controls, the
-// object numbers, and objects over surfaces.
 #include <windows.h>
 #include <stdint.h>
+
+// Each flag guards only a diagnostic line. After the first call, avoid
+// writing the cache line again on every retain, release or encoder call.
+static inline bool wm_first_call(LONG *once)
+{
+	return !__atomic_load_n(once, __ATOMIC_RELAXED) && !InterlockedExchange(once, 1);
+}
+
+// Shared by winemetal_pvg.c and wm_surface.c: the task controls, the
+// object numbers, and objects over surfaces.
 BOOL wm_control(const char *what, DWORD code, const void *in, DWORD in_size, void *out, DWORD out_size);
 bool wm_open_device(void);
 uint32_t wm_take_number(void);
