@@ -35,6 +35,8 @@ jobs:
         run: bash tests/proxmox/hookscript.sh
       - name: The package page, against the docs
         run: bash tests/packages/page.sh
+      - name: The push to the bucket, on a stand-in aws
+        run: bash tests/packages/bucket.sh
       - name: The repository signing, on stand-in tools
         run: bash tests/packages/publish-repo.sh
       - name: The Proxmox nightly's plan, on made-up repositories
