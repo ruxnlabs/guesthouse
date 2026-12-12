@@ -271,6 +271,95 @@ static void fill_copy_loc(const D3D12DDIARG_BUFFER_PLACEMENT *bp, D3D12DDIARG_PL
 	}
 }
 
+// A pair of buffer footprints has no texture for DXMT to copy. Keep the
+// DDI's slice pitch, which D3D12_TEXTURE_COPY_LOCATION does not carry.
+struct footprint_rows {
+	UINT64 start;
+	UINT pitch, slice;
+};
+
+static BOOL footprint_rows(const D3D12DDIARG_BUFFER_PLACEMENT *bp, D3D12DDIARG_PLACED_RESOURCE pr,
+			   const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *placed, UINT x, UINT y, UINT z,
+			   UINT w, UINT h, UINT d, UINT bytes, struct footprint_rows *out)
+{
+	const D3D12_SUBRESOURCE_FOOTPRINT *f = &placed->Footprint;
+	UMD12_RESOURCE *r = bp->BaseAddress.UMD.hResource.pDrvPrivate;
+	UINT64 end;
+
+	if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+	    x >= f->Width || w > f->Width - x || y >= f->Height || h > f->Height - y ||
+	    z >= f->Depth || d > f->Depth - z || (UINT64)f->Width * bytes > f->RowPitch)
+		return FALSE;
+	out->pitch = f->RowPitch;
+	if (pr.Layout == D3D12DDI_RL_PLACED_PHYSICAL_SUBRESOURCE_PITCHED)
+		out->slice = ((const D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT *)pr.pLayout)->SlicePitch;
+	else
+		out->slice = ((const D3D12DDIARG_VIRTUAL_SUBRESOURCE_PITCHED_LAYOUT *)pr.pLayout)->SlicePitch;
+	// Each row fits its pitch and each addressed slice fits its stride.
+	// This bounds end by a product of two 32-bit values even for large boxes.
+	if (z + d > 1 && (UINT64)f->Height * out->pitch > out->slice)
+		return FALSE;
+	end = (UINT64)(z + d - 1) * out->slice + (UINT64)(y + h - 1) * out->pitch + (UINT64)(x + w) * bytes;
+	if (placed->Offset > 0xffffffffu || end > 0xffffffffu - placed->Offset ||
+	    placed->Offset + end > r->desc.Width)
+		return FALSE;
+	out->start = placed->Offset + (UINT64)z * out->slice + (UINT64)y * out->pitch + (UINT64)x * bytes;
+	return TRUE;
+}
+
+static BOOL copy_footprints(UMD12_COMMAND_LIST *cl, const D3D12DDIARG_BUFFER_PLACEMENT *dst_bp,
+			    D3D12DDIARG_PLACED_RESOURCE dst_pr, const D3D12_TEXTURE_COPY_LOCATION *dst,
+			    UINT x, UINT y, UINT z, const D3D12DDIARG_BUFFER_PLACEMENT *src_bp,
+			    D3D12DDIARG_PLACED_RESOURCE src_pr, const D3D12_TEXTURE_COPY_LOCATION *src,
+			    const D3D12_BOX *box)
+{
+	static volatile LONG logged;
+	const D3D12_SUBRESOURCE_FOOTPRINT *f = &src->PlacedFootprint.Footprint;
+	D3D12_BOX full = { 0, 0, 0, f->Width, f->Height, f->Depth };
+	struct footprint_rows s, t;
+	UINT w, h, d, bytes, block, rows, slices, i, j;
+	UINT64 length;
+
+	if (!box)
+		box = &full;
+	if (box->left >= box->right || box->top >= box->bottom || box->front >= box->back)
+		return TRUE; // An empty box copies nothing.
+	// Equal, single-plane colour formats with a known whole-word size.
+	if (src->pResource == dst->pResource || f->Format != dst->PlacedFootprint.Footprint.Format ||
+	    !((f->Format >= DXGI_FORMAT_R32G32B32A32_TYPELESS && f->Format <= DXGI_FORMAT_R32G32_SINT) ||
+	      (f->Format >= DXGI_FORMAT_R10G10B10A2_TYPELESS && f->Format <= DXGI_FORMAT_R32_SINT &&
+	       f->Format != DXGI_FORMAT_D32_FLOAT) ||
+	      (f->Format >= DXGI_FORMAT_B8G8R8A8_UNORM && f->Format <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)))
+		return FALSE;
+	bytes = umd12_element_bytes(f->Format, &block);
+	w = box->right - box->left;
+	h = box->bottom - box->top;
+	d = box->back - box->front;
+	if (!footprint_rows(src_bp, src_pr, &src->PlacedFootprint, box->left, box->top, box->front, w, h, d, bytes, &s) ||
+	    !footprint_rows(dst_bp, dst_pr, &dst->PlacedFootprint, x, y, z, w, h, d, bytes, &t))
+		return FALSE;
+	// Join only contiguous runs on both sides. Padding belongs to the caller.
+	rows = h;
+	slices = d;
+	length = (UINT64)w * bytes;
+	if (length == s.pitch && length == t.pitch) {
+		length *= h;
+		rows = 1;
+		if (length == s.slice && length == t.slice) {
+			length *= d;
+			slices = 1;
+		}
+	}
+	for (i = 0; i < slices; i++)
+		for (j = 0; j < rows; j++)
+			ID3D12GraphicsCommandList_CopyBufferRegion(cl->inner,
+				dst->pResource, t.start + (UINT64)i * t.slice + (UINT64)j * t.pitch,
+				src->pResource, s.start + (UINT64)i * s.slice + (UINT64)j * s.pitch, length);
+	if (!logged && umd_log_on() && !InterlockedExchange(&logged, 1))
+		umd_logf("umd12 first CopyTextureRegion footprint rows, copies: %u %u", (ULONG64)h * d, (ULONG64)rows * slices);
+	return TRUE;
+}
+
 static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 				   const D3D12DDIARG_BUFFER_PLACEMENT *dst_bp,
 				   D3D12DDIARG_PLACED_RESOURCE dst_pr,
@@ -285,11 +374,6 @@ static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 	umd12_count(UMD12_ST_COPY_TEXTURE, 1);
 	fill_copy_loc(dst_bp, dst_pr, &dloc);
 	fill_copy_loc(src_bp, src_pr, &sloc);
-	// Both sides placed footprints (buffer to buffer) is an abort in DXMT
-	// (IMPLEMENT_ME): the first such copy is named here before it.
-	if (dloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && sloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
-		umd12_first(UMD12_ST_COPY_BUFFER, "CopyTextureRegion between two footprints (DXMT aborts)",
-			    dloc.PlacedFootprint.Footprint.Format, sloc.PlacedFootprint.Footprint.Format);
 	umd12_first(UMD12_ST_COPY_TEXTURE, "CopyTextureRegion dst layout/type, src layout/type",
 		    ((ULONG64)dst_pr.Layout << 32) | dloc.Type, ((ULONG64)src_pr.Layout << 32) | sloc.Type);
 	if (src_box) {
@@ -306,11 +390,12 @@ static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 				      src_box ? &box : NULL);
 	if (!dloc.pResource || !sloc.pResource)
 		return;
-	// Footprint to footprint is a buffer copy with pitches, which DXMT's
-	// CopyTextureRegion aborts on; logged and left out.
+	// DXMT's CopyTextureRegion aborts on two placed footprints.
 	if (dloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
 	    sloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
-		umd_logf("umd12 CopyTextureRegion: buffer footprint to buffer footprint left out");
+		if (!copy_footprints(cl_of(hcl), dst_bp, dst_pr, &dloc, dst_x, dst_y, dst_z,
+				     src_bp, src_pr, &sloc, src_box ? &box : NULL))
+			umd_logf("umd12 CopyTextureRegion: buffer footprint to buffer footprint left out");
 		return;
 	}
 	ID3D12GraphicsCommandList_CopyTextureRegion(cl_of(hcl)->inner, &dloc, dst_x, dst_y, dst_z,
@@ -346,7 +431,7 @@ static void APIENTRY cl_copy_buf12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDIARG_BUFFER
 }
 
 // The texture's inner resource has committed backing. Let the usual
-// texture copy path handle its layout, one linear buffer tile at a time.
+// texture copy path handle the linear buffer footprints.
 // Check the entire region before recording any part of it.
 static BOOL copy_texture_tiles(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hres,
 			       const D3D12DDI_TILED_RESOURCE_COORDINATE *start,
@@ -359,7 +444,7 @@ static BOOL copy_texture_tiles(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hre
 	D3D12DDIARG_PLACED_RESOURCE footprint = { D3D12DDI_RL_PLACED_PHYSICAL_SUBRESOURCE_PITCHED, &layout };
 	D3D12DDIARG_PLACED_RESOURCE sub = { D3D12DDI_RL_SELECT_SUBRESOURCE, NULL };
 	D3D12DDIARG_BUFFER_PLACEMENT tiled, linear;
-	UINT mip, w, h, tw, th, cols, rows, i, x, y;
+	UINT mip, w, h, tw, th, cols, rows, copies, i, x, y;
 	UINT direction = flags & ~D3D12DDI_TILE_COPY_FLAG_NO_HAZARD;
 
 	if (direction != D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE &&
@@ -392,15 +477,23 @@ static BOOL copy_texture_tiles(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hre
 	} else if (size->NumTiles > (rows - start->Y) * cols - start->X) {
 		return FALSE;
 	}
+	// In a single column the next tile starts exactly one tile-height
+	// farther down in both layouts. Keep the original th for start->Y.
+	copies = size->NumTiles;
+	if ((size->UseBox ? size->Width : cols) == 1) {
+		layout.PhysicalHeight *= copies;
+		layout.SlicePitch *= copies;
+		copies = 1;
+	}
 	tiled.BaseAddress.UMD.hResource = hres;
 	tiled.BaseAddress.UMD.Offset = start->Subresource;
 	linear.BaseAddress.UMD.hResource = hbuf;
 	x = start->X;
 	y = start->Y;
-	for (i = 0; i < size->NumTiles; i++) {
+	for (i = 0; i < copies; i++) {
 		UINT left = x * tw, top = y * th;
 		// At an edge only the copy box shrinks. Keep the full row pitch.
-		UINT width = min(tw, w - left), height = min(th, h - top);
+		UINT width = min(tw, w - left), height = min(layout.PhysicalHeight, h - top);
 		D3D12DDI_BOX box = { 0, 0, 0, (LONG)width, (LONG)height, 1 };
 
 		linear.BaseAddress.UMD.Offset = offset + (UINT64)i * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
