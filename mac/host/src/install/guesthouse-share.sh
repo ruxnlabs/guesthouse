@@ -5,7 +5,13 @@ fwcfg=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/share/raw
 [ -r "$fwcfg" ] || exit 0
 tag=$(tr -d '\0\r\n' < "$fwcfg")
 mnt=/mnt/Guesthouse
-if [ "$tag" = guesthouse-fs ]; then
+case "$tag" in
+    guesthouse-fs) access=ro ;;
+    guesthouse-fs-rw) access=rw; tag=guesthouse-fs ;;
+    guesthouse-share) access= ;;
+    *) exit 0 ;;
+esac
+if [ -n "$access" ]; then
     # Virtio device 26. Older kernels check the tag only at mount time.
     modprobe virtiofs 2>/dev/null || true
     if ! grep -qsx 0x001a /sys/bus/virtio/devices/virtio*/device ||
@@ -15,12 +21,13 @@ if [ "$tag" = guesthouse-fs ]; then
     fi
     mkdir -p "$mnt" || exit 1
     if mountpoint -q "$mnt"; then
-        # Accept a restart only with a single mount and all three restrictions.
-        awk -v mnt="$mnt" -v tag="$tag" '
+        # Accept a restart only with a single mount and the requested mode and both restrictions.
+        awk -v mnt="$mnt" -v tag="$tag" -v mode="$access" '
             $2 == mnt {
                 count++
                 opts = "," $4 ","
-                ok = ($1 == tag && $3 == "virtiofs" && opts ~ /,ro,/ &&
+                ok = ($1 == tag && $3 == "virtiofs" && index(opts, "," mode ",") &&
+                      !(opts ~ /,ro,/ && opts ~ /,rw,/) &&
                       opts ~ /,nosuid,/ && opts ~ /,nodev,/)
             }
             END { exit !(count == 1 && ok) }
@@ -28,10 +35,9 @@ if [ "$tag" = guesthouse-fs ]; then
         echo "Guesthouse: $mnt already has a conflicting mount" >&2
         exit 1
     fi
-    # A failed read-only mount must never fall back to a writable 9p share.
-    exec mount -t virtiofs -o ro,nosuid,nodev "$tag" "$mnt"
+    # A failed VirtIO-FS mount must never fall back to 9p.
+    exec mount -t virtiofs -o "$access,nosuid,nodev" "$tag" "$mnt"
 fi
-[ "$tag" = guesthouse-share ] || exit 0
 modprobe 9pnet_virtio 2>/dev/null || true
 modprobe 9p 2>/dev/null || true
 mkdir -p "$mnt" || exit 1

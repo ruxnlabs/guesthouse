@@ -59,13 +59,13 @@ pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
 pub const GUEST_AGENT_PORT: &str = crate::guest_channel::PORT_NAME;
 pub const VDEC_PORT: &str = "com.ruxn.guesthouse.vdec";
 
-/// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its shared folder's mount tag from.
+/// The firmware file a Linux guest reads its shared folder type and access mode from.
 pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";
 /// Mount tag used for `virtio-9p-pci` in Linux guests.
 pub const SHARE_MOUNT_TAG: &str = "guesthouse-share";
 /// Relative to the machine's private run folder, the working directory of QEMU and the server.
 pub const WEBDAV_SOCKET: &str = "share.sock";
-/// The tag exposed by the optional macOS read-only VirtIO-FS device.
+/// The VirtIO-FS mount tag stays the same for both access modes.
 pub const VIRTIOFS_TAG: &str = "guesthouse-fs";
 
 /// The firmware file a Linux guest learns from that its processors run in x86's memory ordering:
@@ -167,7 +167,7 @@ pub enum ShareWay {
     WebDav { program: PathBuf, key: String, socket: bool },
     /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
     Virtio9p { mount_tag: String },
-    /// Linux guest, with a separate read-only file helper next to QEMU.
+    /// Linux guest, with a separate file helper next to QEMU.
     VirtioFs,
 }
 
@@ -340,8 +340,8 @@ impl Launch {
             if !share.path.is_dir() {
                 return Some(format!("the shared folder {} is not there", share.path.display()));
             }
-            if share.way == ShareWay::VirtioFs && (self.kind != LINUX || !share.read_only) {
-                return Some("VirtIO-FS requires a read-only Linux share.".into());
+            if share.way == ShareWay::VirtioFs && self.kind != LINUX {
+                return Some("VirtIO-FS requires a Linux guest.".into());
             }
             if let ShareWay::WebDav { program, key, .. } = &share.way {
                 if self.network.mode != crate::network::NetworkMode::Nat {
@@ -487,11 +487,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-fw_cfg", &format!("name={GRAPHICS_FILE},string={GRAPHICS_KOSM}")]);
         if let Some(SharedFolder { way: ShareWay::Virtio9p { mount_tag }, .. }) = &launch.shared_folder {
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={}", qemu_value(mount_tag))]);
-        } else if let Some(SharedFolder { way: ShareWay::VirtioFs, path, read_only: true }) =
-            &launch.shared_folder
+        } else if let Some(SharedFolder { way: ShareWay::VirtioFs, path, read_only }) = &launch.shared_folder
         {
-            add(&["-fw_cfg", &format!("name={SHARE_FILE},string={VIRTIOFS_TAG}")]);
-            add(&["-device", &format!("guesthouse-fs-pci,id=share,path={}", value(path))]);
+            let (mode, writable) = if *read_only { ("", "") } else { ("-rw", ",writable=on") };
+            add(&["-fw_cfg", &format!("name={SHARE_FILE},string={VIRTIOFS_TAG}{mode}")]);
+            add(&["-device", &format!("guesthouse-fs-pci,id=share,path={}{writable}", value(path))]);
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);

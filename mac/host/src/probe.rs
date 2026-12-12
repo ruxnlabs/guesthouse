@@ -101,6 +101,14 @@ pub fn qemu_has_device(program: &Path, device: &str) -> bool {
     cached(program, device, || say(program, &["-device", "help"]).is_some_and(|text| text.contains(device)))
 }
 
+/// Older builds of the optional file device only support read-only shares.
+pub fn qemu_has_writable_virtiofs(program: &Path) -> bool {
+    cached(program, "guesthouse-fs-pci writable", || {
+        say(program, &["-device", "guesthouse-fs-pci,help"])
+            .is_some_and(|text| text.lines().any(|line| line.trim_start().starts_with("writable=")))
+    })
+}
+
 /// Whether QEMU's `pvg-fwd` can be made with Kosmodrom's part alone, from the device's own list of
 /// properties (`kosm-only`, qemu/mac/patches/0015-pvg-fwd-kosmodrom-alone.patch).
 pub fn qemu_has_kosm_only(program: &Path) -> bool {

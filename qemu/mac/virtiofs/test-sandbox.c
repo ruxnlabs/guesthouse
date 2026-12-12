@@ -20,8 +20,10 @@
     printf("denied: %s (errno %d)\n", #expr, errno); \
 } while (0)
 
-int main(void)
+int main(int argc, char **argv)
 {
+    bool writable = argc == 2 && !strcmp(argv[1], "--rw");
+    CHECK(argc == 1 || writable);
     /* Exercise parameter passing with profile syntax in the folder name. */
     const char *name = "Shared, \"Files\" (test)";
     const char *outside = "../Shared, \"Files\" (test)-other";
@@ -35,7 +37,8 @@ int main(void)
     CHECK(symlinkat(outside, root, "link") == 0);
 
     /* Call the same policy as the service, without any FUSE filtering. */
-    CHECK(sandbox_export(root));
+    char path[PATH_MAX];
+    CHECK(sandbox_export(root, writable, path));
     char byte;
     file = openat(root, "sample", O_RDONLY);
     CHECK(file >= 0 && read(file, &byte, 1) == 1 && byte == 'x');
@@ -45,9 +48,28 @@ int main(void)
     DENIED(openat(root, "link", O_RDONLY));
     struct stat st;
     DENIED(fstatat(root, outside, &st, 0));
-    DENIED(openat(root, "sample", O_WRONLY));
-    DENIED(openat(root, "new", O_CREAT | O_EXCL | O_WRONLY, 0600));
-    DENIED(unlinkat(root, "sample", 0));
+    DENIED(openat(root, outside, O_WRONLY));
+    DENIED(openat(root, "link", O_WRONLY));
+    DENIED(openat(root, "../other", O_CREAT | O_EXCL | O_WRONLY, 0600));
+    DENIED(unlinkat(root, outside, 0));
+    DENIED(renameat(root, "sample", root, "../other"));
+    if (writable) {
+        file = openat(root, "sample", O_RDWR);
+        CHECK(file >= 0 && pwrite(file, "y", 1, 0) == 1 && !ftruncate(file, 0));
+        DENIED(fchmod(file, 0700));
+        CHECK(!fsync(file) && !close(file));
+        CHECK(!mkdirat(root, "dir", 0700));
+        file = openat(root, "dir/new", O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(file >= 0 && !close(file));
+        CHECK(!renameat(root, "dir/new", root, "sample"));
+        CHECK(!unlinkat(root, "dir", AT_REMOVEDIR));
+        CHECK(!unlinkat(root, "sample", 0) && !fsync(root));
+        puts("write, truncate, create, replace, delete and sync inside export succeeded");
+    } else {
+        DENIED(openat(root, "sample", O_WRONLY));
+        DENIED(openat(root, "new", O_CREAT | O_EXCL | O_WRONLY, 0600));
+        DENIED(unlinkat(root, "sample", 0));
+    }
 
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock >= 0) {

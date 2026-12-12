@@ -322,6 +322,25 @@ fn the_firmware_selects_the_share_and_virtiofs_never_falls_back_to_9p() {
     assert_eq!(run(active, "0"), (0, String::new()));
     assert_eq!(run(&active.replace("ro,", "rw,"), "0"), (1, String::new()));
     assert_eq!(run(&format!("{active}{old}"), "0"), (1, String::new()));
+    fs::write(&fwcfg, "guesthouse-fs-rw\0").unwrap();
+    let writable = mount.replace("ro,", "rw,");
+    assert_eq!(run("", "0"), (0, writable.clone()));
+    assert_eq!(run("", "32"), (32, writable));
+    let rw = active.replace("ro,", "rw,");
+    assert_eq!(run(&rw, "0"), (0, String::new()));
+    for conflict in [
+        active.to_owned(),
+        rw.replace("nodev,", ""),
+        rw.replace("nosuid,", ""),
+        rw.replace("rw,", "ro,rw,"),
+        format!("{rw}{old}"),
+    ] {
+        assert_eq!(run(&conflict, "0"), (1, String::new()));
+    }
+    fs::write(&tag, "guesthouse-fs-rw\n").unwrap();
+    assert_eq!(run("", "0"), (1, String::new()));
+    fs::write(&fwcfg, "guesthouse-fs-unknown\0").unwrap();
+    assert_eq!(run("", "0"), (0, String::new()));
     fs::write(&fwcfg, "guesthouse-share\0").unwrap();
     let options = "trans=virtio,version=9p2000.L,msize=1048576,cache=loose";
     assert_eq!(run("", "0"), (0, format!("-t 9p -o {options} guesthouse-share ./mnt/Guesthouse\n")));

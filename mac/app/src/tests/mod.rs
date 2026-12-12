@@ -642,7 +642,7 @@ fn a_running_guest_shows_host_advice_on_automatic_and_manual_checks() {
 }
 
 #[test]
-fn virtiofs_toggle_preserves_read_only_and_allows_rollback_without_helper() {
+fn virtiofs_writes_require_a_separate_toggle_while_stopped_and_reset_on_rollback() {
     use crate::actions::network::virtiofs_toggle_enabled;
     let support = tempfile::tempdir().unwrap();
     let share = tempfile::tempdir().unwrap();
@@ -654,7 +654,7 @@ fn virtiofs_toggle_preserves_read_only_and_allows_rollback_without_helper() {
         false,
     )
     .unwrap();
-    let mut app = make_test_app(support.path(), Arc::new(MockShell::new()));
+    let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
     let enabled = |app: &App| virtiofs_toggle_enabled(app, app.current().unwrap());
     use std::os::unix::fs::PermissionsExt;
     let qemu = support.path().join("qemu-system-aarch64");
@@ -670,16 +670,31 @@ fn virtiofs_toggle_preserves_read_only_and_allows_rollback_without_helper() {
     assert_eq!(enabled(&app), Some(true));
     app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleVirtioFs)));
     assert!(app.current().unwrap().machine.shared_folder_virtiofs);
-    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
     assert!(app.current().unwrap().machine.shared_folder_read_only);
-    std::fs::remove_file(helper).unwrap();
     app.machines[0].state = "running".into();
     assert_eq!(enabled(&app), Some(false));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
     app.machines[0].state = "off".into();
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert!(!app.current().unwrap().machine.shared_folder_read_only);
+    let other = tempfile::tempdir().unwrap();
+    crate::actions::network::chosen_path(
+        &mut app,
+        crate::actions::network::PathFor::SharedFolder("fedora".into()),
+        vec![other.path().to_owned()],
+    );
+    assert_eq!(app.current().unwrap().machine.shared_folder.as_deref(), other.path().to_str());
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
+    assert!(app.current().unwrap().machine.shared_folder_virtiofs);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert!(!app.current().unwrap().machine.shared_folder_read_only);
+    std::fs::remove_file(helper).unwrap();
     assert_eq!(enabled(&app), Some(true));
     app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleVirtioFs)));
     assert_eq!(enabled(&app), None);
     assert!(!app.current().unwrap().machine.shared_folder_virtiofs);
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
 }
 
 mod blocking;

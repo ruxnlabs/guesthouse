@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Read-only VirtIO-FS for a directory selected on the Mac. The dispatcher
- * owns inode and directory state. Workers read from duplicated descriptors. */
+/* VirtIO-FS for a directory selected on the Mac. The dispatcher
+ * owns all mutations and handle state. Workers read from duplicated descriptors. */
 #include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -22,6 +22,7 @@
 
 #define MAX_NODES 2048
 #define MAX_DIRS 32
+#define MAX_HANDLES 1024
 #define MAX_ENTRIES 8192
 
 typedef struct {
@@ -43,6 +44,15 @@ typedef struct {
     Entry *entries;
 } Listing;
 
+typedef struct {
+    uint64_t fh, node;
+    unsigned access;
+    int writer; /* -1 borrows the pinned node FD, kept alive by opens. */
+} Handle;
+
+static bool writable;
+static char export_path[PATH_MAX];
+static Handle handles[MAX_HANDLES];
 static Node nodes[MAX_NODES];
 static Listing dirs[MAX_DIRS];
 static dev_t device;
@@ -77,6 +87,14 @@ static void forget(Node *n, uint64_t count)
 
 static void reset_nodes(void)
 {
+    for (size_t i = 0; i < MAX_HANDLES; i++) {
+        if (handles[i].fh) {
+            if (handles[i].writer >= 0) {
+                close(handles[i].writer);
+            }
+            handles[i].fh = 0;
+        }
+    }
     for (size_t i = 0; i < MAX_DIRS; i++) {
         free(dirs[i].entries);
         dirs[i] = (Listing){0};
@@ -90,22 +108,29 @@ static void reset_nodes(void)
     nodes[0].opens = 0;
 }
 
-/* The host can move directories while a guest still has a reference.
- * Check the open directory against the pinned root for each traversal. */
+/* A descriptor may outlive a move, even across the sandbox boundary.
+ * Only accept visible descendants of the original, still pinned root. */
+static bool current_path(Node *n, char path[PATH_MAX])
+{
+    char root[PATH_MAX];
+    if (fcntl(n->fd, F_GETPATH, path)) {
+        return false;
+    }
+    if (n == nodes) {
+        return !strcmp(path, export_path);
+    }
+    size_t len = strlen(export_path);
+    return !strncmp(path, export_path, len) && path[len] == '/' &&
+           !strstr(path + len, "/.") && !fcntl(nodes->fd, F_GETPATH, root) &&
+           !strcmp(root, export_path);
+}
+
 static bool inside(Node *parent)
 {
-    char root[PATH_MAX], path[PATH_MAX];
-    if (!parent->dir) {
-        return false;
-    }
-    if (parent == nodes) {
-        return true;
-    }
-    if (fcntl(nodes->fd, F_GETPATH, root) || fcntl(parent->fd, F_GETPATH, path)) {
-        return false;
-    }
-    size_t len = strlen(root);
-    return !strncmp(path, root, len) && path[len] == '/';
+    char path[PATH_MAX];
+    struct stat st;
+    return parent && parent->dir && current_path(parent, path) &&
+           !fstat(parent->fd, &st) && st.st_uid == getuid() && st.st_dev == device;
 }
 
 static bool allowed(const struct stat *st)
@@ -114,10 +139,19 @@ static bool allowed(const struct stat *st)
         (S_ISDIR(st->st_mode) || (S_ISREG(st->st_mode) && st->st_nlink == 1));
 }
 
+static Node *free_node(void)
+{
+    for (size_t i = 1; i < MAX_NODES; i++) {
+        if (!nodes[i].id) {
+            return &nodes[i];
+        }
+    }
+    return NULL;
+}
+
 static int lookup(Node *parent, const char *name, Node **result)
 {
     struct stat st, opened;
-    Node *slot = NULL;
     if (!*name || name[0] == '.' || strchr(name, '/') || !inside(parent) ||
         fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st)) {
         return -2;
@@ -127,10 +161,8 @@ static int lookup(Node *parent, const char *name, Node **result)
             *result = &nodes[i];
             return 0;
         }
-        if (!nodes[i].id && !slot) {
-            slot = &nodes[i];
-        }
     }
+    Node *slot = free_node();
     if (!slot) {
         return -24;
     }
@@ -155,7 +187,7 @@ static bool attributes(Node *n, struct fuse_attr *a)
     }
     *a = (struct fuse_attr) {
         .ino = n->ino, .size = st.st_size, .blocks = st.st_blocks,
-        .mode = n->dir ? S_IFDIR | 0555 : S_IFREG | 0444,
+        .mode = (n->dir ? S_IFDIR | 0555 : S_IFREG | 0444) | (writable ? 0222 : 0),
         .nlink = n->dir ? 2 : 1, .blksize = 4096,
         .atime = st.st_atimespec.tv_sec, .atimensec = st.st_atimespec.tv_nsec,
         .mtime = st.st_mtimespec.tv_sec, .mtimensec = st.st_mtimespec.tv_nsec,
@@ -266,6 +298,266 @@ static int list_dir(Node *n, const struct fuse_read_in *in)
     return pos;
 }
 
+/* Translate Darwin errors to Linux wire values. */
+static int file_error(void)
+{
+    switch (errno) {
+    case ENOENT: return -2;
+    case EACCES: case EPERM: return -13;
+    case EEXIST: return -17;
+    case ENOTDIR: return -20;
+    case EISDIR: return -21;
+    case EINVAL: return -22;
+    case EMFILE: return -24;
+    case EFBIG: return -27;
+    case ENOSPC: return -28;
+    case EROFS: return -30;
+    case ENAMETOOLONG: return -36;
+    case ENOTEMPTY: return -39;
+    default: return -5;
+    }
+}
+
+static Handle *handle(Node *node, uint64_t fh)
+{
+    for (size_t i = 0; fh && i < MAX_HANDLES; i++) {
+        if (handles[i].fh == fh && handles[i].node == node->id) {
+            return &handles[i];
+        }
+    }
+    return NULL;
+}
+
+static int handle_fd(Node *node, Handle *f)
+{
+    return f->writer >= 0 ? f->writer : node->fd;
+}
+
+static Handle *free_handle(void)
+{
+    for (size_t i = 0; i < MAX_HANDLES; i++) {
+        if (!handles[i].fh) {
+            return &handles[i];
+        }
+    }
+    return NULL;
+}
+
+static bool same_file(Node *n, int fd)
+{
+    struct stat st;
+    return !fstat(fd, &st) && S_ISREG(st.st_mode) && allowed(&st) && st.st_ino == n->ino;
+}
+
+/* Never truncate on open(2). Reopen the current path without symlinks,
+ * then match the pinned inode before modifying any data. */
+static int open_writer(Node *n)
+{
+    char path[PATH_MAX];
+    if (!current_path(n, path) || !same_file(n, n->fd)) {
+        return -13;
+    }
+    int fd = open(path, O_RDWR | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return file_error();
+    }
+    if (!same_file(n, fd)) {
+        close(fd);
+        return -13;
+    }
+    return fd;
+}
+
+static int resize_file(Node *node, int fd, uint64_t size)
+{
+    char path[PATH_MAX];
+    if (size > INT64_MAX) {
+        return -27;
+    }
+    if (!current_path(node, path) || !same_file(node, fd)) {
+        return -13;
+    }
+    return ftruncate(fd, size) ? file_error() : 0;
+}
+
+static void bind_handle(Handle *f, Node *node, unsigned access, int fd,
+                        struct fuse_open_out *out)
+{
+    *f = (Handle){ .fh = ++serial, .node = node->id, .access = access,
+                   .writer = fd == node->fd ? -1 : fd };
+    out->fh = f->fh;
+    out->open_flags = writable ? FOPEN_DIRECT_IO : 0;
+    node->opens++;
+}
+
+/* Guest flags have Linux values. All file I/O is positioned. */
+static int open_file(Node *node, unsigned flags, struct fuse_open_out *out)
+{
+    unsigned access = flags & 3;
+    bool truncate = flags & 01000;
+    if (!writable && (access || truncate)) {
+        return -30;
+    }
+    if (access == 3 || (!access && truncate)) {
+        return -22;
+    }
+    Handle *f = free_handle();
+    if (!f) {
+        return -24;
+    }
+    int fd = access ? open_writer(node) : node->fd;
+    if (fd < 0) {
+        return fd;
+    }
+    if (truncate) {
+        int err = resize_file(node, fd, 0);
+        if (err) {
+            close(fd);
+            return err;
+        }
+    }
+    bind_handle(f, node, access, fd, out);
+    return 0;
+}
+
+static bool component(const char *name, size_t len)
+{
+    return len >= 2 && len <= 256 && name[0] != '.' && !memchr(name, '/', len) &&
+           memchr(name, 0, len) == name + len - 1;
+}
+
+static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
+{
+    const struct fuse_create_in *in = arg;
+    const struct fuse_mkdir_in *mkdir_in = arg;
+    size_t prefix = dir ? sizeof(*mkdir_in) : sizeof(*in);
+    if (len <= prefix || !inside(parent)) {
+        return -22;
+    }
+    const char *name = (const char *)arg + prefix;
+    if (!component(name, len - prefix) || (!dir && (in->flags & 3) == 3)) {
+        return -22;
+    }
+    /* Keep new host entries private. Never create executable files. */
+    unsigned mode = dir ? mkdir_in->mode : in->mode;
+    unsigned required = dir ? 0700 : 0600;
+    if ((mode & (07000 | required)) != required) {
+        return -95;
+    }
+    Node *child = free_node();
+    Handle *f = dir ? NULL : free_handle();
+    if (!child || (!dir && !f)) {
+        return -24;
+    }
+    int fd;
+    if (dir) {
+        if (mkdirat(parent->fd, name, 0700)) {
+            return file_error();
+        }
+        fd = openat(parent->fd, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    } else {
+        fd = openat(parent->fd, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    }
+    if (fd < 0) {
+        return file_error();
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !allowed(&st) || !inside(parent)) {
+        close(fd);
+        return -5;
+    }
+    *child = (Node){ .id = ++serial, .ino = st.st_ino, .fd = fd, .dir = dir };
+    struct fuse_entry_out entry = { .nodeid = child->id, .generation = 1 };
+    if (!attributes(child, &entry.attr)) {
+        /* A host replacement may now occupy this name. Never unlink it. */
+        forget(child, 0);
+        return -5;
+    }
+    child->refs++;
+    memcpy(reply.data, &entry, sizeof(entry));
+    if (dir) {
+        return sizeof(entry);
+    }
+    struct fuse_open_out opened = {0};
+    bind_handle(f, child, in->flags & 3, fd, &opened);
+    memcpy(reply.data + sizeof(entry), &opened, sizeof(opened));
+    return sizeof(entry) + sizeof(opened);
+}
+
+static int check_name(Node *parent, const char *name, size_t len, bool allow_missing)
+{
+    struct stat st;
+    if (!component(name, len) || !inside(parent)) {
+        return -22;
+    }
+    if (fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
+        return allow_missing && errno == ENOENT ? 0 : file_error();
+    }
+    return allowed(&st) ? 0 : -2;
+}
+
+static int rename_entry(Node *parent, const void *arg, size_t len, bool extended)
+{
+    const struct fuse_rename2_in *in = arg;
+    size_t prefix = extended ? sizeof(*in) : sizeof(struct fuse_rename_in);
+    if (len <= prefix || (extended && in->flags > 1)) {
+        return -22;
+    }
+    const char *src = (const char *)arg + prefix;
+    size_t names = len - prefix;
+    size_t first = strnlen(src, names) + 1;
+    if (first >= names) {
+        return -22;
+    }
+    Node *target = find_node(in->newdir);
+    int err = check_name(parent, src, first, false);
+    if (!err) {
+        err = check_name(target, src + first, names - first, true);
+    }
+    if (err) {
+        return err;
+    }
+    /* Linux RENAME_NOREPLACE maps to Darwin RENAME_EXCL. */
+    unsigned flags = extended && in->flags ? RENAME_EXCL : 0;
+    return renameatx_np(parent->fd, src, target->fd, src + first, flags) ? file_error() : 0;
+}
+
+static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
+{
+    if (len < sizeof(*in) || in->size != len - sizeof(*in) || in->size > GHFS_MAX_WRITE) {
+        return -22;
+    }
+    Handle *f = handle(node, in->fh);
+    if (!f || !f->access) {
+        return -9;
+    }
+    if (in->offset > INT64_MAX - in->size) {
+        return -27;
+    }
+    char path[PATH_MAX];
+    int fd = handle_fd(node, f);
+    if (!current_path(node, path) || !same_file(node, fd)) {
+        return -13;
+    }
+    const uint8_t *data = (const void *)(in + 1);
+    struct fuse_write_out out = {0};
+    while (out.size < in->size) {
+        ssize_t n = pwrite(fd, data + out.size, in->size - out.size, in->offset + out.size);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            if (!out.size) {
+                return n ? file_error() : -5;
+            }
+            break;
+        }
+        out.size += n;
+    }
+    memcpy(reply.data, &out, sizeof(out));
+    return sizeof(out);
+}
+
 /* Linux wire errors. Darwin's ENOSYS and Linux's ENOSYS differ. */
 static int request(const struct fuse_in_header *h, const void *arg,
                    size_t len)
@@ -279,8 +571,10 @@ static int request(const struct fuse_in_header *h, const void *arg,
         reset_nodes();
         struct fuse_init_out init = {
             .major = 7, .minor = 31, .max_readahead = in->max_readahead,
-            .flags = in->flags & (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAX_PAGES),
-            .max_write = 8192, .max_pages = 64, .time_gran = 1,
+            .flags = in->flags & (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAX_PAGES |
+                                  (writable ? FUSE_ATOMIC_O_TRUNC : 0)),
+            .max_write = writable ? GHFS_MAX_WRITE : 8192,
+            .max_pages = writable ? 65 : 64, .time_gran = 1,
             .max_background = 16, .congestion_threshold = 12,
         };
         memcpy(reply.data, &init, sizeof(init));
@@ -359,17 +653,17 @@ static int request(const struct fuse_in_header *h, const void *arg,
         if (len < sizeof(*in) || node->dir != (h->opcode == FUSE_OPENDIR)) {
             return -22;
         }
-        if (in->flags & (3 | 01000)) { /* Linux access mode and O_TRUNC */
-            return -30;
+        if (node->dir && (in->flags & (3 | 01000))) {
+            return writable ? -21 : -30;
         }
-        struct fuse_open_out out = { .fh = id };
+        struct fuse_open_out out = {0};
+        int err = node->dir ? snapshot(node, &out.fh) : open_file(node, in->flags, &out);
+        if (err) {
+            return err;
+        }
         if (node->dir) {
-            int err = snapshot(node, &out.fh);
-            if (err) {
-                return err;
-            }
+            node->opens++;
         }
-        node->opens++;
         memcpy(reply.data, &out, sizeof(out));
         return sizeof(out);
     }
@@ -393,33 +687,105 @@ static int request(const struct fuse_in_header *h, const void *arg,
             }
             free(s->entries);
             *s = (Listing){0};
-        } else if (in->fh != id) {
-            return -9;
+        } else {
+            Handle *f = handle(node, in->fh);
+            if (!f) {
+                return -9;
+            }
+            if (f->writer >= 0) {
+                close(f->writer);
+            }
+            f->fh = 0;
         }
         node->opens--;
         forget(node, 0);
         return 0;
     }
-    case FUSE_FLUSH:
+    case FUSE_FLUSH: {
+        const struct fuse_flush_in *in = arg;
+        return len >= sizeof(*in) && handle(node, in->fh) ? 0 : -9;
+    }
     case FUSE_FSYNC:
-    case FUSE_FSYNCDIR:
-        return 0;
+    case FUSE_FSYNCDIR: {
+        const struct fuse_fsync_in *in = arg;
+        if (len < sizeof(*in) || node->dir != (h->opcode == FUSE_FSYNCDIR)) {
+            return -22;
+        }
+        Handle *f = handle(node, in->fh);
+        if (node->dir ? !listing(node, in->fh) : !f) {
+            return -9;
+        }
+        if (!writable) {
+            return 0;
+        }
+        int ret;
+        do {
+            ret = fsync(node->dir ? node->fd : handle_fd(node, f));
+        } while (ret && errno == EINTR);
+        return ret ? file_error() : 0;
+    }
+    case FUSE_WRITE:
+        return writable ? write_file(node, arg, len) : -30;
+    case FUSE_CREATE:
+    case FUSE_MKDIR:
+        return writable ? create_entry(node, arg, len, h->opcode == FUSE_MKDIR) : -30;
+    case FUSE_SETATTR: {
+        const struct fuse_setattr_in *in = arg;
+        if (!writable) {
+            return -30;
+        }
+        if (len < sizeof(*in) || node->dir || !(in->valid & FATTR_SIZE) ||
+            (in->valid & ~(FATTR_SIZE | FATTR_FH | FATTR_LOCKOWNER | FATTR_KILL_SUIDGID))) {
+            return -95;
+        }
+        Handle *f = NULL;
+        if (in->valid & FATTR_FH) {
+            f = handle(node, in->fh);
+            if (!f || !f->access) {
+                return -9;
+            }
+        }
+        int fd = f ? handle_fd(node, f) : open_writer(node);
+        if (fd < 0) {
+            return fd;
+        }
+        int err = resize_file(node, fd, in->size);
+        if (!f) {
+            close(fd);
+        }
+        if (err) {
+            return err;
+        }
+        struct fuse_attr_out out = {0};
+        if (!attributes(node, &out.attr)) {
+            return -5;
+        }
+        memcpy(reply.data, &out, sizeof(out));
+        return sizeof(out);
+    }
+    case FUSE_UNLINK:
+    case FUSE_RMDIR: {
+        if (!writable) {
+            return -30;
+        }
+        int err = check_name(node, arg, len, false);
+        if (err) {
+            return err;
+        }
+        int flags = h->opcode == FUSE_RMDIR ? AT_REMOVEDIR : 0;
+        return unlinkat(node->fd, arg, flags) ? file_error() : 0;
+    }
+    case FUSE_RENAME:
+    case FUSE_RENAME2:
+        return writable ? rename_entry(node, arg, len, h->opcode == FUSE_RENAME2) : -30;
     case FUSE_SETXATTR:
     case FUSE_REMOVEXATTR:
     case FUSE_FALLOCATE:
     case FUSE_COPY_FILE_RANGE:
-    case FUSE_WRITE:
-    case FUSE_CREATE:
-    case FUSE_SETATTR:
-    case FUSE_UNLINK:
-    case FUSE_RENAME:
-    case FUSE_RENAME2:
-    case FUSE_MKDIR:
-    case FUSE_RMDIR:
     case FUSE_MKNOD:
     case FUSE_LINK:
     case FUSE_SYMLINK:
-        return -30;
+        return writable ? -95 : -30;
     default:
         return -38;
     }
@@ -510,14 +876,18 @@ static void submit(const struct ghfs_request *r)
         respond(&reply, h->unique, -2);
         return;
     }
-    Job job = { .fd = node->fd, .token = h->unique };
+    Job job = { .token = h->unique };
     if (len < sizeof(job.in) || node->dir || !node->opens) {
         respond(&reply, h->unique, -22);
         return;
     }
     memcpy(&job.in, r->args, sizeof(job.in));
-    if (job.in.size > MAX_READ || job.in.offset > INT64_MAX - job.in.size ||
-        job.in.fh != node->id) {
+    Handle *f = handle(node, job.in.fh);
+    if (!f || f->access == 1) {
+        respond(&reply, h->unique, -9);
+        return;
+    }
+    if (job.in.size > MAX_READ || job.in.offset > INT64_MAX - job.in.size) {
         respond(&reply, h->unique, -22);
         return;
     }
@@ -527,7 +897,7 @@ static void submit(const struct ghfs_request *r)
         return;
     }
     *copy = job;
-    copy->fd = dup(node->fd);
+    copy->fd = dup(handle_fd(node, f));
     if (copy->fd < 0) {
         free(copy);
         respond(&reply, h->unique, -24);
@@ -557,8 +927,9 @@ static bool service_pipes(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 || strcmp(argv[1], "--sandbox") || argv[2][0] != '/' ||
-        !argv[2][1] || !service_pipes()) {
+    writable = argc == 3 && !strcmp(argv[1], "--sandbox-rw");
+    if (argc != 3 || (!writable && strcmp(argv[1], "--sandbox")) ||
+        argv[2][0] != '/' || !argv[2][1] || !service_pipes()) {
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -567,7 +938,7 @@ int main(int argc, char **argv)
     if (fd < 0 || fstat(fd, &st) || st.st_uid != getuid()) {
         return 1;
     }
-    if (!sandbox_export(fd)) {
+    if (!sandbox_export(fd, writable, export_path)) {
         fprintf(stderr, "guesthouse-fsd: cannot sandbox the shared folder\n");
         return 1;
     }
@@ -580,7 +951,7 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < FS_DEPTH; i++) {
         workers[i] = dispatch_queue_create("guesthouse-fsd.io", DISPATCH_QUEUE_SERIAL);
     }
-    struct ghfs_request r;
+    static struct ghfs_request r;
     while (transfer(false, &r.h, sizeof(r.h))) {
         if (r.h.len < sizeof(r.h) || r.h.len > sizeof(r) ||
             !transfer(false, r.args, r.h.len - sizeof(r.h))) {

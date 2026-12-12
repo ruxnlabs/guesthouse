@@ -227,13 +227,8 @@ pub fn act(app: &mut App, action: NetworkAction) {
                 Err(e) => app.set_toast(e, true),
             }
         }
-        NetworkAction::ToggleReadOnly if !entry.is_busy() && !entry.machine.shared_folder_virtiofs => {
-            match store::set_shared_folder(
-                &dir,
-                &id,
-                entry.machine.shared_folder.as_deref(),
-                !entry.machine.shared_folder_read_only,
-            ) {
+        NetworkAction::ToggleReadOnly if !entry.is_busy() && !entry.is_installing() => {
+            match store::set_share_read_only(&dir, &entry.machine, !entry.machine.shared_folder_read_only) {
                 Ok(()) => app.reload_machines(),
                 Err(e) => app.set_toast(e, true),
             }

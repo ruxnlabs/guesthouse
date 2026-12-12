@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Experimental read-only macOS transport. The child owns all filesystem
+/* Experimental macOS transport. The child owns all filesystem
  * operations and never maps guest memory. A failed session stays closed. */
 #include "qemu/osdep.h"
 #include <libproc.h>
@@ -28,6 +28,7 @@ typedef struct Pending {
 typedef struct GuesthouseFS {
     VirtIODevice parent;
     char *path;
+    bool writable;
     VirtQueue *queues[2];
     Pending slots[FS_DEPTH], *sending;
     unsigned count;
@@ -306,7 +307,7 @@ static void realize(DeviceState *dev, Error **errp)
     g_autofree char *service = g_build_filename(dir, "guesthouse-fsd", NULL);
     /* Older helpers without a sandbox reject this argument. GLib closes
      * unrelated descriptors. Do not pass along QEMU's environment either. */
-    char *args[] = { service, "--sandbox", fs->path, NULL };
+    char *args[] = { service, fs->writable ? "--sandbox-rw" : "--sandbox", fs->path, NULL };
     char *env[] = { NULL };
     if (!g_spawn_async_with_pipes("/", args, env,
                                   G_SPAWN_CLOEXEC_PIPES | G_SPAWN_DO_NOT_REAP_CHILD,
@@ -345,6 +346,7 @@ static void unrealize(DeviceState *dev)
 
 static const Property props[] = {
     DEFINE_PROP_STRING("path", GuesthouseFS, path),
+    DEFINE_PROP_BOOL("writable", GuesthouseFS, writable, false),
 };
 
 static void fs_class(ObjectClass *oc, const void *data)

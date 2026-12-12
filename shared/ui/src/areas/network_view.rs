@@ -351,15 +351,12 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
     card = card.child(note(&format!("The guest sees it {}.", sharing.folder_place), cx));
     if sharing.has_folder {
         let virtiofs_on = sharing.virtiofs.as_ref().is_some_and(|virtiofs| virtiofs.on);
-        let toggle = switch(
-            "network-read-only",
-            sharing.read_only,
-            edit && !virtiofs_on,
-            act(NetworkAction::ToggleReadOnly),
-            cx,
-        );
-        let line = if virtiofs_on {
-            "VirtIO-FS requires a read-only share"
+        let toggle =
+            switch("network-read-only", sharing.read_only, edit, act(NetworkAction::ToggleReadOnly), cx);
+        let line = if virtiofs_on && sharing.read_only {
+            "Turn off to let all guest users change and delete files in this folder."
+        } else if virtiofs_on {
+            "All guest users can change and delete files in this folder."
         } else {
             "The guest can open the folder's files and not change them"
         };
@@ -373,7 +370,9 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
             act(NetworkAction::ToggleVirtioFs),
             cx,
         );
-        let line = if virtiofs.can_toggle {
+        let line = if virtiofs.on && !sharing.read_only && virtiofs.can_toggle {
+            "Choosing a folder or returning to 9p turns Read Only back on."
+        } else if virtiofs.can_toggle {
             "Applies on the next boot."
         } else if virtiofs.on {
             "Shut down the machine to change the shared folder transport."

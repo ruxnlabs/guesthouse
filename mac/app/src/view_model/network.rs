@@ -136,7 +136,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
         folder_place,
         has_folder: m.shared_folder.is_some(),
         read_only: m.shared_folder_read_only,
-        can_edit: off,
+        can_edit: off && !entry.is_installing(),
         virtiofs: virtiofs_toggle_enabled(app, entry)
             .map(|can_toggle| VirtioFsVm { on: m.shared_folder_virtiofs, can_toggle }),
     });

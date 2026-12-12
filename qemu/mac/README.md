@@ -36,19 +36,28 @@ The Mac host leaves the option out for the default `fsync` mode. It uses QEMU's 
 
 Run `QEMU_VIRTIOFS=enabled sh qemu/mac/build.sh` from the repository root to
 build `guesthouse-fs-pci` alongside 9p. This adds `guesthouse-fsd` beside QEMU
-and the [Linux mount service](../../mac/README.md#experimental-read-only-virtio-fs-for-linux)
+and the [Linux mount service](../../mac/README.md#experimental-virtio-fs-for-linux)
 under `Resources/virtiofs/` in the helpers folder. The default build leaves out
 the device and removes these optional files from a reused helpers folder.
 
-The guest uses the Linux VirtIO-FS driver and the tag `guesthouse-fs`. QEMU
-keeps the virtqueues and sends up to four FUSE requests over private pipes.
-The service has no mapping of guest RAM. Keep the matching QEMU and
-`guesthouse-fsd` together. The required `--sandbox` argument prevents
-mixing the new pair with either program from the earlier unsandboxed build.
+The Linux VirtIO-FS driver mounts the tag `guesthouse-fs`. By default the
+device starts `guesthouse-fsd --sandbox PATH` and the service rejects mutations
+with EROFS, even if a guest asks for a writable mount. Only the host device
+property `writable=on` selects `--sandbox-rw PATH`. In that case the host also
+sets the share hint in fw_cfg to `guesthouse-fs-rw` so the updated guest script
+mounts the same tag read-write. Keep QEMU and the helper together. An old
+read-only helper rejects the new argument.
 
-Each open directory gets a snapshot of up to 8,192 entries including dot
-entries. The service supports 32 open directory streams and 2,048 live nodes,
-subject to the process file descriptor limit. A new mount resets its state.
+QEMU keeps the virtqueues and sends up to four FUSE requests over private
+pipes. The helper has no mapping of guest RAM. The dispatcher serializes
+mutations and binds each open file handle to a node and its access mode.
+Workers read from duplicated descriptors. Writable shares use direct I/O
+with positioned writes of up to 256 KiB per request. FLUSH checks the handle.
+File and directory FSYNC call the Mac's fsync. No crash recovery is promised.
+Entry and attribute timeouts are zero. Each open directory gets a snapshot
+of up to 8,192 entries including dot entries. The service supports 32 open
+directory streams, 1,024 open file handles and 2,048 live nodes, subject to
+the process file descriptor limit. A new mount resets its state.
 After a service failure, a five-second request timeout or a device reset with
 requests in flight, stop the machine and start it again to recreate the service.
 
@@ -58,19 +67,26 @@ QEMU starts the helper with an empty environment. Before starting workers or
 reading the first request, the helper checks the inherited descriptors, opens
 the Mac user's directory without following symlinks and applies a deny-by-default
 Seatbelt profile. It passes the path from the open directory as a parameter.
-The profile allows reads of data and metadata under that path. The helper closes
-standard error after startup, leaving only the export and the two QEMU pipes.
+Both profiles allow data and metadata reads under that path. The writable
+profile also allows data writes, creation and removal below the root. Rename
+uses those permissions. Neither profile grants permission to change file modes.
+The helper closes standard error after startup, leaving only the export and
+the two QEMU pipes.
 If the private macOS interface `sandbox_init_with_parameters` is missing or
 setup fails, the helper exits and the share fails without a fallback.
 
 Use a dedicated folder and a trusted guest. The sandbox covers the file service
-only. Its read permission covers the whole subtree, including files the FUSE
-handler hides. Do not move the root or move subtrees out while sharing. The
-profile follows a path and open descriptors can outlive a rename or replacement.
+only. Its permissions cover the whole subtree, including files the FUSE handler
+hides. The handler checks single-component names and both ends of a rename.
+It rechecks the pinned path, owner, volume and link count before writing or
+truncating. It refuses further writes to unlinked files. Keep the root in place
+and avoid concurrent changes to the same entries on the Mac. Checks and
+filesystem operations are separate, and already open files may remain readable
+after a move. Mac case and Unicode normalization rules apply.
 
-To check the profile directly on a Mac, run this from the repository root.
-It reads a test file and checks that macOS denies a sibling read, a symlink
-to that sibling, metadata access outside the folder, writes and a TCP bind.
+Run both profiles directly and exercise the built helper over its pipes from
+the repository root. The tests use their own temporary folders. Pass the
+path of the built helper if you chose a custom helpers folder.
 
 ```sh
 (
@@ -78,7 +94,10 @@ to that sibling, metadata access outside the folder, writes and a TCP bind.
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     xcrun clang -O2 -Wall -Wextra -Werror qemu/mac/virtiofs/test-sandbox.c -o "$tmp/check"
-    (cd "$tmp" && ./check)
+    mkdir "$tmp/ro" "$tmp/rw"
+    (cd "$tmp/ro" && ../check)
+    (cd "$tmp/rw" && ../check --rw)
+    python3 -IB qemu/mac/virtiofs/test-service.py target/mac-helpers/guesthouse-fsd
 )
 ```
 

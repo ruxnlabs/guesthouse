@@ -34,8 +34,13 @@ If the kernel does not match the bundled module, the guest can keep using `simpl
 - Linux and Windows machines have Intel HD Audio with a line out. It plays through the Mac when QEMU has CoreAudio support and `sound` in the machine's `machine.json` is on (the default). Otherwise the card is still present and silent.
 - With the machine off, use `guesthouse-vm set MACHINE disk-flush full`, `fsync` or `none`. Check the saved choice with `guesthouse-vm show MACHINE`. The `disk_flush` setting in `machine.json` applies to the main image, writable extra disks and the USB stick. The default `fsync` keeps the existing macOS sync behaviour, which can leave data in the drive's write cache. `full` also asks the drive to empty that cache, which can slow frequent writes. It requires QEMU patch 0022 and a filesystem that supports `F_FULLFSYNC`. A failed full flush reports an I/O error. **Only use `none` for disposable data.** It ignores guest flushes and a crash can corrupt the disk.
 - The screen viewer can share the Mac's default microphone or camera with a running Linux or Windows machine. Each input starts off. Use its button in the screen window's top controls and grant Guesthouse Microphone or Camera access when macOS asks. These controls are per viewer and are not saved in `machine.json`. QEMU needs its Guesthouse USB microphone and camera patches (0016 and 0017). It plugs in a USB Audio Class microphone or a USB Video Class camera until you turn the input off or close the viewer. The Rust viewer's media path has fixture coverage and the USB devices were exercised in Fedora. End-to-end capture on Windows with the Rust viewer has not been verified.
+<<<<<<< HEAD
 - Shared folders for Linux (9p by default, with optional read-only VirtIO-FS) and Windows (`guesthouse-share` WebDAV over NAT networking).
 - Hardware video decode for Windows guests, H.264 and HEVC, through VideoToolbox in `guesthouse-vdec` (`mac/vdec/`). The agent starts it with each Windows machine when the helper binary is available, and the guest reaches it over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), that takes H.264 or HEVC and gives NV12. Guesthouse Graphics setup registers it for ARM64, x64 and x86 programs. The transform and the Mac negotiate presentation order and lossless LZ4 blocks on the serial port. A peer from before this negotiation still uses raw NV12 in decode order.
+=======
+- Shared folders for Linux (9p by default, with optional VirtIO-FS) and Windows (`guesthouse-share` WebDAV over NAT networking).
+- Hardware video decode for Windows guests, H.264 and HEVC, through VideoToolbox in `guesthouse-vdec` (`mac/vdec/`). The agent starts it with each Windows machine when the helper binary is available, and the guest reaches it over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), that takes H.264 or HEVC and gives NV12. The Windows driver package doesn't carry it yet, so a guest has it only once it is built and registered there by hand.
+>>>>>>> 1fa6003c (mac: allow explicit writes to a selected VirtIO-FS folder)
 - For a Linux machine on NAT, the Large MTU switch in Network (off by default) sets the size at the next start. `"large_mtu": true` in `machine.json` asks for a 32768-byte MTU on the link to QEMU. The agent leaves the usual MTU in place unless QEMU advertises `mtu=` for `-netdev user` (patch 0020). TCP to the outside uses separate Mac sockets. Large UDP datagrams can still fragment or fail on the outside network.
 - A Linux machine's processors in x86's memory ordering, for x86 programs under FEX: `"tso": true` in the machine's `machine.json` (no window sets it yet). The QEMU must have `-accel hvf,tso=on` (`qemu/mac/patches/0013-hvf-tso.patch`); the agent asks it and starts the machine without the mode, with a line in its log, when it does not know it. The guest learns it at every boot from the firmware file `opt/com.ruxn.guesthouse/tso`, which is there only when the mode is on; FEX's own ordering can be turned off in the guest then, and only then (`FEX_TSOENABLED=0`). The Linux driver package's desktop does that at every boot before anyone signs in (`guest/drivers/linux-pvg/package/desktop/fex-ordering`): `FEX_TSOENABLED=0` for every session while the file says 1, `1` otherwise. Tried with Fedora 45 and Plasma.
 - Every machine's graphics device is Kosmodrom's: QEMU's `pvg-fwd` with `kosm-only=on`, a PCI function of its own (1af4:10f1), and the graphics process `guesthouse-pvg-host`, which loads `libkosm_host.dylib` and runs the guest's work on Metal 4. The guest's programs, its buffers and its whole display go through Kosmodrom (protocol 1.9), so a guest needs a driver package that knows this device: Windows 0.3.239 or newer, Linux 0.1.16 or newer. A guest with an older one starts with the firmware's picture only, until its driver is updated. The firmware's picture comes from `kosmfb.rom` (`mac/kosmfb`), beside QEMU's firmware in the app. Every Linux guest is told `kosm` at every start as the firmware file `opt/com.ruxn.guesthouse/graphics`. The `graphics`, `graphics_device`, `default_graphics_device`, `guest_graphics` and `option_rom` keys of an older `machine.json` are ignored.
@@ -99,7 +104,7 @@ The core's tests run without a guest:
 cargo test -p guesthouse-host-mac
 ```
 
-## Experimental read-only VirtIO-FS for Linux
+## Experimental VirtIO-FS for Linux
 
 Use a trusted Linux guest and a dedicated folder owned by your Mac account. The
 [optional QEMU build](../qemu/mac/README.md#experimental-virtio-fs) includes the
@@ -131,21 +136,42 @@ guesthouse-vm set NAME share-read-only on
 guesthouse-vm set NAME share-virtiofs on
 ```
 
-After boot, `findmnt -M /mnt/Guesthouse` should show `guesthouse-fs`, `virtiofs`
-and `ro,nosuid,nodev`. The service exposes ordinary files and directories on the
-same volume owned by your Mac account. It skips dot names, symlinks, multiply
-linked files and special files. All guest users can read the exposed files.
+This starts with a read-only share. To allow **all users in the guest** to
+change and delete files, turn off **Read Only** after enabling VirtIO-FS.
+The equivalent command is `guesthouse-vm set NAME share-read-only off`.
+Do this only for a dedicated folder whose contents you can restore. There
+is no quota and guest changes affect the Mac immediately, even in a throwaway
+machine. Guest snapshots do not protect the folder.
 
-Before handling guest requests, `guesthouse-fsd` enters a read-only
+The permission is tied to the selected directory. Choosing a folder again or
+switching back to 9p turns **Read Only** back on. If the directory is replaced,
+check the sharing settings and grant write access again for the new directory.
+Use `guesthouse-vm show NAME` to check the effective setting. Shut down the
+machine before changing the folder, access or transport.
+
+After boot, `findmnt -M /mnt/Guesthouse` should show `guesthouse-fs`, `virtiofs`
+and `ro,nosuid,nodev` or `rw,nosuid,nodev`. The service exposes ordinary files
+and directories on the same volume owned by your Mac account. It skips dot
+names, symlinks, multiply linked files and special files. It supports creating,
+writing, truncating, syncing, renaming and deleting files and creating, moving
+and removing directories. New files are private to the Mac account (0600),
+as are new directories (0700). There is no guest ownership mapping. Changing
+permissions, timestamps or extended attributes is unsupported. Programs that
+need hidden temporary files or shared writable memory mappings may fail.
+
+Before handling guest requests, `guesthouse-fsd` enters a
 [macOS sandbox](../qemu/mac/README.md#file-service-sandbox) for the chosen
 folder. If that fails, the share stays unavailable. Keep sensitive files,
-including hidden ones, out of the folder. Leave the folder in place while the
-machine runs. An open file may remain readable after you move or replace it.
+including hidden ones, out of the folder. Leave the root in place. Avoid
+simultaneous edits and moving items outside the folder while sharing. An open
+file may remain readable after a move or replacement.
 
 If the mount fails, check `systemctl status guesthouse-share.service` in Linux.
-There is no automatic fallback. To return to 9p, shut down the machine and run
-`guesthouse-vm set NAME share-virtiofs off`. This preserves the read-only setting.
-Turn off **Read Only** separately if the guest should be able to write.
+Use matching builds of QEMU and the file service, and update the guest mount
+script even if read-only VirtIO-FS already worked. There is no automatic
+fallback. To return to 9p, shut down the machine and run
+`guesthouse-vm set NAME share-virtiofs off`. Enable writes separately for 9p
+if desired.
 
 ## Where things are
 

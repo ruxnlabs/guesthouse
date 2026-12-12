@@ -30,21 +30,22 @@ impl Agent {
             return Err(problem);
         }
         if machine.shared_folder_virtiofs {
-            use std::os::unix::fs::MetadataExt;
-            if launch.kind != launch::LINUX || !machine.shared_folder_read_only {
-                return Err("VirtIO-FS requires a read-only Linux share.".into());
+            if launch.kind != launch::LINUX {
+                return Err("VirtIO-FS requires a Linux guest.".into());
             }
-            let path = Path::new(folder).canonicalize().map_err(|e| e.to_string())?;
-            // SAFETY: getuid reads the calling process's real user ID without arguments.
-            let owner = unsafe { libc::getuid() };
-            if path.to_str().is_none() || path.metadata().map_err(|e| e.to_string())?.uid() != owner {
-                return Err("Choose a folder owned by your Mac account with a UTF-8 path.".into());
-            }
+            let path = machine.virtiofs_path(folder)?;
             if !tools::has_virtiofs_helper(qemu) || !crate::probe::qemu_has_device(qemu, "guesthouse-fs-pci")
             {
                 return Err("VirtIO-FS needs a compatible QEMU and guesthouse-fsd beside it. Turn off VirtIO-FS to use 9p.".into());
             }
-            launch.shared_folder = Some(SharedFolder { path, read_only: true, way: ShareWay::VirtioFs });
+            if !machine.shared_folder_read_only && !crate::probe::qemu_has_writable_virtiofs(qemu) {
+                return Err("This QEMU cannot write through VirtIO-FS. Turn on Read Only or update QEMU and guesthouse-fsd.".into());
+            }
+            launch.shared_folder = Some(SharedFolder {
+                path,
+                read_only: machine.shared_folder_read_only,
+                way: ShareWay::VirtioFs,
+            });
             return Ok(());
         }
         match launch.kind.as_str() {
@@ -161,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_windows_webdav_and_linux_9p_shares() {
+    fn resolves_windows_webdav_and_linux_9p_or_virtiofs_shares() {
         let scratch = Scratch::new("both");
         let shared = scratch.0.join("Shared");
         fs::create_dir_all(&shared).unwrap();
@@ -205,15 +206,38 @@ mod tests {
         store::set_share_virtiofs(&machines, "lin", true).unwrap();
         let lin = store::find(&machines, "lin").unwrap();
         assert!(lin.shared_folder_virtiofs);
-        assert!(store::set_shared_folder(&machines, "lin", lin.shared_folder.as_deref(), false).is_err());
+        assert!(lin.shared_folder_read_only);
         let mut launch = lin.launch.clone().unwrap();
         assert!(agent.resolve_shared_folder("lin", &lin, &fs_qemu, None, &mut launch).is_err());
         fake_script(&scratch.0, "guesthouse-fsd", "exit 0");
         assert!(agent.resolve_shared_folder("lin", &lin, &yes_9p_qemu, None, &mut launch).is_err());
         agent.resolve_shared_folder("lin", &lin, &fs_qemu, None, &mut launch).unwrap();
-        assert_eq!(launch.shared_folder.unwrap().way, ShareWay::VirtioFs);
+        assert!(matches!(
+            launch.shared_folder,
+            Some(SharedFolder { read_only: true, way: ShareWay::VirtioFs, .. })
+        ));
+        store::set_share_read_only(&machines, &lin, false).unwrap();
+        let lin = store::find(&machines, "lin").unwrap();
+        let mut launch = lin.launch.clone().unwrap();
+        assert!(agent.resolve_shared_folder("lin", &lin, &fs_qemu, None, &mut launch).is_err());
+        assert!(launch.shared_folder.is_none());
+        let rw_qemu = fake_script(
+            &scratch.0,
+            "qemu-rw",
+            r#"
+            case "$2" in
+                help) echo 'name "guesthouse-fs-pci"' ;;
+                guesthouse-fs-pci,help) echo '  writable=<bool> -  (default: false)' ;;
+            esac"#,
+        );
+        agent.resolve_shared_folder("lin", &lin, &rw_qemu, None, &mut launch).unwrap();
+        assert!(matches!(
+            launch.shared_folder,
+            Some(SharedFolder { read_only: false, way: ShareWay::VirtioFs, .. })
+        ));
         store::set_shared_folder(&machines, "lin", None, false).unwrap();
-        assert!(!store::find(&machines, "lin").unwrap().shared_folder_virtiofs);
+        let cleared = store::find(&machines, "lin").unwrap();
+        assert!(!cleared.shared_folder_virtiofs && cleared.shared_folder_read_only);
         assert!(store::set_share_virtiofs(&machines, "lin", true).is_err());
     }
 }

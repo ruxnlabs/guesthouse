@@ -165,7 +165,7 @@ pub fn set(
         }
         "share-read-only" => {
             let ro = parse_bool(value, key)?;
-            store::set_shared_folder(machines, id, machine.shared_folder.as_deref(), ro).map_err(fail)?;
+            store::set_share_read_only(machines, machine, ro).map_err(fail)?;
         }
         "tpm" => {
             security::set_security(machines, id, parse_bool(value, key)?, machine.secure_boot)
