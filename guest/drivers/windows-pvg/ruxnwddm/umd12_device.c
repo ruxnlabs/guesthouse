@@ -45,8 +45,6 @@ HRESULT APIENTRY umd12_create_device(D3D12DDI_HADAPTER adapter,
 	umd12_async_init();
 	umd12_trace_init();
 	hr = umd12_inner_create_device(dev);
-	if (SUCCEEDED(hr))
-		hr = umd12_query_init(dev);
 	if (FAILED(hr)) {
 		DeleteCriticalSection(&dev->lock);
 		dev->lock_ready = FALSE;
@@ -844,16 +842,7 @@ static HRESULT APIENTRY create_queryheap12(D3D12DDI_HDEVICE h,
 	d.Count = args->Count;
 	d.NodeMask = args->NodeMask ? args->NodeMask : 1;
 	umd_logf("umd12 CreateQueryHeap type %u count %u", (ULONG64)d.Type, (ULONG64)d.Count);
-	if (d.Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP || d.Type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP) {
-		qh->stamps = umd_alloc((SIZE_T)d.Count * sizeof(UINT64));
-		if (!qh->stamps)
-			return umd12_ret("CreateQueryHeap", E_OUTOFMEMORY);
-		umd_zero(qh->stamps, (SIZE_T)d.Count * sizeof(UINT64));
-		qh->count = d.Count;
-	}
-	return umd12_ret("CreateQueryHeap",
-			 ID3D12Device_CreateQueryHeap(dev->inner, &d, &IID_ID3D12QueryHeap,
-						      (void **)&qh->inner));
+	return umd12_ret("CreateQueryHeap", umd12_query_heap_init(dev, qh, &d));
 }
 
 static void APIENTRY destroy_queryheap12(D3D12DDI_HDEVICE h, D3D12DDI_HQUERYHEAP hqh)

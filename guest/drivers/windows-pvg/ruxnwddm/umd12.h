@@ -165,8 +165,9 @@ typedef struct umd12_fence {
 } UMD12_FENCE;
 
 typedef struct umd12_query_heap {
-	ID3D12QueryHeap *inner;
-	UINT64 *stamps;		// a timestamp heap's values (umd12_query.c)
+	// With neither, resolve from the device's shared fixed answers.
+	ID3D12QueryHeap *inner;	// counted occlusion or GPU timestamps
+	UINT64 *stamps;		// CPU timestamp fallback only
 	UINT count;
 } UMD12_QUERY_HEAP;
 
@@ -264,6 +265,7 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
 HRESULT umd12_inner_create_device(UMD12_DEVICE *dev);
 HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob);
 BOOL umd12_inner_hdr10(void);
+BOOL umd12_inner_timestamps(void);
 BOOL umd12_inner_surface_next(UINT width, UINT height);
 BOOL umd12_inner_surface_import_next(ULONG64 token, UINT width, UINT height);
 ULONG64 umd12_inner_surface_token(void);
@@ -343,7 +345,7 @@ void umd12_fill_pools_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f);
 void umd12_fill_reset_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
 
 // umd12_query.c: queries and the newer tables' smaller list calls.
-HRESULT umd12_query_init(UMD12_DEVICE *dev);
+HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D12_QUERY_HEAP_DESC *desc);
 void umd12_query_destroy(UMD12_DEVICE *dev);
 void umd12_fill_queries(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
 void umd12_fill_cmdlist_extras_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);

@@ -9,6 +9,50 @@
 
 #define MSAA_SIZE 64
 
+// Exercise the timestamp-only path before creating a fixed-answer heap.
+// The subrange spans two full batches of CPU timestamps and a tail.
+static int timestamp_range(struct ctx *c)
+{
+	enum { first = 3, count = 65 };
+	D3D12_QUERY_HEAP_DESC desc = { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, first + count, 0 };
+	ID3D12QueryHeap *ts;
+	ID3D12Resource *seed, *rb;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *cl;
+	UINT64 values[count + 2] = { 0 };
+	UINT i, wrong = 0;
+	void *p;
+
+	values[0] = 0x13572468abcdef01ull;
+	values[count + 1] = 0xfedcba9876543210ull;
+	CHECK("range heap", ID3D12Device_CreateQueryHeap(c->dev, &desc, &IID_ID3D12QueryHeap, (void **)&ts));
+	if (upload(c, values, sizeof(values), &seed) ||
+	    util_buffer(c, &util_readback_heap, sizeof(values), D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
+		return 1;
+	ID3D12GraphicsCommandList_CopyBufferRegion(cl, rb, 0, seed, 0, sizeof(values));
+	for (i = 0; i < count; i++)
+		ID3D12GraphicsCommandList_EndQuery(cl, ts, D3D12_QUERY_TYPE_TIMESTAMP, first + i);
+	ID3D12GraphicsCommandList_ResolveQueryData(cl, ts, D3D12_QUERY_TYPE_TIMESTAMP, first, count, rb, sizeof(UINT64));
+	if (util_run(c, cl))
+		return 1;
+	CHECK("range map", ID3D12Resource_Map(rb, 0, NULL, &p));
+	memcpy(values, p, sizeof(values));
+	ID3D12Resource_Unmap(rb, 0, NULL);
+	wrong += values[0] != 0x13572468abcdef01ull;
+	wrong += values[count + 1] != 0xfedcba9876543210ull;
+	for (i = 1; i <= count; i++)
+		wrong += !values[i] || (i > 1 && values[i] < values[i - 1]);
+	printf("timestamp range: %u wrong among %u timestamps and two guards\n", wrong, (UINT)count);
+	ID3D12GraphicsCommandList_Release(cl);
+	ID3D12CommandAllocator_Release(alloc);
+	ID3D12Resource_Release(rb);
+	ID3D12Resource_Release(seed);
+	ID3D12QueryHeap_Release(ts);
+	return wrong != 0;
+}
+
 // Occlusion and timestamp queries with nothing drawn between Begin and End:
 // occlusion counts 0 when counted (RUXNUMD_OCCLUSION=real), else the
 // stand-in's "visible" (non-zero, binary 1); timestamps are increasing,
@@ -24,6 +68,8 @@ int test_queries(struct ctx *c)
 	UINT64 values[4];
 	void *p;
 
+	if (timestamp_range(c))
+		return 1;
 	CHECK("occlusion heap", ID3D12Device_CreateQueryHeap(c->dev, &occ_desc, &IID_ID3D12QueryHeap, (void **)&occ));
 	CHECK("timestamp heap", ID3D12Device_CreateQueryHeap(c->dev, &ts_desc, &IID_ID3D12QueryHeap, (void **)&ts));
 	if (util_buffer(c, &util_readback_heap, sizeof(values), D3D12_RESOURCE_FLAG_NONE,
