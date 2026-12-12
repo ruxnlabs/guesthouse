@@ -7,6 +7,7 @@
 //                root constant per command (an SM 6.0 shader, sm6/)
 //   queries      occlusion and timestamp queries resolved to a buffer
 //   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
+//   listgrow     explicit only: cross 64 recordings on one allocator
 //   immediate    WriteBufferImmediate of two values
 //   resolve      ResolveSubresource and ResolveSubresourceRegion of 4x MSAA
 //   queues       a compute queue writes, a copy queue waits on its fence
@@ -29,6 +30,7 @@
 #include "triangle_dxbc.h"
 #include "sm6/sm6_shaders.h"
 #include <psapi.h>
+#include <wincrypt.h>
 
 #define RT_SIZE 64
 #define CLEAR_GREY 0x40
@@ -455,8 +457,8 @@ int more_root_sig_ia(struct ctx *c, ID3D12RootSignature **out)
 // The mode named on the command line (system, warp, dxmt).
 static const char *more_mode = "system";
 
-// Keep each allocator within DXMT's 64 inline recording entries even when
-// crossing the queue's 64-list boundary. Only one list records at a time.
+// listreuse also runs with older DXMT builds that have 64 inline entries.
+// listgrow explicitly exercises growth. Only one list records at a time.
 enum { PER_ALLOC = 64, MAX_LISTS = 65, REUSE_ROUNDS = 5 };
 static const UINT batch_sizes[] = { 1, 16, 17, 64, MAX_LISTS };
 
@@ -500,15 +502,65 @@ static unsigned long long reuse_ns(LARGE_INTEGER start, LARGE_INTEGER end, LARGE
 	return (unsigned long long)((end.QuadPart - start.QuadPart) * 1.0e9 / hz.QuadPart + 0.5);
 }
 
-static int reuse_batches(struct ctx *c, struct reuse_state *s)
+// Distinguish the D3D12 backend actually loaded by this process from
+// other versions present in the driver store.
+static int grow_backend(void)
+{
+	HMODULE module = GetModuleHandleW(UTIL_D3D12_DLL);
+	WCHAR path[MAX_PATH];
+	HCRYPTPROV provider = 0;
+	HCRYPTHASH hash = 0;
+	HANDLE file;
+	BYTE buf[8192], digest[32];
+	DWORD n, size = sizeof(digest);
+	int failed = 1;
+
+	if (!module)
+		return 1;
+	n = GetModuleFileNameW(module, path, ARRAYSIZE(path));
+	if (!n || n >= ARRAYSIZE(path))
+		return 1;
+	file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+	if (file == INVALID_HANDLE_VALUE)
+		return 1;
+	if (!CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) ||
+	    !CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash))
+		goto done;
+	do {
+		if (!ReadFile(file, buf, sizeof(buf), &n, NULL) || (n && !CryptHashData(hash, buf, n, 0)))
+			goto done;
+	} while (n);
+	if (!CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) || size != sizeof(digest))
+		goto done;
+	printf("listgrow allocators=1 dxmt_sha256=");
+	for (n = 0; n < size; n++)
+		printf("%02x", digest[n]);
+	printf("\n");
+	failed = 0;
+done:
+	if (hash)
+		CryptDestroyHash(hash);
+	if (provider)
+		CryptReleaseContext(provider, 0);
+	CloseHandle(file);
+	return failed;
+}
+
+static int reuse_batches(struct ctx *c, struct reuse_state *s, BOOL grow)
 {
 	UINT values[(REUSE_ROUNDS + 1) * ARRAYSIZE(batch_sizes) * MAX_LISTS];
+	const UINT alloc_count = grow ? 1 : ARRAYSIZE(s->alloc);
+	const UINT per_alloc = grow ? MAX_LISTS : PER_ALLOC;
 	UINT i, round, batch, total = 0;
 	LARGE_INTEGER hz;
 
 	printf("listreuse v=1 rounds=%u warmup=1 batches=1,16,17,64,65\n", (UINT)REUSE_ROUNDS);
 	if (reuse_device(c) || !c->event || !QueryPerformanceFrequency(&hz) || !hz.QuadPart)
 		return 1;
+	if (grow && !strcmp(more_mode, "system") && grow_backend()) {
+		printf("listgrow: could not identify loaded DXMT library\n");
+		return 1;
+	}
 	// Every recording uses a distinct offset in this immutable upload.
 	// Replaying an older list cannot accidentally copy the new value.
 	for (i = 0; i < ARRAYSIZE(values); i++)
@@ -518,12 +570,12 @@ static int reuse_batches(struct ctx *c, struct reuse_state *s)
 			D3D12_RESOURCE_STATE_COPY_DEST, &s->dst))
 		return 1;
 	CHECK("map readback", ID3D12Resource_Map(s->dst, 0, NULL, (void **)&s->mapped));
-	for (i = 0; i < ARRAYSIZE(s->alloc); i++)
+	for (i = 0; i < alloc_count; i++)
 		CHECK("allocator", ID3D12Device_CreateCommandAllocator(c->dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
 								      &IID_ID3D12CommandAllocator, (void **)&s->alloc[i]));
 	for (i = 0; i < MAX_LISTS; i++) {
 		CHECK("list", ID3D12Device_CreateCommandList(c->dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-							     s->alloc[i / PER_ALLOC], NULL, &IID_ID3D12GraphicsCommandList,
+							     s->alloc[i / per_alloc], NULL, &IID_ID3D12GraphicsCommandList,
 							     (void **)&s->lists[i]));
 		CHECK("initial Close", ID3D12GraphicsCommandList_Close((ID3D12GraphicsCommandList *)s->lists[i]));
 	}
@@ -538,12 +590,12 @@ static int reuse_batches(struct ctx *c, struct reuse_state *s)
 			// Poison all inactive slots and both guards around every result.
 			memset(s->mapped, 0xa5, 3 * MAX_LISTS * sizeof(UINT));
 			QueryPerformanceCounter(&start);
-			for (i = 0; i < ARRAYSIZE(s->alloc); i++)
+			for (i = 0; i < alloc_count; i++)
 				CHECK("allocator Reset", ID3D12CommandAllocator_Reset(s->alloc[i]));
 			for (i = 0; i < n; i++) {
 				ID3D12GraphicsCommandList *cl = (ID3D12GraphicsCommandList *)s->lists[i];
 
-				CHECK("list Reset", ID3D12GraphicsCommandList_Reset(cl, s->alloc[i / PER_ALLOC], NULL));
+				CHECK("list Reset", ID3D12GraphicsCommandList_Reset(cl, s->alloc[i / per_alloc], NULL));
 				ID3D12GraphicsCommandList_CopyBufferRegion(cl, s->dst, (3 * i + 1) * sizeof(UINT),
 									  s->src, (total + i) * sizeof(UINT), sizeof(UINT));
 				CHECK("Close", ID3D12GraphicsCommandList_Close(cl));
@@ -589,10 +641,10 @@ static int reuse_batches(struct ctx *c, struct reuse_state *s)
 	return 0;
 }
 
-static int test_list_reuse(struct ctx *c)
+static int test_list_reuse(struct ctx *c, BOOL grow)
 {
 	struct reuse_state s = { 0 };
-	int failed = reuse_batches(c, &s);
+	int failed = reuse_batches(c, &s, grow);
 	UINT i;
 
 	// After a signal failure or timeout the GPU may still own this batch.
@@ -616,7 +668,9 @@ static int test_list_reuse(struct ctx *c)
 static int run_named(struct ctx *c, const char *name)
 {
 	if (!strcmp(name, "listreuse"))
-		return test_list_reuse(c);
+		return test_list_reuse(c, FALSE);
+	if (!strcmp(name, "listgrow"))
+		return test_list_reuse(c, TRUE);
 	if (!strcmp(name, "indirect"))
 		return indirect_dispatch(c) + indirect_draw(c, FALSE) + indirect_draw(c, TRUE) + indirect_count(c) +
 		       indirect_roots(c);
@@ -687,7 +741,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; listreuse, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.
