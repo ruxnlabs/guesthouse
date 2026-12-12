@@ -89,19 +89,22 @@ static void APIENTRY draw_indexed_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DD
 	umd_unlock(dev);
 }
 
+// Read each inner resource once under the context lock. A DXGI rotation
+// can change the object behind a resource handle between calls.
 static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_HRESOURCE src)
 {
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
-	if (dr && sr && (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12)) {
+	if (!dr || !sr)
+		return;
+	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy(dev, dr, sr);
 		return;
 	}
-	if (!inner_of(dst) || !inner_of(src))
-		return;
 	umd_lock(dev);
-	ID3D11DeviceContext1_CopyResource(dev->context_inner, inner_of(dst), inner_of(src));
+	if (dr->inner && sr->inner)
+		ID3D11DeviceContext1_CopyResource(dev->context_inner, dr->inner, sr->inner);
 	umd_unlock(dev);
 }
 
@@ -112,16 +115,17 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UIN
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
-	if (dr && sr && (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12)) {
+	if (!dr || !sr)
+		return;
+	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy_region(dev, dr, dst_sub, x, y, sr, src_sub, box, flags);
 		return;
 	}
-	if (!inner_of(dst) || !inner_of(src))
-		return;
 	umd_lock(dev);
 	// The DDI's box is the API's; so are the copy flags.
-	ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, inner_of(dst), dst_sub, x, y, z,
-						    inner_of(src), src_sub, (const D3D11_BOX *)box, flags);
+	if (dr->inner && sr->inner)
+		ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, dr->inner, dst_sub, x, y, z,
+							    sr->inner, src_sub, (const D3D11_BOX *)box, flags);
 	umd_unlock(dev);
 }
 
@@ -131,15 +135,16 @@ static void APIENTRY update(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT sub
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *dr = resource_of(dst);
 
-	if (dr && dr->format == DXGI_FORMAT_NV12) {
+	if (!dr)
+		return;
+	if (dr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_update(dev, dr, sub, box, data, row_pitch, flags);
 		return;
 	}
-	if (!inner_of(dst))
-		return;
 	umd_lock(dev);
-	ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, inner_of(dst), sub, (const D3D11_BOX *)box,
-						data, row_pitch, depth_pitch, flags);
+	if (dr->inner)
+		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dr->inner, sub, (const D3D11_BOX *)box,
+							data, row_pitch, depth_pitch, flags);
 	umd_unlock(dev);
 }
 
@@ -159,12 +164,14 @@ static void APIENTRY resolve(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT ds
 			     UINT src_sub, DXGI_FORMAT format)
 {
 	UMD_DEVICE *dev = umd_device(h);
+	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
-	if (!inner_of(dst) || !inner_of(src))
+	if (!dr || !sr)
 		return;
 	umd_lock(dev);
-	ID3D11DeviceContext1_ResolveSubresource(dev->context_inner, inner_of(dst), dst_sub, inner_of(src), src_sub,
-						format);
+	if (dr->inner && sr->inner)
+		ID3D11DeviceContext1_ResolveSubresource(dev->context_inner, dr->inner, dst_sub, sr->inner, src_sub,
+							format);
 	umd_unlock(dev);
 }
 
