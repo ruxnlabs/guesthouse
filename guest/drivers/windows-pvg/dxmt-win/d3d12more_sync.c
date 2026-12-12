@@ -349,6 +349,113 @@ int test_copy_tiles(struct ctx *c)
 	return total != 2 || wrong;
 }
 
+// The first column uses an ordinary upload, the other four tiles a box
+// starting one tile across. Read the whole image both as a normal texture
+// and in linear tile order so inverse addressing errors cannot cancel.
+int test_tile_texture(struct ctx *c)
+{
+	enum { TILE = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES, N = TILE / sizeof(UINT),
+	       SIDE = 128, W = SIDE * 3, H = SIDE * 2, CHECKED = 15 * N };
+	D3D12_RESOURCE_DESC rd = { 0 };
+	D3D12_HEAP_DESC hd = { 0 };
+	D3D12_TILE_SHAPE shape = { 0 };
+	D3D12_TILED_RESOURCE_COORDINATE origin = { 0 }, start = { 1, 0, 0, 0 };
+	D3D12_TILE_REGION_SIZE all = { 6, FALSE, 0, 0, 0 }, box = { 4, TRUE, 2, 2, 1 };
+	D3D12_TILE_RANGE_FLAGS flags = D3D12_TILE_RANGE_FLAG_NONE;
+	D3D12_TEXTURE_COPY_LOCATION tex = { 0 }, linear = { 0 };
+	UINT total = 0, offset = 0, i, *map, wrong = 0;
+	ID3D12Heap *heap;
+	ID3D12Resource *image, *src, *rb;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *cl;
+
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rd.Width = W;
+	rd.Height = H;
+	rd.DepthOrArraySize = rd.MipLevels = 1;
+	rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rd.SampleDesc.Count = 1;
+	rd.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+	CHECK("reserved texture", ID3D12Device_CreateReservedResource(c->dev, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+								      NULL, &IID_ID3D12Resource, (void **)&image));
+	ID3D12Device_GetResourceTiling(c->dev, image, &total, NULL, &shape, NULL, 0, NULL);
+	if (total != all.NumTiles || shape.WidthInTexels != SIDE || shape.HeightInTexels != SIDE || shape.DepthInTexels != 1) {
+		printf("tiletexture: unexpected tiling %u tiles %ux%ux%u\n", total, shape.WidthInTexels,
+		       shape.HeightInTexels, shape.DepthInTexels);
+		ID3D12Resource_Release(image);
+		return 1;
+	}
+	hd.SizeInBytes = total * TILE;
+	hd.Properties = util_default_heap;
+	hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+	CHECK("texture tile heap", ID3D12Device_CreateHeap(c->dev, &hd, &IID_ID3D12Heap, (void **)&heap));
+	ID3D12CommandQueue_UpdateTileMappings(c->queue, image, 1, &origin, &all, heap, 1, &flags, &offset, &total,
+					      D3D12_TILE_MAPPING_FLAG_NONE);
+	if (util_buffer(c, &util_upload_heap, total * TILE, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &src) ||
+	    util_buffer(c, &util_readback_heap, CHECKED * sizeof(UINT), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
+		return 1;
+	CHECK("texture tile upload", ID3D12Resource_Map(src, 0, NULL, (void **)&map));
+	for (i = 0; i < W * H; i++) {
+		UINT tile = i / N;
+		UINT x = i % SIDE + (tile < 2 ? 0 : (1 + tile % 2) * SIDE);
+		UINT y = i % N / SIDE + (tile < 2 ? tile : (tile - 2) / 2) * SIDE;
+
+		map[i] = 0xff000000u | (y << 16) | x;
+	}
+	ID3D12Resource_Unmap(src, 0, NULL);
+	CHECK("texture tile guards", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
+	memset(map, 0xa5, CHECKED * sizeof(UINT));
+	ID3D12Resource_Unmap(rb, 0, NULL);
+
+	tex.pResource = image;
+	tex.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	linear.pResource = src;
+	linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	linear.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){ rd.Format, SIDE, H, 1, SIDE * sizeof(UINT) };
+	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &tex, 0, 0, 0, &linear, NULL);
+	ID3D12GraphicsCommandList_CopyTiles(cl, image, &start, &box, src, 2 * TILE,
+					    D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+	util_transition(cl, image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	linear.pResource = rb;
+	linear.PlacedFootprint.Offset = TILE;
+	linear.PlacedFootprint.Footprint.Width = W;
+	linear.PlacedFootprint.Footprint.RowPitch = W * sizeof(UINT);
+	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &linear, 0, 0, 0, &tex, NULL);
+	ID3D12GraphicsCommandList_CopyTiles(cl, image, &origin, &all, rb, 8 * TILE,
+					    D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+	if (util_run(c, cl))
+		return 1;
+	CHECK("texture tile device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	CHECK("texture tile readback", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
+	for (i = 0; i < CHECKED; i++) {
+		UINT expected = 0xa5a5a5a5u;
+
+		if (i >= N && i < 7 * N) {
+			UINT p = i - N;
+			expected = 0xff000000u | ((p / W) << 16) | (p % W);
+		} else if (i >= 8 * N && i < 14 * N) {
+			UINT tile = i / N - 8;
+			UINT x = tile % 3 * SIDE + i % SIDE, y = tile / 3 * SIDE + i % N / SIDE;
+			expected = 0xff000000u | (y << 16) | x;
+		}
+		if (map[i] != expected && !wrong++)
+			printf("tiletexture: word %u got %08x expected %08x\n", i, map[i], expected);
+	}
+	ID3D12Resource_Unmap(rb, 0, NULL);
+	ID3D12GraphicsCommandList_Release(cl);
+	ID3D12CommandAllocator_Release(alloc);
+	ID3D12Resource_Release(rb);
+	ID3D12Resource_Release(src);
+	ID3D12Resource_Release(image);
+	ID3D12Heap_Release(heap);
+	if (wrong)
+		return 1;
+	printf("tiletexture PASS format=%u width=%u height=%u upload_tiles=%u readback_tiles=%u checked_words=%u\n",
+	       (UINT)rd.Format, (UINT)W, (UINT)H, box.NumTiles, all.NumTiles, (UINT)CHECKED);
+	return 0;
+}
+
 // A pipeline library: made empty, a compute pipeline stored and found
 // again, serialized and made again from its own blob; a blob that is not
 // one is refused (version mismatch or not found), never taken.
