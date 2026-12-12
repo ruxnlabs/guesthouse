@@ -96,6 +96,10 @@ fn is_implied_by_address(maker: &Option<GpuMaker>) -> bool {
     maker.is_none_or(|maker| maker == GpuMaker::Amd)
 }
 
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
 fn is_off(setting: &bool) -> bool {
     !setting
 }
@@ -327,6 +331,10 @@ pub struct Machine {
     /// Left out of the file until then, so an older build can still read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_snapshot: Option<bool>,
+    /// A snapshot before every start, and how many of them are kept: see [`crate::auto_snapshot`].
+    /// 0 is off. Left out of the file when off, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start_snapshots: u32,
     /// Every start begins from the disk, firmware settings and TPM as they are now, and what a run
     /// writes to them is gone once it ends: see [`crate::throwaway`]. Left out of the file when off.
     /// An app from before this setting refuses a file with it, so it can't write to the clean disk.
@@ -403,6 +411,7 @@ impl Machine {
             android_gpu: String::new(),
             android_play: false,
             auto_snapshot: None,
+            start_snapshots: 0,
             throwaway: false,
             system_drive: None,
             allow_mcp: false,

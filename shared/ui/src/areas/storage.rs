@@ -142,6 +142,8 @@ pub struct SnapshotsVm {
     pub note: String,
     /// Windows machines only.
     pub auto: Option<AutoSnapshotVm>,
+    /// A snapshot before every start, where the host takes them.
+    pub each_start: Option<EachStartVm>,
     /// `None` while the disk is read.
     pub snapshots: Option<Vec<SnapshotRowVm>>,
     pub can_take: bool,
@@ -154,6 +156,18 @@ pub struct AutoSnapshotVm {
     pub on: bool,
     pub can_change: bool,
     /// What it does, or why a disk or a throwaway takes none.
+    pub subtitle: String,
+}
+
+/// How many snapshots the host keeps of those it takes before every start: the counts offered.
+pub const EACH_START_CHOICES: [u32; 5] = [0, 1, 3, 5, 10];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EachStartVm {
+    /// How many are kept; 0 is off. A count that is none of the choices marks none of them.
+    pub kept: u32,
+    pub can_change: bool,
+    /// What it does as set, or why this machine takes none.
     pub subtitle: String,
 }
 
@@ -271,6 +285,8 @@ pub enum StorageAction {
     AskGoBack(String),
     AskDeleteSnapshot(String),
     ToggleAutoSnapshot,
+    /// Keep this many of the snapshots taken before every start; 0 takes none.
+    KeepStartSnapshots(u32),
     /// Works out what a copy costs, then asks.
     Duplicate,
     ToggleCopyThrowaway,

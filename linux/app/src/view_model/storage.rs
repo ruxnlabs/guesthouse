@@ -11,8 +11,8 @@ use guesthouse_app_core::extra_disks::{can_have_extra_disks, can_mount_iso};
 use guesthouse_app_core::guest_driver_store::BEHIND;
 use guesthouse_app_core::machine::{Kind, MAX_DRIVES, Machine};
 use guesthouse_ui::areas::storage::{
-    AutoSnapshotVm, CopiesVm, DiscVm, DiskVm, DrivePartitionVm, DriveRowVm, DrivesVm, ExtraDiskVm,
-    ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
+    AutoSnapshotVm, CopiesVm, DiscVm, DiskVm, DrivePartitionVm, DriveRowVm, DrivesVm, EachStartVm,
+    ExtraDiskVm, ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
 };
 use std::path::Path;
 
@@ -216,6 +216,20 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
             subtitle: why.unwrap_or(AUTO_SHORT).to_owned(),
         }
     });
+    let each_start = {
+        let why = if machine.throwaway {
+            Some(NOT_FOR_THROWAWAY.to_owned())
+        } else {
+            read.filter(|read| !read.can_hold).map(|_| AUTO_DISK.to_owned())
+        };
+        let kept = machine.start_snapshots;
+        let says = match kept {
+            0 => "Off".to_owned(),
+            1 => "Keeps the last one".to_owned(),
+            kept => format!("Keeps the last {kept}"),
+        };
+        EachStartVm { kept, can_change: why.is_none(), subtitle: why.unwrap_or(says) }
+    };
     let snapshots = read.map(|read| {
         read.snapshots
             .iter()
@@ -230,6 +244,7 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
     SnapshotsVm {
         note: SNAPSHOTS_SHORT.to_owned(),
         auto,
+        each_start: Some(each_start),
         snapshots,
         can_take: can_change,
         why_not: why_not.map(str::to_owned),

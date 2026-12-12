@@ -505,3 +505,5 @@ fn a_start_from_a_drive_leaves_the_images_offer_to_go_back() {
     assert_eq!(restore_point(&context, &machine), Some(offered), "back on the image, it is still offered");
     assert!(record::read(&context, &machine).pending);
 }
+
+mod each_start;

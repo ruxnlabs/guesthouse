@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 29] = [
+const SETTINGS: [&str; 30] = [
     "cores",
     "ram",
     "vram",
@@ -50,6 +50,7 @@ const SETTINGS: [&str; 29] = [
     crate::remote_view::SETTING,
     STREAM_CLOCKS,
     "auto-snapshot",
+    START_SNAPSHOTS,
     "throwaway",
     "vendor-id",
     "backing-files",
@@ -58,6 +59,7 @@ const SETTINGS: [&str; 29] = [
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const VIRTIO_NET: &str = "virtio-net";
+const START_SNAPSHOTS: &str = "start-snapshots";
 const VIRTIO_NET_IS_PLAIN: &str =
     "virtio-net is for a plain machine, whose guest has the driver. Windows has none built in.";
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
@@ -72,6 +74,17 @@ pub(super) fn on_or_off(key: &str, text: &str) -> Result<bool> {
         "on" | "yes" | "true" => Ok(true),
         "off" | "no" | "false" => Ok(false),
         _ => Err(Failure(format!("{key} is on or off."))),
+    }
+}
+
+/// How many snapshots taken before every start are kept: `off`, or a count.
+fn start_snapshots(text: &str) -> Result<u32> {
+    let most = crate::auto_snapshot::MOST_KEPT;
+    match text.to_lowercase().as_str() {
+        "off" | "no" | "0" => Ok(0),
+        count => count.parse().ok().filter(|kept| (1..=most).contains(kept)).ok_or_else(|| {
+            Failure(format!("{START_SNAPSHOTS} is off, or how many to keep, from 1 to {most}."))
+        }),
     }
 }
 
@@ -209,6 +222,13 @@ pub(super) fn set(
             only_for_windows(&machine, key)?;
             machine.needs_disk_image("take snapshots by itself")?;
             machine.auto_snapshot = Some(on_or_off(key, value)?);
+        }
+        START_SNAPSHOTS => {
+            if machine.kind == Kind::Linux {
+                return Err(Failure(format!("{key} is for Windows and plain machines.")));
+            }
+            machine.needs_disk_image("take snapshots by itself")?;
+            machine.start_snapshots = start_snapshots(value)?;
         }
         "start-unjailed" => {
             must_be_off(context, &machine)?;
@@ -366,7 +386,7 @@ pub(super) fn set(
         apply_display(context, &machine, out)?;
     }
     said(out, key, value)?;
-    if key == "auto-snapshot" && machine.throwaway {
+    if matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway {
         writeln!(out, "It has no effect while Throwaway is on, as a throwaway starts clean each time.")?;
     }
     Ok(())
@@ -445,6 +465,16 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     line(out, "folder", &machine.folder(context).display())?;
     line(out, "cores", &machine.cores)?;
     line(out, "ram", &format!("{} GiB", machine.ram_gib))?;
+    if machine.kind != Kind::Linux {
+        let kept = match machine.start_snapshots {
+            _ if machine.throwaway => "none, as it's a throwaway".to_owned(),
+            _ if machine.system_drive.is_some() => "none, as it starts from a drive".to_owned(),
+            0 => "off".to_owned(),
+            1 => "before every start, keeping the last one".to_owned(),
+            kept => format!("before every start, keeping the last {kept}"),
+        };
+        line(out, START_SNAPSHOTS, &kept)?;
+    }
     if machine.kind == Kind::Windows {
         let cap =
             if machine.vram_gib == 0 { "no cap".to_owned() } else { format!("{} GiB", machine.vram_gib) };

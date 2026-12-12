@@ -7,6 +7,10 @@
 //! There is one of these per machine, and a new one replaces it. Snapshots the user takes are never
 //! touched: this only ever deletes ones its own record marks as automatic.
 //!
+//! A machine can also be set to take one before every start ([`each_start`]) and keep the last few.
+//! The rules are the same ones: the newest is what a failed start offers, none is taken over a start
+//! that has not succeeded yet or right after going back, and the oldest go as new ones come.
+//!
 //! A start right after going back to a snapshot takes none: that snapshot already is the disk the
 //! start begins from, so it is what a failed start offers, and the automatic one there is stays.
 //!
@@ -29,8 +33,13 @@ use risks::{Pending, Risk};
 /// change it: a machine's own setting, once made, overrides it.
 pub const AUTO_SNAPSHOT_DEFAULT_ON: bool = false;
 
+/// The most a machine keeps of the snapshots it takes before every start. Each holds what the guest
+/// has changed since, in the disk file.
+pub const MOST_KEPT: u32 = 30;
+
 const NAME_START: &str = "Automatic: before ";
 const SEVERAL_CHANGES: &str = "changes";
+const A_START: &str = "a start";
 /// A disk the snapshot code refuses is told once in the settings, and a start does not nag about it.
 const DISK_CANNOT: &str = "This disk can't hold snapshots, as only a qcow2 disk can.";
 pub const STEP: &str = "Saving a snapshot first";
@@ -50,6 +59,7 @@ fn name_for(risks: &[&Pending]) -> String {
     let mut kinds: Vec<Risk> = risks.iter().map(|pending| pending.risk).collect();
     kinds.dedup();
     let what = match kinds[..] {
+        [] => A_START,
         [one] => one.words(),
         _ => SEVERAL_CHANGES,
     };
@@ -74,18 +84,32 @@ pub fn applies_to(machine: &Machine) -> bool {
         && machine.system_drive.is_none()
 }
 
+/// Whether the machine can have a snapshot taken before a start at all: a Windows or plain machine
+/// whose disk is an image and stays as a run leaves it. An Ubuntu machine has no firmware file for a
+/// snapshot to keep.
+pub fn can_take(machine: &Machine) -> bool {
+    machine.kind != Kind::Linux && !machine.installing && !machine.throwaway && machine.system_drive.is_none()
+}
+
+/// How many snapshots the machine keeps of those it takes before every start. 0 if it takes none.
+pub fn each_start(machine: &Machine) -> u32 {
+    if can_take(machine) { machine.start_snapshots.min(MOST_KEPT) } else { 0 }
+}
+
 /// The snapshot, if one is due. Called as a start begins, with nothing running.
 pub fn before_start(task: &mut Task) {
     let machine = task.machine.clone();
-    if !applies_to(&machine) || !machine.auto_snapshot_on() {
+    let kept = each_start(&machine);
+    let for_changes = applies_to(&machine) && machine.auto_snapshot_on();
+    if !for_changes && kept == 0 {
         return;
     }
     let context = task.context;
     let mut record = record::read(context, &machine);
-    let all = risks::pending(context, &machine);
+    let all = if for_changes { risks::pending(context, &machine) } else { Vec::new() };
     let due: Vec<&Pending> =
         all.iter().filter(|pending| !record.covered.contains(&pending.signature)).collect();
-    if due.is_empty() {
+    if due.is_empty() && kept == 0 {
         return;
     }
     let signatures: Vec<String> = all.iter().map(|pending| pending.signature.clone()).collect();
@@ -122,7 +146,7 @@ pub fn before_start(task: &mut Task) {
     let name = name_for(&due);
     match make_snapshot(task, &name, true) {
         Ok(tag) => {
-            let _ = delete_all_but(task.context, &task.machine, &tag);
+            let _ = keep_newest(task.context, &task.machine, &tag, kept.max(1));
             record = record::Record { tag, name, pending: true, covered: record.covered, back_to: None };
             if let Err(failure) = record::write(context, &machine, &record) {
                 let _ =
@@ -145,16 +169,20 @@ fn still_back(context: &Context, machine: &Machine, record: &record::Record) -> 
         && list_snapshots(context, machine).iter().any(|snapshot| snapshot.tag == back.tag)
 }
 
-/// Deletes the automatic snapshots but `keep`, and never any other. The first failure stops it.
-fn delete_all_but(context: &Context, machine: &Machine, keep: &str) -> Result<()> {
-    let older: Vec<String> = list_snapshots(context, machine)
+/// Deletes the automatic snapshots but the newest `count`, of which `new` is one whatever the disk
+/// says of its date, and never any other. The first failure stops it.
+fn keep_newest(context: &Context, machine: &Machine, new: &str, count: u32) -> Result<()> {
+    // Oldest first, as the list is.
+    let mut older: Vec<String> = list_snapshots(context, machine)
         .into_iter()
-        .filter(|snapshot| snapshot.automatic && snapshot.tag != keep)
+        .filter(|snapshot| snapshot.automatic && snapshot.tag != new)
         .map(|snapshot| snapshot.tag)
         .collect();
+    let stay = (count as usize).saturating_sub(usize::from(!new.is_empty()));
+    older.truncate(older.len().saturating_sub(stay));
     for tag in older {
         delete_tag(context, machine, &tag).inspect_err(|failure| {
-            // Two stay until the next replacement clears the older one.
+            // One more stays until the next replacement clears it.
             let _ = write_log(context, &format!("auto snapshot: the old one stays: {}", failure.0));
         })?;
     }
@@ -163,7 +191,7 @@ fn delete_all_but(context: &Context, machine: &Machine, keep: &str) -> Result<()
 
 /// Every automatic snapshot of the machine goes, as when its entry is removed.
 pub fn delete_all(context: &Context, machine: &Machine) -> Result<()> {
-    delete_all_but(context, machine, "")
+    keep_newest(context, machine, "", 0)
 }
 
 /// The start finished, so the disk has been lived on: there is nothing to go back to for it, and the
@@ -202,7 +230,7 @@ pub struct RestorePoint {
 
 /// The snapshot to offer a machine that is off after a start that did not succeed.
 pub fn restore_point(context: &Context, machine: &Machine) -> Option<RestorePoint> {
-    if !applies_to(machine) {
+    if !can_take(machine) {
         return None;
     }
     let record = record::read(context, machine);

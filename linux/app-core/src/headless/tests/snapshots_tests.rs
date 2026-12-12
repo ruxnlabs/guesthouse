@@ -155,3 +155,26 @@ fn snapshots_change_only_where_the_apps_page_lets_them() {
     assert!(usage_of("delete-snapshot win").contains("delete-snapshot needs a machine and a snapshot."));
     assert!(usage_of("go-back a b c").contains("go-back takes only a machine."));
 }
+
+#[test]
+fn snapshots_before_every_start_are_set_by_how_many_to_keep() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    make(&context, "plain", "Plain", Kind::Plain);
+    assert!(said(&context, "show plain").0.contains("start-snapshots off\n"));
+    assert_eq!(said(&context, "set plain start-snapshots 3").0, "start-snapshots is now 3.\n");
+    assert_eq!(load(&context, "plain").unwrap().start_snapshots, 3);
+    assert!(
+        said(&context, "show plain").0.contains("start-snapshots before every start, keeping the last 3\n")
+    );
+    for wrong in ["many", "31", "-1"] {
+        assert!(refused(&context, &format!("set plain start-snapshots {wrong}")).contains("from 1 to 30"));
+    }
+    assert_eq!(said(&context, "set plain start-snapshots off").1, Ok(()));
+    assert_eq!(load(&context, "plain").unwrap().start_snapshots, 0);
+    let saved = fs::read_to_string(load(&context, "plain").unwrap().folder(&context).join("machine.json"));
+    assert!(!saved.unwrap().contains("start_snapshots"), "left out of the file when off");
+    make(&context, "ubuntu", "Ubuntu", Kind::Linux);
+    assert!(refused(&context, "set ubuntu start-snapshots 2").contains("Windows and plain machines"));
+    assert!(!said(&context, "show ubuntu").0.contains("start-snapshots"));
+}
