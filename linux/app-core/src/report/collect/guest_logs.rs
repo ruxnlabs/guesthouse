@@ -252,6 +252,23 @@ mod tests {
         assert!(script.contains("Select-Object -First $mostEvents"), "still bounded");
     }
 
+    /// remoteman's host log says how long each picture took to encode, which a slow stream can't be
+    /// read without. Its lines about a device name the device and its address, so the script takes
+    /// the stream's and the screens' lines only.
+    #[test]
+    fn the_script_takes_the_streams_lines_of_remotemans_log_and_none_about_a_device() {
+        let script =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/windows/report.ps1"))
+                .unwrap();
+        assert!(script.contains(r"'C:\ProgramData\remoteman\host\host.log'"), "which file");
+        assert!(script.contains("'=== log remote-view.log'"), "its part");
+        let parts = script.lines().find(|line| line.starts_with("$remoteParts = ")).expect("the lines taken");
+        assert_eq!(parts, "$remoteParts = ' remoteman_host::(pipeline|encode|capture|display|awake): '");
+        assert!(script.contains("Where-Object { $_ -match $remoteParts }"), "only those lines");
+        assert!(script.contains("Select-Object -Last $mostLines"), "still bounded");
+        assert_eq!(file_name("log remote-view.log"), "remote-view.log");
+    }
+
     #[test]
     fn a_plug_and_play_event_keeps_its_problem_and_the_guests_names_go() {
         let mut found = Collection::default();

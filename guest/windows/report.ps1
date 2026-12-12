@@ -49,6 +49,19 @@ foreach ($name in $logs.Keys) {
     else { '(not there)' }
 }
 
+# remoteman's host, when the machine can be viewed from other devices, logs how long each picture took
+# to take and encode, which encoder it opened and what it did to the screens. Only those lines are
+# taken: its lines about a device have the device's name and address, and stay in the guest.
+$remoteLog = 'C:\ProgramData\remoteman\host\host.log'
+$remoteParts = ' remoteman_host::(pipeline|encode|capture|display|awake): '
+$remoteRead = 20000
+'=== log remote-view.log'
+if (Test-Path -LiteralPath $remoteLog) {
+    Get-Content -LiteralPath $remoteLog -Tail $remoteRead | Where-Object { $_ -match $remoteParts } |
+        Select-Object -Last $mostLines
+}
+else { '(not there)' }
+
 '=== events'
 $since = (Get-Date).AddDays(-$eventDays)
 $system = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since } -MaxEvents 20000 |
