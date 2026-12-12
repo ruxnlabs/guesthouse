@@ -4,6 +4,10 @@
 // What has no Windows in it builds and tests everywhere; only the Windows side uses all of it.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod agent;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod broker;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod helper;
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
