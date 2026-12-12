@@ -22,6 +22,7 @@ int test_queries(struct ctx *c);
 int test_immediate(struct ctx *c);
 int test_resolve(struct ctx *c);
 int test_queues(struct ctx *c);
+int test_copy_tiles(struct ctx *c);
 int test_occlusion(struct ctx *c);
 int test_pipeline_library(struct ctx *c);
 int test_layered(struct ctx *c);

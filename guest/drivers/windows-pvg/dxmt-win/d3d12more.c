@@ -6,6 +6,7 @@
 //                a dispatch limited by a count buffer; and a dispatch with a
 //                root constant per command (an SM 6.0 shader, sm6/)
 //   queries      occlusion and timestamp queries resolved to a buffer
+//   arch         explicit only: system adapter, queues and reserved buffer copies
 //   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
 //   listgrow     explicit only: cross 64 recordings on one allocator
 //   immediate    WriteBufferImmediate of two values
@@ -26,7 +27,9 @@
 //   warp: Microsoft's software adapter, to compare; RUXN_D3D12_DEBUG=1:
 //   the debug layer's messages after each group)
 
+#define _WIN32_WINNT 0x0a00
 #include "d3d12more.h"
+#include "probe_arch.h"
 #include "triangle_dxbc.h"
 #include "sm6/sm6_shaders.h"
 #include <psapi.h>
@@ -470,15 +473,19 @@ struct reuse_state {
 	BOOL in_flight;
 };
 
-static int reuse_device(struct ctx *c)
+static int check_device(struct ctx *c, BOOL arch)
 {
 	IDXGIAdapter1 *adapter;
 	DXGI_ADAPTER_DESC1 desc;
 	LUID luid;
 	HRESULT hr;
-	const char *umd = sizeof(void *) == 8 ? "ruxnumd.dll" : "ruxnumd32.dll";
+	const WCHAR *umd = sizeof(void *) == 8 ? L"ruxnumd.dll" : L"ruxnumd32.dll";
 
 	if (strcmp(more_mode, "system")) {
+		if (arch) {
+			printf("arch requires system mode\n");
+			return 1;
+		}
 		printf("listreuse device mode=%s\n", more_mode);
 		return 0;
 	}
@@ -489,11 +496,13 @@ static int reuse_device(struct ctx *c)
 	IDXGIAdapter1_Release(adapter);
 	luid = ID3D12Device_GetAdapterLuid(c->dev);
 	if (FAILED(hr) || luid.LowPart != desc.AdapterLuid.LowPart || luid.HighPart != desc.AdapterLuid.HighPart ||
-	    desc.VendorId != 0x1af4 || desc.DeviceId != 0x10f1 || !GetModuleHandleA(umd)) {
-		printf("listreuse: expected the Kosmodrom adapter and %s\n", umd);
+	    desc.VendorId != 0x1af4 || desc.DeviceId != 0x10f1 || !GetModuleHandleW(umd)) {
+		printf("expected the Kosmodrom adapter and %ls\n", umd);
 		return 1;
 	}
-	printf("listreuse device mode=system pci=%04x:%04x umd=%s\n", desc.VendorId, desc.DeviceId, umd);
+	if (arch)
+		return probe_arch("d3d12more", umd, UTIL_D3D12_DLL, UTIL_WINEMETAL_DLL);
+	printf("listreuse device mode=system pci=%04x:%04x umd=%ls\n", desc.VendorId, desc.DeviceId, umd);
 	return 0;
 }
 
@@ -555,7 +564,7 @@ static int reuse_batches(struct ctx *c, struct reuse_state *s, BOOL grow)
 	LARGE_INTEGER hz;
 
 	printf("listreuse v=1 rounds=%u warmup=1 batches=1,16,17,64,65\n", (UINT)REUSE_ROUNDS);
-	if (reuse_device(c) || !c->event || !QueryPerformanceFrequency(&hz) || !hz.QuadPart)
+	if (check_device(c, FALSE) || !c->event || !QueryPerformanceFrequency(&hz) || !hz.QuadPart)
 		return 1;
 	if (grow && !strcmp(more_mode, "system") && grow_backend()) {
 		printf("listgrow: could not identify loaded DXMT library\n");
@@ -667,6 +676,8 @@ static int test_list_reuse(struct ctx *c, BOOL grow)
 
 static int run_named(struct ctx *c, const char *name)
 {
+	if (!strcmp(name, "arch"))
+		return check_device(c, TRUE) || test_queues(c) || test_copy_tiles(c);
 	if (!strcmp(name, "listreuse"))
 		return test_list_reuse(c, FALSE);
 	if (!strcmp(name, "listgrow"))
@@ -741,7 +752,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.

@@ -17,6 +17,7 @@
 //   d3d11tri nv12             read back both planes of NV12 staging arrays
 //   d3d11tri copies           check full and boxed texture array copies
 //   d3d11tri nv12copy         check both planes of staging and GPU copies
+//   d3d11tri arch             check the process, driver and pixels on ARM64 Windows
 //
 // With "quad" after the mode, the triangle's target is then sampled by a
 // second draw: a quad from a vertex buffer, with an input layout, a
@@ -35,6 +36,7 @@
 // Exit status 0 when the picture has pixels other than the clear colour and
 // of it, 1 when not or something failed, 2 for a usage error.
 
+#define _WIN32_WINNT 0x0a00
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -293,6 +295,101 @@ static HRESULT system_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID
 	}
 	windows_own("ruxnumd (from the driver store, not the system folder)", GetModuleHandleW(RUXN_UMD_DLL));
 	return S_OK;
+}
+
+#include "probe_arch.h"
+
+static int arch_driver(ID3D11Device *device)
+{
+	IDXGIDevice *dxgi;
+	IDXGIAdapter *adapter;
+	DXGI_ADAPTER_DESC desc;
+	HRESULT hr;
+
+	CHECK("IDXGIDevice", ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi));
+	hr = IDXGIDevice_GetAdapter(dxgi, &adapter);
+	IDXGIDevice_Release(dxgi);
+	CHECK("device adapter", hr);
+	hr = IDXGIAdapter_GetDesc(adapter, &desc);
+	IDXGIAdapter_Release(adapter);
+	CHECK("adapter description", hr);
+	if (desc.VendorId != 0x1af4 || desc.DeviceId != 0x10f1) {
+		printf("d3d11tri: expected Kosmodrom, got pci=%04x:%04x\n", desc.VendorId, desc.DeviceId);
+		return 1;
+	}
+	return probe_arch("d3d11tri", RUXN_UMD_DLL, RUXN_D3D11_DLL, RUXN_WINEMETAL_DLL);
+}
+
+// Reuse both textures. A second read must show the new rectangle and
+// preserve the first clear everywhere else, including the four edges.
+static int run_arch(ID3D11Device *device, ID3D11DeviceContext *context)
+{
+	static const FLOAT colours[][4] = { { 1, 0, 0, 1 }, { 0, 1, 1, 1 } };
+	static const BYTE rgba[][4] = { { 255, 0, 0, 255 }, { 0, 255, 255, 255 } };
+	static const D3D11_RECT rect = { 5, 7, 37, 26 };
+	D3D11_TEXTURE2D_DESC desc = { 48, 32, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+				      D3D11_BIND_RENDER_TARGET, 0, 0 };
+	ID3D11DeviceContext1 *context1;
+	ID3D11Texture2D *target, *staging;
+	ID3D11RenderTargetView *view;
+	D3D11_MAPPED_SUBRESOURCE map;
+	UINT levels, frame, pixels = 0;
+	int failed = 0;
+
+	if (arch_driver(device))
+		return 1;
+	CHECK("sample quality", ID3D11Device_CheckMultisampleQualityLevels(device, desc.Format, 1, &levels));
+	if (levels != 1) {
+		printf("d3d11tri: single-sample quality levels %u\n", levels);
+		return 1;
+	}
+	CHECK("ID3D11DeviceContext1", ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11DeviceContext1,
+									 (void **)&context1));
+	CHECK("arch target", ID3D11Device_CreateTexture2D(device, &desc, NULL, &target));
+	CHECK("arch view", ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)target, NULL, &view));
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.BindFlags = 0;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	CHECK("arch staging", ID3D11Device_CreateTexture2D(device, &desc, NULL, &staging));
+	for (frame = 0; frame < 2 && !failed; frame++) {
+		LONG x, y;
+
+		if (!frame)
+			ID3D11DeviceContext_ClearRenderTargetView(context, view, colours[0]);
+		else
+			ID3D11DeviceContext1_ClearView(context1, (ID3D11View *)view, colours[1], &rect, 1);
+		ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)target);
+		CHECK("arch map", ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map));
+		if (!map.pData || map.RowPitch < desc.Width * 4) {
+			printf("d3d11tri: invalid readback, pitch=%u\n", map.RowPitch);
+			failed = 1;
+		}
+		for (y = 0; y < (LONG)desc.Height && !failed; y++) {
+			const BYTE *row = (const BYTE *)map.pData + (size_t)y * map.RowPitch;
+
+			for (x = 0; x < (LONG)desc.Width; x++) {
+				const BYTE *p = row + x * 4;
+				BOOL changed = frame && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+
+				if (memcmp(p, rgba[changed], 4)) {
+					printf("d3d11tri: arch frame=%u pixel=%ld,%ld rgba=%02x%02x%02x%02x\n",
+					       frame, x, y, p[0], p[1], p[2], p[3]);
+					failed = 1;
+					break;
+				}
+				pixels++;
+			}
+		}
+		ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
+	}
+	ID3D11Texture2D_Release(staging);
+	ID3D11RenderTargetView_Release(view);
+	ID3D11Texture2D_Release(target);
+	ID3D11DeviceContext1_Release(context1);
+	CHECK("arch device status", ID3D11Device_GetDeviceRemovedReason(device));
+	if (!failed)
+		printf("d3d11tri: arch PASS frames=%u pixels=%u\n", frame, pixels);
+	return failed;
 }
 
 // Check the UMD's CPU recording clock. Read the later timestamp first, read
@@ -709,11 +806,13 @@ int main(int argc, char **argv)
 	const char *out;
 
 	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads") || !strcmp(argv[1], "nv12") ||
-			  !strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))) {
+			  !strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy") || !strcmp(argv[1], "arch"))) {
 		int failed;
 
 		CHECK("D3D11CreateDevice", system_device(&device, &level, &context));
-		if (!strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))
+		if (!strcmp(argv[1], "arch"))
+			failed = run_arch(device, context);
+		else if (!strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))
 			failed = run_copies(device, context, !strcmp(argv[1], "nv12copy"));
 		else if (!strcmp(argv[1], "nv12"))
 			failed = run_nv12(device, context);
@@ -732,7 +831,7 @@ int main(int argc, char **argv)
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
 	if ((argc != 3 && !quad && !clearview && !compute) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system"))) {
-		printf("usage: d3d11tri timestamps | uploads | nv12 | copies | nv12copy | dxmt|system [quad|clearview|compute] OUT.ppm\n");
+		printf("usage: d3d11tri arch | timestamps | uploads | nv12 | copies | nv12copy | dxmt|system [quad|clearview|compute] OUT.ppm\n");
 		return 2;
 	}
 	out = argv[argc - 1];

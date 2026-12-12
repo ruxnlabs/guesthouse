@@ -236,7 +236,9 @@ int test_queues(struct ctx *c)
 	ID3D12DescriptorHeap *heap;
 	ID3D12PipelineState *pso;
 	ID3D12CommandList *list;
-	UINT words[WORDS];
+	const UINT64 done = 0x100000002ull;
+	UINT words[WORDS + 2], *mapped;
+	UINT64 completed;
 	int wrong;
 
 	CHECK("compute queue", ID3D12Device_CreateCommandQueue(c->dev, &cqd, &IID_ID3D12CommandQueue, (void **)&cq));
@@ -252,29 +254,99 @@ int test_queues(struct ctx *c)
 	util_buffer_desc(&rd, WORDS * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 	CHECK("placed UAV buffer", ID3D12Device_CreatePlacedResource(c->dev, def_heap, 0, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 								    NULL, &IID_ID3D12Resource, (void **)&buf));
-	util_buffer_desc(&rd, WORDS * 4, D3D12_RESOURCE_FLAG_NONE);
+	util_buffer_desc(&rd, sizeof(words), D3D12_RESOURCE_FLAG_NONE);
 	CHECK("placed readback buffer", ID3D12Device_CreatePlacedResource(c->dev, rb_heap, 0, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
 									 NULL, &IID_ID3D12Resource, (void **)&rb));
+	CHECK("map guards", ID3D12Resource_Map(rb, 0, NULL, (void **)&mapped));
+	memset(mapped, 0xa5, sizeof(words));
+	ID3D12Resource_Unmap(rb, 0, NULL);
 	if (util_list(c, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, &ccl) || bind_compute(c, ccl, buf, &heap, &pso) ||
 	    util_list(c, D3D12_COMMAND_LIST_TYPE_COPY, &xa, &xcl))
 		return 1;
 	ID3D12GraphicsCommandList_Dispatch(ccl, GROUPS, 1, 1);
 	CHECK("compute Close", ID3D12GraphicsCommandList_Close(ccl));
-	ID3D12GraphicsCommandList_CopyBufferRegion(xcl, rb, 0, buf, 0, WORDS * 4);
+	ID3D12GraphicsCommandList_CopyBufferRegion(xcl, rb, sizeof(UINT), buf, 0, WORDS * 4);
 	CHECK("copy Close", ID3D12GraphicsCommandList_Close(xcl));
 
 	list = (ID3D12CommandList *)ccl;
 	ID3D12CommandQueue_ExecuteCommandLists(cq, 1, &list);
-	CHECK("compute Signal", ID3D12CommandQueue_Signal(cq, f, 1));
-	CHECK("copy Wait", ID3D12CommandQueue_Wait(xq, f, 1));
+	CHECK("compute Signal", ID3D12CommandQueue_Signal(cq, f, done - 1));
+	CHECK("copy Wait", ID3D12CommandQueue_Wait(xq, f, done - 1));
 	list = (ID3D12CommandList *)xcl;
 	ID3D12CommandQueue_ExecuteCommandLists(xq, 1, &list);
-	CHECK("copy Signal", ID3D12CommandQueue_Signal(xq, f, 2));
-	if (util_wait(f, 2, c->event) || read_words(rb, words, WORDS))
+	CHECK("copy Signal", ID3D12CommandQueue_Signal(xq, f, done));
+	if (util_wait(f, done, c->event) || read_words(rb, words, ARRAYSIZE(words)))
 		return 1;
-	wrong = wrong_indices(words);
+	completed = ID3D12Fence_GetCompletedValue(f);
+	CHECK("queue device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	wrong = wrong_indices(words + 1);
+	printf("queues: fence=%llu guards=%08x,%08x\n", completed, words[0], words[WORDS + 1]);
 	printf("queues: compute then copy across a fence, placed buffers: %d of %d words wrong\n", wrong, WORDS);
-	return wrong != 0;
+	return wrong || completed != done || words[0] != 0xa5a5a5a5u || words[WORDS + 1] != 0xa5a5a5a5u;
+}
+
+
+// Copy the second upload tile to the second reserved tile. Inspect that
+// tile both directly and via CopyTiles so inverse offset bugs cannot cancel.
+int test_copy_tiles(struct ctx *c)
+{
+	enum { TILE = 65536, N = TILE / sizeof(UINT) };
+	D3D12_HEAP_DESC hd = { 0 };
+	D3D12_RESOURCE_DESC rd;
+	D3D12_TILED_RESOURCE_COORDINATE start = { 1, 0, 0, 0 };
+	D3D12_TILE_REGION_SIZE size = { 1, FALSE, 0, 0, 0 };
+	D3D12_TILE_RANGE_FLAGS flags = D3D12_TILE_RANGE_FLAG_NONE;
+	UINT offset = 0, count = 1, total = 0, i, *map, wrong = 0;
+	ID3D12Heap *heap;
+	ID3D12Resource *buf, *src, *rb;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *cl;
+
+	util_buffer_desc(&rd, 2 * TILE, D3D12_RESOURCE_FLAG_NONE);
+	CHECK("reserved buffer", ID3D12Device_CreateReservedResource(c->dev, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+								     NULL, &IID_ID3D12Resource, (void **)&buf));
+	ID3D12Device_GetResourceTiling(c->dev, buf, &total, NULL, NULL, NULL, 0, NULL);
+	hd.SizeInBytes = TILE;
+	hd.Properties = util_default_heap;
+	hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+	CHECK("tile heap", ID3D12Device_CreateHeap(c->dev, &hd, &IID_ID3D12Heap, (void **)&heap));
+	ID3D12CommandQueue_UpdateTileMappings(c->queue, buf, 1, &start, &size, heap, 1, &flags, &offset, &count,
+					      D3D12_TILE_MAPPING_FLAG_NONE);
+	if (util_buffer(c, &util_upload_heap, 2 * TILE, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &src) ||
+	    util_buffer(c, &util_readback_heap, 4 * TILE, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
+		return 1;
+	CHECK("tile upload", ID3D12Resource_Map(src, 0, NULL, (void **)&map));
+	for (i = 0; i < 2 * N; i++)
+		map[i] = 0x12340000u + i;
+	ID3D12Resource_Unmap(src, 0, NULL);
+	CHECK("tile guards", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
+	memset(map, 0xa5, 4 * TILE);
+	ID3D12Resource_Unmap(rb, 0, NULL);
+	ID3D12GraphicsCommandList_CopyTiles(cl, buf, &start, &size, src, TILE,
+					    D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+	util_transition(cl, buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	ID3D12GraphicsCommandList_CopyBufferRegion(cl, rb, TILE, buf, TILE, TILE);
+	ID3D12GraphicsCommandList_CopyTiles(cl, buf, &start, &size, rb, 2 * TILE,
+					    D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+	if (util_run(c, cl))
+		return 1;
+	CHECK("tile device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	CHECK("tile readback", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
+	for (i = 0; i < 4 * N; i++) {
+		UINT expected = i < N || i >= 3 * N ? 0xa5a5a5a5u : 0x12340000u + N + i % N;
+		if (map[i] != expected && !wrong++)
+			printf("tiles: word %u got %08x expected %08x\n", i, map[i], expected);
+	}
+	ID3D12Resource_Unmap(rb, 0, NULL);
+	ID3D12GraphicsCommandList_Release(cl);
+	ID3D12CommandAllocator_Release(alloc);
+	ID3D12Resource_Release(rb);
+	ID3D12Resource_Release(src);
+	ID3D12Resource_Release(buf);
+	ID3D12Heap_Release(heap);
+	printf("tiles: reserved=%u checked=%u wrong=%u\n", total, (UINT)(4 * N), wrong);
+	return total != 2 || wrong;
 }
 
 // A pipeline library: made empty, a compute pipeline stored and found
