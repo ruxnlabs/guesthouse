@@ -13,8 +13,10 @@ use guesthouse_ui::areas::network::remote::ConnectVm;
 use guesthouse_ui::areas::network::{DeviceVm, PairingVm, PermissionVm, RemoteViewVm};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How the group says it is a preview, as the other previews' pages do (GTK's words).
-const PREVIEW: &str = "A preview: so far it has only run on my PC, with a Windows machine on an NVIDIA card.";
+/// How the group says it is a preview, as the other previews' pages do. The cards are the ones
+/// `docs/remote-view.md` names: an AMD guest encodes on its card's video engine as NVIDIA's does.
+const PREVIEW: &str = "A preview: so far it has only run on my PC, with a Windows machine on an NVIDIA card \
+                       and on one AMD card.";
 
 fn now_ms() -> u64 {
     SystemTime::now()
