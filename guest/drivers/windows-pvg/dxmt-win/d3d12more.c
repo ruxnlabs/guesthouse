@@ -6,6 +6,7 @@
 //                a dispatch limited by a count buffer; and a dispatch with a
 //                root constant per command (an SM 6.0 shader, sm6/)
 //   queries      occlusion and timestamp queries resolved to a buffer
+//   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
 //   immediate    WriteBufferImmediate of two values
 //   resolve      ResolveSubresource and ResolveSubresourceRegion of 4x MSAA
 //   queues       a compute queue writes, a copy queue waits on its fence
@@ -27,6 +28,7 @@
 #include "d3d12more.h"
 #include "triangle_dxbc.h"
 #include "sm6/sm6_shaders.h"
+#include <psapi.h>
 
 #define RT_SIZE 64
 #define CLEAR_GREY 0x40
@@ -453,8 +455,168 @@ int more_root_sig_ia(struct ctx *c, ID3D12RootSignature **out)
 // The mode named on the command line (system, warp, dxmt).
 static const char *more_mode = "system";
 
+// Keep each allocator within DXMT's 64 inline recording entries even when
+// crossing the queue's 64-list boundary. Only one list records at a time.
+enum { PER_ALLOC = 64, MAX_LISTS = 65, REUSE_ROUNDS = 5 };
+static const UINT batch_sizes[] = { 1, 16, 17, 64, MAX_LISTS };
+
+struct reuse_state {
+	ID3D12CommandAllocator *alloc[2];
+	ID3D12CommandList *lists[MAX_LISTS];
+	ID3D12Resource *src, *dst;
+	UINT *mapped;
+	BOOL in_flight;
+};
+
+static int reuse_device(struct ctx *c)
+{
+	IDXGIAdapter1 *adapter;
+	DXGI_ADAPTER_DESC1 desc;
+	LUID luid;
+	HRESULT hr;
+	const char *umd = sizeof(void *) == 8 ? "ruxnumd.dll" : "ruxnumd32.dll";
+
+	if (strcmp(more_mode, "system")) {
+		printf("listreuse device mode=%s\n", more_mode);
+		return 0;
+	}
+	adapter = util_our_adapter();
+	if (!adapter)
+		return 1;
+	hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+	IDXGIAdapter1_Release(adapter);
+	luid = ID3D12Device_GetAdapterLuid(c->dev);
+	if (FAILED(hr) || luid.LowPart != desc.AdapterLuid.LowPart || luid.HighPart != desc.AdapterLuid.HighPart ||
+	    desc.VendorId != 0x1af4 || desc.DeviceId != 0x10f1 || !GetModuleHandleA(umd)) {
+		printf("listreuse: expected the Kosmodrom adapter and %s\n", umd);
+		return 1;
+	}
+	printf("listreuse device mode=system pci=%04x:%04x umd=%s\n", desc.VendorId, desc.DeviceId, umd);
+	return 0;
+}
+
+static unsigned long long reuse_ns(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER hz)
+{
+	return (unsigned long long)((end.QuadPart - start.QuadPart) * 1.0e9 / hz.QuadPart + 0.5);
+}
+
+static int reuse_batches(struct ctx *c, struct reuse_state *s)
+{
+	UINT values[(REUSE_ROUNDS + 1) * ARRAYSIZE(batch_sizes) * MAX_LISTS];
+	UINT i, round, batch, total = 0;
+	LARGE_INTEGER hz;
+
+	printf("listreuse v=1 rounds=%u warmup=1 batches=1,16,17,64,65\n", (UINT)REUSE_ROUNDS);
+	if (reuse_device(c) || !c->event || !QueryPerformanceFrequency(&hz) || !hz.QuadPart)
+		return 1;
+	// Every recording uses a distinct offset in this immutable upload.
+	// Replaying an older list cannot accidentally copy the new value.
+	for (i = 0; i < ARRAYSIZE(values); i++)
+		values[i] = 0xcafe0000u + i;
+	if (upload(c, values, sizeof(values), &s->src) ||
+	    util_buffer(c, &util_readback_heap, 3 * MAX_LISTS * sizeof(UINT), D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_COPY_DEST, &s->dst))
+		return 1;
+	CHECK("map readback", ID3D12Resource_Map(s->dst, 0, NULL, (void **)&s->mapped));
+	for (i = 0; i < ARRAYSIZE(s->alloc); i++)
+		CHECK("allocator", ID3D12Device_CreateCommandAllocator(c->dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+								      &IID_ID3D12CommandAllocator, (void **)&s->alloc[i]));
+	for (i = 0; i < MAX_LISTS; i++) {
+		CHECK("list", ID3D12Device_CreateCommandList(c->dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+							     s->alloc[i / PER_ALLOC], NULL, &IID_ID3D12GraphicsCommandList,
+							     (void **)&s->lists[i]));
+		CHECK("initial Close", ID3D12GraphicsCommandList_Close((ID3D12GraphicsCommandList *)s->lists[i]));
+	}
+	for (round = 0; round <= REUSE_ROUNDS; round++) {
+		PROCESS_MEMORY_COUNTERS_EX memory = { 0 };
+
+		for (batch = 0; batch < ARRAYSIZE(batch_sizes); batch++) {
+			UINT n = batch_sizes[batch];
+			LARGE_INTEGER start, recorded, submitted, done;
+			UINT64 completed;
+
+			// Poison all inactive slots and both guards around every result.
+			memset(s->mapped, 0xa5, 3 * MAX_LISTS * sizeof(UINT));
+			QueryPerformanceCounter(&start);
+			for (i = 0; i < ARRAYSIZE(s->alloc); i++)
+				CHECK("allocator Reset", ID3D12CommandAllocator_Reset(s->alloc[i]));
+			for (i = 0; i < n; i++) {
+				ID3D12GraphicsCommandList *cl = (ID3D12GraphicsCommandList *)s->lists[i];
+
+				CHECK("list Reset", ID3D12GraphicsCommandList_Reset(cl, s->alloc[i / PER_ALLOC], NULL));
+				ID3D12GraphicsCommandList_CopyBufferRegion(cl, s->dst, (3 * i + 1) * sizeof(UINT),
+									  s->src, (total + i) * sizeof(UINT), sizeof(UINT));
+				CHECK("Close", ID3D12GraphicsCommandList_Close(cl));
+			}
+			QueryPerformanceCounter(&recorded);
+			ID3D12CommandQueue_ExecuteCommandLists(c->queue, n, s->lists);
+			QueryPerformanceCounter(&submitted);
+			s->in_flight = TRUE;
+			CHECK("Signal", ID3D12CommandQueue_Signal(c->queue, c->fence, ++c->fence_value));
+			if (util_wait(c->fence, c->fence_value, c->event))
+				return 1;
+			QueryPerformanceCounter(&done);
+			completed = ID3D12Fence_GetCompletedValue(c->fence);
+			if (completed == ~(UINT64)0 || completed < c->fence_value) {
+				printf("listreuse: incomplete fence or removed device\n");
+				return 1;
+			}
+			s->in_flight = FALSE;
+			CHECK("device status", ID3D12Device_GetDeviceRemovedReason(c->dev));
+			for (i = 0; i < 3 * MAX_LISTS; i++) {
+				UINT want = i / 3 < n && i % 3 == 1 ? values[total + i / 3] : 0xa5a5a5a5u;
+
+				if (s->mapped[i] != want) {
+					printf("listreuse: round %u lists %u word %u got %08x expected %08x\n",
+					       round, n, i, s->mapped[i], want);
+					return 1;
+				}
+			}
+			total += n;
+			if (round)
+				printf("listreuse sample round=%u lists=%u record_ns=%llu submit_ns=%llu wait_ns=%llu\n",
+				       round, n, reuse_ns(start, recorded, hz), reuse_ns(recorded, submitted, hz),
+				       reuse_ns(submitted, done, hz));
+		}
+		memory.cb = sizeof(memory);
+		if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof(memory))) {
+			printf("listreuse: GetProcessMemoryInfo failed %lu\n", GetLastError());
+			return 1;
+		}
+		printf("listreuse memory round=%u private_bytes=%llu\n", round, (unsigned long long)memory.PrivateUsage);
+	}
+	printf("listreuse PASS batches=%u lists=%u\n", (UINT)((REUSE_ROUNDS + 1) * ARRAYSIZE(batch_sizes)), total);
+	return 0;
+}
+
+static int test_list_reuse(struct ctx *c)
+{
+	struct reuse_state s = { 0 };
+	int failed = reuse_batches(c, &s);
+	UINT i;
+
+	// After a signal failure or timeout the GPU may still own this batch.
+	if (s.in_flight)
+		return 1;
+	for (i = 0; i < MAX_LISTS; i++)
+		if (s.lists[i])
+			ID3D12CommandList_Release(s.lists[i]);
+	for (i = 0; i < ARRAYSIZE(s.alloc); i++)
+		if (s.alloc[i])
+			ID3D12CommandAllocator_Release(s.alloc[i]);
+	if (s.mapped)
+		ID3D12Resource_Unmap(s.dst, 0, NULL);
+	if (s.dst)
+		ID3D12Resource_Release(s.dst);
+	if (s.src)
+		ID3D12Resource_Release(s.src);
+	return failed;
+}
+
 static int run_named(struct ctx *c, const char *name)
 {
+	if (!strcmp(name, "listreuse"))
+		return test_list_reuse(c);
 	if (!strcmp(name, "indirect"))
 		return indirect_dispatch(c) + indirect_draw(c, FALSE) + indirect_draw(c, TRUE) + indirect_count(c) +
 		       indirect_roots(c);
@@ -525,7 +687,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; listreuse, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.
