@@ -20,6 +20,7 @@ int upload(struct ctx *c, const void *data, UINT bytes, ID3D12Resource **out);
 
 int test_queries(struct ctx *c);
 int test_immediate(struct ctx *c);
+int test_queue_overflow(struct ctx *c);
 int test_resolve(struct ctx *c);
 int test_queues(struct ctx *c);
 int test_copy_tiles(struct ctx *c);

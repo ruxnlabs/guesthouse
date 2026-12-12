@@ -97,7 +97,7 @@ int test_queries(struct ctx *c)
 	return values[0] == 0 || values[1] != 1 || values[2] == 0 || values[3] < values[2];
 }
 
-// Two values written by WriteBufferImmediate, read back.
+// Check repeated immediate writes on both sides of a command-list reset.
 int test_immediate(struct ctx *c)
 {
 	static const UINT expect[2] = { 0xCAFEF00Du, 0x12345678u };
@@ -106,25 +106,84 @@ int test_immediate(struct ctx *c)
 	ID3D12CommandAllocator *alloc;
 	ID3D12GraphicsCommandList *cl;
 	ID3D12GraphicsCommandList2 *cl2;
-	UINT words[2];
+	UINT words[64], round, i, wrong = 0;
+	UINT64 base;
 
 	if (util_buffer(c, &util_default_heap, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &buf) ||
 	    util_buffer(c, &util_readback_heap, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
 	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
 		return 1;
 	CHECK("ID3D12GraphicsCommandList2", ID3D12GraphicsCommandList_QueryInterface(cl, &IID_ID3D12GraphicsCommandList2, (void **)&cl2));
-	params[0].Dest = ID3D12Resource_GetGPUVirtualAddress(buf);
-	params[0].Value = expect[0];
-	params[1].Dest = params[0].Dest + 4;
-	params[1].Value = expect[1];
-	ID3D12GraphicsCommandList2_WriteBufferImmediate(cl2, 2, params, NULL);
+	base = ID3D12Resource_GetGPUVirtualAddress(buf);
+	for (round = 0; round < 2; round++) {
+		if (round) {
+			CHECK("immediate allocator reset", ID3D12CommandAllocator_Reset(alloc));
+			CHECK("immediate list reset", ID3D12GraphicsCommandList_Reset(cl, alloc, NULL));
+			// Buffers decay to COMMON between executions.
+			util_transition(cl, buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+		}
+		for (i = 0; i < ARRAYSIZE(words); i += 2) {
+			UINT tag = round * ARRAYSIZE(words) + i;
+
+			params[0].Dest = base + i * sizeof(UINT);
+			params[0].Value = expect[0] ^ tag;
+			params[1].Dest = params[0].Dest + sizeof(UINT);
+			params[1].Value = expect[1] ^ tag;
+			ID3D12GraphicsCommandList2_WriteBufferImmediate(cl2, 2, params, NULL);
+		}
+		util_transition(cl, buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		ID3D12GraphicsCommandList_CopyBufferRegion(cl, rb, 0, buf, 0, sizeof(words));
+		if (util_run(c, cl) || ID3D12Fence_GetCompletedValue(c->fence) != c->fence_value ||
+		    FAILED(ID3D12Device_GetDeviceRemovedReason(c->dev)) || read_words(rb, words, ARRAYSIZE(words)))
+			return 1;
+		if (!round)
+			printf("WriteBufferImmediate: %08x %08x\n", words[0], words[1]);
+		for (i = 0; i < ARRAYSIZE(words); i++)
+			wrong += words[i] != (expect[i & 1] ^ (round * ARRAYSIZE(words) + (i & ~1u)));
+	}
 	ID3D12GraphicsCommandList2_Release(cl2);
-	util_transition(cl, buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-	ID3D12GraphicsCommandList_CopyBufferRegion(cl, rb, 0, buf, 0, 8);
-	if (util_run(c, cl) || read_words(rb, words, 2))
-		return 1;
-	printf("WriteBufferImmediate: %08x %08x\n", words[0], words[1]);
-	return words[0] != expect[0] || words[1] != expect[1];
+	ID3D12GraphicsCommandList_Release(cl);
+	ID3D12CommandAllocator_Release(alloc);
+	ID3D12Resource_Release(rb);
+	ID3D12Resource_Release(buf);
+	printf("immediate reuse: %u wrong among 128 words, 64 writes, one reset\n", wrong);
+	return wrong != 0;
+}
+
+// The device already has one direct queue. Exercise queue 17, then create
+// a replacement after freeing a slot in the 16-entry async queue table.
+int test_queue_overflow(struct ctx *c)
+{
+	D3D12_COMMAND_QUEUE_DESC desc = { D3D12_COMMAND_LIST_TYPE_DIRECT, 0, 0, 0 };
+	ID3D12CommandQueue *queues[16] = { 0 }, *original = c->queue;
+	UINT i;
+	int failed = 1;
+
+	for (i = 0; i < ARRAYSIZE(queues); i++) {
+		if (FAILED(ID3D12Device_CreateCommandQueue(c->dev, &desc, &IID_ID3D12CommandQueue,
+							   (void **)&queues[i]))) {
+			printf("queueoverflow: could not create queue %u\n", i + 2);
+			goto out;
+		}
+	}
+	c->queue = queues[15];
+	if (test_immediate(c))
+		goto out;
+	ID3D12CommandQueue_Release(queues[0]);
+	queues[0] = NULL;
+	if (FAILED(ID3D12Device_CreateCommandQueue(c->dev, &desc, &IID_ID3D12CommandQueue, (void **)&queues[0])))
+		goto out;
+	c->queue = queues[0];
+	if (test_immediate(c))
+		goto out;
+	failed = 0;
+	printf("queueoverflow PASS queues=17 replacement=1 words=256\n");
+out:
+	c->queue = original;
+	for (i = 0; i < ARRAYSIZE(queues); i++)
+		if (queues[i])
+			ID3D12CommandQueue_Release(queues[i]);
+	return failed;
 }
 
 static int texture(struct ctx *c, UINT samples, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
