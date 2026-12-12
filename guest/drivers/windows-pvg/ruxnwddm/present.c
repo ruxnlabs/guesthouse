@@ -78,12 +78,12 @@ void ruxnwddm_blank(RUXNWDDM_ADAPTER *a)
 		RtlZeroMemory(s->va + (SIZE_T)y * s->pitch, (SIZE_T)s->width * RUXNWDDM_BYTES_PER_PIXEL);
 }
 
-// The bugcheck screen. The framebuffer is already mapped and shown, so
-// there is nothing to set up but to clear it.
+// The bugcheck screen. The framebuffer is already mapped; the device is
+// told to show it again, and it is cleared.
 NTSTATUS ruxnwddm_system_display_enable(RUXNWDDM_ADAPTER *a, UINT *width, UINT *height,
 					D3DDDIFORMAT *format)
 {
-	if (!a->scanout.va || (a->kosm_only && !ruxnwddm_show_boot_frame(a)))
+	if (!a->scanout.va || !ruxnwddm_show_boot_frame(a))
 		return STATUS_UNSUCCESSFUL;
 	*width = a->scanout.width;
 	*height = a->scanout.height;

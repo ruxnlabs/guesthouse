@@ -71,8 +71,8 @@ sign() {
 }
 
 objects=
-for file in driver driver_full adapter caps allocation standard_primary paging render flip scanout vidpn present interrupt escape ring ring_child ring_child_refusal pages record blt_present alloc_list klog \
-		pvg_client pvg_task pvg_object pvg_submit pvg_view pvg_bo pvg_mapper pvg_surface pvg_display pvg_kosm pvg_kosm_ctx pvg_kosm_wait pvg_kosm_pages pvg_kosm_surface pvg_kosm_display ring_wake ring_child_stats; do
+for file in driver driver_full adapter caps allocation standard_primary paging render flip scanout vidpn present interrupt escape pages record blt_present alloc_list klog \
+		pvg_client pvg_surface pvg_cursor pvg_kosm pvg_kosm_ctx pvg_kosm_wait pvg_kosm_pages pvg_kosm_surface pvg_kosm_display; do
 	# shellcheck disable=SC2086
 	clang $kernel -c "$src/$file.c" -o "$out/$file.o"
 	objects="$objects $out/$file.o"

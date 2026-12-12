@@ -148,7 +148,6 @@ static NTSTATUS add_device(PDEVICE_OBJECT pdo, PVOID *context)
 	a->source_visible = TRUE;
 	a->full = full_driver;
 	KeInitializeSpinLock(&a->mode_lock);
-	ruxnwddm_ring_init(a);
 	ruxnwddm_blt_init(a);
 	ruxnwddm_alloc_list_init(a);
 	if (a->full) {
@@ -169,13 +168,12 @@ static NTSTATUS remove_device(PVOID context)
 	RUXNWDDM_ADAPTER *a = context;
 
 	if (a) {
-		ruxnwddm_ring_free(a);
 		// The display's client goes with the adapter; every program's
 		// client went with its kernel device.
 		if (a->pvg && a->pvg->display_client)
 			pvg_client_close(a->pvg->display_client);
 		if (a->pvg) {
-			pvg_display_free(a->pvg);
+			pvg_cursor_free(a->pvg);
 			ExFreePoolWithTag(a->pvg, POOL_TAG);
 		}
 		ExFreePoolWithTag(a, POOL_TAG);
@@ -194,8 +192,9 @@ static NTSTATUS stop_device(PVOID context)
 	return ruxnwddm_stop(context);
 }
 
-// Called at bugcheck time to put the display in a known state. There is
-// nothing to put back: the early framebuffer is on and stays on.
+// Called at bugcheck time to put the display in a known state. Nothing is
+// done here: SystemDisplayEnable has the device show the firmware's
+// framebuffer again (present.c).
 static void reset_device(PVOID context)
 {
 	UNREFERENCED_PARAMETER(context);
@@ -298,7 +297,7 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	static const UCHAR dummy_desc[18] = {
 		0x00, 0x00, 0x00, 0x10, 0x00
 	};
-	BOOLEAN hdr = !a->kosm_only || kosm_hdr10_scanout(a);
+	BOOLEAN hdr = kosm_hdr10_scanout(a);
 	ULONG w = 1280, h = 800, hz = 60;
 	KIRQL irql;
 	ULONG i;
@@ -331,7 +330,7 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[21] = 34;		// 34 cm wide (~15.3" Retina class)
 	edid[22] = 19;		// 19 cm tall
 	edid[23] = 120;		// gamma 2.2
-	edid[24] = a->kosm_only ? 0x03 : 0x02;	// preferred timing native
+	edid[24] = 0x03;	// preferred timing native, continuous frequency
 	{
 		const ULONG rx = 696, ry = 328, gx = 271, gy = 707;
 		const ULONG bx = 154, by = 61, wx = 320, wy = 337;
@@ -355,10 +354,8 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	// 16-bit pixel-clock field in an EDID detailed timing descriptor.
 	write_dtd(edid + 54, 1280, 800, 60);
 	RtlCopyMemory(edid + 72, range_desc, sizeof(range_desc));
-	if (a->kosm_only) {
-		edid[72 + 4] = 0x08; // EDID 1.4 maximum horizontal frequency offset
-		edid[72 + 9] = 255;  // 2550 MHz maximum pixel clock
-	}
+	edid[72 + 4] = 0x08; // EDID 1.4 maximum horizontal frequency offset
+	edid[72 + 9] = 255;  // 2550 MHz maximum pixel clock
 	RtlCopyMemory(edid + 90, name_desc, sizeof(name_desc));
 	RtlCopyMemory(edid + 108, dummy_desc, sizeof(dummy_desc));
 	edid[126] = hdr ? 1 : 0;
@@ -424,15 +421,15 @@ static NTSTATUS query_adapter_info(const HANDLE context, const DXGKARG_QUERYADAP
 	return status;
 }
 
-// Forward pointer shape and position changes to the PVG display device when
-// running as the full driver.
+// The pointer's shape and place are kept for the flip worker to send to the
+// display (pvg_cursor.c), when running as the full driver.
 static NTSTATUS set_pointer_position(const HANDLE context, const DXGKARG_SETPOINTERPOSITION *args)
 {
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
 
 	if (!a->full || !a->pvg)
 		return STATUS_NOT_SUPPORTED;
-	return pvg_display_set_pointer_position(a->pvg, args);
+	return pvg_cursor_set_position(a->pvg, args);
 }
 
 static NTSTATUS set_pointer_shape(const HANDLE context, const DXGKARG_SETPOINTERSHAPE *args)
@@ -441,7 +438,7 @@ static NTSTATUS set_pointer_shape(const HANDLE context, const DXGKARG_SETPOINTER
 
 	if (!a->full || !a->pvg)
 		return STATUS_NOT_SUPPORTED;
-	return pvg_display_set_pointer_shape(a->pvg, args);
+	return pvg_cursor_set_shape(a->pvg, args);
 }
 
 static NTSTATUS escape(const HANDLE context, const DXGKARG_ESCAPE *args)

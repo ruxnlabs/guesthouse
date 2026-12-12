@@ -36,7 +36,7 @@ static ULONG snapshot_modes(RUXNWDDM_ADAPTER *a, RUXNWDDM_MODE out[RUXNWDDM_MAX_
 		out[i] = a->modes[i];
 	// Keep the connected timing available while Windows constructs the
 	// replacement path. It can pin the old timing during enumeration.
-	if (a->kosm_only && a->mode_set && count && !a->adopt_preferred) {
+	if (a->mode_set && count && !a->adopt_preferred) {
 		for (i = 0; i < count; i++)
 			if (RtlCompareMemory(&out[i], &a->active_mode, sizeof(out[i])) == sizeof(out[i]))
 				break;
@@ -71,8 +71,8 @@ void ruxnwddm_modes_update(RUXNWDDM_ADAPTER *a, const RUXNWDDM_MODE *modes, ULON
 		  modes[0].width != a->active_mode.width ||
 		  modes[0].height != a->active_mode.height ||
 		  modes[0].refresh_hz != a->active_mode.refresh_hz;
-	if (changed || (a->kosm_only && preferred_changed)) {
-		InterlockedExchange(&a->adopt_preferred, changed && (!a->kosm_only || !a->mode_set));
+	if (changed || preferred_changed) {
+		InterlockedExchange(&a->adopt_preferred, changed && !a->mode_set);
 		InterlockedExchange(&a->modes_dirty, 1);
 	}
 	KeReleaseSpinLock(&a->mode_lock, irql);
@@ -140,7 +140,7 @@ static NTSTATUS pinned_source_size(const RUXNWDDM_ADAPTER *a, const DXGK_VIDPN_I
 			*has = TRUE;
 			*width = pinned->Format.Graphics.PrimSurfSize.cx;
 			*height = pinned->Format.Graphics.PrimSurfSize.cy;
-			if (a->kosm_only && pinned->Format.Graphics.PixelFormat == D3DDDIFMT_A16B16G16R16F &&
+			if (pinned->Format.Graphics.PixelFormat == D3DDDIFMT_A16B16G16R16F &&
 			    !kosm_fp16_mode(a, *width, *height))
 				status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
 		} else {
@@ -239,10 +239,10 @@ static NTSTATUS add_source_mode(const RUXNWDDM_ADAPTER *a,
 	if (NT_SUCCESS(status) && a->full)
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A8B8G8R8,
 					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
-	if (NT_SUCCESS(status) && a->full && (!a->kosm_only || kosm_hdr10_scanout(a)))
+	if (NT_SUCCESS(status) && a->full && kosm_hdr10_scanout(a))
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A2B10G10R10,
 					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
-	if (NT_SUCCESS(status) && a->full && (!a->kosm_only || kosm_fp16_mode(a, width, height)))
+	if (NT_SUCCESS(status) && a->full && kosm_fp16_mode(a, width, height))
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A16B16G16R16F,
 					     8, D3DKMDT_CB_SCRGB);
 	return status;
@@ -261,7 +261,7 @@ static NTSTATUS add_target_mode(RUXNWDDM_ADAPTER *a, const DXGK_VIDPNTARGETMODES
 	fill_signal(a, &mode->VideoSignalInfo, m);
 	mode->Preference = preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
 	if (a->full)
-		mode->WireFormatAndPreference.Rgb = a->kosm_only ? (kosm_hdr10_scanout(a) ? 0x06 : 0x02) : (0x02 | 0x04 | 0x20);	// 8, 10, 16 bpc RGB
+		mode->WireFormatAndPreference.Rgb = kosm_hdr10_scanout(a) ? 0x06 : 0x02;	// 8 bpc RGB, and 10 with HDR10
 	status = set_if->pfnAddMode(set, mode);
 	if (!NT_SUCCESS(status)) {
 		set_if->pfnReleaseModeInfo(set, mode);
@@ -439,7 +439,7 @@ static NTSTATUS cofunc_target(RUXNWDDM_ADAPTER *a, const DXGKARG_ENUMVIDPNCOFUNC
 	ULONG count, limit, i;
 	NTSTATUS status;
 
-	if (a->kosm_only && InterlockedExchange(&a->flip.monitor_pending, 0))
+	if (InterlockedExchange(&a->flip.monitor_pending, 0))
 		update_monitor_modes(a);
 	if (pivot_is_target(args, target))
 		return STATUS_SUCCESS;
@@ -617,12 +617,12 @@ NTSTATUS ruxnwddm_commit_vidpn(RUXNWDDM_ADAPTER *a, const DXGKARG_COMMITVIDPN *a
 		chosen.refresh_hz = RUXNWDDM_REFRESH_HZ;
 
 	KeAcquireSpinLock(&a->mode_lock, &irql);
-	requested_change = a->kosm_only && a->mode_count &&
+	requested_change = a->mode_count &&
 		RtlCompareMemory(&chosen, a->modes, sizeof(chosen)) == sizeof(chosen) &&
 		(!a->mode_set || RtlCompareMemory(&chosen, &a->active_mode, sizeof(chosen)) != sizeof(chosen));
 	a->active_mode = chosen;
 	a->mode_set = TRUE;
-	if (!a->kosm_only || RtlCompareMemory(&chosen, a->modes, sizeof(chosen)) == sizeof(chosen))
+	if (RtlCompareMemory(&chosen, a->modes, sizeof(chosen)) == sizeof(chosen))
 		InterlockedExchange(&a->adopt_preferred, 0);
 	KeReleaseSpinLock(&a->mode_lock, irql);
 	if (requested_change)
@@ -663,7 +663,7 @@ NTSTATUS ruxnwddm_recommend_monitor_modes(RUXNWDDM_ADAPTER *a,
 		mode->Origin = D3DKMDT_MCO_DRIVER;
 		mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
 		mode->ColorBasis = D3DKMDT_CB_SRGB;
-		if (a->full && (!a->kosm_only || kosm_hdr10_scanout(a))) {
+		if (a->full && kosm_hdr10_scanout(a)) {
 			mode->ColorCoeffDynamicRanges.FirstChannel = 10;
 			mode->ColorCoeffDynamicRanges.SecondChannel = 10;
 			mode->ColorCoeffDynamicRanges.ThirdChannel = 10;
@@ -672,7 +672,7 @@ NTSTATUS ruxnwddm_recommend_monitor_modes(RUXNWDDM_ADAPTER *a,
 			mode->ColorCoeffDynamicRanges.FirstChannel = 8;
 			mode->ColorCoeffDynamicRanges.SecondChannel = 8;
 			mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
-			mode->ColorCoeffDynamicRanges.FourthChannel = a->kosm_only ? 0 : 8;
+			mode->ColorCoeffDynamicRanges.FourthChannel = 0;
 		}
 		status = set_if->pfnAddMode(args->hMonitorSourceModeSet, mode);
 		if (!NT_SUCCESS(status)) {
