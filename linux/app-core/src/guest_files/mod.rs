@@ -25,7 +25,8 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// What the helper in `guest/windows/files.ps1` calls itself. They change together.
+/// What the files helper of Guesthouse's program in the guest calls itself
+/// (`guest/windows/app/src/viewer/windows/files.rs`). They change together.
 const VERSION: &str = "files 1";
 const CONNECT: Duration = Duration::from_secs(3);
 /// How long the guest may take over a part of a file.

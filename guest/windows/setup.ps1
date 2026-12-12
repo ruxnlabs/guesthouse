@@ -35,7 +35,7 @@ if (Test-Path -LiteralPath $toolsSetup) {
 }
 if (-not $setUp) {
     $files = @{}
-    foreach ($name in 'guesthouse-guest.exe', 'agent.ps1', 'session.ps1', 'helper-link.ps1', 'helper-proof.cs', 'console.ps1',
+    foreach ($name in 'guesthouse-guest.exe', 'agent.ps1', 'session.ps1', 'helper-link.ps1', 'console.ps1',
         'handover.ps1', 'uninstall.ps1') {
         $files[$name] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))
     }

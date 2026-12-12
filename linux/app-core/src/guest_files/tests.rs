@@ -220,10 +220,10 @@ fn a_file_that_ends_early_is_an_error() {
 /// The helper says which version it is, and the app starts its own when it's another.
 #[test]
 fn the_helper_in_the_repo_is_the_version_the_app_expects() {
-    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/windows/files.ps1");
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/windows/app/src/viewer/windows/files.rs");
     let helper = fs::read_to_string(helper).unwrap();
-    assert!(helper.contains(&format!("const string Version = \"{VERSION}\";")));
-    let port = format!("const int Port = {};", crate::network::GUEST_FILES_PORT);
+    assert!(helper.contains(&format!("const VERSION: &str = \"{VERSION}\";")));
+    let port = format!("const PORT: u16 = {};", crate::network::GUEST_FILES_PORT);
     assert!(helper.contains(&port));
 }
 

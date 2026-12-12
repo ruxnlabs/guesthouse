@@ -237,11 +237,10 @@ fn did(said: &Said) -> Vec<&str> {
 
 /// What a start sends, the first time, with stand-in bytes for the program. The agent's client of the
 /// service only notes what it is asked.
-const FIRST: [(&str, &str); 8] = [
+const FIRST: [(&str, &str); 7] = [
     ("guesthouse-guest.exe", "program 1"),
     ("agent.ps1", "agent 1"),
     ("helper-link.ps1", "link 1"),
-    ("helper-proof.cs", "proof 1"),
     ("session.ps1", "function Send-SessionRequest { Note \"asked $args\" }"),
     ("console.ps1", "at the console"),
     ("handover.ps1", "hand over"),

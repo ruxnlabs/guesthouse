@@ -1,7 +1,7 @@
 //! The display driver's monitor in this session: where it is on the desktop, and its mode, sized to
-//! the viewer's window. The same steps as `guest/windows/window-size.ps1` (remoteman's viewer): the
-//! monitor is the one whose ID is the driver's EDID (GHS0001), not its adapter's name, which
-//! remoteman's display shares; a size the driver doesn't list is added to its list through its
+//! the viewer's window. The same steps as the window size's helper of Guesthouse's program
+//! (`guest/windows/app`, remoteman's viewer): the monitor is the one whose ID is the driver's EDID
+//! (GHS0001), not its adapter's name, which remoteman's display shares; a size the driver doesn't list is added to its list through its
 //! control device (`SETMODES`, `vdd_control_ioctl.h`), and Windows switched to it once listed.
 
 use std::time::{Duration, Instant};

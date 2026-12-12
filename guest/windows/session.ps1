@@ -175,7 +175,9 @@ function Stop-ViewerHelper([string]$Name, [int]$GraceMilliseconds = 0, $Deadline
 # it, and with -Tell the answer has it, for a helper the host reaches itself. Nothing else carries it,
 # so no script, and no log of one, has it written in. Says 'started' once the helper this started
 # listens on its port, or why not; a helper that doesn't listen in time, or whose start's answer
-# didn't come, is ended, so none runs with a key no one kept.
+# didn't come, is ended, so none runs with a key no one kept. The helper is Guesthouse's program, which
+# the session's helper runs where it is asked for the script of the helper's name in this folder,
+# though no such file is there (helper-start.ps1).
 function Start-ViewerHelper([string]$Name, [int]$Port, $Deadline = (New-HelperDeadline 0), [switch]$Sta, [switch]$Tell) {
     # What is kept back from the deadline: for the service's answer to come first, and to end a start
     # that came too late.

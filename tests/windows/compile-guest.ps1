@@ -1,16 +1,10 @@
 # Compiles the C# that the guest's scripts compile, the way the guest does: Windows PowerShell 5.1's
 # Add-Type, which runs the .NET Framework's own C# 5 compiler. Each piece compiles in a PowerShell of its
 # own, as in the guest, where no two of them share one. Nothing is run.
-#   app-windows-*.cs    the parts of the app windows helper's source, which the host joins into one file
-#                       for the guest, with helper-proof.cs, which app-windows.ps1 puts after it. With
-#                       csc as a library at warning level 4, warnings as errors, and then joined, with
-#                       app-windows.ps1's own Add-Type line. csc's messages carry each file's lines;
-#                       Add-Type's carry the joined text's.
-#   Add-Type's sources  in the other scripts, found in each script's syntax tree, with what a script
-#                       puts after its own ($appended).
+#   Add-Type's sources  in the scripts, found in each script's syntax tree.
 #   api-check.ps1       by its own -SelfCheck, which compiles every probe and checks the struct sizes.
-# The agent's service and the helper in each session are no C#: they are guesthouse-guest.exe, which is
-# Rust (guest/windows/app), and guest-tools.ps1 only copies it.
+# The agent's service, the helper in each session and the viewer's helpers are no C#: they are
+# guesthouse-guest.exe, which is Rust (guest/windows/app), and guest-tools.ps1 only copies it.
 # CI runs it on Windows. With -ListOnly it says what it would compile and compiles nothing, which works
 # under pwsh on any system.
 param([switch]$ListOnly)
@@ -23,15 +17,6 @@ $scanned = @('guest\windows', 'shared\remote-view\guest')
 $inCi = $env:GITHUB_ACTIONS -eq 'true'
 $script:problems = 0
 
-# Scripts whose Add-Type source isn't written in them.
-# The app windows helper's source is in parts, in the order the host joins them, which the host's
-# SOURCE_PARTS lists and this reads from there so the order is written once.
-$appWindowsParts = @([regex]::Matches((Get-Content -Raw -LiteralPath (Join-Path $repo 'linux\app-core\src\app_windows\source.rs')), '"(app-windows-[a-z]+\.cs)"') | ForEach-Object { $_.Groups[1].Value })
-$appWindowsJoined = 'app-windows-*.cs'
-$readFromFile = @{ 'app-windows.ps1' = $appWindowsParts }
-# Scripts that put another file's C# after their own before Add-Type: the viewer's helpers, with how
-# each end of a connection shows the other it has the key.
-$appended = @{ 'app-windows.ps1' = @('helper-proof.cs'); 'files.ps1' = @('helper-proof.cs') }
 $selfChecked = @('api-check.ps1')
 
 function Say-Problem([string]$file, [int]$line, [string]$message) {
@@ -101,11 +86,7 @@ function Get-GuestSources {
             }
             $source = $null
             $offset = 0
-            if ($readFromFile.ContainsKey($file.Name)) {
-                $source = ''
-                foreach ($part in $readFromFile[$file.Name]) { $source += [IO.File]::ReadAllText((Join-Path $guest $part), [Text.Encoding]::UTF8) }
-                $name = if ($readFromFile[$file.Name].Count -gt 1) { "guest/windows/$appWindowsJoined" } else { "guest/windows/$($readFromFile[$file.Name][0])" }
-            } elseif ($bound.ContainsKey('TypeDefinition')) {
+            if ($bound.ContainsKey('TypeDefinition')) {
                 $argument = $bound['TypeDefinition'].Value
                 if ($argument -is [Management.Automation.Language.VariableExpressionAst]) {
                     $assigned = $ast.Find({
@@ -123,9 +104,6 @@ function Get-GuestSources {
                     $offset = $argument.Extent.StartLineNumber
                     if ($argument.StringConstantType -eq 'SingleQuoted' -or $argument.StringConstantType -eq 'DoubleQuoted') { $offset-- }
                 }
-            }
-            if ($null -ne $source -and $appended.ContainsKey($file.Name)) {
-                foreach ($more in $appended[$file.Name]) { $source += "`n" + [IO.File]::ReadAllText((Join-Path $guest $more), [Text.Encoding]::UTF8) }
             }
             if ($null -eq $source -or $null -eq $references) {
                 Say-Problem $script $line 'Add-Type compiles something this check cannot find in the script. Teach tests/windows/compile-guest.ps1 where it is.'
@@ -148,31 +126,6 @@ if ($ListOnly) {
 if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'This needs Windows PowerShell 5.1, powershell.exe, which is what the guest runs.' }
 $work = Join-Path ([IO.Path]::GetTempPath()) "guesthouse-compile-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
-
-# The app windows parts with csc, for messages with each part's own lines.
-$csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
-$appWindows = $sources | Where-Object { $_.Name -eq "guest/windows/$appWindowsJoined" }
-if (-not $appWindowsParts) {
-    Say-Problem 'linux/app-core/src/app_windows/source.rs' 0 'no part of the app windows helper was found in SOURCE_PARTS'
-} elseif (-not $appWindows) {
-    Say-Problem 'guest/windows/app-windows.ps1' 0 'its Add-Type of the app windows helper was not found'
-} else {
-    Start-Group "csc: guest/windows/$appWindowsJoined (C# 5, /warn:4 /warnaserror+)"
-    $arguments = @('/nologo', '/target:library', '/warn:4', '/warnaserror+', "/out:$(Join-Path $work 'app-windows.dll')")
-    $arguments += $appWindows.References | ForEach-Object { "/reference:$_" -replace '(?<!\.dll)$', '.dll' }
-    $arguments += $appWindowsParts | ForEach-Object { Join-Path $guest $_ }
-    $arguments += $appended['app-windows.ps1'] | ForEach-Object { Join-Path $guest $_ }
-    "$csc $($arguments -join ' ')"
-    $said = Invoke-Native $csc $arguments
-    $code = $LASTEXITCODE
-    $said
-    Stop-Group
-    foreach ($message in $said) {
-        if ($message -match '([\w-]+\.cs)\((\d+),\d+\): (error|warning) (.*)$') { Say-Problem "guest/windows/$($Matches[1])" ([int]$Matches[2]) "$($Matches[3]) $($Matches[4])" }
-    }
-    if ($code -ne 0 -and -not ($said -match '\(\d+,\d+\): (error|warning)')) { Say-Problem "guest/windows/$appWindowsJoined" 0 "csc stopped with exit code $code" }
-    if ($code -eq 0) { "ok   csc guest/windows/$appWindowsJoined" }
-}
 
 # Each source with Add-Type, in a PowerShell of its own.
 $child = Join-Path $work 'add-type.ps1'

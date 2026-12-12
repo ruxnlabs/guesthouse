@@ -27,15 +27,14 @@ const SCRIPT: &str = "guest-tools.ps1";
 /// What the script puts in Program Files, as the program folder and the install disc keep them:
 /// Guesthouse's own program, which is the agent, the service and the session's helper, with
 /// `agent.ps1`, which the service runs where the program won't, what the agent's scripts reach the
-/// sessions by, what the viewer's helpers and the agent show each other their key with, and what the
-/// helper runs in the session at the console. A build of the repo that hasn't built the program for
+/// sessions by, what the agent's asks of the viewer's helpers show them their key with, and what the
+/// helper runs in the session at the console. The viewer's helpers are the program's own. A build of the repo that hasn't built the program for
 /// Windows can't send them, which is logged, and the guest keeps the tools it has.
-pub(super) const FILES: [&str; 8] = [
+pub(super) const FILES: [&str; 7] = [
     "guesthouse-guest.exe",
     "agent.ps1",
     "session.ps1",
     "helper-link.ps1",
-    "helper-proof.cs",
     "console.ps1",
     "handover.ps1",
     "uninstall.ps1",

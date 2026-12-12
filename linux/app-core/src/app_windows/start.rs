@@ -5,7 +5,6 @@
 use super::client::{Client, Update};
 use super::forward::{forward_word, running_machine_has_forward};
 use super::link::{HelperStarter, LinkConfig, Status};
-use super::source::read_source;
 use super::switch::{is_on, off_text};
 use super::viewer_lock;
 use crate::agent::{HelperStart, read_token, start_helper, stop_helper};
@@ -21,16 +20,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The helper's file, start script and task share this name, as the other helpers' do. The task is
-/// found by the file's name, and the helper before it is ended by it.
+/// The helper's name in the guest, as the other helpers have theirs: its start, its stop and its key
+/// go by it.
 pub const HELPER: &str = "app-windows";
-/// The helper's C# source (`source`), which goes along with the script for the guest to compile. The
-/// start script finds it as `$source`, in Base64, as it finds the script as `$helper`.
-const SOURCE_VARIABLE: &str = "source";
-const SCRIPT_FILE: &str = "app-windows.ps1";
-const START_SCRIPT_FILE: &str = "app-windows-start.ps1";
-/// The helper compiles its calls to Windows before it listens, and the first start also opens the
-/// port in the firewall.
+/// What starts it in the guest, which is Guesthouse's program there.
+const START_SCRIPT_FILE: &str = "helper-start.ps1";
+/// The first start also opens the port in the firewall.
 const START_SECONDS: u64 = 30;
 /// How often a command that waits looks at the link.
 /// What the link says of a line it could not use, which a log shows and a command quotes.
@@ -99,21 +94,25 @@ impl AgentStarter {
             ));
         }
         let files = context.paths.guest_files();
-        if !files.join(SCRIPT_FILE).is_file() || !files.join(START_SCRIPT_FILE).is_file() {
+        if !files.join(START_SCRIPT_FILE).is_file() {
             return Err(
                 "This program folder has no app windows helper for the guest. Update Guesthouse.".into()
             );
         }
-        let source = read_source(&files).ok();
-        let more: Vec<(&str, &[u8])> = source.iter().map(|text| (SOURCE_VARIABLE, text.as_bytes())).collect();
-        let started = start_helper(context, machine, self.slot, HELPER, &more, START_SECONDS)
-            .map_err(|failure| failure.0)?;
+        let started =
+            start_helper(context, machine, self.slot, HELPER, START_SECONDS).map_err(|failure| failure.0)?;
         let said = match started {
             HelperStart::Started => return Ok(()),
             HelperStart::Nobody => {
                 self.may_pass.store(true, Ordering::Relaxed);
                 return Err(format!(
                     "Nobody is logged in to {name}, so there is no session for the app windows helper."
+                ));
+            }
+            HelperStart::ToolsBehind => {
+                return Err(format!(
+                    "Guesthouse Tools in {name} are too old for app windows, and could not be updated. \
+                     Restart {name} to try again, or install Guesthouse Tools in it."
                 ));
             }
             HelperStart::Failed(said) => said,

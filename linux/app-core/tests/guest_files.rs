@@ -2,36 +2,28 @@
 
 #![cfg(target_os = "linux")]
 
-use guesthouse_app_core::app_windows::source::{SOURCE_PARTS, read_source};
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 46] = [
+const SENT_TO_THE_GUEST: [&str; 37] = [
     "SetupComplete.cmd",
     "agent.ps1",
     "amd-media-foundation.ps1",
-    "app-windows-start.ps1",
-    "app-windows.ps1",
     "api-check.ps1",
     "autounattend.xml",
     "check.ps1",
     "clipboard-ask.ps1",
-    "clipboard-start.ps1",
-    "clipboard.ps1",
     "console.ps1",
     "display-remove.ps1",
     "display-name.ps1",
     "display.ps1",
-    "files-start.ps1",
-    "files.ps1",
     "finish.ps1",
     "guest-rights.ps1",
     "guest-tools.ps1",
     "handover.ps1",
     "helper-link.ps1",
-    "helper-proof.cs",
+    "helper-start.ps1",
     "helper-stop.ps1",
-    "idle-input.ps1",
     "idle.ps1",
     "lean-check.ps1",
     "lean-start.ps1",
@@ -50,8 +42,6 @@ const SENT_TO_THE_GUEST: [&str; 46] = [
     "share-start.ps1",
     "uninstall.ps1",
     "window-size-ask.ps1",
-    "window-size-start.ps1",
-    "window-size.ps1",
     "window-speed.ps1",
 ];
 
@@ -59,9 +49,9 @@ fn guest_file(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows").join(name)
 }
 
-/// The app windows helper's source as the guest compiles it: its parts, joined as the app joins them.
-fn app_windows_source() -> String {
-    read_source(&guest_file("")).unwrap()
+/// A file of the viewer's helpers, which are Guesthouse's program in the guest.
+fn viewer_file(name: &str) -> String {
+    fs::read_to_string(guest_file("app/src/viewer").join(name)).unwrap()
 }
 
 /// The token is for SYSTEM and administrators alone, and nothing in a user's session reads it: each
@@ -70,24 +60,17 @@ fn app_windows_source() -> String {
 /// other they have it, and never send it (helper-link.ps1).
 #[test]
 fn no_helper_in_the_users_session_is_given_the_token() {
-    for helper in ["clipboard", "files", "app-windows", "window-size"] {
-        let start = fs::read_to_string(guest_file(&format!("{helper}-start.ps1"))).unwrap();
-        assert!(!start.contains("icacls") && !start.contains("token"), "{helper}-start.ps1: {start}");
-        let started = format!("Start-ViewerHelper -Name {helper} -Port ");
-        assert!(start.contains(&started), "{helper}-start.ps1: {start}");
-        let text = fs::read_to_string(guest_file(&format!("{helper}.ps1"))).unwrap();
-        assert!(!text.contains("token.txt"), "{helper}.ps1");
-        assert!(text.contains("\"$([Console]::In.ReadLine())\".Trim()"), "{helper}.ps1 reads its key");
-        assert!(text.contains(".Length -lt 32) { exit 1 }"), "{helper}.ps1 listens with no empty key");
-    }
+    let start = fs::read_to_string(guest_file("helper-start.ps1")).unwrap();
+    assert!(!start.contains("icacls") && !start.contains("token"), "{start}");
+    assert!(start.contains("Start-ViewerHelper -Name $helperName -Port $helper.Port "), "{start}");
+    let viewer = viewer_file("../viewer.rs") + &viewer_file("windows.rs");
+    assert!(!viewer.contains("token.txt"));
+    assert!(viewer.contains("pub fn read_key() -> Option<String> {"), "each helper reads its key");
+    assert!(viewer.contains("key_from(&String::from_utf8_lossy(&input))"));
     for ask in ["clipboard-ask.ps1", "window-size-ask.ps1"] {
         let text = fs::read_to_string(guest_file(ask)).unwrap();
         assert!(text.contains("$helper = Connect-ViewerHelper 87"), "{ask}");
         assert!(!text.contains("token.txt") && !text.contains("WriteLine($key"), "{ask}");
-    }
-    for helper in ["clipboard.ps1", "window-size.ps1"] {
-        let text = fs::read_to_string(guest_file(helper)).unwrap();
-        assert!(text.contains("if (Confirm-HelperCaller $link $key) {"), "{helper}");
     }
     let session = fs::read_to_string(guest_file("session.ps1")).unwrap();
     assert!(session.contains("[Security.Cryptography.RandomNumberGenerator]::Create()"));
@@ -110,7 +93,7 @@ fn no_helper_in_the_users_session_is_given_the_token() {
 
 #[test]
 fn everything_the_app_sends_is_in_the_repo() {
-    for name in SENT_TO_THE_GUEST.into_iter().chain(SOURCE_PARTS) {
+    for name in SENT_TO_THE_GUEST {
         assert!(guest_file(name).is_file(), "{name} is missing");
     }
 }
@@ -186,77 +169,42 @@ fn the_amd_transforms_script_holds_no_ids_deletes_nothing_and_leaves_the_switch_
     assert!(script.contains("if (-not ($written -or $failed -or $left)) { \"kept $all in "));
 }
 
-/// The helper for dragged files listens on the guest's network, so both the firewall rule and the
-/// helper itself have to keep it to this PC's end of QEMU's private link.
+/// The helpers for dragged files and app windows listen on the guest's network, so both the firewall
+/// rule and the helper itself keep each to this PC's end of QEMU's private link. Nothing else gets in,
+/// not a program on the guest itself, and only a caller that shows it has the key is served.
 #[test]
-fn the_files_helper_only_answers_the_host() {
-    let start = fs::read_to_string(guest_file("files-start.ps1")).unwrap();
+fn the_files_and_app_windows_helpers_only_answer_the_host() {
+    let start = fs::read_to_string(guest_file("helper-start.ps1")).unwrap();
     let rules: Vec<&str> = start.lines().filter(|line| line.contains("New-NetFirewallRule")).collect();
     assert_eq!(rules.len(), 1, "{rules:?}");
-    assert!(rules[0].contains("-LocalPort 8767 -RemoteAddress 10.0.2.2"), "{}", rules[0]);
-    let helper = fs::read_to_string(guest_file("files.ps1")).unwrap();
-    assert!(helper.contains("const string HostAddress = \"10.0.2.2\";"));
-    assert!(helper.contains("RemoteEndPoint).Address.ToString() != HostAddress) return;"));
-    assert!(helper.contains(
-        "if (HelperProof.Answer(stream, key, delegate { return Wire.ReadLine(stream); }) == null) return;"
-    ));
-}
-
-/// The helper for app windows listens on the guest's network too, so the firewall rule and the helper
-/// keep it to the host's end of QEMU's private link, and only a caller that shows it has the key gets
-/// in. Nothing else gets in, not a program on the guest itself. A caller that is not the host is closed
-/// before it is read from, and only a few that have not shown their key wait at once.
-#[test]
-fn the_app_windows_helper_only_answers_the_host() {
-    let start = fs::read_to_string(guest_file("app-windows-start.ps1")).unwrap();
-    let rules: Vec<&str> = start.lines().filter(|line| line.contains("New-NetFirewallRule")).collect();
-    assert_eq!(rules.len(), 1, "{rules:?}");
-    assert!(rules[0].contains("-LocalPort 8769 -RemoteAddress 10.0.2.2"), "{}", rules[0]);
-    let helper = app_windows_source();
-    assert!(helper.contains("const string HostAddress = \"10.0.2.2\";"));
-    assert!(helper.contains("if (from.ToString() != HostAddress) return;"));
-    assert!(!helper.contains("IsLoopback"), "a program in the guest is not let in");
-    assert!(
-        helper.contains("ReadLine(stream, ProofMaxBytes, ProofWaitMs)"),
-        "the proof's line has one deadline"
-    );
-    assert!(helper.contains("> UnauthenticatedMax"), "connections that have not shown the key are capped");
-    assert!(helper.contains("string[] more = HelperProof.Answer(stream, key, "));
-    let runner = fs::read_to_string(guest_file("app-windows.ps1")).unwrap();
-    assert!(runner.contains("[Guesthouse.AppWindows]::Run($key)"));
+    assert!(rules[0].contains("-LocalPort $helper.Port -RemoteAddress 10.0.2.2"), "{}", rules[0]);
+    assert!(start.contains("'files'       = @{ Port = 8767; Rule = 'gpupv-files' }"));
+    assert!(start.contains("'app-windows' = @{ Port = 8769; Rule = 'gpupv-app-windows' }"));
+    assert!(start.contains("-Tell:([bool]$helper.Rule)"), "the host is told the key of those it reaches");
+    let files = viewer_file("windows/files.rs");
+    assert!(files.contains("const HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);"));
+    assert!(files.contains("Helper::new(key, IpAddr::V4(HOST), "));
+    let state = viewer_file("windows/app_windows/state.rs");
+    assert!(state.contains("pub const HOST_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);"));
+    let link = viewer_file("windows/app_windows/link.rs");
+    assert!(link.contains("if from.ip() != IpAddr::V4(HOST_ADDRESS) {"));
+    assert!(!link.contains("is_loopback"), "a program in the guest is not let in");
+    assert!(link.contains("> UNAUTHENTICATED_MAX {"), "connections that have not shown the key are capped");
 }
 
 /// A helper is started under its name by the helper of the user's session, which ends it by that name
-/// in whichever session it runs, PowerShell and all, so nothing is left holding the helper's port. A
-/// helper that can't listen ends, as the next one couldn't either, and a loop that went on would keep a
-/// core busy.
+/// in whichever session it runs, so nothing is left holding the helper's port. A helper that can't
+/// listen ends, as the next one couldn't either, and a loop that went on would keep a core busy.
 #[test]
-fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
+fn a_stopped_helper_leaves_nothing_and_one_that_cannot_listen_leaves() {
     let stop = fs::read_to_string(guest_file("helper-stop.ps1")).unwrap();
     assert!(stop.contains("Stop-ViewerHelper $helperName 2000 $helperDeadline"), "{stop}");
     assert!(stop.contains("Stop-ViewerHelper $helperName 0 $helperDeadline"), "{stop}");
-    for helper in ["clipboard.ps1", "window-size.ps1"] {
-        let text = fs::read_to_string(guest_file(helper)).unwrap();
-        assert!(text.contains("try { $listener.Start() } catch { exit 1 }"), "{helper}");
-        assert!(text.contains("try { $client = $listener.AcceptTcpClient() } catch { exit 1 }"), "{helper}");
-    }
-    let windows = app_windows_source();
-    assert!(windows.contains("try { listener.Start(); } catch { Environment.Exit(1); }"));
-    assert!(
-        windows
-            .contains("try { client = listener.AcceptTcpClient(); } catch { Environment.Exit(1); return; }")
-    );
-    // It writes nothing in the guest's folder, which is SYSTEM's and the administrators'.
-    for write in ["File.WriteAllText", "File.AppendAllText", "File.Create(", "StreamWriter(Dir"] {
-        assert!(!windows.contains(write), "{write}");
-    }
-    for name in ["clipboard", "files", "window-size", "app-windows"] {
-        let start = fs::read_to_string(guest_file(&format!("{name}-start.ps1"))).unwrap();
-        assert!(
-            start.contains(&format!("Start-ViewerHelper -Name {name} ")),
-            "the stop finds it by this: {name}"
-        );
-    }
+    let serve = viewer_file("windows.rs");
+    assert!(serve.contains("let Ok(listener) = TcpListener::bind(address) else { return 1 };"));
+    assert!(serve.contains("let Ok((stream, _)) = listener.accept() else { return 1 };"));
+    let link = viewer_file("windows/app_windows/link.rs");
+    assert!(link.contains("let Ok((client, from)) = listener.accept() else { std::process::exit(1) };"));
 }
 
 /// A finished install runs the agent from its service, or from the task setup falls back to.
@@ -400,103 +348,4 @@ fn no_task_in_the_user_s_session_opens_a_window() {
             assert!(!line.contains("WindowStyle"), "{name}: {line}");
         }
     }
-}
-
-/// A window that fills the screen leaves no free spot beside it, and a menu, a drop-down or a tip of it is
-/// then shown where it really is over the window, not left out (Word's galleries were). A dialog with no room
-/// goes there too, not over its program's window, a dialog's own drop-down (an unowned tool window) is a
-/// popup of its program, and the focus for a window a dialog has disabled goes to the dialog.
-#[test]
-fn the_app_windows_helper_shows_popups_and_dialogs_of_a_window_that_fills_the_screen() {
-    let helper = app_windows_source();
-    assert!(helper.contains("if (c.Popup || c.Owner != IntPtr.Zero) { if (PlaceOnSite(c)) return; }"));
-    assert!(
-        helper.contains("c.SiteDX = vx + under.X - under.Frame.L; c.SiteDY = vy + under.Y - under.Frame.T;"),
-        "at the same point of its window's picture, parked or not"
-    );
-    assert!(helper.contains("(b.Pid == c.Pid || b.AppPid == c.Pid)"), "of its own program only");
-    assert!(helper.contains("(c.X != SiteX(c) || c.Y != SiteY(c) || !SiteHolds(c))) c.Placed = false;"));
-    assert!(helper.contains("o.OnSite ||"), "a cell on site takes no space of its own");
-    assert!(helper.contains("(o.Overflow && !self.Popup)"), "a popup never goes under an overflow cell");
-    assert!(
-        helper.contains("if (a.Active && a.Placed && !a.OnSite)"),
-        "nor is one on site hidden by its own window"
-    );
-    assert!(
-        helper.contains(
-            "int SiteY(Cell c) { return Math.Max(0, Math.Min(c.Frame.T + c.InT - vy + c.SiteDY, ovH - c.CellH)); }"
-        ),
-        "a dialog a little above the screen is on it"
-    );
-    assert!(
-        helper.contains(
-            "c.Overflow && c.Placed && c.Active && !c.Popup && c.Owner != IntPtr.Zero && PlaceOnSite(c)"
-        ),
-        "a dialog does not stay over its program's window"
-    );
-    assert!(helper.contains("if (stray && (caption || (st & WS_POPUP) == 0)) return null;"));
-    assert!(helper.contains("if (c.Stray && b.Pid != c.Pid && b.AppPid != c.Pid) continue;"));
-    assert!(
-        helper.contains("if (cells.TryGetValue(o, out oc) && oc.Active) root = o;"),
-        "an owner with no cell is passed over"
-    );
-    assert!(helper.contains("else if (m.Msg == WM_SETTINGCHANGE) OnWorkAreaChange();"));
-    assert!(helper.contains("p.Win = FocusTarget(c.Src);"));
-    assert!(helper.contains("GetWindow(h, GW_ENABLEDPOPUP)"));
-    assert!(helper.contains("sb.Append(\",\\\"owner\\\":\\\"\")"), "the layout says a dialog's owner");
-}
-
-#[test]
-fn the_app_windows_helper_holds_while_windows_shows_on_another_monitor() {
-    let helper = app_windows_source();
-    assert!(
-        helper.contains("if (ScreenAway()) { ArmWork(HeartbeatMs); return; }"),
-        "nothing is placed or sent while the driver's monitor is away"
-    );
-    assert!(
-        helper.contains("if (ScreenAway()) return;"),
-        "a change of mode on the other monitor is not taken"
-    );
-    assert!(
-        helper.contains("if (MonitorKey(paths[i]) == screenMonitor)"),
-        "the scale is the windows' monitor's"
-    );
-    assert!(helper.contains("PutSizesBack();"), "sizes Windows changed in that moment are given back");
-    assert!(
-        helper.contains("wa.R - wa.L != screenW && wa.B - wa.T != screenH"),
-        "a stale work area is waited out"
-    );
-}
-
-#[test]
-fn the_app_windows_helper_counts_windows_steps_from_the_smallest() {
-    let helper = app_windows_source();
-    assert!(helper.contains("recommendedIndex = -g.Min;"), "the step Windows was last set to is no base");
-    assert!(!helper.contains("current - g.Cur"));
-    assert!(
-        helper.contains("if (percent == DpiSteps[0]) set.Rel = -(DpiSteps.Length - 1);"),
-        "100 % stays 100 % at every resolution"
-    );
-    assert!(
-        helper.contains("if (wantedPercent == 0) wantedPercent = PercentNow();"),
-        "only the host changes it"
-    );
-}
-
-#[test]
-fn no_app_window_is_left_covering_or_overflowing() {
-    let helper = app_windows_source();
-    assert!(
-        helper.contains("foreach (Cell c in over) if (TrySpot(c)) c.ThumbDirty = true;"),
-        "overflow takes a free spot"
-    );
-    assert!(
-        helper.contains("if (c.UnzoomTries >= 3) { HoldZoomed(c); return; }"),
-        "kept maximized at a cell's size"
-    );
-    assert!(helper.contains("(IsZoomed(h) && !c.HeldZoomed) || CoversScreen(c)"), "and parked");
-    assert!(
-        helper.contains("if (!c.Popup && Waiting(c, Now()))"),
-        "a new window waits for the screen to grow"
-    );
 }

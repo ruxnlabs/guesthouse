@@ -106,8 +106,7 @@ mod tests {
     fn guest(scratch: &Scratch, answers: &[&str]) -> (Context, Machine, Arc<ScriptedAgent>) {
         let mut context = scratch_context(scratch);
         for (file, text) in [
-            ("clipboard.ps1", "the helper"),
-            ("clipboard-start.ps1", "start it"),
+            ("helper-start.ps1", "start it"),
             ("clipboard-ask.ps1", "ask it"),
             ("helper-stop.ps1", "stop it"),
         ] {
