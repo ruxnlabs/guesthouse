@@ -24,7 +24,7 @@ fn what_several_machines_share_is_said_in_this_order() {
         [
             "This PC's RAM cannot hold this machine beside the ones running.",
             "Only 18 GiB of video memory is left beside the machines running.",
-            "The V-Cache cores are taken by the machines running."
+            "The cores it is pinned to are taken by the machines running."
         ]
     );
     let uncapped = [MachineFacts { vcache_pin: true, ..gpu("") }];
@@ -82,11 +82,11 @@ fn a_start_is_judged_in_this_order() {
             SECOND_INSTANCE_REFUSAL,
             "This PC has 8 cores, so a machine can have that many at most.",
             "This PC can give a machine 79 GiB at most right now.",
-            "The V-Cache cores run 8 threads, too few for 9 cores.",
+            "The cores to pin to run 8 threads, too few for 9 cores.",
             ALREADY_RUNNING,
             "drive",
             "slot",
-            "The V-Cache cores are taken by the machines running.",
+            "The cores it is pinned to are taken by the machines running.",
             "network",
         ]
     );
@@ -100,7 +100,7 @@ fn a_start_is_judged_in_this_order() {
     assert!(
         !said.iter().any(|problem| ["card", NO_TOKEN, SECOND_INSTANCE_REFUSAL].contains(&problem.as_str()))
     );
-    assert!(!said.contains(&"This CPU has no V-Cache cores to pin to.".to_owned()));
+    assert!(!said.contains(&"This CPU has no set of cores to pin a machine to.".to_owned()));
 }
 
 #[test]
