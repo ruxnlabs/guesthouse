@@ -280,3 +280,38 @@ impl QemuStandIn {
         GuestEnd::new(&self.context, &self.machine, None, self.guest_port)
     }
 }
+
+/// A loopback port that nothing listens on, held for as long as this is kept: a connection to it is
+/// refused, and no listener made meanwhile, by this test or one beside it, is given the port. A port
+/// found by opening a listener and closing it is free again at once, and the next listener may get it.
+pub struct UnheardPort {
+    pub port: u16,
+    _socket: std::os::fd::OwnedFd,
+}
+
+impl UnheardPort {
+    pub fn take() -> Self {
+        use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        // Bound and never listening, and without SO_REUSEADDR, so that no other socket may share it.
+        let socket = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        bind(&socket, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = SocketAddrV4::try_from(getsockname(&socket).unwrap()).unwrap().port();
+        Self { port, _socket: socket }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnheardPort;
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    #[test]
+    fn an_unheard_port_refuses_a_connection_and_is_given_to_no_listener() {
+        let unheard = UnheardPort::take();
+        let address = (Ipv4Addr::LOCALHOST, unheard.port);
+        assert_eq!(TcpStream::connect(address).unwrap_err().kind(), ErrorKind::ConnectionRefused);
+        assert_eq!(TcpListener::bind(address).unwrap_err().kind(), ErrorKind::AddrInUse);
+    }
+}
