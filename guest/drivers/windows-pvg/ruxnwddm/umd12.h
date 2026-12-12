@@ -273,7 +273,11 @@ BOOL umd12_inner_work_lost(UMD12_DEVICE *dev);
 void umd12_lock(UMD12_DEVICE *dev);
 void umd12_unlock(UMD12_DEVICE *dev);
 HRESULT umd12_error(UMD12_DEVICE *dev, HRESULT hr, const char *what);
-D3D12_RESOURCE_STATES umd12_res_states(D3D12DDI_RESOURCE_STATES s);
+
+static inline D3D12_RESOURCE_STATES umd12_res_states(D3D12DDI_RESOURCE_STATES s)
+{
+	return (D3D12_RESOURCE_STATES)s;
+}
 
 // umd_dxbc.c
 void *umd_dxbc_build(const UINT *code, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig, BOOL pixel,

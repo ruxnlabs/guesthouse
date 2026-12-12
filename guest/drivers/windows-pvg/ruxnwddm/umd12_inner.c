@@ -213,8 +213,3 @@ HRESULT umd12_error(UMD12_DEVICE *dev, HRESULT hr, const char *what)
 	}
 	return hr;
 }
-
-D3D12_RESOURCE_STATES umd12_res_states(D3D12DDI_RESOURCE_STATES s)
-{
-	return (D3D12_RESOURCE_STATES)s;
-}
