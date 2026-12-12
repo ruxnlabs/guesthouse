@@ -60,6 +60,43 @@ static void tile_shape(UINT bytes, UINT *w, UINT *h)
 	}
 }
 
+// CopyTiles uses a linear 64 KiB footprint per tile in the buffer. Use
+// the same shape as GetMipPacking. Only single-plane colour formats with
+// known element sizes can use this path.
+BOOL umd12_tile_footprint(DXGI_FORMAT format, UINT w, UINT h,
+			  D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT *layout)
+{
+	UINT block, bytes = umd12_element_bytes(format, &block);
+	UINT tw, th;
+
+	switch (format) {
+	case DXGI_FORMAT_R8_UNORM:
+	case DXGI_FORMAT_R8G8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R32G32B32A32_FLOAT:
+		break;
+	default:
+		// BC1 through BC7. Both sides must end on block boundaries
+		// even when the last tile of the mip is only partly filled.
+		if (block != 4 || w % block || h % block)
+			return FALSE;
+	}
+	tile_shape(bytes, &tw, &th);
+	if (w < tw * block || h < th * block)
+		return FALSE; // Packed mip tail.
+	layout->Format = format;
+	layout->PhysicalWidth = tw * block;
+	layout->PhysicalHeight = th * block;
+	layout->PhysicalDepth = 1;
+	layout->Pitch = tw * bytes;
+	layout->SlicePitch = TILE_BYTES;
+	return TRUE;
+}
+
 // Mips smaller than a tile in either direction are packed together at the
 // end (3D textures are taken by their width and height only).
 static void APIENTRY get_mip_packing12(D3D12DDI_HDEVICE h, D3D12DDI_HRESOURCE hres,

@@ -190,6 +190,8 @@ HRESULT umd12_ret(const char *ddi, HRESULT hr);
 ULONG64 umd12_note_rootsig(const void *blob, SIZE_T bytes);
 // umd12_tiled.c: bytes per texel, or per block with *block its width.
 UINT umd12_element_bytes(DXGI_FORMAT f, UINT *block);
+BOOL umd12_tile_footprint(DXGI_FORMAT format, UINT w, UINT h,
+			  D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT *layout);
 
 // umd12_stats.c: per-frame counts (RUXNUMD_FRAME_STATS=1) and first-use
 // lines (RUXNUMD_LOG), both written to the RUXNUMD_LOG log.
