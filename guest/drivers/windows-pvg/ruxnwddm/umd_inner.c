@@ -157,6 +157,7 @@ HRESULT umd_inner_make(ID3D11Device1 **device1, ID3D11DeviceContext1 **context1)
 
 HRESULT umd_inner_create(UMD_DEVICE *dev)
 {
+	char visibility[16];
 	static const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
 	ID3D11Device *device = NULL;
 	ID3D11DeviceContext *context = NULL;
@@ -182,6 +183,8 @@ HRESULT umd_inner_create(UMD_DEVICE *dev)
 	}
 	InitializeCriticalSection(&dev->lock);
 	dev->lock_ready = TRUE;
+	dev->count_occlusion = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", visibility, sizeof(visibility)) == 4 &&
+			       !lstrcmpiA(visibility, "real");
 	return S_OK;
 }
 

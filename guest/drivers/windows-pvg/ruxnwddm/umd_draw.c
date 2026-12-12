@@ -4,7 +4,8 @@
 // flushes and queries, each the inner context's own call.
 //
 // Events follow the inner device. Timestamps measure CPU recording time
-// in performance counter ticks. Occlusion and statistics are stand-ins.
+// in performance counter ticks. Visibility goes to DXMT with
+// RUXNUMD_OCCLUSION=real and a dedicated Winemetal visibility region.
 
 #include "umd_inner.h"
 
@@ -228,13 +229,27 @@ static void APIENTRY create_query(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CRE
 	q->type = args->Query;
 	q->inner = NULL;
 	q->timestamp.QuadPart = 0;
-	if (q->type == D3D10DDI_QUERY_EVENT && dev->inner) {
+	q->resolved = FALSE;
+	if (dev->inner && (q->type == D3D10DDI_QUERY_EVENT ||
+	    (dev->count_occlusion && (q->type == D3D10DDI_QUERY_OCCLUSION ||
+				     q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE)))) {
 		D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
+		HRESULT hr;
 
+		if (q->type == D3D10DDI_QUERY_OCCLUSION)
+			desc.Query = D3D11_QUERY_OCCLUSION;
+		else if (q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE)
+			desc.Query = D3D11_QUERY_OCCLUSION_PREDICATE;
 		umd_lock(dev);
-		if (FAILED(ID3D11Device1_CreateQuery(dev->inner, &desc, &q->inner)))
-			q->inner = NULL;
+		hr = ID3D11Device1_CreateQuery(dev->inner, &desc, &q->inner);
 		umd_unlock(dev);
+		if (FAILED(hr)) {
+			q->inner = NULL;
+			// Only events have a synchronous equivalent on failure.
+			if (q->type != D3D10DDI_QUERY_EVENT)
+				umd_error(dev, hr, q->type == D3D10DDI_QUERY_OCCLUSION ?
+					  "CreateQuery occlusion" : "CreateQuery occlusion predicate");
+		}
 	}
 }
 
@@ -253,8 +268,15 @@ static void APIENTRY destroy_query(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 
 static void APIENTRY query_begin(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 {
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(hq);
+	UMD_DEVICE *dev = umd_device(h);
+	UMD_QUERY *q = hq.pDrvPrivate;
+
+	if (q && q->inner && q->type != D3D10DDI_QUERY_EVENT && dev->context_inner) {
+		umd_lock(dev);
+		q->resolved = FALSE;
+		ID3D11DeviceContext1_Begin(dev->context_inner, (ID3D11Asynchronous *)q->inner);
+		umd_unlock(dev);
+	}
 }
 
 static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
@@ -268,7 +290,7 @@ static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 		// Reading this query later, even repeatedly, must give the
 		// same sample until the next End.
 		QueryPerformanceCounter(&q->timestamp);
-	} else if (q->type == D3D10DDI_QUERY_EVENT && q->inner && dev->context_inner) {
+	} else if (q->inner && dev->context_inner) {
 		umd_lock(dev);
 		ID3D11DeviceContext1_End(dev->context_inner, (ID3D11Asynchronous *)q->inner);
 		umd_unlock(dev);
@@ -294,6 +316,35 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_QUERY *q = hq.pDrvPrivate;
 
+	if (q->inner && dev->context_inner && q->type != D3D10DDI_QUERY_EVENT) {
+		BOOL predicate = q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE;
+		UINT size = predicate ? sizeof(BOOL) : sizeof(UINT64);
+		UINT inner_flags = (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) ? D3D11_ASYNC_GETDATA_DONOTFLUSH : 0;
+		HRESULT hr = S_OK;
+
+		// A readiness-only poll may complete the query. Save the answer
+		// once, including zero, for later reads until the object is reused.
+		umd_lock(dev);
+		if (!q->resolved) {
+			hr = ID3D11DeviceContext1_GetData(dev->context_inner, (ID3D11Asynchronous *)q->inner,
+							  &q->samples, size, inner_flags);
+			q->resolved = hr == S_OK;
+		}
+		if (q->resolved && data && bytes >= size) {
+			if (predicate)
+				*(BOOL *)data = q->visible;
+			else
+				*(UINT64 *)data = q->samples;
+		}
+		umd_unlock(dev);
+		if (hr == S_FALSE) {
+			if (dev->core && dev->core->pfnSetErrorCb)
+				dev->core->pfnSetErrorCb(dev->core_layer, DXGI_DDI_ERR_WASSTILLDRAWING);
+		} else if (FAILED(hr)) {
+			umd_error(dev, hr, "GetData visibility");
+		}
+		return;
+	}
 	if (q->type == D3D10DDI_QUERY_EVENT) {
 		if (q->inner && dev->context_inner) {
 			UINT inner_flags = (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH)

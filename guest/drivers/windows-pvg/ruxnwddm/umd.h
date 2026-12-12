@@ -66,6 +66,7 @@ typedef struct umd_device {
 	struct ID3D11DeviceContext1 *context_inner;
 	CRITICAL_SECTION lock;		// the inner context is used from one thread at a time
 	BOOL lock_ready;
+	BOOL count_occlusion;		// opt in to DXMT visibility results
 	D3DKMT_HANDLE paging_queue;	// for residency requests (umd_residency.c)
 	const void *paging_fence;
 	BOOL paging_queue_failed;

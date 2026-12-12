@@ -18,6 +18,7 @@
 //   d3d11tri copies           check full and boxed texture array copies
 //   d3d11tri nv12copy         check both planes of staging and GPU copies
 //   d3d11tri arch             check the process, driver and pixels on ARM64 Windows
+//   d3d11tri visibility       check reused queries against the triangle's pixel count
 //
 // With "quad" after the mode, the triangle's target is then sampled by a
 // second draw: a quad from a vertex buffer, with an input layout, a
@@ -84,12 +85,13 @@ static BOOL ours(const char *what, HMODULE m)
 
 static BOOL write_picture(const char *path, const UCHAR *pixels, UINT pitch, ULONG *lit, ULONG *clear)
 {
-	FILE *f = fopen(path, "wb");
+	FILE *f = path ? fopen(path, "wb") : NULL;
 	UINT x, y;
 
-	if (!f)
+	if (path && !f)
 		return FALSE;
-	fprintf(f, "P6\n%d %d\n255\n", W, H);
+	if (f)
+		fprintf(f, "P6\n%d %d\n255\n", W, H);
 	*lit = *clear = 0;
 	for (y = 0; y < H; y++) {
 		const UCHAR *row = pixels + (size_t)y * pitch;
@@ -101,10 +103,11 @@ static BOOL write_picture(const char *path, const UCHAR *pixels, UINT pitch, ULO
 				(*lit)++;
 			else
 				(*clear)++;
-			fwrite(rgb, 1, 3, f);
+			if (f)
+				fwrite(rgb, 1, 3, f);
 		}
 	}
-	return fclose(f) == 0;
+	return !f || fclose(f) == 0;
 }
 
 // ruxnwddm's adapter, through Windows' own DXGI.
@@ -803,6 +806,7 @@ int main(int argc, char **argv)
 	ULONG lit, clear_count;
 	WCHAR *slash;
 	BOOL system, quad, clearview, compute;
+	BOOL visibility = argc == 2 && !strcmp(argv[1], "visibility");
 	const char *out;
 
 	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads") || !strcmp(argv[1], "nv12") ||
@@ -830,12 +834,13 @@ int main(int argc, char **argv)
 	// DXMT draws that with its helper functions (wm_helpers.c).
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
-	if ((argc != 3 && !quad && !clearview && !compute) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system"))) {
-		printf("usage: d3d11tri arch | timestamps | uploads | nv12 | copies | nv12copy | dxmt|system [quad|clearview|compute] OUT.ppm\n");
+	if (!visibility && ((argc != 3 && !quad && !clearview && !compute) ||
+			    (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system")))) {
+		printf("usage: d3d11tri arch | visibility | timestamps | uploads | nv12 | copies | nv12copy | dxmt|system [quad|clearview|compute] OUT.ppm\n");
 		return 2;
 	}
-	out = argv[argc - 1];
-	system = !strcmp(argv[1], "system");
+	out = visibility ? NULL : argv[argc - 1];
+	system = visibility || !strcmp(argv[1], "system");
 	GetModuleFileNameW(NULL, folder, MAX_PATH);
 	slash = wcsrchr(folder, L'\\');
 	if (!slash)
@@ -844,7 +849,11 @@ int main(int argc, char **argv)
 
 	CHECK("D3D11CreateDevice", system ? system_device(&device, &level, &context) :
 					     dxmt_device(&device, &level, &context));
-	printf("d3d11tri: device at feature level 0x%x\n", level);
+	if (visibility) {
+		if (arch_driver(device))
+			return 1;
+	} else
+		printf("d3d11tri: device at feature level 0x%x\n", level);
 	if (compute)
 		return run_compute(device, context);
 
@@ -904,12 +913,31 @@ int main(int argc, char **argv)
 	ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging,
 					 (ID3D11Resource *)(quad ? quad_target : target));
 	CHECK("the map", ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped));
-	printf("d3d11tri: mapped, %u bytes a row\n", mapped.RowPitch);
-	if (!write_picture(out, mapped.pData, mapped.RowPitch, &lit, &clear_count)) {
-		printf("d3d11tri: writing %s failed\n", out);
+	if (!visibility)
+		printf("d3d11tri: mapped, %u bytes a row\n", mapped.RowPitch);
+	if (!mapped.pData || mapped.RowPitch < W * 4 ||
+	    !write_picture(out, mapped.pData, mapped.RowPitch, &lit, &clear_count)) {
+		ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
+		printf("d3d11tri: picture check failed for %s\n", out ? out : "visibility");
 		return 1;
 	}
 	ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
+	if (visibility) {
+		int failed = d3d11_visibility(device, context, (ID3D11Resource *)target, (ID3D11Resource *)staging,
+					       lit, clear_count);
+
+		ID3D11DeviceContext_ClearState(context);
+		ID3D11DepthStencilState_Release(depth);
+		ID3D11RasterizerState_Release(raster);
+		ID3D11PixelShader_Release(ps);
+		ID3D11VertexShader_Release(vs);
+		ID3D11RenderTargetView_Release(view);
+		ID3D11Texture2D_Release(staging);
+		ID3D11Texture2D_Release(target);
+		ID3D11DeviceContext_Release(context);
+		ID3D11Device_Release(device);
+		return failed;
+	}
 	printf("d3d11tri: %lu of %d pixels not the clear colour, %lu of it, written to %s\n", lit, W * H, clear_count,
 	       out);
 	if (!lit || !clear_count)
