@@ -7,8 +7,9 @@
 // (many samples, binary 1), so occlusion culling draws everything.
 // Pipeline and stream-output statistics are zeros. With
 // RUXNUMD_OCCLUSION=real occlusion queries go to the inner DXMT device,
-// which counts samples into visibility result buffers (parked: not right
-// yet). Timestamps use DXMT's counter heap when supported. Otherwise
+// which counts samples into dedicated visibility result buffers. Queries
+// spanning render passes can still return a conservative visible answer.
+// Timestamps use DXMT's counter heap when supported. Otherwise
 // WriteBufferImmediate writes the guest's performance counter values
 // collected when recording EndQuery.
 //
@@ -106,7 +107,7 @@ static UINT element_bytes(D3D12DDI_QUERY_TYPE type, UINT *region)
 
 // Occlusion queries answer "visible" (many samples, binary 1) by default,
 // the stand-in. RUXNUMD_OCCLUSION=real (or =raw) counts them through DXMT
-// instead: parked, it is not yet right (pkg126 and pkg127 runs).
+// instead. This requires Winemetal to isolate the visibility region.
 static BOOL count_occlusion(void)
 {
 	char value[16];

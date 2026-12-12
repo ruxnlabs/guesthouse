@@ -16,7 +16,7 @@
 //                the 32768 one visibility buffer holds: 4096
 // The counts are exact: no multisampling, rectangle edges on pixel edges.
 // They are checked under RUXNUMD_OCCLUSION=real (or =raw), the counting
-// path, parked; by default the driver answers every query visible, and the
+// path. By default the driver answers every query visible, and the
 // test checks that: every count non-zero, every binary answer 1.
 
 #include "d3d12more.h"
