@@ -17,11 +17,15 @@
 //!
 //! Made again here from what they hold:
 //! - `display.json`, `gpu-identity.json`: read as the app's own notes and written out again.
-//! - `snapshots/TAG.json`: a snapshot's name, and whether its disk was on NVMe, written out again.
-//!   Going back to a disk from before the move to NVMe puts it back on SATA, where it boots.
+//! - `snapshots/TAG.json`: a snapshot's name, and whether its disk was on NVMe or virtio and its card
+//!   on virtio, written out again. Going back puts the disk and card where that disk's Windows boots
+//!   and has a network.
 //! - `snapshots/TAG.state/`: the same notes and marks as above, as the snapshot kept them, so going
 //!   back says what that disk holds.
-//! - `nvme-trial`, `nvme-refused`, `intel-device-off`: marks, made again empty.
+//! - `nvme-trial`, `nvme-refused`, `virtio-disk-trial`, `virtio-disk-refused`, `virtio-net-trial`,
+//!   `virtio-net-refused`, `intel-device-off`: marks, made again empty. A refused mark says what the
+//!   guest could not do, and a trial mark that a first start on the new place has not finished, so
+//!   the next start here makes it a trial again.
 //! - `machine.json`: from the settings, as [`super::machine_from`] takes them.
 //! - `lean.json`: whether the machine is lean Windows, which only ever takes out apps on the app's
 //!   own list. `lean-result.json`: which of those it took out, with every name not on the list
@@ -66,7 +70,15 @@ pub(super) const MOST_SMALL_BYTES: u64 = 64 << 10;
 const TOKEN_HEX_DIGITS: usize = 32;
 const TOKENS: [&str; 2] = ["guest.token", "guest.token.next"];
 const PASSWORDS: [&str; 2] = ["windows-password", "seed/desk-password"];
-const MARKS: [&str; 3] = ["nvme-trial", "nvme-refused", "intel-device-off"];
+const MARKS: [&str; 7] = [
+    "nvme-trial",
+    "nvme-refused",
+    "virtio-disk-trial",
+    "virtio-disk-refused",
+    "virtio-net-trial",
+    "virtio-net-refused",
+    "intel-device-off",
+];
 const DISPLAY_NOTE: &str = "display.json";
 const LEAN_NOTES: [&str; 2] = [crate::lean::LEAN_FILE, crate::lean::RESULT_FILE];
 const IDENTITY_NOTE: &str = "gpu-identity.json";
@@ -224,10 +236,12 @@ pub(super) fn finish(folder: &Path, notes: &mut Vec<String>) -> Result<()> {
             let name: String =
                 said["name"].as_str().unwrap_or_default().chars().take(SNAPSHOT_NAME_LIMIT).collect();
             let name = if name.trim().is_empty() { "Snapshot".to_owned() } else { name };
-            let kept = match said["nvme"].as_bool() {
-                Some(nvme) => json!({ "name": name, "nvme": nvme }),
-                None => json!({ "name": name }),
-            };
+            let mut kept = json!({ "name": name });
+            for place in ["nvme", "virtio_disk", "virtio_net"] {
+                if let Some(on) = said[place].as_bool() {
+                    kept[place] = on.into();
+                }
+            }
             fs::write(&path, guesthouse_basics::json_text::compact(&kept))?;
         }
     }

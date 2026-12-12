@@ -141,6 +141,9 @@ fn machine_from(
         nvapi_wrapper_off: carried.nvapi_wrapper_off,
         stream_clocks_off: carried.stream_clocks_off,
         nvme: carried.nvme,
+        // Where a start moved a Windows machine's disk and card: its Windows boots from there.
+        virtio_disk: carried.kind == Kind::Windows && carried.virtio_disk,
+        virtio_net: carried.kind == Kind::Windows && carried.virtio_net,
         opencore,
         android_data,
         android_play: carried.android_play,
