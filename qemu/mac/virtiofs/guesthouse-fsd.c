@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -50,7 +51,7 @@ typedef struct {
     int writer; /* -1 borrows the pinned node FD, kept alive by opens. */
 } Handle;
 
-static bool writable;
+static bool writable, project, noflush;
 static char export_path[PATH_MAX];
 static Handle handles[MAX_HANDLES];
 static Node nodes[MAX_NODES];
@@ -121,7 +122,7 @@ static bool current_path(Node *n, char path[PATH_MAX])
     }
     size_t len = strlen(export_path);
     return !strncmp(path, export_path, len) && path[len] == '/' &&
-           !strstr(path + len, "/.") && !fcntl(nodes->fd, F_GETPATH, root) &&
+           (project || !strstr(path + len, "/.")) && !fcntl(nodes->fd, F_GETPATH, root) &&
            !strcmp(root, export_path);
 }
 
@@ -149,10 +150,17 @@ static Node *free_node(void)
     return NULL;
 }
 
+/* The project option exposes dot names, never relative traversal. */
+static bool visible(const char *name)
+{
+    return *name && (name[0] != '.' ||
+                     (project && strcmp(name, ".") && strcmp(name, "..")));
+}
+
 static int lookup(Node *parent, const char *name, Node **result)
 {
     struct stat st, opened;
-    if (!*name || name[0] == '.' || strchr(name, '/') || !inside(parent) ||
+    if (!visible(name) || strchr(name, '/') || !inside(parent) ||
         fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st)) {
         return -2;
     }
@@ -185,9 +193,16 @@ static bool attributes(Node *n, struct fuse_attr *a)
     if (fstat(n->fd, &st)) {
         return false;
     }
+    /* Project shares present the Mac owner's bits to the first Linux user.
+     * Keep the original synthetic permissions for ordinary shares. */
+    unsigned mode = project ? st.st_mode & 0700 : n->dir ? 0777 : 0666;
+    if (!writable) {
+        mode &= ~0222u;
+    }
     *a = (struct fuse_attr) {
         .ino = n->ino, .size = st.st_size, .blocks = st.st_blocks,
-        .mode = (n->dir ? S_IFDIR | 0555 : S_IFREG | 0444) | (writable ? 0222 : 0),
+        .mode = (n->dir ? S_IFDIR : S_IFREG) | mode,
+        .uid = project ? 1000 : 0, .gid = project ? 1000 : 0,
         .nlink = n->dir ? 2 : 1, .blksize = 4096,
         .atime = st.st_atimespec.tv_sec, .atimensec = st.st_atimespec.tv_nsec,
         .mtime = st.st_mtimespec.tv_sec, .mtimensec = st.st_mtimespec.tv_nsec,
@@ -237,7 +252,7 @@ static int snapshot(Node *n, uint64_t *fh)
         const char *name = d->d_name;
         struct stat st;
         bool dot = !strcmp(name, ".") || !strcmp(name, "..");
-        if (!dot && (name[0] == '.' || strlen(name) > 255 ||
+        if (!dot && (!visible(name) || strlen(name) > 255 ||
                      fstatat(n->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st))) {
             continue;
         }
@@ -387,6 +402,10 @@ static void bind_handle(Handle *f, Node *node, unsigned access, int fd,
                    .writer = fd == node->fd ? -1 : fd };
     out->fh = f->fh;
     out->open_flags = writable ? FOPEN_DIRECT_IO : 0;
+    /* Writes complete synchronously. Explicit fsync still reaches the host. */
+    if (noflush) {
+        out->open_flags |= FOPEN_NOFLUSH;
+    }
     node->opens++;
 }
 
@@ -422,8 +441,8 @@ static int open_file(Node *node, unsigned flags, struct fuse_open_out *out)
 
 static bool component(const char *name, size_t len)
 {
-    return len >= 2 && len <= 256 && name[0] != '.' && !memchr(name, '/', len) &&
-           memchr(name, 0, len) == name + len - 1;
+    return len >= 2 && len <= 256 && !memchr(name, '/', len) &&
+           memchr(name, 0, len) == name + len - 1 && visible(name);
 }
 
 static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
@@ -438,12 +457,14 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
     if (!component(name, len - prefix) || (!dir && (in->flags & 3) == 3)) {
         return -22;
     }
-    /* Keep new host entries private. Never create executable files. */
+    /* Git creates immutable objects with mode 0444, keeping the creating
+     * descriptor writable. Only owner bits are ever granted on the Mac. */
     unsigned mode = dir ? mkdir_in->mode : in->mode;
-    unsigned required = dir ? 0700 : 0600;
+    unsigned required = project ? (dir ? 0500 : 0400) : (dir ? 0700 : 0600);
     if ((mode & (07000 | required)) != required) {
         return -95;
     }
+    mode = project ? mode & 0700 : required;
     Node *child = free_node();
     Handle *f = dir ? NULL : free_handle();
     if (!child || (!dir && !f)) {
@@ -451,12 +472,12 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
     }
     int fd;
     if (dir) {
-        if (mkdirat(parent->fd, name, 0700)) {
+        if (mkdirat(parent->fd, name, mode)) {
             return file_error();
         }
         fd = openat(parent->fd, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     } else {
-        fd = openat(parent->fd, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        fd = openat(parent->fd, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode);
     }
     if (fd < 0) {
         return file_error();
@@ -558,6 +579,73 @@ static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
     return sizeof(out);
 }
 
+/* SETATTR carries either a truncate, a chmod or a timestamp update.
+ * Validate the complete request before changing any host state. */
+static int set_attributes(Node *node, const struct fuse_setattr_in *in)
+{
+    uint32_t mask = in->valid & ~FATTR_FH;
+    Handle *f = NULL;
+    if (in->valid & FATTR_FH) {
+        f = handle(node, in->fh);
+        if (node->dir ? !listing(node, in->fh) : !f) {
+            return -9;
+        }
+    }
+    if (mask & FATTR_SIZE) {
+        if (node->dir || (mask & ~(FATTR_SIZE | FATTR_LOCKOWNER | FATTR_KILL_SUIDGID))) {
+            return -95;
+        }
+        if (f && !f->access) {
+            return -9;
+        }
+        int fd = f ? handle_fd(node, f) : open_writer(node);
+        if (fd < 0) {
+            return fd;
+        }
+        int err = resize_file(node, fd, in->size);
+        if (!f) {
+            close(fd);
+        }
+        return err;
+    }
+    if (!project || node == nodes) {
+        return -95;
+    }
+    char path[PATH_MAX];
+    if (node->dir ? !inside(node) :
+        (!current_path(node, path) || !same_file(node, node->fd))) {
+        return -13;
+    }
+    if (mask == FATTR_MODE) {
+        /* Retain enough access to reopen the pinned entry. Never grant
+         * special, group or other bits, even for an existing host file. */
+        mode_t required = node->dir ? 0500 : 0400;
+        if ((in->mode & (07000 | required)) != required) {
+            return -95;
+        }
+        return fchmod(node->fd, in->mode & 0700) ? file_error() : 0;
+    }
+    if (!(mask & (FATTR_ATIME | FATTR_MTIME)) ||
+        (mask & ~(FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW))) {
+        return -95;
+    }
+    struct timespec times[2] = {
+        { .tv_sec = (int64_t)in->atime, .tv_nsec = in->atimensec },
+        { .tv_sec = (int64_t)in->mtime, .tv_nsec = in->mtimensec },
+    };
+    for (unsigned i = 0; i < 2; i++) {
+        bool set = mask & (i ? FATTR_MTIME : FATTR_ATIME);
+        bool now = mask & (i ? FATTR_MTIME_NOW : FATTR_ATIME_NOW);
+        if ((!set && now) || (set && !now && times[i].tv_nsec >= 1000000000)) {
+            return -22;
+        }
+        if (!set || now) {
+            times[i].tv_nsec = now ? UTIME_NOW : UTIME_OMIT;
+        }
+    }
+    return futimens(node->fd, times) ? file_error() : 0;
+}
+
 /* Linux wire errors. Darwin's ENOSYS and Linux's ENOSYS differ. */
 static int request(const struct fuse_in_header *h, const void *arg,
                    size_t len)
@@ -569,8 +657,9 @@ static int request(const struct fuse_in_header *h, const void *arg,
             return -22;
         }
         reset_nodes();
+        noflush = writable && in->minor >= 35;
         struct fuse_init_out init = {
-            .major = 7, .minor = 31, .max_readahead = in->max_readahead,
+            .major = 7, .minor = noflush ? 35 : 31, .max_readahead = in->max_readahead,
             .flags = in->flags & (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAX_PAGES |
                                   (writable ? FUSE_ATOMIC_O_TRUNC : 0)),
             .max_write = writable ? GHFS_MAX_WRITE : 8192,
@@ -734,25 +823,10 @@ static int request(const struct fuse_in_header *h, const void *arg,
         if (!writable) {
             return -30;
         }
-        if (len < sizeof(*in) || node->dir || !(in->valid & FATTR_SIZE) ||
-            (in->valid & ~(FATTR_SIZE | FATTR_FH | FATTR_LOCKOWNER | FATTR_KILL_SUIDGID))) {
-            return -95;
+        if (len < sizeof(*in)) {
+            return -22;
         }
-        Handle *f = NULL;
-        if (in->valid & FATTR_FH) {
-            f = handle(node, in->fh);
-            if (!f || !f->access) {
-                return -9;
-            }
-        }
-        int fd = f ? handle_fd(node, f) : open_writer(node);
-        if (fd < 0) {
-            return fd;
-        }
-        int err = resize_file(node, fd, in->size);
-        if (!f) {
-            close(fd);
-        }
+        int err = set_attributes(node, in);
         if (err) {
             return err;
         }
@@ -927,10 +1001,20 @@ static bool service_pipes(void)
 
 int main(int argc, char **argv)
 {
-    writable = argc == 3 && !strcmp(argv[1], "--sandbox-rw");
-    if (argc != 3 || (!writable && strcmp(argv[1], "--sandbox")) ||
-        argv[2][0] != '/' || !argv[2][1] || !service_pipes()) {
+    if (argc != 3 || argv[2][0] != '/' || !argv[2][1] || !service_pipes()) {
         return 1;
+    }
+    project = !strcmp(argv[1], "--sandbox-project") || !strcmp(argv[1], "--sandbox-project-rw");
+    writable = !strcmp(argv[1], "--sandbox-rw") || !strcmp(argv[1], "--sandbox-project-rw");
+    if (!project && !writable && strcmp(argv[1], "--sandbox")) {
+        return 1;
+    }
+    /* GUI launches can inherit a 256-FD soft limit. One live lookup pins
+     * one descriptor, even when the file is closed in the guest. */
+    struct rlimit limit;
+    if (!getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_cur < 4096) {
+        limit.rlim_cur = limit.rlim_max < 4096 ? limit.rlim_max : 4096;
+        setrlimit(RLIMIT_NOFILE, &limit);
     }
     signal(SIGPIPE, SIG_IGN);
     struct stat st;
@@ -938,7 +1022,7 @@ int main(int argc, char **argv)
     if (fd < 0 || fstat(fd, &st) || st.st_uid != getuid()) {
         return 1;
     }
-    if (!sandbox_export(fd, writable, export_path)) {
+    if (!sandbox_export(fd, writable, project, export_path)) {
         fprintf(stderr, "guesthouse-fsd: cannot sandbox the shared folder\n");
         return 1;
     }

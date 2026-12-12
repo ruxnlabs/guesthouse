@@ -107,7 +107,7 @@ cargo test -p guesthouse-host-mac
 ## Experimental VirtIO-FS for Linux
 
 Use a trusted Linux guest and a dedicated folder owned by your Mac account. The
-[optional QEMU build](../qemu/mac/README.md#experimental-virtio-fs) includes the
+[standard Mac QEMU build](../qemu/mac/README.md#experimental-virtio-fs) includes the
 file service. The guest needs kernel support for VirtIO-FS and the updated
 `guesthouse-share.service`. New Fedora, Ubuntu and Debian installs include the
 mount service. The guest sees the folder at `/mnt/Guesthouse`.
@@ -136,28 +136,46 @@ guesthouse-vm set NAME share-read-only on
 guesthouse-vm set NAME share-virtiofs on
 ```
 
-This starts with a read-only share. To allow **all users in the guest** to
-change and delete files, turn off **Read Only** after enabling VirtIO-FS.
-The equivalent command is `guesthouse-vm set NAME share-read-only off`.
-Do this only for a dedicated folder whose contents you can restore. There
-is no quota and guest changes affect the Mac immediately, even in a throwaway
-machine. Guest snapshots do not protect the folder.
-
-The permission is tied to the selected directory. Choosing a folder again or
-switching back to 9p turns **Read Only** back on. If the directory is replaced,
-check the sharing settings and grant write access again for the new directory.
-Use `guesthouse-vm show NAME` to check the effective setting. Shut down the
-machine before changing the folder, access or transport.
-
 After boot, `findmnt -M /mnt/Guesthouse` should show `guesthouse-fs`, `virtiofs`
 and `ro,nosuid,nodev` or `rw,nosuid,nodev`. The service exposes ordinary files
-and directories on the same volume owned by your Mac account. It skips dot
-names, symlinks, multiply linked files and special files. It supports creating,
-writing, truncating, syncing, renaming and deleting files and creating, moving
-and removing directories. New files are private to the Mac account (0600),
-as are new directories (0700). There is no guest ownership mapping. Changing
-permissions, timestamps or extended attributes is unsupported. Programs that
-need hidden temporary files or shared writable memory mappings may fail.
+and directories on the same volume owned by your Mac account. It skips
+symlinks, multiply linked files and special files.
+
+### Choosing access
+
+The share starts read-only with dotfiles hidden. Two separate choices under
+**Sharing** work while the machine is off.
+
+- **Read Only** off (`guesthouse-vm set NAME share-read-only off`) lets the
+  guest change and delete files. Writes affect the Mac immediately, even in a
+  throwaway machine. There is no quota. Guest snapshots do not protect the folder.
+- **Project Files** on (`guesthouse-vm set NAME share-project-files on`) exposes
+  **all dotfiles**, including `.git`, `.vscode`, editor temporary files and
+  `.env`. Remove secrets first. With write access the guest can change Git
+  configuration and hooks that may run code on the Mac. Use a separate working
+  copy that you trust and can restore.
+
+Both choices are tied to the selected directory. Choosing a folder again or
+switching back to 9p turns **Read Only** back on and **Project Files** off.
+Replacing the directory invalidates the grants for the new directory. Check
+the effective settings with `guesthouse-vm show NAME`.
+
+### Git and editors
+
+Ordinary shares expose files to all guest users. New Mac files are private
+(0600) and directories use 0700. Project Files presents the Mac owner's
+permissions to the first Linux user (UID and GID 1000). It does not change
+ownership on the Mac or isolate the files from guest administrators. Use
+`id -u` in Linux to check which account owns the project in the guest.
+
+With both Project Files and writes enabled, Git can create read-only objects
+and track the executable bit. Editors can save via hidden files and atomic
+rename. Linux can set access and modification times and change owner permissions
+below the share root. Creating entries and changing permissions only keeps
+owner bits, so `chmod 755` produces 0700 on the Mac. Files must remain readable
+by the owner and directories must remain readable and searchable. Special
+bits, changing ownership, links, extended attributes and shared writable
+memory mappings are unsupported.
 
 Before handling guest requests, `guesthouse-fsd` enters a
 [macOS sandbox](../qemu/mac/README.md#file-service-sandbox) for the chosen

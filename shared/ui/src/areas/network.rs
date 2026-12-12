@@ -158,6 +158,8 @@ pub struct SharingVm {
 pub struct VirtioFsVm {
     pub on: bool,
     pub can_toggle: bool,
+    /// Only offered for an existing Linux VirtIO-FS share.
+    pub project_files: Option<bool>,
 }
 
 /// The AI / MCP group (GTK `settings/mcp.rs`).
@@ -222,6 +224,7 @@ pub enum NetworkAction {
     ClearFolder,
     ToggleReadOnly,
     ToggleVirtioFs,
+    ToggleProjectFiles,
     ToggleMcp,
     RemoteView(RemoteViewAction),
 }

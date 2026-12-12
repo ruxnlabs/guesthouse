@@ -19,6 +19,7 @@ const DROP_KEYS: &[&str] = &[
     "shared_folder_read_only",
     "shared_folder_virtiofs",
     "shared_folder_virtiofs_write",
+    "shared_folder_virtiofs_project",
     "allow_remote_view",
     "remote_port",
     "start_with_pc",
@@ -183,6 +184,7 @@ mod tests {
                 "shared_folder": root.0.join("Shared"),
                 "shared_folder_read_only": true,
                 "shared_folder_virtiofs_write": {"path": root.0.join("Shared"), "device": 1, "inode": 2},
+                "shared_folder_virtiofs_project": {"path": root.0.join("Shared"), "device": 1, "inode": 2},
                 "allow_remote_view": true,
                 "remote_port": 5990,
                 "start_with_pc": true,
@@ -208,6 +210,7 @@ mod tests {
                 .unwrap();
         assert!(raw_copy["network"]["forwards"].is_null());
         assert!(raw_copy.get("shared_folder_virtiofs_write").is_none());
+        assert!(raw_copy.get("shared_folder_virtiofs_project").is_none());
         assert_ne!(raw_copy["network"]["mac"].as_str(), Some("52:54:00:11:22:33"));
 
         let temp_id = duplicate(&machines, "win", "Temp Copy", true).unwrap();

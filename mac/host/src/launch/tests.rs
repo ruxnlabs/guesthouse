@@ -567,26 +567,28 @@ fn linux_shared_folder_adds_fw_cfg_and_virtio_9p_device() {
 }
 
 #[test]
-fn virtiofs_replaces_9p_and_only_adds_writable_for_linux_writes() {
+fn virtiofs_project_files_do_not_change_the_mount_tag_or_write_access() {
     let mut vm = Launch { kind: LINUX.into(), ..launch() };
-    vm.shared_folder = Some(SharedFolder {
-        path: PathBuf::from("/Users/alex/Shared, Files"),
-        read_only: true,
-        way: ShareWay::VirtioFs,
-    });
-    let args = qemu_args(&vm);
-    assert!(args.contains(&format!("name={SHARE_FILE},string=guesthouse-fs")));
-    assert!(args.contains(&"guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files".to_string()));
-    assert!(!args.iter().any(|a| a.contains("virtio-9p") || a == "-fsdev"));
-    vm.shared_folder.as_mut().unwrap().read_only = false;
-    let args = qemu_args(&vm);
-    assert!(args.contains(&format!("name={SHARE_FILE},string=guesthouse-fs-rw")));
-    assert!(args.contains(&"guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files,writable=on".into()));
-    assert!(!args.iter().any(|a| a.contains("virtio-9p") || a == "-fsdev"));
-    vm.kind = WINDOWS.into();
-    assert!(!qemu_args(&vm).iter().any(|a| a.contains(VIRTIOFS_TAG)));
-    vm.shared_folder.as_mut().unwrap().read_only = true;
-    assert!(!qemu_args(&vm).iter().any(|a| a.contains(VIRTIOFS_TAG)));
+    for (read_only, project_files, tag, options) in [
+        (true, false, "guesthouse-fs", ""),
+        (false, false, "guesthouse-fs-rw", ",writable=on"),
+        (true, true, "guesthouse-fs", ",project=on"),
+        (false, true, "guesthouse-fs-rw", ",writable=on,project=on"),
+    ] {
+        vm.shared_folder = Some(SharedFolder {
+            path: PathBuf::from("/Users/alex/Shared, Files"),
+            read_only,
+            way: ShareWay::VirtioFs { project_files },
+        });
+        let args = qemu_args(&vm);
+        assert!(args.contains(&format!("name={SHARE_FILE},string={tag}")));
+        assert!(
+            args.contains(&format!("guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files{options}"))
+        );
+        assert!(!args.iter().any(|a| a.contains("virtio-9p") || a == "-fsdev"));
+        let windows = Launch { kind: WINDOWS.into(), ..vm.clone() };
+        assert!(!qemu_args(&windows).iter().any(|a| a.contains(VIRTIOFS_TAG)));
+    }
 }
 
 #[test]

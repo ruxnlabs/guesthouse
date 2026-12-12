@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include "fsd-sandbox.h"
 
 #define CHECK(expr) do { \
@@ -22,7 +23,8 @@
 
 int main(int argc, char **argv)
 {
-    bool writable = argc == 2 && !strcmp(argv[1], "--rw");
+    bool project = argc == 2 && !strcmp(argv[1], "--project-rw");
+    bool writable = project || (argc == 2 && !strcmp(argv[1], "--rw"));
     CHECK(argc == 1 || writable);
     /* Exercise parameter passing with profile syntax in the folder name. */
     const char *name = "Shared, \"Files\" (test)";
@@ -38,7 +40,7 @@ int main(int argc, char **argv)
 
     /* Call the same policy as the service, without any FUSE filtering. */
     char path[PATH_MAX];
-    CHECK(sandbox_export(root, writable, path));
+    CHECK(sandbox_export(root, writable, project, path));
     char byte;
     file = openat(root, "sample", O_RDONLY);
     CHECK(file >= 0 && read(file, &byte, 1) == 1 && byte == 'x');
@@ -56,7 +58,20 @@ int main(int argc, char **argv)
     if (writable) {
         file = openat(root, "sample", O_RDWR);
         CHECK(file >= 0 && pwrite(file, "y", 1, 0) == 1 && !ftruncate(file, 0));
-        DENIED(fchmod(file, 0700));
+        if (project) {
+            CHECK(!fchmod(file, 0700));
+            CHECK(!futimens(file, NULL));
+            DENIED(fsetxattr(file, "org.example.test", "x", 1, 0, 0));
+            DENIED(fchflags(file, UF_HIDDEN));
+            puts("project metadata changes succeeded");
+        } else {
+            DENIED(fchmod(file, 0700));
+            DENIED(futimens(file, NULL));
+        }
+        DENIED(fchmod(root, 0755));
+        DENIED(futimens(root, NULL));
+        DENIED(fchmodat(root, outside, 0700, 0));
+        DENIED(utimensat(root, outside, NULL, 0));
         CHECK(!fsync(file) && !close(file));
         CHECK(!mkdirat(root, "dir", 0700));
         file = openat(root, "dir/new", O_CREAT | O_EXCL | O_RDWR, 0600);

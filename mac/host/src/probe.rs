@@ -101,11 +101,12 @@ pub fn qemu_has_device(program: &Path, device: &str) -> bool {
     cached(program, device, || say(program, &["-device", "help"]).is_some_and(|text| text.contains(device)))
 }
 
-/// Older builds of the optional file device only support read-only shares.
-pub fn qemu_has_writable_virtiofs(program: &Path) -> bool {
-    cached(program, "guesthouse-fs-pci writable", || {
-        say(program, &["-device", "guesthouse-fs-pci,help"])
-            .is_some_and(|text| text.lines().any(|line| line.trim_start().starts_with("writable=")))
+/// Older file devices may lack either the writable or the project property.
+pub fn qemu_has_virtiofs_property(program: &Path, property: &str) -> bool {
+    cached(program, &format!("guesthouse-fs-pci {property}"), || {
+        say(program, &["-device", "guesthouse-fs-pci,help"]).is_some_and(|text| {
+            text.lines().any(|line| line.split_once('=').is_some_and(|(key, _)| key.trim() == property))
+        })
     })
 }
 

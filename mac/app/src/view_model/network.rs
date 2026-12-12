@@ -15,7 +15,7 @@ use guesthouse_ui::areas::network::{
     NetworkField, NetworkVm, RemoteAccessVm, ServiceVm, SharingVm, VirtioFsVm,
 };
 
-use crate::actions::network::{NetworkState, virtiofs_toggle_enabled};
+use crate::actions::network::{NetworkState, project_files, virtiofs_toggle_enabled};
 use crate::app::{App, MachineEntry};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
@@ -137,8 +137,11 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
         has_folder: m.shared_folder.is_some(),
         read_only: m.shared_folder_read_only,
         can_edit: off && !entry.is_installing(),
-        virtiofs: virtiofs_toggle_enabled(app, entry)
-            .map(|can_toggle| VirtioFsVm { on: m.shared_folder_virtiofs, can_toggle }),
+        virtiofs: virtiofs_toggle_enabled(app, entry).map(|can_toggle| VirtioFsVm {
+            on: m.shared_folder_virtiofs,
+            can_toggle,
+            project_files: project_files(entry),
+        }),
     });
 
     if m.kind == "windows" || m.kind == "linux" {

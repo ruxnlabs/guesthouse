@@ -38,13 +38,19 @@ impl Agent {
             {
                 return Err("VirtIO-FS needs a compatible QEMU and guesthouse-fsd beside it. Turn off VirtIO-FS to use 9p.".into());
             }
-            if !machine.shared_folder_read_only && !crate::probe::qemu_has_writable_virtiofs(qemu) {
+            if !machine.shared_folder_read_only && !crate::probe::qemu_has_virtiofs_property(qemu, "writable")
+            {
                 return Err("This QEMU cannot write through VirtIO-FS. Turn on Read Only or update QEMU and guesthouse-fsd.".into());
+            }
+            if machine.shared_folder_project_files
+                && !crate::probe::qemu_has_virtiofs_property(qemu, "project")
+            {
+                return Err("This QEMU lacks the VirtIO-FS project property. Turn off Project Files or update QEMU and guesthouse-fsd.".into());
             }
             launch.shared_folder = Some(SharedFolder {
                 path,
                 read_only: machine.shared_folder_read_only,
-                way: ShareWay::VirtioFs,
+                way: ShareWay::VirtioFs { project_files: machine.shared_folder_project_files },
             });
             return Ok(());
         }
@@ -214,7 +220,7 @@ mod tests {
         agent.resolve_shared_folder("lin", &lin, &fs_qemu, None, &mut launch).unwrap();
         assert!(matches!(
             launch.shared_folder,
-            Some(SharedFolder { read_only: true, way: ShareWay::VirtioFs, .. })
+            Some(SharedFolder { read_only: true, way: ShareWay::VirtioFs { project_files: false }, .. })
         ));
         store::set_share_read_only(&machines, &lin, false).unwrap();
         let lin = store::find(&machines, "lin").unwrap();
@@ -233,11 +239,35 @@ mod tests {
         agent.resolve_shared_folder("lin", &lin, &rw_qemu, None, &mut launch).unwrap();
         assert!(matches!(
             launch.shared_folder,
-            Some(SharedFolder { read_only: false, way: ShareWay::VirtioFs, .. })
+            Some(SharedFolder { read_only: false, way: ShareWay::VirtioFs { project_files: false }, .. })
         ));
+        let project_qemu = fake_script(
+            &scratch.0,
+            "qemu-project",
+            r#"
+            case "$2" in
+                help) echo 'name "guesthouse-fs-pci"' ;;
+                guesthouse-fs-pci,help) echo '  writable=<bool>
+  project=<bool> -  (default: false)' ;;
+            esac"#,
+        );
+        store::set_share_project_files(&machines, &lin, true).unwrap();
+        for read_only in [false, true] {
+            store::set_share_read_only(&machines, &lin, read_only).unwrap();
+            let lin = store::find(&machines, "lin").unwrap();
+            let mut launch = lin.launch.clone().unwrap();
+            let err = agent.resolve_shared_folder("lin", &lin, &rw_qemu, None, &mut launch).unwrap_err();
+            assert!(err.contains("Project Files"));
+            assert!(launch.shared_folder.is_none());
+            agent.resolve_shared_folder("lin", &lin, &project_qemu, None, &mut launch).unwrap();
+            let share = launch.shared_folder.unwrap();
+            assert_eq!(share.read_only, read_only);
+            assert_eq!(share.way, ShareWay::VirtioFs { project_files: true });
+        }
         store::set_shared_folder(&machines, "lin", None, false).unwrap();
         let cleared = store::find(&machines, "lin").unwrap();
         assert!(!cleared.shared_folder_virtiofs && cleared.shared_folder_read_only);
+        assert!(!cleared.shared_folder_project_files);
         assert!(store::set_share_virtiofs(&machines, "lin", true).is_err());
     }
 }

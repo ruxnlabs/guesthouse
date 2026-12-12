@@ -168,7 +168,7 @@ pub enum ShareWay {
     /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
     Virtio9p { mount_tag: String },
     /// Linux guest, with a separate file helper next to QEMU.
-    VirtioFs,
+    VirtioFs { project_files: bool },
 }
 
 /// Shared folder configuration attached to a VM launch.
@@ -340,7 +340,7 @@ impl Launch {
             if !share.path.is_dir() {
                 return Some(format!("the shared folder {} is not there", share.path.display()));
             }
-            if share.way == ShareWay::VirtioFs && self.kind != LINUX {
+            if matches!(share.way, ShareWay::VirtioFs { .. }) && self.kind != LINUX {
                 return Some("VirtIO-FS requires a Linux guest.".into());
             }
             if let ShareWay::WebDav { program, key, .. } = &share.way {
@@ -487,11 +487,13 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-fw_cfg", &format!("name={GRAPHICS_FILE},string={GRAPHICS_KOSM}")]);
         if let Some(SharedFolder { way: ShareWay::Virtio9p { mount_tag }, .. }) = &launch.shared_folder {
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={}", qemu_value(mount_tag))]);
-        } else if let Some(SharedFolder { way: ShareWay::VirtioFs, path, read_only }) = &launch.shared_folder
+        } else if let Some(SharedFolder { way: ShareWay::VirtioFs { project_files }, path, read_only }) =
+            &launch.shared_folder
         {
             let (mode, writable) = if *read_only { ("", "") } else { ("-rw", ",writable=on") };
+            let project = if *project_files { ",project=on" } else { "" };
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={VIRTIOFS_TAG}{mode}")]);
-            add(&["-device", &format!("guesthouse-fs-pci,id=share,path={}{writable}", value(path))]);
+            add(&["-device", &format!("guesthouse-fs-pci,id=share,path={}{writable}{project}", value(path))]);
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);

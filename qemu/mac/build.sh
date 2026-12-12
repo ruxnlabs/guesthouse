@@ -6,7 +6,7 @@
 # for a machine's sound, and the arm64 firmware. It writes them into a helpers folder laid out as mac/nightly.sh --helpers takes it:
 #
 #   qemu-system-aarch64   with the pvg-fwd device; goes to Contents/Helpers
-#   guesthouse-fsd        only with QEMU_VIRTIOFS=enabled (experimental, off by default)
+#   guesthouse-fsd        sandboxed Linux folder service (omit with QEMU_VIRTIOFS=disabled)
 #   Frameworks/           the libraries it links that macOS doesn't have, found through its rpaths
 #                         both in the app (../Frameworks) and in this folder (Frameworks)
 #   Resources/qemu/       the firmware (edk2-aarch64-code.fd and edk2-aarch64-vars.fd), where a
@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
         *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
-virtiofs=${QEMU_VIRTIOFS:-disabled}
+virtiofs=${QEMU_VIRTIOFS:-enabled}
 case "$virtiofs" in
     enabled|disabled) ;;
     *) echo "build.sh: unknown QEMU_VIRTIOFS=$virtiofs (want enabled|disabled)" >&2; exit 2 ;;

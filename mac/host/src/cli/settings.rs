@@ -73,6 +73,9 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Share read-only: {}", on_off(machine.shared_folder_read_only))?;
     if machine.kind == crate::launch::LINUX {
         writeln!(out, "Share VirtIO-FS: {}", on_off(machine.shared_folder_virtiofs))?;
+        if machine.shared_folder_virtiofs {
+            writeln!(out, "Share project files: {}", on_off(machine.shared_folder_project_files))?;
+        }
     }
     if let Some(rdp) = machine.remote_desktop {
         writeln!(out, "Remote Desktop:  {}", on_off(rdp))?;
@@ -162,6 +165,9 @@ pub fn set(
         }
         "share-virtiofs" => {
             store::set_share_virtiofs(machines, id, parse_bool(value, key)?).map_err(fail)?;
+        }
+        "share-project-files" => {
+            store::set_share_project_files(machines, machine, parse_bool(value, key)?).map_err(fail)?;
         }
         "share-read-only" => {
             let ro = parse_bool(value, key)?;

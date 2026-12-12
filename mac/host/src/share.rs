@@ -280,6 +280,7 @@ mod tests {
             shared_folder: None,
             shared_folder_read_only: false,
             shared_folder_virtiofs: false,
+            shared_folder_project_files: false,
             virtiofs_folder: None,
             share_address: None,
             throwaway: false,

@@ -9,6 +9,7 @@ from struct import Struct, pack, unpack, unpack_from
 import subprocess
 import sys
 import tempfile
+from time import time_ns
 
 
 # Linux FUSE 7.31+ (standard-headers/linux/fuse.h), including Linux open flags.
@@ -23,9 +24,13 @@ ENTRY_SIZE = 128
 ROOT = 1
 RDONLY, WRONLY, RDWR, TRUNC = 0, 1, 2, 0o1000
 DIRECT_IO = 1
+NOFLUSH = 1 << 5
 MAX_WRITE = 256 * 1024
 EROFS = -30
-CREATE = pack("=IIII", RDWR | 0o100 | 0o200, 0o100600, 0, 0)  # O_CREAT | O_EXCL
+MODE, UID, GID, SIZE, ATIME, MTIME, FH, ATIME_NOW, MTIME_NOW = (1 << i for i in range(9))
+SECOND = 10**9
+EXCLUSIVE = 0o100 | 0o200  # O_CREAT | O_EXCL
+CREATE = pack("=IIII", RDWR | EXCLUSIVE, 0o100600, 0, 0)
 MKDIR = pack("=II", 0o40700, 0)
 
 
@@ -34,8 +39,34 @@ def io(fh, offset, size, flags=RDONLY):
     return pack("=QQIIQII", fh, offset, size, 0, 0, flags, 0)
 
 
+def setattr_in(valid, *, fh=0, size=0, mode=0, uid=0, gid=0, atime=0, mtime=0):
+    a, an = divmod(atime, SECOND)
+    m, mn = divmod(mtime, SECOND)
+    return pack("=I4xQQ8xQQ8xII4xI4xII4x", valid, fh, size, a, m, an, mn, mode, uid, gid)
+
+
 def truncate(fh, size):
-    return pack("=I4xQQ64x", (1 << 3) | (1 << 6), fh, size)  # FATTR_SIZE | FATTR_FH
+    return setattr_in(SIZE | FH, fh=fh, size=size)
+
+
+def project_attr(reply, owner_mode):
+    # fuse_entry_out and fuse_attr_out both end in a fuse_attr.
+    assert len(reply) in (ENTRY_SIZE, 104)
+    mode, uid, gid = unpack("=60xI4xII12x", reply[-88:])
+    assert (uid, gid) == (1000, 1000), (uid, gid)
+    assert mode & 0o7777 == owner_mode, oct(mode)
+
+
+def metadata(path):
+    st = path.stat()
+    return st.st_mode, st.st_uid, st.st_gid, st.st_atime_ns, st.st_mtime_ns
+
+
+def deny_metadata(fs, ino, path):
+    before = metadata(path)
+    for data in (setattr_in(MODE, mode=0o755), setattr_in(MTIME, mtime=1234567890 * SECOND)):
+        fs("SETATTR", ino, data, error=None if fs.writable else EROFS)
+        assert metadata(path) == before, path
 
 
 def node(entry):
@@ -46,15 +77,17 @@ def node(entry):
 
 
 class Fuse:
-    def __init__(self, process, writable):
+    def __init__(self, process, option, requested_minor=35):
         self.process = process
-        self.writable = writable
+        self.writable = option.endswith("-rw")
+        self.project = option.startswith("--sandbox-project")
         self.unique = 0
         flags = (1 << 3) | (1 << 5) | (1 << 22)  # ATOMIC_O_TRUNC, BIG_WRITES, MAX_PAGES
-        init = self("INIT", 0, pack("=IIII", 7, 35, MAX_WRITE, flags))
+        init = self("INIT", 0, pack("=IIII", 7, requested_minor, MAX_WRITE, flags))
         major, minor, max_write = unpack("=II12xI40x", init)
-        assert major == 7 and 31 <= minor <= 35, (major, minor)
-        if writable:
+        self.noflush = self.writable and requested_minor >= 35
+        assert (major, minor) == (7, 35 if self.noflush else 31), (major, minor)
+        if self.writable:
             assert max_write == MAX_WRITE, max_write
 
     def __call__(self, op, ino, data=b"", *, error=0):
@@ -78,6 +111,7 @@ class Fuse:
 
     def file_handle(self, reply):
         fh, flags = unpack("=QI4x", reply)
+        assert bool(flags & NOFLUSH) == self.noflush, flags
         if self.writable:
             assert flags & DIRECT_IO, flags
         return fh
@@ -124,7 +158,7 @@ def read_only(fs, ino, fh):
     fs("UNLINK", ROOT, b"file\0", error=EROFS)
 
 
-def read_write(fs, root, old, reader):
+def read_write(fs, root, old, reader, visible):
     directory = node(fs("MKDIR", ROOT, MKDIR + b"work\0"))
     assert node(fs("LOOKUP", ROOT, b"work\0")) == directory
     created = fs("CREATE", directory, CREATE + b"draft\0")
@@ -173,14 +207,14 @@ def read_write(fs, root, old, reader):
     assert node(fs("LOOKUP", ROOT, b"file\0")) == ino
     assert unpack_from("=Q", fs("GETATTR", ino, bytes(16)), 24) == (len(expected),)
     assert fs.listing(directory, sync=True) == set()
-    assert fs.listing(ROOT, sync=True) == {b"file", b"work", b"empty"}
+    assert fs.listing(ROOT, sync=True) == visible | {b"file", b"work"}
     assert fs("READ", old, io(reader, 0, 32)) == b"original"
     assert fs("READ", ino, io(fh, 0, MAX_WRITE, RDWR)) == expected
     assert (root / "file").read_bytes() == expected
     published = root.parent.name.encode() + b".bin"
     fs("RENAME2", ROOT, pack("=Q8x", ROOT) + b"file\0" + published + b"\0")
     assert node(fs("LOOKUP", ROOT, published + b"\0")) == ino
-    assert fs.listing(ROOT) == {published, b"work", b"empty"}
+    assert fs.listing(ROOT) == visible | {published, b"work"}
     fresh = fs.open(ino, RDONLY)
     assert fresh not in (reader, fh)
     assert fs("READ", ino, io(fresh, 0, MAX_WRITE)) == expected
@@ -190,7 +224,7 @@ def read_write(fs, root, old, reader):
     assert fs("READ", ino, io(fh, 0, MAX_WRITE, RDWR)) == expected
     fs.release(ino, fh, RDWR)
     fs("RMDIR", ROOT, b"work\0")
-    assert fs.listing(ROOT) == {b"empty"}
+    assert fs.listing(ROOT) == visible
 
 
 def moved_entries(fs, root):
@@ -204,12 +238,15 @@ def moved_entries(fs, root):
     fh = fs.open(ino, RDWR)
     outside = root.parent / "moved"
     os.link(item, outside)
+    deny_metadata(fs, ino, outside)
     fs("WRITE", ino, io(fh, 0, 1, RDWR) + b"x", error=None)
     fs("SETATTR", ino, truncate(fh, 0), error=None)
     assert outside.read_bytes() == b"keep"
     outside.unlink()
-    for target in (root / ".hidden-dir", outside):
+    targets = (outside,) if fs.project else (root / ".hidden-dir", outside)
+    for target in targets:
         folder.rename(target)
+        deny_metadata(fs, ino, target / "data")
         fs("CREATE", directory, CREATE + b"bad\0", error=None)
         fs("UNLINK", directory, b"data\0", error=None)
         fs("WRITE", ino, io(fh, 0, 1, RDWR) + b"x", error=None)
@@ -223,53 +260,144 @@ def moved_entries(fs, root):
     fs.write(ino, fh, 0, b"new", WRONLY)
     fs.release(ino, fh, WRONLY)
     assert item.read_bytes() == b"new"
-    fs("SETATTR", ino, pack("=I12xQ64x", 1 << 3, 2))  # FATTR_SIZE without a handle
+    fs("SETATTR", ino, setattr_in(SIZE, size=2))
     assert item.read_bytes() == b"ne"
     item.unlink()
     folder.rmdir()
 
 
+def project_times(fs, ino, path):
+    def change(valid, **times):
+        reply = fs("SETATTR", ino, setattr_in(valid, **times))
+        a, m, an, mn = unpack_from("=QQ8xII", reply, 40)
+        result = a * SECOND + an, m * SECOND + mn
+        assert result == metadata(path)[-2:], result
+        return result
+
+    atime = 1600000000 * SECOND + 250000000
+    mtime = 1600000100 * SECOND + 750000000
+    assert change(ATIME | MTIME, atime=atime, mtime=mtime) == (atime, mtime)
+    assert change(ATIME, atime=atime + SECOND) == (atime + SECOND, mtime)
+    assert change(MTIME, mtime=mtime + SECOND) == (atime + SECOND, mtime + SECOND)
+    start = time_ns() - SECOND
+    a, m = change(ATIME | MTIME | ATIME_NOW | MTIME_NOW)
+    end = time_ns() + SECOND
+    assert start <= a <= end and start <= m <= end, (start, a, m, end)
+
+
+def project_files(fs, root, ino):
+    writable = fs.writable
+    project_attr(fs("GETATTR", ROOT, bytes(16)), 0o700 if writable else 0o500)
+    project_attr(fs("GETATTR", ino, bytes(16)), 0o600 if writable else 0o400)
+    project_attr(fs("LOOKUP", ROOT, b".hidden\0"), 0o700 if writable else 0o500)
+    git = node(fs("LOOKUP", ROOT, b".git\0"))
+    assert fs.listing(git) == {b"HEAD"}
+    project_attr(fs("LOOKUP", git, b"HEAD\0"), 0o400)
+    deny_metadata(fs, ROOT, root)
+
+    # Git writes a new object through its creation handle even with mode 0444.
+    create = pack("=IIII", WRONLY | EXCLUSIVE, 0o100444, 0, 0) + b".tmp\0"
+    if not writable:
+        fs("CREATE", git, create, error=EROFS)
+        return
+    created = fs("CREATE", git, create)
+    entry = created[:ENTRY_SIZE]
+    obj = node(entry)
+    project_attr(entry, 0o400)
+    fh = fs.file_handle(created[ENTRY_SIZE:])
+    fs.write(obj, fh, 0, b"object", WRONLY)
+    fs.release(obj, fh, WRONLY)
+    temp = root / ".git" / ".tmp"
+    assert temp.stat().st_mode & 0o7777 == 0o400
+    assert fs.listing(git) == {b"HEAD", b".tmp"}
+    assert node(fs("LOOKUP", git, b".tmp\0")) == obj
+    fs("RENAME", git, pack("=Q", git) + b".tmp\0object\0")
+    assert (temp.parent / "object").read_bytes() == b"object"
+    fs("UNLINK", git, b"object\0")
+
+    path = root / "file"
+    for mode in (0o755, 0o644):
+        reply = fs("SETATTR", ino, setattr_in(MODE, mode=mode))
+        project_attr(reply, mode & 0o700)
+        assert path.stat().st_mode & 0o7777 == mode & 0o700
+    before = metadata(path)
+    for bit in (0o4000, 0o2000, 0o1000):
+        fs("SETATTR", ino, setattr_in(MODE, mode=bit | 0o755), error=None)
+        bad = pack("=IIII", RDWR | EXCLUSIVE, bit | 0o100644, 0, 0)
+        fs("CREATE", git, bad + b".bad\0", error=None)
+    fs("SETATTR", ino, setattr_in(UID, uid=1234), error=None)
+    fs("SETATTR", ino, setattr_in(GID, gid=1234), error=None)
+    fs("SETATTR", ino, setattr_in(MODE | MTIME, mode=0o700), error=None)
+    fs("SETATTR", ino, setattr_in(MODE, mode=0o200), error=None)
+    fs("SETATTR", ino, setattr_in(ATIME | MTIME_NOW), error=-22)
+    fs("SETATTR", ino, setattr_in(MODE | FH, mode=0o700, fh=fh), error=-9)
+    assert metadata(path) == before and fs.listing(git) == {b"HEAD"}
+    project_times(fs, ino, path)
+    fs("SETATTR", git, setattr_in(MODE, mode=0o600), error=None)
+    for mode in (0o555, 0o755):
+        project_attr(fs("SETATTR", git, setattr_in(MODE, mode=mode)), mode & 0o700)
+        assert (root / ".git").stat().st_mode & 0o7777 == mode & 0o700
+    project_times(fs, git, root / ".git")
+
+
 def exercise(fs, root):
-    assert fs.listing(ROOT) == {b"empty"}
+    visible = {b"empty", b".hidden", b".git"} if fs.project else {b"empty"}
+    assert fs.listing(ROOT) == visible
     # A host file appearing after INIT must be visible to a new directory stream.
     (root / "file").write_bytes(b"original")
-    assert fs.listing(ROOT) == {b"file", b"empty"}
+    (root / "file").chmod(0o644)
+    assert fs.listing(ROOT) == visible | {b"file"}
     ino = node(fs("LOOKUP", ROOT, b"file\0"))
     reader = fs.open(ino, RDONLY)
     assert fs("READ", ino, io(reader, 0, 32)) == b"original"
-    for name in (b".hidden\0", b"symbolic\0", b"hard\0", b"../outside\0"):
+    denied = [b".\0", b"..\0", b"symbolic\0", b"internal\0", b"hard\0", b"../outside\0"]
+    if not fs.project:
+        denied.extend((b".hidden\0", b".git\0"))
+    for name in denied:
         fs("LOOKUP", ROOT, name, error=None)
         if fs.writable:
             fs("UNLINK", ROOT, name, error=None)
             fs("RENAME", ROOT, pack("=Q", ROOT) + b"file\0" + name, error=None)
+    if fs.project:
+        project_files(fs, root, ino)
+    if not fs.project or not fs.writable:
+        deny_metadata(fs, ino, root / "file")
     if fs.writable:
-        for name in (b".new\0", b"../new\0", b"empty/new\0", b"a\0b\0", b"no-null"):
+        if not fs.project:
+            fs("CREATE", ROOT, CREATE + b".new\0", error=None)
+        for name in (b".\0", b"..\0", b"../new\0", b"empty/new\0", b"a\0b\0", b"no-null"):
             fs("CREATE", ROOT, CREATE + name, error=None)
         fs("LINK", ROOT, pack("=Q", ino) + b"alias\0", error=None)
         fs("SYMLINK", ROOT, b"alias\0file\0", error=None)
         moved_entries(fs, root)
-        read_write(fs, root, ino, reader)
+        read_write(fs, root, ino, reader, visible)
     else:
         read_only(fs, ino, reader)
     fs.release(ino, reader, RDONLY)
     fs("DESTROY", 0)
 
 
-def check(helper, writable):
-    option = "--sandbox-rw" if writable else "--sandbox"
+def check(helper, option, minor=35):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "Shared Files"
         root.mkdir()
+        root.chmod(0o700)
         (root / "empty").mkdir()
         (root / ".hidden").write_bytes(b"hidden")
+        (root / ".hidden").chmod(0o755)
+        (root / ".git").mkdir()
+        head = root / ".git" / "HEAD"
+        head.write_bytes(b"ref: refs/heads/main\n")
+        head.chmod(0o444)
         outside = root.parent / "outside"
         outside.write_bytes(b"private")
         (root / "symbolic").symlink_to(outside)
+        (root / "internal").symlink_to(head)
         os.link(outside, root / "hard")
         with subprocess.Popen([helper, option, root], cwd="/", env={},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
-                fs = Fuse(proc, writable)
+                fs = Fuse(proc, option, minor)
                 exercise(fs, root)
                 proc.stdin.close()
                 assert proc.wait(timeout=5) == 0
@@ -277,13 +405,50 @@ def check(helper, writable):
                 if proc.poll() is None:
                     proc.kill()
         assert outside.read_bytes() == b"private" and outside.samefile(root / "hard")
-        assert (root / "symbolic").is_symlink() and (root / ".hidden").read_bytes() == b"hidden"
-        remaining = {"empty", ".hidden", "symbolic", "hard"}
-        if not writable:
+        assert (root / "symbolic").is_symlink() and (root / "internal").is_symlink()
+        assert (root / ".hidden").read_bytes() == b"hidden"
+        assert list(head.parent.iterdir()) == [head]
+        assert head.read_bytes() == b"ref: refs/heads/main\n"
+        remaining = {"empty", ".hidden", ".git", "symbolic", "internal", "hard"}
+        if not fs.writable:
             assert (root / "file").read_bytes() == b"original"
             remaining.add("file")
         assert {p.name for p in root.iterdir()} == remaining
-        print(f"{option} passed ({fs.unique} requests)")
+        print(f"{option} with client 7.{minor} passed ({fs.unique} requests)")
+
+
+def disconnect(helper):
+    """A broken pipe in the middle of WRITE must leave earlier data intact."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = root / ".draft"
+        path.write_bytes(b"before")
+        for option in ("--sandbox-project-rw", "--sandbox-project"):
+            with subprocess.Popen([helper, option, root], cwd="/", env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    fs = Fuse(proc, option)
+                    ino = node(fs("LOOKUP", ROOT, b".draft\0"))
+                    fh = fs.open(ino, RDWR if fs.writable else RDONLY)
+                    if fs.writable:
+                        fs.write(ino, fh, 0, b"saved!")
+                        fs("FSYNC", ino, pack("=Q8x", fh))
+                        data = io(fh, 0, 6, RDWR) + b"broken"
+                        frame = REQUEST.pack(REQUEST.size + len(data), OP["WRITE"],
+                                             fs.unique + 1, ino, 0, 0, os.getpid(), 0)
+                        proc.stdin.write(frame + data[:-1])
+                    else:
+                        assert fs("READ", ino, io(fh, 0, 32)) == b"saved!"
+                        fs("WRITE", ino, io(fh, 0, 1) + b"x", error=EROFS)
+                        fs.release(ino, fh, RDONLY)
+                    proc.stdin.close()
+                    assert proc.wait(timeout=3) == (1 if fs.writable else 0)
+                    assert not proc.stdout.read()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            assert path.read_bytes() == b"saved!"
+        print("Interrupted write, read-only restart and data check passed")
 
 
 def timeout(signum, frame):
@@ -295,5 +460,8 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(15)
-    for writable in (False, True):
-        check(Path(sys.argv[1]).resolve(strict=True), writable)
+    helper = Path(sys.argv[1]).resolve(strict=True)
+    for option in ("--sandbox", "--sandbox-rw", "--sandbox-project", "--sandbox-project-rw"):
+        check(helper, option)
+    check(helper, "--sandbox-project-rw", 31)
+    disconnect(helper)

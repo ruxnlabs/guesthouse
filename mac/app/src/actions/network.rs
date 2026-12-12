@@ -118,6 +118,12 @@ pub fn virtiofs_toggle_enabled(app: &App, entry: &MachineEntry) -> Option<bool> 
         .then_some(stopped && machine.shared_folder_read_only)
 }
 
+pub fn project_files(entry: &MachineEntry) -> Option<bool> {
+    let m = &entry.machine;
+    (m.kind == LINUX && m.shared_folder.is_some() && m.shared_folder_virtiofs)
+        .then_some(m.shared_folder_project_files)
+}
+
 pub fn act(app: &mut App, action: NetworkAction) {
     refresh_interfaces(app);
     let Some(entry) = app.current().cloned() else {
@@ -235,6 +241,13 @@ pub fn act(app: &mut App, action: NetworkAction) {
         }
         NetworkAction::ToggleVirtioFs if virtiofs_toggle_enabled(app, &entry) == Some(true) => {
             match store::set_share_virtiofs(&dir, &id, !entry.machine.shared_folder_virtiofs) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ToggleProjectFiles if !entry.is_busy() && !entry.is_installing() => {
+            let Some(on) = project_files(&entry) else { return };
+            match store::set_share_project_files(&dir, &entry.machine, !on) {
                 Ok(()) => app.reload_machines(),
                 Err(e) => app.set_toast(e, true),
             }
