@@ -44,6 +44,10 @@ pub(super) const FILES: [&str; 13] = [
 /// The scripts the console's work runs, which a guest keeps a copy of from its install: the one that sets
 /// the basic display's mode, and the display driver's take-over. The script writes each only where
 /// the guest has it.
+/// Guesthouse's own program, which the service runs as its agent in place of `agent.ps1`. A program
+/// folder from before it, or a build of the repo that hasn't built it for Windows, has none, and the
+/// guest keeps running `agent.ps1`.
+const GUEST_APP: &str = "guesthouse-guest.exe";
 const SETMODE: &str = "setmode.ps1";
 const TAKE_OVER: &str = "take-over-display.ps1";
 /// The service's program is compiled in the guest, which takes a few seconds.
@@ -164,6 +168,9 @@ fn send(task: &Task) -> Result<String> {
             "    '{name}' = [Convert]::FromBase64String('{}')\n",
             base64_encode(&fs::read(folder.join(name))?)
         );
+    }
+    if let Ok(bytes) = fs::read(folder.join(GUEST_APP)) {
+        script += &format!("    '{GUEST_APP}' = [Convert]::FromBase64String('{}')\n", base64_encode(&bytes));
     }
     script += "}\n$refresh = @{\n";
     let paths = &task.context.paths;

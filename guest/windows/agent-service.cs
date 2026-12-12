@@ -1,4 +1,5 @@
-// The Windows service that runs the agent, agent.ps1 beside it, as SYSTEM. guest-tools.ps1 compiles
+// The Windows service that runs the agent as SYSTEM: Guesthouse's own program, guesthouse-guest.exe
+// beside it, where the host sent one, and agent.ps1 otherwise. guest-tools.ps1 compiles
 // it in the guest with the C# compiler that comes with Windows, which takes C# 5, so nothing newer
 // goes in here.
 //
@@ -33,14 +34,22 @@ namespace Guesthouse
         const int SteadyMs = 60000;
         const int MostWaitMs = 60000;
         const int StopWaitMs = 5000;
+        // A program that ends this many times running, without a steady run between, gives way to
+        // agent.ps1, so a guest whose program doesn't run keeps an agent the host can mend it with.
+        const int ProgramTries = 3;
 
         readonly string agent;
+        readonly string agentProgram;
         readonly string log;
         readonly SessionBroker broker;
         readonly ManualResetEvent stopping = new ManualResetEvent(false);
         readonly AutoResetEvent ended = new AutoResetEvent(false);
         Thread worker;
         Process child;
+        bool childIsProgram;
+        int programFailures;
+        // The program's file when it gave way, so a new one the host sends is tried again.
+        DateTime failedProgram;
         IntPtr job = IntPtr.Zero;
 
         public AgentService(string programFolder, string dataFolder)
@@ -50,6 +59,7 @@ namespace Guesthouse
             CanShutdown = true;
             CanHandleSessionChangeEvent = true;
             agent = Path.Combine(programFolder, "agent.ps1");
+            agentProgram = Path.Combine(programFolder, "guesthouse-guest.exe");
             log = Path.Combine(dataFolder, "agent-service.log");
             broker = new SessionBroker(programFolder, dataFolder, Log);
         }
@@ -105,6 +115,7 @@ namespace Guesthouse
                     double ran = (DateTime.UtcNow - started).TotalMilliseconds;
                     child.Dispose();
                     child = null;
+                    if (childIsProgram) programFailures = code == 0 || ran > SteadyMs ? 0 : programFailures + 1;
                     if (code == 0)
                     {
                         failures = 0;
@@ -135,7 +146,13 @@ namespace Guesthouse
                 {
                     started = DateTime.UtcNow;
                     StartAgent();
-                    if (child == null)
+                    // A program that can't start at all is tried again at once, until it gives way
+                    // to agent.ps1.
+                    if (child == null && childIsProgram)
+                    {
+                        programFailures++;
+                    }
+                    else if (child == null)
                     {
                         failures++;
                         notBefore = DateTime.UtcNow.AddMilliseconds(MostWaitMs);
@@ -148,9 +165,20 @@ namespace Guesthouse
 
         void StartAgent()
         {
-            var info = new ProcessStartInfo(
-                Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + agent + "\" -RestartOnChange");
+            // The program ends itself when it or agent.ps1 changes, as agent.ps1 does for its own file.
+            DateTime written = File.Exists(agentProgram) ? File.GetLastWriteTimeUtc(agentProgram) : DateTime.MinValue;
+            if (programFailures >= ProgramTries && failedProgram == DateTime.MinValue) failedProgram = written;
+            if (programFailures >= ProgramTries && written != failedProgram)
+            {
+                programFailures = 0;
+                failedProgram = DateTime.MinValue;
+            }
+            childIsProgram = written != DateTime.MinValue && programFailures < ProgramTries;
+            var info = childIsProgram
+                ? new ProcessStartInfo(agentProgram, "agent --restart-on-change")
+                : new ProcessStartInfo(
+                    Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                    "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + agent + "\" -RestartOnChange");
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
             info.WorkingDirectory = Path.GetDirectoryName(agent);
@@ -163,7 +191,7 @@ namespace Guesthouse
                 started.Start();
                 if (job != IntPtr.Zero) Native.AssignProcessToJobObject(job, started.Handle);
                 child = started;
-                Log("agent started, process " + started.Id);
+                Log((childIsProgram ? "agent program" : "agent") + " started, process " + started.Id);
             }
             catch (Exception e)
             {

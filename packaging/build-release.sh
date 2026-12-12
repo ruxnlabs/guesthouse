@@ -603,6 +603,16 @@ stage_nvapi_shim() {
     "$REPO/guest/nvapi-shim/nvapi-shim.sh" "$OUT/stage/guest/nvapi64.dll" || die "The NVAPI wrapper didn't build."
 }
 
+# Guesthouse's own program in a Windows guest, the agent the guest's service runs in place of
+# agent.ps1. It goes beside the guest's scripts, which the app sends from there.
+stage_guest_app() {
+    target=x86_64-pc-windows-gnu
+    (cd "$REPO" && cargo build --release --locked --target "$target" -p guesthouse-guest) ||
+        die "The guest's program didn't build."
+    x86_64-w64-mingw32-strip -o "$OUT/stage/guest/guesthouse-guest.exe" \
+        "${CARGO_TARGET_DIR:-$REPO/target}/$target/release/guesthouse-guest.exe"
+}
+
 # A build that isn't really one would only show up in a guest, much later.
 check_display_driver() {
     for name in $DRIVER_BUILT; do
@@ -707,6 +717,7 @@ stage_payload() {
     version=$(release_version)
     copy_guest_files
     stage_nvapi_shim
+    stage_guest_app
     copy_display_driver
     fetch_openssh
     fetch_from_virtio_win "$SERIAL_DRIVER_FOLDER" "$SERIAL_DRIVER_FILES" "virtio-win's serial driver" \

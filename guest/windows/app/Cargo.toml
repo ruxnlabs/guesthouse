@@ -1,0 +1,31 @@
+[package]
+name = "guesthouse-guest"
+description = "Guesthouse's own program in a Windows guest: the agent that runs what the host sends, in place of agent.ps1, and in time the rest of the guest's scripts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Built for Windows it is guesthouse-guest.exe. Elsewhere it builds only so its tests run.
+[[bin]]
+name = "guesthouse-guest"
+path = "src/main.rs"
+
+[dependencies]
+# Base64 as the host writes it.
+guesthouse-basics.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+]
+
+[lints]
+workspace = true

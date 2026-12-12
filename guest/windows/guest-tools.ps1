@@ -2,6 +2,8 @@
 # agent over to that service, the helper Windows starts in each user's session, and the uninstaller,
 # in Program Files, where only SYSTEM and administrators can change them, with an entry in Apps &
 # features. Setup runs it from the disc, and the host sends it at every start, through the agent.
+# The agent is Guesthouse's own program, guesthouse-guest.exe, where the host has it to send, and
+# agent.ps1 where it hasn't: the service runs the program when it is there (agent-service.cs).
 # What comes first: $files, each file's name and its bytes, and $version, the app's, which setup
 # doesn't have; from a start also $refresh, scripts that the console's work runs (console.ps1), which
 # are written only where the guest has a copy. Setup starts the service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
@@ -59,8 +61,20 @@ function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
     [IO.File]::WriteAllBytes("$Path.new", $Bytes)
     # A copy from the install disc keeps the disc's read-only mark.
     if (Test-Path -LiteralPath $Path) { (Get-Item -LiteralPath $Path).IsReadOnly = $false }
+    # A program that runs, as the agent's does, can't be written over but can be renamed: it goes
+    # aside, and Remove-SetAside takes it away once nothing runs it.
+    if ($Path -like '*.exe' -and (Test-Path -LiteralPath $Path)) {
+        Move-Item -LiteralPath $Path -Destination ('{0}.old-{1}' -f $Path, [DateTime]::UtcNow.Ticks) -Force
+    }
     Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
     $true
+}
+
+# Programs Set-FileBytes set aside, which go once nothing runs them.
+function Remove-SetAside {
+    foreach ($aside in @(Get-ChildItem -LiteralPath $program -Filter '*.exe.old-*' -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $aside.FullName -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # What else this did, after what it says.
@@ -245,6 +259,7 @@ $notes = @()
 try {
     New-Item -ItemType Directory -Force -Path $program, $data | Out-Null
     if (Test-Path -LiteralPath $old) { $notes += @(Move-OldFolder) }
+    Remove-SetAside
     $changed = @{}
     foreach ($name in $files.Keys) {
         if (Set-FileBytes (Join-Path $program $name) $files[$name]) { $changed[$name] = $true }
@@ -335,7 +350,7 @@ try {
         Register-ScheduledTask -TaskName $handoverTask -Action $action -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $handoverTask
         "handing over$(Get-Notes) (agent $PID)"
-    } elseif ($changed['agent.ps1']) {
+    } elseif ($changed['agent.ps1'] -or $changed['guesthouse-guest.exe']) {
         "agent updated$(Get-Notes) (agent $PID)"
     } else {
         "tools current$(Get-Notes) (agent $PID)"

@@ -20,6 +20,7 @@ members = [
     "guest/p9",
     "guest/scripts",
     "guest/share",
+    "guest/windows/app",
     "guest/windows/screen-helper",
     "tools/card-check",
     "tools/hcs-boot",

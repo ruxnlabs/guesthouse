@@ -26,6 +26,8 @@ function New-Test([string]$Name, $Uses, $Issuer) {
         $request.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension $oids, $false))
     }
     $from = [DateTimeOffset]::UtcNow.AddDays(-1); $to = [DateTimeOffset]::UtcNow.AddDays(30)
+    # One issued a moment after its issuer must not outlive it, which .NET refuses.
+    if ($Issuer -and $to -gt [DateTimeOffset]$Issuer.NotAfter) { $to = [DateTimeOffset]$Issuer.NotAfter }
     if (-not $Issuer) {
         $request.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension $true, $false, 0, $true))
         return $request.CreateSelfSigned($from, $to)
