@@ -3,15 +3,10 @@
 // The drawing device's work: draws, copies, uploads, mipmaps, resolves,
 // flushes and queries, each the inner context's own call.
 //
-// Queries are answered at once. Every command buffer winemetal commits is
-// waited for, so once the inner context is flushed all work before a query
-// is done: an event query flushes and says done; a timestamp is the
-// performance counter's time in nanoseconds, never disjoint; occlusion and
-// statistics queries count nothing.
+// Events follow the inner device. Timestamps measure CPU recording time
+// in performance counter ticks. Occlusion and statistics are stand-ins.
 
 #include "umd_inner.h"
-
-#define NANOSECONDS		1000000000ull
 
 static UMD_RESOURCE *resource_of(D3D10DDI_HRESOURCE h)
 {
@@ -209,8 +204,9 @@ static void APIENTRY create_query(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CRE
 	UMD_QUERY *q = hq.pDrvPrivate;
 
 	UNREFERENCED_PARAMETER(rt);
-	umd_zero(q, sizeof(*q));
 	q->type = args->Query;
+	q->inner = NULL;
+	q->timestamp.QuadPart = 0;
 	if (q->type == D3D10DDI_QUERY_EVENT && dev->inner) {
 		D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
 
@@ -245,7 +241,13 @@ static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_QUERY *q = hq.pDrvPrivate;
 
-	if (q && q->type == D3D10DDI_QUERY_EVENT && q->inner && dev->context_inner) {
+	if (!q)
+		return;
+	if (q->type == D3D10DDI_QUERY_TIMESTAMP) {
+		// Reading this query later, even repeatedly, must give the
+		// same sample until the next End.
+		QueryPerformanceCounter(&q->timestamp);
+	} else if (q->type == D3D10DDI_QUERY_EVENT && q->inner && dev->context_inner) {
 		umd_lock(dev);
 		ID3D11DeviceContext1_End(dev->context_inner, (ID3D11Asynchronous *)q->inner);
 		umd_unlock(dev);
@@ -254,16 +256,6 @@ static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 
 // What an occlusion query answers: many samples passed.
 #define OCCLUSION_VISIBLE_SAMPLES	0x10000ull
-
-static ULONG64 now_ns(void)
-{
-	LARGE_INTEGER t, f;
-
-	QueryPerformanceCounter(&t);
-	QueryPerformanceFrequency(&f);
-	return (ULONG64)t.QuadPart / (ULONG64)f.QuadPart * NANOSECONDS +
-	       (ULONG64)t.QuadPart % (ULONG64)f.QuadPart * NANOSECONDS / (ULONG64)f.QuadPart;
-}
 
 static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void *data, UINT bytes, UINT flags)
 {
@@ -298,28 +290,38 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	}
 	if (!data || !bytes)
 		return;
-	umd_zero(data, bytes);
 	switch (q->type) {
-	case D3D10DDI_QUERY_TIMESTAMP:
-		if (bytes >= sizeof(ULONG64))
-			*(ULONG64 *)data = now_ns();
-		break;
 	// Occlusion: always visible, the stand-in Direct3D 12 uses too, so
 	// occlusion culling draws everything rather than hiding what is in
 	// view (until 0.3.127 every occlusion query here read 0, "occluded").
 	case D3D10DDI_QUERY_OCCLUSION:
+	case D3D10DDI_QUERY_TIMESTAMP:
+		if (bytes != sizeof(ULONG64))
+			umd_zero(data, bytes);
 		if (bytes >= sizeof(ULONG64))
-			*(ULONG64 *)data = OCCLUSION_VISIBLE_SAMPLES;
+			*(ULONG64 *)data = q->type == D3D10DDI_QUERY_TIMESTAMP
+					    ? (ULONG64)q->timestamp.QuadPart : OCCLUSION_VISIBLE_SAMPLES;
 		break;
 	case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
+		if (bytes != sizeof(BOOL))
+			umd_zero(data, bytes);
 		if (bytes >= sizeof(BOOL))
 			*(BOOL *)data = TRUE;
 		break;
 	case D3D10DDI_QUERY_TIMESTAMPDISJOINT:
-		if (bytes >= sizeof(D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT))
-			((D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *)data)->Frequency = NANOSECONDS;
+		umd_zero(data, bytes);
+		if (bytes >= sizeof(D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT)) {
+			D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *result = data;
+			LARGE_INTEGER frequency;
+
+			if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0)
+				result->Frequency = (ULONG64)frequency.QuadPart;
+			else
+				result->Disjoint = TRUE;
+		}
 		break;
 	default:
+		umd_zero(data, bytes);
 		break;
 	}
 }

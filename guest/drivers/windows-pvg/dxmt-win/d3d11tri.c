@@ -11,6 +11,8 @@
 //                             on ruxnwddm's adapter, so the runtime drives
 //                             our user-mode driver, ruxnumd.dll, which draws
 //                             with DXMT inside it
+//   d3d11tri timestamps       check the system driver's CPU timestamp queries
+//                             without drawing or writing a picture
 //
 // With "quad" after the mode, the triangle's target is then sampled by a
 // second draw: a quad from a vertex buffer, with an input layout, a
@@ -289,6 +291,67 @@ static HRESULT system_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID
 	return S_OK;
 }
 
+// Check the UMD's CPU recording clock. Read the later timestamp first, read
+// the earlier one twice and reuse both queries for a second interval.
+static int run_timestamps(ID3D11Device *device, ID3D11DeviceContext *context)
+{
+	ID3D11Query *queries[3] = { NULL, NULL, NULL };
+	D3D11_QUERY_DESC desc = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+	LARGE_INTEGER frequency, before, after;
+	UINT64 previous = 0;
+	UINT i;
+	int failed = 1;
+
+	if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
+		return 1;
+	for (i = 0; i < ARRAYSIZE(queries); i++) {
+		HRESULT hr = ID3D11Device_CreateQuery(device, &desc, &queries[i]);
+
+		if (FAILED(hr)) {
+			printf("d3d11tri: CreateQuery %u failed, 0x%08lx\n", i, hr);
+			goto done;
+		}
+		desc.Query = D3D11_QUERY_TIMESTAMP;
+	}
+	for (i = 0; i < 2; i++) {
+		D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock = { 0 };
+		ID3D11Asynchronous *interval = (ID3D11Asynchronous *)queries[0];
+		ID3D11Asynchronous *a = (ID3D11Asynchronous *)queries[1];
+		ID3D11Asynchronous *b = (ID3D11Asynchronous *)queries[2];
+		UINT64 start = 0, end = 0, again = 0;
+
+		QueryPerformanceCounter(&before);
+		ID3D11DeviceContext_Begin(context, interval);
+		ID3D11DeviceContext_End(context, a);
+		ID3D11DeviceContext_Flush(context);
+		Sleep(1);
+		ID3D11DeviceContext_End(context, b);
+		ID3D11DeviceContext_End(context, interval);
+		ID3D11DeviceContext_Flush(context);
+		QueryPerformanceCounter(&after);
+		if (ID3D11DeviceContext_GetData(context, interval, &clock, sizeof(clock), 0) != S_OK ||
+		    ID3D11DeviceContext_GetData(context, b, &end, sizeof(end), 0) != S_OK ||
+		    ID3D11DeviceContext_GetData(context, a, &start, sizeof(start), 0) != S_OK ||
+		    ID3D11DeviceContext_GetData(context, a, &again, sizeof(again), 0) != S_OK) {
+			printf("d3d11tri: CPU timestamp GetData failed or still pending\n");
+			goto done;
+		}
+		printf("d3d11tri: CPU timestamps %u start %llu end %llu reread %llu Hz %llu disjoint %d\n",
+		       i, start, end, again, clock.Frequency, clock.Disjoint);
+		if (clock.Disjoint || clock.Frequency != (UINT64)frequency.QuadPart || start != again ||
+		    start < (UINT64)before.QuadPart || end > (UINT64)after.QuadPart || start >= end || start < previous)
+			goto done;
+		previous = end;
+	}
+	failed = 0;
+done:
+	for (i = 0; i < ARRAYSIZE(queries); i++)
+		if (queries[i])
+			ID3D11Query_Release(queries[i]);
+	printf("d3d11tri: CPU timestamp queries %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 // compute: the compute shader of make_dxbc.py over four groups of 64, each
 // thread writing its own number into a raw buffer; then the buffer read
 // back. 0 when every word i holds i.
@@ -365,6 +428,15 @@ int main(int argc, char **argv)
 	BOOL system, quad, clearview, compute;
 	const char *out;
 
+	if (argc == 2 && !strcmp(argv[1], "timestamps")) {
+		int failed;
+
+		CHECK("D3D11CreateDevice", system_device(&device, &level, &context));
+		failed = run_timestamps(device, context);
+		ID3D11DeviceContext_Release(context);
+		ID3D11Device_Release(device);
+		return failed;
+	}
 	quad = argc == 4 && !strcmp(argv[2], "quad");
 	// clearview: after the triangle, ClearView with one rectangle (the
 	// middle half) in red, as Direct2D and Notepad clear parts of a target:
@@ -372,7 +444,7 @@ int main(int argc, char **argv)
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
 	if ((argc != 3 && !quad && !clearview && !compute) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system"))) {
-		printf("usage: d3d11tri dxmt|system [quad|clearview|compute] OUT.ppm\n");
+		printf("usage: d3d11tri timestamps | dxmt|system [quad|clearview|compute] OUT.ppm\n");
 		return 2;
 	}
 	out = argv[argc - 1];
