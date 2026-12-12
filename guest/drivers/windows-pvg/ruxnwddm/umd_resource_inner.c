@@ -717,6 +717,18 @@ void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src)
 	}
 }
 
+static void nv12_copy_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT width, UINT rows)
+{
+	UINT row;
+
+	if (width == spitch && width == dpitch) {
+		umd_copy(dst, src, (SIZE_T)width * rows);
+		return;
+	}
+	for (row = 0; row < rows; row++)
+		umd_copy(dst + (SIZE_T)row * dpitch, src + (SIZE_T)row * spitch, width);
+}
+
 void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT x, UINT y,
 			  UMD_RESOURCE *src, UINT src_sub, const D3D10_DDI_BOX *box, UINT flags)
 {
@@ -724,29 +736,51 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 
 	if (!dst || !src)
 		return;
-	if (src->cpu && dst->inner && dst->inner_uv) {
+	if (src->cpu && ((!dst->inner && dst->cpu) || (dst->inner && dst->inner_uv))) {
 		UINT spitch = nv12_pitch(src->width);
-		SIZE_T sbytes = nv12_slice_bytes(src);
-		UINT slice = src_sub < src->array_size ? src_sub : 0;
-		const BYTE *src_slice = (const BYTE *)src->cpu + (SIZE_T)slice * sbytes;
+		const BYTE *src_slice, *ysrc, *uvsrc;
 		UINT l = box ? box->left : 0, t = box ? box->top : 0;
 		UINT r = box ? (UINT)box->right : src->width, b = box ? (UINT)box->bottom : src->height;
 		UINT w, h, ul, ut, uw, uh;
 
-		if (r <= l || b <= t)
+		// NV12 has one mip level. Each subresource selects a whole Y/UV pair.
+		if (src_sub >= src->array_size || dst_sub >= dst->array_size ||
+		    (box && (box->front != 0 || box->back != 1)) ||
+		    r <= l || b <= t || r > src->width || b > src->height)
 			return;
 		w = r - l;
 		h = b - t;
+		if (x >= dst->width || y >= dst->height || w > dst->width - x || h > dst->height - y)
+			return;
+		ul = l / 2u;
+		ut = t / 2u;
+		uw = (r + 1u) / 2u - ul;
+		uh = (b + 1u) / 2u - ut;
+		if (uw > nv12_uv_dim(dst->width) - x / 2u || uh > nv12_uv_dim(dst->height) - y / 2u)
+			return;
+		src_slice = (const BYTE *)src->cpu + (SIZE_T)src_sub * nv12_slice_bytes(src);
+		ysrc = src_slice + (SIZE_T)t * spitch + l;
+		uvsrc = src_slice + (SIZE_T)(src->height + ut) * spitch + ul * 2u;
+		// Staging textures have no inner planes. Each UV texel holds two bytes.
+		if (!dst->inner) {
+			UINT dpitch = nv12_pitch(dst->width);
+			BYTE *out = (BYTE *)dst->cpu + (SIZE_T)dst_sub * nv12_slice_bytes(dst);
+
+			if (w == spitch && w == dpitch && h == src->height && h == dst->height) {
+				umd_copy(out, src_slice, nv12_slice_bytes(src));
+				return;
+			}
+			nv12_copy_rows(out + (SIZE_T)y * dpitch + x, dpitch, ysrc, spitch, w, h);
+			nv12_copy_rows(out + (SIZE_T)(dst->height + y / 2u) * dpitch + x / 2u * 2u,
+				       dpitch, uvsrc, spitch, uw * 2u, uh);
+			return;
+		}
 		ybox.left = x;
 		ybox.top = y;
 		ybox.front = 0;
 		ybox.right = x + w;
 		ybox.bottom = y + h;
 		ybox.back = 1;
-		ul = l / 2u;
-		ut = t / 2u;
-		uw = (r + 1u) / 2u - ul;
-		uh = (b + 1u) / 2u - ut;
 		uvbox.left = x / 2u;
 		uvbox.top = y / 2u;
 		uvbox.front = 0;
@@ -755,11 +789,9 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 		uvbox.back = 1;
 		umd_lock(dev);
 		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner, dst_sub, &ybox,
-							src_slice + (SIZE_T)t * spitch + l, spitch, 0, flags);
-		ID3D11DeviceContext1_UpdateSubresource1(
-			dev->context_inner, dst->inner_uv, dst_sub, &uvbox,
-			src_slice + (SIZE_T)spitch * src->height + (SIZE_T)ut * spitch + (SIZE_T)ul * 2u,
-			spitch, 0, flags);
+							ysrc, spitch, 0, flags);
+		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner_uv, dst_sub, &uvbox,
+							uvsrc, spitch, 0, flags);
 		umd_unlock(dev);
 		return;
 	}
