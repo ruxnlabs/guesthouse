@@ -84,6 +84,7 @@ static uint32_t next_serial = 1, next_event_slot;
 static struct wm_kosm_slab slabs[MOST_SLABS];
 static struct retire_item retires[MOST_RETIRE];
 static unsigned retire_count;
+static uint64_t retire_earliest = UINT64_MAX;
 
 static uint32_t stage_region_id, stage_region_serial;
 static uint8_t *stage_va;
@@ -553,8 +554,11 @@ static void queue_retire(const struct retire_item *it)
 			wm_kosm_wait_queue(next_commit_no, 10000000000ULL);
 		wm_kosm_reap();
 	}
-	if (retire_count < MOST_RETIRE)
+	if (retire_count < MOST_RETIRE) {
+		if (it->after_commit < retire_earliest)
+			retire_earliest = it->after_commit;
 		retires[retire_count++] = *it;
+	}
 }
 
 void wm_kosm_region_free_deferred(uint32_t region, uint32_t serial, uint64_t after_commit)
@@ -656,13 +660,23 @@ void wm_kosm_reap(void)
 	uint64_t done = wm_kosm_completed();
 	unsigned keep = 0;
 
+	// Retirements need not arrive in commit order. Until the earliest
+	// one completes, every entry would simply be copied back in place.
+	if (done < retire_earliest)
+		return;
+	retire_earliest = UINT64_MAX;
 	for (unsigned i = 0; i < retire_count; i++) {
-		struct retire_item it = retires[i];
+		uint64_t after = retires[i].after_commit;
 
-		if (it.after_commit > done) {
-			retires[keep++] = it;
+		if (after > done) {
+			if (after < retire_earliest)
+				retire_earliest = after;
+			if (keep != i)
+				retires[keep] = retires[i];
+			keep++;
 			continue;
 		}
+		struct retire_item it = retires[i];
 		if (it.kind == RETIRE_ID) {
 			uint32_t rec[2] = { KOSM_HDR(KOSM_OP_DESTROY, 2, 1), it.id };
 
@@ -733,15 +747,29 @@ static bool alloc_from_slab(bool streams, uint64_t size, uint64_t align, bool gp
 				uint32_t rem_before = (uint32_t)(start - bo);
 				uint32_t rem_after = (uint32_t)(((uint64_t)bo + bl) - end);
 
-				if (rem_before && rem_after && s->free_count == MOST_FREE_BLOCKS)
-					continue;
-				for (unsigned j = bi; j + 1 < s->free_count; j++)
-					s->free[j] = s->free[j + 1];
-				s->free_count--;
-				if (rem_before)
-					slab_return_block(s, bo, rem_before);
+				// Both remnants are inside this block, so they already
+				// have their sorted position. Only move the tail when
+				// the number of free blocks actually changes.
+				struct slab_block *block = &s->free[bi];
+				unsigned tail = s->free_count - bi - 1;
+
+				if (rem_before && rem_after) {
+					if (s->free_count == MOST_FREE_BLOCKS)
+						continue;
+					if (tail)
+						memmove(block + 2, block + 1, tail * sizeof(*block));
+					s->free_count++;
+				} else if (!rem_before && !rem_after) {
+					if (tail)
+						memmove(block, block + 1, tail * sizeof(*block));
+					s->free_count--;
+				}
+				if (rem_before) {
+					block->length = rem_before;
+					block++;
+				}
 				if (rem_after)
-					slab_return_block(s, (uint32_t)end, rem_after);
+					*block = (struct slab_block){ (uint32_t)end, rem_after };
 				*slab_out = s;
 				*offset_out = (uint32_t)start;
 				*alloc_len_out = (uint32_t)need;
