@@ -7,7 +7,6 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 ## What you should know
 
 - The device this driver talks to is Kosmodrom's, PCI `1af4:10f1`. What the guest draws is carried out by Kosmodrom's helper on the Mac. See `docs/mac-host.md`.
-- Guesthouse isn't made, endorsed or supported by the maker of macOS, and the Mac app isn't on the App Store.
 - The driver is for Windows on arm64 only.
 - It isn't signed by Microsoft. The package is signed with a test certificate, which the Mac app's installer trusts in the guest and then turns test signing on.
 

@@ -5,7 +5,6 @@ This is the Linux guest's driver for the Mac host's graphics device, and the pac
 ## What you should know
 
 - The device is Kosmodrom's: a PCI function (1af4:10f1) the Mac app's QEMU gives the machine, behind which the Mac's graphics process draws on Metal. `docs/mac-host.md` describes the host's side.
-- Guesthouse isn't affiliated with Apple, and the Mac app isn't distributed through the App Store.
 - It's early. It has been tried on one Mac, with Ubuntu 26.04 for arm64 on its own kernel (7.0), and with Debian 13 for arm64 on the kernel of trixie-backports (7.3).
 
 ## What's here
