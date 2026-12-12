@@ -14,6 +14,7 @@
 //   d3d11tri timestamps       check the system driver's CPU timestamp queries
 //                             without drawing or writing a picture
 //   d3d11tri uploads          check dynamic buffer uploads on the system device
+//   d3d11tri nv12             read back both planes of NV12 staging arrays
 //
 // With "quad" after the mode, the triangle's target is then sampled by a
 // second draw: a quad from a vertex buffer, with an input layout, a
@@ -440,6 +441,89 @@ done:
 	return failed;
 }
 
+// The driver's NV12 rows are aligned to 16 bytes. At each width supply
+// one tight slice and one padded slice. At width 24 even the mapped rows
+// have padding. Only the active bytes of each Y and UV row are defined.
+static int nv12_array(ID3D11Device *device, ID3D11DeviceContext *context, UINT width)
+{
+	enum { HEIGHT = 10, ROWS = HEIGHT + HEIGHT / 2, SLICES = 2, MAX_PITCH = 48 };
+	BYTE pixels[SLICES][ROWS * MAX_PITCH];
+	D3D11_SUBRESOURCE_DATA initial[SLICES];
+	D3D11_TEXTURE2D_DESC desc = { width, HEIGHT, 1, SLICES, DXGI_FORMAT_NV12, { 1, 0 },
+				     D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+	ID3D11Texture2D *texture;
+	UINT slice, row, x;
+	HRESULT hr;
+
+	memset(pixels, 0xdd, sizeof(pixels));
+	for (slice = 0; slice < SLICES; slice++) {
+		UINT pitch = slice ? MAX_PITCH : width;
+
+		initial[slice].pSysMem = pixels[slice];
+		initial[slice].SysMemPitch = pitch;
+		initial[slice].SysMemSlicePitch = ROWS * pitch;
+		for (row = 0; row < ROWS; row++)
+			for (x = 0; x < width; x++)
+				pixels[slice][row * pitch + x] = (BYTE)(1 + 113 * slice + 19 * row + 7 * x);
+	}
+	hr = ID3D11Device_CreateTexture2D(device, &desc, initial, &texture);
+	if (FAILED(hr)) {
+		printf("d3d11tri: NV12 CreateTexture2D %ux%u array %u failed, 0x%08lx\n", width, HEIGHT, SLICES, hr);
+		return 1;
+	}
+	for (slice = 0; slice < SLICES; slice++) {
+		D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
+		UINT pitch = initial[slice].SysMemPitch;
+		int failed = 0;
+
+		hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)texture, slice, D3D11_MAP_READ, 0, &mapped);
+		if (FAILED(hr)) {
+			printf("d3d11tri: NV12 Map READ width %u slice %u failed, 0x%08lx\n", width, slice, hr);
+			break;
+		}
+		printf("d3d11tri: NV12 width %u slice %u source pitch %u mapped pitch %u\n",
+		       width, slice, pitch, mapped.RowPitch);
+		if (!mapped.pData || mapped.RowPitch < width) {
+			printf("d3d11tri: NV12 invalid mapping, data %p\n", mapped.pData);
+			failed = 1;
+		}
+		for (row = 0; !failed && row < ROWS; row++) {
+			const BYTE *actual = (const BYTE *)mapped.pData + (SIZE_T)row * mapped.RowPitch;
+			const BYTE *expected = pixels[slice] + row * pitch;
+
+			for (x = 0; x < width; x++)
+				if (actual[x] != expected[x]) {
+					printf("d3d11tri: NV12 slice %u %s row %u byte %u: got %02x, expected %02x\n",
+					       slice, row < HEIGHT ? "Y" : "UV", row < HEIGHT ? row : row - HEIGHT,
+					       x, actual[x], expected[x]);
+					failed = 1;
+					break;
+				}
+		}
+		ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)texture, slice);
+		if (failed)
+			break;
+	}
+	ID3D11Texture2D_Release(texture);
+	return slice != SLICES;
+}
+
+static int run_nv12(ID3D11Device *device, ID3D11DeviceContext *context)
+{
+	UINT support = 0;
+	int failed = 1;
+
+	CHECK("CheckFormatSupport(NV12)", ID3D11Device_CheckFormatSupport(device, DXGI_FORMAT_NV12, &support));
+	printf("d3d11tri: NV12 format support 0x%08x\n", support);
+	if (!(support & D3D11_FORMAT_SUPPORT_TEXTURE2D))
+		printf("d3d11tri: NV12 lacks TEXTURE2D support\n");
+	else
+		failed = nv12_array(device, context, 32) || nv12_array(device, context, 24);
+	CHECK("NV12 device status", ID3D11Device_GetDeviceRemovedReason(device));
+	printf("d3d11tri: NV12 staging %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 // compute: the compute shader of make_dxbc.py over four groups of 64, each
 // thread writing its own number into a raw buffer; then the buffer read
 // back. 0 when every word i holds i.
@@ -516,11 +600,16 @@ int main(int argc, char **argv)
 	BOOL system, quad, clearview, compute;
 	const char *out;
 
-	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads"))) {
+	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads") || !strcmp(argv[1], "nv12"))) {
 		int failed;
 
 		CHECK("D3D11CreateDevice", system_device(&device, &level, &context));
-		failed = !strcmp(argv[1], "uploads") ? run_uploads(device, context) : run_timestamps(device, context);
+		if (!strcmp(argv[1], "nv12"))
+			failed = run_nv12(device, context);
+		else if (!strcmp(argv[1], "uploads"))
+			failed = run_uploads(device, context);
+		else
+			failed = run_timestamps(device, context);
 		ID3D11DeviceContext_Release(context);
 		ID3D11Device_Release(device);
 		return failed;
@@ -532,7 +621,7 @@ int main(int argc, char **argv)
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
 	if ((argc != 3 && !quad && !clearview && !compute) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system"))) {
-		printf("usage: d3d11tri timestamps | uploads | dxmt|system [quad|clearview|compute] OUT.ppm\n");
+		printf("usage: d3d11tri timestamps | uploads | nv12 | dxmt|system [quad|clearview|compute] OUT.ppm\n");
 		return 2;
 	}
 	out = argv[argc - 1];
