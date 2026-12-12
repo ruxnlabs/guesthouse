@@ -190,7 +190,7 @@ static BOOL APIENTRY flush(D3D10DDI_HDEVICE h, UINT context_type, UINT flags)
 	return TRUE;
 }
 
-static SIZE_T APIENTRY query_size(D3D10DDI_HDEVICE h, const void *args)
+static SIZE_T APIENTRY query_size(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREATEQUERY *args)
 {
 	UNREFERENCED_PARAMETER(h);
 	UNREFERENCED_PARAMETER(args);
@@ -326,9 +326,36 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	}
 }
 
-// Hints the inner device has no use for.
-static void APIENTRY nothing(void)
+// Even unused callbacks must pop their own arguments on 32-bit x86.
+static void APIENTRY discard(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *object,
+			      const D3D10_DDI_RECT *rects, UINT count)
 {
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(type);
+	UNREFERENCED_PARAMETER(object);
+	UNREFERENCED_PARAMETER(rects);
+	UNREFERENCED_PARAMETER(count);
+}
+
+static void APIENTRY set_predication(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY query, BOOL value)
+{
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(query);
+	UNREFERENCED_PARAMETER(value);
+}
+
+static void APIENTRY srv_hazard(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW view,
+				 D3D10DDI_HRESOURCE resource)
+{
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(view);
+	UNREFERENCED_PARAMETER(resource);
+}
+
+static void APIENTRY resource_hazard(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource)
+{
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(resource);
 }
 
 void umd_fill_draws(D3DWDDM2_0DDI_DEVICEFUNCS *f)
@@ -348,14 +375,14 @@ void umd_fill_draws(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnGenMips = gen_mips;
 	f->pfnResourceResolveSubresource = resolve;
 	f->pfnFlush = flush;
-	f->pfnCalcPrivateQuerySize = (void *)query_size;
+	f->pfnCalcPrivateQuerySize = query_size;
 	f->pfnCreateQuery = create_query;
 	f->pfnDestroyQuery = destroy_query;
 	f->pfnQueryBegin = query_begin;
 	f->pfnQueryEnd = query_end;
 	f->pfnQueryGetData = query_get_data;
-	f->pfnDiscard = (void *)nothing;
-	f->pfnSetPredication = (void *)nothing;
-	f->pfnShaderResourceViewReadAfterWriteHazard = (void *)nothing;
-	f->pfnResourceReadAfterWriteHazard = (void *)nothing;
+	f->pfnDiscard = discard;
+	f->pfnSetPredication = set_predication;
+	f->pfnShaderResourceViewReadAfterWriteHazard = srv_hazard;
+	f->pfnResourceReadAfterWriteHazard = resource_hazard;
 }
