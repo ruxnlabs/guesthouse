@@ -448,6 +448,8 @@ impl Dispatch<WlSeat, ()> for WaylandScreen {
             }
             if caps.contains(Capability::Keyboard) {
                 state.seat.bind_keyboard(seat, qh);
+            } else {
+                state.seat.drop_keyboard();
             }
         }
     }

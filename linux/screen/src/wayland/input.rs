@@ -11,7 +11,7 @@ use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard::WlKeyboard, wl_pointer::WlPointer,
     wl_seat::WlSeat, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
-use wayland_client::{Dispatch, QueueHandle};
+use wayland_client::{Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
     wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
@@ -248,6 +248,17 @@ impl SeatInput {
             return;
         }
         self.keyboard = Some(seat.get_keyboard(qh, ()));
+    }
+
+    /// The seat lost its keyboard. The compositor sends nothing more to the old object, so it
+    /// goes, and the keyboard that comes next is bound anew.
+    pub fn drop_keyboard(&mut self) {
+        self.repeat.clear();
+        if let Some(keyboard) = self.keyboard.take()
+            && keyboard.version() >= 3
+        {
+            keyboard.release();
+        }
     }
 
     pub fn lock_pointer<D>(

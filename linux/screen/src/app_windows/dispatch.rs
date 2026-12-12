@@ -232,6 +232,8 @@ impl Dispatch<WlSeat, ()> for AppWindowsHub {
             }
             if caps.contains(Capability::Keyboard) {
                 s.seat.bind_keyboard(seat, qh);
+            } else {
+                s.seat.drop_keyboard();
             }
         }
     }
