@@ -66,7 +66,7 @@ pub fn fallen_back_clock(cpus: &Path) -> Option<String> {
 }
 
 /// The numbers of `cpuN` folders.
-fn cpu_numbers(root: &Path) -> Vec<u32> {
+pub(crate) fn cpu_numbers(root: &Path) -> Vec<u32> {
     sorted_names(root).iter().filter_map(|name| name.strip_prefix("cpu")?.parse().ok()).collect()
 }
 

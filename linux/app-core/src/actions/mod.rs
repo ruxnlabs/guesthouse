@@ -80,13 +80,14 @@ use crate::failure::{Failure, Result};
 use crate::gpu_identity::{PciIdentity, read_state};
 use crate::gpu_maker::GpuMaker;
 use crate::guest_memory::is_no_room;
-use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start, vcache_cpus};
+use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start};
 use crate::kept_logs;
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
 use crate::machine::{Kind, Machine, load};
 use crate::monitor::Command as Qmp;
 use crate::network_settings::other_machines;
+use crate::pin_cores::preferred_cpus;
 use crate::processes::qemu_pid;
 use crate::screen_gpu::setup_card;
 use crate::settings::max_vram_gib_for;
@@ -220,7 +221,7 @@ pub fn plan_for(context: &Context, machine: &Machine, boot: Boot) -> VmPlan {
     let cap = video_cap(machine, &mates, max_vram_gib_for(context, machine));
     let mut plan = VmPlan::new(context, machine, boot, context.slot, cap);
     if machine.vcache_pin {
-        plan.pin = Some(cpu_list(&vcache_cpus(&context.cpus)));
+        plan.pin = Some(cpu_list(&preferred_cpus(&context.cpus)));
     }
     plan
 }

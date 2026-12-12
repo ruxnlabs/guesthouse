@@ -11,8 +11,8 @@ use std::fs;
 
 const RAM: &str = "This PC's RAM cannot hold this machine beside the ones running.";
 const ALL_VIDEO: &str = "The running machine has all the video memory. Give it a cap in its settings first.";
-const VCACHE_TAKEN: &str = "The V-Cache cores are taken by the machines running.";
-const NO_VCACHE: &str = "This CPU has no V-Cache cores to pin to.";
+const VCACHE_TAKEN: &str = "The cores it is pinned to are taken by the machines running.";
+const NO_VCACHE: &str = "This CPU has no set of cores to pin a machine to.";
 
 fn machine(id: &str) -> Machine {
     Machine::new(id, id, &format!("/{id}"), "/v")
@@ -176,7 +176,7 @@ fn too_few_vcache_threads_are_said_with_their_numbers() {
         start_problems(&context, &pinned).unwrap(),
         [
             "This PC has 8 cores, so a machine can have that many at most.",
-            "The V-Cache cores run 8 threads, too few for 9 cores."
+            "The cores to pin to run 8 threads, too few for 9 cores."
         ]
     );
 }

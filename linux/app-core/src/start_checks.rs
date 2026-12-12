@@ -6,10 +6,11 @@ use crate::failure::Result;
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::held_memory::used_by_others;
-use crate::host::{self, GIB, physical_cores, ram_limit_for, vcache_cpus};
+use crate::host::{GIB, physical_cores, ram_limit_for};
 use crate::host_drives::{OtherMachines, drive_problems};
 use crate::machine::{Kind, Machine, load_all};
 use crate::network_settings::{network_start_problems, other_machines};
+use crate::pin_cores::preferred_cpus;
 use crate::processes::{memory_taken, qemu_pid};
 use crate::screen_gpu::setup_card;
 use crate::settings::max_vram_gib_for;
@@ -35,7 +36,7 @@ impl FromThisPc for SharedFacts {
             ram_limit: ram_limit_for(context, machine)?,
             touched_gib: used_by_others(context, context.slot) / GIB,
             max_vram_gib: max_vram_gib_for(context, machine),
-            vcache_cpus: vcache_cpus(&context.cpus).len() as u32,
+            vcache_cpus: preferred_cpus(&context.cpus).len() as u32,
             setup_card: setup_card(context),
         })
     }
@@ -182,7 +183,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let second_instance = machine.has_gpu() && context.second_instance();
     let pc_cores = physical_cores(&context.cpus);
     let ram_limit = ram_limit_for(context, machine)?;
-    let vcache_threads = if machine.vcache_pin { host::vcache_cpus(&context.cpus).len() } else { 0 };
+    let vcache_threads = if machine.vcache_pin { preferred_cpus(&context.cpus).len() } else { 0 };
     let others = other_machines(context);
     let own_disks = image
         .map(String::as_str)
@@ -429,7 +430,7 @@ mod tests {
         let others = [Machine { vcache_pin: true, vram_gib: 10, ..machine("first") }];
         let second = Machine { vcache_pin: true, cores: 9, ..machine("second") };
         let with_cores = SharedFacts { vcache_cpus: 16, ..facts() };
-        assert!(says(&shared_problems(&second, &others, &with_cores), "V-Cache"));
+        assert!(says(&shared_problems(&second, &others, &with_cores), "pinned to"));
     }
 
     #[test]
@@ -480,7 +481,7 @@ mod tests {
         let scratch = Scratch::new();
         let (context, machine) = startable(&scratch);
         let found = start_problems(&context, &Machine { vcache_pin: true, ..machine }).unwrap();
-        assert!(says(&found, "no V-Cache"));
+        assert!(says(&found, "no set of cores"));
     }
 
     #[test]

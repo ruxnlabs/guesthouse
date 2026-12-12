@@ -24,8 +24,8 @@ const SOUND_NOTE: &str = "Off, the guest's sound card plays nothing, and QEMU ge
                           any other socket of your desktop's.";
 const VRAM_NOTE: &str = "The most video memory one program in Windows can have. A program that goes past it loses \
                          its GPU device, and others carry on. 0 is no cap.";
-const PIN_NOTE: &str =
-    "Keeps the VM on the cores that sit beside the CPU's 3D V-Cache, which games run faster on.";
+const PIN_NOTE: &str = "Keeps the VM on the CPU's best cores for a game: the ones beside its 3D V-Cache, its performance cores, \
+     or the cores that share one cache. The other cores are left to this PC.";
 const START_NOTE: &str =
     "Starts this machine when Guesthouse starts at login. That is turned on in Preferences.";
 const WINDOWS_ACCOUNT: &str =
@@ -159,7 +159,7 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
     let said = vcache_said(&vcache, facts.and_then(|facts| facts.one_l3_mib));
     let pin = switch(
         DevicesSwitch::VcachePin,
-        "V-Cache Pinning",
+        "Core Pinning",
         &said,
         PIN_NOTE,
         machine.vcache_pin,
@@ -180,11 +180,11 @@ const VCACHE_L3_MIB: u64 = 64;
 /// part has V-Cache on every core, so the guest is on it unpinned, and saying it has none misleads.
 fn vcache_said(vcache: &str, one_l3_mib: Option<u64>) -> String {
     match one_l3_mib {
-        _ if !vcache.is_empty() => format!("On CPUs {vcache}"),
+        _ if !vcache.is_empty() => vcache.to_owned(),
         Some(mib) if mib >= VCACHE_L3_MIB => {
             format!("Every core has the same {mib} MiB of L3: nothing to pin to")
         }
-        _ => "This CPU has no V-Cache cores".to_owned(),
+        _ => "Every core of this CPU is alike: nothing to pin to".to_owned(),
     }
 }
 
@@ -414,9 +414,12 @@ mod tests {
 
     #[test]
     fn the_pinning_row_says_why_there_is_nowhere_to_pin() {
-        assert_eq!(vcache_said("0-7,16-23", None), "On CPUs 0-7,16-23");
+        assert_eq!(
+            vcache_said("On the performance cores, CPUs 0-15", None),
+            "On the performance cores, CPUs 0-15"
+        );
         assert_eq!(vcache_said("", Some(96)), "Every core has the same 96 MiB of L3: nothing to pin to");
-        assert_eq!(vcache_said("", Some(32)), "This CPU has no V-Cache cores");
-        assert_eq!(vcache_said("", None), "This CPU has no V-Cache cores");
+        assert_eq!(vcache_said("", Some(32)), "Every core of this CPU is alike: nothing to pin to");
+        assert_eq!(vcache_said("", None), "Every core of this CPU is alike: nothing to pin to");
     }
 }

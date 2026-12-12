@@ -77,6 +77,7 @@ pub mod only_through;
 pub mod overlay;
 pub mod paths;
 pub mod payload_install;
+pub mod pin_cores;
 pub mod process_stat;
 pub mod processes;
 pub mod random;
