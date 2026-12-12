@@ -10,6 +10,8 @@ use gpui::{AnyElement, IntoElement};
 /// Every card the areas draw on a machine's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardId {
+    /// Devices area: the machine's icon in the sidebar.
+    Icon,
     /// Network area: the guest token, while a Windows machine has none.
     Token,
     /// Devices area: cores, RAM, then V-Cache pinning.
@@ -79,7 +81,7 @@ pub const PLACEMENT: &[(TabId, &[CardId])] = &[
     (TabId::Network, &[NetworkMode, Forwards, NetworkAdvanced]),
     (TabId::Sharing, &[Sharing, RemoteView, RemoteAccess, Mcp]),
     (TabId::Apps, &[Apps]),
-    (TabId::Advanced, &[Guest, Security, Startup, Machine]),
+    (TabId::Advanced, &[Icon, Guest, Security, Startup, Machine]),
 ];
 
 /// The tabs, in the table's order.
@@ -105,6 +107,7 @@ pub fn has(m: &MachineVm, card: CardId) -> bool {
         (&m.areas.display, &m.areas.storage, &m.areas.network, &m.areas.devices);
     match card {
         Token => network.token.is_some(),
+        Icon => devices.icon.is_some(),
         Processor => devices.processor.is_some(),
         Gpu => display.gpu.is_some(),
         VideoMemory => devices.video_memory.is_some(),
@@ -182,6 +185,7 @@ mod tests {
         for tab in &tabs {
             assert_eq!(tabs.iter().filter(|found| *found == tab).count(), 1, "{tab:?}");
         }
-        assert_eq!(placed(Machine), Some((TabId::Advanced, 3)));
+        assert_eq!(placed(Icon), Some((TabId::Advanced, 0)));
+        assert_eq!(placed(Machine), Some((TabId::Advanced, 4)));
     }
 }

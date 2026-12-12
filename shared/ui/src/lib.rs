@@ -15,6 +15,8 @@ mod fields;
 #[cfg(target_os = "linux")]
 mod file_chooser;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod icon_tiles;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod install_view;
 /// One line of text being edited, for a window of its own that draws its fields itself, as the Linux
 /// guests' Kosmodrom window does (`guest/linux/kosm-panel`).
@@ -70,10 +72,11 @@ pub use gpui::Image as UiImage;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, FileFilter,
-    HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
-    MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm,
-    PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView,
-    SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
+    GuestKind, HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm,
+    MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, NetworkDraftVm, NewMachineVm,
+    NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm,
+    RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
+    SnapshotVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use std::sync::Arc;

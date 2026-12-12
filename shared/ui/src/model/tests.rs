@@ -137,3 +137,45 @@ fn app_model_equality_matches_unchanged_snapshots_and_detects_edits() {
     tab_changed.active_tab = TabId::Apps;
     assert_ne!(base, tab_changed);
 }
+
+#[test]
+fn each_kind_starts_with_an_icon_of_its_own() {
+    let kinds =
+        [GuestKind::Windows, GuestKind::Linux, GuestKind::Android, GuestKind::MacOs, GuestKind::Plain];
+    let icons: Vec<MachineIcon> = kinds.iter().map(|kind| MachineIcon::default_for(*kind)).collect();
+    for (n, icon) in icons.iter().enumerate() {
+        assert!(!icons[n + 1..].iter().any(|other| other.glyph == icon.glyph || other.tint == icon.tint));
+    }
+    assert_eq!(MachineVm::default().icon, MachineIcon::default_for(GuestKind::Windows));
+}
+
+#[test]
+fn the_words_a_file_keeps_an_icon_by_come_back_as_the_same_glyph_and_colour() {
+    for glyph in MachineGlyph::ALL {
+        assert_eq!(MachineGlyph::from_id(glyph.id()), Some(glyph));
+    }
+    for tint in MachineTint::ALL {
+        assert_eq!(MachineTint::from_id(tint.id()), Some(tint));
+    }
+    let ids: std::collections::HashSet<_> = MachineGlyph::ALL.iter().map(|glyph| glyph.id()).collect();
+    assert_eq!(ids.len(), MachineGlyph::ALL.len());
+}
+
+#[test]
+fn a_picked_icon_keeps_what_was_picked_and_a_word_this_build_does_not_know_is_the_kind_s() {
+    let own = MachineIcon::default_for(GuestKind::Linux);
+    assert_eq!(MachineIcon::chosen(GuestKind::Linux, None, None), own);
+    let tint_only = MachineIcon::chosen(GuestKind::Linux, None, Some("pink"));
+    assert_eq!(tint_only, MachineIcon { glyph: own.glyph, tint: MachineTint::Pink });
+    let newer = MachineIcon::chosen(GuestKind::Linux, Some("rocket"), Some("chartreuse"));
+    assert_eq!(newer, own);
+}
+
+#[test]
+fn a_tile_is_its_colour_with_its_glyph_in_white_but_dark_on_yellow() {
+    let tile = MachineIcon { glyph: MachineGlyph::Gamepad, tint: MachineTint::Mauve }.tile_svg();
+    assert!(tile.contains("fill='#8839ef'") && tile.contains("stroke='#ffffff'"));
+    let yellow = MachineIcon { glyph: MachineGlyph::Disc, tint: MachineTint::Yellow }.tile_svg();
+    assert!(yellow.contains("stroke='#4c4f69'"));
+    assert!(glyph_svg(MachineGlyph::Code, 0x5c5f77).contains("stroke='#5c5f77'"));
+}

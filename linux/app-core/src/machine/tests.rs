@@ -625,3 +625,13 @@ fn settings_chosen_before_a_machine_is_made_are_applied_to_it_and_nothing_it_was
     let undone = applied.with_changes(&back).unwrap();
     assert!(!undone.passt && !undone.android_play, "a setting taken back to its default goes back");
 }
+
+#[test]
+fn a_machine_with_its_kind_s_own_icon_writes_none_and_a_picked_one_comes_back() {
+    let text = serde_json::to_string(&sample()).unwrap();
+    assert!(!text.contains("icon"), "an older build reads it as before");
+    let picked = Machine { icon: Some("gamepad".into()), icon_color: Some("mauve".into()), ..sample() };
+    let read: Machine = serde_json::from_str(&serde_json::to_string(&picked).unwrap()).unwrap();
+    assert_eq!(read.icon.as_deref(), Some("gamepad"));
+    assert_eq!(read.icon_color.as_deref(), Some("mauve"));
+}

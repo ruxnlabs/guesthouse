@@ -14,9 +14,10 @@ use guesthouse_app_core::lean::what_it_does;
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::profile;
 use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_ui::MachineIcon;
 use guesthouse_ui::areas::devices::{
     ButtonVm, CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesRow, DevicesStepper,
-    DevicesSwitch, NoteVm, QuestionVm, StepperVm, SwitchVm,
+    DevicesSwitch, IconPickerVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 use std::path::Path;
 
@@ -60,6 +61,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
     area.startup = Some(startup(machine));
+    area.icon = Some(icon_picker(machine));
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
@@ -258,6 +260,16 @@ fn sound(machine: &Machine, status: &Status) -> Option<CardVm<DevicesRow>> {
 }
 
 /// Start With This PC, which can change while the machine runs.
+/// The Icon card: the machine's icon now, and its kind's own to go back to.
+fn icon_picker(machine: &Machine) -> IconPickerVm {
+    let kind = if machine.kind == Kind::Windows { "Windows" } else { machine.kind_name() };
+    IconPickerVm {
+        current: super::library::icon(machine),
+        default: MachineIcon::default_for(super::library::guest_kind(machine)),
+        reset_label: format!("Reset to the {kind} Icon"),
+    }
+}
+
 fn startup(machine: &Machine) -> CardVm<DevicesRow> {
     CardVm {
         title: "Starting".to_owned(),
