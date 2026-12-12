@@ -1,44 +1,72 @@
-//! The icon in the notification area, on a thread of its own with a hidden message-only window that
-//! hears its clicks. A click opens the window; the menu offers the window, the shared folder,
-//! diagnostics and Quit. Its tooltip says how the guest stands, from the last facts read. Explorer
-//! restarting drops every icon: the window hears so and puts its icon back.
+//! The icon in the notification area, on a thread of its own with a hidden window that hears its
+//! clicks. A click opens the window; the menu starts with how the guest stands, greyed, and offers
+//! the window, the shared folder, a saved report, diagnostics and Quit. The icon's corner and its
+//! tooltip carry the verdict's headline, from the last facts read every 10 s; the only balloons are
+//! src/notices.rs's three, held back while a full-screen program or presentation is in front.
+//!
+//! The hidden window is an ordinary top-level one that is never shown, not a message-only window:
+//! only top-level windows hear the shell's TaskbarCreated, sent when Explorer starts or restarts and
+//! drops every icon. An icon the shell didn't take (it refuses while Explorer is busy or not up yet,
+//! as early at sign-in) is tried again every few seconds until it is in.
 
+use futures::channel::mpsc::UnboundedSender as Sender;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, QUNS_ACCEPTS_NOTIFICATIONS,
+    SHQueryUserNotificationState, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HWND_MESSAGE, IDI_APPLICATION,
-    IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-    SetForegroundWindow, SetMenuDefaultItem, SetTimer, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetMenuDefaultItem, SetTimer, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use super::{Command, Shared, wide};
-use crate::facts;
+use super::icons::Icons;
+use super::promote::Promoter;
+use super::{Command, Shared, act, log, save, wide};
+use crate::facts::{Label, Tone};
+use crate::notices::{Notice, Watch};
+use crate::verdict::{self, Row};
 
 /// The tray window's class, which a second start finds it by (single.rs).
 pub const CLASS: &str = "GuesthouseGuestAppTray";
 /// The icon's clicks, as the shell sends them.
 const ICON_MESSAGE: u32 = WM_APP + 1;
-/// The timer that keeps the tooltip current.
+/// The app's own word to the tray to take its icon away and end, as it quits.
+const STOP_MESSAGE: u32 = WM_APP + 2;
+/// A report saved from the menu: its balloon, on the tray's thread.
+const SAVED_MESSAGE: u32 = WM_APP + 3;
+/// The timer that keeps the icon and tooltip current, the icon in, and says the notices: the tray's
+/// only regular work, as often as the facts are read while the window is shut.
 const TIP_TIMER: usize = 1;
-const TIP_EVERY_MS: u32 = 5000;
+const TIP_EVERY_MS: u32 = 10_000;
+/// Notices waiting for the person to leave a full-screen program; the oldest go past this.
+const MOST_WAITING: usize = 3;
 
 const MENU_OPEN: usize = 1;
 const MENU_SHARE: usize = 2;
 const MENU_COPY: usize = 3;
 const MENU_QUIT: usize = 4;
+const MENU_SAVE: usize = 5;
+const MENU_HEADLINE: usize = 6;
+const MENU_DISPLAY: usize = 7;
+const MENU_GRAPHICS: usize = 8;
+const MENU_LOGS: usize = 9;
+const MENU_SUMMARY: usize = 10;
 
 /// The message a second start sends: open the window.
 pub fn open_message() -> u32 {
@@ -58,12 +86,27 @@ fn taskbar_created() -> u32 {
 struct State {
     commands: Sender<Command>,
     shared: Arc<Shared>,
-    icon: HICON,
+    icons: Icons,
+    headline: Label,
     tip: String,
+    /// Whether the shell has the icon.
+    added: bool,
+    /// The facts last looked at for notices, by their look's number.
+    seen: u64,
+    watch: Watch,
+    waiting: Vec<Notice>,
+    started: Instant,
+    promoter: Promoter,
+    /// What the last balloon was: a saved report's opens its folder when clicked, a notice's the
+    /// window.
+    balloon_path: Option<PathBuf>,
+    /// The row a notice's balloon is about, to open the window at.
+    balloon_row: Option<Row>,
+    saved: Option<Result<PathBuf, String>>,
 }
 
-// SAFETY: the icon handle is used only on the tray's own thread.
-unsafe impl Send for State {}
+/// A report being saved from the menu: one at a time.
+static SAVING: AtomicBool = AtomicBool::new(false);
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -79,7 +122,7 @@ impl Tray {
         let window = self.window.load(Ordering::Acquire) as HWND;
         if !window.is_null() {
             // SAFETY: the tray's window; a gone one makes the post fail, no more.
-            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            unsafe { PostMessageW(window, STOP_MESSAGE, 0, 0) };
             let _ = self.thread.join();
         }
     }
@@ -95,12 +138,28 @@ pub fn start(commands: Sender<Command>, shared: Arc<Shared>) -> Option<Tray> {
         .name("tray".into())
         .spawn(move || {
             let Some(hwnd) = make_window() else {
+                // SAFETY: straight after the failed call.
+                log::say(&format!("tray: no window for the icon (error {})", unsafe { GetLastError() }));
                 let _ = ready.send(false);
                 return;
             };
             handle.store(hwnd as isize, Ordering::Release);
-            *STATE.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(State { commands, shared, icon: load_icon(), tip: "Guesthouse".to_owned() });
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
+                commands,
+                shared,
+                icons: Icons::load(),
+                headline: Label { text: String::new(), tone: Tone::Unknown },
+                tip: "Guesthouse".to_owned(),
+                added: false,
+                seen: 0,
+                watch: Watch::default(),
+                waiting: Vec::new(),
+                started: Instant::now(),
+                promoter: Promoter::new(),
+                balloon_path: None,
+                balloon_row: None,
+                saved: None,
+            });
             add_icon(hwnd);
             // SAFETY: the window is this thread's.
             unsafe { SetTimer(hwnd, TIP_TIMER, TIP_EVERY_MS, None) };
@@ -124,18 +183,19 @@ fn make_window() -> Option<HWND> {
         return None;
     }
     let title = wide("Guesthouse");
-    // SAFETY: the class is registered; a message-only window has no parent but HWND_MESSAGE.
+    // SAFETY: the class is registered. A tool window that is never shown has no taskbar button and
+    // nothing on screen; it has no parent, so it hears the shell's broadcasts.
     let hwnd = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             class.as_ptr(),
             title.as_ptr(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            null_mut(),
             null_mut(),
             instance,
             null(),
@@ -143,22 +203,6 @@ fn make_window() -> Option<HWND> {
     };
     std::mem::forget(class);
     (!hwnd.is_null()).then_some(hwnd)
-}
-
-/// The exe's own icon (resource 1, build.rs), at the tray's size; Windows' plain one without it.
-fn load_icon() -> HICON {
-    // SAFETY: resource 1 of this exe, by number as MAKEINTRESOURCE has it.
-    unsafe {
-        let icon = LoadImageW(
-            GetModuleHandleW(null()),
-            std::ptr::without_provenance::<u16>(1),
-            IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR,
-        );
-        if icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon }
-    }
 }
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -170,41 +214,173 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = ICON_MESSAGE;
     if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        data.hIcon = state.icon;
+        data.hIcon = state.icons.for_tone(state.headline.tone);
         let tip: Vec<u16> = state.tip.encode_utf16().take(data.szTip.len() - 1).collect();
         data.szTip[..tip.len()].copy_from_slice(&tip);
     }
     data
 }
 
+/// Puts the icon in, or its data again where the shell kept it, and says how that went.
 fn add_icon(hwnd: HWND) {
     let data = icon_data(hwnd);
     // SAFETY: data is filled for this thread's window.
-    unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+    // SAFETY: straight after the call.
+    let error = unsafe { GetLastError() };
+    // SAFETY: as above. The shell may still hold the icon from before Explorer restarted.
+    let added = added || unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0;
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else { return };
+    if added != state.added || !added {
+        log::say(&if added {
+            "tray: the icon is in".to_owned()
+        } else {
+            format!("tray: the shell didn't take the icon (error {error}); trying again")
+        });
+    }
+    state.added = added;
 }
 
-/// The tooltip from the last facts: "Guesthouse: Connected to the host".
-fn update_tip(hwnd: HWND) {
-    {
+fn icon_added() -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|state| state.added)
+}
+
+/// The icon, tooltip and menu's first line from the last facts, then the notices they call for.
+fn update(hwnd: HWND) {
+    let (changed, notices) = {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.as_mut() else { return };
-        let tip = match state.shared.facts() {
-            Some(facts) => format!("Guesthouse: {}", facts::connection_label(&facts).text),
-            None => "Guesthouse".to_owned(),
-        };
-        if tip == state.tip {
+        state.promoter.step();
+        let looks = state.shared.looks();
+        let facts = (looks != state.seen).then(|| state.shared.facts()).flatten();
+        state.seen = looks;
+        let Some(facts) = facts else {
             return;
-        }
+        };
+        let headline = verdict::headline(&facts);
+        let tip = format!("Guesthouse: {}", headline.text);
+        let changed = tip != state.tip || headline.tone != state.headline.tone;
         state.tip = tip;
+        state.headline = headline;
+        let now = state.started.elapsed().as_secs();
+        let found = state.watch.look(&facts, now);
+        state.waiting.extend(found);
+        let excess = state.waiting.len().saturating_sub(MOST_WAITING);
+        state.waiting.drain(..excess);
+        let notices = if state.waiting.is_empty() || !accepts_notifications() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut state.waiting)
+        };
+        (changed, notices)
+    };
+    if changed {
+        let data = icon_data(hwnd);
+        // SAFETY: as in add_icon.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
-    let data = icon_data(hwnd);
+    // One balloon shows at a time; the newest says the most.
+    if let Some(notice) = notices.last() {
+        log::say(&format!("tray: notice: {}", notice.title()));
+        let flags = if notice.is_warning() { NIIF_WARNING } else { NIIF_ERROR };
+        balloon(hwnd, notice.title(), &notice.text(), flags, None);
+        let row = match notice {
+            Notice::ConnectionLost => Row::Service,
+            Notice::DisplayDriver { .. } => Row::DisplayDriver,
+            Notice::ToolsUpdated { .. } => Row::Tools,
+        };
+        if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            state.balloon_row = Some(row);
+        }
+    }
+}
+
+/// Whether the person may be told something now: not while a full-screen program, a presentation
+/// or quiet hours have the screen.
+fn accepts_notifications() -> bool {
+    let mut state = 0;
+    // SAFETY: written by the call.
+    let asked = unsafe { SHQueryUserNotificationState(&mut state) } >= 0;
+    !asked || state == QUNS_ACCEPTS_NOTIFICATIONS
+}
+
+/// A balloon from the icon, as Windows shows it: a toast on Windows 10 and 11.
+fn balloon(hwnd: HWND, title: &str, text: &str, flags: u32, path: Option<PathBuf>) {
+    if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        state.balloon_path = path;
+        state.balloon_row = None;
+    }
+    let mut data = icon_data(hwnd);
+    data.uFlags |= NIF_INFO;
+    data.dwInfoFlags = flags;
+    let copy = |into: &mut [u16], text: &str| {
+        let units: Vec<u16> = text.encode_utf16().take(into.len() - 1).collect();
+        into[..units.len()].copy_from_slice(&units);
+    };
+    copy(&mut data.szInfoTitle, title);
+    copy(&mut data.szInfo, text);
     // SAFETY: as in add_icon.
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
+/// Saves a report on a thread of its own, then tells the tray's window.
+fn save_report(hwnd: HWND) {
+    if SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let facts =
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|state| state.shared.facts());
+    let window = hwnd as isize;
+    let started = std::thread::Builder::new().name("report".into()).spawn(move || {
+        let saved = save::save(facts.as_ref());
+        if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            state.saved = Some(saved);
+        }
+        SAVING.store(false, Ordering::Release);
+        // SAFETY: the tray's window; a gone one makes the post fail, no more.
+        unsafe { PostMessageW(window as HWND, SAVED_MESSAGE, 0, 0) };
+    });
+    if started.is_err() {
+        SAVING.store(false, Ordering::Release);
+    }
+}
+
+fn say_saved(hwnd: HWND) {
+    let saved = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|state| state.saved.take());
+    match saved {
+        Some(Ok(path)) => {
+            log::say("tray: report saved");
+            let text = format!("{}\nClick to show it in its folder.", path.display());
+            balloon(hwnd, "Report saved", &text, NIIF_INFO, Some(path));
+        }
+        Some(Err(error)) => {
+            log::say(&format!("tray: the report wasn't saved: {error}"));
+            balloon(hwnd, "The report wasn't saved", &error, NIIF_WARNING, None);
+        }
+        None => {}
+    }
+}
+
+fn balloon_clicked() {
+    let (path, row) = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .map(|state| (state.balloon_path.take(), state.balloon_row.take()))
+        .unwrap_or_default();
+    match (path, row) {
+        (Some(path), _) => {
+            act::show_in_folder(&path);
+        }
+        (None, Some(row)) => send(Command::OpenAt(row)),
+        (None, None) => send(Command::Open),
+    }
+}
+
 fn send(command: Command) {
     if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let _ = state.commands.send(command);
+        let _ = state.commands.unbounded_send(command);
     }
 }
 
@@ -230,11 +406,28 @@ fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
+    let headline = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|state| state.headline.text.clone())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "Looking at this guest…".to_owned());
+    item(menu, MENU_HEADLINE, &headline, true);
+    // SAFETY: as above.
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) };
     item(menu, MENU_OPEN, "Open Guesthouse", false);
     item(menu, MENU_SHARE, "Open shared folder", !has_share());
     // SAFETY: as above.
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) };
+    item(menu, MENU_DISPLAY, "Display settings", false);
+    item(menu, MENU_GRAPHICS, "Graphics settings", false);
+    item(menu, MENU_LOGS, "Logs folder", false);
+    // SAFETY: as above.
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) };
+    item(menu, MENU_SAVE, "Save report", SAVING.load(Ordering::Acquire));
     item(menu, MENU_COPY, "Copy diagnostics", false);
+    item(menu, MENU_SUMMARY, "Copy summary", false);
     // SAFETY: as above.
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) };
     item(menu, MENU_QUIT, "Quit", false);
@@ -262,6 +455,11 @@ fn show_menu(hwnd: HWND) {
         MENU_OPEN => send(Command::Open),
         MENU_SHARE => send(Command::OpenShare),
         MENU_COPY => send(Command::CopyDiagnostics),
+        MENU_SAVE => save_report(hwnd),
+        MENU_DISPLAY => send(Command::OpenUri(super::DISPLAY_SETTINGS)),
+        MENU_GRAPHICS => send(Command::OpenUri(super::GRAPHICS_SETTINGS)),
+        MENU_LOGS => send(Command::OpenLogsFolder),
+        MENU_SUMMARY => send(Command::CopySummary),
         MENU_QUIT => send(Command::Quit),
         _ => {}
     }
@@ -273,15 +471,37 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             match lparam as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => send(Command::Open),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                NIN_BALLOONUSERCLICK => balloon_clicked(),
                 _ => {}
             }
             0
         }
         WM_TIMER if wparam == TIP_TIMER => {
-            update_tip(hwnd);
+            if icon_added() {
+                update(hwnd);
+            } else {
+                add_icon(hwnd);
+            }
             0
         }
+        // A screen's mode changed: look now, for the timeline and the window.
+        WM_DISPLAYCHANGE => {
+            if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                state.shared.look_now();
+            }
+            // SAFETY: Windows' own handling too.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        SAVED_MESSAGE => {
+            say_saved(hwnd);
+            0
+        }
+        // Asked to close from outside, as by taskkill: the app quits, which stops the tray.
         WM_CLOSE => {
+            send(Command::Quit);
+            0
+        }
+        STOP_MESSAGE => {
             let data = icon_data(hwnd);
             // SAFETY: the icon added for this window, and the window itself.
             unsafe {
@@ -289,6 +509,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 Shell_NotifyIconW(NIM_DELETE, &data);
                 DestroyWindow(hwnd);
             }
+            // The icons go with the tray.
+            drop(STATE.lock().unwrap_or_else(|e| e.into_inner()).take());
             0
         }
         WM_DESTROY => {
@@ -301,6 +523,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             0
         }
         _ if message == taskbar_created() => {
+            log::say("tray: the taskbar came back");
             add_icon(hwnd);
             0
         }

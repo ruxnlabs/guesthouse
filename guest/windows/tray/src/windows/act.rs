@@ -28,6 +28,28 @@ pub fn open_folder(drive: &str) -> bool {
     shell("open", &target, None, SW_SHOWNORMAL, null_mut())
 }
 
+/// Opens Explorer on a file's folder with the file chosen, as after Save report.
+pub fn show_in_folder(path: &std::path::Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    // Explorer reads `/select,"path"` itself, not as C's quoting has it.
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    std::process::Command::new(format!(r"{}\explorer.exe", root.trim_end_matches('\\')))
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .is_ok()
+}
+
+/// Opens one of Windows' own settings pages or apps by its URI, as `ms-settings:display`. Only the
+/// app's own constant URIs come here.
+pub fn open_uri(uri: &str) -> bool {
+    shell("open", uri, None, SW_SHOWNORMAL, null_mut())
+}
+
+/// Opens Explorer on a folder by its path.
+pub fn open_path(path: &str) -> bool {
+    shell("open", path, None, SW_SHOWNORMAL, null_mut())
+}
+
 /// Opens a log in Notepad.
 pub fn open_log(path: &str) -> bool {
     std::process::Command::new(format!(r"{}\notepad.exe", system32())).arg(path).spawn().is_ok()

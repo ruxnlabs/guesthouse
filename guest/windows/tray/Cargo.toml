@@ -21,29 +21,46 @@ guesthouse-basics.workspace = true
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 guesthouse-ui.workspace = true
+# A channel the window's side awaits, so it sleeps until the tray or a look has something; the
+# same crate guesthouse-ui already builds with.
+futures = "0.3"
 # The window's handle, as `guesthouse-ui` takes it, to bring it to the front.
 raw-window-handle = "0.6"
 # What the facts are read from: the service manager, cfgmgr32 and SetupAPI for devices, the display
 # settings, the processes in this session and their command lines (ntdll), mapped drives (WNet), the
-# registry, the clipboard, and the shell for the tray icon, Explorer and the consent prompt.
+# registry, the clipboard, and the shell for the tray icon, Explorer and the consent prompt. For the
+# saved report and the screens' refresh and HDR: display configuration, local accounts (NetManagement),
+# times, COM for Media Foundation's encoders, and the Desktop's path.
 windows-sys = { version = "0.61", features = [
+    "Wdk_Graphics_Direct3D",
     "Wdk_System_Threading",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_WNet",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_EventLog",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

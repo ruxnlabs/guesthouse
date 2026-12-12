@@ -1,12 +1,12 @@
 //! One app in each session. A mutex in the session's own namespace says whether one runs already; if
 //! it does, its tray window is asked to open its window, and this one ends.
 
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, FindWindowExW, HWND_MESSAGE, PostMessageW,
+    ASFW_ANY, AllowSetForegroundWindow, FindWindowW, PostMessageW,
 };
 
 use super::tray::{CLASS, open_message};
@@ -51,8 +51,8 @@ fn wake_the_other() {
     let class = wide(CLASS);
     // The other may still be starting: its tray window comes a moment after its mutex.
     for _ in 0..20 {
-        // SAFETY: the class ends with a nul; message-only windows are searched under HWND_MESSAGE.
-        let other = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null()) };
+        // SAFETY: the class ends with a nul. Only this session's desktop is searched.
+        let other = unsafe { FindWindowW(class.as_ptr(), null()) };
         if !other.is_null() {
             // SAFETY: a window handle Windows just gave; a gone window makes the post fail, no more.
             unsafe {
