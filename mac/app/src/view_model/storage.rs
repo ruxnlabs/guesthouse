@@ -59,6 +59,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
             subtitle: "Takes a fallback snapshot automatically before startup if configuration changes."
                 .into(),
         }),
+        each_start: None,
         snapshots: snaps,
         can_take: off,
         why_not: (!off).then(|| "Shut down the machine before taking or reverting snapshots.".into()),
