@@ -37,12 +37,57 @@ static void emit_copy_buf_tex(struct wm_kosm_enc *e, uint32_t op, uint32_t opt,
 	e->sub_ops++;
 }
 
-static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
+// DXMT emits a separate copy for each word of WriteBufferImmediate.
+// Adjacent words can share one copy if the whole source and destination
+// ranges are disjoint. Private buffer IDs can alias via a placed heap.
+static const struct wmtcmd_base *copy_run(const struct wmtcmd_base *cmd, struct kosm_s_copy_buffer *cp)
+{
+	const struct wmtcmd_blit_copy_from_buffer_to_buffer *first = (const void *)cmd;
+	uint64_t src_left, dst_left, limit;
+	uint32_t src = cp->src.offset, dst = cp->dst.offset;
+	uint32_t wire_limit = UINT32_MAX - (src > dst ? src : dst);
+
+	if (!first->copy_length ||
+	    first->src_offset > UINT32_MAX || first->dst_offset > UINT32_MAX ||
+	    first->src_offset > src || first->dst_offset > dst)
+		return cmd;
+	if (!wm_kosm_buf_info(first->src, first->src_offset, NULL, NULL, &src_left, NULL) ||
+	    !wm_kosm_buf_info(first->dst, first->dst_offset, NULL, NULL, &dst_left, NULL))
+		return cmd;
+	limit = src_left < dst_left ? src_left : dst_left;
+	if (limit > wire_limit)
+		limit = wire_limit;
+	if (cp->src.region == cp->dst.region) {
+		uint32_t distance = src > dst ? src - dst : dst - src;
+
+		if (limit > distance)
+			limit = distance;
+	}
+	if (first->copy_length > limit)
+		return cmd;
+	while (cp->size < limit && cmd->next.ptr) {
+		const struct wmtcmd_base *base = cmd->next.ptr;
+		if (base->type != WMTBlitCommandCopyFromBufferToBuffer)
+			break;
+		const struct wmtcmd_blit_copy_from_buffer_to_buffer *next = (const void *)base;
+
+		if (next->src != first->src ||
+		    next->dst != first->dst || next->src_offset != first->src_offset + cp->size ||
+		    next->dst_offset != first->dst_offset + cp->size || !next->copy_length ||
+		    next->copy_length > limit - cp->size)
+			break;
+		cp->size += (uint32_t)next->copy_length;
+		cmd = (const void *)next;
+	}
+	return cmd;
+}
+
+static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
 {
 	struct wm_kosm_cb *cb = e->cb;
 
 	if (cmd->type == WMTBlitCommandNop)
-		return;
+		return cmd;
 	if (e->sub_ops > 0 && cmd->type != WMTBlitCommandWaitForFence &&
 	    cmd->type != WMTBlitCommandUpdateFence &&
 	    cmd->type != WMTBlitCommandWriteTimestamp)
@@ -63,6 +108,14 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 		cp->src = sref;
 		cp->dst = dref;
 		cp->size = (uint32_t)c->copy_length;
+		const struct wmtcmd_base *base = cmd->next.ptr;
+		if (base && base->type == WMTBlitCommandCopyFromBufferToBuffer) {
+			const struct wmtcmd_blit_copy_from_buffer_to_buffer *next = (const void *)base;
+			if (next->dst_offset - c->dst_offset == c->copy_length &&
+			    !(sref.region & dref.region & KOSM_REF_BUFFER_BIT) &&
+			    next->src_offset - c->src_offset == c->copy_length)
+				cmd = copy_run(cmd, cp);
+		}
 		e->sub_ops++;
 		break;
 	}
@@ -338,6 +391,7 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 		wm_kosm_fail_cb(cb, "unsupported blit command");
 		break;
 	}
+	return cmd;
 }
 
 static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
@@ -495,7 +549,7 @@ void wm_kosm_encode_blit(obj_handle_t encoder, const struct wmtcmd_base *cmd_hea
 
 	if (e && !e->ended && e->kind == 1) {
 		for (; cmd_head && !e->cb->failed; cmd_head = (const struct wmtcmd_base *)cmd_head->next.ptr)
-			handle_blit_cmd(e, cmd_head);
+			cmd_head = handle_blit_cmd(e, cmd_head);
 	}
 	LeaveCriticalSection(&lock);
 }
