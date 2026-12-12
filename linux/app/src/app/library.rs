@@ -56,8 +56,10 @@ impl App {
             self.take_status(id, status);
             let open = report.open_windows.get(id).cloned().unwrap_or_default();
             let counted = report.counters.get(id).copied();
+            let waiting = report.waiting.get(id).cloned();
             if let Some(entry) = self.entry_mut(id) {
                 entry.open = open;
+                entry.waiting = waiting;
                 entry.taking = counted.map(|(at, now)| {
                     let before = entry.counters.as_ref();
                     let elapsed = before.map_or_else(Default::default, |(then, _)| at.duration_since(*then));

@@ -100,6 +100,7 @@ pub mod slots;
 pub mod snapshot_state;
 pub mod snapshots;
 pub mod start_checks;
+pub mod started_on;
 pub mod stopped;
 pub mod system_drive;
 pub mod tasks;

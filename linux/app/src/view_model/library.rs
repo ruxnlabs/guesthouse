@@ -70,6 +70,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         activity_lines: lines,
         log_problem_count: usize::from(!status.error.is_empty()),
         use_rows: super::taking::rows(app, entry),
+        needs_restart_banner: entry.waiting.clone().filter(|_| status.state == State::Running),
         ..MachineVm::default()
     }
 }

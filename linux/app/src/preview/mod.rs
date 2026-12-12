@@ -133,6 +133,14 @@ fn set_state(app: &mut App, id: &str, state: State) {
             read_per_second: Some(42_300_000),
             written_per_second: Some(6_100_000),
         });
+        // And something this PC got since its start, so the notice shows.
+        let then = guesthouse_app_core::started_on::StartedOn { app: "0.19.1".into(), ..Default::default() };
+        let now = guesthouse_app_core::started_on::StartedOn {
+            app: guesthouse_app_core::updates::VERSION.into(),
+            ..Default::default()
+        };
+        entry.waiting = guesthouse_app_core::started_on::said(&then, &now)
+            .filter(|_| state == State::Running && entry.machine.has_gpu());
     }
 }
 

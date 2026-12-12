@@ -57,7 +57,7 @@ fn due(risk: Risk, signature: String) -> Pending {
 
 /// The version of the driver this machine's card maker has on this PC, whose files a start puts in
 /// the guest. A new one is a new change, as a new build of the app is.
-fn host_driver_version(context: &Context, machine: &Machine) -> Option<String> {
+pub(crate) fn host_driver_version(context: &Context, machine: &Machine) -> Option<String> {
     match machine_maker(machine) {
         GpuMaker::Nvidia => {
             read_setup(context).get("driver_version").and_then(|version| version.as_str().map(str::to_owned))
