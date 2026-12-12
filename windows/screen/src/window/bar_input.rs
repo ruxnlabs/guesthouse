@@ -228,7 +228,8 @@ fn act(window: HWND, hit: Hit) {
             Hit::Close => {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-            Hit::Guest | Hit::Drag | Hit::Edge(_) => {}
+            // Capture is the Linux screen's button; this bar's set (WINDOWS_BUTTONS) has none.
+            Hit::Guest | Hit::Drag | Hit::Capture | Hit::Edge(_) => {}
         }
     }
 }
