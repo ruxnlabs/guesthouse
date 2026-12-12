@@ -42,15 +42,45 @@ the device and removes these optional files from a reused helpers folder.
 
 The guest uses the Linux VirtIO-FS driver and the tag `guesthouse-fs`. QEMU
 keeps the virtqueues and sends up to four FUSE requests over private pipes.
-The read-only service runs with the Mac user's privileges, without a sandbox
-or access to guest RAM. Use a trusted guest and folder. Avoid moving the
-export root or moving subtrees out of the export while in use.
+The service has no mapping of guest RAM. Keep the matching QEMU and
+`guesthouse-fsd` together. The required `--sandbox` argument prevents
+mixing the new pair with either program from the earlier unsandboxed build.
 
 Each open directory gets a snapshot of up to 8,192 entries including dot
 entries. The service supports 32 open directory streams and 2,048 live nodes,
 subject to the process file descriptor limit. A new mount resets its state.
 After a service failure, a five-second request timeout or a device reset with
 requests in flight, stop the machine and start it again to recreate the service.
+
+### File service sandbox
+
+QEMU starts the helper with an empty environment. Before starting workers or
+reading the first request, the helper checks the inherited descriptors, opens
+the Mac user's directory without following symlinks and applies a deny-by-default
+Seatbelt profile. It passes the path from the open directory as a parameter.
+The profile allows reads of data and metadata under that path. The helper closes
+standard error after startup, leaving only the export and the two QEMU pipes.
+If the private macOS interface `sandbox_init_with_parameters` is missing or
+setup fails, the helper exits and the share fails without a fallback.
+
+Use a dedicated folder and a trusted guest. The sandbox covers the file service
+only. Its read permission covers the whole subtree, including files the FUSE
+handler hides. Do not move the root or move subtrees out while sharing. The
+profile follows a path and open descriptors can outlive a rename or replacement.
+
+To check the profile directly on a Mac, run this from the repository root.
+It reads a test file and checks that macOS denies a sibling read, a symlink
+to that sibling, metadata access outside the folder, writes and a TCP bind.
+
+```sh
+(
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    xcrun clang -O2 -Wall -Wextra -Werror qemu/mac/virtiofs/test-sandbox.c -o "$tmp/check"
+    (cd "$tmp" && ./check)
+)
+```
 
 ## Building it
 

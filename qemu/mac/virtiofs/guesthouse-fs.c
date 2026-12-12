@@ -304,8 +304,11 @@ static void realize(DeviceState *dev, Error **errp)
     }
     g_autofree char *dir = g_path_get_dirname(exe);
     g_autofree char *service = g_build_filename(dir, "guesthouse-fsd", NULL);
-    char *args[] = { service, fs->path, NULL };
-    if (!g_spawn_async_with_pipes(NULL, args, NULL,
+    /* Older helpers without a sandbox reject this argument. GLib closes
+     * unrelated descriptors. Do not pass along QEMU's environment either. */
+    char *args[] = { service, "--sandbox", fs->path, NULL };
+    char *env[] = { NULL };
+    if (!g_spawn_async_with_pipes("/", args, env,
                                   G_SPAWN_CLOEXEC_PIPES | G_SPAWN_DO_NOT_REAP_CHILD,
                                   NULL, NULL, &pid, &fs->tx, &fs->rx, NULL, &error)) {
         error_setg(errp, "guesthouse-fsd: %s", error->message);

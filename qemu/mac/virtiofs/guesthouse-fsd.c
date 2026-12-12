@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <libproc.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include "fsd-sandbox.h"
 #include "wire.h"
 
 #define MAX_NODES 2048
@@ -534,15 +536,42 @@ static void submit(const struct ghfs_request *r)
     dispatch_group_async_f(group, workers[h->unique % FS_DEPTH], copy, run_job);
 }
 
+/* Before opening the export, require only the two anonymous pipes and
+ * stderr for startup diagnostics. Check one extra slot to catch overflow. */
+static bool service_pipes(void)
+{
+    struct proc_fdinfo fds[4];
+    int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, sizeof(fds));
+    if (bytes != 3 * sizeof(*fds)) {
+        return false;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        if (fds[i].proc_fd != STDERR_FILENO &&
+            (fds[i].proc_fdtype != PROX_FDTYPE_PIPE ||
+             (fds[i].proc_fd != STDIN_FILENO && fds[i].proc_fd != STDOUT_FILENO))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2 || argv[1][0] != '/' || !argv[1][1]) {
+    if (argc != 3 || strcmp(argv[1], "--sandbox") || argv[2][0] != '/' ||
+        !argv[2][1] || !service_pipes()) {
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
     struct stat st;
-    int fd = open(argv[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    int fd = open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
     if (fd < 0 || fstat(fd, &st) || st.st_uid != getuid()) {
+        return 1;
+    }
+    if (!sandbox_export(fd)) {
+        fprintf(stderr, "guesthouse-fsd: cannot sandbox the shared folder\n");
+        return 1;
+    }
+    if (close(STDERR_FILENO)) {
         return 1;
     }
     nodes[0] = (Node){ .id = FUSE_ROOT_ID, .ino = st.st_ino, .fd = fd, .dir = true };

@@ -136,6 +136,12 @@ and `ro,nosuid,nodev`. The service exposes ordinary files and directories on the
 same volume owned by your Mac account. It skips dot names, symlinks, multiply
 linked files and special files. All guest users can read the exposed files.
 
+Before handling guest requests, `guesthouse-fsd` enters a read-only
+[macOS sandbox](../qemu/mac/README.md#file-service-sandbox) for the chosen
+folder. If that fails, the share stays unavailable. Keep sensitive files,
+including hidden ones, out of the folder. Leave the folder in place while the
+machine runs. An open file may remain readable after you move or replace it.
+
 If the mount fails, check `systemctl status guesthouse-share.service` in Linux.
 There is no automatic fallback. To return to 9p, shut down the machine and run
 `guesthouse-vm set NAME share-virtiofs off`. This preserves the read-only setting.
