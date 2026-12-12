@@ -47,7 +47,7 @@ $restartLine = 'Windows has to restart to finish taking the display driver out'
 # the catalog each names, which reads the same in every language, then the publisher Guesthouse Tools'
 # setup trusted for a signed build (publisher.txt) and the certificate a host made for a build it signed
 # on this machine. Says what it did; what Windows won't do is said, and the rest goes on.
-function Remove-DisplayDriver {
+function Remove-DisplayDriver([string]$Published) {
     foreach ($folder in $Data) { Remove-Item -LiteralPath (Join-Path $folder 'take-over.txt') -Force -ErrorAction SilentlyContinue }
     $restart = $false
     $devices = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
@@ -59,7 +59,7 @@ function Remove-DisplayDriver {
         if ($LASTEXITCODE -in 0, 3010) { "removed the display device $($device.InstanceId)" }
         else { "Windows would not remove the display device $($device.InstanceId) ($LASTEXITCODE): $said" }
     }
-    $published = @(Get-ChildItem -Path $InfFolder -Filter 'oem*.inf' -ErrorAction SilentlyContinue |
+    $published = @(Get-ChildItem -Path $Published -Filter 'oem*.inf' -ErrorAction SilentlyContinue |
             Where-Object { Select-String -LiteralPath $_.FullName -Pattern '^\s*CatalogFile\s*=\s*GuesthouseDisplay\.cat\s*$' -Quiet })
     foreach ($inf in $published) {
         $said = (pnputil /delete-driver $inf.Name /uninstall /force) -join ' '
@@ -146,7 +146,7 @@ foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
     "removed the task $($task.TaskName)"
 }
 Stop-FromFolders
-$driverSaid = @(Remove-DisplayDriver)
+$driverSaid = @(Remove-DisplayDriver $InfFolder)
 
 foreach ($rule in 'gpupv-agent', 'gpupv-files', 'gpupv-app-windows') {
     if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) {
