@@ -118,6 +118,9 @@ function Test-ToolsAnswer([string]$Answer) {
 # setup program has written in the entry by now. guest-tools.ps1 finds them in place and writes nothing
 # over them; it makes the service's copies of the program and the rest.
 function Install-GuestTools {
+    # guest-tools.ps1 reads $files, $version and $refresh from here, as it does from a start's lines.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', '')]
+    param()
     $files = @{}
     foreach ($name in $toolsFiles) { $files[$name] = [IO.File]::ReadAllBytes((Join-Path $app $name)) }
     $version = "$((Get-ItemProperty -LiteralPath $entryKey -ErrorAction SilentlyContinue).DisplayVersion)"

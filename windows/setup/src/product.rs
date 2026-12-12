@@ -8,9 +8,7 @@
 //! everything Guesthouse runs in an x64 Windows machine on a Linux or Windows PC
 //! (src/product/tools.rs).
 
-#[cfg(all(feature = "guest", feature = "tools"))]
-compile_error!("one product at a time: `guest` or `tools`, not both");
-
+// One product at a time; with both features, as `--all-features` builds it, it is `guest`.
 #[cfg(not(any(feature = "guest", feature = "tools")))]
 mod host;
 #[cfg(not(any(feature = "guest", feature = "tools")))]

@@ -857,6 +857,8 @@ fn keep_ended_run(context: &Context, action: &str) {
 }
 
 #[cfg(test)]
+mod nvapi_wrapper_tests;
+#[cfg(test)]
 mod system_drive_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -87,7 +87,8 @@ if [ -f "$build/GuesthouseDisplay.cat" ]; then
 	[ "$(head -c 1 "$build/GuesthouseDisplay.cat" | od -An -tx1 | tr -d ' ')" = 30 ] ||
 		die "$build/GuesthouseDisplay.cat isn't a catalog."
 	for name in GuesthouseDisplay.dll GuesthouseDisplay.inf; do
-		[ ! "$build/$name" -nt "$build/GuesthouseDisplay.cat" ] ||
+		# find, as POSIX sh's test has no -nt.
+		[ -z "$(find "$build/$name" -prune -newer "$build/GuesthouseDisplay.cat")" ] ||
 			die "$build/$name is newer than the catalog: make the catalog again from this build."
 	done
 else
