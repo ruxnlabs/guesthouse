@@ -12,10 +12,11 @@ use crate::actions::devices::facts::DevicesFacts;
 use crate::app::{App, Entry};
 use guesthouse_app_core::lean::what_it_does;
 use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::profile;
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::areas::devices::{
-    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm,
-    QuestionVm, StepperVm, SwitchVm,
+    ButtonVm, CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesRow, DevicesStepper,
+    DevicesSwitch, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 use std::path::Path;
 
@@ -27,6 +28,9 @@ const VRAM_NOTE: &str = "The most video memory one program in Windows can have. 
 const PIN_NOTE: &str = "Keeps the VM on the CPU's best cores for a game: the ones beside its 3D V-Cache, its performance cores, \
      or the cores that share one cache. The other cores are left to this PC. Where every core is alike, \
      this PC keeps the first two and the VM has the rest.";
+const PROFILE_NOTE: &str = "Sets the cores, the RAM and Core Pinning below in one go, sized for this PC. \
+     Light is for a VM that runs beside your work, Gaming gives it the CPU's best cores and half the memory. \
+     Change any of the three by hand and the VM has a profile of its own.";
 const START_NOTE: &str =
     "Starts this machine when Guesthouse starts at login. That is turned on in Preferences.";
 const WINDOWS_ACCOUNT: &str =
@@ -166,10 +170,35 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         machine.vcache_pin,
         off && !vcache.is_empty(),
     );
+    let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin];
+    if let Some(facts) = facts {
+        rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, off)));
+    }
     CardVm {
         title: "Processor and Memory".to_owned(),
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
-        rows: vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin],
+        rows,
+    }
+}
+
+/// The performance profiles: the one whose sizes the machine has is chosen, and none when its cores,
+/// memory or pinning were set by hand to something else.
+fn profiles(machine: &Machine, pc: &profile::Pc, off: bool) -> ChoiceVm<DevicesChoice> {
+    let has = profile::matching(machine, pc);
+    let each = |which: profile::Profile| format!("{}: {}", which.name(), profile::sizes(which, pc).said());
+    ChoiceVm {
+        key: DevicesChoice::Profile,
+        title: "Performance Profile".to_owned(),
+        subtitle: match has {
+            Some(which) => profile::sizes(which, pc).said(),
+            None => format!("Custom: {}", profile::of(machine).said()),
+        },
+        info: format!("{PROFILE_NOTE} On this PC: {}.", profile::ALL.map(each).join(". ")),
+        labels: profile::ALL.map(|which| which.name().to_owned()).to_vec(),
+        chosen: has
+            .and_then(|which| profile::ALL.iter().position(|each| *each == which))
+            .unwrap_or(usize::MAX),
+        can_edit: off,
     }
 }
 

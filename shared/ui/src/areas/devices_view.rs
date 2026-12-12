@@ -2,7 +2,8 @@
 
 use super::devices::{AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, ProgramVm, StepperVm};
 use super::display_view::rows::{
-    Explain, RowText, buttons, card_line, first_row, note_row, question, row, switch_row, titled_card,
+    Explain, RowText, buttons, card_line, choice_row, first_row, note_row, question, row, switch_row,
+    titled_card,
 };
 use super::placement::CardId;
 use super::{Cards, PageCx, SharedEmit};
@@ -131,6 +132,7 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
         DevicesRow::Switch(vm) => switch_row(cx, vm, explain, |key| act(DevicesAction::Toggle(key))),
         DevicesRow::Note(vm) => note_row(cx, vm, explain, act),
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
+        DevicesRow::Choice(vm) => choice_row(cx, vm, explain, |key, n| act(DevicesAction::Choose(key, n))),
         DevicesRow::Question(vm) => {
             question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)))
         }

@@ -9,7 +9,7 @@
 //! keep those places. macOS's and Android's GPU rows are in the Display area's GPU card, beside the
 //! other guests' (`display.rs`). The rows are the Display area's (`SwitchVm`, `NoteVm`, `CardVm`).
 
-pub use super::display::{ButtonVm, CardVm, NoteVm, SwitchVm};
+pub use super::display::{ButtonVm, CardVm, ChoiceVm, NoteVm, SwitchVm};
 use crate::UiImage;
 use crate::model::{AppModel, UiAction};
 use std::sync::Arc;
@@ -45,6 +45,8 @@ pub struct DevicesArea {
 pub enum DevicesRow {
     Switch(SwitchVm<DevicesSwitch>),
     Stepper(StepperVm),
+    /// A row of chips to choose one of, sent as `DevicesAction::Choose`.
+    Choice(ChoiceVm<DevicesChoice>),
     Note(NoteVm<DevicesAction>),
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
@@ -130,6 +132,14 @@ pub enum DevicesSwitch {
     SecureBoot,
 }
 
+/// The Devices area's rows of chips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DevicesChoice {
+    /// The performance profile: cores, memory and pinning set in one go.
+    #[default]
+    Profile,
+}
+
 /// The Devices area's numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DevicesStepper {
@@ -144,6 +154,8 @@ pub enum DevicesStepper {
 pub enum DevicesAction {
     Toggle(DevicesSwitch),
     Step(DevicesStepper, i32),
+    /// The chip with this index of a row of them.
+    Choose(DevicesChoice, usize),
     /// Opens or closes the longer explanation of the row with this id.
     Explain(String),
     /// Puts this text on the clipboard: the view sends it as `UiAction::CopyText`, which the window
