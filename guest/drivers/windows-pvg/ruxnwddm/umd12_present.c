@@ -38,6 +38,7 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 	UMD12_RESOURCE *src = NULL, *dst = NULL;
 	BOOL said;
 	LONG frame;
+	UINT64 conversion_fence = 0;
 
 	if (!out)
 		return;
@@ -58,14 +59,24 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 	umd12_probe_present(cl, q, src);
 	// A buffer of a format the display cannot show: drawn into its BGRA8
 	// texture over the surface first (umd12_present_convert.c).
-	if (src && src->display && cl && umd12_present_convertible(&src->desc))
-		umd12_present_convert(cl->dev, q, src);
+	if (src && src->display && cl && umd12_present_convertible(&src->desc)) {
+		// On synchronous queues the conversion already drains the queue.
+		// Its success alone does not prove that the signal or wait succeeded.
+		UINT64 next = q && !q->async && q->internal_fence ? q->internal_value + 1 : 0;
+
+		if (umd12_present_convert(cl->dev, q, src) && next && next != ~(UINT64)0 &&
+		    q->internal_value == next)
+			conversion_fence = next;
+	}
 	if (dst && dst->inner && src && src->inner && dst != src && cl && cl->inner) {
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
 		cl->has_present = TRUE;
 		out->AddedGpuWork = TRUE;
 	} else {
-		present_ready(cl ? cl->dev : NULL, q);
+		// No more work was submitted here. Require the exact completed
+		// value, retaining normal ordering for async queues and failures.
+		if (!conversion_fence || ID3D12Fence_GetCompletedValue(q->internal_fence) != conversion_fence)
+			present_ready(cl ? cl->dev : NULL, q);
 		if (!dst && src && src->surface_token)
 			umd12_blt_copy_queue(cl ? cl->dev : NULL, q, src);
 		out->AddedGpuWork = FALSE;
