@@ -31,6 +31,7 @@ mod guard;
 mod install;
 use install::{Sizes, Tools};
 mod pairing;
+mod pause;
 mod share;
 mod shared_folder;
 mod start_over;
@@ -174,6 +175,8 @@ struct Shared {
     config: Config,
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
+    /// Held while QMP `stop` or `cont` is sent, so they reach QEMU in the order asked (`pause`).
+    run_state: Mutex<()>,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
     subscribers: Mutex<Vec<(u64, Sender<String>)>>,
@@ -208,6 +211,7 @@ impl Agent {
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
+                run_state: Mutex::new(()),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
@@ -266,6 +270,8 @@ impl Agent {
                 Ok(())
             }
             Op::ForceOff { machine } => self.force_off(&machine),
+            Op::Pause { machine } => self.pause(&machine),
+            Op::Continue { machine } => self.resume(&machine),
             Op::Install {
                 name,
                 guest,
@@ -470,15 +476,20 @@ impl Agent {
     }
 
     fn shut_down(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ShutDown)?;
+        let (ticket, before) = self.ask(id, Event::ShutDown)?;
         let agent = self.clone();
         let id = id.to_string();
-        thread::spawn(move || agent.power_off(&id, ticket));
+        thread::spawn(move || {
+            if before == Status::Paused {
+                agent.continue_to_shut_down(&id, ticket);
+            }
+            agent.power_off(&id, ticket);
+        });
         Ok(())
     }
 
     fn force_off(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ForceOff)?;
+        let (ticket, _) = self.ask(id, Event::ForceOff)?;
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || agent.quit(&id, ticket));
@@ -794,11 +805,12 @@ impl Agent {
                 continue;
             }
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
+            let status = pause::found(&id, &entry.path().join("qmp.sock"));
             let run = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
                 slot.run += 1;
-                slot.status = Some(Status::Running);
+                slot.status = Some(status);
                 slot.pid = Some(pid.clone());
                 slot.run
             };
@@ -847,14 +859,16 @@ impl Agent {
         Ok(slot.run)
     }
 
-    /// A shutdown or force off the user asked for: applies it and returns its ticket.
-    fn ask(&self, id: &str, event: Event) -> Result<u64, String> {
+    /// A shutdown or force off the user asked for: applies it and returns its ticket and the
+    /// status it was asked in.
+    fn ask(&self, id: &str, event: Event) -> Result<(u64, Status), String> {
         let mut slots = lock(&self.shared.slots);
         let slot = slots.entry(id.to_string()).or_default();
-        let new = state::next(&slot.status(), &event).map_err(|refused| refused.0)?;
+        let before = slot.status();
+        let new = state::next(&before, &event).map_err(|refused| refused.0)?;
         slot.ticket += 1;
         self.set(id, slot, new);
-        Ok(slot.ticket)
+        Ok((slot.ticket, before))
     }
 
     /// Applies something that happened, for the run it belongs to (or any run with `None`).

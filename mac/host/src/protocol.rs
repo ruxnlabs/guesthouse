@@ -61,6 +61,11 @@ pub enum Op {
     Shutdown { machine: String },
     /// Check a running guest's clock once after an external QMP continue.
     SyncClock { machine: String },
+    /// Holds a running machine (QMP `stop`); its state becomes `paused`. A paused one is left so.
+    Pause { machine: String },
+    /// Lets a paused machine go on (QMP `cont`) and sets its guest's clock; its state becomes
+    /// `running`. A running one is left so.
+    Continue { machine: String },
     /// Quits QEMU, and ends it if it stays.
     ForceOff { machine: String },
     /// Installs a guest in a new machine called `name`: `guest` is `windows` or `ubuntu`. For
@@ -433,6 +438,20 @@ mod tests {
         let state = MachineState::new("win", &Status::ShuttingDown { stalled: true });
         let line = StateChange::line(state);
         assert!(line.contains(r#""state":"stopping_stalled","reason":null"#));
+    }
+
+    #[test]
+    fn pause_and_continue_go_by_their_names() {
+        assert_eq!(
+            parse_request(r#"{"v":1,"id":1,"op":"pause","machine":"w"}"#).unwrap().op,
+            Op::Pause { machine: "w".into() }
+        );
+        let request = Request { v: VERSION, id: 2, op: Op::Continue { machine: "w".into() } };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(text, r#"{"v":1,"id":2,"op":"continue","machine":"w"}"#);
+        assert_eq!(parse_request(&text).unwrap(), request);
+        let paused = StateChange::line(MachineState::new("w", &Status::Paused));
+        assert_eq!(paused, r#"{"v":1,"event":"state","machine":"w","state":"paused","reason":null}"#);
     }
 
     #[test]
