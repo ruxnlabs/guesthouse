@@ -12,6 +12,7 @@ license.workspace = true
 test-memory = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-jail.workspace = true
 libc = "0.2"
 
 [lints]
