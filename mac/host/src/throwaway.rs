@@ -144,6 +144,7 @@ mod tests {
             sound: false,
             sound_on: true,
             tso: false,
+            large_mtu: false,
             memory_give_back: false,
             kosm_rom: None,
             cores: 2,

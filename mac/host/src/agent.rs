@@ -613,7 +613,14 @@ impl Agent {
                 qemu.display()
             );
         }
-        let mut launch = Launch { sound, tso, ..launch.clone() };
+        let large_mtu = launch.large_mtu && crate::probe::qemu_has_user_mtu(&qemu);
+        if launch.large_mtu && !large_mtu {
+            eprintln!(
+                "guesthouse-agent: {id}: {} does not advertise an MTU for user networking, using the default",
+                qemu.display()
+            );
+        }
+        let mut launch = Launch { sound, tso, large_mtu, ..launch.clone() };
         if launch.secure_boot {
             let mut dirs = Vec::new();
             if let Some(qdir) = qemu.parent() {
