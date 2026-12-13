@@ -19,7 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// in all. Never after an answer.
 const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
-fn slept_ms() -> u64 {
+pub(super) fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: both clock ids are valid on macOS and time is writable.
@@ -37,7 +37,7 @@ impl Wake {
         Self(AtomicU64::new(slept_ms()))
     }
 
-    fn noticed(&self, slept: u64) -> bool {
+    pub(super) fn noticed(&self, slept: u64) -> bool {
         let previous = self.0.fetch_max(slept, Ordering::Relaxed);
         slept.saturating_sub(previous) > THRESHOLD_MS
     }
@@ -56,9 +56,7 @@ enum Look {
 
 impl Agent {
     pub(crate) fn check_for_wake(&self) {
-        if self.shared.wake.noticed(slept_ms()) {
-            self.sync_clock(None);
-        }
+        self.wake(false, slept_ms());
     }
 
     /// Check all running guests on wake, or one after an external continue.

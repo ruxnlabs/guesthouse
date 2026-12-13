@@ -66,6 +66,8 @@ pub enum Op {
     /// Lets a paused machine go on (QMP `cont`) and sets its guest's clock; its state becomes
     /// `running`. A running one is left so.
     Continue { machine: String },
+    /// Simulates a power event on an unsigned agent started with `GUESTHOUSE_DEBUG_POWER=1`.
+    DebugPower { event: String },
     /// Quits QEMU, and ends it if it stays.
     ForceOff { machine: String },
     /// Takes a snapshot called `name` of a machine in any state but starting, shutting down or

@@ -21,13 +21,11 @@ pub(crate) enum Stop {
 /// Never retry a lost stop reply blindly. A subsequent status request runs after QEMU
 /// finishes draining its disks, even if the original client has already disconnected.
 pub(crate) fn stop(socket: &Path) -> io::Result<Stop> {
-    let mut session = Session::open(socket)?;
+    let session = Session::open(socket)?;
     session.stream.set_read_timeout(Some(STOP_TIMEOUT))?;
-    session.stream.write_all(b"{\"execute\":\"stop\"}\r\n")?;
-    match response(&mut session.reader) {
-        Ok(line) => parse_answer(&line).map(|_| Stop::Held),
-        Err(error) => {
-            drop(session);
+    match session.stop()? {
+        Stop::Held => Ok(Stop::Held),
+        Stop::Unconfirmed(error) => {
             match call(socket, "query-status", None).ok().and_then(|v| v["running"].as_bool()) {
                 Some(false) => Ok(Stop::Held),
                 Some(true) => Err(error),
@@ -107,6 +105,16 @@ impl Session {
         (&stream).write_all(CAPABILITIES.as_bytes())?;
         answer(&mut reader)?;
         Ok(Self { stream, reader })
+    }
+
+    /// Distinguish a refused stop from a lost reply. During sleep preparation
+    /// the caller has a single short session and must defer recovery until wake.
+    pub(crate) fn stop(mut self) -> io::Result<Stop> {
+        self.stream.write_all(b"{\"execute\":\"stop\"}\r\n")?;
+        match response(&mut self.reader) {
+            Ok(line) => parse_answer(&line).map(|_| Stop::Held),
+            Err(error) => Ok(Stop::Unconfirmed(error)),
+        }
     }
 
     /// Runs `command` with optional `arguments` and returns its `return` value.
