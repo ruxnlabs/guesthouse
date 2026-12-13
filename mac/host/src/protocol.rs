@@ -63,6 +63,27 @@ pub enum Op {
     SyncClock { machine: String },
     /// Quits QEMU, and ends it if it stays.
     ForceOff { machine: String },
+    /// Asks the guest to power off, as `Shutdown`, and starts the machine again once it has. The
+    /// rest is what a `Start` carries, for that start. Newer than version 1's first agents, which
+    /// answer it as a request they do not know.
+    Restart {
+        machine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qemu: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rmhost: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pvg_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_hz: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_program: Option<String>,
+    },
+    /// Resets a running machine at once, as a reset button does (QMP `system_reset`): the guest
+    /// is not asked and the machine stays running. As new as `Restart`.
+    Reset { machine: String },
     /// Installs a guest in a new machine called `name`: `guest` is `windows` or `ubuntu`. For
     /// Windows `file` is the installer the person chose.
     Install {
@@ -513,6 +534,41 @@ mod tests {
         }
         let line = share_event_line(&ShareInfo::off("w"));
         assert!(line.contains(r#""event":"share""#) && line.contains(r#""state":"off""#));
+    }
+
+    #[test]
+    fn restart_and_reset_are_new_words_and_the_older_power_words_read_as_before() {
+        let restart = parse_request(r#"{"v":1,"id":4,"op":"restart","machine":"w","scale":2}"#).unwrap();
+        assert!(
+            matches!(&restart.op, Op::Restart { machine, scale: Some(2), qemu: None, .. } if machine == "w")
+        );
+        let reset = Request { v: VERSION, id: 5, op: Op::Reset { machine: "w".into() } };
+        let line = serde_json::to_string(&reset).unwrap();
+        assert_eq!(line, r#"{"v":1,"id":5,"op":"reset","machine":"w"}"#);
+        assert_eq!(parse_request(&line).unwrap(), reset);
+        // A restart with nothing but the machine says nothing more on the wire.
+        let bare = Op::Restart {
+            machine: "w".into(),
+            qemu: None,
+            rmhost: None,
+            pvg_host: None,
+            scale: None,
+            refresh_hz: None,
+            share_program: None,
+        };
+        let line = serde_json::to_string(&Request { v: VERSION, id: 6, op: bare }).unwrap();
+        assert_eq!(line, r#"{"v":1,"id":6,"op":"restart","machine":"w"}"#);
+        // The lines older apps send are read as they were.
+        for (line, op) in [
+            (r#"{"v":1,"id":1,"op":"shutdown","machine":"w"}"#, Op::Shutdown { machine: "w".into() }),
+            (r#"{"v":1,"id":1,"op":"force_off","machine":"w"}"#, Op::ForceOff { machine: "w".into() }),
+        ] {
+            assert_eq!(parse_request(line).unwrap().op, op);
+        }
+        // An agent that does not know a word answers with an error for that request, not silence.
+        let (id, why) = parse_request(r#"{"v":1,"id":7,"op":"hibernate","machine":"w"}"#).unwrap_err();
+        assert_eq!(id, 7);
+        assert!(why.contains("unknown variant"), "{why}");
     }
 
     #[test]

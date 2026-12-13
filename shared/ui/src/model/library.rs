@@ -190,6 +190,9 @@ pub struct MachineVm {
     pub can_delete: bool,
     pub can_assign_owner: bool,
     pub activity_lines: Vec<String>,
+    /// Buttons in the Activity Log's header, as (label, action id); the id goes to the host as an
+    /// Overview banner's does (`MacUiAction::OverviewBanner`, Mac host). Empty, none.
+    pub activity_buttons: Vec<(String, String)>,
     pub log_problem_count: usize,
     pub can_watch_again: bool,
     pub sharing: SharingVm,
@@ -206,6 +209,17 @@ pub struct MachineVm {
     pub resource_monitor: Option<ResourceMonitorVm>,
     /// Optional in-machine install progress/failed/done screen (Mac host).
     pub install_view: Option<InstallProgressVm>,
+    /// The more menu's ways to stop or restart the machine, above its own entries (Mac host);
+    /// empty, none.
+    pub power_menu: Vec<PowerEntryVm>,
+}
+
+/// One way to stop or restart a machine, in the more menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PowerEntryVm {
+    pub label: String,
+    pub ask: crate::areas::dialogs::PowerAsk,
+    pub enabled: bool,
 }
 
 impl MachineVm {

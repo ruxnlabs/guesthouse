@@ -20,8 +20,9 @@
 //! itself, as QEMU does on its way out; a signal that ends it leaves the file behind.
 //!
 //! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder, a line
-//! for every `system_powerdown` to `fake-qemu.presses`, and one for every `send-key` to
-//! `fake-qemu.keys`. `query-blockstats` has the installer disc `cd` as a Windows disc's: its boot
+//! for every `system_powerdown` to `fake-qemu.presses`, one for every `send-key` to
+//! `fake-qemu.keys`, and one for every `system_reset` (which it answers and carries on) to
+//! `fake-qemu.resets`. `query-blockstats` has the installer disc `cd` as a Windows disc's: its boot
 //! loader read (a few MB) until a key answers its prompt, then Windows PE (hundreds of MB).
 #![allow(clippy::disallowed_methods)] // a stand-in for trying the agent, reading its own sockets
 
@@ -142,6 +143,10 @@ fn answer(stream: UnixStream, quirks: Quirks) {
     };
     let _ = writeln!(output, "{GREETING}");
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        // Noted before the answer, so whoever got the answer finds it.
+        if line.contains("system_reset") {
+            append_line("fake-qemu.resets", "system_reset");
+        }
         if line.contains("query-blockstats") {
             let _ = writeln!(output, "{}", block_stats());
         } else {

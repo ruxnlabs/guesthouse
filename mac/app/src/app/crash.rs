@@ -26,6 +26,18 @@ impl Note {
         let first = words.next().unwrap_or_default().to_string();
         words.fold(first, |text, word| text + " " + &word.to_lowercase())
     }
+
+    /// The few words a machine's status shows in place of "Off" ("Stopped unexpectedly").
+    pub fn status(&self) -> String {
+        let heading = self.heading();
+        match heading.strip_prefix("Machine ") {
+            Some(rest) => {
+                let mut chars = rest.chars();
+                chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+            }
+            None => heading,
+        }
+    }
 }
 
 /// What a failed machine's state says. An older agent does not say whether it failed at the start
@@ -176,6 +188,19 @@ mod tests {
         let old = failure(&old).unwrap();
         assert_eq!((old.title, old.detail.as_str()), ("Machine Failed", "QEMU exited with status 3"));
         assert_eq!(failure(&state("running", None, "")), None);
+    }
+
+    #[test]
+    fn a_failed_machines_status_says_how_in_a_few_words() {
+        let status = |failure: Option<&str>, lost: bool| {
+            let mut st = state("failed", failure, "x");
+            st.graphics = lost.then_some(GraphicsNews { restarts: 0, lost: true, said: None });
+            super::failure(&st).unwrap().status()
+        };
+        assert_eq!(status(Some("run"), false), "Stopped unexpectedly");
+        assert_eq!(status(Some("start"), false), "Failed to start");
+        assert_eq!(status(Some("run"), true), "Graphics process lost");
+        assert_eq!(status(None, false), "Failed");
     }
 
     #[test]

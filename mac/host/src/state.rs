@@ -219,6 +219,17 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
     }
 }
 
+/// Whether a reset (QMP `system_reset`) fits where the machine stands: only a running machine is
+/// reset, and its status does not change by it.
+pub fn can_reset(status: &Status) -> Result<(), Refused> {
+    match status {
+        Status::Running => Ok(()),
+        Status::Starting => Err(refuse("the machine is still starting; use Force Off".into())),
+        Status::ShuttingDown { .. } => Err(refuse("the machine is shutting down".into())),
+        Status::Stopped | Status::Failed { .. } => Err(refuse("the machine is not running".into())),
+    }
+}
+
 fn refuse(message: String) -> Refused {
     Refused(message)
 }
@@ -288,6 +299,14 @@ mod tests {
         }
         assert!(next(&Stopped, &Event::ForceOff).is_err());
         assert!(next(&failed("x"), &Event::ForceOff).is_err());
+    }
+
+    #[test]
+    fn only_a_running_machine_is_reset() {
+        assert_eq!(can_reset(&Running), Ok(()));
+        for status in [Starting, ShuttingDown { stalled: false }, Stopped, failed("x")] {
+            assert!(can_reset(&status).is_err(), "{status:?}");
+        }
     }
 
     #[test]

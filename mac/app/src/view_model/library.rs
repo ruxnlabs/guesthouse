@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
 use guesthouse_core::{auto_snapshot, network};
+use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
-    InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, ResourceMonitorVm,
+    InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
 };
-use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, MachineVm};
+use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, MachineVm, TabId};
 
 use crate::app::{App, MachineEntry};
 
@@ -16,16 +17,22 @@ use crate::app::{App, MachineEntry};
 pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let m = &entry.machine;
     let is_windows = m.kind == "windows";
+    let live = app.agent_states.get(&m.id);
+    // How a failed machine ended, said on its status, card and Activity Log alike.
+    let failed = live.filter(|_| entry.state == "failed").and_then(crate::app::crash::failure);
     let status = match entry.state.as_str() {
         "starting" => MachineStatus::Starting,
         "running" => MachineStatus::Running,
         "stopping" | "stopping_stalled" => MachineStatus::Stopping,
         "installing" => MachineStatus::Installing { percent: None, label: "Installing".into() },
-        _ => MachineStatus::Off,
+        _ => match &failed {
+            Some(note) => MachineStatus::NeedsSetup { label: note.status() },
+            None => MachineStatus::Off,
+        },
     };
 
     let busy = entry.is_busy();
-    let can_start = status == MachineStatus::Off && !entry.is_installing();
+    let can_start = (status == MachineStatus::Off || failed.is_some()) && !entry.is_installing();
     let can_stop =
         matches!(status, MachineStatus::Running | MachineStatus::Starting | MachineStatus::Stopping);
     let stop_label = if entry.state == "stopping_stalled" || entry.state == "stopping" {
@@ -34,6 +41,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         "Shut Down".into()
     };
     let can_screen = matches!(status, MachineStatus::Running | MachineStatus::Starting);
+    let power_menu = power_menu(&entry.state);
 
     let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
 
@@ -48,14 +56,11 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             is_error: true,
         });
     }
-    let live = app.agent_states.get(&m.id);
-    if entry.state == "failed"
-        && let Some(note) = live.and_then(crate::app::crash::failure)
-    {
+    if let Some(note) = &failed {
         banners.push(OverviewBannerVm {
             id: "start_failed".into(),
             title: note.heading(),
-            detail: note.detail,
+            detail: note.detail.clone(),
             action_label: "Go Back".into(),
             action_id: "dismiss_failed".into(),
             is_error: true,
@@ -85,6 +90,9 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     }
 
     let mut activity = Vec::new();
+    if let Some(note) = &failed {
+        activity.push(format!("{}: {}", note.heading(), note.detail));
+    }
     if entry.state == "stopping_stalled" {
         activity.push("Shutdown is taking longer than expected — use Force Off if needed.".into());
     } else if entry.state == "starting"
@@ -136,6 +144,19 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         .filter(|i| i.state != InstallPhase::Cancelled && !app.seen_installs.contains(&m.id))
         .map(|i| build_install_vm(app, m.name.as_str(), i));
 
+    // What the machine wrote, read only for the machine whose Overview is shown (#997).
+    let mut activity_buttons = Vec::new();
+    let shown = app.tab == TabId::Overview
+        && install_view.is_none()
+        && app.current().is_some_and(|current| current.machine.id == m.id);
+    if shown {
+        let run_dir = guesthouse_core::store::run_folder(&app.machines_dir(), &m.id);
+        activity.extend(app.activity.lines(&app.support_dir, &run_dir, &m.id));
+        if run_dir.is_dir() {
+            activity_buttons.push(("Show in Finder".into(), "show_run_folder".into()));
+        }
+    }
+
     MachineVm {
         id: m.id.clone(),
         name: m.name.clone(),
@@ -154,6 +175,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         credentials,
         no_account: account.is_empty(),
         graphics_summary: "Kosmodrom".into(),
+        graphics_detail: app.gpu_info.as_ref().map(|gpu| gpu.name.clone()).unwrap_or_default(),
         compute_summary: format!("{} cores · {} GB RAM", m.cores, mem_gb),
         compute_detail: format!("{} MB allocated", m.memory_mb),
         network_summary: net_mode.into(),
@@ -163,11 +185,33 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         preview_image: thumb,
         can_delete: !busy,
         activity_lines: activity,
+        activity_buttons,
         overview_banners: banners,
         resource_monitor: build_resource_monitor(app, telem_rss),
         install_view,
+        power_menu,
         ..MachineVm::default()
     }
+}
+
+/// The more menu's power entries for a machine in the agent's `state`: all four while it runs,
+/// what the agent takes otherwise (a starting or stopping machine only goes by Force Off), none
+/// while it is off.
+fn power_menu(state: &str) -> Vec<PowerEntryVm> {
+    let running = state == "running";
+    let alive = matches!(state, "starting" | "running" | "stopping" | "stopping_stalled");
+    if !alive {
+        return Vec::new();
+    }
+    [
+        ("Shut Down", PowerAsk::ShutDown, running),
+        ("Restart", PowerAsk::Restart, running),
+        ("Force Restart", PowerAsk::ForceRestart, running),
+        ("Force Off", PowerAsk::ForceOff, true),
+    ]
+    .into_iter()
+    .map(|(label, ask, enabled)| PowerEntryVm { label: label.into(), ask, enabled })
+    .collect()
 }
 
 fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<ResourceMonitorVm> {

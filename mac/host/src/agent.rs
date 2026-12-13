@@ -67,6 +67,18 @@ pub(crate) struct StartAsk<'a> {
     pub share_program: Option<&'a str>,
 }
 
+/// What a restart starts the machine with once the guest has powered off: a `Start`'s inputs,
+/// kept for that start.
+#[derive(Debug, Default, Clone)]
+struct StartAgain {
+    qemu: Option<String>,
+    rmhost: Option<String>,
+    pvg_host: Option<String>,
+    scale: Option<u32>,
+    refresh_hz: Option<u16>,
+    share_program: Option<String>,
+}
+
 /// What installing a guest needs that a request does not name.
 #[derive(Debug, Clone, Default)]
 pub struct InstallConfig {
@@ -165,6 +177,8 @@ struct Slot {
     share: share::ShareSlot,
     /// The machine's install, when it has one.
     install: install::InstallSlot,
+    /// A restart the user asked for: the machine is started again with this once it stopped.
+    again: Option<StartAgain>,
 }
 
 impl Slot {
@@ -276,6 +290,18 @@ impl Agent {
                 Ok(())
             }
             Op::ForceOff { machine } => self.force_off(&machine),
+            Op::Restart { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => {
+                let again = StartAgain {
+                    qemu: requested(signed, qemu),
+                    rmhost: requested(signed, rmhost),
+                    pvg_host: requested(signed, pvg_host),
+                    scale,
+                    refresh_hz,
+                    share_program: requested(signed, share_program),
+                };
+                self.restart(&machine, again)
+            }
+            Op::Reset { machine } => self.reset(&machine),
             Op::Install {
                 name,
                 guest,
@@ -480,15 +506,56 @@ impl Agent {
     }
 
     fn shut_down(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ShutDown)?;
+        let ticket = self.ask(id, Event::ShutDown, None)?;
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || agent.power_off(&id, ticket));
         Ok(())
     }
 
+    /// A shut down as `shut_down`, after which the machine is started again with `again`: the
+    /// guest is asked, as with the power button, and goes through its own shutdown. A guest that
+    /// does not go stalls as a shutdown does; a force off then ends it for good.
+    fn restart(&self, id: &str, again: StartAgain) -> Result<(), String> {
+        let ticket = self.ask(id, Event::ShutDown, Some(again))?;
+        let agent = self.clone();
+        let id = id.to_string();
+        thread::spawn(move || agent.power_off(&id, ticket));
+        Ok(())
+    }
+
+    /// Starts a machine whose restart was asked for, now that it has stopped.
+    fn start_again(&self, id: &str, again: StartAgain) {
+        let agent = self.clone();
+        let id = id.to_string();
+        thread::spawn(move || {
+            let ask = StartAsk {
+                scale: again.scale,
+                refresh_hz: again.refresh_hz,
+                share_program: again.share_program.as_deref(),
+            };
+            let (qemu, rmhost, pvg_host) =
+                (again.qemu.as_deref(), again.rmhost.as_deref(), again.pvg_host.as_deref());
+            if let Err(why) = agent.start(&id, qemu, rmhost, pvg_host, ask) {
+                eprintln!("guesthouse-agent: {id}: starting again after the restart's shutdown: {why}");
+            }
+        });
+    }
+
+    /// Resets a running machine at once over QMP (`system_reset`), as a reset button: nothing in
+    /// the guest is asked. QEMU resets its devices, our graphics device too, which tells the
+    /// graphics process as it does at a guest's own reboot; the machine stays running.
+    fn reset(&self, id: &str) -> Result<(), String> {
+        let status = lock(&self.shared.slots).get(id).map(Slot::status).unwrap_or(Status::Stopped);
+        state::can_reset(&status).map_err(|refused| refused.0)?;
+        control::talk(&self.control_socket(id), Some("system_reset"))
+            .map_err(|error| format!("Could not reset the machine: {error}"))?;
+        eprintln!("guesthouse-agent: {id}: reset");
+        Ok(())
+    }
+
     fn force_off(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ForceOff)?;
+        let ticket = self.ask(id, Event::ForceOff, None)?;
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || agent.quit(&id, ticket));
@@ -854,30 +921,43 @@ impl Agent {
         slot.ticket += 1;
         slot.pid = None;
         slot.graphics = GraphicsNews::default();
+        slot.again = None;
         self.set(id, slot, new);
         Ok(slot.run)
     }
 
-    /// A shutdown or force off the user asked for: applies it and returns its ticket.
-    fn ask(&self, id: &str, event: Event) -> Result<u64, String> {
+    /// A shutdown or force off the user asked for: applies it and returns its ticket. `again` is
+    /// what to start the machine with once it stopped (a restart); any other ask lets go of one
+    /// asked for before.
+    fn ask(&self, id: &str, event: Event, again: Option<StartAgain>) -> Result<u64, String> {
         let mut slots = lock(&self.shared.slots);
         let slot = slots.entry(id.to_string()).or_default();
         let new = state::next(&slot.status(), &event).map_err(|refused| refused.0)?;
         slot.ticket += 1;
+        slot.again = again;
         self.set(id, slot, new);
         Ok(slot.ticket)
     }
 
-    /// Applies something that happened, for the run it belongs to (or any run with `None`).
+    /// Applies something that happened, for the run it belongs to (or any run with `None`). A
+    /// machine that stopped with a restart asked for is started again.
     fn apply(&self, id: &str, run: Option<u64>, event: Event) -> Status {
-        let mut slots = lock(&self.shared.slots);
-        let slot = slots.entry(id.to_string()).or_default();
-        if run.is_some_and(|run| run != slot.run) {
-            return slot.status();
+        let (new, again) = {
+            let mut slots = lock(&self.shared.slots);
+            let slot = slots.entry(id.to_string()).or_default();
+            if run.is_some_and(|run| run != slot.run) {
+                return slot.status();
+            }
+            // Only what the user asks can be refused; the rest changes nothing when it does not fit.
+            let new = state::next(&slot.status(), &event).unwrap_or_else(|_| slot.status());
+            self.set(id, slot, new.clone());
+            let ended = matches!(event, Event::Exited(_));
+            let again = if ended { slot.again.take() } else { None };
+            (new.clone(), again.filter(|_| new == Status::Stopped))
+        };
+        if let Some(again) = again {
+            self.start_again(id, again);
         }
-        // Only what the user asks can be refused; the rest changes nothing when it does not fit.
-        let new = state::next(&slot.status(), &event).unwrap_or_else(|_| slot.status());
-        self.set(id, slot, new.clone());
         new
     }
 

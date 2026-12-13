@@ -520,3 +520,76 @@ fn a_listing_says_which_build_the_agent_is_once_it_was_told() {
     let own = std::env::current_exe().unwrap().canonicalize().unwrap();
     assert_eq!(said.path, own.to_str().unwrap());
 }
+
+/// How many times the fake QEMU of machine `id` was reset over QMP.
+fn resets(support: &Support, id: &str) -> usize {
+    let file = support.run_folder(id).join("fake-qemu.resets");
+    fs::read_to_string(file).map(|text| text.lines().count()).unwrap_or(0)
+}
+
+#[test]
+fn a_restart_presses_the_power_button_and_starts_the_machine_again_once_it_is_off() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let first = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+
+    assert!(op(&agent, "restart", "win").ok);
+    assert_eq!(expect(&events, "win", "running"), ["stopping", "off", "starting", "running"]);
+    // The guest was asked (ACPI), not reset, and a new QEMU runs.
+    assert_eq!(presses(&support, "win"), 1);
+    assert_eq!(resets(&support, "win"), 0);
+    let second = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+    assert_ne!(first, second);
+
+    // A restart is refused where a shutdown is.
+    assert!(op(&agent, "shutdown", "win").ok);
+    expect(&events, "win", "off");
+    assert!(!op(&agent, "restart", "win").ok);
+}
+
+#[test]
+fn a_force_off_lets_go_of_a_restart_whose_guest_did_not_go() {
+    let support = Support::new();
+    support.machine("slow", "stubborn");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "slow").ok);
+    expect(&events, "slow", "running");
+    assert!(op(&agent, "restart", "slow").ok);
+    expect(&events, "slow", "stopping_stalled");
+    assert!(op(&agent, "force_off", "slow").ok);
+    expect(&events, "slow", "off");
+    // It stays off: the force off was the last word.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if let Ok(line) = events.recv_timeout(left) {
+            assert!(!line.contains("\"starting\""), "started again after a force off: {line}");
+        }
+    }
+    assert_eq!(state_of(&agent, "slow").state, "off");
+}
+
+#[test]
+fn a_force_restart_resets_a_running_machine_over_qmp_and_it_stays_running() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    // Only a running machine is reset.
+    let refused = op(&agent, "reset", "win");
+    assert!(!refused.ok);
+    assert_eq!(refused.error.as_deref(), Some("the machine is not running"));
+
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let pid = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+    assert!(op(&agent, "reset", "win").ok);
+    assert_eq!(resets(&support, "win"), 1);
+    assert_eq!(presses(&support, "win"), 0);
+    assert_eq!(state_of(&agent, "win").state, "running");
+    assert_eq!(fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap(), pid);
+}

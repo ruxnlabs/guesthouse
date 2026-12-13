@@ -285,7 +285,7 @@ pub fn render_titlebar(
     };
 
     let mut right_actions = div().flex().items_center().gap(px(gap)).child(search_pill);
-    if let Some(m) = current {
+    if let Some(m) = current.filter(|_| model.titlebar_has_machine_buttons()) {
         let name_stop = m.key().to_owned();
         let name_start = m.key().to_owned();
         let name_screen = m.key().to_owned();

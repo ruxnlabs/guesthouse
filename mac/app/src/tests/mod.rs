@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Unit tests covering CLI flags, single-instance handoff, `ScreenPrefs`, and all 7 Mac UI tabs/modals.
 
+mod issues;
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, mpsc};
