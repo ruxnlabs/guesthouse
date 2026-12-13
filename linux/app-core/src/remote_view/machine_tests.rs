@@ -62,9 +62,9 @@ fn the_pin_is_at_least_0_1_9_which_takes_set_updates_off() {
         "remoteman {} doesn't take `set updates off`",
         pin.version
     );
-    assert_eq!(pin.version, "0.1.13");
-    assert_eq!(pin.url, "https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.13.exe");
-    assert_eq!(pin.sha256, "e2e70692ab4288ac3c7fa323e33934b3b3c08782e6a4e871c13d8349fb84f6ed");
+    assert_eq!(pin.version, "0.1.25");
+    assert_eq!(pin.url, "https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.25.exe");
+    assert_eq!(pin.sha256, "b09452c89009770e8a5facff3f4607175185e26ce913beb20e4713624cd0e62b");
 }
 
 /// Every field of the installer this host fetches and checks, whole, so where the pin is kept can
@@ -72,10 +72,10 @@ fn the_pin_is_at_least_0_1_9_which_takes_set_updates_off() {
 #[test]
 fn the_pin_is_the_installer_it_always_was() {
     let pin = Pin {
-        version: "0.1.13".into(),
-        url: "https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.13.exe".into(),
-        file: "remoteman-host-setup-0.1.13.exe".into(),
-        sha256: "e2e70692ab4288ac3c7fa323e33934b3b3c08782e6a4e871c13d8349fb84f6ed".into(),
+        version: "0.1.25".into(),
+        url: "https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.25.exe".into(),
+        file: "remoteman-host-setup-0.1.25.exe".into(),
+        sha256: "b09452c89009770e8a5facff3f4607175185e26ce913beb20e4713624cd0e62b".into(),
     };
     assert_eq!(super::pin(), pin);
 }

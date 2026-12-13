@@ -34,7 +34,15 @@ fn a_name_is_taken_only_as_it_is() {
 
 #[test]
 fn the_note_is_written_and_read_so() {
-    assert_eq!(note_text("Ünï\t", true, false), r#"{"auto":true,"name":"Ünï\t","nvme":false}"#);
+    assert_eq!(
+        note_text("Ünï\t", true, Place::default()),
+        r#"{"auto":true,"name":"Ünï\t","nvme":false,"virtio_disk":false,"virtio_net":false}"#
+    );
+    let moved = Place { nvme: true, virtio_disk: true, virtio_net: true };
+    assert_eq!(
+        note_text("x", false, moved),
+        r#"{"auto":false,"name":"x","nvme":true,"virtio_disk":true,"virtio_net":true}"#
+    );
     assert_eq!(read_note(r#"{"name": "x"}"#), Some(Note { name: "x".into(), automatic: false }));
     assert_eq!(
         read_note(r#"{"name": 5, "auto": "yes"}"#),

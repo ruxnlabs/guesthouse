@@ -321,11 +321,8 @@ fn thread_sleep(millis: u64) {
 
 #[test]
 fn nothing_listening_starts_the_helper() {
-    let port = {
-        let spare = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        spare.local_addr().unwrap().port()
-    };
-    let qemu = crate::testing::QemuStandIn::forwarding(crate::network::GUEST_APP_WINDOWS_PORT, port);
+    let unheard = crate::testing::UnheardPort::take();
+    let qemu = crate::testing::QemuStandIn::forwarding(crate::network::GUEST_APP_WINDOWS_PORT, unheard.port);
     let scratch = Scratch::new();
     let starter = Starter::new();
     let mut client = Client::start(config(qemu.end(), kept_key(&scratch, TOKEN), Some(&starter)));

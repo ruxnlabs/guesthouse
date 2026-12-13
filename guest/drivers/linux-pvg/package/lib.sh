@@ -6,24 +6,18 @@
 # itself): where our Mesa comes from, how the package's inputs are laid out,
 # and the manifest the Mac app reads.
 
-# Our Mesa: KosmicKrisp with the pvg bridge, and Zink. The package is built
-# from this commit unless PVG_MESA_TREE names a tree of one's own. It is the
-# pvg-cs2 branch with one commit of pvg-air's on it (d0dda127ec7), which lets
-# Zink offer GL 3 and later and GLES 3 on KosmicKrisp, that has no transform
-# feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0; and one more,
-# with which an RGBA8 image goes out as a dma-buf on the device's bridge too,
-# as Chromium's buffers on Wayland need, and so does an image for an opaque
-# fd (an image that leaves the bridge is no storage image); and the compiler
-# writes constant boolean vectors so that Metal can read them; and pvg-air's
-# compiler commits the line lacked (output stores, stencil output, packing,
-# sample positions, four-wide colour outputs).
+# Our Mesa: Zink, with EGL, GBM and GL (vm-mesa.sh), which draws through
+# Kosmodrom's Vulkan driver. The package is built from this commit unless
+# PVG_MESA_TREE names a tree of one's own. It has a commit that lets Zink
+# offer GL 3 and later and GLES 3 on KosmicKrisp, which has no transform
+# feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
 PVG_MESA_PIN=6d06a2e3fbc9a62588e6e314c5a990f1aecee2d5
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
-# /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
-# libkosm_host.dylib is built from, so that the guest's half and the Mac's
-# half are one commit's. mac/build-kosm-host.sh pins it. Usage: pvg_kosm_pin ROOT
+# /opt/kosm-mesa, from the same patched tree as the Mac app's
+# libkosm_host.dylib. mac/build-kosm-host.sh pins the base and both trees.
+# Usage: pvg_kosm_pin ROOT
 pvg_kosm_pin() {
 	sed -n 's/^MESA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "$1/mac/build-kosm-host.sh"
 }

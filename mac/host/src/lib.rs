@@ -9,6 +9,7 @@
 pub mod agent;
 pub mod agent_api;
 pub mod agent_build;
+pub mod agent_log;
 pub mod auto_snapshot;
 pub mod carry;
 pub mod cli;
@@ -20,10 +21,8 @@ pub mod driver_update_ffi;
 pub mod driver_version;
 pub mod duplicate;
 pub mod extra_disks;
-pub mod graphics_device;
 pub mod guest_channel;
 pub mod guest_files;
-pub mod guest_graphics;
 pub mod guest_manage;
 pub mod idle;
 pub mod input;

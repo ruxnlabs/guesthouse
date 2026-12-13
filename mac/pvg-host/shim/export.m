@@ -70,6 +70,80 @@ enum {
 }
 @end
 
+// How long after the agent went away to register the event with the one launchd starts next.
+static const int64_t REREGISTER_DELAY_NS = NSEC_PER_SEC;
+
+static void register_event(PVGExport *export);
+
+static void
+register_event_later(PVGExport *export)
+{
+   atomic_store(&export->gpu_sync_ready, false);
+   __weak PVGExport *weakExport = export;
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, REREGISTER_DELAY_NS),
+                  dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                     PVGExport *strong = weakExport;
+                     if (strong)
+                        register_event(strong);
+                  });
+}
+
+// Hands the frame event to the agent, which gives it to the windows. The agent forgets it when it
+// quits, and launchd starts it again on the next message, so this runs again each time the
+// connection is lost. The event stays the same, so a window that has it keeps it.
+static void
+register_event(PVGExport *export)
+{
+   MTLSharedEventHandle *handle = [export->shared_event newSharedEventHandle];
+   if (!handle)
+      return;
+   NSXPCConnection *conn;
+   @synchronized(export) {
+      if (!export->broker_conn) {
+         NSXPCConnection *fresh =
+            [[NSXPCConnection alloc] initWithMachServiceName:@"com.ruxn.guesthouse.framesync" options:0];
+         NSXPCInterface *iface = [NSXPCInterface interfaceWithProtocol:@protocol(GuesthouseFrameSyncBroker)];
+         [iface setClasses:[NSSet setWithObject:[MTLSharedEventHandle class]]
+               forSelector:@selector(registerEvent:forService:reply:)
+             argumentIndex:0
+                   ofReply:NO];
+         fresh.remoteObjectInterface = iface;
+         __weak PVGExport *weakExport = export;
+         fresh.interruptionHandler = ^{
+            PVGExport *strong = weakExport;
+            if (strong)
+               register_event_later(strong);
+         };
+         fresh.invalidationHandler = ^{
+            PVGExport *strong = weakExport;
+            if (!strong)
+               return;
+            @synchronized(strong) {
+               strong->broker_conn = nil;
+            }
+            register_event_later(strong);
+         };
+         [fresh resume];
+         export->broker_conn = fresh;
+      }
+      conn = export->broker_conn;
+   }
+   __weak PVGExport *weakExport = export;
+   id<GuesthouseFrameSyncBroker> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
+      (void)err;
+      PVGExport *strong = weakExport;
+      if (strong)
+         atomic_store(&strong->gpu_sync_ready, false);
+   }];
+   [proxy registerEvent:handle
+             forService:export->service_name
+                  reply:^(BOOL ok) {
+                     PVGExport *strong = weakExport;
+                     if (strong)
+                        atomic_store(&strong->gpu_sync_ready, ok ? true : false);
+                  }];
+}
+
 // Checks in `name` with the bootstrap server, for readers to look up. NULL if the name is taken
 // or refused, with the reason in `error`.
 void *
@@ -180,44 +254,9 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
                                rmf_format);
       if (!export->shared_event && metal && export->service_name.length) {
          id<MTLSharedEvent> event = [metal newSharedEvent];
-         MTLSharedEventHandle *handle = [event newSharedEventHandle];
-         if (event && handle) {
+         if (event) {
             export->shared_event = event;
-            NSXPCConnection *conn =
-               [[NSXPCConnection alloc] initWithMachServiceName:@"com.ruxn.guesthouse.framesync" options:0];
-            NSXPCInterface *iface =
-               [NSXPCInterface interfaceWithProtocol:@protocol(GuesthouseFrameSyncBroker)];
-            [iface setClasses:[NSSet setWithObject:[MTLSharedEventHandle class]]
-                  forSelector:@selector(registerEvent:forService:reply:)
-                argumentIndex:0
-                      ofReply:NO];
-            conn.remoteObjectInterface = iface;
-            __weak PVGExport *weakExport = export;
-            conn.interruptionHandler = ^{
-               PVGExport *strong = weakExport;
-               if (strong)
-                  atomic_store(&strong->gpu_sync_ready, false);
-            };
-            conn.invalidationHandler = ^{
-               PVGExport *strong = weakExport;
-               if (strong)
-                  atomic_store(&strong->gpu_sync_ready, false);
-            };
-            [conn resume];
-            export->broker_conn = conn;
-            id<GuesthouseFrameSyncBroker> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
-               (void)err;
-               PVGExport *strong = weakExport;
-               if (strong)
-                  atomic_store(&strong->gpu_sync_ready, false);
-            }];
-            [proxy registerEvent:handle
-                      forService:export->service_name
-                           reply:^(BOOL ok) {
-                              PVGExport *strong = weakExport;
-                              if (strong)
-                                 atomic_store(&strong->gpu_sync_ready, ok ? true : false);
-                           }];
+            register_event(export);
          }
       }
       return export->count;
@@ -368,7 +407,7 @@ pvg_export_close(void *opaque)
 // Surfaces Kosmodrom's library keeps itself (Mesa's bridge/remote/PROTOCOL.md section 7, protocol
 // 1.9): the library hands out a texture over the guest's pages, and what is here copies it into a
 // slot's texture, on a queue of its own on the system's default Metal device, which is the
-// library's device and the one the slots are made on. No device of Apple's framework is asked.
+// library's device and the one the slots are made on.
 
 enum {
    OWN_COMMITTED = 0,
@@ -495,8 +534,8 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
 }
 
 // Copies a picture in memory into a slot's surface, with the processor: `width` by `height`
-// pixels of four bytes, blue first, rows with no gap. For the firmware's framebuffer on a machine
-// with no device of Apple's (src/export/early.rs); the alpha byte, which a firmware leaves at 0,
+// pixels of four bytes, blue first, rows with no gap. For the firmware's framebuffer
+// (src/export/early.rs); the alpha byte, which a firmware leaves at 0,
 // is written as opaque. `false` if the slot is not of that size.
 bool
 pvg_export_fill_slot(void *opaque, int32_t slot, const uint8_t *pixels, uint32_t width, uint32_t height)

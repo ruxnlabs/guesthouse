@@ -295,15 +295,30 @@ fn write_checked(from: &mut dyn Read, path: &Path) -> io::Result<(u64, String)> 
 /// Opens `path` to be written anew. A program that runs from it can't be written over (Windows'
 /// sharing violation, 32), but can be renamed: it goes aside and the new file takes its name, as
 /// the guest tools' agent runs from the install folder while this replaces it. One that can't be
-/// renamed either gives the first error.
+/// renamed either gives the first error. A file marked read-only can't be written over either, as
+/// one copied from an install disc is: the mark is taken off, and the new file has none.
 fn create(path: &Path) -> io::Result<File> {
     match File::create(path) {
         Err(e) if e.raw_os_error() == Some(32) && path.is_file() => match set_aside(path) {
             Ok(_) => File::create(path),
             Err(_) => Err(e),
         },
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && writable_again(path) => File::create(path),
         other => other,
     }
+}
+
+/// Takes the read-only mark off the file at `path`. Whether there was one and it is off now.
+fn writable_again(path: &Path) -> bool {
+    let Ok(found) = std::fs::metadata(path) else { return false };
+    let mut permissions = found.permissions();
+    if !found.is_file() || !permissions.readonly() {
+        return false;
+    }
+    // On Windows this is the read-only attribute and nothing else. Elsewhere only the tests run it.
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions).is_ok()
 }
 
 /// What a file set aside is called: its name with `.old-` and a number, the same as
@@ -685,6 +700,24 @@ mod tests {
         assert!(!aside.exists());
         assert_eq!(std::fs::read(&program).unwrap(), b"new");
         assert!(dir.join("notes.old-first").exists() && dir.join("idd.old-1").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file an install disc's script copied into the install folder keeps the disc's read-only
+    /// mark. It is written over all the same, and the new file is not read-only.
+    #[test]
+    fn a_read_only_file_is_written_over() {
+        let dir = std::env::temp_dir().join(format!("read-only-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("setmode.ps1");
+        std::fs::write(&script, b"from the disc").unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        create(&script).unwrap().write_all(b"from the setup").unwrap();
+        assert_eq!(std::fs::read(&script).unwrap(), b"from the setup");
+        assert!(!std::fs::metadata(&script).unwrap().permissions().readonly());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

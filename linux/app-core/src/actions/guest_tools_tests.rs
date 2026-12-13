@@ -46,6 +46,50 @@ fn the_guest_is_sent_every_file_the_apps_version_and_the_script() {
     assert!(log.contains(": guest tools: tools current (agent 4242)"), "{log}");
 }
 
+const APP_SENT: &str = r"C:\ProgramData\Guesthouse\guesthouse-guest-app.exe.sent";
+
+/// The window app is longer than one request of the agent's port may be. A guest without this one
+/// gets it ahead of the script, a piece a request, and the script reads it from where it landed
+/// and deletes it there.
+#[test]
+fn a_window_app_the_guest_lacks_goes_ahead_in_pieces() {
+    let scratch = Scratch::new();
+    let app: Vec<u8> = (0..(2 << 20) + 1000).map(|index| (index * 7 % 251) as u8).collect();
+    scratch.write(&format!("program/guest/{WINDOW_APP}"), &app);
+    let size = format!("size {}\r\n", app.len());
+    let answers = ["\r\n", "piece written", "piece written", &size, "tools current (agent 1)"];
+    let (asked, log) = kept(&scratch, &answers);
+    assert_eq!(asked.len(), 5, "its hash, two pieces, the finish and the script");
+    assert!(asked[0].contains("Get-FileHash") && asked[0].contains(WINDOW_APP), "{}", asked[0]);
+    assert!(asked[1].contains(&format!("'{APP_SENT}.part'")) && asked[1].contains("SetLength(0)"));
+    assert!(asked[2].contains(&format!("SetLength({})", 2 << 20)));
+    assert!(asked[3].contains(&format!("-Destination '{APP_SENT}'")), "{}", asked[3]);
+    let script = &asked[4];
+    assert!(script.contains(&format!("    '{WINDOW_APP}' = [IO.File]::ReadAllBytes('{APP_SENT}')\n}}\n")));
+    assert!(script.contains(&format!(
+        "}}\nRemove-Item -LiteralPath '{APP_SENT}' -Force -ErrorAction SilentlyContinue\n$refresh"
+    )));
+    assert!(script.len() < 1 << 20, "the script carries none of the app: {} bytes", script.len());
+    assert!(log.contains(": guest tools: tools current (agent 1)"), "{log}");
+}
+
+/// A guest that has this window app is sent none, and one the app did not reach keeps what it has
+/// and gets the rest.
+#[test]
+fn a_window_app_is_left_out_where_the_guest_has_it_or_it_did_not_arrive() {
+    let scratch = Scratch::new();
+    scratch.write(&format!("program/guest/{WINDOW_APP}"), "the app");
+    let hash: String = Sha256::digest(b"the app").iter().map(|byte| format!("{byte:02X}")).collect();
+    let (asked, _) = kept(&scratch, &[&format!("{hash}\r\n"), "tools current (agent 1)"]);
+    assert_eq!(asked.len(), 2, "its hash and the script");
+    assert!(!asked[1].contains(WINDOW_APP) && !asked[1].contains("Remove-Item"), "{}", asked[1]);
+
+    let (asked, log) = kept(&scratch, &["", "FAILED: the disk is full", "tools current (agent 1)"]);
+    assert_eq!(asked.len(), 3, "its hash, the piece that failed and the script");
+    assert!(!asked[2].contains(WINDOW_APP) && !asked[2].contains("Remove-Item"), "{}", asked[2]);
+    assert!(log.contains("guest tools: the window app did not reach Windows"), "{log}");
+}
+
 /// The sign-in tasks' scripts go too, under their names in the guest's program folder, so a copy a
 /// guest made before keeps writing where this app reads.
 #[test]

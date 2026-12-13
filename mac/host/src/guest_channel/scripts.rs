@@ -177,13 +177,11 @@ function Write-AgentLog([string]$msg) {
 function Get-RuxnDriverVersion {
     try {
         $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
-            $_.PNPDeviceID -like 'PCI\VEN_106B&DEV_EEEE*' -or
-                $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_10F1*'
+            $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_10F1*'
         } | Select-Object -First 1
         if ($vc -and $vc.DriverVersion) { return [string]$vc.DriverVersion }
         $device = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-            $_.InstanceId -like 'PCI\VEN_106B&DEV_EEEE*' -or
-                $_.InstanceId -like 'PCI\VEN_1AF4&DEV_10F1*'
+            $_.InstanceId -like 'PCI\VEN_1AF4&DEV_10F1*'
         } | Select-Object -First 1
         if ($device) {
             $version = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue
@@ -247,6 +245,17 @@ function Handle-Request($req) {
                 }
             }
             return @{ ok = $true; logs = $out }
+        }
+        'report' {
+            # A problem report: the host sends guest/windows/report.ps1, the one every host has its
+            # guest run, and takes its parts apart itself, so a newer host's script runs here as it is.
+            $text = ''
+            if ($req.script) {
+                $text = & ([scriptblock]::Create([string]$req.script)) 2>$null | Out-String -Width 4096
+            }
+            # Within what the host reads of one answer, once JSON has escaped it.
+            if ($text.Length -gt 300000) { $text = $text.Substring(0, 300000) }
+            return @{ ok = $true; text = $text }
         }
         'idle' {
             $secs = [GhVioPort]::IdleSeconds()

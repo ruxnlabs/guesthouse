@@ -20,7 +20,7 @@ pub const BUTTON_PAD_TIGHT: f32 = 8.0;
 /// A tab's side padding, as drawn and when tightened beside the actions (on their own row the
 /// tabs keep theirs).
 pub const TAB_PAD: f32 = 10.0;
-pub const TAB_PAD_TIGHT: f32 = 6.0;
+pub const TAB_PAD_TIGHT: f32 = 5.0;
 /// The ··· button and the search icon are squares of this side.
 pub const SQUARE: f32 = 28.0;
 /// What the screen's button says, and when tightened.
@@ -145,6 +145,10 @@ mod tests {
         model
     }
 
+    /// What the titlebar has in a new window: 1160 wide, less the shadow drawn at each side.
+    #[cfg(target_os = "linux")]
+    const DEFAULT_WIDTH: f32 = 1160.0 - 2.0 * crate::client_frame::INSET;
+
     fn chrome(buttons: &ButtonLayout, width: f32) -> Chrome<'_> {
         Chrome { buttons, maximized: false, corner: gpui::px(0.0), width }
     }
@@ -175,9 +179,8 @@ mod tests {
     #[test]
     fn the_default_window_keeps_one_row() {
         let close = ButtonLayout { left: vec![], right: vec![WindowButton::Close] };
-        // 1160 wide less the shadow on each side.
         assert_eq!(
-            fit(&linux_model(true), &chrome(&close, 1140.0), true),
+            fit(&linux_model(true), &chrome(&close, DEFAULT_WIDTH), true),
             Fit { tight: true, tab_row: false }
         );
         assert!(fit(&linux_model(true), &chrome(&close, 900.0), true).tab_row);
@@ -191,11 +194,11 @@ mod tests {
         assert_eq!(all.right.len(), 3);
         let one_row = Fit { tight: true, tab_row: false };
         let mut model = linux_model(true);
-        assert_eq!(fit(&model, &chrome(&all, 1140.0), true), one_row, "running, Shut Down");
+        assert_eq!(fit(&model, &chrome(&all, DEFAULT_WIDTH), true), one_row, "running, Shut Down");
         model.machines[0].stop_label = "Force Off".into();
-        assert_eq!(fit(&model, &chrome(&all, 1140.0), true), one_row);
+        assert_eq!(fit(&model, &chrome(&all, DEFAULT_WIDTH), true), one_row);
         model.machines[0].can_stop = false;
-        assert_eq!(fit(&model, &chrome(&all, 1140.0), true), one_row, "off, Start");
+        assert_eq!(fit(&model, &chrome(&all, DEFAULT_WIDTH), true), one_row, "off, Start");
     }
 
     #[test]

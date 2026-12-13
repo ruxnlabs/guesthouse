@@ -1,0 +1,19 @@
+# Where GPUI's Direct3D 11 shaders are compiled, for the guest's window app and the pages of Guesthouse
+# Tools' setup (guest/windows-tools/unsigned.sh shaders). fxc.exe does that only on Windows, and vkd3d's
+# compiler does it here. Fedora's own is too old for them: 1.17 and 1.19 each stop at a part of HLSL
+# they lack. So vkd3d 2.1 is built from its release, only the compiler, with the library inside it.
+# Nothing of vkd3d goes into a release. Cargo is here only to say where GPUI's source is.
+FROM registry.fedoraproject.org/fedora:44@sha256:c1e457a3c398b0d7b12d060ad86ad52bab714a17faecc907deb1262fb2b72d98
+ARG VKD3D=2.1
+ARG VKD3D_SHA256=7510146aff2adfb4ae07ab890701a607e5ff7c66e57100cfc9f630ec92eeda6a
+RUN dnf -y install gcc make flex bison xz curl perl perl-JSON spirv-headers-devel vulkan-headers \
+      vulkan-loader-devel cargo python3 \
+    && dnf clean all \
+    && curl -fsSL -o /tmp/vkd3d.tar.xz "https://dl.winehq.org/vkd3d/source/vkd3d-$VKD3D.tar.xz" \
+    && echo "$VKD3D_SHA256  /tmp/vkd3d.tar.xz" | sha256sum -c - \
+    && tar -xf /tmp/vkd3d.tar.xz -C /tmp \
+    && cd "/tmp/vkd3d-$VKD3D" \
+    && ./configure --disable-shared \
+    && make -j"$(nproc)" \
+    && install -m 755 vkd3d-compiler /usr/local/bin/vkd3d-compiler \
+    && cd / && rm -rf /tmp/vkd3d.tar.xz "/tmp/vkd3d-$VKD3D"

@@ -4,9 +4,12 @@
 # so are the app's window and the screen, as GPUI and the screen call more of it. The daemon and the
 # helpers call little of glibc, so they're built on something newer.
 #
-# Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [--mcp-dir FOLDER] [STAGE...]
+# Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [--mcp-dir FOLDER]
+#        [--tools FOLDER] [STAGE...]
 # The stages are build-release.sh's. It needs podman or docker and no root, and publishes nothing.
 # A release needs the built display driver, and build-release.sh says what that is.
+# --tools names the folder holding Guesthouse Tools signed, as build-release.sh's GUESTHOUSE_TOOLS does:
+# the payload stage then gives the guests those signed files.
 set -eu
 
 # The oldest glibc a release promises to run on. Ubuntu 24.04 has this one.
@@ -16,6 +19,7 @@ REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 OUT=$REPO/build/release
 DISPLAY_DRIVER=${GUESTHOUSE_DISPLAY_DRIVER:-}
 MCP_DIR=${GUESTHOUSE_MCP_DIR:-}
+TOOLS=${GUESTHOUSE_TOOLS:-}
 
 die() {
     printf 'build-in-images: %s\n' "$*" >&2
@@ -63,6 +67,12 @@ in_image() {
         mcp_mount="-v $MCP_DIR:$MCP_DIR:ro"
         mcp_env="-e GUESTHOUSE_MCP_DIR=$MCP_DIR"
     fi
+    tools_mount=
+    tools_env=
+    if [ -n "$TOOLS" ]; then
+        tools_mount="-v $TOOLS:$TOOLS:ro"
+        tools_env="-e GUESTHOUSE_TOOLS=$TOOLS"
+    fi
     # BUILD_JOBS keeps a build to that many jobs at once, cargo's and ninja's, so a PC someone is using
     # keeps room. CARGO_BUILD_JOBS alone still goes to cargo.
     jobs_env=
@@ -70,7 +80,8 @@ in_image() {
     [ -z "${BUILD_JOBS:-}" ] || jobs_env="$jobs_env -e BUILD_JOBS=$BUILD_JOBS"
     # shellcheck disable=SC2086 # empty, or a flag and its value, and no folder here has a space
     "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" $jobs_env \
-        -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount $mcp_mount $mcp_env -w "$TREE" "$1" \
+        -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount $mcp_mount $mcp_env \
+        $tools_mount $tools_env -w "$TREE" "$1" \
         nice -n 19 sh packaging/build-release.sh --out "$OUT" $driver_flag "$2"
 }
 
@@ -97,6 +108,15 @@ check_bundled_source() {
     [ -f "$OUT/SHA256SUMS" ] || return 0
     grep -q 'bundled-source' "$OUT/SHA256SUMS" ||
         die "SHA256SUMS has no bundled source, and a release can't go out without it."
+}
+
+# A PC's own build goes on without a vkd3d that compiles GPUI's shaders, and its guests without the
+# window app. Here the shaders image compiles them before the payload, so a payload that lacks the
+# window app means that step broke.
+check_guest_window_app() {
+    [ -f "$OUT/stage/guest/guesthouse-guest.exe" ] || return 0
+    [ -f "$OUT/stage/guest/guesthouse-guest-app.exe" ] ||
+        die "this payload has no window app for the guest, guest/guesthouse-guest-app.exe."
 }
 
 # The app's window is a stage of its own, so a payload named without it would go out with no app.
@@ -136,6 +156,11 @@ main() {
                 MCP_DIR=$(CDPATH='' cd -- "$2" && pwd)
                 shift 2
                 ;;
+            --tools)
+                [ -d "$2" ] || die "there's no folder called $2."
+                TOOLS=$2
+                shift 2
+                ;;
             *) break ;;
         esac
     done
@@ -143,6 +168,7 @@ main() {
         MCP_DIR=$(CDPATH='' cd -- "$MCP_DIR" && pwd)
         [ -f "$MCP_DIR/ruxn-mcp" ] || die "$MCP_DIR has no ruxn-mcp binary."
     fi
+    [ -z "$TOOLS" ] || TOOLS=$(CDPATH='' cd -- "$TOOLS" && pwd)
     # The bundled source has the install window's libraries' too, so it comes after them.
     [ $# -gt 0 ] || set -- qemu app window installer-libs bundled payload appimage source
     refuse_a_release_with_no_driver "$@"
@@ -151,12 +177,16 @@ main() {
     QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
     APP_IMAGE=$(make_image app Containerfile)
     WINDOW_IMAGE=$(make_image window Containerfile.window)
+    SHADERS_IMAGE=$(make_image shaders Containerfile.shaders)
     mkdir -p "$OUT/home"
     find_tree
     for stage in "$@"; do
+        # The payload's window app for the guest takes GPUI's shaders compiled, which only this image does.
+        [ "$stage" != payload ] || in_image "$SHADERS_IMAGE" guest-shaders
         in_image "$(image_for "$stage")" "$stage"
     done
     check_glibc_ceiling
+    check_guest_window_app
     check_bundled_source
 }
 

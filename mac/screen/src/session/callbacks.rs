@@ -39,8 +39,8 @@ pub unsafe extern "C" fn cb_sync_event_fetched(ctx: *mut c_void, handle: *mut c_
         return;
     }
     let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
-    if !handle.is_null() {
-        unsafe { gh_screen_presenter_set_shared_event(s.ui, handle) };
+    if !handle.is_null() && unsafe { gh_screen_presenter_set_shared_event(s.ui, handle) } {
+        s.has_sync_event.store(true, Ordering::Release);
     }
 }
 
@@ -49,8 +49,7 @@ pub unsafe extern "C" fn cb_metal_completed(ctx: *mut c_void, generation: u32, s
         return;
     }
     let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
-    let tok = FrameSlotToken { generation, slot, width: 0, height: 0 };
-    let rel = s.metal.0.lock().unwrap().gpu_slots.finish_gpu_read(tok);
+    let rel = s.metal.0.lock().unwrap().gpu_slots.finish_gpu_read_at(generation, slot);
     if let Some(r) = rel {
         s.release_slot(r.generation, r.slot);
     }
@@ -141,6 +140,9 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
             height: frame.height as i32,
         };
         let fmt = f.format;
+        if frame.signal_value != 0 {
+            s.ask_sync_event_if_missing();
+        }
         let route = select_present_route(frame.signal_value, fmt);
 
         if route == PresentRoute::MetalLayer {

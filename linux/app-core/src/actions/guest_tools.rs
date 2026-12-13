@@ -14,6 +14,7 @@
 
 use super::Task;
 use super::desktop::in_data;
+use super::guest_upload::{put_big_file, quoted};
 use crate::agent::guest_script;
 use crate::failure::Result;
 use crate::log::write_log;
@@ -47,6 +48,11 @@ pub(super) const TOOLS_SETUP: &str = "guesthouse-tools-setup.exe";
 /// The guest's window and tray icon, about 30 MB: sent only where the guest's copy isn't this one, so
 /// a start doesn't carry it each time. A build without it sends none, and a guest keeps the one it has.
 const WINDOW_APP: &str = "guesthouse-guest-app.exe";
+/// Where the window app lands before the script takes it. It is too long for one request, as the
+/// agent's port takes a line of 32 MB at most, so it goes ahead of the script a piece at a time, under
+/// this name in the data folder, which only SYSTEM and administrators may write. The script reads it
+/// there and deletes it.
+const WINDOW_APP_SENT: &str = "guesthouse-guest-app.exe.sent";
 /// The scripts the console's work runs, which a guest keeps a copy of from its install: the one that sets
 /// the basic display's mode, and the display driver's take-over. The script writes each only where
 /// the guest has it.
@@ -195,12 +201,25 @@ fn send(task: &Task) -> Result<String> {
             base64_encode(&fs::read(folder.join(name))?)
         );
     }
-    if let Ok(bytes) = fs::read(folder.join(WINDOW_APP))
+    let window_app = folder.join(WINDOW_APP);
+    let sent = in_data(WINDOW_APP_SENT);
+    let mut sent_ahead = false;
+    if let Ok(bytes) = fs::read(&window_app)
         && !guest_has(task, WINDOW_APP, &bytes)
     {
-        script += &format!("    '{WINDOW_APP}' = [Convert]::FromBase64String('{}')\n", base64_encode(&bytes));
+        sent_ahead = put_big_file(task, &window_app, &sent)?;
+        if sent_ahead {
+            script += &format!("    '{WINDOW_APP}' = [IO.File]::ReadAllBytes({})\n", quoted(&sent));
+        } else {
+            note(task, "the window app did not reach Windows, which keeps the one it has");
+        }
     }
-    script += "}\n$refresh = @{\n";
+    script += "}\n";
+    if sent_ahead {
+        script +=
+            &format!("Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\n", quoted(&sent));
+    }
+    script += "$refresh = @{\n";
     let paths = &task.context.paths;
     for (name, local) in [
         (SETMODE.to_owned(), paths.guest_files().join(SETMODE)),

@@ -3,7 +3,8 @@
 # Builds libkosm_host.dylib, the Mac's half of Kosmodrom, and puts it in the helpers folder beside
 # guesthouse-pvg-host, which loads it from its own folder (docs/mac-host.md, "Kosmodrom"). It is
 # Mesa's code: src/kosmickrisp/bridge/remote/host/ and the Metal bridge's files it shares with
-# KosmicKrisp. The script fetches ruxnlabs/mesa at the one commit below and verifies its Git tree.
+# KosmicKrisp. The script fetches ruxnlabs/mesa at the commit below, applies both guest patches
+# and verifies the base and resulting Git trees.
 # It runs Mesa's header generators and compiles the dylib with the Xcode command line tools.
 #
 #   sh mac/build-kosm-host.sh [--helpers FOLDER] [--work FOLDER]
@@ -19,20 +20,22 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks.
 # tests/kosm/check-protocol.sh checks both guest drivers' headers against this pin.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=e7b1ab681778fba79106400f1244580b9046c966
-MESA_TREE=f6bf0159a07e4a0763e184a43197ffa017ba5ed7
+MESA_COMMIT=369ca359a9f998fd009677e92c96208367cff489
+MESA_TREE=dd22705bc420c6784e927a4671d2a02e141174e1
 MAKO=1.3.10
 PYYAML=6.0.2
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
-# Verify the tree used by the host and guest builds.
-source_tree() {
-    [ "$(git -C "$1" rev-parse --verify "$MESA_COMMIT^{tree}")" = "$MESA_TREE" ] || {
-        echo "build-kosm-host.sh: Mesa source tree differs from $MESA_TREE" >&2; exit 1;
+# The same verified tree for every consumer.
+source_tree() (
+    set -eu
+    src=$1
+    [ "$(git -C "$src" rev-parse --verify "$MESA_COMMIT^{tree}")" = "$MESA_TREE" ] || {
+        echo "build-kosm-host.sh: Mesa tree differs from $MESA_TREE" >&2; exit 1;
     }
     echo "$MESA_TREE"
-}
+)
 
 if [ "${1:-}" = --source-tree ]; then
     [ "$#" = 2 ] || { echo "usage: $0 --source-tree MESA_REPO" >&2; exit 2; }
@@ -45,7 +48,7 @@ while [ $# -gt 0 ]; do
     case $1 in
         --helpers) out=${2:?--helpers wants a folder}; shift 2 ;;
         --work) work=${2:?--work wants a folder}; shift 2 ;;
-        -h | --help) sed -n 3,17p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n 3,18p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build-kosm-host.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -71,6 +74,7 @@ fi
 tree=$(source_tree "$src")
 git -C "$src" checkout -q -f --detach "$MESA_COMMIT"
 git -C "$src" clean -q -fdx
+git -C "$src" read-tree --reset -u "$tree"
 echo "Mesa at $MESA_COMMIT, tree $tree checked"
 
 # --- The generated headers --------------------------------------------------------------------

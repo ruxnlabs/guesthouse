@@ -304,7 +304,7 @@ mod tests {
             "-DisplayName 'remoteman host' -RemoteAddress '10.0.3.2','192.168.1.20' -ErrorAction Stop"
         ));
         assert!(narrow.contains("Set-NetFirewallRule -DisplayName 'Guesthouse remote view' -RemoteAddress '10.0.3.2','192.168.1.20'"));
-        let install = install_script("0.1.13", "auto", &from);
+        let install = install_script("0.1.25", "auto", &from);
         assert!(install.contains("-LocalPort 7791 -RemoteAddress '10.0.3.2','192.168.1.20' -Profile Any"));
     }
 
@@ -358,15 +358,15 @@ mod tests {
     #[test]
     fn the_pin_is_0_1_13_for_both_files() {
         let release = pinned();
-        assert_eq!(release.version, "0.1.13");
+        assert_eq!(release.version, "0.1.25");
         assert_eq!(release.base, "https://files.ruxn.com/p/remoteman/");
         let host = ReleaseFile {
-            file: "remoteman-host-setup-0.1.13.exe".into(),
-            sha256: "e2e70692ab4288ac3c7fa323e33934b3b3c08782e6a4e871c13d8349fb84f6ed".into(),
+            file: "remoteman-host-setup-0.1.25.exe".into(),
+            sha256: "b09452c89009770e8a5facff3f4607175185e26ce913beb20e4713624cd0e62b".into(),
         };
         let viewer = ReleaseFile {
-            file: "remoteman-viewer-windows-0.1.13.zip".into(),
-            sha256: "facc51470ea48fc1d917ad20f4daa0d078e94fe3e5d3f0e5c7ae4babaa0b0c21".into(),
+            file: "remoteman-viewer-windows-0.1.25.zip".into(),
+            sha256: "fda27368a852cb3c0edccecf5fb9fa90936ed31f7753f9154a7b8e25b542605c".into(),
         };
         assert_eq!(release.host_setup, host);
         assert_eq!(release.viewer_zip, viewer);
@@ -375,10 +375,10 @@ mod tests {
     #[test]
     fn the_host_pin_is_the_installer_at_the_base() {
         let pin = pinned().host_pin();
-        assert_eq!(pin.version, "0.1.13");
-        assert_eq!(pin.url, "https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.13.exe");
-        assert_eq!(pin.file, "remoteman-host-setup-0.1.13.exe");
-        assert_eq!(pin.sha256, "e2e70692ab4288ac3c7fa323e33934b3b3c08782e6a4e871c13d8349fb84f6ed");
+        assert_eq!(pin.version, "0.1.25");
+        assert_eq!(pin.url, "https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.25.exe");
+        assert_eq!(pin.file, "remoteman-host-setup-0.1.25.exe");
+        assert_eq!(pin.sha256, "b09452c89009770e8a5facff3f4607175185e26ce913beb20e4713624cd0e62b");
     }
 
     /// The Linux host joins the base and a file's name as they are, and the Windows installer's

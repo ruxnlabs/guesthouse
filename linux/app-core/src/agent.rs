@@ -590,8 +590,8 @@ mod tests {
 
     #[test]
     fn no_listener_is_an_empty_answer() {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let qemu = QemuStandIn::forwarding(crate::network::GUEST_AGENT_PORT, port);
+        let unheard = crate::testing::UnheardPort::take();
+        let qemu = QemuStandIn::forwarding(crate::network::GUEST_AGENT_PORT, unheard.port);
         assert_eq!(TcpAgent.ask(&qemu.end(), "token", "up", 1), "");
     }
 
