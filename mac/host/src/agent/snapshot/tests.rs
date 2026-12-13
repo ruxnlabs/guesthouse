@@ -296,3 +296,23 @@ fn live_snapshot_notices_bracket_success_and_failure_without_changing_power() {
         assert!(!world.agent.list()[0].snapshotting);
     }
 }
+
+#[test]
+fn live_disc_changes_and_snapshots_exclude_each_other_across_clients() {
+    let world = World::new(Status::Running, UP);
+    let agent = &world.agent;
+    let drive = lock(&agent.shared.slots)["m"].disc.clone();
+    {
+        let _changing = lock(&drive);
+        let response = world.ask("During disc change");
+        assert_eq!(response["ok"], false);
+        assert!(response["error"].as_str().unwrap().contains("disc change"));
+        assert!(!agent.list()[0].snapshotting);
+    }
+    lock(&agent.shared.slots).get_mut("m").unwrap().snapshotting = true;
+    assert!(agent.change_disc("m", None, false).unwrap_err().contains("snapshot"));
+    assert!(world.said().is_empty());
+    assert!(world.snapshots().is_empty());
+    lock(&agent.shared.slots).get_mut("m").unwrap().snapshotting = false;
+    assert_eq!(world.ask("After disc change")["ok"], true);
+}

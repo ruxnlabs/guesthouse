@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! One removable CD per machine. The installer's boot and answer discs are separate.
 
-use super::{Agent, StateChange, Status, control, lock, store};
+use super::{Agent, Status, control, lock, store};
 use crate::install::state::Phase;
 
 impl Agent {
@@ -18,6 +18,9 @@ impl Agent {
                     .is_some_and(|info| matches!(info.state, Phase::Running | Phase::Failed))
             {
                 return Err("Wait for installation to finish before changing the disc.".into());
+            }
+            if slot.snapshotting {
+                return Err("Wait for the snapshot to finish before changing the disc.".into());
             }
             if slot.status() != Status::Running {
                 return Err("The machine is not ready for a live disc change.".into());
@@ -39,9 +42,12 @@ impl Agent {
             .map_err(|error| format!("The disc drive is not ready: {error}"))?;
         // Never send an old request to a newly started QEMU on the same socket path.
         if !lock(&self.shared.slots).get(id).is_some_and(|slot| {
-            slot.run == run && slot.status() == Status::Running && !slot.install.is_running()
+            slot.run == run
+                && slot.status() == Status::Running
+                && !slot.install.is_running()
+                && !slot.snapshotting
         }) {
-            return Err("The machine stopped during the disc change.".into());
+            return Err("The machine is no longer ready for a disc change.".into());
         }
         let changed = match session.change_disc(path, force) {
             // Ask the guest only on an explicit eject, never on a replacement or rollback.
@@ -64,8 +70,7 @@ impl Agent {
         // Other windows and clients reload the same machine.json on a state notice.
         let slots = lock(&self.shared.slots);
         if let Some(slot) = slots.get(id).filter(|s| s.run == run) {
-            let line = StateChange::line(super::MachineState::new(id, &slot.status()));
-            lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+            self.storage_changed(id, slot);
         }
         Ok(())
     }

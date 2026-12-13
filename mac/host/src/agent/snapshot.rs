@@ -42,6 +42,11 @@ impl Agent {
                     return Err("A snapshot is already in progress.".into());
                 }
                 if matches!(status, Status::Running | Status::Paused) {
+                    // A disc change holds this lock through its settings update. A new
+                    // change rechecks snapshotting after taking the lock, before sending QMP.
+                    if slot.disc.try_lock().is_err() {
+                        return Err("Wait for the disc change to finish before taking a snapshot.".into());
+                    }
                     slot.snapshotting = true;
                     self.storage_changed(id, slot);
                 }
