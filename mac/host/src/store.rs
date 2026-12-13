@@ -111,6 +111,9 @@ struct Settings {
     /// Processor & Memory card sets it (`set_tso`).
     #[serde(default)]
     tso: bool,
+    /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
+    #[serde(default)]
+    large_mtu: bool,
     /// A Linux machine gives the memory its guest has free back to the Mac
     /// (`launch::BALLOON_DEVICE`). Off without the key; the app's Processor & Memory card sets it
     /// (`set_memory_give_back`).
@@ -517,6 +520,9 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         sound_on: settings.sound,
         // Asked for here; the agent leaves it off when its QEMU does not know it.
         tso: settings.kind == crate::launch::LINUX && settings.tso,
+        large_mtu: settings.kind == crate::launch::LINUX
+            && settings.network.mode == crate::network::NetworkMode::Nat
+            && settings.large_mtu,
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         host_socket: run_dir.join("host.sock"),
