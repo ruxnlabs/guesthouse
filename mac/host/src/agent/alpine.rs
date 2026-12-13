@@ -192,6 +192,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alpine_grub_uses_the_firmware_console_only_for_the_arm_uart() {
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join("service"), KOSM_SERVICE).unwrap();
+        let installer = r#"grub_serial_config() {
+    local unit="${serial_console%,*}"
+    unit="${unit#ttyS}"
+    echo "serial --unit=$unit"
+}
+"#;
+        fs::write(run.path().join("setup-disk"), installer).unwrap();
+        let output = Command::new("/bin/sh")
+            .current_dir(run.path())
+            .args([
+                "-ec",
+                r#". ./service
+                prepare_live_installer setup-disk local/setup-disk
+                test -x local/setup-disk
+                . ./local/setup-disk
+                serial_console=ttyAMA0,115200
+                grub_serial_config
+                echo "$serial_console"
+                serial_console=ttyS3,57600
+                grub_serial_config
+                echo custom > local/setup-disk
+                prepare_live_installer setup-disk local/setup-disk
+                cat local/setup-disk"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"GRUB_TERMINAL=console\nttyAMA0,115200\nserial --unit=3\ncustom\n");
+        assert_eq!(fs::read_to_string(run.path().join("setup-disk")).unwrap(), installer);
+    }
+
+    #[test]
     fn alpine_overlay_preserves_the_archive_name_and_default_services() {
         let run = tempfile::tempdir().unwrap();
         let overlay = overlay(run.path(), None, 2048).unwrap();

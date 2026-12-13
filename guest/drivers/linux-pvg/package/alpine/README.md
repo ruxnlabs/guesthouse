@@ -28,6 +28,13 @@ The live session uses simpledrm. A temporary overlay stages the files under
 `KERNELOPTS` unless one was already set. The installer writes that setting
 to the installed bootloader. The original ISO and its bootloader stay intact.
 
+When installing from the serial console, Alpine's `alpine-conf` 3.23.0-r0
+passes the Linux name `ttyAMA0` to GRUB's numeric `--unit` option.
+On this live image, Guesthouse prepares a temporary copy of `setup-disk`
+under `/usr/local/sbin` for the installer. It selects the firmware console
+for GRUB on that UART and keeps `console=ttyAMA0,115200` for Linux.
+Existing local installers and installed systems are left alone.
+
 At first disk boot OpenRC checks the running and installed kernel versions,
 verifies all three APKs, installs their dependencies from Alpine and loads the
 module. Once the device reports `up` and has a DRM card, the service removes
@@ -39,8 +46,12 @@ The module lives under its kernel's own modules directory. It does not hold
 back updates to linux-lts. After a kernel ABI change, install an APK built
 for the new ABI. Keep simpledrm available for kernels without a matching
 module. The installed system needs no permanent framebuffer blacklist.
-The APK signature covers package contents. The module itself is an
-out-of-tree build without a kernel signing key.
+The APK signature covers package contents. Alpine's stock LTS kernel
+reports two [module flags](https://docs.kernel.org/admin-guide/tainted-kernels.html)
+in `/sys/module/pvg/taint`. `O` means the module was built outside the
+kernel tree. `E` means the kernel could not verify a module signature.
+Removing both requires integrating the driver into the kernel build and
+signing it with a key that kernel trusts. The APK key is used only by apk.
 
 On subsequent boots the [device recovery service](mesa/guesthouse-udev.initd)
 runs between `udev-trigger` and `udev-settle`. Alpine's `eudev=3.2.15-r0`
@@ -139,6 +150,11 @@ the Mesa Git tree and the Wayland protocols archive. For a native build
 with an existing abuild environment, run the two `stage.sh` scripts with
 the arguments in their headers, then run `abuild -r` in each staged
 directory. Keep the public key filename unchanged.
+
+The [Alpine Mesa patch](mesa/push-descriptor-template.patch) keeps dynamic
+buffer writes on ordinary descriptor sets. Push sets have no storage for
+those addresses. Vulkan excludes dynamic buffer descriptors from push
+layouts (VUID-VkDescriptorSetLayoutCreateInfo-flags-00280).
 
 ## Verify
 
