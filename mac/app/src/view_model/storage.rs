@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use guesthouse_core::extra_disks::DiskController;
 use guesthouse_core::snapshots::Shown as SnapshotShown;
 use guesthouse_ui::areas::storage::{
     AutoSnapshotVm, CopiesVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
@@ -40,11 +41,16 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
             let p = Path::new(&d.path);
             let title =
                 p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.path.clone());
+            // NVMe is every disk's controller unless `guesthouse-vm disk MACHINE controller` moved it.
+            let title = match d.controller {
+                DiskController::Nvme => title,
+                other => format!("{title} ({})", other.name()),
+            };
             ExtraDiskVm { title, path: d.path.clone(), can_grow: false, can_remove: off }
         })
         .collect();
     area.extra_disks = Some(ExtraDisksVm {
-        note: "Additional virtual disks attached over NVMe.".into(),
+        note: "New virtual disks use NVMe by default.".into(),
         disks: extras,
         can_add: off,
         why_not: (!off).then(|| "Shut down the machine first to change extra disks.".into()),
