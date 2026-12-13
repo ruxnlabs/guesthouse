@@ -11,12 +11,13 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::guest_view::{Change, GuestView};
-use guesthouse_frames_core::wire::{Mode, Packet};
+use guesthouse_frames_core::wire::{MOST_CLIPBOARD_BYTES, Mode, Packet};
 use guesthouse_frames_core::{Format, Frame};
 use guesthouse_mcp_core::encode::{EncodeOptions, EncodedImage, FrameView, PixelFormat, encode_screenshot};
 use guesthouse_mcp_core::keys::{EvdevStep, to_evdev};
 use guesthouse_mcp_core::wire::{
-    CapturedFrame, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk, serve_stdio,
+    CapturedFrame, ClipboardAsk, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk,
+    serve_stdio,
 };
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{
@@ -76,6 +77,7 @@ enum PumpCmd {
     Screenshot { ask: ScreenshotAsk, reply: SyncSender<Result<CapturedFrame, RpcError>> },
     Input { ask: InputAsk, reply: SyncSender<Result<usize, RpcError>> },
     Resize { ask: ResizeAsk, reply: SyncSender<Result<(u32, u32), RpcError>> },
+    Clipboard { ask: ClipboardAsk, reply: SyncSender<Result<(), RpcError>> },
     Status { reply: SyncSender<Result<Value, RpcError>> },
     Stop,
 }
@@ -289,6 +291,10 @@ impl LocalScreenBackend for PipeBackend {
         self.ask(|reply| PumpCmd::Resize { ask, reply })
     }
 
+    fn clipboard(&mut self, ask: ClipboardAsk) -> Result<(), RpcError> {
+        self.ask(|reply| PumpCmd::Clipboard { ask, reply })
+    }
+
     fn status(&mut self) -> Result<Value, RpcError> {
         self.ask(|reply| PumpCmd::Status { reply })
     }
@@ -381,6 +387,9 @@ fn run_pump(
                 }
                 PumpCmd::Resize { ask, reply } => {
                     let _ = reply.send(send_resize(&mut state, ask));
+                }
+                PumpCmd::Clipboard { ask, reply } => {
+                    let _ = reply.send(send_clipboard(&mut state, ask));
                 }
                 PumpCmd::Status { reply } => {
                     let (w, h) = current_dimensions(&state);
@@ -640,8 +649,26 @@ fn send_resize(state: &mut PumpState, ask: ResizeAsk) -> Result<(u32, u32), RpcE
     Ok((ask.width, ask.height))
 }
 
+fn send_clipboard(state: &mut PumpState, ask: ClipboardAsk) -> Result<(), RpcError> {
+    let action = ask.action.trim();
+    if !action.is_empty() && !action.eq_ignore_ascii_case("set") {
+        return Err(RpcError::unsupported("only clipboard 'set' is supported"));
+    }
+    if state.linux {
+        return Err(RpcError::unsupported("clipboard is only supported for Windows guests"));
+    }
+    if ask.text.len() > MOST_CLIPBOARD_BYTES {
+        return Err(RpcError::invalid(format!("clipboard text exceeds {MOST_CLIPBOARD_BYTES} bytes")));
+    }
+    state.view.clipboard(ask.text);
+    flush_outgoing(state).map_err(RpcError::transport)?;
+    Ok(())
+}
+
 fn route_outgoing(packets: Vec<Packet>, linux: bool) -> (Vec<Packet>, Vec<Packet>) {
-    packets.into_iter().partition(|pkt| !linux && matches!(pkt, Packet::Input(_) | Packet::Mode(_)))
+    packets
+        .into_iter()
+        .partition(|pkt| !linux && matches!(pkt, Packet::Input(_) | Packet::Mode(_) | Packet::Clipboard(_)))
 }
 
 fn flush_outgoing(state: &mut PumpState) -> Result<(), String> {
@@ -758,18 +785,20 @@ mod tests {
     }
 
     #[test]
-    fn route_outgoing_sends_windows_input_and_mode_to_helper_only() {
+    fn route_outgoing_sends_windows_input_mode_and_clipboard_to_helper_only() {
         let input = Packet::Input(guesthouse_frames_core::input::Input::Key { code: 28, down: true });
         let mode = Packet::Mode(Mode { width: 1600, height: 900, refresh_millihertz: 60_000 });
+        let clip = Packet::Clipboard("café".into());
         let hello = new_guest_view(None).outgoing().into_iter().next().unwrap();
 
-        let (win_helper, win_guest) = route_outgoing(vec![hello.clone(), input.clone(), mode.clone()], false);
-        assert_eq!(win_helper.len(), 2);
+        let (win_helper, win_guest) =
+            route_outgoing(vec![hello.clone(), input.clone(), mode.clone(), clip.clone()], false);
+        assert_eq!(win_helper.len(), 3);
         assert_eq!(win_guest.len(), 1);
 
-        let (lin_helper, lin_guest) = route_outgoing(vec![hello, input, mode], true);
+        let (lin_helper, lin_guest) = route_outgoing(vec![hello, input, mode, clip], true);
         assert!(lin_helper.is_empty());
-        assert_eq!(lin_guest.len(), 3);
+        assert_eq!(lin_guest.len(), 4);
     }
 
     #[test]
