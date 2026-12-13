@@ -34,6 +34,7 @@ mod pairing;
 mod pause;
 mod share;
 mod shared_folder;
+mod snapshot;
 mod start_over;
 mod tpm;
 mod vdec;
@@ -177,7 +178,8 @@ struct Shared {
     config: Config,
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
-    /// Held while QMP `stop` or `cont` is sent, so they reach QEMU in the order asked (`pause`).
+    /// Held while QMP `stop` or `cont` is sent, so they reach QEMU in the order asked (`pause`), and
+    /// by a snapshot from its `stop` to its `cont` (`snapshot`).
     run_state: Mutex<()>,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
@@ -236,7 +238,8 @@ impl Agent {
         }
     }
 
-    /// Answers one request line with one answer line. Never waits on QEMU.
+    /// Answers one request line with one answer line. Never waits on QEMU, but for `snapshot`,
+    /// which answers once its clones are made (`snapshot`).
     pub fn handle(&self, line: &str) -> String {
         let request = match protocol::parse_request(line) {
             Ok(request) => request,
@@ -274,6 +277,14 @@ impl Agent {
             Op::ForceOff { machine } => self.force_off(&machine),
             Op::Pause { machine } => self.pause(&machine),
             Op::Continue { machine } => self.resume(&machine),
+            Op::Snapshot { machine, name } => match self.snapshot(&machine, &name) {
+                Ok(taken) => {
+                    let mut response = Response::ok(id);
+                    response.snapshot = Some(taken);
+                    return response.to_line();
+                }
+                Err(why) => Err(why),
+            },
             Op::Install {
                 name,
                 guest,
