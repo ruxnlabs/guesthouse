@@ -209,6 +209,7 @@ pub fn act(app: &mut App, action: UiAction) {
             TextFieldId::Display(df) => display::set_field(app, df, value),
             TextFieldId::Storage(sf) => storage::set_field(app, sf, value),
             TextFieldId::Network(nf) => network::set_field(app, nf, value),
+            TextFieldId::Devices(df) => devices::set_field(app, df, value),
             TextFieldId::NewMachine(nf) => new_machine::set_field(app, nf, value),
             TextFieldId::CustomBgColor => {
                 app.prefs.custom_colors.bg = value;
