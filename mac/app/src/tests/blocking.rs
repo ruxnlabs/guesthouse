@@ -669,3 +669,84 @@ fn stopped_disc_uses_the_worker_and_live_eject_waits_for_its_own_reply() {
     assert_eq!(work::of(&rig.app, "vm"), None);
     assert!(!rig.storage().disc.unwrap().can_choose);
 }
+
+#[test]
+fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "vm", "Work", "linux");
+    let mut rig = Rig::new(tmp.path());
+    rig.app.agent_connected = true;
+    rig.act(UiAction::SelectTab(guesthouse_ui::TabId::Network));
+    let request = {
+        let sent = rig.app.agent.sent.lock().unwrap();
+        serde_json::from_str::<serde_json::Value>(sent.last().expect("MTU probe")).unwrap()
+    };
+    assert_eq!(request["op"], "check_user_mtu");
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::protocol::Response;
+    use guesthouse_ui::{TabId, areas::network::NetworkAction};
+    let row = |rig: &Rig| rig.app.build_model().machines.remove(0).areas.network.network.unwrap().large_mtu;
+    let toggle = UiAction::Network(NetworkAction::ToggleLargeMtu);
+    let answer = |rig: &mut Rig, id, supported| {
+        let mut reply = Response::ok(id);
+        reply.user_mtu = supported;
+        rig.app
+            .handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(reply))))));
+    };
+    let id = request["id"].as_u64().unwrap();
+    assert!(!row(&rig).unwrap().on);
+    assert!(row(&rig).unwrap().unavailable.is_some());
+    answer(&mut rig, id, Some(false));
+    assert!(row(&rig).unwrap().unavailable.unwrap().contains("0020"));
+    rig.act(toggle.clone());
+    assert_eq!(work::of(&rig.app, "vm"), None);
+    rig.act(UiAction::SelectTab(TabId::Storage));
+    rig.act(UiAction::SelectTab(TabId::Network));
+    let latest = |rig: &Rig| {
+        let lines = rig.app.agent.sent.lock().unwrap();
+        serde_json::from_str::<serde_json::Value>(lines.last().unwrap()).unwrap()["id"].as_u64().unwrap()
+    };
+    let second = latest(&rig);
+    assert_ne!(id, second);
+    answer(&mut rig, id, Some(true));
+    assert!(row(&rig).unwrap().unavailable.is_some());
+    answer(&mut rig, second, Some(true));
+    assert!(row(&rig).unwrap().unavailable.is_none());
+    rig.app.machines[0].state = "installing".into();
+    rig.act(toggle.clone());
+    assert_eq!(work::of(&rig.app, "vm"), None);
+    rig.app.machines[0].state = "running".into();
+    rig.act(toggle.clone());
+    assert_eq!(work::of(&rig.app, "vm"), Some(Kind::LargeMtu));
+    assert!(row(&rig).unwrap().unavailable.is_some());
+    rig.finish();
+    assert!(row(&rig).unwrap().on);
+    let machines = tmp.path().join("Machines");
+    let stored = || guesthouse_core::store::find(&machines, "vm").unwrap().launch.unwrap().large_mtu;
+    assert!(stored());
+    // The test agent is absent. Its disconnect can arrive while the job runs.
+    rig.app.handle_message(AppMsg::Agent(AgentEvent::Disconnected { why: "test".into() }));
+    assert!(row(&rig).unwrap().unavailable.is_some());
+    rig.app.agent_connected = true;
+    rig.act(UiAction::SelectTab(TabId::Network));
+    let old = latest(&rig);
+    answer(&mut rig, old, None);
+    assert!(row(&rig).unwrap().unavailable.unwrap().contains("agent"));
+    rig.act(UiAction::SelectTab(TabId::Storage));
+    rig.act(UiAction::SelectTab(TabId::Network));
+    let current = latest(&rig);
+    answer(&mut rig, current, Some(true));
+    rig.act(toggle.clone());
+    assert_eq!(work::of(&rig.app, "vm"), Some(Kind::LargeMtu));
+    rig.finish();
+    assert!(!stored());
+    rig.act(UiAction::Network(NetworkAction::ChooseMode(1)));
+    assert!(row(&rig).is_none());
+    assert!(guesthouse_core::store::set_large_mtu(&machines, "vm", true).is_err());
+    write_test_machine(tmp.path(), "vm", "Work", "windows");
+    rig.app.reload_machines();
+    assert!(row(&rig).is_none());
+    rig.act(toggle);
+    assert_eq!(work::of(&rig.app, "vm"), None);
+    assert!(guesthouse_core::store::set_large_mtu(&machines, "vm", true).is_err());
+}

@@ -204,6 +204,8 @@ pub struct Launch {
     /// `machine.json`'s `tso`; the agent turns it off again when its QEMU does not know the option.
     /// Not passed to other guests.
     pub tso: bool,
+    /// The agent checks that QEMU knows the user network MTU before enabling it.
+    pub large_mtu: bool,
     /// Whether a Linux machine gets the balloon (`BALLOON_DEVICE`) that gives the memory its guest
     /// has free back to the Mac, from `machine.json`'s `memory_give_back`. Not passed to other
     /// guests.
@@ -378,6 +380,12 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         crate::network::NetworkMode::None => add(&["-nic", "none"]),
         crate::network::NetworkMode::Nat => {
             let mut net = NETWORK.to_string();
+            if linux && launch.large_mtu {
+                // Slirp terminates TCP on the Mac. Only the guest link uses this MTU.
+                const MTU: u16 = 32768;
+                net += &format!(",mtu={MTU}");
+                nic_device += &format!(",host_mtu={MTU}");
+            }
             for fwd in &launch.network.forwards {
                 net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
             }

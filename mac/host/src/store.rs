@@ -117,6 +117,9 @@ struct Settings {
     /// Processor & Memory card sets it (`set_tso`).
     #[serde(default)]
     tso: bool,
+    /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
+    #[serde(default)]
+    large_mtu: bool,
     /// A Linux machine gives the memory its guest has free back to the Mac
     /// (`launch::BALLOON_DEVICE`). Off without the key; the app's Processor & Memory card sets it
     /// (`set_memory_give_back`).
@@ -379,6 +382,19 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
 mod linux_switches;
 pub use linux_switches::{set_memory_give_back, set_tso};
 
+/// A larger link is meaningful only on Linux with QEMU user networking.
+pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        if settings["kind"] != crate::launch::LINUX
+            || settings["network"]["mode"].as_str().is_some_and(|mode| mode != "nat")
+        {
+            return Err("Large MTU requires a Linux machine on Shared (NAT).".into());
+        }
+        settings["large_mtu"] = on.into();
+        Ok(())
+    })
+}
+
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
 /// ensures `share.key` exists so the in-guest WebDAV address is known immediately.
 pub fn set_shared_folder(
@@ -527,6 +543,9 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         sound_on: settings.sound,
         // Asked for here; the agent leaves it off when its QEMU does not know it.
         tso: settings.kind == crate::launch::LINUX && settings.tso,
+        large_mtu: settings.kind == crate::launch::LINUX
+            && settings.network.mode == crate::network::NetworkMode::Nat
+            && settings.large_mtu,
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         host_socket: run_dir.join("host.sock"),

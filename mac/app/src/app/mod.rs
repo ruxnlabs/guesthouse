@@ -307,6 +307,7 @@ impl App {
             actions::storage::refresh_snapshots(self, &sel);
         }
         actions::network::refresh_interfaces(self);
+        actions::network::refresh_mtu(self);
         if self.print_states {
             self.dump_states();
         }
@@ -394,15 +395,18 @@ impl App {
             .and_then(|exe| tools::helpers_beside(&exe))
             .map(|h| h.join(tool.file_name()));
         let places = Places::on_this_mac(tool, setting, bundled, self.shell.is_signed_build());
-        tools::locate_checked(tool, &places)
-            .or_else(|_| tools::locate(tool, &places))
-            .ok()
-            .map(|f| f.path.to_string_lossy().into_owned())
+        // The agent checks capabilities. The previous fallback returned this very path
+        // even when the device probe failed, after waiting for QEMU on the UI thread.
+        tools::locate(tool, &places).ok().map(|f| f.path.to_string_lossy().into_owned())
     }
 
     /// Returns the resolved QEMU binary path if present.
     pub fn resolved_qemu(&self) -> Option<String> {
         self.resolved_tool(Tool::Qemu)
+    }
+
+    pub fn launch_qemu(&self) -> Option<String> {
+        self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu))
     }
 
     pub fn start_machine(&mut self, machine_id: &str) {
@@ -452,7 +456,7 @@ impl App {
     fn start_inputs(&self, machine_id: &str) -> StartInputs {
         let sp = Prefs::machine_screen(self.shell.as_ref(), self.custom_support_dir, machine_id);
         StartInputs {
-            qemu: self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu)),
+            qemu: self.launch_qemu(),
             rmhost: self.resolved_tool(Tool::Rmhost),
             pvg_host: self.resolved_tool(Tool::PvgHost),
             scale: Some(if sp.sharp { 2 } else { 1 }),
@@ -586,6 +590,7 @@ impl App {
         match msg {
             AppMsg::Ui(action) => {
                 actions::act(self, action);
+                actions::network::refresh_mtu(self);
             }
             AppMsg::Agent(ev) => self.handle_agent_event(ev),
             AppMsg::SecondLaunch(ask) => self.handle_second_launch(ask),
@@ -723,6 +728,7 @@ impl App {
             AgentEvent::Disconnected { why } => {
                 actions::storage::disconnected(self);
                 actions::storage::disc_disconnected(self);
+                self.areas.network.mtu = None;
                 self.agent_connected = false;
                 self.agent_error = Some(why.clone());
                 self.push_log(format!("Agent disconnected: {why}"));
@@ -757,6 +763,9 @@ impl App {
                 AgentPacket::Reply(resp) => {
                     actions::storage::reply(self, &resp);
                     actions::storage::disc_reply(self, &resp);
+                    if actions::network::mtu_reply(self, &resp) {
+                        return;
+                    }
                     if !resp.ok
                         && let Some(err) = &resp.error
                     {

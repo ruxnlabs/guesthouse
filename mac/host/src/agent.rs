@@ -286,6 +286,12 @@ impl Agent {
         let id = request.id;
         let signed = self.shared.config.signed;
         let result = match request.op {
+            Op::CheckUserMtu { qemu } => {
+                let mut response = Response::ok(id);
+                let binary = self.start_qemu(requested(signed, qemu.as_deref()));
+                response.user_mtu = Some(binary.as_deref().is_some_and(crate::probe::qemu_has_user_mtu));
+                return response.to_line();
+            }
             Op::List => {
                 let mut response = Response::ok(id);
                 response.machines = Some(self.list());
@@ -540,6 +546,14 @@ impl Agent {
         Ok(())
     }
 
+    fn start_qemu(&self, requested: Option<&str>) -> Option<PathBuf> {
+        requested
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.shared.config.qemu.clone())
+    }
+
+
     fn force_off(&self, id: &str) -> Result<(), String> {
         let (ticket, _) = self.ask(id, Event::ForceOff, None)?;
         let agent = self.clone();
@@ -647,12 +661,7 @@ impl Agent {
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
-        let qemu = match qemu.filter(|path| !path.is_empty()) {
-            Some(path) => PathBuf::from(path),
-            None => {
-                self.shared.config.qemu.clone().ok_or("No QEMU is set. Choose it in Settings, General.")?
-            }
-        };
+        let qemu = self.start_qemu(qemu).ok_or("No QEMU is set. Choose it in Settings, General.")?;
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }
@@ -676,7 +685,14 @@ impl Agent {
                 qemu.display()
             );
         }
-        let mut launch = Launch { sound, tso, ..launch.clone() };
+        let large_mtu = launch.large_mtu && crate::probe::qemu_has_user_mtu(&qemu);
+        if launch.large_mtu && !large_mtu {
+            eprintln!(
+                "guesthouse-agent: {id}: {} does not advertise an MTU for user networking, using the default",
+                qemu.display()
+            );
+        }
+        let mut launch = Launch { sound, tso, large_mtu, ..launch.clone() };
         if launch.secure_boot {
             let mut dirs = Vec::new();
             if let Some(qdir) = qemu.parent() {

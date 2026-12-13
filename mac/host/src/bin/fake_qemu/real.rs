@@ -67,6 +67,10 @@ fn leave(code: i32) -> ! {
 pub fn main() {
     fake_parent::end_with_parent();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["-help"] {
+        println!("-netdev user,id=str[,mtu=bytes]");
+        return;
+    }
     if args == ["-device", "help"] {
         println!("Misc devices:\nname \"pvg-fwd\", bus PCI, desc \"forwards to the graphics process\"");
         return;

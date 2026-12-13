@@ -9,6 +9,7 @@ fn launch() -> Launch {
         sound: false,
         sound_on: true,
         tso: false,
+        large_mtu: false,
         memory_give_back: false,
         kosm_rom: Some("/m/win/kosmfb.rom".into()),
         cores: 4,
@@ -707,6 +708,24 @@ fn network_modes_forwards_and_custom_mac_build_expected_args() {
     assert!(o_args.windows(2).any(|p| p == ["-nic", "none"]));
     assert!(!o_args.contains(&"-netdev".to_string()));
     assert!(!o_args.iter().any(|a| a.contains("virtio-net-pci")));
+}
+
+#[test]
+fn large_mtu_changes_both_ends_only_for_linux_nat() {
+    use crate::network::NetworkMode;
+    for kind in [LINUX, WINDOWS] {
+        let mut vm = Launch { kind: kind.into(), ..launch() };
+        for mode in [NetworkMode::Nat, NetworkMode::Bridged, NetworkMode::None] {
+            vm.network.mode = mode;
+            let mut expected = qemu_args(&vm);
+            assert!(!expected.iter().any(|arg| arg.contains("mtu=")));
+            if kind == LINUX && mode == NetworkMode::Nat {
+                expected.iter_mut().find(|arg| *arg == NETWORK).unwrap().push_str(",mtu=32768");
+                expected.iter_mut().find(|arg| *arg == NETWORK_DEVICE).unwrap().push_str(",host_mtu=32768");
+            }
+            assert_eq!(qemu_args(&Launch { large_mtu: true, ..vm.clone() }), expected);
+        }
+    }
 }
 
 #[test]

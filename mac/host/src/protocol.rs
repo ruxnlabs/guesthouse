@@ -35,6 +35,11 @@ pub struct Request {
 pub enum Op {
     /// Every machine the agent knows and where it stands.
     List,
+    /// Ask the same QEMU that Start would use about the NAT link MTU.
+    CheckUserMtu {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qemu: Option<String>,
+    },
     /// Starts a machine. `qemu` is the QEMU binary from the app's settings; without it the
     /// agent's own `GUESTHOUSE_QEMU` is used.
     Start {
@@ -322,6 +327,8 @@ pub struct Response {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_mtu: Option<bool>,
     /// For `list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines: Option<Vec<MachineState>>,
@@ -350,6 +357,7 @@ impl Response {
             id,
             ok: true,
             error: None,
+            user_mtu: None,
             machines: None,
             shares: None,
             installs: None,
@@ -365,6 +373,7 @@ impl Response {
             id,
             ok: false,
             error: Some(message.into()),
+            user_mtu: None,
             machines: None,
             shares: None,
             installs: None,
