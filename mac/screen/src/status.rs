@@ -59,15 +59,38 @@ impl PresenterPace {
 pub struct MachineStatus {
     pub state: String,
     pub reason: Option<String>,
+    /// With `failed`: `start` or `run` (the agent's `FAILURE_START`, `FAILURE_RUN`); none from an
+    /// older agent.
+    pub failure: Option<String>,
+    /// With `failed`: the log that tells more.
+    pub log: Option<String>,
 }
 
 impl MachineStatus {
     pub fn off() -> Self {
-        Self { state: "off".into(), reason: None }
+        Self { state: "off".into(), ..Self::default() }
+    }
+
+    /// The state in an agent's line (a state event, or a machine of a listing).
+    pub fn from_line(line: &serde_json::Value) -> Option<Self> {
+        let text = |key: &str| line.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+        Some(Self {
+            state: text("state")?,
+            reason: text("reason"),
+            failure: text("failure"),
+            log: text("log"),
+        })
     }
 
     pub fn is_alive(&self) -> bool {
         matches!(self.state.as_str(), "starting" | "installing" | "running" | "stopping" | "stopping_stalled")
+    }
+
+    /// Whether the window closes on this state, the machine having been alive before (`was_alive`).
+    /// A machine that was shut down takes its window with it; one that failed keeps it open, saying
+    /// why, with Start at hand, so the screen never vanishes without a word.
+    pub fn closes_window(&self, was_alive: bool) -> bool {
+        was_alive && !self.is_alive() && self.state != "failed"
     }
 
     pub fn title(&self) -> &'static str {
@@ -89,10 +112,21 @@ impl MachineStatus {
                 "{name} is taking a long time to shut down. You can shut it down from inside the system, for example from the Start menu, or Force Off ends it at once and anything not saved in it is lost."
             ),
             "stopping" => format!("{name} is shutting down. Windows is closing its programs."),
-            "failed" => match self.reason.as_deref().filter(|r| !r.is_empty()) {
-                Some(reason) => format!("{name} stopped because something went wrong: {reason}"),
-                None => format!("{name} stopped because something went wrong."),
-            },
+            "failed" => {
+                let reason = self.reason.as_deref().filter(|r| !r.is_empty());
+                let mut text = match (self.failure.as_deref(), reason) {
+                    (Some("run"), Some(reason)) => format!("{name} stopped unexpectedly: {reason}"),
+                    (Some("run"), None) => format!("{name} stopped unexpectedly."),
+                    (Some("start"), Some(reason)) => format!("{name} could not start: {reason}"),
+                    (Some("start"), None) => format!("{name} could not start."),
+                    (_, Some(reason)) => format!("{name} stopped because something went wrong: {reason}"),
+                    (_, None) => format!("{name} stopped because something went wrong."),
+                };
+                if let Some(log) = self.log.as_deref() {
+                    text = format!("{}. The log is {log}.", text.trim_end_matches('.'));
+                }
+                text
+            }
             _ => format!("{name} is turned off."),
         }
     }
@@ -245,6 +279,42 @@ pub fn wording_text(key: &str, values: &[(&str, &str)], bundle_path: Option<&Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_that_stopped_unexpectedly_says_so_with_its_log_and_older_lines_read() {
+        let line = serde_json::json!({"event": "state", "machine": "w", "state": "failed",
+            "reason": "QEMU was ended by signal 9 (SIGKILL)", "failure": "run", "log": "/Run/w/qemu.log"});
+        let status = MachineStatus::from_line(&line).unwrap();
+        assert_eq!(
+            status.sentence("Windows"),
+            "Windows stopped unexpectedly: QEMU was ended by signal 9 (SIGKILL). The log is /Run/w/qemu.log."
+        );
+        let start = MachineStatus { failure: Some("start".into()), log: None, ..status.clone() };
+        assert_eq!(
+            start.sentence("Windows"),
+            "Windows could not start: QEMU was ended by signal 9 (SIGKILL)"
+        );
+        let empty = empty_screen("Windows", &status, None, 0);
+        assert_eq!(empty.action, Some(EmptyAction::Start));
+        assert!(empty.message.starts_with("Windows stopped unexpectedly"));
+        // An older agent's line.
+        let old = serde_json::json!({"machine": "w", "state": "failed", "reason": "bad disk"});
+        let old = MachineStatus::from_line(&old).unwrap();
+        assert_eq!((old.failure.as_deref(), old.log.as_deref()), (None, None));
+        assert_eq!(old.sentence("Windows"), "Windows stopped because something went wrong: bad disk");
+        assert_eq!(MachineStatus::from_line(&serde_json::json!({"machine": "w"})), None);
+    }
+
+    #[test]
+    fn a_failed_machine_keeps_its_window_and_a_stopped_one_closes_it() {
+        let failed =
+            MachineStatus { state: "failed".into(), failure: Some("run".into()), ..Default::default() };
+        assert!(!failed.closes_window(true));
+        assert!(MachineStatus::off().closes_window(true));
+        assert!(!MachineStatus::off().closes_window(false));
+        let running = MachineStatus { state: "running".into(), ..Default::default() };
+        assert!(!running.closes_window(true));
+    }
 
     #[test]
     fn presenter_pace_handles_first_owed_and_zero_interval() {
