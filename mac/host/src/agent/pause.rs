@@ -14,8 +14,8 @@
 //!   listed paused, not running.
 //!
 //! The state changes at once, as for a shutdown, and a thread then tells QEMU, so a request
-//! never waits on it. If QEMU cannot be told, the state goes back, unless something else has
-//! been asked since. The threads take turns (`Shared::run_state`) and send only for the latest
+//! never waits on it. A refusal rolls the state back unless another request has superseded it.
+//! A lost stop reply is checked against QEMU before rolling back. The threads take turns (`Shared::run_state`) and send only for the latest
 //! ask, so `stop` and `cont` reach QEMU in the order they were asked. QMP takes one client per
 //! socket, so each is one short conversation (`control`), as every other use of it.
 
@@ -65,64 +65,85 @@ impl Agent {
             return Ok(None);
         }
         slot.ticket += 1;
+        slot.resume_pending = event == Event::Continue;
         self.set(id, slot, new);
         Ok(Some(slot.ticket))
     }
 
-    /// Sends `command` (`stop` or `cont`) for the ask under `ticket` if it is still the latest.
-    /// After `cont` the guest's clock is checked; if QEMU could not be told, the state goes back.
+    /// Keep the requested state until QEMU confirms it or refuses it. An unanswered
+    /// stop may have succeeded, so keep Continue available when even query-status failed.
     fn tell(&self, id: &str, ticket: u64, command: &str) {
-        let told = {
-            let _turn = lock(&self.shared.run_state);
-            if !self.is_latest(id, ticket) {
-                return;
-            }
-            self.send(id, command)
-        };
-        match told {
-            Ok(()) if command == "cont" => self.sync_clock(Some(id)),
-            Ok(()) => {}
-            Err(error) => {
-                eprintln!("guesthouse-agent: {id}: {command}: {error}");
-                let back = if command == "cont" { Event::Pause } else { Event::Continue };
-                let mut slots = lock(&self.shared.slots);
-                if let Some(slot) = slots.get_mut(id).filter(|slot| slot.ticket == ticket)
-                    && let Ok(new) = state::next(&slot.status(), &back)
-                {
-                    self.set(id, slot, new);
+        let turn = lock(&self.shared.run_state);
+        if !self.is_latest(id, ticket) {
+            return;
+        }
+        let result = if command == "stop" {
+            match self.stop_guest(id) {
+                Ok(control::Stop::Held) => Ok(()),
+                Ok(control::Stop::Unconfirmed(error)) => {
+                    eprintln!("guesthouse-agent: {id}: stop unconfirmed: {error}");
+                    return;
                 }
+                Err(error) => Err(error),
             }
+        } else {
+            self.continue_guest(id)
+        };
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get_mut(id).filter(|slot| slot.ticket == ticket) else { return };
+        slot.resume_pending = false;
+        if let Err(error) = result {
+            eprintln!("guesthouse-agent: {id}: {command}: {error}");
+            let back = if command == "cont" { Event::Pause } else { Event::Continue };
+            if let Ok(new) = state::next(&slot.status(), &back) {
+                self.set(id, slot, new);
+            }
+        } else if command == "cont" {
+            drop(slots);
+            drop(turn);
+            self.sync_clock(Some(id));
         }
     }
 
-    /// A paused machine asked to shut down is continued first: a held guest does not hear the
-    /// power button. Its clock is not set; it is about to go. A failure here is left to the
-    /// shutdown, which then stalls and offers Force Off.
-    pub(super) fn continue_to_shut_down(&self, id: &str, ticket: u64) {
+    /// Wait for any in-flight stop. A superseded Continue may never have reached QEMU.
+    pub(super) fn prepare_shutdown(&self, id: &str, ticket: u64, needs_cont: bool) -> bool {
         let _turn = lock(&self.shared.run_state);
-        if self.is_latest(id, ticket)
-            && let Err(error) = self.send(id, "cont")
-        {
-            eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
+        if !self.is_latest(id, ticket) {
+            return false;
         }
+        if needs_cont && let Err(error) = self.continue_guest(id) {
+            eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
+            self.stall(id, ticket);
+            return false;
+        }
+        self.is_latest(id, ticket)
     }
 
     fn is_latest(&self, id: &str, ticket: u64) -> bool {
-        lock(&self.shared.slots).get(id).is_some_and(|slot| slot.ticket == ticket)
+        lock(&self.shared.slots).get(id).is_some_and(|slot| slot.ticket == ticket && slot.status().is_alive())
     }
 
-    fn send(&self, id: &str, command: &str) -> io::Result<()> {
+    pub(super) fn stop_guest(&self, id: &str) -> io::Result<control::Stop> {
         let socket = self.control_socket(id);
-        let mut result = control::talk(&socket, Some(command));
-        for _ in 1..TRIES {
-            if result.is_ok() {
-                break;
-            }
-            thread::sleep(AGAIN_AFTER);
-            result = control::talk(&socket, Some(command));
-        }
-        result
+        retry(|| control::stop(&socket))
     }
+
+    pub(super) fn continue_guest(&self, id: &str) -> io::Result<()> {
+        let socket = self.control_socket(id);
+        retry(|| control::talk(&socket, Some("cont")))
+    }
+}
+
+fn retry<T>(mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut result = send();
+    for _ in 1..TRIES {
+        if result.is_ok() {
+            break;
+        }
+        thread::sleep(AGAIN_AFTER);
+        result = send();
+    }
+    result
 }
 
 /// Where a QEMU found again after the agent restarted stands: paused when QEMU says its guest
@@ -177,6 +198,13 @@ mod tests {
                 let Some(Ok(line)) = lines.next() else { continue };
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let command = request["execute"].as_str().unwrap_or_default().to_string();
+                if command == "stop" && refuse == "lose-stop-reply" {
+                    let _ = said.send(command);
+                    continue;
+                }
+                if command == "stop" && refuse == "slow-stop" {
+                    thread::sleep(crate::link::HANDSHAKE_TIMEOUT + Duration::from_millis(200));
+                }
                 let reply = match command.as_str() {
                     "query-status" => format!(r#"{{"return": {status}}}"#),
                     name if name == refuse => r#"{"error": {"class": "GenericError", "desc": "no"}}"#.into(),
@@ -309,6 +337,41 @@ mod tests {
         assert_eq!(state(&agent), "stopping");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "system_powerdown");
+    }
+
+    #[test]
+    fn shutdown_takes_over_a_continue_that_has_not_reached_qemu() {
+        let (_dir, agent, heard) = agent_with(Status::Paused, "");
+        let turn = lock(&agent.shared.run_state);
+        assert_eq!(ask(&agent, "continue")["ok"], true);
+        assert_eq!(state(&agent), "running");
+        assert_eq!(ask(&agent, "shutdown")["ok"], true);
+        drop(turn);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "system_powerdown");
+    }
+
+    #[test]
+    fn a_slow_disk_drain_is_allowed_to_finish_on_the_first_connection() {
+        let (_dir, agent, heard) = agent_with(Status::Running, "slow-stop");
+        assert!(matches!(agent.stop_guest("m"), Ok(control::Stop::Held)));
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_lost_stop_reply_is_checked_before_rolling_back() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let held = r#"{"running":false,"status":"paused"}"#;
+        let heard = fake_qmp(&machines, "m", held, "lose-stop-reply");
+        let agent = Agent::new(config(machines));
+        lock(&agent.shared.slots).entry("m".into()).or_default().status = Some(Status::Running);
+        let ticket = agent.change("m", Event::Pause).unwrap().unwrap();
+        agent.tell("m", ticket, "stop");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
+        assert_eq!(state(&agent), "paused");
     }
 
     #[test]

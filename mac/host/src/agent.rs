@@ -152,6 +152,8 @@ struct Slot {
     old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
+    /// Continue was requested, but QEMU has not yet acknowledged it.
+    resume_pending: bool,
     pid: Option<Pid>,
     /// The machine's graphics process.
     host: Option<Pid>,
@@ -476,14 +478,13 @@ impl Agent {
     }
 
     fn shut_down(&self, id: &str) -> Result<(), String> {
-        let (ticket, before) = self.ask(id, Event::ShutDown)?;
+        let (ticket, needs_cont) = self.ask(id, Event::ShutDown)?;
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || {
-            if before == Status::Paused {
-                agent.continue_to_shut_down(&id, ticket);
+            if agent.prepare_shutdown(&id, ticket, needs_cont) {
+                agent.power_off(&id, ticket);
             }
-            agent.power_off(&id, ticket);
         });
         Ok(())
     }
@@ -853,22 +854,22 @@ impl Agent {
         let slot = slots.entry(id.to_string()).or_default();
         let new = state::next(&slot.status(), &event)?;
         slot.run += 1;
+        slot.resume_pending = false;
         slot.ticket += 1;
         slot.pid = None;
         self.set(id, slot, new);
         Ok(slot.run)
     }
 
-    /// A shutdown or force off the user asked for: applies it and returns its ticket and the
-    /// status it was asked in.
-    fn ask(&self, id: &str, event: Event) -> Result<(u64, Status), String> {
+    /// A shutdown supersedes any queued Continue and must take over its job.
+    fn ask(&self, id: &str, event: Event) -> Result<(u64, bool), String> {
         let mut slots = lock(&self.shared.slots);
         let slot = slots.entry(id.to_string()).or_default();
         let before = slot.status();
         let new = state::next(&before, &event).map_err(|refused| refused.0)?;
         slot.ticket += 1;
         self.set(id, slot, new);
-        Ok((slot.ticket, before))
+        Ok((slot.ticket, before == Status::Paused || slot.resume_pending))
     }
 
     /// Applies something that happened, for the run it belongs to (or any run with `None`).
