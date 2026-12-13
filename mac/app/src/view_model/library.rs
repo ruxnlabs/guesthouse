@@ -48,16 +48,27 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             is_error: true,
         });
     }
+    let live = app.agent_states.get(&m.id);
     if entry.state == "failed"
-        && let Some(reason) = &entry.reason
+        && let Some(note) = live.and_then(crate::app::crash::failure)
     {
         banners.push(OverviewBannerVm {
             id: "start_failed".into(),
-            title: "Machine failed to start".into(),
-            detail: reason.clone(),
+            title: note.heading(),
+            detail: note.detail,
             action_label: "Go Back".into(),
             action_id: "dismiss_failed".into(),
             is_error: true,
+        });
+    }
+    if let Some(note) = live.and_then(crate::app::crash::graphics_banner) {
+        banners.push(OverviewBannerVm {
+            id: "graphics_restarted".into(),
+            title: note.heading(),
+            detail: note.detail,
+            action_label: "Show Log".into(),
+            action_id: "show_graphics_log".into(),
+            is_error: false,
         });
     }
     if !busy && auto_snapshot::latest(&app.machines_dir(), &m.id).ok().flatten().is_some() {

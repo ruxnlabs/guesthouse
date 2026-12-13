@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Main sequential event loop, machine store refresh, notifications, menu bar, and quit guard.
 
+pub mod crash;
 pub mod drivers;
 pub mod message;
 pub mod palette;
@@ -427,7 +428,7 @@ impl App {
 
     pub fn open_screen(&mut self, machine_id: &str) {
         let force_socket = self.agent.transport() == crate::agent::AgentTransport::Socket;
-        match self.screen.open(machine_id, &self.support_dir, force_socket, self.shell.as_ref()) {
+        match self.screen.open(machine_id, &self.support_dir, force_socket, self.shell.as_ref(), &self.tx) {
             Ok(()) => self.push_log(format!("Opened screen viewer for '{machine_id}'")),
             Err(err) => {
                 self.push_log(format!("Screen open failed: {err}"));
@@ -559,6 +560,7 @@ impl App {
                     }
                 }
             }
+            AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
                 return (false, true);
@@ -625,21 +627,16 @@ impl App {
             }
             AgentEvent::Packet(pkt) => match *pkt {
                 AgentPacket::State(st) => {
-                    let prev = self.agent_states.get(&st.machine).map(|s| s.state.clone());
+                    let before = self.agent_states.get(&st.machine).cloned();
+                    let prev = before.as_ref().map(|s| s.state.clone());
                     if prev.as_deref() != Some("running") && st.state == "running" && self.at_login {
                         self.shell.notify(
                             &format!("started.{}", st.machine),
                             "Machine Started",
                             &format!("{} is running", st.machine),
                         );
-                    } else if st.state == "failed"
-                        && let Some(reason) = &st.reason
-                    {
-                        self.shell.notify(
-                            &format!("failed.{}", st.machine),
-                            "Machine Failed to Start",
-                            reason,
-                        );
+                    } else if prev.as_deref() != Some("failed") || st.state != "failed" {
+                        self.tell_what_died(before.as_ref(), &st);
                     }
                     self.agent_states.insert(st.machine.clone(), st);
                     self.reload_machines();

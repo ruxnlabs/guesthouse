@@ -30,6 +30,10 @@ pub fn handle_banner_action(app: &mut App, machine_id: &str, action_id: &str) {
                 }
             }
         }
+        "show_graphics_log" => {
+            let log = guesthouse_core::store::run_folder(&app.machines_dir(), machine_id).join("host.out");
+            app.shell.show_in_finder(&log.display().to_string());
+        }
         other => app.push_log(format!("Unhandled banner action '{other}' for '{machine_id}'")),
     }
 }

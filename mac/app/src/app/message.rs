@@ -32,6 +32,8 @@ pub enum AppMsg {
     Thumbnails(Vec<(String, Vec<u8>)>),
     UpdateChecked(Result<Option<UpdateOffer>, String>),
     UpdateDownloaded(Result<PathBuf, String>),
+    /// A screen window ended by itself.
+    ScreenClosed(super::crash::ScreenClosed),
     QuitAfterFired,
     JobFinished {
         label: String,
