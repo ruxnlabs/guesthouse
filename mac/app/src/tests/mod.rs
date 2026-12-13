@@ -507,7 +507,7 @@ fn a_running_guest_shows_host_advice_on_automatic_and_manual_checks() {
 }
 
 mod blocking;
-mod startchecks;
-mod rename;
 mod install;
+mod rename;
+mod startchecks;
 mod windows;

@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use guesthouse_core::install::steps::firmware_dirs_of;
 use guesthouse_core::install::plan::Guest;
+use guesthouse_core::install::steps::firmware_dirs_of;
 use guesthouse_core::install::ubuntu::Desktop;
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
 use guesthouse_core::tools::{self, Tool};
