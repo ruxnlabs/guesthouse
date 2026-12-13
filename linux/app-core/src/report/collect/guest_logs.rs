@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(parts, "$remoteParts = ' remoteman_host::(pipeline|encode|capture|display|awake): '");
         assert!(script.contains("Where-Object { $_ -match $remoteParts }"), "only those lines");
         assert!(script.contains("Select-Object -Last $mostLines"), "still bounded");
-        assert_eq!(file_name("log remote-view.log"), "remote-view.log");
+        assert_eq!(read_answer("=== log remote-view.log\nx\n").parts[0].0, "remote-view.log");
     }
 
     #[test]
