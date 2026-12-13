@@ -584,6 +584,19 @@ fn a_disk_detached_since_is_not_put_back_and_one_shared_with_another_machine_is_
     });
     fs::write(other.join(store::MACHINE_FILE), settings.to_string()).unwrap();
     scratch.attach(&[("extra.img", false)], 0x33);
+    scratch.fill_disk(0x44);
+    go_back(&scratch.machines, "win", id).unwrap();
+    assert!(scratch.disk_holds(0x11));
+    assert!(scratch.extra_holds("extra.img", 0x33), "shared after the snapshot");
+    // A restore interrupted after staging must not replace a now shared disk on restart.
+    let back = with_suffix(&shared, GOING_BACK_SUFFIX);
+    fs::write(&back, b"staged").unwrap();
+    let mut index = read_index(&scratch.snapshots()).unwrap();
+    index.going_back = Some(id);
+    write_index(&scratch.snapshots(), &index).unwrap();
+    finish_going_back(&store::find(&scratch.machines, "win").unwrap()).unwrap();
+    assert!(scratch.extra_holds("extra.img", 0x33));
+    assert_eq!(fs::read(&back).unwrap(), b"staged");
     let id = scratch.take("Shared", 2).unwrap();
     let entry = scratch.index_entry(id);
     assert!(entry.extra_disks.is_empty());

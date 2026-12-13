@@ -11,7 +11,7 @@
 //! on another volume than the machine's folder (a snapshot of it would be a full copy, not a clone),
 //! and when another machine has it too, writable (going back would change that machine's disk); the
 //! last two are named in the snapshot's entry. Going back puts back the extra disks the machine still
-//! has, writable; one detached since stays as it is.
+//! has exclusively writable. A disk detached or shared since stays as it is.
 //!
 //! The rest of the folder stays out. `machine.json` holds what the person chose (the name, processors,
 //! memory, graphics, sharing), which going back should no more undo than the Linux host's does; the
@@ -136,9 +136,24 @@ impl Place {
         self.snapshots.join(mac_host::folder_name(id))
     }
 
-    /// Every file of the machine a going back may put a clone beside.
-    fn files_put_back(&self) -> impl Iterator<Item = &Path> {
-        [self.disk.as_path(), self.vars.as_path()].into_iter().chain(self.extra.iter().map(PathBuf::as_path))
+    /// Check again at commit and at crash recovery. A disk may have become shared
+    /// since the snapshot or even since its replacement was staged.
+    fn private_extra(&self) -> Result<Vec<&Path>, String> {
+        if self.extra.is_empty() {
+            return Ok(Vec::new());
+        }
+        let machines = self.folder.parent().ok_or("Cannot locate the other machines.")?;
+        let others = disks_of_other_machines(machines, &self.folder)?;
+        Ok(self
+            .extra
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|disk| !others.contains(&same_file(disk)))
+            .collect())
+    }
+
+    fn files_put_back(&self) -> Result<impl Iterator<Item = &Path>, String> {
+        Ok([self.disk.as_path(), self.vars.as_path()].into_iter().chain(self.private_extra()?))
     }
 
     /// How an extra disk is named in an entry: inside the machine's folder by its place there, so
@@ -153,7 +168,7 @@ impl Place {
 
     /// What a snapshot of the machine as it is now keeps; `machines` holds the other machines, which
     /// say which disks they share with this one.
-    fn plan(&self, machines: &Path) -> Plan {
+    fn plan(&self, machines: &Path) -> Result<Plan, String> {
         let mut plan = Plan {
             files: vec![
                 Kept { file: self.disk.clone(), kept_as: DISK.into(), what: format!("{}'s disk", self.name) },
@@ -167,7 +182,7 @@ impl Place {
             tpm: self.tpm.is_dir(),
             left_out: Vec::new(),
         };
-        let others = disks_of_other_machines(machines, &self.folder);
+        let others = disks_of_other_machines(machines, &self.folder)?;
         let volume = fs::metadata(&self.snapshots).map(|found| found.dev()).ok();
         for disk in &self.extra {
             let path = self.key(disk);
@@ -187,7 +202,7 @@ impl Place {
             plan.files.push(Kept { file: disk.clone(), kept_as: kept_as.clone(), what });
             plan.extra_disks.push(KeptDisk { path, kept_as });
         }
-        plan
+        Ok(plan)
     }
 }
 
@@ -228,16 +243,17 @@ fn writable_extra_disks(machine: &Machine) -> Vec<PathBuf> {
     machine.extra_disks.iter().filter(|disk| !disk.read_only).map(|disk| PathBuf::from(&disk.path)).collect()
 }
 
-/// The writable extra disks of every machine in `machines` but the one in `folder`.
-fn disks_of_other_machines(machines: &Path, folder: &Path) -> Vec<PathBuf> {
-    let Ok(listing) = store::list(machines) else { return Vec::new() };
-    listing
+/// Another machine may use our extra disk as its main disk, too.
+fn disks_of_other_machines(machines: &Path, folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let listing = store::list(machines).map_err(|e| format!("Cannot check for shared disks: {e}"))?;
+    let folder = same_file(folder);
+    Ok(listing
         .machines
         .iter()
-        .filter(|other| same_file(Path::new(&other.folder)) != same_file(folder))
-        .flat_map(writable_extra_disks)
+        .filter(|other| same_file(Path::new(&other.folder)) != folder)
+        .flat_map(|other| std::iter::once(PathBuf::from(&other.disk)).chain(writable_extra_disks(other)))
         .map(|disk| same_file(&disk))
-        .collect()
+        .collect())
 }
 
 /// A path as compared with another for being the same file.
@@ -296,7 +312,7 @@ fn take_with(
     }
     let mut index = read_index(&place.snapshots)?;
     remove_leftovers(&place.snapshots, &index);
-    let plan = place.plan(machines);
+    let plan = place.plan(machines)?;
     plan.check_there()?;
     let snapshot = mac_host::add(&mut index, &place.name, name, now)?;
     let taking = with_suffix(&place.snapshot(snapshot), TAKING_SUFFIX);
@@ -339,10 +355,11 @@ pub fn go_back(machines: &Path, id: &str, snapshot: u64) -> Result<(), String> {
     let from = place.snapshot(snapshot);
     let mut put_back =
         vec![(from.join(DISK), place.disk.clone()), (from.join(FIRMWARE_VARS), place.vars.clone())];
+    let private = place.private_extra()?;
     for kept in &entry.extra_disks {
         let disk = place.resolve(&kept.path);
-        // One detached since, or now read-only, is no longer this machine's to change.
-        if place.extra.iter().any(|attached| same_file(attached) == same_file(&disk)) {
+        // One detached, shared or made read-only since is no longer this machine's to change.
+        if private.iter().any(|attached| same_file(attached) == same_file(&disk)) {
             put_back.push((from.join(&kept.kept_as), disk));
         }
     }
@@ -428,7 +445,7 @@ fn finish_going_back_in(place: &Place) -> Result<(), String> {
         remove_going_back_clones(place);
         return Ok(());
     }
-    for file in place.files_put_back() {
+    for file in place.files_put_back()? {
         let back = with_suffix(file, GOING_BACK_SUFFIX);
         if back.exists() {
             rename(&back, file)?;
@@ -450,7 +467,7 @@ fn finish_going_back_in(place: &Place) -> Result<(), String> {
 }
 
 fn remove_going_back_clones(place: &Place) {
-    for file in place.files_put_back() {
+    for file in place.files_put_back().into_iter().flatten() {
         let _ = fs::remove_file(with_suffix(file, GOING_BACK_SUFFIX));
     }
     let _ = fs::remove_dir_all(with_suffix(&place.tpm, GOING_BACK_SUFFIX));
