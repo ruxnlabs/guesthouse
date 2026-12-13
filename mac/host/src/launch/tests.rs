@@ -490,6 +490,7 @@ fn windows_shared_folder_adds_guestfwd_keeps_loopback_off_and_passes_key_in_env(
         way: ShareWay::WebDav {
             program: PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-share"),
             key: "secretkey123".into(),
+            socket: false,
         },
     });
     let args = qemu_args(&win);
@@ -507,6 +508,26 @@ fn windows_shared_folder_adds_guestfwd_keeps_loopback_off_and_passes_key_in_env(
             ("SHARE_ACCESS", "read-only".to_string()),
         ]
     );
+}
+
+#[test]
+fn windows_shared_folder_server_keeps_the_key_and_folder_out_of_qemu() {
+    let mut win = launch();
+    win.shared_folder = Some(SharedFolder {
+        path: "/Users/alex/My Shared Files".into(),
+        read_only: false,
+        way: ShareWay::WebDav {
+            program: "/helpers/guesthouse-share".into(),
+            key: "secretkey123".into(),
+            socket: true,
+        },
+    });
+    let args = qemu_args(&win);
+    let net = &args.windows(2).find(|p| p[0] == "-netdev").unwrap()[1];
+    assert!(net.contains("host-loopback=off"));
+    assert!(net.contains("guestfwd=tcp:10.0.2.4:80-unix-connect:share.sock"));
+    assert!(!args.iter().any(|a| a.contains("secretkey123") || a.contains("My Shared Files")));
+    assert!(qemu_env(&win).is_empty());
 }
 
 #[test]

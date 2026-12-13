@@ -69,6 +69,7 @@ pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["-help"] {
         println!("-netdev user,id=str[,mtu=bytes]");
+        println!("guestfwd=tcp:server:port-unix-connect:path");
         return;
     }
     if args == ["-device", "help"] {

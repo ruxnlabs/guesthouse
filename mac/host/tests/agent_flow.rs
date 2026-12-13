@@ -128,6 +128,71 @@ fn args_of(support: &Support, id: &str) -> Vec<String> {
 }
 
 #[test]
+fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
+    use guesthouse_core::{process, store};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn request(mut stream: UnixStream, method: &str, key: &str) -> String {
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "{method} /{key}/file HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    let support = Support::new();
+    support.machine("win", "plain");
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    fs::write(folder.path().join("file"), b"guest contents").unwrap();
+    let mut config = support.config(Some(FAKE_QEMU));
+    config.share = Some(env!("CARGO_BIN_EXE_guesthouse-share").into());
+    config.vdec = Some("/usr/bin/true".into());
+    store::set_shared_folder(&config.machines, "win", folder.path().to_str(), true).unwrap();
+    let key = guesthouse_core::share::existing_share_key(&config.machines.join("win")).unwrap();
+    let agent = Agent::new(config);
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let dir = support.run_folder("win");
+    let pid = dir.join("share.pid");
+    let socket = dir.join("share.sock");
+    let first = process::read_file(&pid).unwrap();
+    assert!(args_of(&support, "win").iter().any(|a| a.contains("-unix-connect:share.sock")));
+
+    // Keep an idle connection open. A different client can finish first.
+    let idle = UnixStream::connect(&socket).unwrap();
+    let get = |key| request(UnixStream::connect(&socket).unwrap(), "GET", key);
+    assert!(get(&key).ends_with("guest contents"));
+    assert!(get("wrong").starts_with("HTTP/1.1 404"));
+    assert!(request(idle, "DELETE", &key).starts_with("HTTP/1.1 403"));
+    assert_eq!(process::read_file(&pid).unwrap(), first);
+
+    assert!(process::terminate(&first));
+    let deadline = Instant::now() + WAIT;
+    let second = loop {
+        if let Some(next) = process::read_file(&pid)
+            && next != first
+            && socket.exists()
+        {
+            break next;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(get(&key).ends_with("guest contents"));
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+    assert!(!socket.exists() && !pid.exists());
+    let deadline = Instant::now() + WAIT;
+    while process::is_running(&second) {
+        assert!(Instant::now() < deadline, "server outlived QEMU");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn start_run_and_shut_down() {
     let support = Support::new();
     support.machine("win", "plain");

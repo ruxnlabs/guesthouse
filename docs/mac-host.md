@@ -49,6 +49,10 @@ That leaves QEMU, the libraries it needs, its firmware and licences, the graphic
 
 The graphics process is s3k000's work.
 
+### Windows shared folders
+
+For a Windows machine with a shared folder on NAT, the agent starts one `guesthouse-share` WebDAV server before QEMU. Patch `0023` gives each guest connection to `10.0.2.4:80` a new stream to `share.sock` in the machine's private run folder. No TCP port opens on the Mac. The server takes at most 128 connections at a time and times out stalled reads and writes after 60 seconds. The agent that started it can replace it up to three times in a minute. Clients must reconnect after a restart. Older QEMU or helper builds still use one command per connection.
+
 ### Kosmodrom
 
 Kosmodrom is how Windows 11 ARM (by default, on protocol 1.10) and Linux guests reach the Mac's GPU directly on Metal. On Linux, KosmicKrisp built with Mesa's `-Dkosmickrisp-bridge=kosm` writes records into guest memory; on Windows, `ruxnwddm` + DXMT + KosmicKrisp do the same (supporting D3D12 with mesh shaders and GPU timestamps, D3D11, D3D9, Vulkan, and OpenGL, plus direct display, cursor, and `'RGhA'` HDR/EDR frames). `libkosm_host.dylib`, built from Mesa's `src/kosmickrisp/bridge/remote/host/`, reads those records in place in the graphics process and replays them on Metal. Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md` describes the records.
