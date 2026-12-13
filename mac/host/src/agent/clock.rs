@@ -50,7 +50,7 @@ enum Look {
     Done,
     /// Nothing answered yet: a busy port or a slow helper.
     Silent,
-    /// It answered without a clock sample: a helper from before `HELPER_VERSION` 2.
+    /// It answered without a clock sample: a helper from before `CLOCK_HELPER`.
     Old,
 }
 

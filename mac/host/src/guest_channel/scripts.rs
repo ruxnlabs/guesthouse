@@ -33,8 +33,9 @@ pub const WIN_AGENT_SCRIPT: &str = concat!(
     r#"# Guesthouse: lightweight virtio-serial guest agent (no listening network ports).
 param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
-# 2: hello with clock answers clock_ms, adjust_clock.
-$helperVersion = 2
+# 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
+# machine.
+$helperVersion = 3
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
 $drops = @{}
@@ -230,6 +231,14 @@ function Handle-Request($req) {
             $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$req.sample_ms
             if ($age -ge 0 -and $age -le 500) {
                 Set-Date -Adjust ([TimeSpan]::FromMilliseconds([long]$req.delta_ms)) -ErrorAction Stop | Out-Null
+            }
+            return @{ ok = $true }
+        }
+        'sync' {
+            # The Mac is about to clone the disks of the running machine: each local volume's
+            # cache goes to its disk first.
+            Get-Volume | Where-Object { $_.DriveType -eq 'Fixed' -and $_.DriveLetter } | ForEach-Object {
+                Write-VolumeCache -DriveLetter $_.DriveLetter -ErrorAction Stop
             }
             return @{ ok = $true }
         }

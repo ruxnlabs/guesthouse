@@ -21,8 +21,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// What the guest helper (`scripts`) understands, as its `hello` says: 2 sets the clock after the
-/// Mac sleeps. Raise it with each change to what the helpers answer.
-pub const HELPER_VERSION: u64 = 2;
+/// Mac sleeps (`CLOCK_HELPER`), 3 writes the guest's disks out before a snapshot of the running
+/// machine (`sync`). Raise it with each change to what the helpers answer.
+pub const HELPER_VERSION: u64 = 3;
+/// The first helper version that sets the clock.
+pub const CLOCK_HELPER: u64 = 2;
 /// The version the machine's helper last said, beside `driver-version.txt`.
 const HELPER_FILE: &str = "helper-version.txt";
 
