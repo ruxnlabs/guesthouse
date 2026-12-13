@@ -36,22 +36,29 @@ pub fn socket_path(machines: &Path, id: &str) -> PathBuf {
 /// Sends one JSON-RPC request line to `socket` and waits up to `timeout` for a valid `"ok": true`
 /// JSON response line.
 pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, String> {
+    exchange(&mut connect(socket, timeout)?, request)
+}
+
+/// Keep the port for a short conversation when a second request depends on the first.
+pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<BufReader<UnixStream>, String> {
     if !socket.exists() {
         return Err("The guest channel is not ready (machine may be stopped or pre-Phase 4).".into());
     }
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
+    let stream = UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout.max(CONNECT_TIMEOUT)));
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+    Ok(BufReader::new(stream))
+}
 
+pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
+    let stream = reader.get_mut();
     let payload = format!("{}\n", serde_json::to_string(request).map_err(|e| e.to_string())?);
     stream
         .write_all(payload.as_bytes())
         .map_err(|e| format!("Could not send request to guest agent: {e}"))?;
     let _ = stream.flush();
 
-    let mut reader = BufReader::new(stream);
-    let line = read_capped_line(&mut reader, LINE_CAP)
+    let line = read_capped_line(reader, LINE_CAP)
         .map_err(|e| format!("Guest agent response failed: {e}"))?
         .ok_or_else(|| "Guest agent closed the connection without answering.".to_owned())?;
     let reply: Value =

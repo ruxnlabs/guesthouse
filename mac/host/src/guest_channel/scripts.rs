@@ -215,10 +215,21 @@ function Handle-Request($req) {
     $op = [string]$req.op
     switch ($op) {
         'hello' {
+            if ($req.clock) {
+                return @{ ok = $true; guest = 'windows'; clock_ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+            }
             $drv = Get-RuxnDriverVersion
             $r = @{ ok = $true; guest = 'windows'; version = 1 }
             if ($drv) { $r['driver_version'] = $drv }
             return $r
+        }
+        'adjust_clock' {
+            # A delayed request or a clock already stepped by the time service is stale.
+            $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$req.sample_ms
+            if ($age -ge 0 -and $age -le 500) {
+                Set-Date -Adjust ([TimeSpan]::FromMilliseconds([long]$req.delta_ms)) -ErrorAction Stop | Out-Null
+            }
+            return @{ ok = $true }
         }
         'resources' {
             $sample = @{ ok = $true }
@@ -471,6 +482,8 @@ def desktop_dir():
 def handle(req):
     op = req.get("op", "")
     if op == "hello":
+        if req.get("clock"):
+            return {"ok": True, "guest": "linux", "clock_ms": time.time_ns() // 1_000_000}
         reply = {"ok": True, "guest": "linux", "version": 1}
         try:
             with open("/var/lib/guesthouse/driver-version", encoding="ascii") as f:
@@ -478,6 +491,12 @@ def handle(req):
         except (OSError, UnicodeError):
             pass
         return reply
+    if op == "adjust_clock":
+        # Skip a stale sample, including a clock already stepped by chrony.
+        now = time.time_ns()
+        if 0 <= now // 1_000_000 - req["sample_ms"] <= 500:
+            time.clock_settime_ns(time.CLOCK_REALTIME, now + req["delta_ms"] * 1_000_000)
+        return {"ok": True}
     if op == "resources":
         with open("/proc/stat") as f:
             # guest and guest_nice already contribute to user and nice.
