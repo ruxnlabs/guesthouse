@@ -4,9 +4,13 @@
 //! a wake on their existing idle ticks, even without an AppKit run loop.
 
 use super::{Agent, Status, lock};
-use crate::guest_channel::{self, HELPER_VERSION};
+use crate::guest_channel::scripts::{WIN_AGENT_SCRIPT, WIN_HELPER_UPDATE_SCRIPT};
+use crate::guest_channel::{self, HELPER_VERSION, WINDOWS_HELPER_VERSION};
 use crate::store;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +22,12 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// A guest is slow just after the Mac wakes: two more looks when nothing answered, about 20 s
 /// in all. Never after an answer.
 const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
+// A disconnected legacy port can sleep for two seconds before reopening.
+// Keep the socket connected during this interval, including on the first
+// probe after wake. Two full 5 s / 15 s backoffs leave no time for the swap.
+const REOPEN: Duration = Duration::from_millis(2250);
+/// Replacing a Windows helper starts PowerShell and registers a task.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
@@ -48,10 +58,12 @@ impl Wake {
 enum Look {
     /// It answered, or never will (no port): the clock is right, was set, or is not ours to set.
     Done,
-    /// Nothing answered yet: a busy port or a slow helper.
+    /// Nothing answered yet: a busy port or a slow helper, or one being replaced.
     Silent,
-    /// It answered without a clock sample: a helper from before `HELPER_VERSION` 2.
+    /// It answered without a clock sample: a helper from before `HELPER_VERSION`.
     Old,
+    /// A separate task will undo the swap unless we confirm the new helper's reply.
+    Updating,
 }
 
 impl Agent {
@@ -86,13 +98,67 @@ impl Agent {
         }
     }
 
-    /// Looks again after each of `retry_after` while nothing answers and the run goes on.
+    /// Keep a client attached while the old Windows reader reopens the port.
+    /// Leave the normal clock probe alone on other guests and after an update.
+    fn wait_for_legacy_port(&self, id: &str, run: u64) -> bool {
+        replace_windows_helper()
+            && store::find(&self.shared.config.machines, id).is_ok_and(|m| {
+                m.kind == crate::launch::WINDOWS
+                    && guest_channel::reported_helper(std::path::Path::new(&m.folder))
+                        .is_none_or(|v| v < HELPER_VERSION)
+            })
+            && lock(&self.shared.slots).get(id).is_some_and(|s| s.run == run && s.old_helper != Some(run))
+    }
+
+    /// Probe again only after silence. A legacy Windows port needs a connected
+    /// wait in place of the ordinary clock retry delay.
     fn check_clock(&self, id: &str, run: u64, retry_after: &[Duration]) {
         let mut waits = retry_after.iter();
-        while self.look(id, run) == Look::Silent
-            && let Some(wait) = waits.next()
-        {
-            thread::sleep(*wait);
+        let upgrading = self.wait_for_legacy_port(id, run);
+        let mut connected_wait = if upgrading { REOPEN } else { Duration::ZERO };
+        loop {
+            match self.look(id, run, false, connected_wait) {
+                Look::Updating => {
+                    // The old task has two seconds to finish its reply. A look during restart
+                    // can still hear helper 1. Never send it another update.
+                    let delays = if cfg!(test) {
+                        retry_after
+                    } else {
+                        &[
+                            Duration::from_secs(4),
+                            Duration::from_secs(2),
+                            Duration::from_secs(2),
+                            Duration::from_secs(2),
+                            Duration::from_secs(2),
+                        ]
+                    };
+                    let mut result = "new helper did not come back, awaiting rollback";
+                    for &wait in delays {
+                        // The replacement opens its port after compiling the PowerShell helper.
+                        let settle = wait.min(Duration::from_secs(1));
+                        thread::sleep(wait - settle);
+                        if !self.still_running(id, run) {
+                            return;
+                        }
+                        if self.look(id, run, true, settle) == Look::Done {
+                            result = "guesthouse: helper replaced";
+                            break;
+                        }
+                    }
+                    eprintln!(
+                        "guesthouse-agent: {id}: the guest's helper (version 1) cannot set the clock; putting helper {WINDOWS_HELPER_VERSION} in its place: {result}"
+                    );
+                    return;
+                }
+                Look::Silent => (),
+                _ => return,
+            }
+            let Some(&wait) = waits.next() else { return };
+            if upgrading {
+                connected_wait = wait.min(REOPEN);
+            } else {
+                thread::sleep(wait);
+            }
             if !self.still_running(id, run) {
                 return;
             }
@@ -103,24 +169,50 @@ impl Agent {
         lock(&self.shared.slots).get(id).is_some_and(|s| s.run == run && s.status() == Status::Running)
     }
 
-    fn look(&self, id: &str, run: u64) -> Look {
+    fn look(&self, id: &str, run: u64, confirming: bool, connected_wait: Duration) -> Look {
         let socket = guest_channel::socket_path(&self.shared.config.machines, id);
         if !socket.exists() {
-            return Look::Done;
+            return if confirming { Look::Silent } else { Look::Done };
         }
         let Ok(mut port) = guest_channel::connect(&socket, TIMEOUT) else {
+            thread::sleep(connected_wait);
             return Look::Silent;
         };
+        if !connected_wait.is_zero() {
+            thread::sleep(connected_wait);
+            if !self.still_running(id, run) {
+                return Look::Silent;
+            }
+        }
         let before = SystemTime::now();
-        let Ok(line) = guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) else {
-            return Look::Silent;
+        let line = match guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) {
+            Ok(line) => line,
+            Err(error) => {
+                if replace_windows_helper() {
+                    eprintln!("guesthouse-agent: {id}: clock hello failed ({error})");
+                }
+                return Look::Silent;
+            }
         };
         let after = SystemTime::now();
         let Ok(reply) = serde_json::from_str::<Value>(line.trim()) else {
-            return Look::Done;
+            return if confirming { Look::Silent } else { Look::Done };
         };
         if reply["ok"] != true {
-            return Look::Done;
+            return if confirming { Look::Silent } else { Look::Done };
+        }
+        if confirming {
+            if reply["guest"] != "windows"
+                || reply["version"] != WINDOWS_HELPER_VERSION
+                || reply["clock_ms"].as_u64().is_none()
+                || !self.still_running(id, run)
+            {
+                return Look::Silent;
+            }
+            if let Err(error) = confirm_helper(&mut port) {
+                eprintln!("guesthouse-agent: {id}: helper confirmation failed ({error})");
+                return Look::Silent;
+            }
         }
         if let Some(version) = reply["version"].as_u64()
             && let Ok(machine) = store::find(&self.shared.config.machines, id)
@@ -128,8 +220,7 @@ impl Agent {
             guest_channel::record_helper(std::path::Path::new(&machine.folder), version);
         }
         if reply.get("clock_ms").is_none() {
-            self.old_helper(id, run, &reply);
-            return Look::Old;
+            return if self.old_helper(id, run, &reply, &mut port) { Look::Updating } else { Look::Old };
         }
         if let Some(request) = adjustment(&reply, before, after)
             && self.still_running(id, run)
@@ -139,17 +230,92 @@ impl Agent {
         Look::Done
     }
 
-    /// Tell the user once per run when the guest helper needs an update.
-    fn old_helper(&self, id: &str, run: u64, reply: &Value) {
+    /// Says once a run that the guest's helper cannot set the clock. A Windows helper is replaced
+    /// by the Mac's through its own `apply_lean`, which already runs the host's PowerShell as
+    /// SYSTEM; a Linux one has no such request and comes with the driver package. True when the
+    /// new helper is on its way.
+    fn old_helper(&self, id: &str, run: u64, reply: &Value, port: &mut BufReader<UnixStream>) -> bool {
         match lock(&self.shared.slots).get_mut(id) {
             Some(slot) if slot.run == run && slot.old_helper != Some(run) => slot.old_helper = Some(run),
-            _ => return,
+            _ => return false,
         }
         let version = reply["version"].as_u64().unwrap_or(1);
-        eprintln!(
-            "guesthouse-agent: {id}: guest helper {version} cannot set the clock after the Mac sleeps. Update to helper {HELPER_VERSION} or later."
-        );
+        let says =
+            format!("guesthouse-agent: {id}: the guest's helper (version {version}) cannot set the clock");
+        if reply["guest"] != "windows" {
+            eprintln!(
+                "{says} after the Mac sleeps; a newer Linux driver package brings helper {HELPER_VERSION}"
+            );
+            return false;
+        }
+        if version != 1 || !replace_windows_helper() || !self.still_running(id, run) {
+            eprintln!("{says} after the Mac sleeps");
+            return false;
+        }
+        let _ = port.get_ref().set_read_timeout(Some(UPDATE_TIMEOUT));
+        match guest_channel::exchange(port, &update_request()) {
+            Ok(reply) => {
+                let said = reply["output"].as_str().unwrap_or_default().trim();
+                // Helper 1 returns a literal empty string when the updater writes its
+                // diagnostic separately. Only confirm_helper can prove a successful swap.
+                if reply["output"] == "" || said == "guesthouse: helper scheduled" {
+                    return true;
+                }
+                eprintln!("{says}; putting helper {WINDOWS_HELPER_VERSION} in its place: {said}");
+                false
+            }
+            Err(error) => {
+                eprintln!("{says}; update answer lost ({error}), checking for the new helper");
+                true
+            }
+        }
     }
+}
+
+/// A slow port can still be delivering clock replies from earlier probes. Never
+/// treat one as an acknowledgement or repeat the update. Bound the outstanding
+/// replies by the number of earlier probes and share one response deadline.
+fn confirm_helper(port: &mut BufReader<UnixStream>) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut line = guest_channel::ask(port, &json!({"op":"confirm_helper"}))?;
+    let mut outstanding = 4;
+    loop {
+        let reply: Value = serde_json::from_str(line.trim()).map_err(|_| "invalid confirmation")?;
+        if reply["ok"] != true {
+            return Err("guest rejected confirmation".into());
+        }
+        if reply["confirmed"] == true {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if outstanding == 0
+            || remaining.is_zero()
+            || reply["guest"] != "windows"
+            || reply["version"] != WINDOWS_HELPER_VERSION
+            || reply["clock_ms"].as_u64().is_none()
+        {
+            return Err("missing confirmation".into());
+        }
+        outstanding -= 1;
+        eprintln!("guesthouse-agent: waiting for confirmation after a late clock reply");
+        port.get_ref().set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+        line = guest_channel::read_reply(port)?;
+    }
+}
+
+fn update_request() -> Value {
+    // Match Write-New's UTF-8 BOM and single trailing LF, independent of Set-Content's CRLF.
+    let bytes = format!("\u{feff}{}\n", WIN_AGENT_SCRIPT.trim_end_matches(['\r', '\n']));
+    let digest: String = Sha256::digest(bytes.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let script = WIN_HELPER_UPDATE_SCRIPT
+        .replace("@SHA256@", &digest)
+        .replace("@VERSION@", &WINDOWS_HELPER_VERSION.to_string());
+    json!({"op":"apply_lean","script":script,"data":WIN_AGENT_SCRIPT})
+}
+
+/// Keep Windows replacement opt-in until both upgrade and rollback pass on the guest.
+fn replace_windows_helper() -> bool {
+    cfg!(test) || std::env::var("GUESTHOUSE_REPLACE_WINDOWS_HELPER").as_deref() == Ok("1")
 }
 
 /// The guest sampled somewhere inside the round trip. Only step when the
@@ -173,8 +339,8 @@ fn adjustment(reply: &Value, before: SystemTime, after: SystemTime) -> Option<Va
 mod tests {
     use super::*;
     use crate::agent::Config;
-    use crate::guest_channel::scripts::{LINUX_AGENT_SCRIPT, WIN_AGENT_SCRIPT};
-    use std::io::{BufRead, BufReader, Write};
+    use crate::guest_channel::scripts::LINUX_AGENT_SCRIPT;
+    use std::io::{BufRead, Write};
     use std::os::unix::net::UnixListener;
 
     #[test]
@@ -310,7 +476,7 @@ mod tests {
             vec![
                 vec![None],
                 vec![
-                    Some(json!({"ok":true,"guest":"linux","version":2,"clock_ms":sample})),
+                    Some(json!({"ok":true,"guest":"linux","version":HELPER_VERSION,"clock_ms":sample})),
                     Some(json!({"ok":true})),
                 ],
             ],
@@ -368,12 +534,230 @@ mod tests {
     }
 
     #[test]
-    fn both_helpers_say_the_version_that_sets_the_clock() {
+    fn an_old_windows_helper_is_replaced_once_then_the_clock_set() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let sample = behind(90);
+        let guest = fake_guest(
+            listener,
+            vec![
+                vec![
+                    Some(json!({"ok":true,"guest":"windows","version":1})),
+                    Some(json!({"ok":true,"output":""})),
+                ],
+                vec![None],
+                vec![
+                    Some(
+                        json!({"ok":true,"guest":"windows","version":WINDOWS_HELPER_VERSION,"clock_ms":sample}),
+                    ),
+                    Some(json!({"ok":true,"confirmed":true})),
+                    Some(json!({"ok":true})),
+                ],
+            ],
+        );
+        agent.check_clock("test", 0, &QUICK);
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard[0][0], hello());
+        assert_eq!(heard[0][1], update_request());
+        assert_eq!(heard[1], [hello()]);
+        assert_eq!(heard[2][1]["op"], "confirm_helper");
+        assert_eq!(heard[2][2]["op"], "adjust_clock");
+        no_more_connections(&listener);
+    }
+
+    #[test]
+    fn a_windows_helper_that_refused_its_replacement_is_left_for_this_run() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let old = Some(json!({"ok":true,"guest":"windows","version":1}));
+        let guest = fake_guest(
+            listener,
+            vec![
+                vec![old.clone(), Some(json!({"ok":true,"output":"guesthouse: helper refused"}))],
+                vec![old],
+            ],
+        );
+        agent.check_clock("test", 0, &QUICK);
+        agent.check_clock("test", 0, &QUICK);
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard[0].len(), 2);
+        assert_eq!(heard[1], [hello()]);
+        no_more_connections(&listener);
+    }
+
+    #[test]
+    fn both_helpers_report_their_current_version_with_clock_support() {
         let line = format!("\nHELPER_VERSION = {HELPER_VERSION}\n");
         assert!(LINUX_AGENT_SCRIPT.contains(&line));
         assert!(LINUX_AGENT_SCRIPT.contains(r#""version": HELPER_VERSION,"#));
-        assert!(WIN_AGENT_SCRIPT.contains(&format!("\n$helperVersion = {HELPER_VERSION}\n")));
+        assert!(WIN_AGENT_SCRIPT.contains(&format!("\n$helperVersion = {WINDOWS_HELPER_VERSION}\n")));
         assert_eq!(WIN_AGENT_SCRIPT.matches("version = $helperVersion").count(), 2);
+    }
+
+    #[test]
+    fn only_the_restart_task_swaps_and_can_restore_the_old_helper() {
+        let request = update_request();
+        let script = request["script"].as_str().unwrap();
+        assert!(script.contains(r"Lean\lean-status.log') { $Status += '.update' }"));
+        assert!(!script.contains("@SHA256@"));
+        assert!(!script.contains("@VERSION@"));
+        assert!(script.contains(&format!("helperVersion = {WINDOWS_HELPER_VERSION}")));
+        assert!(!script.contains("-EncodedCommand"));
+        assert!(!script.contains("Say 'replaced'"));
+        assert!(script.contains("-File "));
+        assert!(script.contains("if ((State) -eq 'Ready')"));
+        assert!(script.contains("if ((State) -eq 'Running')"));
+        assert!(WIN_AGENT_SCRIPT.contains(r#"Move("$dir\pending", "$dir\confirmed")"#));
+        let steps = [
+            "ParseInput($text, [ref]$tokens, [ref]$errors)",
+            "Get-ScheduledTask -TaskName 'GuesthouseAgent'",
+            "Assert-Private $dir",
+            "Write-New $new",
+            "Assert-Private $new",
+            "Get-FileHash",
+            "Write-New $restart @'",
+            "$agentTask = $folder.GetTask('GuesthouseAgent')",
+            "$agentTask.Stop(0)",
+            "$agentTask.Run($null)",
+            "Copy($dst, $old",
+            "Stop-Helper\n",
+            "Replace($new, $dst",
+            "Start-Helper\n",
+            "Move($pending, $cancelled)",
+            "Copy($old, $new",
+            "Replace($new, $dst",
+            "finally { Start-Helper }",
+            "$folder.DeleteTask('GuesthouseAgentRestart', 0)",
+            "'@",
+            "Assert-Private $restart",
+            "Register-ScheduledTask -TaskName GuesthouseAgentRestart",
+            "Start-ScheduledTask -TaskName GuesthouseAgentRestart",
+            "Say 'scheduled'",
+        ];
+        let mut from = 0;
+        for step in steps {
+            from += script[from..].find(step).unwrap_or_else(|| panic!("{step} not in order")) + step.len();
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_or_a_failed_restart_never_sends_a_second_update() {
+        for answer in [
+            None,
+            Some(json!({"ok":true,"output":""})),
+            Some(json!({"ok":true,"output":"guesthouse: helper scheduled"})),
+        ] {
+            let (agent, listener, _dir) = agent_with_port();
+            running(&agent);
+            let old = Some(json!({"ok":true,"guest":"windows","version":1}));
+            let guest = fake_guest(
+                listener,
+                vec![vec![old.clone(), answer], vec![old.clone()], vec![None], vec![old]],
+            );
+            agent.check_clock("test", 0, &QUICK);
+            agent.check_clock("test", 0, &QUICK);
+            let (listener, heard) = guest.join().unwrap();
+            assert_eq!(heard[0][1], update_request());
+            assert_eq!(heard[1..], [vec![hello()], vec![hello()], vec![hello()]]);
+            no_more_connections(&listener);
+        }
+    }
+
+    #[test]
+    fn only_a_possible_legacy_windows_port_needs_a_connected_wait() {
+        let (agent, _listener, _dir) = agent_with_port();
+        running(&agent);
+        let folder = agent.shared.config.machines.join("test");
+        std::fs::create_dir_all(&folder).unwrap();
+        for kind in ["linux", "windows"] {
+            let machine = json!({"name":"test","kind":kind,"cores":4,"memory_mb":2048,"disk":"win.img"});
+            std::fs::write(folder.join(store::MACHINE_FILE), machine.to_string()).unwrap();
+            assert_eq!(agent.wait_for_legacy_port("test", 0), kind == "windows");
+        }
+        guest_channel::record_helper(&folder, 1);
+        assert!(agent.wait_for_legacy_port("test", 0));
+        guest_channel::record_helper(&folder, WINDOWS_HELPER_VERSION);
+        assert!(!agent.wait_for_legacy_port("test", 0));
+        guest_channel::record_helper(&folder, 1);
+        lock(&agent.shared.slots).get_mut("test").unwrap().old_helper = Some(0);
+        assert!(!agent.wait_for_legacy_port("test", 0));
+    }
+
+    #[test]
+    fn a_stopped_guest_receives_no_probe_after_the_port_opens() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let probe = agent.clone();
+        let worker = thread::spawn(move || probe.look("test", 0, false, Duration::from_millis(150)));
+        let (stream, _) = listener.accept().unwrap();
+        lock(&agent.shared.slots).get_mut("test").unwrap().status = Some(Status::Stopped);
+        assert_eq!(worker.join().unwrap(), Look::Silent);
+        assert!(BufReader::new(stream).lines().next().is_none());
+    }
+
+    #[test]
+    fn late_clock_samples_never_count_as_an_acknowledgement() {
+        for confirmed in [false, true] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let hello = json!({"ok":true,"guest":"windows","version":WINDOWS_HELPER_VERSION,"clock_ms":1});
+            writeln!(server, "{hello}\n{hello}").unwrap();
+            if confirmed {
+                writeln!(server, "{}", json!({"ok":true,"confirmed":true})).unwrap();
+            }
+            server.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(confirm_helper(&mut BufReader::new(client)).is_ok(), confirmed);
+            let mut asked = String::new();
+            BufReader::new(server).read_line(&mut asked).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&asked).unwrap(), json!({"op":"confirm_helper"}));
+        }
+    }
+
+    #[test]
+    fn lost_confirmation_retries_the_handshake_without_a_second_swap() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let current = Some(json!({
+            "ok": true, "guest": "windows", "version": WINDOWS_HELPER_VERSION, "clock_ms": behind(0)
+        }));
+        let guest = fake_guest(
+            listener,
+            vec![vec![current.clone(), None], vec![current, Some(json!({"ok":true,"confirmed":true}))]],
+        );
+        assert_eq!(agent.look("test", 0, true, Duration::ZERO), Look::Silent);
+        assert_eq!(agent.look("test", 0, true, Duration::ZERO), Look::Done);
+        let (listener, heard) = guest.join().unwrap();
+        for requests in heard {
+            assert_eq!(requests, [hello(), json!({"op":"confirm_helper"})]);
+        }
+        no_more_connections(&listener);
+    }
+
+    #[test]
+    fn only_a_current_windows_clock_reply_can_confirm_a_swap() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let guest = fake_guest(
+            listener,
+            vec![
+                vec![Some(
+                    json!({"ok":true,"guest":"windows","version":WINDOWS_HELPER_VERSION - 1,"clock_ms":1}),
+                )],
+                vec![Some(json!({"ok":true,"guest":"windows","version":WINDOWS_HELPER_VERSION}))],
+                vec![
+                    Some(json!({"ok":true,"guest":"windows","version":WINDOWS_HELPER_VERSION,"clock_ms":1})),
+                    Some(json!({"ok":false})),
+                ],
+            ],
+        );
+        for _ in 0..3 {
+            assert_eq!(agent.look("test", 0, true, Duration::ZERO), Look::Silent);
+        }
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard[0], [hello()]);
+        assert_eq!(heard[1], [hello()]);
+        assert_eq!(heard[2], [hello(), json!({"op":"confirm_helper"})]);
+        no_more_connections(&listener);
     }
 
     #[test]

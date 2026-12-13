@@ -20,9 +20,10 @@ const TOTAL_LOG_CAP: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-/// What the guest helper (`scripts`) understands, as its `hello` says: 2 sets the clock after the
-/// Mac sleeps. Raise it with each change to what the helpers answer.
+/// The first helper that sets the clock, also the current Linux version.
 pub const HELPER_VERSION: u64 = 2;
+/// Windows helper 3 can also flush the guest volumes and acknowledge an upgrade.
+pub const WINDOWS_HELPER_VERSION: u64 = 3;
 /// The version the machine's helper last said, beside `driver-version.txt`.
 const HELPER_FILE: &str = "helper-version.txt";
 
@@ -90,6 +91,11 @@ pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> Result
         .write_all(payload.as_bytes())
         .map_err(|e| format!("Could not send request to guest agent: {e}"))?;
     let _ = stream.flush();
+    read_reply(reader)
+}
+
+/// Continue on the same connection when the previous probe's reply arrived late.
+pub(crate) fn read_reply(reader: &mut BufReader<UnixStream>) -> Result<String, String> {
     read_capped_line(reader, LINE_CAP)
         .map_err(|e| format!("Guest agent response failed: {e}"))?
         .ok_or_else(|| "Guest agent closed the connection without answering.".to_owned())

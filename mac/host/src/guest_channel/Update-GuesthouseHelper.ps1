@@ -1,0 +1,151 @@
+# Usage: powershell.exe -File lean.ps1 -Data lean.json -Status lean-status.log (SYSTEM)
+param([string]$Data, [string]$Status)
+$ErrorActionPreference = 'Stop'
+# Both version-1 agents return Get-Content -Raw through ConvertTo-Json. Windows
+# PowerShell can serialize the provider metadata as well as the text. Leave
+# their reply file absent so they return the literal empty string instead.
+# Keep the diagnostic beside it. Direct callers still get their chosen file.
+if ($Status -eq 'C:\ProgramData\Guesthouse\Lean\lean-status.log') { $Status += '.update' }
+function Say([string]$text) { Set-Content -LiteralPath $Status -Value "guesthouse: helper $text" -Encoding UTF8 }
+
+# Never reuse a user-created file, even inside a directory that now has the right ACL.
+function Write-New([string]$path, [string]$text) {
+    $stream = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(([string][char]0xfeff + $text))
+        $stream.Write($bytes, 0, $bytes.Length)
+    } finally { $stream.Dispose() }
+}
+
+function Assert-Private([string]$path) {
+    $acl = Get-Acl -LiteralPath $path
+    $sid = [Security.Principal.SecurityIdentifier]
+    $trusted = @('S-1-5-18', 'S-1-5-32-544')
+    $rules = $acl.GetAccessRules($true, $true, $sid)
+    if (((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $acl.GetOwner($sid).Value -notin $trusted -or $rules.Count -ne 2) { throw "unsafe $path" }
+    if ($rules[0].IdentityReference.Value -eq $rules[1].IdentityReference.Value) { throw "missing principal on $path" }
+    foreach ($rule in $rules) {
+        if ($rule.IdentityReference.Value -notin $trusted -or $rule.AccessControlType -ne 'Allow' -or
+            $rule.FileSystemRights -ne 'FullControl') { throw "unsafe ACL on $path" }
+    }
+}
+
+try {
+    $dst = 'C:\ProgramData\Guesthouse\guesthouse-agent.ps1'
+    if ([IO.File]::ReadAllText($dst) -match '(?m)^\$helperVersion = \d+') { Say 'refused'; exit 1 }
+    $text = [IO.File]::ReadAllText($Data).TrimEnd([char[]]"`r`n") + "`n"
+    $tokens = $null; $errors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0 -or $text -notmatch '(?m)^\$helperVersion = @VERSION@\s*$') { Say 'refused'; exit 1 }
+    $null = Get-ScheduledTask -TaskName 'GuesthouseAgent' -TaskPath '\'
+    if (Get-ScheduledTask -TaskName GuesthouseAgentRestart -ErrorAction SilentlyContinue) { throw 'update in progress' }
+    foreach ($path in @('C:\ProgramData\Guesthouse', $dst)) {
+        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "unsafe $path" }
+    }
+    $dir = 'C:\Program Files\GuesthouseAgentUpdate'
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    [void][IO.Directory]::CreateDirectory($dir, $acl)
+    Assert-Private $dir
+    if (Test-Path "$dir\pending") { throw 'unresolved previous update' }
+    $new = Join-Path $dir 'guesthouse-agent.ps1.new'
+    $restart = Join-Path $dir 'restart.ps1'
+    foreach ($file in @($new, $restart, "$dir\confirmed", "$dir\cancelled")) {
+        [IO.File]::Delete($file)
+    }
+    Write-New $new $text
+    Assert-Private $new
+    if ((Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash -ne '@SHA256@') { throw 'helper hash mismatch' }
+
+    # Only this independent task stops the agent or changes its file. An interrupted attempt
+    # with a pending marker goes straight to recovery at the next boot.
+    Write-New $restart @'
+$ErrorActionPreference = 'Stop'
+$dir = $PSScriptRoot
+$dst = 'C:\ProgramData\Guesthouse\guesthouse-agent.ps1'
+$new = "$dir\guesthouse-agent.ps1.new"
+$old = "$dir\guesthouse-agent.ps1.old"
+$pending = "$dir\pending"
+$confirmed = "$dir\confirmed"
+$cancelled = "$dir\cancelled"
+# Reuse one Scheduler connection while waiting for the task to stop or
+# start. Importing the ScheduledTasks CIM module in this second PowerShell
+# process delays both the swap and recovery on small guests.
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\')
+$agentTask = $folder.GetTask('GuesthouseAgent')
+function State {
+    switch ([int]$agentTask.State) {
+        3 { 'Ready' }
+        4 { 'Running' }
+        default { 'Other' }
+    }
+}
+function Stop-Helper {
+    if ((State) -eq 'Ready') { return }
+    $agentTask.Stop(0)
+    for ($i = 0; $i -lt 50; $i++) {
+        if ((State) -eq 'Ready') { return }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'helper did not stop'
+}
+function Start-Helper {
+    # Never launch a failing candidate repeatedly. Running only proves the
+    # scheduler launched PowerShell, so watch for an early exit below.
+    $null = $agentTask.Run($null)
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep -Milliseconds 200
+        if ((State) -eq 'Running') { return }
+    }
+    throw 'helper did not start'
+}
+try {
+    if (!(Test-Path $pending) -and !(Test-Path $cancelled) -and !(Test-Path $confirmed)) {
+        Start-Sleep -Seconds 2
+        if ((Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash -ne '@SHA256@') { throw 'helper changed' }
+        [IO.File]::Copy($dst, $old, $true)
+        [IO.File]::WriteAllText($pending, '@VERSION@')
+        Stop-Helper
+        [IO.File]::Replace($new, $dst, "$dir\previous")
+        Start-Helper
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while ($watch.Elapsed.TotalSeconds -lt 13) {
+            if ([IO.File]::Exists($confirmed)) { break }
+            if ((State) -eq 'Ready') { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+} finally {
+    # Compete with confirm_helper for the same rename. Only one can win.
+    if (Test-Path $pending) {
+        try { [IO.File]::Move($pending, $cancelled) }
+        catch { if (!(Test-Path $confirmed)) { throw } }
+    }
+    if (Test-Path $cancelled) {
+        try {
+            [IO.File]::Copy($old, $new, $true)
+            [IO.File]::Replace($new, $dst, "$dir\failed")
+            Stop-Helper
+        } finally { Start-Helper }
+    }
+    [IO.File]::Delete($new)
+    [IO.File]::Delete("$dir\previous")
+    [IO.File]::Delete("$dir\failed")
+    $folder.DeleteTask('GuesthouseAgentRestart', 0)
+}
+'@
+    Assert-Private $restart
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$restart`""
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    Register-ScheduledTask -TaskName GuesthouseAgentRestart -Action $action -Principal $principal -Settings $settings -Trigger $trigger | Out-Null
+    Start-ScheduledTask -TaskName GuesthouseAgentRestart
+    Say 'scheduled'
+} catch {
+    Say ('failed ' + $_.Exception.Message)
+    exit 1
+}
