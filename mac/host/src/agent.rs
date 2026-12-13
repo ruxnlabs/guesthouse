@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 mod clock;
 mod ending;
 mod guard;
+mod helper;
 mod install;
 use install::{Sizes, Tools};
 mod pairing;
@@ -173,7 +174,7 @@ struct Slot {
     /// The machine's graphics process.
     host: Option<Pid>,
     /// The VideoToolbox decode helper of a Windows machine.
-    vdec: Option<Pid>,
+    vdec: helper::Tracked,
     /// When a graphics process was started in the place of one that ended (`guard`).
     host_restarts: Vec<Instant>,
     /// What happened to the graphics process in this run, for the app to say.
