@@ -465,7 +465,7 @@ pub(crate) fn status_state_label(machines: &Path, machine: &Machine) -> MachineS
     let pid_file = store::run_folder(machines, &machine.id).join(crate::agent::PID_FILE);
     let running = process::read_file(&pid_file).is_some_and(|p| process::is_running(&p));
     let state = if running { "running" } else { "off" };
-    MachineState { machine: machine.id.clone(), state: state.to_owned(), reason: None }
+    MachineState { machine: machine.id.clone(), state: state.to_owned(), ..MachineState::default() }
 }
 
 #[cfg(test)]

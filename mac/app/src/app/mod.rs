@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Main sequential event loop, machine store refresh, notifications, menu bar, and quit guard.
 
+pub mod activity;
+pub mod crash;
 pub mod drivers;
 pub mod message;
 pub mod palette;
@@ -60,6 +62,16 @@ impl MachineEntry {
     }
 }
 
+/// What a start carries beyond the machine (`App::start_inputs`).
+struct StartInputs {
+    qemu: Option<String>,
+    rmhost: Option<String>,
+    pvg_host: Option<String>,
+    scale: Option<u32>,
+    refresh_hz: Option<u16>,
+    share_program: Option<String>,
+}
+
 pub struct App {
     pub support_dir: PathBuf,
     pub custom_support_dir: bool,
@@ -106,6 +118,8 @@ pub struct App {
     pub at_login: bool,
     pub seen_installs: HashSet<String>,
     pub revealed_credentials: HashMap<String, String>,
+    /// The ends of the shown machine's logs, for its Activity Log.
+    pub activity: activity::ActivityTails,
     pub print_states: bool,
     pub pending_start: Option<String>,
     pub pending_shut_down: Option<String>,
@@ -195,6 +209,7 @@ impl App {
             at_login,
             seen_installs,
             revealed_credentials: HashMap::new(),
+            activity: Default::default(),
             print_states: opts.print_states,
             pending_start: opts.start_machine.clone(),
             pending_shut_down: opts.shut_down_machine.clone(),
@@ -399,28 +414,63 @@ impl App {
         if entry.is_busy() {
             return;
         }
-        let sp = Prefs::machine_screen(self.shell.as_ref(), self.custom_support_dir, &entry.machine.id);
-        let scale = if sp.sharp { 2 } else { 1 };
-        let refresh_hz = Some(sp.fixed_refresh_hz.clamp(30, 240) as u16);
-        let qemu = self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu));
-        let pvg_host = self.resolved_tool(Tool::PvgHost);
-        let rmhost = self.resolved_tool(Tool::Rmhost);
-        let share_program = self.resolved_tool(Tool::Share);
+        let StartInputs { qemu, rmhost, pvg_host, scale, refresh_hz, share_program } =
+            self.start_inputs(&entry.machine.id);
         self.push_log(format!("Starting machine '{}'", entry.machine.id));
         self.agent.send(Op::Start {
             machine: entry.machine.id.clone(),
             qemu,
             rmhost,
             pvg_host,
-            scale: Some(scale),
+            scale,
             refresh_hz,
             share_program,
         });
     }
 
+    /// What a start of `machine_id` carries: the programs and the screen's scale and rate.
+    fn start_inputs(&self, machine_id: &str) -> StartInputs {
+        let sp = Prefs::machine_screen(self.shell.as_ref(), self.custom_support_dir, machine_id);
+        StartInputs {
+            qemu: self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu)),
+            rmhost: self.resolved_tool(Tool::Rmhost),
+            pvg_host: self.resolved_tool(Tool::PvgHost),
+            scale: Some(if sp.sharp { 2 } else { 1 }),
+            refresh_hz: Some(sp.fixed_refresh_hz.clamp(30, 240) as u16),
+            share_program: self.resolved_tool(Tool::Share),
+        }
+    }
+
     pub fn shutdown_machine(&mut self, machine_id: &str) {
         self.push_log(format!("Shutting down machine '{machine_id}'"));
         self.agent.send(Op::Shutdown { machine: machine_id.to_string() });
+    }
+
+    /// Asks the guest to power off, and the agent starts the machine again once it has, with what
+    /// a start carries now.
+    pub fn restart_machine(&mut self, machine_id: &str) {
+        if self.driver_checks.preparing.as_deref() == Some(machine_id) {
+            self.set_toast("Wait until the driver is ready for the next start", false);
+            return;
+        }
+        let StartInputs { qemu, rmhost, pvg_host, scale, refresh_hz, share_program } =
+            self.start_inputs(machine_id);
+        self.push_log(format!("Restarting machine '{machine_id}'"));
+        self.agent.send(Op::Restart {
+            machine: machine_id.to_string(),
+            qemu,
+            rmhost,
+            pvg_host,
+            scale,
+            refresh_hz,
+            share_program,
+        });
+    }
+
+    /// Resets the machine at once (the guest is not asked).
+    pub fn force_restart_machine(&mut self, machine_id: &str) {
+        self.push_log(format!("Force restarting machine '{machine_id}'"));
+        self.agent.send(Op::Reset { machine: machine_id.to_string() });
     }
 
     pub fn force_off_machine(&mut self, machine_id: &str) {
@@ -430,7 +480,7 @@ impl App {
 
     pub fn open_screen(&mut self, machine_id: &str) {
         let force_socket = self.agent.transport() == crate::agent::AgentTransport::Socket;
-        match self.screen.open(machine_id, &self.support_dir, force_socket, self.shell.as_ref()) {
+        match self.screen.open(machine_id, &self.support_dir, force_socket, self.shell.as_ref(), &self.tx) {
             Ok(()) => self.push_log(format!("Opened screen viewer for '{machine_id}'")),
             Err(err) => {
                 self.push_log(format!("Screen open failed: {err}"));
@@ -563,6 +613,7 @@ impl App {
                 }
             }
             AppMsg::Work(msg) => actions::work::handle(self, msg),
+            AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
                 return (false, true);
@@ -629,21 +680,16 @@ impl App {
             }
             AgentEvent::Packet(pkt) => match *pkt {
                 AgentPacket::State(st) => {
-                    let prev = self.agent_states.get(&st.machine).map(|s| s.state.clone());
+                    let before = self.agent_states.get(&st.machine).cloned();
+                    let prev = before.as_ref().map(|s| s.state.clone());
                     if prev.as_deref() != Some("running") && st.state == "running" && self.at_login {
                         self.shell.notify(
                             &format!("started.{}", st.machine),
                             "Machine Started",
                             &format!("{} is running", st.machine),
                         );
-                    } else if st.state == "failed"
-                        && let Some(reason) = &st.reason
-                    {
-                        self.shell.notify(
-                            &format!("failed.{}", st.machine),
-                            "Machine Failed to Start",
-                            reason,
-                        );
+                    } else if prev.as_deref() != Some("failed") || st.state != "failed" {
+                        self.tell_what_died(before.as_ref(), &st);
                     }
                     self.agent_states.insert(st.machine.clone(), st);
                     self.reload_machines();

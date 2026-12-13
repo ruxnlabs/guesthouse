@@ -32,6 +32,8 @@ pub enum AppMsg {
     Thumbnails(Vec<(String, Vec<u8>)>),
     UpdateChecked(Result<Option<UpdateOffer>, String>),
     UpdateDownloaded(Result<PathBuf, String>),
+    /// A screen window ended by itself.
+    ScreenClosed(super::crash::ScreenClosed),
     QuitAfterFired,
     /// Work run off the loop thread finished, or the window was asked to close meanwhile.
     Work(crate::actions::work::Msg),

@@ -63,7 +63,8 @@ pub fn tabs_w(model: &AppModel, tight: bool) -> f32 {
     8.0 + labels + 2.0 * tabs.len().saturating_sub(1) as f32
 }
 
-/// Search and, with a machine chosen, Start or Stop, Open Screen and ···.
+/// Search and, with a machine chosen, Start or Stop, Open Screen and ···. Counted on Overview too,
+/// whose card has the two in their place: the tabs keep theirs from tab to tab.
 fn actions_w(model: &AppModel, tight: bool) -> f32 {
     let (gap, pad) = if tight { (GAP_TIGHT, BUTTON_PAD_TIGHT) } else { (GAP, BUTTON_PAD) };
     let search = if tight {

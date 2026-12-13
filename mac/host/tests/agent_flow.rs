@@ -329,8 +329,80 @@ fn a_machine_that_exits_by_itself_is_stopped_and_a_crash_is_failed() {
     assert!(op(&agent, "start", "self").ok);
     assert_eq!(expect(&events, "self", "off"), ["starting", "running", "off"]);
     assert!(op(&agent, "start", "boom").ok);
-    expect(&events, "boom", "failed");
-    assert_eq!(state_of(&agent, "boom").reason.unwrap(), "QEMU exited with status 3");
+    assert_eq!(expect(&events, "boom", "failed"), ["starting", "running", "failed"]);
+    let boom = state_of(&agent, "boom");
+    assert_eq!(boom.reason.unwrap(), "QEMU exited with status 3");
+    assert_eq!(boom.failure.as_deref(), Some("run"));
+}
+
+/// Sends `signal` to the QEMU of machine `id`.
+fn signal_qemu(support: &Support, id: &str, signal: i32) {
+    let pid = guesthouse_core::process::read_file(&support.run_folder(id).join("machine.pid")).unwrap();
+    // SAFETY: kill has no memory effects; the pid is the stand-in's, read just above.
+    assert_eq!(unsafe { libc::kill(pid.pid, signal) }, 0);
+}
+
+#[test]
+fn a_qemu_killed_in_the_middle_of_a_run_is_failed_as_unexpected_with_the_signal_and_its_log() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    signal_qemu(&support, "win", libc::SIGKILL);
+    assert_eq!(expect(&events, "win", "failed"), ["failed"]);
+    let state = state_of(&agent, "win");
+    assert_eq!(state.failure.as_deref(), Some("run"));
+    assert!(
+        state.reason.as_deref().unwrap().starts_with("QEMU was ended by signal 9 (SIGKILL)"),
+        "{state:?}"
+    );
+    let log = support.run_folder("win").join("qemu.log");
+    assert_eq!(state.log.as_deref(), Some(log.to_str().unwrap()));
+    // A start that fails says so as a start.
+    support.machine("bad", "failstart");
+    assert!(op(&agent, "start", "bad").ok);
+    expect(&events, "bad", "failed");
+    assert_eq!(state_of(&agent, "bad").failure.as_deref(), Some("start"));
+}
+
+#[test]
+fn a_found_qemu_that_is_killed_is_failed_not_stopped() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let first = support.agent();
+    let (events, _keep) = listen(&first);
+    assert!(op(&first, "start", "win").ok);
+    expect(&events, "win", "running");
+    assert!(support.run_folder("win").join("qemu.pid").is_file());
+
+    // Another agent over the same folders, as after the first one died, finds it.
+    let second = support.agent();
+    let (found, _keep_found) = listen(&second);
+    signal_qemu(&support, "win", libc::SIGKILL);
+    expect(&found, "win", "failed");
+    let state = state_of(&second, "win");
+    assert_eq!(state.failure.as_deref(), Some("run"));
+    assert!(state.reason.as_deref().unwrap().contains("crashes or is killed"), "{state:?}");
+}
+
+#[test]
+fn a_found_qemu_whose_guest_powers_off_by_itself_is_stopped() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let first = support.agent();
+    let (events, _keep) = listen(&first);
+    assert!(op(&first, "start", "win").ok);
+    expect(&events, "win", "running");
+
+    let second = support.agent();
+    let (found, _keep_found) = listen(&second);
+    // The guest powers off from inside: no one asked the agent.
+    let socket = support.run_folder("win").join("qmp.sock");
+    guesthouse_core::control::talk(&socket, Some("system_powerdown")).unwrap();
+    expect(&found, "win", "off");
+    assert_eq!(state_of(&second, "win").failure, None);
 }
 
 #[test]
@@ -447,4 +519,77 @@ fn a_listing_says_which_build_the_agent_is_once_it_was_told() {
     // It is the program running the test, which is what the agent says it is.
     let own = std::env::current_exe().unwrap().canonicalize().unwrap();
     assert_eq!(said.path, own.to_str().unwrap());
+}
+
+/// How many times the fake QEMU of machine `id` was reset over QMP.
+fn resets(support: &Support, id: &str) -> usize {
+    let file = support.run_folder(id).join("fake-qemu.resets");
+    fs::read_to_string(file).map(|text| text.lines().count()).unwrap_or(0)
+}
+
+#[test]
+fn a_restart_presses_the_power_button_and_starts_the_machine_again_once_it_is_off() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let first = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+
+    assert!(op(&agent, "restart", "win").ok);
+    assert_eq!(expect(&events, "win", "running"), ["stopping", "off", "starting", "running"]);
+    // The guest was asked (ACPI), not reset, and a new QEMU runs.
+    assert_eq!(presses(&support, "win"), 1);
+    assert_eq!(resets(&support, "win"), 0);
+    let second = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+    assert_ne!(first, second);
+
+    // A restart is refused where a shutdown is.
+    assert!(op(&agent, "shutdown", "win").ok);
+    expect(&events, "win", "off");
+    assert!(!op(&agent, "restart", "win").ok);
+}
+
+#[test]
+fn a_force_off_lets_go_of_a_restart_whose_guest_did_not_go() {
+    let support = Support::new();
+    support.machine("slow", "stubborn");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "slow").ok);
+    expect(&events, "slow", "running");
+    assert!(op(&agent, "restart", "slow").ok);
+    expect(&events, "slow", "stopping_stalled");
+    assert!(op(&agent, "force_off", "slow").ok);
+    expect(&events, "slow", "off");
+    // It stays off: the force off was the last word.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if let Ok(line) = events.recv_timeout(left) {
+            assert!(!line.contains("\"starting\""), "started again after a force off: {line}");
+        }
+    }
+    assert_eq!(state_of(&agent, "slow").state, "off");
+}
+
+#[test]
+fn a_force_restart_resets_a_running_machine_over_qmp_and_it_stays_running() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    // Only a running machine is reset.
+    let refused = op(&agent, "reset", "win");
+    assert!(!refused.ok);
+    assert_eq!(refused.error.as_deref(), Some("the machine is not running"));
+
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let pid = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+    assert!(op(&agent, "reset", "win").ok);
+    assert_eq!(resets(&support, "win"), 1);
+    assert_eq!(presses(&support, "win"), 0);
+    assert_eq!(state_of(&agent, "win").state, "running");
+    assert_eq!(fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap(), pid);
 }

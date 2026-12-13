@@ -593,7 +593,9 @@ impl ScreenSession {
         };
         let enabled = match emp.action {
             Some(EmptyAction::Start) => {
-                self.machine.startable && self.agent.is_connected() && st.state == "off"
+                self.machine.startable
+                    && self.agent.is_connected()
+                    && matches!(st.state.as_str(), "off" | "failed")
             }
             Some(EmptyAction::ReportProblem) => true,
             None => false,
@@ -714,7 +716,7 @@ impl AgentEvents for SessionAgentEvents {
         }
         if status.is_alive() {
             s.was_alive.store(true, Ordering::Relaxed);
-        } else if s.was_alive.load(Ordering::Relaxed) {
+        } else if status.closes_window(s.was_alive.load(Ordering::Relaxed)) {
             unsafe { gh_screen_app_terminate() };
         }
         *s.status.lock().unwrap() = status;

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::thread;
 
 use guesthouse_core::report::{self, bundle, collect};
-use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsField, Key, MacUiAction};
+use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsField, Key, MacUiAction, PowerAsk};
 use guesthouse_ui::{PathKind, PathRequest};
 
 use crate::actions::library;
@@ -146,6 +146,15 @@ fn act_mac(app: &mut App, action: MacUiAction) {
         }
         MacUiAction::RefreshTelemetry => {
             app.refresh_telemetry_now();
+        }
+        MacUiAction::Power(id, ask) => {
+            app.more_menu_open = false;
+            match ask {
+                PowerAsk::ShutDown => app.shutdown_machine(&id),
+                PowerAsk::Restart => app.restart_machine(&id),
+                PowerAsk::ForceRestart => app.force_restart_machine(&id),
+                PowerAsk::ForceOff => app.force_off_machine(&id),
+            }
         }
         MacUiAction::ToggleMenuBarItem => {
             app.prefs.show_in_menu_bar = !app.prefs.show_in_menu_bar;
