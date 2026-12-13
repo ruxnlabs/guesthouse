@@ -210,16 +210,22 @@ fn run_worker(
     cmd_rx: mpsc::Receiver<OutboundCmd>,
 ) {
     let mut backoff = Duration::from_millis(250);
+    // A request taken off the queue while looking for a shutdown, before the session is up: it is
+    // written once this session is connected, and not kept past it.
+    let mut early = Vec::new();
     loop {
-        if let Ok(OutboundCmd::Shutdown) = cmd_rx.try_recv() {
-            return;
+        match cmd_rx.try_recv() {
+            Ok(OutboundCmd::Shutdown) => return,
+            Ok(OutboundCmd::Send(line)) => early.push(line),
+            Ok(OutboundCmd::Reconnect) | Err(_) => {}
         }
         let result = match transport {
             AgentTransport::Socket => {
-                run_socket_session(&support_dir, fake_agent.as_deref(), &msg_tx, &cmd_rx)
+                run_socket_session(&support_dir, fake_agent.as_deref(), &msg_tx, &cmd_rx, &mut early)
             }
-            AgentTransport::Xpc => run_xpc_session(shell.as_ref(), &msg_tx, &cmd_rx),
+            AgentTransport::Xpc => run_xpc_session(shell.as_ref(), &msg_tx, &cmd_rx, &mut early),
         };
+        early.clear();
         match result {
             SessionEnd::Shutdown => return,
             SessionEnd::RetryImmediately => {
@@ -252,6 +258,7 @@ fn run_socket_session(
     fake_agent: Option<&Path>,
     msg_tx: &Sender<AppMsg>,
     cmd_rx: &mpsc::Receiver<OutboundCmd>,
+    early: &mut Vec<String>,
 ) -> SessionEnd {
     let sock = support_dir.join("agent.sock");
     let stream = match UnixStream::connect(&sock) {
@@ -314,6 +321,9 @@ fn run_socket_session(
     // Ask for initial snapshot immediately.
     let list_req = serde_json::to_string(&Request { v: protocol::VERSION, id: 0, op: Op::List }).unwrap();
     let _ = writeln!(writer, "{list_req}");
+    for line in early.drain(..) {
+        let _ = writeln!(writer, "{line}");
+    }
     let _ = writer.flush();
 
     loop {
@@ -359,6 +369,7 @@ fn run_xpc_session(
     shell: &dyn Shell,
     msg_tx: &Sender<AppMsg>,
     cmd_rx: &mpsc::Receiver<OutboundCmd>,
+    early: &mut Vec<String>,
 ) -> SessionEnd {
     match shell.register_launch_agent() {
         AgentRegistration::Ready => {}
@@ -395,6 +406,11 @@ fn run_xpc_session(
         && let Ok(c) = std::ffi::CString::new(list_line)
     {
         unsafe { gh_mac_xpc_send(raw, c.as_ptr()) };
+    }
+    for line in early.drain(..) {
+        if let Ok(c) = std::ffi::CString::new(line) {
+            unsafe { gh_mac_xpc_send(raw, c.as_ptr()) };
+        }
     }
 
     let end = loop {
@@ -456,4 +472,39 @@ fn locate_agent_binary() -> Option<PathBuf> {
     }
     let app_helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-agent");
     app_helper.is_file().then_some(app_helper)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// The app sends its first request the moment it starts (`--start NAME`, a click as the agent
+    /// comes back). The worker looks at the queue for a shutdown before each session: what it
+    /// finds there instead must still reach the agent.
+    #[test]
+    fn a_request_queued_before_the_session_is_up_reaches_the_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(tmp.path().join("agent.sock")).unwrap();
+        let (msg_tx, _msg_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        cmd_tx.send(OutboundCmd::Send("first request".into())).unwrap();
+        cmd_tx.send(OutboundCmd::Send("second request".into())).unwrap();
+        let support = tmp.path().to_path_buf();
+        let shell: Arc<dyn Shell> = Arc::new(crate::shell::native::MockShell::new());
+        let worker = thread::spawn(move || {
+            run_worker(AgentTransport::Socket, support, None, shell, msg_tx, cmd_rx);
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut lines = Vec::new();
+        while lines.len() < 3 {
+            lines.push(read_capped_line(&mut reader, 1 << 20).unwrap().expect("the app closed the socket"));
+        }
+        assert!(lines[0].contains("\"list\""), "{}", lines[0]);
+        assert_eq!(&lines[1..], ["first request", "second request"]);
+        cmd_tx.send(OutboundCmd::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
 }
