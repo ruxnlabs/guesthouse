@@ -20,7 +20,7 @@ git -C "$1" archive --prefix=mesa/ -o "$out/mesa-$pin.tar.gz" "$pin" \
 	VERSION meson.build meson.options bin build-support include licenses docs/license.rst src subprojects
 cp "$2" "$out/wayland-protocols-1.50.tar.xz"
 set -- kosm.sh 10-guesthouse-kosm.conf 20-guesthouse-kosm.conf xfwm4.xml \
-	guesthouse-xfce.initd guesthouse-udev.initd
+	guesthouse-xfce.initd guesthouse-udev.initd push-descriptor-template.patch
 for file do
 	cp "$here/$file" "$out/"
 done

@@ -3,7 +3,7 @@
 # Use stage.sh to supply version, Mesa pin, and local sources.
 pkgname=guesthouse-kosm-mesa
 pkgver=@VERSION@
-pkgrel=6
+pkgrel=7
 _commit=@MESA_COMMIT@
 pkgdesc="Kosmodrom Vulkan driver for Guesthouse with OpenGL through Zink"
 url="https://github.com/ruxnlabs/guesthouse"
@@ -28,6 +28,7 @@ source="
 	xfwm4.xml
 	guesthouse-xfce.initd
 	guesthouse-udev.initd
+	push-descriptor-template.patch
 	"
 builddir="$srcdir/mesa"
 
