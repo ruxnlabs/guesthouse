@@ -202,7 +202,7 @@ pub fn forward(
     Ok(())
 }
 
-/// Manages main disk growth and extra NVMe disks (`guesthouse-vm disk MACHINE ...`).
+/// Manages main disk growth and extra disks (`guesthouse-vm disk MACHINE ...`).
 pub fn disk(
     machines: &Path,
     machine: &Machine,
@@ -219,9 +219,13 @@ pub fn disk(
                 for (idx, extra) in machine.extra_disks.iter().enumerate() {
                     let ro = if extra.read_only { " (read-only)" } else { "" };
                     let lbl = extra.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
-                    writeln!(out, "  {}. {}{ro}{lbl}", idx + 1, extra.path)?;
+                    writeln!(out, "  {}. {}{ro}{lbl} ({})", idx + 1, extra.path, extra.controller.name())?;
                 }
             }
+        }
+        DiskAction::Controller { index, controller } => {
+            extra_disks::set_controller(machines, machine, *index, *controller).map_err(fail)?;
+            writeln!(out, "Extra disk #{} will use {} on next start.", index + 1, controller.name())?;
         }
         DiskAction::Add { size_gb, folder, label } => {
             let created = extra_disks::create_disk(
