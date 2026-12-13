@@ -1,0 +1,73 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: rc-service guesthouse-kosm start. Enabled until the first successful
+# disk boot, so an offline installation can finish when networking is ready.
+
+description="Install the Guesthouse graphics driver"
+
+depend() {
+	need localmount
+	after networking
+	before display-manager lightdm gdm sddm greetd
+}
+
+install_kosm() (
+	cd /etc/guesthouse-kosm || exit 1
+	set -- ./guesthouse-kosm-lts-[0-9]*.apk ./guesthouse-kosm-mesa-[0-9]*.apk \
+		./guesthouse-kosm-mesa-openrc-[0-9]*.apk
+	[ "$#" -eq 3 ] && [ -f "$1" ] && [ -f "$2" ] && [ -f "$3" ] || exit 1
+
+	# The kernel package's version ends in the LTS ABI. Never let the
+	# solver change the installed kernel to match the supplied module.
+	release=$(uname -r)
+	abi=${release%-lts}
+	case "$1" in
+		*."${abi%-*}.${abi##*-}"-r*.apk) ;;
+		*) echo "No Guesthouse module for $release"; exit 1 ;;
+	esac
+	apk info --installed "linux-lts=${abi%-*}-r${abi##*-}" || exit 1
+
+	# Trust the bundled key only for this installation. Check all APKs
+	# against that key alone before adding the distribution keys for deps.
+	keys=$(mktemp -d /run/guesthouse-keys.XXXXXX) || exit 1
+	trap 'rm -rf "$keys"' EXIT
+	cp ./*.rsa.pub "$keys/" || exit 1
+	apk verify --keys-dir "$keys" "$@" || exit 1
+	for key in /lib/apk/keys/*.pub /etc/apk/keys/*.pub; do
+		if [ -f "$key" ]; then
+			cp "$key" "$keys/" || exit 1
+		fi
+	done
+	apk add --keys-dir "$keys" --timeout 10 --cache-predownload "$@" || exit 1
+	# pvg takes the framebuffer from simpledrm itself. Keeping simpledrm
+	# available also covers a later boot with a different kernel ABI.
+	modprobe pvg || exit 1
+	for dev in /sys/bus/pci/drivers/pvg/*; do
+		[ -f "$dev/kosm" ] && grep -qx up "$dev/kosm" || continue
+		for card in "$dev"/drm/card*/dev; do
+			[ -f "$card" ] && exit 0
+		done
+	done
+	echo "Kosmodrom has no active display"
+	exit 1
+)
+
+start() {
+	# setup-disk removes the live ISO's modloop service from its target.
+	[ ! -L /etc/runlevels/sysinit/modloop ] || return 0
+	rm -f /etc/profile.d/guesthouse-kosm-live.sh /etc/apk/protected_paths.d/guesthouse-kosm.list
+	case "$(cat /etc/alpine-release)" in
+		3.25.*) ;;
+		*) return 0 ;;
+	esac
+	log=/var/log/guesthouse-kosm.log
+	if install_kosm >>"$log" 2>&1; then
+		einfo "Guesthouse graphics ready"
+		rm -f /etc/runlevels/default/guesthouse-kosm /etc/init.d/guesthouse-kosm
+		rm -f /etc/guesthouse-kosm/guesthouse-kosm-*.apk /etc/guesthouse-kosm/*.rsa.pub
+		rmdir /etc/guesthouse-kosm
+	else
+		ewarn "Guesthouse graphics unavailable, see $log"
+	fi
+	return 0
+}
