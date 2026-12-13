@@ -110,7 +110,7 @@ mod mac_main {
         );
         let initial = app.build_model();
         let closing = app.closing.clone();
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = flume::unbounded();
         let quit_after = opts.quit_after_secs;
 
         let loop_handle = thread::Builder::new()
@@ -172,11 +172,15 @@ mod mac_main {
             blur_shell.set_window_blur(radius);
         });
 
+        let visibility_tx = msg_tx.clone();
         run_window(WindowLaunch {
             initial,
             updates: ui_rx,
             on_action,
             on_should_close: Some(on_should_close),
+            on_visibility: Some(Arc::new(move |visible| {
+                let _ = visibility_tx.send(AppMsg::WindowVisible(visible));
+            })),
             on_backdrop: Some(on_backdrop),
         });
 

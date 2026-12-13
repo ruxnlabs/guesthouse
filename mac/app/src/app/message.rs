@@ -24,6 +24,7 @@ pub enum AppMsg {
         kind: String,
         id: String,
     },
+    WindowVisible(bool),
     Tick,
     Telemetry(TelemetrySnapshot),
     DriverInfo(HashMap<String, CachedDriverInfo>),
