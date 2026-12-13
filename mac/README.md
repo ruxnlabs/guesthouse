@@ -36,6 +36,35 @@ I'm saying the awkward parts first, because you should know them before you buil
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.
 - It has been tried on one Mac and one kind of GPU. Expect rough edges.
 
+## Choosing an extra disk controller on Linux
+
+The boot disk and new data disks use NVMe. For a Linux guest with the
+`virtio_pci` and `virtio_blk` drivers, you can change the controller of
+an individual data disk. Shut the machine down first. In Storage under Virtual Disks,
+choose NVMe or VirtIO block with an I/O thread below the disk's path.
+For the command line, check the disk number
+against its path each time, as removing a disk renumbers later entries.
+
+```sh
+guesthouse-vm disk Fedora list
+guesthouse-vm disk Fedora controller 1 virtio-blk-iothread
+```
+
+The app shows the controller next to each disk not on NVMe. Use `virtio-blk`
+for QEMU's main event loop or `virtio-blk-iothread` for one non-polling
+IOThread shared by the disks using that setting. Each VirtIO disk gets
+one queue per virtual CPU up to four. The raw image and its read-only
+setting stay the same. To switch back, run
+`guesthouse-vm disk Fedora controller 1 nvme` while the machine is off.
+
+Linux device names and by-id links change with the controller. Check
+`/etc/fstab` and use filesystem UUIDs or partition UUIDs before switching.
+The selection travels with a duplicate or export. An app from before
+this setting ignores it and starts the disk on NVMe, so the guest sees
+the same data under a different device name. Machine snapshots do not
+back up extra disk data. Windows guests keep NVMe: the Mac's Windows
+install does not bring virtio-win's disk driver (viostor).
+
 ## Build
 
 You need Xcode 27, XcodeGen and Rust with the `aarch64-apple-darwin` target. The graphics process and QEMU with the `pvg-fwd` device are in `mac/pvg-host` and `qemu/mac/`, and `docs/mac-host.md` says how to build them. The nightly build carries them inside the app. An app you build yourself finds them through its Settings or an environment variable, or in `Contents/Helpers` if you put them there with `mac/nightly.sh --helpers`.

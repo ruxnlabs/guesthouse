@@ -3,9 +3,11 @@
 
 use std::path::Path;
 
+use guesthouse_core::extra_disks::DiskController;
 use guesthouse_core::snapshots::Shown as SnapshotShown;
 use guesthouse_ui::areas::storage::{
-    AutoSnapshotVm, CopiesVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
+    AutoSnapshotVm, CopiesVm, DiskControllerVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm,
+    SnapshotsVm, StorageArea,
 };
 
 use crate::actions::{storage, work};
@@ -40,6 +42,8 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
         why_not: why("Shut down the machine first to grow the disk."),
     });
 
+    let choose_controller =
+        off && entry.state != "paused" && !entry.is_installing() && m.kind == guesthouse_core::launch::LINUX;
     let extras = m
         .extra_disks
         .iter()
@@ -47,11 +51,25 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
             let p = Path::new(&d.path);
             let title =
                 p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.path.clone());
-            ExtraDiskVm { title, path: d.path.clone(), can_grow: false, can_remove: off }
+            // Keep the CLI-only plain VirtIO choice visible, even with no matching chip.
+            let title = match d.controller {
+                DiskController::Nvme => title,
+                other => format!("{title} ({})", other.name()),
+            };
+            let controller = choose_controller.then_some(match d.controller {
+                DiskController::Nvme => DiskControllerVm::Nvme,
+                DiskController::VirtioBlkIoThread => DiskControllerVm::VirtioThread,
+                DiskController::VirtioBlk => DiskControllerVm::Other,
+            });
+            ExtraDiskVm { title, path: d.path.clone(), can_grow: false, can_remove: off, controller }
         })
         .collect();
     area.extra_disks = Some(ExtraDisksVm {
-        note: "Additional virtual disks attached over NVMe.".into(),
+        note: if choose_controller && !m.extra_disks.is_empty() {
+            "In Linux tests, VirtIO with an I/O thread made small random reads and writes 36% faster. Large sequential transfers varied between runs. Changing controllers changes Linux device names.".into()
+        } else {
+            "New virtual disks use NVMe by default.".into()
+        },
         disks: extras,
         can_add: off,
         why_not: why("Shut down the machine first to change extra disks."),

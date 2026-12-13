@@ -80,6 +80,16 @@ pub struct ExtraDiskVm {
     pub path: String,
     pub can_grow: bool,
     pub can_remove: bool,
+    /// Only a host that can switch a stopped data disk's controller sets this.
+    pub controller: Option<DiskControllerVm>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskControllerVm {
+    Nvme,
+    VirtioThread,
+    /// A controller set outside the app. Neither choice should look selected.
+    Other,
 }
 
 /// The drives of this PC the guest has beside its disk.
@@ -265,6 +275,10 @@ pub enum StorageAction {
     AttachDisk,
     AskGrowExtra(String),
     AskRemoveDisk(String),
+    SetDiskController {
+        path: String,
+        io_thread: bool,
+    },
     /// Removes the disk the open question is about, and its file with `delete`.
     RemoveDisk {
         delete: bool,
