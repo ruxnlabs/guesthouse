@@ -2,8 +2,8 @@
 //! Hardware (CPU/RAM/Sound/USB) & Advanced (Guest Tools/Security/Startup/Machine) view models.
 
 use guesthouse_ui::areas::devices::{
-    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm,
-    QuestionVm, StepperVm, SwitchVm,
+    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesField, DevicesRow, DevicesStepper, DevicesSwitch,
+    FieldVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 
 use crate::actions::work;
@@ -187,6 +187,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     }
 
     let mut machine_rows = vec![
+        name_row(st, entry),
         DevicesRow::Note(NoteVm {
             id: "tech-details".into(),
             title: "Machine Folder".into(),
@@ -272,6 +273,31 @@ fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
             can_edit,
         ),
     ]
+}
+
+/// The Name row: the name typed for this machine, else its own, and Rename while they differ.
+fn name_row(st: &crate::actions::devices::DevicesState, entry: &MachineEntry) -> DevicesRow {
+    let m = &entry.machine;
+    let typed = st.rename.as_ref().filter(|(of, _)| *of == m.id).map(|(_, typed)| typed.clone());
+    let changed = typed.as_ref().is_some_and(|typed| typed.trim() != m.name);
+    DevicesRow::Field(FieldVm {
+        field: DevicesField::Name,
+        title: "Name".into(),
+        subtitle: "As the library, the menu bar and the screen's window show it".into(),
+        info: "Only the name changes. The machine keeps its folder and its ID, so its disk, snapshots \
+               and settings stay as they are. A window already open shows the new name when it opens \
+               again."
+            .into(),
+        value: typed.unwrap_or_else(|| m.name.clone()),
+        placeholder: m.name.clone(),
+        button: ButtonVm {
+            label: "Rename".into(),
+            action: DevicesAction::Rename,
+            enabled: changed && !entry.is_installing(),
+            destructive: false,
+        },
+        error: st.rename_error.as_ref().filter(|(of, _)| *of == m.id).map(|(_, error)| error.clone()),
+    })
 }
 
 fn switch_row(

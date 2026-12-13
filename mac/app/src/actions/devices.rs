@@ -6,11 +6,11 @@ use std::thread;
 use guesthouse_core::protocol::Op;
 use guesthouse_core::usb::UsbDevice;
 use guesthouse_core::{create, lean, scan_exclusions, security, sound, startup, store, usb};
-use guesthouse_ui::areas::devices::{DevicesAction, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
 
 use super::work::{self, Key, Kind};
-use crate::app::App;
 use crate::app::message::AppMsg;
+use crate::app::{App, MachineEntry};
 use crate::view_model::devices::host_limits;
 
 #[derive(Default)]
@@ -18,6 +18,52 @@ pub struct DevicesState {
     pub explained: Option<String>,
     pub usb_devices: Vec<UsbDevice>,
     pub confirm_remove: Option<String>,
+    /// The name typed on the Machine card, by the machine it is for, until it is taken.
+    pub rename: Option<(String, String)>,
+    /// Why the name typed for a machine was not taken, by that machine.
+    pub rename_error: Option<(String, String)>,
+}
+
+/// Keeps what is typed in a field of the area's cards.
+pub fn set_field(app: &mut App, field: DevicesField, value: String) {
+    let Some(id) = app.current_id() else {
+        return;
+    };
+    match field {
+        DevicesField::Name => {
+            app.areas.devices.rename_error = None;
+            app.areas.devices.rename = Some((id, value));
+        }
+    }
+}
+
+/// Gives the current machine the name typed for it, with the core's rules (not empty, at most 60
+/// characters, no other machine's). Only `name` in its `machine.json` changes: its id, folder,
+/// run folder, snapshots and the app's settings for it are by id and stay. A running machine can
+/// be renamed; while the agent installs it, its steps write the same file, so not then.
+fn rename(app: &mut App, entry: &MachineEntry) {
+    let id = entry.machine.id.clone();
+    let Some(typed) = app.areas.devices.rename.as_ref().filter(|(of, _)| *of == id).map(|(_, t)| t.clone())
+    else {
+        return;
+    };
+    if typed.trim() == entry.machine.name {
+        app.areas.devices.rename = None;
+        return;
+    }
+    if entry.is_installing() {
+        app.areas.devices.rename_error = Some((id, "Wait until the install has finished.".into()));
+        return;
+    }
+    match create::rename(&app.machines_dir(), &id, &typed) {
+        Ok(()) => {
+            app.areas.devices.rename = None;
+            app.areas.devices.rename_error = None;
+            app.set_toast(format!("Renamed to {}", typed.trim()), false);
+            app.reload_machines();
+        }
+        Err(problem) => app.areas.devices.rename_error = Some((id, problem)),
+    }
 }
 
 /// Shows the USB list asked for machine `id`, unless another machine is shown by now: the list
@@ -178,6 +224,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 })
                 .ok();
         }
+        DevicesAction::Rename => rename(app, &entry),
         DevicesAction::ShowInFinder => {
             app.shell.show_in_finder(&entry.machine.folder);
         }
