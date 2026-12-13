@@ -372,6 +372,19 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
 mod linux_switches;
 pub use linux_switches::{set_memory_give_back, set_tso};
 
+/// A larger link is meaningful only on Linux with QEMU user networking.
+pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        if settings["kind"] != crate::launch::LINUX
+            || settings["network"]["mode"].as_str().is_some_and(|mode| mode != "nat")
+        {
+            return Err("Large MTU requires a Linux machine on Shared (NAT).".into());
+        }
+        settings["large_mtu"] = on.into();
+        Ok(())
+    })
+}
+
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
 /// ensures `share.key` exists so the in-guest WebDAV address is known immediately.
 pub fn set_shared_folder(

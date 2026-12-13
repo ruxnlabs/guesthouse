@@ -239,6 +239,12 @@ impl Agent {
         let id = request.id;
         let signed = self.shared.config.signed;
         let result = match request.op {
+            Op::CheckUserMtu { qemu } => {
+                let mut response = Response::ok(id);
+                let binary = self.start_qemu(requested(signed, qemu.as_deref()));
+                response.user_mtu = Some(binary.as_deref().is_some_and(crate::probe::qemu_has_user_mtu));
+                return response.to_line();
+            }
             Op::List => {
                 let mut response = Response::ok(id);
                 response.machines = Some(self.list());
@@ -469,6 +475,13 @@ impl Agent {
         Ok(())
     }
 
+    fn start_qemu(&self, requested: Option<&str>) -> Option<PathBuf> {
+        requested
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.shared.config.qemu.clone())
+    }
+
     fn shut_down(&self, id: &str) -> Result<(), String> {
         let ticket = self.ask(id, Event::ShutDown)?;
         let agent = self.clone();
@@ -584,12 +597,7 @@ impl Agent {
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
-        let qemu = match qemu.filter(|path| !path.is_empty()) {
-            Some(path) => PathBuf::from(path),
-            None => {
-                self.shared.config.qemu.clone().ok_or("No QEMU is set. Choose it in Settings, General.")?
-            }
-        };
+        let qemu = self.start_qemu(qemu).ok_or("No QEMU is set. Choose it in Settings, General.")?;
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }

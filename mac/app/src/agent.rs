@@ -128,6 +128,9 @@ pub struct AgentClient {
     next_id: AtomicU64,
     cmd_tx: Sender<OutboundCmd>,
     app_identity: Option<Identity>,
+    /// Every request line sent, for a test to read.
+    #[cfg(test)]
+    pub sent: std::sync::Mutex<Vec<String>>,
 }
 
 impl AgentClient {
@@ -154,7 +157,14 @@ impl AgentClient {
             })
             .expect("spawn agent-client thread");
 
-        Self { transport, next_id: AtomicU64::new(1), cmd_tx, app_identity }
+        Self {
+            transport,
+            next_id: AtomicU64::new(1),
+            cmd_tx,
+            app_identity,
+            #[cfg(test)]
+            sent: Default::default(),
+        }
     }
 
     pub fn transport(&self) -> AgentTransport {
@@ -170,6 +180,8 @@ impl AgentClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = Request { v: protocol::VERSION, id, op };
         if let Ok(line) = serde_json::to_string(&req) {
+            #[cfg(test)]
+            self.sent.lock().unwrap().push(line.clone());
             let _ = self.cmd_tx.send(OutboundCmd::Send(line));
         }
         id
