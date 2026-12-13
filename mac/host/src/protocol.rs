@@ -89,6 +89,10 @@ pub enum Op {
     /// Resets a running machine at once, as a reset button does (QMP `system_reset`): the guest
     /// is not asked and the machine stays running. As new as `Restart`.
     Reset { machine: String },
+    /// Takes a snapshot called `name` of a machine in any state but starting, shutting down or
+    /// being installed (`agent::snapshot`): a running one is held for a moment while its disks are
+    /// cloned, a paused one stays paused. Answers when it is done, with `snapshot`.
+    Snapshot { machine: String, name: String },
     /// Installs a guest in a new machine called `name`: `guest` is `windows` or `ubuntu`. For
     /// Windows `file` is the installer the person chose.
     Install {
@@ -320,6 +324,9 @@ pub struct Response {
     /// that was not told its build, and by every older one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<crate::agent_build::Identity>,
+    /// For `snapshot`: the snapshot taken, and how when the machine ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<crate::snapshots::Taken>,
 }
 
 impl Response {
@@ -334,6 +341,7 @@ impl Response {
             installs: None,
             machine: None,
             agent: None,
+            snapshot: None,
         }
     }
 
@@ -348,6 +356,7 @@ impl Response {
             installs: None,
             machine: None,
             agent: None,
+            snapshot: None,
         }
     }
 

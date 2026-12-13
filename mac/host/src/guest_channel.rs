@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LINE_CAP: usize = 512 * 1024;
 const TOTAL_LOG_CAP: usize = 256 * 1024;
@@ -21,8 +21,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// What the guest helper (`scripts`) understands, as its `hello` says: 2 sets the clock after the
-/// Mac sleeps. Raise it with each change to what the helpers answer.
-pub const HELPER_VERSION: u64 = 2;
+/// Mac sleeps (`CLOCK_HELPER`), 3 writes the guest's disks out before a snapshot of the running
+/// machine (`sync`). Raise it with each change to what the helpers answer.
+pub const HELPER_VERSION: u64 = 3;
+/// The first helper version that sets the clock.
+pub const CLOCK_HELPER: u64 = 2;
 /// The version the machine's helper last said, beside `driver-version.txt`.
 const HELPER_FILE: &str = "helper-version.txt";
 
@@ -70,9 +73,7 @@ pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<BufReader<Unix
 }
 
 pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
-    let line = ask(reader, request)?;
-    let reply: Value =
-        serde_json::from_str(line.trim()).map_err(|_| "Guest agent sent a malformed reply.".to_owned())?;
+    let reply = ask(reader, request)?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
         let reason =
             reply.get("error").and_then(Value::as_str).unwrap_or("The guest agent refused the request.");
@@ -81,18 +82,39 @@ pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> R
     Ok(reply)
 }
 
-/// Sends `request` and reads one line. An error here means nothing came back: the request could
-/// not be sent, no line came in time, or the port closed.
-pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<String, String> {
+/// The serial port outlives each socket connection. Discard delayed snapshot replies
+/// without issuing another request or granting each stale line a fresh timeout.
+pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
     let stream = reader.get_mut();
     let payload = format!("{}\n", serde_json::to_string(request).map_err(|e| e.to_string())?);
     stream
         .write_all(payload.as_bytes())
         .map_err(|e| format!("Could not send request to guest agent: {e}"))?;
     let _ = stream.flush();
-    read_capped_line(reader, LINE_CAP)
-        .map_err(|e| format!("Guest agent response failed: {e}"))?
-        .ok_or_else(|| "Guest agent closed the connection without answering.".to_owned())
+    let timeout = stream.read_timeout().map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let mut skipped = false;
+    loop {
+        let line = read_capped_line(reader, LINE_CAP)
+            .map_err(|e| format!("Guest agent response failed: {e}"))?
+            .ok_or("Guest agent closed the connection without answering.")?;
+        let reply: Value = serde_json::from_str(&line).map_err(|_| "Guest agent sent a malformed reply.")?;
+        // A helper predating tagged sync replies may leave a bare success before hello.
+        // Real hello replies, even version 1, identify the guest.
+        let bare = request["op"] == "hello" && reply == json!({"ok": true});
+        if !bare && (reply.get("sync_id").is_none() || reply["sync_id"] == request["sync_id"]) {
+            if skipped {
+                reader.get_ref().set_read_timeout(timeout).map_err(|e| e.to_string())?;
+            }
+            return Ok(reply);
+        }
+        skipped = true;
+        let left = timeout
+            .and_then(|limit| limit.checked_sub(started.elapsed()))
+            .filter(|left| !left.is_zero())
+            .ok_or("Guest agent response timed out.")?;
+        reader.get_ref().set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+    }
 }
 
 /// Queries the guest agent `"hello"` endpoint with `timeout` and returns its OS and reported
@@ -228,6 +250,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Scratch(path)
+    }
+
+    #[test]
+    fn late_flush_replies_do_not_shift_the_clock_or_the_next_request() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut reader = BufReader::new(host);
+        for stale in [json!({"ok": true}), json!({"ok": false, "sync_id": 7, "error": "late"})] {
+            writeln!(guest, "{stale}").unwrap();
+            writeln!(guest, "{}", json!({"ok": true, "guest": "windows", "clock_ms": 42})).unwrap();
+            let hello = ask(&mut reader, &json!({"op":"hello","clock":true})).unwrap();
+            assert_eq!(hello["clock_ms"], 42);
+        }
+        writeln!(guest, "{}", json!({"ok": true, "sync_id": 8})).unwrap();
+        writeln!(guest, "{}", json!({"ok": true, "sync_id": 9})).unwrap();
+        assert_eq!(exchange(&mut reader, &json!({"op":"sync","sync_id":9})).unwrap()["sync_id"], 9);
+        writeln!(guest, "{}", json!({"ok": true, "sync_id": 10})).unwrap();
+        writeln!(guest, "{}", json!({"ok": true, "idle": 17})).unwrap();
+        assert_eq!(exchange(&mut reader, &json!({"op":"idle"})).unwrap()["idle"], 17);
     }
 
     #[test]

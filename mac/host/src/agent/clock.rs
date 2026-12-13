@@ -50,7 +50,7 @@ enum Look {
     Done,
     /// Nothing answered yet: a busy port or a slow helper.
     Silent,
-    /// It answered without a clock sample: a helper from before `HELPER_VERSION` 2.
+    /// It answered without a clock sample: a helper from before `CLOCK_HELPER`.
     Old,
 }
 
@@ -112,13 +112,10 @@ impl Agent {
             return Look::Silent;
         };
         let before = SystemTime::now();
-        let Ok(line) = guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) else {
+        let Ok(reply) = guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) else {
             return Look::Silent;
         };
         let after = SystemTime::now();
-        let Ok(reply) = serde_json::from_str::<Value>(line.trim()) else {
-            return Look::Done;
-        };
         if reply["ok"] != true {
             return Look::Done;
         }

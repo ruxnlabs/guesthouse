@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 import base64, glob, json, mmap, os, pwd, shutil, struct, subprocess, sys, time
 
-# 2: hello with clock answers clock_ms, adjust_clock. The driver package's install.sh reads this line.
-HELPER_VERSION = 2
+# 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
+# machine. The driver package's install.sh reads the next line.
+HELPER_VERSION = 3
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.agent"
 STAGING = "/run/guesthouse-drop"
 drops = {}
@@ -81,6 +82,11 @@ def handle(req):
         now = time.time_ns()
         if 0 <= now // 1_000_000 - req["sample_ms"] <= 500:
             time.clock_settime_ns(time.CLOCK_REALTIME, now + req["delta_ms"] * 1_000_000)
+        return {"ok": True}
+    if op == "sync":
+        # The Mac is about to clone the disks of the running machine: what the guest holds in
+        # memory goes to them first. sync(2) returns once it is written.
+        os.sync()
         return {"ok": True}
     if op == "resources":
         with open("/proc/stat") as f:
@@ -178,10 +184,14 @@ while True:
                     s = line.decode("utf-8", errors="replace").strip()
                     if not s:
                         continue
+                    req = None
                     try:
-                        resp = handle(json.loads(s))
+                        req = json.loads(s)
+                        resp = handle(req)
                     except Exception as exc:
                         resp = {"ok": False, "error": str(exc)}
+                    if isinstance(req, dict) and "sync_id" in req:
+                        resp["sync_id"] = req["sync_id"]
                     port.write((json.dumps(resp) + "\n").encode("utf-8"))
     except OSError:
         time.sleep(2)
