@@ -147,7 +147,10 @@ pub struct SnapshotsVm {
     /// `None` while the disk is read.
     pub snapshots: Option<Vec<SnapshotRowVm>>,
     pub can_take: bool,
-    /// Why Take Snapshot, Go Back and Delete are greyed, when they are.
+    /// Go Back and Delete can require a stopped machine even when taking is allowed.
+    pub can_manage: bool,
+    pub take_body: String,
+    /// Why some or all of the snapshot actions are unavailable.
     pub why_not: Option<String>,
 }
 

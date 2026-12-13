@@ -280,3 +280,19 @@ fn both_helpers_write_the_disks_out_when_asked() {
     assert!(windows.contains("if ($failure) { throw $failure }"));
     assert!(windows.contains("return @{ ok = $true }"));
 }
+
+#[test]
+fn live_snapshot_notices_bracket_success_and_failure_without_changing_power() {
+    for refuse in ["", "stop"] {
+        let world = World::new(Status::Running, Fakes { refuse, ..UP });
+        let (tx, rx) = mpsc::channel();
+        let _subscription = world.agent.subscribe(tx);
+        assert_eq!(world.ask("Now")["ok"], refuse.is_empty());
+        let notices: Vec<Value> = rx.try_iter().map(|line| serde_json::from_str(&line).unwrap()).collect();
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().all(|n| n["state"] == "running" && n["machine"] == "m"));
+        assert_eq!(notices[0]["snapshotting"], true);
+        assert!(notices[1].get("snapshotting").is_none());
+        assert!(!world.agent.list()[0].snapshotting);
+    }
+}

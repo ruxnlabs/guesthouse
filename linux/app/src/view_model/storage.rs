@@ -247,6 +247,8 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
         each_start: Some(each_start),
         snapshots,
         can_take: can_change,
+        can_manage: can_change,
+        take_body: "This keeps the disk and the firmware settings as they are now.".into(),
         why_not: why_not.map(str::to_owned),
     }
 }

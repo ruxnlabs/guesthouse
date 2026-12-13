@@ -159,7 +159,7 @@ mod tests {
             reason: Some(reason.into()),
             failure: failure.map(String::from),
             log: Some("/Run/win/qemu.log".into()),
-            graphics: None,
+            ..MachineState::default()
         }
     }
 

@@ -7,6 +7,7 @@ use std::thread;
 
 use super::work::{self, Key, Kind};
 
+use guesthouse_core::protocol::{Op, Response};
 use guesthouse_core::snapshots::Shown as SnapshotShown;
 use guesthouse_core::{auto_snapshot, carry, create, duplicate, extra_disks, snapshots, throwaway};
 use guesthouse_ui::areas::storage::{StorageAction, StorageAsk, StorageField};
@@ -17,6 +18,7 @@ use crate::app::message::AppMsg;
 
 #[derive(Default)]
 pub struct StorageState {
+    snapshot_requests: HashMap<u64, (String, String)>,
     pub explained: Option<String>,
     pub snapshots: HashMap<String, Vec<SnapshotShown>>,
     pub asking: Option<(String, StorageAsk)>,
@@ -131,17 +133,42 @@ pub fn act(app: &mut App, action: StorageAction) {
             }
         }
         StorageAction::TakeSnapshot => {
+            if let Some(reason) = snapshot_blocked(app, &entry) {
+                app.set_toast(reason, true);
+                return;
+            }
             app.areas.storage.asking = Some((id, StorageAsk::TakeSnapshot { name: "Checkpoint".into() }));
         }
+        StorageAction::AskGoBack(_) | StorageAction::AskDeleteSnapshot(_) if entry.is_busy() => {
+            app.set_toast("Shut down the machine before reverting or deleting a snapshot.", true);
+        }
         StorageAction::AskGoBack(tag) => {
-            app.areas.storage.asking = Some((
-                id,
-                StorageAsk::GoBack {
-                    tag,
-                    title: "Revert to Snapshot?".into(),
-                    body: "Replaces the current disk and firmware state with this snapshot.".into(),
-                },
-            ));
+            let mut body = "Replaces the current disk and firmware settings. Changes made since this snapshot will be lost.".to_string();
+            if let Some(snapshot) = app
+                .areas
+                .storage
+                .snapshots
+                .get(&id)
+                .and_then(|list| list.iter().find(|s| s.id.to_string() == tag))
+            {
+                if !snapshot.extra_disks.is_empty() {
+                    body.push_str(
+                        " This also restores the saved extra disks that are still attached and writable.",
+                    );
+                }
+                if snapshot.tpm {
+                    body.push_str(" This also restores the virtual TPM.");
+                }
+                if snapshot.running.is_some() {
+                    body.push_str(&format!(
+                        " On the next start, {} boots as after a power cut.",
+                        entry.machine.name
+                    ));
+                }
+                body.push_str(&excluded_disks(snapshot));
+            }
+            app.areas.storage.asking =
+                Some((id, StorageAsk::GoBack { tag, title: "Revert to Snapshot?".into(), body }));
         }
         StorageAction::AskDeleteSnapshot(tag) => {
             app.areas.storage.asking = Some((
@@ -211,9 +238,12 @@ pub fn act(app: &mut App, action: StorageAction) {
 }
 
 fn confirm_ask(app: &mut App, id: &str) {
-    let Some((_, ask)) = app.areas.storage.asking.take() else {
+    let Some((owner, ask)) = app.areas.storage.asking.take() else {
         return;
     };
+    if owner != id {
+        return;
+    }
     let machines_dir = app.machines_dir();
     let machine_id = id.to_string();
     match ask {
@@ -242,6 +272,18 @@ fn confirm_ask(app: &mut App, id: &str) {
             finish_sync(app, "Add Extra Disk", res);
         }
         StorageAsk::TakeSnapshot { name } => {
+            let Some(entry) = app.entry(id) else { return };
+            if let Some(reason) = snapshot_blocked(app, entry) {
+                app.set_toast(reason, true);
+                return;
+            }
+            if entry.is_busy() {
+                app.areas.work.mark(Key::Machine(machine_id.clone()), Kind::TakeSnapshot);
+                let request =
+                    app.agent.send(Op::Snapshot { machine: machine_id.clone(), name: name.clone() });
+                app.areas.storage.snapshot_requests.insert(request, (machine_id, name));
+                return;
+            }
             let now = auto_snapshot::unix_now();
             work::run(
                 app,
@@ -256,6 +298,11 @@ fn confirm_ask(app: &mut App, id: &str) {
         }
         // Going back renames the clones over the disk, which frees the disk's own blocks, and a
         // deleted snapshot frees its own: about a second each on a used disk.
+        StorageAsk::GoBack { .. } | StorageAsk::DeleteSnapshot { .. }
+            if app.entry(id).is_none_or(crate::app::MachineEntry::is_busy) =>
+        {
+            app.set_toast("Shut down the machine before reverting or deleting a snapshot.", true);
+        }
         StorageAsk::GoBack { tag, .. } => {
             if let Ok(snap_id) = tag.parse::<u64>() {
                 let shown = machine_id.clone();
@@ -374,4 +421,51 @@ pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
                 .ok();
         }
     }
+}
+
+pub fn reply(app: &mut App, reply: &Response) {
+    if let Some((id, name)) = app.areas.storage.snapshot_requests.remove(&reply.id) {
+        app.areas.work.clear(&Key::Machine(id));
+        if reply.ok {
+            let message = format!("Snapshot '{name}' taken");
+            app.push_log(message.clone());
+            app.set_toast(message, false);
+        }
+    }
+}
+
+pub fn disconnected(app: &mut App) {
+    let snapshots = std::mem::take(&mut app.areas.storage.snapshot_requests);
+    if !snapshots.is_empty() {
+        for (id, _) in snapshots.into_values() {
+            app.areas.work.clear(&Key::Machine(id));
+        }
+        app.set_toast("Agent disconnected. Check the snapshots after reconnecting.", true);
+    }
+}
+
+pub fn snapshot_blocked(app: &App, entry: &crate::app::MachineEntry) -> Option<&'static str> {
+    if entry.is_installing()
+        || entry.install.as_ref().is_some_and(|i| i.state == guesthouse_core::install::state::Phase::Failed)
+        || entry.machine.launch.as_ref().is_some_and(|l| l.installer.is_some())
+    {
+        Some("Wait for installation to finish before taking a snapshot.")
+    } else if entry.is_running() || entry.state == "paused" {
+        (!app.agent_connected).then_some("Waiting for the agent to reconnect.")
+    } else {
+        entry.is_busy().then_some("Wait until the machine has started or stopped.")
+    }
+}
+
+pub fn excluded_disks(snapshot: &SnapshotShown) -> String {
+    use snapshots::LeftOutWhy;
+    let mut text = String::new();
+    for disk in &snapshot.left_out {
+        let why = match disk.why {
+            LeftOutWhy::OtherVolume => "on another volume",
+            LeftOutWhy::Shared => "shared with another machine",
+        };
+        text.push_str(&format!(" The snapshot leaves {} ({why}) unchanged.", disk.path));
+    }
+    text
 }

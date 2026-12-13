@@ -271,6 +271,7 @@ fn a_snapshot_and_an_export_mark_the_machine_until_they_are_done() {
     rig.storage_act(StorageAction::Export);
     assert!(rig.app.path.is_none(), "no save panel meanwhile");
     rig.finish();
+    assert!(rig.app.agent.sent.lock().unwrap().iter().all(|line| !line.contains(r#""snapshot""#)));
     assert_eq!(rig.toast(), ("Snapshot 'Checkpoint' taken".into(), false));
     assert_eq!(rig.app.areas.storage.snapshots["vm"].len(), 1);
 
@@ -440,4 +441,106 @@ fn use_an_existing_disk_creates_off_the_loop_and_the_sheet_waits() {
         assert!(rig.app.areas.new_machine.open && rig.app.machines.is_empty());
     }
     assert!(rig.rx.try_recv().into_iter().all(|m| !matches!(m, AppMsg::Work(_))), "no second job ran");
+}
+
+#[test]
+fn live_snapshot_uses_the_agent_and_waits_for_its_reply() {
+    use crate::agent::{AgentEvent, AgentPacket, parse_agent_line};
+    use guesthouse_core::protocol::Response;
+    for state in ["running", "paused"] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_test_machine(tmp.path(), "vm", "Work", "linux");
+        let mut rig = Rig::new(tmp.path());
+        let packet =
+            |app: &mut App, packet| app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(packet))));
+        let old = format!(r#"{{"v":1,"event":"state","machine":"vm","state":"{state}"}}"#);
+        packet(&mut rig.app, parse_agent_line(&old).unwrap());
+        assert!(!rig.storage().snapshots.unwrap().can_take);
+        rig.app.agent_connected = true;
+        let card = rig.storage().snapshots.unwrap();
+        assert!(card.can_take && !card.can_manage);
+        assert!(card.take_body.contains("power cut") && card.take_body.contains("unsaved"));
+        assert!(card.take_body.contains(if state == "paused" { "stays paused" } else { "keeps running" }));
+        rig.storage_act(StorageAction::AskGoBack("0".into()));
+        assert!(rig.app.areas.storage.asking.is_none());
+        rig.storage_act(StorageAction::AskDeleteSnapshot("0".into()));
+        assert!(rig.app.areas.storage.asking.is_none());
+        rig.storage_act(StorageAction::TakeSnapshot);
+        rig.storage_act(StorageAction::Confirm);
+        let sent = rig.app.agent.sent.lock().unwrap().clone();
+        let line: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+        let id = line["id"].as_u64().unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({"v":1,"id":id,"op":"snapshot","machine":"vm","name":"Checkpoint"})
+        );
+        let card = rig.storage().snapshots.unwrap();
+        assert!(!card.can_take);
+        assert_eq!(card.why_not.as_deref(), Some("Taking a snapshot…"));
+        rig.storage_act(StorageAction::TakeSnapshot);
+        assert!(rig.app.areas.storage.asking.is_none());
+        assert_eq!(sent, *rig.app.agent.sent.lock().unwrap());
+        assert!(work::hold_close(&mut rig.app));
+        packet(&mut rig.app, parse_agent_line(r#"{"v":1,"id":0,"ok":true}"#).unwrap());
+        assert_eq!(work::of(&rig.app, "vm"), Some(Kind::TakeSnapshot));
+        packet(&mut rig.app, AgentPacket::Reply(Arc::new(Response::error(id, "unknown variant snapshot"))));
+        assert_eq!(rig.toast(), ("unknown variant snapshot".into(), true));
+        assert!(!work::hold_close(&mut rig.app));
+        rig.storage_act(StorageAction::TakeSnapshot);
+        rig.storage_act(StorageAction::Confirm);
+        let sent: serde_json::Value =
+            serde_json::from_str(rig.app.agent.sent.lock().unwrap().last().unwrap()).unwrap();
+        let reply = serde_json::json!({"v":1, "id":sent["id"], "ok":true, "snapshot":{"id":0,"running":{"flushed":false}}});
+        packet(&mut rig.app, parse_agent_line(&reply.to_string()).unwrap());
+        assert_eq!(rig.toast(), ("Snapshot 'Checkpoint' taken".into(), false));
+        assert!(!work::hold_close(&mut rig.app));
+        rig.storage_act(StorageAction::TakeSnapshot);
+        rig.storage_act(StorageAction::Confirm);
+        rig.app.handle_message(AppMsg::Agent(AgentEvent::Disconnected { why: "EOF".into() }));
+        assert_eq!(work::of(&rig.app, "vm"), None);
+        assert!(!rig.storage().snapshots.unwrap().can_take);
+    }
+}
+
+#[test]
+fn live_snapshot_list_distinguishes_a_running_snapshot_and_warns_before_revert() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = machine_with_snapshot(tmp.path(), "Earlier");
+    let mut rig = Rig::new(tmp.path());
+    let title = |rig: &Rig| rig.storage().snapshots.unwrap().snapshots.unwrap()[0].subtitle.clone();
+    assert!(!title(&rig).contains("While running"));
+    let snap = &mut rig.app.areas.storage.snapshots.get_mut("vm").unwrap()[0];
+    snap.running = Some(snapshots::Running { flushed: false, held_ms: Some(123) });
+    snap.left_out
+        .push(snapshots::LeftOut { path: "outside.img".into(), why: snapshots::LeftOutWhy::OtherVolume });
+    let text = title(&rig);
+    assert!(text.contains("While running") && text.contains("not flushed"), "{text}");
+    rig.storage_act(StorageAction::AskGoBack(id.to_string()));
+    let Some((_, guesthouse_ui::areas::storage::StorageAsk::GoBack { body, .. })) =
+        rig.app.areas.storage.asking
+    else {
+        panic!()
+    };
+    assert!(
+        body.contains("power cut") && body.contains("outside.img") && body.contains("another volume"),
+        "{body}"
+    );
+}
+
+#[test]
+fn live_snapshot_notice_blocks_a_second_request_until_the_agent_finishes() {
+    use crate::agent::{AgentEvent, parse_agent_line};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "vm", "Work", "linux");
+    let mut rig = Rig::new(tmp.path());
+    rig.app.agent_connected = true;
+    let tell = |rig: &mut Rig, line| {
+        rig.app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(parse_agent_line(line).unwrap()))))
+    };
+    tell(&mut rig, r#"{"v":1,"event":"state","machine":"vm","state":"running","snapshotting":true}"#);
+    assert_eq!(rig.storage().snapshots.unwrap().why_not.as_deref(), Some("Taking a snapshot…"));
+    rig.storage_act(StorageAction::TakeSnapshot);
+    assert!(rig.app.areas.storage.asking.is_none());
+    tell(&mut rig, r#"{"v":1,"event":"state","machine":"vm","state":"running"}"#);
+    assert!(rig.storage().snapshots.unwrap().can_take);
 }

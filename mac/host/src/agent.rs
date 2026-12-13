@@ -178,6 +178,7 @@ struct Slot {
     host_restarts: Vec<Instant>,
     /// What happened to the graphics process in this run, for the app to say.
     graphics: GraphicsNews,
+    snapshotting: bool,
     /// The machine's screen sharing, when there is any.
     share: share::ShareSlot,
     /// The machine's install, when it has one.
@@ -194,6 +195,7 @@ impl Slot {
     /// The slot as the app is told it, with `status` as its state.
     fn told(&self, id: &str, status: &Status) -> MachineState {
         let mut state = MachineState::new(id, status);
+        state.snapshotting = self.snapshotting;
         state.graphics = self.graphics.is_news().then(|| self.graphics.clone());
         state
     }
@@ -894,6 +896,7 @@ impl Agent {
         slot.ticket += 1;
         slot.pid = None;
         slot.graphics = GraphicsNews::default();
+        slot.snapshotting = false;
         slot.again = None;
         self.set(id, slot, new);
         Ok(slot.run)
@@ -950,6 +953,12 @@ impl Agent {
         }
         let line = StateChange::line(slot.told(id, &new));
         slot.status = Some(new);
+        lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+    }
+
+    /// Storage changes leave the power state alone. Tell other windows to refresh their cards.
+    fn storage_changed(&self, id: &str, slot: &Slot) {
+        let line = StateChange::line(slot.told(id, &slot.status()));
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
     }
 

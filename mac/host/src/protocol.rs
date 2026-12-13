@@ -258,6 +258,9 @@ pub struct MachineState {
     /// What happened to the graphics process in this run, when anything did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphics: Option<GraphicsNews>,
+    /// A live snapshot is in progress. The machine retains its running or paused state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshotting: bool,
 }
 
 /// The graphics process of a run: started again in the place of one that ended, or lost.
@@ -296,6 +299,7 @@ impl MachineState {
             }),
             log: status.log().map(|path| path.display().to_string()),
             graphics: None,
+            snapshotting: false,
         }
     }
 }

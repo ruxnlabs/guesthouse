@@ -15,7 +15,7 @@
 //! Refused while the machine is installed, starting or shutting down. Unlike the other requests this
 //! one answers when it is done: the flush may take up to `FLUSH_TIMEOUT`, the hold well under a second.
 
-use super::{Agent, Slot, Status, lock};
+use super::{Agent, Status, lock};
 use crate::control;
 use crate::guest_channel;
 use crate::snapshots::{self, Hold, Taken};
@@ -31,13 +31,24 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 impl Agent {
     /// Takes a snapshot called `name` of machine `id`, held for a moment if it runs.
     pub(super) fn snapshot(&self, id: &str, name: &str) -> Result<Taken, String> {
-        let status = {
-            let slots = lock(&self.shared.slots);
-            let slot = slots.get(id);
-            if slot.is_some_and(|slot| slot.install.is_running()) {
-                return Err("the machine is being installed; take a snapshot once it is done".into());
+        let (status, run) = {
+            let mut slots = lock(&self.shared.slots);
+            if let Some(slot) = slots.get_mut(id) {
+                let status = slot.status();
+                if slot.install.is_running() {
+                    return Err("the machine is being installed; take a snapshot once it is done".into());
+                }
+                if slot.snapshotting {
+                    return Err("A snapshot is already in progress.".into());
+                }
+                if matches!(status, Status::Running | Status::Paused) {
+                    slot.snapshotting = true;
+                    self.storage_changed(id, slot);
+                }
+                (status, slot.run)
+            } else {
+                (Status::Stopped, 0)
             }
-            slot.map_or(Status::Stopped, Slot::status)
         };
         let machines = &self.shared.config.machines;
         let now = crate::auto_snapshot::unix_now();
@@ -58,6 +69,10 @@ impl Agent {
                 let taken = snapshots::take_running(machines, id, name, now, &mut hold);
                 let continued = hold.continued;
                 drop(hold);
+                if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|s| s.run == run) {
+                    slot.snapshotting = false;
+                    self.storage_changed(id, slot);
+                }
                 if continued {
                     self.sync_clock(Some(id));
                 }

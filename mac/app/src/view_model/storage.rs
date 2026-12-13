@@ -8,7 +8,7 @@ use guesthouse_ui::areas::storage::{
     AutoSnapshotVm, CopiesVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
 };
 
-use crate::actions::work;
+use crate::actions::{storage, work};
 use crate::app::{App, MachineEntry};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
@@ -58,6 +58,18 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
     });
 
     let snaps = st.snapshots.get(&m.id).map(|list| map_snapshots(list));
+    let blocked = working.or_else(|| storage::snapshot_blocked(app, entry));
+    let take_body = match entry.state.as_str() {
+        "running" | "paused" => {
+            let during =
+                if entry.is_running() { "pauses briefly, then keeps running" } else { "stays paused" };
+            format!(
+                "This saves the disks as they are now. {} {during}. After you go back, the machine boots as after a power cut. The snapshot does not keep running programs or unsaved changes.",
+                m.name
+            )
+        }
+        _ => "This saves the disks and firmware settings as they are now.".into(),
+    };
     area.snapshots = Some(SnapshotsVm {
         note: "APFS clone snapshots stored inside the machine folder.".into(),
         auto: Some(AutoSnapshotVm {
@@ -68,8 +80,14 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
         }),
         each_start: None,
         snapshots: snaps,
-        can_take: off,
-        why_not: why("Shut down the machine before taking or reverting snapshots."),
+        can_take: blocked.is_none(),
+        can_manage: off,
+        take_body,
+        why_not: blocked
+            .or_else(|| {
+                (!stopped).then_some("Shut down the machine before reverting or deleting a snapshot.")
+            })
+            .map(String::from),
     });
 
     area.copies = Some(CopiesVm {
@@ -89,10 +107,18 @@ fn map_snapshots(list: &[SnapshotShown]) -> Vec<SnapshotRowVm> {
                 .own_bytes
                 .map(|b| format!(" · {:.1} MB own", b as f64 / (1024.0 * 1024.0)))
                 .unwrap_or_default();
+            let mut subtitle = format!("ID {}{size}", s.id);
+            if let Some(running) = s.running {
+                subtitle.push_str(" · While running");
+                if !running.flushed {
+                    subtitle.push_str(" · Guest disks not flushed");
+                }
+            }
+            subtitle.push_str(&storage::excluded_disks(s));
             SnapshotRowVm {
                 tag: s.id.to_string(),
                 name: s.name.clone(),
-                subtitle: format!("ID {}{size}", s.id),
+                subtitle,
                 automatic: s.name.starts_with("Auto"),
             }
         })

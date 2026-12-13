@@ -299,7 +299,7 @@ fn snapshots_card(
                     format!("st-snap-back-{n}"),
                     "Go Back",
                     BtnKind::Secondary,
-                    snaps.can_take,
+                    snaps.can_manage,
                     StorageAction::AskGoBack(snap.tag.clone()),
                 );
                 let delete = button(
@@ -307,7 +307,7 @@ fn snapshots_card(
                     format!("st-snap-delete-{n}"),
                     "Delete",
                     BtnKind::Ghost,
-                    snaps.can_take,
+                    snaps.can_manage,
                     StorageAction::AskDeleteSnapshot(snap.tag.clone()),
                 );
                 // GTK marks Guesthouse's own with an icon; its subtitle says who took it.
@@ -316,7 +316,7 @@ fn snapshots_card(
         }
     }
     match asking {
-        Some(StorageAsk::TakeSnapshot { name }) => card.child(ask::take_snapshot(name, cx)),
+        Some(StorageAsk::TakeSnapshot { name }) => card.child(ask::take_snapshot(name, snaps, cx)),
         Some(StorageAsk::GoBack { title, body, .. }) => card.child(ask::yes_no(title, body, "Go Back", cx)),
         Some(StorageAsk::DeleteSnapshot { title, body, .. }) => {
             card.child(ask::yes_no(title, body, "Delete", cx))
@@ -386,14 +386,13 @@ pub(crate) fn strong(text: &str, cx: &PageCx) -> Div {
 }
 
 /// GTK's info texts for the Storage page's groups and the risky-change snapshot.
-const SNAPSHOTS_HELP: &str = "Snapshots live inside the disk file, which grows as the guest changes what they hold. \
-                              One keeps the disk and the firmware settings as they were.";
+const SNAPSHOTS_HELP: &str = "A snapshot keeps the disk and firmware settings at a point in time. Changes made afterwards can take up more space until you delete the snapshot.";
 const DRIVES_HELP: &str = "Disks of this PC, whole or some of their partitions. The guest can read and write what it \
                            has, and this PC can't use that while the machine runs. Partitions of one drive go to the \
                            guest as one disk with only those on it, in their places. Changes apply the next time the \
                            VM starts.";
-const DISKS_HELP: &str = "Additional virtual disks kept as qcow2 files. Up to 3 extra disks (including host drives) \
-                          can be attached. Snapshots and Throwaway apply to the main disk only.";
+const DISKS_HELP: &str =
+    "An extra disk gives the guest more storage. Check which disks a snapshot includes before going back.";
 const EACH_NOTE: &str = "As each start begins, Guesthouse takes a snapshot of its own and keeps the last few, \
                          the number you choose. The oldest goes as a new one comes, and yours stay. If a start \
                          fails, you can go back to the one before it. Each holds what the guest has changed \
