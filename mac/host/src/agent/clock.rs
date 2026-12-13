@@ -4,7 +4,7 @@
 //! a wake on their existing idle ticks, even without an AppKit run loop.
 
 use super::{Agent, Status, lock};
-use crate::guest_channel::{self, HELPER_VERSION};
+use crate::guest_channel::{self, HELPER_VERSION, WINDOWS_HELPER_VERSION};
 use crate::store;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,8 +141,9 @@ impl Agent {
             _ => return,
         }
         let version = reply["version"].as_u64().unwrap_or(1);
+        let needed = if reply["guest"] == "windows" { WINDOWS_HELPER_VERSION } else { HELPER_VERSION };
         eprintln!(
-            "guesthouse-agent: {id}: guest helper {version} cannot set the clock after the Mac sleeps. Update to helper {HELPER_VERSION} or later."
+            "guesthouse-agent: {id}: guest helper {version} cannot set the clock after the Mac sleeps. Update to helper {needed} or later."
         );
     }
 }
@@ -363,11 +364,11 @@ mod tests {
     }
 
     #[test]
-    fn both_helpers_say_the_version_that_sets_the_clock() {
+    fn both_helpers_report_their_current_version_with_clock_support() {
         let line = format!("\nHELPER_VERSION = {HELPER_VERSION}\n");
         assert!(LINUX_AGENT_SCRIPT.contains(&line));
         assert!(LINUX_AGENT_SCRIPT.contains(r#""version": HELPER_VERSION,"#));
-        assert!(WIN_AGENT_SCRIPT.contains(&format!("\n$helperVersion = {HELPER_VERSION}\n")));
+        assert!(WIN_AGENT_SCRIPT.contains(&format!("\n$helperVersion = {WINDOWS_HELPER_VERSION}\n")));
         assert_eq!(WIN_AGENT_SCRIPT.matches("version = $helperVersion").count(), 2);
     }
 

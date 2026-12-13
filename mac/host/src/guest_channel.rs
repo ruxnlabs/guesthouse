@@ -3,7 +3,7 @@
 //!
 //! No TCP or UDP ports are opened for guest management: QEMU exposes the virtio-serial port as an
 //! owner-only Unix domain socket inside the machine's run folder. Each request is one JSON object
-//! line and returns one JSON object line.
+//! line and returns one JSON object line. A helper can advertise a multi-request file transfer.
 
 pub mod scripts;
 
@@ -20,10 +20,10 @@ const TOTAL_LOG_CAP: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-/// What the guest helper (`scripts`) understands, as its `hello` says: 2 sets the clock after the
-/// Mac sleeps (`CLOCK_HELPER`), 3 writes the guest's disks out before a snapshot of the running
-/// machine (`sync`). Raise it with each change to what the helpers answer.
-pub const HELPER_VERSION: u64 = 3;
+/// Linux helper 4 advertises persistent file drops.
+pub const HELPER_VERSION: u64 = 4;
+/// Windows helper 3 flushes the guest's disks before a running snapshot (`sync`).
+pub const WINDOWS_HELPER_VERSION: u64 = 3;
 /// The first helper version that sets the clock.
 pub const CLOCK_HELPER: u64 = 2;
 /// The version the machine's helper last said, beside `driver-version.txt`.
@@ -34,7 +34,7 @@ const HELPER_FILE: &str = "helper-version.txt";
 pub struct HelloReply {
     pub guest: String,
     pub driver_version: Option<String>,
-    /// The helper's own version; helpers before `HELPER_VERSION` 2 said 1.
+    /// The helper's own version; helpers before version 2 said 1.
     pub helper_version: Option<u64>,
 }
 
