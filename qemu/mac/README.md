@@ -24,6 +24,12 @@ The first four are here because the Windows guest has only ever been run on a QE
 
 None of this goes to QEMU. `pvg-fwd`, `0007`, `0008`, `0011`, `0012`, `0013`, `0014` and `0015` have no Signed-off-by for that reason.
 
+## Disk flushes on macOS
+
+Patch `0022` adds `file.full-fsync=on` to `-drive format=raw,...`. A flush for that file asks the drive to empty its write cache with `F_FULLFSYNC`. A failed or unsupported full flush reports an I/O error. The raw format also handles force-unit-access writes in this mode, so the file sees the completed write before deciding whether it needs a flush.
+
+The Mac host leaves the option out for the default `fsync` mode. It uses QEMU's existing `cache.no-flush=on` for `none`, which risks data loss. See the [Mac host settings](../../mac/README.md).
+
 ## Building it
 
 ```sh

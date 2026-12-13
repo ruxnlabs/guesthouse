@@ -14,6 +14,7 @@ fn launch() -> Launch {
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
+        disk_flush: DiskFlush::default(),
         firmware_code: "/m/win/code.fd".into(),
         firmware_vars: "/m/win/vars.fd".into(),
         stick: None,

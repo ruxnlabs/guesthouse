@@ -175,6 +175,37 @@ pub struct ExtraDiskLaunch {
     pub read_only: bool,
 }
 
+/// What a guest flush asks of the Mac for each writable disk image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskFlush {
+    /// Ask the drive to empty its write cache too (QEMU patch 0022).
+    Full,
+    /// QEMU's usual host sync. Keep existing machines on the same path.
+    #[default]
+    Fsync,
+    /// Ignore guest flushes. A crash can corrupt the image.
+    None,
+}
+
+impl DiskFlush {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Fsync => "fsync",
+            Self::None => "none",
+        }
+    }
+
+    fn drive_option(self) -> &'static str {
+        match self {
+            Self::Full => ",file.full-fsync=on",
+            Self::Fsync => "",
+            Self::None => ",cache.no-flush=on",
+        }
+    }
+}
+
 /// Everything the command line is made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -207,6 +238,7 @@ pub struct Launch {
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
+    pub disk_flush: DiskFlush,
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
     pub stick: Option<PathBuf>,
@@ -399,7 +431,8 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
     add(&["-audiodev", &format!("{backend},id={id}")]);
     add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
-    add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap", value(&launch.disk))]);
+    let flush = launch.disk_flush.drive_option();
+    add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap{flush}", value(&launch.disk))]);
     add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
     // No ramfb: the firmware and the guest draw into Kosmodrom's device's own framebuffer.
     // The installer boots first, as run.sh's WIN_ISO does; the answers are a second disc.
@@ -429,7 +462,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
     }
     if let Some(stick) = &launch.stick {
-        add(&["-drive", &format!("if=none,id=stick,format=raw,file={}", value(stick))]);
+        add(&["-drive", &format!("if=none,id=stick,format=raw,file={}{flush}", value(stick))]);
         add(&["-device", "usb-storage,drive=stick,removable=on"]);
     }
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.input_socket))]);
@@ -468,6 +501,8 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         let mut drive = format!("if=none,id={drive_id},format=raw,file={},discard=unmap", value(&disk.path));
         if disk.read_only {
             drive += ",readonly=on";
+        } else {
+            drive += flush;
         }
         add(&["-drive", &drive]);
         add(&["-device", &format!("nvme,drive={drive_id},serial={drive_id}")]);

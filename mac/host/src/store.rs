@@ -65,6 +65,8 @@ struct Settings {
     memory_mb: u64,
     disk: String,
     #[serde(default)]
+    disk_flush: crate::launch::DiskFlush,
+    #[serde(default)]
     frames: Option<String>,
     #[serde(default)]
     qmp: Option<String>,
@@ -157,6 +159,7 @@ pub struct Machine {
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: String,
+    pub disk_flush: crate::launch::DiskFlush,
     /// The bootstrap name the machine's screen is published under, if it has one.
     pub frames: Option<String>,
     /// The QMP socket that takes the machine's input, if it has one.
@@ -303,6 +306,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         cores: settings.cores,
         memory_mb: settings.memory_mb,
         disk: resolve(folder, &settings.disk).display().to_string(),
+        disk_flush: settings.disk_flush,
         frames,
         qmp,
         clipboard: launch
@@ -524,6 +528,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         cores: settings.cores,
         memory_mb: settings.memory_mb,
         disk: resolve(folder, &settings.disk),
+        disk_flush: settings.disk_flush,
         firmware_code: resolve(folder, code),
         firmware_vars: resolve(folder, vars),
         stick: settings.stick.as_deref().map(|path| resolve(folder, path)),

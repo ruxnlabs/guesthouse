@@ -260,6 +260,7 @@ mod tests {
             cores: 4,
             memory_mb: 8192,
             disk: ext_disk.display().to_string(),
+            disk_flush: Default::default(),
             frames: None,
             qmp: None,
             clipboard: None,
