@@ -152,7 +152,7 @@ pub fn run(
     report: Report,
 ) -> Result<(), String> {
     let pipe = create_restricted_pipe(pipe_name)?;
-    let device = Device::on_largest_card().map_err(|e| format!("d3d11: {e}"))?;
+    let device = Device::on_preferred_card(connection.card.as_deref()).map_err(|e| format!("d3d11: {e}"))?;
     report(&format!("mcp-pipe on {} ({pipe_name}, linux={linux})", device.adapter));
 
     let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
@@ -199,7 +199,7 @@ pub fn snapshot_once(
         report("preview snapshot skipped: live viewer window is already open");
         return Ok(());
     }
-    let device = Device::on_largest_card().map_err(|e| format!("d3d11: {e}"))?;
+    let device = Device::on_preferred_card(connection.card.as_deref()).map_err(|e| format!("d3d11: {e}"))?;
     report(&format!("snapshot on {}", device.adapter));
     let mut state = PumpState {
         vm,

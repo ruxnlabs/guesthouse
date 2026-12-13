@@ -35,7 +35,8 @@ fn main() -> std::process::ExitCode {
         handoff.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let snapshot_only = has_arg("--snapshot");
     let linux = has_arg("--linux");
-    let mcp_pipe = mcp_pipe_arg();
+    let mcp_pipe = arg_value("--mcp-pipe");
+    let card = arg_value("--card");
     let log_name = if mcp_pipe.is_some() {
         format!("viewer-{safe}-mcp.log")
     } else if snapshot_only {
@@ -78,7 +79,7 @@ fn main() -> std::process::ExitCode {
             None
         }
     };
-    let connection = viewer::Connection { screen, helper, later };
+    let connection = viewer::Connection { screen, helper, later, card };
     let ran = if let Some(pipe) = mcp_pipe {
         mcp_pipe::run(handoff.vm, connection, &pipe, linux, &mut report)
     } else if snapshot_only {
@@ -101,10 +102,10 @@ fn has_arg(flag: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn mcp_pipe_arg() -> Option<String> {
+fn arg_value(flag: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--mcp-pipe" {
+        if arg == flag {
             return args.next();
         }
     }
