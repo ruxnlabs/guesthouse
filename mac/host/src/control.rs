@@ -7,6 +7,35 @@ use serde_json::{Value, json};
 use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
+
+/// A stop drains outstanding disk I/O. Only its reply needs longer than the handshake.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) enum Stop {
+    Held,
+    /// The command reached the socket but we could not establish whether QEMU stopped.
+    Unconfirmed(io::Error),
+}
+
+/// Never retry a lost stop reply blindly. A subsequent status request runs after QEMU
+/// finishes draining its disks, even if the original client has already disconnected.
+pub(crate) fn stop(socket: &Path) -> io::Result<Stop> {
+    let mut session = Session::open(socket)?;
+    session.stream.set_read_timeout(Some(STOP_TIMEOUT))?;
+    session.stream.write_all(b"{\"execute\":\"stop\"}\r\n")?;
+    match response(&mut session.reader) {
+        Ok(line) => parse_answer(&line).map(|_| Stop::Held),
+        Err(error) => {
+            drop(session);
+            match call(socket, "query-status", None).ok().and_then(|v| v["running"].as_bool()) {
+                Some(false) => Ok(Stop::Held),
+                Some(true) => Err(error),
+                None => Ok(Stop::Unconfirmed(error)),
+            }
+        }
+    }
+}
 
 /// Connects, does the handshake, and runs `command` (a QMP command name such as
 /// `system_powerdown`) if there is one. With `None` it only proves the socket answers.
@@ -112,15 +141,24 @@ fn exchange(socket: &Path, request: Option<Value>) -> io::Result<Option<Value>> 
 
 /// Reads until QEMU's `return` or `error`, skipping the events it sends meanwhile.
 fn answer(reader: &mut impl io::BufRead) -> io::Result<Value> {
+    parse_answer(&response(reader)?)
+}
+
+fn response(reader: &mut impl io::BufRead) -> io::Result<String> {
     loop {
         let line = read_line(reader)?;
-        if line.contains("\"return\"") {
-            let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            return Ok(value.get("return").cloned().unwrap_or(Value::Null));
+        if line.contains("\"return\"") || line.contains("\"error\"") {
+            return Ok(line);
         }
-        if line.contains("\"error\"") {
-            return Err(refused(line.trim()));
-        }
+    }
+}
+
+fn parse_answer(line: &str) -> io::Result<Value> {
+    if line.contains("\"return\"") {
+        let value: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+        Ok(value.get("return").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(refused(line.trim()))
     }
 }
 

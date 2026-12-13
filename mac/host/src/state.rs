@@ -21,6 +21,9 @@ pub enum Status {
     /// QEMU is started but has not opened its control socket yet.
     Starting,
     Running,
+    /// QEMU holds the guest (QMP `stop`): its processors stand, its memory and devices stay, its
+    /// disk writes are flushed. Only this host has it; see `PAUSED`.
+    Paused,
     /// The guest was asked to power off, or QEMU is being forced off. `stalled` is set when it
     /// has not gone in time; only then does the card offer Force Off.
     ShuttingDown {
@@ -35,31 +38,41 @@ pub enum Status {
     },
 }
 
+/// The wire name of a paused machine, and the word it is shown with. It is not one of the shared
+/// states (`guesthouse_state_core`): no other host pauses, and the Linux and Windows apps match
+/// those states exhaustively. The Mac app reads a state as a string, and one that does not know
+/// this name shows the machine as Off.
+pub const PAUSED: (&str, &str) = ("paused", "Paused");
+
 impl Status {
-    /// The shared state this is. The wire name and the word shown come from the shared crate, so
-    /// every host says them alike; the reason of a failure stays here, beside the state.
-    pub fn shared(&self) -> State {
-        match self {
+    /// The shared state this is, if it is one. The wire name and the word shown come from the
+    /// shared crate, so every host says them alike; the reason of a failure stays here, beside
+    /// the state. A paused machine is this host's own (`PAUSED`).
+    pub fn shared(&self) -> Option<State> {
+        Some(match self {
             Status::Stopped => State::Off,
             Status::Starting => State::Starting,
             Status::Running => State::Running,
+            Status::Paused => return None,
             Status::ShuttingDown { stalled: false } => State::Stopping,
             Status::ShuttingDown { stalled: true } => State::StoppingStalled,
             Status::Failed { .. } => State::Failed,
-        }
+        })
     }
 
-    /// The name a state goes by in messages: the shared wire name (`off`, `stopping_stalled`...).
+    /// The name a state goes by in messages: the shared wire name (`off`, `stopping_stalled`...),
+    /// or `paused`.
     pub fn name(&self) -> String {
-        match serde_json::to_value(self.shared()) {
-            Ok(serde_json::Value::String(name)) => name,
-            _ => String::new(),
+        match self.shared().map(serde_json::to_value) {
+            Some(Ok(serde_json::Value::String(name))) => name,
+            Some(_) => String::new(),
+            None => PAUSED.0.into(),
         }
     }
 
-    /// The word a state is shown with (Off, Still stopping...), the shared one.
+    /// The word a state is shown with (Off, Still stopping, Paused...).
     pub fn title(&self) -> &'static str {
-        self.shared().name()
+        self.shared().map_or(PAUSED.1, State::name)
     }
 
     pub fn reason(&self) -> Option<&str> {
@@ -91,16 +104,20 @@ impl Status {
 
     /// Whether a QEMU process is, or may be, there.
     pub fn is_alive(&self) -> bool {
-        matches!(self, Status::Starting | Status::Running | Status::ShuttingDown { .. })
+        matches!(self, Status::Starting | Status::Running | Status::Paused | Status::ShuttingDown { .. })
     }
 }
 
-/// Something that happened to a machine. The first three come from the user.
+/// Something that happened to a machine. The first five come from the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Start,
     ShutDown,
     ForceOff,
+    /// Hold a running machine (QMP `stop`). A paused one stays paused.
+    Pause,
+    /// Let a paused machine go on (QMP `cont`). A running one stays running.
+    Continue,
     /// QEMU could not be started at all.
     StartRefused {
         reason: String,
@@ -177,13 +194,27 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             _ => Err(refuse(format!("the machine is {}", words(status)))),
         },
         Event::ShutDown => match status {
-            Running => Ok(ShuttingDown { stalled: false }),
+            // Continued first, so the guest can hear the power button (`agent::pause`).
+            Running | Paused => Ok(ShuttingDown { stalled: false }),
             Starting => Err(refuse("the machine is still starting; use Force Off".into())),
             ShuttingDown { .. } => Err(refuse("the machine is already shutting down".into())),
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
         },
         Event::ForceOff => match status {
-            Starting | Running | ShuttingDown { .. } => Ok(ShuttingDown { stalled: false }),
+            // QMP `quit` ends a held QEMU as well; it is not continued first.
+            Starting | Running | Paused | ShuttingDown { .. } => Ok(ShuttingDown { stalled: false }),
+            Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
+        },
+        Event::Pause => match status {
+            Running | Paused => Ok(Paused),
+            Starting => Err(refuse("the machine is still starting".into())),
+            ShuttingDown { .. } => Err(refuse("the machine is shutting down".into())),
+            Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
+        },
+        Event::Continue => match status {
+            Paused | Running => Ok(Running),
+            Starting => Err(refuse("the machine is still starting".into())),
+            ShuttingDown { .. } => Err(refuse("the machine is shutting down".into())),
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
         },
         Event::StartRefused { reason } => match status {
@@ -210,8 +241,10 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             Starting => {
                 Ok(Failed { reason: ending.start_reason(), stage: Stage::Start, log: ending.log.clone() })
             }
-            Running if ending.clean => Ok(Stopped),
-            Running => Ok(Failed { reason: ending.run_reason(), stage: Stage::Run, log: ending.log.clone() }),
+            Running | Paused if ending.clean => Ok(Stopped),
+            Running | Paused => {
+                Ok(Failed { reason: ending.run_reason(), stage: Stage::Run, log: ending.log.clone() })
+            }
             // Whatever the status, it went because it was asked to.
             ShuttingDown { .. } => Ok(Stopped),
             Stopped | Failed { .. } => unchanged(),
@@ -239,6 +272,7 @@ fn words(status: &Status) -> &'static str {
         Status::Stopped => "stopped",
         Status::Starting => "already starting",
         Status::Running => "already running",
+        Status::Paused => "paused; continue it, shut it down or force it off",
         Status::ShuttingDown { .. } => "shutting down",
         Status::Failed { .. } => "failed",
     }
@@ -377,6 +411,58 @@ mod tests {
         assert_eq!(next(&failed("x"), &exited(true, "")), Ok(failed("x")));
         let late = Event::StartRefused { reason: "r".into() };
         assert_eq!(next(&Running, &late), Ok(Running));
+    }
+
+    #[test]
+    fn pause_holds_a_running_machine_and_continue_lets_it_go_on() {
+        assert_eq!(next(&Running, &Event::Pause), Ok(Paused));
+        assert_eq!(next(&Paused, &Event::Continue), Ok(Running));
+    }
+
+    #[test]
+    fn a_second_pause_and_a_continue_of_a_running_machine_change_nothing() {
+        assert_eq!(next(&Paused, &Event::Pause), Ok(Paused));
+        assert_eq!(next(&Running, &Event::Continue), Ok(Running));
+    }
+
+    #[test]
+    fn pause_and_continue_need_a_machine_that_is_up() {
+        for event in [Event::Pause, Event::Continue] {
+            for status in [Stopped, Starting, failed("x"), ShuttingDown { stalled: false }] {
+                assert!(next(&status, &event).is_err(), "{event:?} {status:?}");
+            }
+        }
+        assert_eq!(next(&Starting, &Event::Pause).unwrap_err().0, "the machine is still starting");
+        assert_eq!(next(&Stopped, &Event::Continue).unwrap_err().0, "the machine is not running");
+    }
+
+    #[test]
+    fn a_paused_machine_shuts_down_and_is_forced_off_but_is_not_started() {
+        assert_eq!(next(&Paused, &Event::ShutDown), Ok(ShuttingDown { stalled: false }));
+        assert_eq!(next(&Paused, &Event::ForceOff), Ok(ShuttingDown { stalled: false }));
+        let refused = next(&Paused, &Event::Start).unwrap_err();
+        assert!(refused.0.starts_with("the machine is paused; continue it"), "{refused}");
+    }
+
+    #[test]
+    fn qemu_ending_while_paused_ends_the_machine_as_if_it_ran() {
+        assert_eq!(next(&Paused, &exited(true, "")), Ok(Stopped));
+        assert_eq!(next(&Paused, &exited(false, "signal 9")), Ok(failed("signal 9")));
+        // What the machinery reports late leaves a paused machine paused.
+        for late in [Event::Ready, Event::StartTimedOut, Event::ShutdownStalled] {
+            assert_eq!(next(&Paused, &late), Ok(Paused));
+        }
+    }
+
+    #[test]
+    fn a_paused_machine_is_alive_and_has_its_own_name() {
+        assert!(Paused.is_alive());
+        assert_eq!(Paused.name(), "paused");
+        assert_eq!(Paused.title(), "Paused");
+        assert_eq!(Paused.shared(), None);
+        assert_eq!(Running.shared(), Some(State::Running));
+        // Not a shared state: an app reading the shared states would not know it.
+        assert!(serde_json::from_str::<State>(r#""paused""#).is_err());
     }
 
     #[test]

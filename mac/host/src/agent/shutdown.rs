@@ -1,23 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Shutdown, restart and reset.
-use super::{Agent, Event, Slot, StartAgain, StartAsk, Status, control, lock, state, thread};
-impl Agent {
-    pub(super) fn shut_down(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ShutDown, None)?;
-        let agent = self.clone();
-        let id = id.to_string();
-        thread::spawn(move || agent.power_off(&id, ticket));
-        Ok(())
-    }
+//! Shutdown, restart and reset, including a machine held at pause.
 
-    /// A shut down as `shut_down`, after which the machine is started again with `again`: the
-    /// guest is asked, as with the power button, and goes through its own shutdown. A guest that
-    /// does not go stalls as a shutdown does; a force off then ends it for good.
-    pub(super) fn restart(&self, id: &str, again: StartAgain) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ShutDown, Some(again))?;
+use super::{Agent, Event, Slot, StartAgain, StartAsk, Status, control, lock, state, thread};
+
+impl Agent {
+    pub(super) fn shut_down(&self, id: &str, again: Option<StartAgain>) -> Result<(), String> {
+        let (ticket, needs_cont) = self.ask(id, Event::ShutDown, again)?;
         let agent = self.clone();
         let id = id.to_string();
-        thread::spawn(move || agent.power_off(&id, ticket));
+        thread::spawn(move || {
+            if agent.prepare_shutdown(&id, ticket, needs_cont) {
+                agent.power_off(&id, ticket);
+            }
+        });
         Ok(())
     }
 

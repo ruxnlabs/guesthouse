@@ -32,6 +32,7 @@ mod guard;
 mod install;
 use install::{Sizes, Tools};
 mod pairing;
+mod pause;
 mod share;
 mod shared_folder;
 mod shutdown;
@@ -165,6 +166,8 @@ struct Slot {
     old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
+    /// Continue was requested, but QEMU has not yet acknowledged it.
+    resume_pending: bool,
     pid: Option<Pid>,
     /// The machine's graphics process.
     host: Option<Pid>,
@@ -199,6 +202,8 @@ struct Shared {
     config: Config,
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
+    /// Held while QMP `stop` or `cont` is sent, so they reach QEMU in the order asked (`pause`).
+    run_state: Mutex<()>,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
     subscribers: Mutex<Vec<(u64, Sender<String>)>>,
@@ -233,6 +238,7 @@ impl Agent {
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
+                run_state: Mutex::new(()),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
@@ -285,7 +291,7 @@ impl Agent {
                 pairing.then(|| pairing_seconds.unwrap_or(crate::remote::PAIRING_SECONDS)),
                 requested(signed, rmhost.as_deref()),
             ),
-            Op::Shutdown { machine } => self.shut_down(&machine),
+            Op::Shutdown { machine } => self.shut_down(&machine, None),
             Op::SyncClock { machine } => {
                 self.sync_clock(Some(&machine));
                 Ok(())
@@ -300,9 +306,11 @@ impl Agent {
                     refresh_hz,
                     share_program: requested(signed, share_program),
                 };
-                self.restart(&machine, again)
+                self.shut_down(&machine, Some(again))
             }
             Op::Reset { machine } => self.reset(&machine),
+            Op::Pause { machine } => self.pause(&machine),
+            Op::Continue { machine } => self.resume(&machine),
             Op::Install {
                 name,
                 guest,
@@ -507,7 +515,7 @@ impl Agent {
     }
 
     fn force_off(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ForceOff, None)?;
+        let (ticket, _) = self.ask(id, Event::ForceOff, None)?;
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || agent.quit(&id, ticket));
@@ -821,11 +829,12 @@ impl Agent {
             }
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
             let found = ending::Found::now(&entry.path());
+            let status = pause::found(&id, &entry.path().join("qmp.sock"));
             let run = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
                 slot.run += 1;
-                slot.status = Some(Status::Running);
+                slot.status = Some(status);
                 slot.pid = Some(pid.clone());
                 slot.run
             };
@@ -870,6 +879,7 @@ impl Agent {
         let slot = slots.entry(id.to_string()).or_default();
         let new = state::next(&slot.status(), &event)?;
         slot.run += 1;
+        slot.resume_pending = false;
         slot.ticket += 1;
         slot.pid = None;
         slot.graphics = GraphicsNews::default();
@@ -881,14 +891,15 @@ impl Agent {
     /// A shutdown or force off the user asked for: applies it and returns its ticket. `again` is
     /// what to start the machine with once it stopped (a restart); any other ask lets go of one
     /// asked for before.
-    fn ask(&self, id: &str, event: Event, again: Option<StartAgain>) -> Result<u64, String> {
+    fn ask(&self, id: &str, event: Event, again: Option<StartAgain>) -> Result<(u64, bool), String> {
         let mut slots = lock(&self.shared.slots);
         let slot = slots.entry(id.to_string()).or_default();
-        let new = state::next(&slot.status(), &event).map_err(|refused| refused.0)?;
+        let before = slot.status();
+        let new = state::next(&before, &event).map_err(|refused| refused.0)?;
         slot.ticket += 1;
         slot.again = again;
         self.set(id, slot, new);
-        Ok(slot.ticket)
+        Ok((slot.ticket, before == Status::Paused || slot.resume_pending))
     }
 
     /// Applies something that happened, for the run it belongs to (or any run with `None`). A
