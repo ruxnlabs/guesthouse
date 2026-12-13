@@ -134,12 +134,13 @@ pub struct App {
     pub pending_decline: Option<String>,
     pub pending_import: Option<PathBuf>,
     last_telemetry_at: Instant,
+    window_visible: bool,
     last_thumb_at: Instant,
     thumbnail_frames: thumbnails::Frames,
 }
 
 impl App {
-    /// Initializes app state, spawns background ticker, and triggers initial load.
+    /// Initializes app state and triggers initial load.
     pub fn new(
         opts: &LaunchOptions,
         support_dir: PathBuf,
@@ -224,6 +225,7 @@ impl App {
             pending_decline: opts.decline_machine.clone(),
             pending_import: opts.import_path.clone(),
             last_telemetry_at: Instant::now() - Duration::from_secs(10),
+            window_visible: false,
             last_thumb_at: Instant::now() - Duration::from_secs(10),
             thumbnail_frames: Default::default(),
         };
@@ -592,6 +594,21 @@ impl App {
                 "stop" => self.shutdown_machine(&id),
                 _ => self.shell.activate_app(),
             },
+            AppMsg::WindowVisible(visible) => {
+                if self.print_states {
+                    eprintln!(
+                        "preview visible={visible} {}",
+                        if visible { "refresh" } else { "skip=occluded" }
+                    );
+                }
+                if visible && !self.window_visible {
+                    self.refresh_visible(true);
+                } else if !visible && self.window_visible {
+                    self.thumbnail_frames.hidden();
+                }
+                self.window_visible = visible;
+                dirty = false;
+            }
             AppMsg::Tick => dirty = self.on_tick(),
             AppMsg::Telemetry(snap) => {
                 self.telemetry = Some(snap);
@@ -885,19 +902,33 @@ impl App {
         self.gpu_info = self.shell.metal_gpu_info();
     }
 
-    fn on_tick(&mut self) -> bool {
-        self.check_driver_releases(false);
-        let mut changed = self.screen.reap();
-        let visible = self.shell.window_visible();
-        if visible && self.last_telemetry_at.elapsed() >= Duration::from_secs(2) {
+    fn refresh_visible(&mut self, just_shown: bool) {
+        if just_shown || self.last_telemetry_at.elapsed() >= Duration::from_secs(2) {
             self.last_telemetry_at = Instant::now();
             self.refresh_telemetry_now();
         }
-        if visible && self.last_thumb_at.elapsed() >= Duration::from_secs(3) {
-            self.last_thumb_at = Instant::now();
+        if just_shown || self.last_thumb_at.elapsed() >= Duration::from_secs(3) {
             let running: Vec<String> =
                 self.machines.iter().filter(|m| m.is_running()).map(|m| m.machine.id.clone()).collect();
-            self.thumbnail_frames.fetch_async(running, self.support_dir.clone(), self.tx.clone());
+            // The window can open before the agent's initial list arrives.
+            if !running.is_empty() {
+                self.last_thumb_at = Instant::now();
+            }
+            self.thumbnail_frames.fetch_async(
+                running,
+                self.support_dir.clone(),
+                self.tx.clone(),
+                just_shown,
+                self.print_states,
+            );
+        }
+    }
+
+    fn on_tick(&mut self) -> bool {
+        self.check_driver_releases(false);
+        let mut changed = self.screen.reap();
+        if self.window_visible {
+            self.refresh_visible(false);
         }
         if self.machines.iter().any(|m| {
             m.state == "starting" && m.starting_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
@@ -925,26 +956,27 @@ impl App {
         crate::view_model::build(self)
     }
 
+    // Keep the one-second cadence for work with a visible deadline. A hidden,
+    // idle app needs only its next driver check or an incoming message.
+    pub(crate) fn next_tick(&self, last: Instant) -> Option<Instant> {
+        if self.window_visible
+            || self.screen.has_children()
+            || self.toast.is_some()
+            || self.machines.iter().any(|m| m.state == "starting")
+        {
+            Some(last + Duration::from_secs(1))
+        } else {
+            self.next_driver_check()
+        }
+    }
+
     /// Runs the app loop until `QuitAfterFired` or channel closes, pushing updated `AppModel`s to GPUI.
     pub fn run_event_loop(
         mut self,
         rx: Receiver<AppMsg>,
-        updates: Sender<AppModel>,
+        updates: flume::Sender<AppModel>,
         quit_after_secs: Option<f64>,
     ) {
-        let tick_tx = self.tx.clone();
-        thread::Builder::new()
-            .name("app-ticker".into())
-            .spawn(move || {
-                loop {
-                    thread::sleep(Duration::from_secs(1));
-                    if tick_tx.send(AppMsg::Tick).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-
         if let Some(secs) = quit_after_secs {
             let qa_tx = self.tx.clone();
             thread::Builder::new()
@@ -957,7 +989,11 @@ impl App {
         }
 
         let _ = updates.send(self.build_model());
-        while let Ok(first) = rx.recv() {
+        let mut last_tick = Instant::now();
+        while let Some(first) = wait_for_message(&rx, self.next_tick(last_tick)) {
+            if matches!(first, AppMsg::Tick) {
+                last_tick = Instant::now();
+            }
             let (mut keep, mut dirty) = self.handle_message(first);
             if keep {
                 while let Ok(next) = rx.try_recv() {
@@ -984,5 +1020,17 @@ impl App {
             }
         }
         self.agent.shutdown();
+    }
+}
+
+/// Only a deadline expiry injects a tick. With no deadline, sleep until a sender wakes us.
+pub(crate) fn wait_for_message(rx: &Receiver<AppMsg>, deadline: Option<Instant>) -> Option<AppMsg> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let Some(deadline) = deadline else { return rx.recv().ok() };
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(msg) => Some(msg),
+        Err(RecvTimeoutError::Timeout) => Some(AppMsg::Tick),
+        Err(RecvTimeoutError::Disconnected) => None,
     }
 }

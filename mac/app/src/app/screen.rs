@@ -67,6 +67,10 @@ impl Viewer {
 }
 
 impl ScreenManager {
+    pub(super) fn has_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+
     /// Returns true if a previously launched viewer child for `machine_id` is still alive.
     pub fn is_open(&mut self, machine_id: &str) -> bool {
         let Some(viewer) = self.children.get_mut(machine_id) else { return false };

@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -91,12 +91,15 @@ pub fn parse_agent_line(line: &str) -> Result<AgentPacket, String> {
 }
 
 static NEXT_XPC_TOKEN: AtomicU64 = AtomicU64::new(1);
-static XPC_ROUTES: LazyLock<Mutex<HashMap<u64, Sender<AppMsg>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct XpcRoute {
+    messages: Sender<AppMsg>,
+    closed: flume::Sender<String>,
+}
+static XPC_ROUTES: LazyLock<Mutex<HashMap<u64, XpcRoute>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 extern "C" fn xpc_on_line(ctx: *mut std::os::raw::c_void, line: *const std::os::raw::c_char) {
     let token = ctx as usize as u64;
-    let tx = XPC_ROUTES.lock().ok().and_then(|m| m.get(&token).cloned());
+    let tx = XPC_ROUTES.lock().ok().and_then(|m| m.get(&token).map(|r| r.messages.clone()));
     let Some(tx) = tx else { return };
     if line.is_null() {
         return;
@@ -109,10 +112,8 @@ extern "C" fn xpc_on_line(ctx: *mut std::os::raw::c_void, line: *const std::os::
 
 extern "C" fn xpc_on_close(ctx: *mut std::os::raw::c_void) {
     let token = ctx as usize as u64;
-    let tx = XPC_ROUTES.lock().ok().and_then(|mut m| m.remove(&token));
-    if let Some(tx) = tx {
-        let _ =
-            tx.send(AppMsg::Agent(AgentEvent::Disconnected { why: "agent XPC connection closed".into() }));
+    if let Some(route) = XPC_ROUTES.lock().ok().and_then(|mut m| m.remove(&token)) {
+        let _ = route.closed.send("agent XPC connection closed".into());
     }
 }
 
@@ -126,7 +127,7 @@ enum OutboundCmd {
 pub struct AgentClient {
     transport: AgentTransport,
     next_id: AtomicU64,
-    cmd_tx: Sender<OutboundCmd>,
+    cmd_tx: flume::Sender<OutboundCmd>,
     app_identity: Option<Identity>,
     /// Every request line sent, for a test to read.
     #[cfg(test)]
@@ -148,7 +149,7 @@ impl AgentClient {
             agent_build::identity_of(Path::new(&bundle.exe_path), &bundle.version, &bundle.build);
         let fake_agent =
             opts.fake_agent.clone().or_else(|| std::env::var_os("GUESTHOUSE_AGENT_BIN").map(PathBuf::from));
-        let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCmd>();
+        let (cmd_tx, cmd_rx) = flume::unbounded::<OutboundCmd>();
 
         thread::Builder::new()
             .name("agent-client".into())
@@ -219,7 +220,7 @@ fn run_worker(
     fake_agent: Option<PathBuf>,
     shell: Arc<dyn Shell>,
     msg_tx: Sender<AppMsg>,
-    cmd_rx: mpsc::Receiver<OutboundCmd>,
+    cmd_rx: flume::Receiver<OutboundCmd>,
 ) {
     let mut backoff = Duration::from_millis(250);
     // Keep unsent requests in order across failed connections. Never replay a command
@@ -228,10 +229,10 @@ fn run_worker(
     loop {
         loop {
             match cmd_rx.try_recv() {
-                Ok(OutboundCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return,
+                Ok(OutboundCmd::Shutdown) | Err(flume::TryRecvError::Disconnected) => return,
                 Ok(OutboundCmd::Send(line)) => early.push_back(line),
                 Ok(OutboundCmd::Reconnect) => {}
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(flume::TryRecvError::Empty) => break,
             }
         }
         let result = match transport {
@@ -250,8 +251,8 @@ fn run_worker(
                 let deadline = Instant::now() + backoff;
                 while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                     match cmd_rx.recv_timeout(left) {
-                        Ok(OutboundCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Ok(OutboundCmd::Reconnect) | Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Ok(OutboundCmd::Shutdown) | Err(flume::RecvTimeoutError::Disconnected) => return,
+                        Ok(OutboundCmd::Reconnect) | Err(flume::RecvTimeoutError::Timeout) => break,
                         Ok(OutboundCmd::Send(line)) => early.push_back(line),
                     }
                 }
@@ -267,11 +268,24 @@ enum SessionEnd {
     Disconnected(String),
 }
 
+// Each connection has its own close channel. Late callbacks cannot end a newer session.
+fn next_command(
+    commands: &flume::Receiver<OutboundCmd>,
+    closed: &flume::Receiver<String>,
+) -> Result<OutboundCmd, SessionEnd> {
+    flume::Selector::new()
+        .recv(commands, |command| command.map_err(|_| SessionEnd::Shutdown))
+        .recv(closed, |reason| {
+            Err(SessionEnd::Disconnected(reason.unwrap_or_else(|_| "agent reader stopped".into())))
+        })
+        .wait()
+}
+
 fn run_socket_session(
     support_dir: &Path,
     fake_agent: Option<&Path>,
     msg_tx: &Sender<AppMsg>,
-    cmd_rx: &mpsc::Receiver<OutboundCmd>,
+    cmd_rx: &flume::Receiver<OutboundCmd>,
     early: &mut VecDeque<String>,
 ) -> SessionEnd {
     let sock = support_dir.join("agent.sock");
@@ -300,34 +314,25 @@ fn run_socket_session(
     let Ok(mut writer) = stream.try_clone() else {
         return SessionEnd::Disconnected("failed to clone socket stream".into());
     };
-    let (reader_stop_tx, reader_stop_rx) = mpsc::channel::<()>();
+    let (closed_tx, closed_rx) = flume::unbounded();
     let tx_clone = msg_tx.clone();
-    let reader_handle = thread::Builder::new().name("agent-sock-rx".into()).spawn(move || {
+    let Ok(reader_handle) = thread::Builder::new().name("agent-sock-rx".into()).spawn(move || {
         let mut reader = BufReader::new(stream);
-        loop {
+        let reason = loop {
             match read_capped_line(&mut reader, 4 * 1024 * 1024) {
-                Ok(None) => {
-                    let _ = tx_clone
-                        .send(AppMsg::Agent(AgentEvent::Disconnected { why: "agent socket EOF".into() }));
-                    break;
-                }
+                Ok(None) => break "agent socket EOF".into(),
                 Ok(Some(line)) => {
                     if let Ok(pkt) = parse_agent_line(&line) {
                         let _ = tx_clone.send(AppMsg::Agent(AgentEvent::Packet(Box::new(pkt))));
                     }
                 }
-                Err(e) => {
-                    let _ = tx_clone.send(AppMsg::Agent(AgentEvent::Disconnected {
-                        why: format!("agent socket read error: {e}"),
-                    }));
-                    break;
-                }
+                Err(e) => break format!("agent socket read error: {e}"),
             }
-            if reader_stop_rx.try_recv().is_ok() {
-                break;
-            }
-        }
-    });
+        };
+        let _ = closed_tx.send(reason);
+    }) else {
+        return SessionEnd::Disconnected("failed to start agent reader".into());
+    };
 
     let _ = msg_tx
         .send(AppMsg::Agent(AgentEvent::Connected { transport: AgentTransport::Socket, peer_pid: None }));
@@ -336,54 +341,31 @@ fn run_socket_session(
     let list_req = serde_json::to_string(&Request { v: protocol::VERSION, id: 0, op: Op::List }).unwrap();
     early.push_front(list_req);
 
-    loop {
+    let end = loop {
         let command = match early.pop_front() {
             Some(line) => Ok(OutboundCmd::Send(line)),
-            None => cmd_rx.recv_timeout(Duration::from_millis(150)),
+            None => next_command(cmd_rx, &closed_rx),
         };
         match command {
             Ok(OutboundCmd::Send(line)) => {
                 if writeln!(writer, "{line}").is_err() || writer.flush().is_err() {
-                    let _ = reader_stop_tx.send(());
-                    let _ = writer.shutdown(std::net::Shutdown::Both);
-                    if let Ok(h) = reader_handle {
-                        let _ = h.join();
-                    }
-                    return SessionEnd::Disconnected("agent socket write failed".into());
+                    break SessionEnd::Disconnected("agent socket write failed".into());
                 }
             }
-            Ok(OutboundCmd::Reconnect) => {
-                let _ = reader_stop_tx.send(());
-                let _ = writer.shutdown(std::net::Shutdown::Both);
-                if let Ok(h) = reader_handle {
-                    let _ = h.join();
-                }
-                return SessionEnd::RetryImmediately;
-            }
-            Ok(OutboundCmd::Shutdown) => {
-                let _ = reader_stop_tx.send(());
-                let _ = writer.shutdown(std::net::Shutdown::Both);
-                if let Ok(h) = reader_handle {
-                    let _ = h.join();
-                }
-                return SessionEnd::Shutdown;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(ref h) = reader_handle
-                    && h.is_finished()
-                {
-                    return SessionEnd::Disconnected("agent socket closed".into());
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return SessionEnd::Shutdown,
+            Ok(OutboundCmd::Reconnect) => break SessionEnd::RetryImmediately,
+            Ok(OutboundCmd::Shutdown) => break SessionEnd::Shutdown,
+            Err(end) => break end,
         }
-    }
+    };
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+    let _ = reader_handle.join();
+    end
 }
 
 fn run_xpc_session(
     shell: &dyn Shell,
     msg_tx: &Sender<AppMsg>,
-    cmd_rx: &mpsc::Receiver<OutboundCmd>,
+    cmd_rx: &flume::Receiver<OutboundCmd>,
     early: &mut VecDeque<String>,
 ) -> SessionEnd {
     match shell.register_launch_agent() {
@@ -398,8 +380,9 @@ fn run_xpc_session(
     }
 
     let token = NEXT_XPC_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let (closed, closed_rx) = flume::unbounded();
     if let Ok(mut map) = XPC_ROUTES.lock() {
-        map.insert(token, msg_tx.clone());
+        map.insert(token, XpcRoute { messages: msg_tx.clone(), closed });
     }
     let raw = unsafe {
         gh_mac_xpc_connect(Some(xpc_on_line), Some(xpc_on_close), token as usize as *mut std::os::raw::c_void)
@@ -429,7 +412,7 @@ fn run_xpc_session(
     }
 
     let end = loop {
-        match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+        match next_command(cmd_rx, &closed_rx) {
             Ok(OutboundCmd::Send(line)) => {
                 if let Ok(c) = std::ffi::CString::new(line) {
                     unsafe { gh_mac_xpc_send(raw, c.as_ptr()) };
@@ -437,13 +420,7 @@ fn run_xpc_session(
             }
             Ok(OutboundCmd::Reconnect) => break SessionEnd::RetryImmediately,
             Ok(OutboundCmd::Shutdown) => break SessionEnd::Shutdown,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let still_alive = XPC_ROUTES.lock().ok().is_some_and(|m| m.contains_key(&token));
-                if !still_alive {
-                    break SessionEnd::Disconnected("agent XPC invalidated".into());
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break SessionEnd::Shutdown,
+            Err(end) => break end,
         }
     };
 
@@ -493,12 +470,13 @@ fn locate_agent_binary() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
 
     #[test]
     fn shutdown_after_a_request_skips_the_connection_attempt() {
         let tmp = tempfile::tempdir().unwrap();
         let (msg_tx, msg_rx) = mpsc::channel();
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = flume::unbounded();
         cmd_tx.send(OutboundCmd::Send("first".into())).unwrap();
         cmd_tx.send(OutboundCmd::Shutdown).unwrap();
         run_worker(
@@ -518,7 +496,7 @@ mod tests {
         let support = tmp.path().to_owned();
         let missing = support.join("missing-agent");
         let (msg_tx, msg_rx) = mpsc::channel();
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = flume::unbounded();
         cmd_tx.send(OutboundCmd::Send("before connect".into())).unwrap();
         let worker = thread::spawn(move || {
             run_worker(
@@ -570,8 +548,8 @@ mod tests {
     fn a_request_queued_before_the_session_is_up_reaches_the_agent() {
         let tmp = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(tmp.path().join("agent.sock")).unwrap();
-        let (msg_tx, _msg_rx) = mpsc::channel();
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, _msg_rx) = std::sync::mpsc::channel();
+        let (cmd_tx, cmd_rx) = flume::unbounded();
         cmd_tx.send(OutboundCmd::Send("first request".into())).unwrap();
         cmd_tx.send(OutboundCmd::Send("second request".into())).unwrap();
         let support = tmp.path().to_path_buf();
@@ -590,5 +568,77 @@ mod tests {
         assert_eq!(&lines[1..], ["first request", "second request"]);
         cmd_tx.send(OutboundCmd::Shutdown).unwrap();
         worker.join().unwrap();
+    }
+
+    /// The agent goes away while the worker has nothing to do and waits: the worker must notice
+    /// without a request being sent, say so, and connect again, where the next request arrives.
+    #[test]
+    fn an_agent_that_goes_away_wakes_the_waiting_worker_which_connects_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(tmp.path().join("agent.sock")).unwrap();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        let support = tmp.path().to_path_buf();
+        let shell: Arc<dyn Shell> = Arc::new(crate::shell::native::MockShell::new());
+        let worker = thread::spawn(move || {
+            run_worker(AgentTransport::Socket, support, None, shell, msg_tx, cmd_rx);
+        });
+        let next_event = |what: &str| loop {
+            match msg_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AppMsg::Agent(event)) => break event,
+                Ok(_) => {}
+                Err(_) => panic!("no {what} within 10 s"),
+            }
+        };
+
+        let (first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(first);
+        let list = read_capped_line(&mut reader, 1 << 20).unwrap().expect("the first list");
+        assert!(list.contains("\"list\""), "{list}");
+        assert!(matches!(next_event("connect"), AgentEvent::Connected { .. }));
+        // Nothing is queued: give the worker time to park in its wait, then end the agent's side.
+        thread::sleep(Duration::from_millis(300));
+        drop(reader);
+        loop {
+            if let AgentEvent::Disconnected { .. } = next_event("word that the agent went away") {
+                break;
+            }
+        }
+
+        // The worker comes back by itself (after its first, short backoff) and is usable.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let second = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("the worker did not connect again: {e}"),
+            }
+        };
+        second.set_nonblocking(false).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(second);
+        let list = read_capped_line(&mut reader, 1 << 20).unwrap().expect("the second list");
+        assert!(list.contains("\"list\""), "{list}");
+        cmd_tx.send(OutboundCmd::Send("after the reconnect".into())).unwrap();
+        let line = read_capped_line(&mut reader, 1 << 20).unwrap().expect("the request");
+        assert_eq!(line, "after the reconnect");
+        cmd_tx.send(OutboundCmd::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn connection_end_wakes_an_idle_worker_and_stays_with_its_session() {
+        let (commands, rx) = flume::unbounded();
+        let (old, old_rx) = flume::unbounded();
+        let (current, current_rx) = flume::unbounded();
+        old.send("EOF".into()).unwrap();
+        assert!(matches!(next_command(&rx, &old_rx), Err(SessionEnd::Disconnected(why)) if why == "EOF"));
+        old.send("late".into()).unwrap();
+        commands.send(OutboundCmd::Reconnect).unwrap();
+        assert!(matches!(next_command(&rx, &current_rx), Ok(OutboundCmd::Reconnect)));
+        drop(current);
+        assert!(matches!(next_command(&rx, &current_rx), Err(SessionEnd::Disconnected(_))));
     }
 }

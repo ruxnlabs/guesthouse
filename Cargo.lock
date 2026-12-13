@@ -2318,6 +2318,7 @@ dependencies = [
 name = "guesthouse-app-mac"
 version = "0.20.1"
 dependencies = [
+ "flume",
  "guesthouse-basics",
  "guesthouse-host-mac",
  "guesthouse-mcp-core",
@@ -2941,6 +2942,7 @@ name = "guesthouse-ui"
 version = "0.20.1"
 dependencies = [
  "ashpd 0.13.13",
+ "flume",
  "futures",
  "gpui",
  "gpui_platform",
