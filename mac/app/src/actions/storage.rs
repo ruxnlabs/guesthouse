@@ -7,8 +7,10 @@ use std::thread;
 
 use super::work::{self, Key, Kind};
 
+use guesthouse_core::protocol::{Op, Response};
 use guesthouse_core::snapshots::Shown as SnapshotShown;
 use guesthouse_core::{auto_snapshot, carry, create, duplicate, extra_disks, snapshots, throwaway};
+use guesthouse_core::{control, store};
 use guesthouse_ui::areas::storage::{StorageAction, StorageAsk, StorageField};
 use guesthouse_ui::{FileFilter, PathKind, PathRequest};
 
@@ -17,6 +19,8 @@ use crate::app::message::AppMsg;
 
 #[derive(Default)]
 pub struct StorageState {
+    disc_requests: HashMap<u64, String>,
+    locked: HashMap<String, PathBuf>,
     pub explained: Option<String>,
     pub snapshots: HashMap<String, Vec<SnapshotShown>>,
     pub asking: Option<(String, StorageAsk)>,
@@ -24,6 +28,7 @@ pub struct StorageState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathFor {
+    Iso(String),
     AttachDisk(String),
     NewDiskFolder(String),
     ExportBundle(String),
@@ -78,6 +83,20 @@ pub fn act(app: &mut App, action: StorageAction) {
             app.areas.storage.explained =
                 if app.areas.storage.explained.as_deref() == Some(&key) { None } else { Some(key) };
         }
+        StorageAction::ChooseIso => {
+            app.choose_paths(
+                PathRequest {
+                    title: Some("Choose an ISO".into()),
+                    filters: vec![FileFilter::new("Disc images", "iso")],
+                    ..PathRequest::new(
+                        0,
+                        PathKind::Open { folders: false, multiple: false, accept: Some("Insert".into()) },
+                    )
+                },
+                super::PathFor::Storage(PathFor::Iso(id)),
+            );
+        }
+        StorageAction::Eject => change_disc(app, id, None),
         StorageAction::AskGrowDisk => {
             let cur_gb =
                 (std::fs::metadata(std::path::Path::new(&entry.machine.folder).join(&entry.machine.disk))
@@ -332,6 +351,10 @@ pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
     let machines_dir = app.machines_dir();
     let tx = app.tx.clone();
     match target {
+        PathFor::Iso(id) => match first.into_os_string().into_string() {
+            Ok(path) => change_disc(app, id, Some(path)),
+            Err(_) => app.set_toast("The ISO path is not valid UTF-8.", true),
+        },
         PathFor::NewDiskFolder(id) => {
             if let Some((m, StorageAsk::AddDisk { folder, .. })) = &mut app.areas.storage.asking
                 && m == &id
@@ -373,5 +396,88 @@ pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
                 })
                 .ok();
         }
+    }
+}
+
+impl StorageState {
+    pub fn can_force(&self, entry: &crate::app::MachineEntry) -> bool {
+        entry.is_running()
+            && entry
+                .machine
+                .launch
+                .as_ref()
+                .and_then(|l| l.disc.as_ref())
+                .is_some_and(|path| self.locked.get(&entry.machine.id) == Some(path))
+    }
+}
+
+pub fn disc_blocked(app: &App, entry: &crate::app::MachineEntry) -> Option<&'static str> {
+    if entry.is_installing()
+        || entry.install.as_ref().is_some_and(|i| i.state == guesthouse_core::install::state::Phase::Failed)
+        || entry.machine.launch.as_ref().is_some_and(|l| l.installer.is_some() || l.answer_disc.is_some())
+    {
+        Some("Wait for installation to finish before changing the disc.")
+    } else if entry.is_running() && !app.agent_connected {
+        Some("Waiting for the agent to reconnect.")
+    } else if entry.state == "paused" {
+        Some("Continue the machine before changing a live disc.")
+    } else if entry.is_busy() && !entry.is_running() {
+        Some("Wait until the machine has started or stopped.")
+    } else {
+        None
+    }
+}
+
+fn change_disc(app: &mut App, id: String, path: Option<String>) {
+    if work::refuse(app, &id) {
+        return;
+    }
+    let Some(entry) = app.entry(&id) else { return };
+    if let Some(reason) = disc_blocked(app, entry) {
+        app.set_toast(reason, true);
+        return;
+    }
+    let kind = if path.is_some() { Kind::InsertDisc } else { Kind::EjectDisc };
+    let live = entry.is_running();
+    let force = path.is_none() && app.areas.storage.can_force(entry);
+    app.areas.storage.locked.remove(&id);
+    if live {
+        // The socket/XPC worker already owns the connection. Match its reply by request id
+        // even if the person switches to a different machine meanwhile.
+        app.areas.work.mark(Key::Machine(id.clone()), kind);
+        let request = app.agent.send(Op::Disc { machine: id.clone(), path, force });
+        app.areas.storage.disc_requests.insert(request, id);
+    } else {
+        let dir = app.machines_dir();
+        work::run(
+            app,
+            Key::Machine(id.clone()),
+            kind,
+            move || store::set_disc(&dir, &id, path.as_deref()),
+            |app, result| finish_sync(app, "Disc", result),
+        );
+    }
+}
+
+pub fn disc_reply(app: &mut App, reply: &Response) {
+    let Some(id) = app.areas.storage.disc_requests.remove(&reply.id) else { return };
+    app.areas.work.clear(&Key::Machine(id.clone()));
+    if reply.error.as_deref() == Some(control::DISC_LOCKED)
+        && let Some(path) =
+            app.entry(&id).and_then(|e| e.machine.launch.as_ref()).and_then(|l| l.disc.clone())
+    {
+        app.areas.storage.locked.insert(id, path);
+    }
+    // The usual reply handler shows any agent error and reloads the machine.
+}
+
+pub fn disc_disconnected(app: &mut App) {
+    app.areas.storage.locked.clear();
+    let requests = std::mem::take(&mut app.areas.storage.disc_requests);
+    if !requests.is_empty() {
+        for id in requests.into_values() {
+            app.areas.work.clear(&Key::Machine(id));
+        }
+        app.set_toast("Agent disconnected. Check the disc after reconnecting.", true);
     }
 }

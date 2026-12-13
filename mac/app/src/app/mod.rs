@@ -623,6 +623,7 @@ impl App {
                 self.push_log("Agent needs Login Items approval in System Settings");
             }
             AgentEvent::Disconnected { why } => {
+                actions::storage::disc_disconnected(self);
                 self.agent_connected = false;
                 self.agent_error = Some(why.clone());
                 self.push_log(format!("Agent disconnected: {why}"));
@@ -657,6 +658,7 @@ impl App {
                     self.reload_machines();
                 }
                 AgentPacket::Reply(resp) => {
+                    actions::storage::disc_reply(self, &resp);
                     if !resp.ok
                         && let Some(err) = &resp.error
                     {

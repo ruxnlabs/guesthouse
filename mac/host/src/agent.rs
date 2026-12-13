@@ -27,6 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod clock;
+mod disc;
 mod guard;
 mod install;
 use install::{Sizes, Tools};
@@ -158,6 +159,8 @@ struct Slot {
     vdec: Option<Pid>,
     /// When a graphics process was started in the place of one that ended (`guard`).
     host_restarts: Vec<Instant>,
+    /// Serializes disc changes for this run and remembers a refused eject.
+    disc: Arc<Mutex<bool>>,
     /// The machine's screen sharing, when there is any.
     share: share::ShareSlot,
     /// The machine's install, when it has one.
@@ -230,7 +233,8 @@ impl Agent {
         }
     }
 
-    /// Answers one request line with one answer line. Never waits on QEMU.
+    /// Answers one request line with one answer line. Disc changes wait for QMP on the
+    /// requesting connection, without holding the machines lock.
     pub fn handle(&self, line: &str) -> String {
         let request = match protocol::parse_request(line) {
             Ok(request) => request,
@@ -260,6 +264,7 @@ impl Agent {
                 pairing.then(|| pairing_seconds.unwrap_or(crate::remote::PAIRING_SECONDS)),
                 requested(signed, rmhost.as_deref()),
             ),
+            Op::Disc { machine, path, force } => self.change_disc(&machine, path.as_deref(), force),
             Op::Shutdown { machine } => self.shut_down(&machine),
             Op::SyncClock { machine } => {
                 self.sync_clock(Some(&machine));
@@ -843,6 +848,7 @@ impl Agent {
         slot.run += 1;
         slot.ticket += 1;
         slot.pid = None;
+        slot.disc = Arc::default();
         self.set(id, slot, new);
         Ok(slot.run)
     }

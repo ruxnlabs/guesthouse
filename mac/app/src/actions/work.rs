@@ -26,6 +26,8 @@ pub enum Kind {
     LookAtUsb,
     AttachUsb,
     DetachUsb,
+    InsertDisc,
+    EjectDisc,
     GrowDisk,
     RemoveDisk,
     TakeSnapshot,
@@ -43,6 +45,8 @@ impl Kind {
             Self::LookAtUsb => "Looking for USB devices…",
             Self::AttachUsb => "Attaching the USB device…",
             Self::DetachUsb => "Detaching the USB device…",
+            Self::InsertDisc => "Inserting the disc…",
+            Self::EjectDisc => "Ejecting the disc…",
             Self::GrowDisk => "Growing the disk…",
             Self::RemoveDisk => "Removing the extra disk…",
             Self::TakeSnapshot => "Taking a snapshot…",
@@ -64,7 +68,6 @@ impl Kind {
 /// What a finished piece of work does on the loop thread.
 pub struct Done {
     key: Key,
-    kind: Kind,
     finish: Box<dyn FnOnce(&mut App) + Send>,
 }
 
@@ -84,6 +87,20 @@ pub struct WorkState {
 }
 
 impl WorkState {
+    // A job already on the agent worker stays marked until its reply or disconnection.
+    pub(super) fn mark(&mut self, key: Key, kind: Kind) {
+        if kind.holds_close() {
+            self.holding.fetch_add(1, Ordering::Relaxed);
+        }
+        self.running.insert(key, kind);
+    }
+
+    pub(super) fn clear(&mut self, key: &Key) {
+        if self.running.remove(key).is_some_and(Kind::holds_close) {
+            self.holding.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     /// How many pieces of work that hold the window open are running, for the window's close guard.
     pub fn holding(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.holding)
@@ -126,27 +143,21 @@ pub fn run<T: Send + 'static>(
         }
         let out = job();
         let finish = Box::new(move |app: &mut App| finish(app, out));
-        let _ = tx.send(AppMsg::Work(Msg::Done(Done { key: done_key, kind, finish })));
+        let _ = tx.send(AppMsg::Work(Msg::Done(Done { key: done_key, finish })));
     });
     if let Err(e) = spawned {
         app.set_toast(format!("Could not start: {e}"), true);
         return false;
     }
-    if kind.holds_close() {
-        app.areas.work.holding.fetch_add(1, Ordering::Relaxed);
-    }
-    app.areas.work.running.insert(key, kind);
+    app.areas.work.mark(key, kind);
     true
 }
 
 /// Handles `AppMsg::Work` on the loop thread.
 pub fn handle(app: &mut App, msg: Msg) {
     match msg {
-        Msg::Done(Done { key, kind, finish }) => {
-            app.areas.work.running.remove(&key);
-            if kind.holds_close() {
-                app.areas.work.holding.fetch_sub(1, Ordering::Relaxed);
-            }
+        Msg::Done(Done { key, finish }) => {
+            app.areas.work.clear(&key);
             finish(app);
         }
         Msg::CloseHeld => {

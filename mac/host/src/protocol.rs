@@ -63,6 +63,14 @@ pub enum Op {
     SyncClock { machine: String },
     /// Quits QEMU, and ends it if it stays.
     ForceOff { machine: String },
+    /// Changes a running machine's ISO. No path ejects. Only a second eject can override a lock.
+    Disc {
+        machine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
     /// Installs a guest in a new machine called `name`: `guest` is `windows` or `ubuntu`. For
     /// Windows `file` is the installer the person chose.
     Install {
@@ -473,5 +481,15 @@ mod tests {
         response.machines = Some(vec![MachineState::new("a", &Status::Running)]);
         let back: Response = serde_json::from_str(&response.to_line()).unwrap();
         assert_eq!(back.machines.unwrap()[0].state, "running");
+    }
+
+    #[test]
+    fn disc_is_additive_on_version_one() {
+        let request = parse_request(r#"{"v":1,"id":5,"op":"disc","machine":"vm"}"#).unwrap();
+        assert_eq!(request.op, Op::Disc { machine: "vm".into(), path: None, force: false });
+        assert_eq!(parse_request(r#"{"v":1,"op":"list"}"#).unwrap().op, Op::List);
+        let response: Response =
+            serde_json::from_str(r#"{"v":1,"id":5,"ok":false,"error":"unknown variant"}"#).unwrap();
+        assert_eq!(response, Response::error(5, "unknown variant"));
     }
 }

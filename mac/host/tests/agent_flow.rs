@@ -448,3 +448,126 @@ fn a_listing_says_which_build_the_agent_is_once_it_was_told() {
     let own = std::env::current_exe().unwrap().canonicalize().unwrap();
     assert_eq!(said.path, own.to_str().unwrap());
 }
+
+#[test]
+fn live_disc_changes_only_after_qemu_accepts_it() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    let folder = support.0.join("Machines/win");
+    let iso = support.0.join("demo, one.iso");
+    fs::write(&iso, [0; 2048]).unwrap();
+    let insert = serde_json::json!({"v":1, "op":"disc", "machine":"win", "path":iso}).to_string();
+    let force = r#"{"v":1,"op":"disc","machine":"win","force":true}"#;
+    let settings = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(folder.join("machine.json")).unwrap()).unwrap()
+    };
+    assert!(!request(&agent, &insert).ok);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let run = support.run_folder("win");
+    let other = support.0.join("other.ISO");
+    let swap = serde_json::json!({"v":1, "op":"disc", "machine":"win", "path":other}).to_string();
+    assert!(!request(&agent, &swap).ok);
+    assert!(!run.join("fake-qemu.disc").exists());
+    fs::write(&other, [1; 2048]).unwrap();
+    assert!(request(&agent, &swap).ok);
+    assert_eq!(settings()["disc"], other.to_str().unwrap());
+    assert!(request(&agent, &insert).ok);
+    assert_eq!(settings()["disc"], iso.to_str().unwrap());
+    fs::write(run.join("disc-error"), "").unwrap();
+    let failed = op(&agent, "disc", "win");
+    assert_eq!(failed.error.as_deref(), Some("Cannot change the disc: tray failed"));
+    assert_eq!(settings()["disc"], iso.to_str().unwrap());
+    fs::remove_file(run.join("disc-error")).unwrap();
+    assert!(!request(&agent, force).ok);
+    fs::write(run.join("tray-locked"), "").unwrap();
+    let locked = op(&agent, "disc", "win");
+    assert!(locked.error.unwrap().contains("locked"));
+    assert_eq!(settings()["disc"], iso.to_str().unwrap());
+    assert!(request(&agent, force).ok);
+    assert!(settings().get("disc").is_none());
+    fs::remove_file(run.join("tray-locked")).unwrap();
+    assert!(request(&agent, &insert).ok);
+    assert!(op(&agent, "disc", "win").ok);
+    assert!(settings().get("disc").is_none());
+    let lines = fs::read_to_string(run.join("fake-qemu.disc")).unwrap();
+    let commands: Vec<serde_json::Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let calls = |name: &str| {
+        commands.iter().filter(|c| c["execute"] == name).map(|c| &c["arguments"]).collect::<Vec<_>>()
+    };
+    let add = calls("device_add");
+    assert_eq!(add.len(), 2);
+    assert_eq!(add[0]["driver"], "usb-bot");
+    assert_eq!(add[1]["driver"], "scsi-cd");
+    assert_eq!(calls("qom-set")[0]["value"], true);
+    let changes = calls("blockdev-change-medium");
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0]["filename"], other.to_str().unwrap());
+    assert_eq!(changes[1]["filename"], iso.to_str().unwrap());
+    assert_eq!(changes[0]["format"], "raw");
+    assert_eq!(changes[0]["read-only-mode"], "read-only");
+    let ejects = calls("eject");
+    assert_eq!(ejects.len(), 3);
+    assert_eq!(ejects[0]["force"], false);
+    assert_eq!(ejects[1]["force"], true);
+    assert_eq!(ejects[2]["force"], false);
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+}
+
+#[test]
+fn ordinary_eject_waits_for_the_guest_to_open_its_locked_tray() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let iso = support.0.join("demo.iso");
+    fs::write(&iso, [0; 2048]).unwrap();
+    let insert = serde_json::json!({"v":1, "op":"disc", "machine":"win", "path":iso}).to_string();
+    assert!(request(&agent, &insert).ok);
+    let run = support.run_folder("win");
+    fs::write(run.join("tray-locked"), "").unwrap();
+    fs::write(run.join("guest-ejects"), "").unwrap();
+    fs::write(run.join("fake-qemu.disc"), "").unwrap();
+    assert!(op(&agent, "disc", "win").ok);
+    let lines = fs::read_to_string(run.join("fake-qemu.disc")).unwrap();
+    let calls: Vec<serde_json::Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let names: Vec<_> = calls.iter().map(|c| c["execute"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["query-block", "blockdev-open-tray", "query-block", "query-block", "blockdev-remove-medium"]
+    );
+    assert_eq!(calls[1]["arguments"], serde_json::json!({"id":"disc","force":false}));
+    assert_eq!(calls[4]["arguments"], serde_json::json!({"id":"disc"}));
+    let settings = fs::read(support.0.join("Machines/win/machine.json")).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&settings).unwrap().get("disc").is_none());
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+}
+
+#[test]
+fn the_disc_action_leaves_setup_media_alone() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let file = support.0.join("Machines/win/machine.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    settings["installer"] = "setup.iso".into();
+    fs::write(file.parent().unwrap().join("setup.iso"), [0; 2048]).unwrap();
+    let before = settings.to_string();
+    fs::write(&file, &before).unwrap();
+    assert!(guesthouse_core::store::set_disc(&support.0.join("Machines"), "win", None).is_err());
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let reply = op(&agent, "disc", "win");
+    assert!(reply.error.unwrap().contains("installation"));
+    assert!(!support.run_folder("win").join("fake-qemu.disc").exists());
+    assert_eq!(fs::read_to_string(file).unwrap(), before);
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+}

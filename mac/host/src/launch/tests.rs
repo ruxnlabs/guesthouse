@@ -18,6 +18,7 @@ fn launch() -> Launch {
         firmware_vars: "/m/win/vars.fd".into(),
         stick: None,
         installer: None,
+        disc: None,
         answer_disc: None,
         installer_boot: None,
         modes: vec!["1024x768@60".into()],
@@ -688,4 +689,19 @@ fn a_start_needs_a_qemu_that_knows_and_the_dylib_beside_the_graphics_process() {
     assert_eq!(kosm_cannot_start(true, &host), None);
     assert!(kosm_cannot_start(false, &host).unwrap().contains("kosm-only"));
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_saved_disc_has_one_usb_cd_and_does_not_take_boot_priority() {
+    for kind in [LINUX, WINDOWS] {
+        let mut machine = Launch { kind: kind.into(), ..launch() };
+        let bare = qemu_args(&machine);
+        assert!(!bare.iter().any(|arg| arg.contains("disc-usb")));
+        machine.disc = Some("/m/a,b.iso".into());
+        let args = qemu_args(&machine);
+        assert_eq!(args.len(), bare.len() + 6);
+        assert!(args.contains(&"if=none,id=iso,format=raw,media=cdrom,readonly=on,file=/m/a,,b.iso".into()));
+        assert!(args.contains(&"scsi-cd,id=disc,bus=disc-usb.0,lun=0,drive=iso".into()));
+        assert!(!args.iter().any(|arg| arg.contains("bootindex=0") || arg.contains("cd-sata")));
+    }
 }
