@@ -756,8 +756,11 @@ static void do_free(void *opaque)
 
 void rmf_pub_close(rmf_pub *pub)
 {
+    /* do_free may run on the queue before this returns: nothing of pub is
+     * read after it is queued. */
+    dispatch_queue_t queue = pub->queue;
     dispatch_source_cancel(pub->source);
     dispatch_release(pub->source);
-    dispatch_async_f(pub->queue, pub, do_free);
-    dispatch_release(pub->queue);
+    dispatch_async_f(queue, pub, do_free);
+    dispatch_release(queue);
 }
