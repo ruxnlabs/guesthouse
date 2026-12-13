@@ -440,3 +440,52 @@ fn use_an_existing_disk_creates_off_the_loop_and_the_sheet_waits() {
     }
     assert!(rig.rx.try_recv().into_iter().all(|m| !matches!(m, AppMsg::Work(_))), "no second job ran");
 }
+
+#[test]
+fn data_disk_controller_is_a_stopped_linux_choice_and_changes_only_the_named_attachment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("Machines");
+    write_test_machine(tmp.path(), "vm", "Work", "linux");
+    for _ in 0..2 {
+        guesthouse_core::extra_disks::create_disk(&dir, "vm", 1, None, None).unwrap();
+    }
+    use guesthouse_ui::areas::storage::DiskControllerVm::{Nvme, VirtioThread};
+    let mut rig = Rig::new(tmp.path());
+    let disks = rig.storage().extra_disks.unwrap();
+    assert!(disks.note.contains("random"));
+    let path = disks.disks[1].path.clone();
+    let choose = |io_thread| StorageAction::SetDiskController { path: path.clone(), io_thread };
+    let choices = |rig: &Rig| {
+        rig.storage().extra_disks.unwrap().disks.into_iter().map(|d| d.controller).collect::<Vec<_>>()
+    };
+    assert_eq!(choices(&rig), [Some(Nvme), Some(Nvme)]);
+    rig.storage_act(StorageAction::SetDiskController {
+        path: disk_of(tmp.path()).display().to_string(),
+        io_thread: true,
+    });
+    assert_eq!(work::of(&rig.app, "vm"), None);
+    rig.storage_act(choose(true));
+    assert_eq!(work::of(&rig.app, "vm"), Some(Kind::DiskController));
+    assert_eq!(choices(&rig), [None, None]);
+    rig.finish();
+    assert_eq!(choices(&rig), [Some(Nvme), Some(VirtioThread)]);
+    let settings = dir.join("vm/machine.json");
+    let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(read()["extra_disks"][1]["controller"], "virtio-blk-iothread");
+    rig.storage_act(choose(false));
+    rig.finish();
+    assert!(read()["extra_disks"][1].get("controller").is_none());
+    for state in ["running", "paused", "starting", "stopping", "installing"] {
+        rig.app.machines[0].state = state.into();
+        assert_eq!(choices(&rig), [None, None]);
+        rig.storage_act(choose(true));
+        assert_eq!(work::of(&rig.app, "vm"), None);
+    }
+    let mut win = read();
+    win["kind"] = "windows".into();
+    std::fs::write(&settings, win.to_string()).unwrap();
+    rig.app.reload_machines();
+    assert_eq!(choices(&rig), [None, None]);
+    rig.storage_act(choose(true));
+    assert_eq!(work::of(&rig.app, "vm"), None);
+}

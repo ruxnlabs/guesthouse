@@ -112,6 +112,31 @@ pub fn act(app: &mut App, action: StorageAction) {
                 super::PathFor::Storage(PathFor::AttachDisk(id)),
             );
         }
+        StorageAction::SetDiskController { path, io_thread } => {
+            if entry.machine.kind != guesthouse_core::launch::LINUX
+                || entry.is_busy()
+                || entry.state == "paused"
+                || entry.is_installing()
+            {
+                return;
+            }
+            let Some(index) = entry.machine.extra_disks.iter().position(|disk| disk.path == path) else {
+                return;
+            };
+            let controller = if io_thread {
+                extra_disks::DiskController::VirtioBlkIoThread
+            } else {
+                extra_disks::DiskController::Nvme
+            };
+            let dir = app.machines_dir();
+            work::run(
+                app,
+                Key::Machine(id),
+                Kind::DiskController,
+                move || extra_disks::set_controller(&dir, &entry.machine, index, controller),
+                |app, result| finish_sync(app, "Disk controller", result),
+            );
+        }
         StorageAction::AskRemoveDisk(path) => {
             app.areas.storage.asking = Some((id, StorageAsk::RemoveDisk { path }));
         }

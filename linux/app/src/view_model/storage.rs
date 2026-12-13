@@ -179,6 +179,7 @@ fn extra_disks(machine: &Machine, read: Option<&Read>, off: bool) -> ExtraDisksV
                 Some(Some(gib)) => format!("{gib} GiB"),
             };
             ExtraDiskVm {
+                controller: None,
                 title: format!("{name} ({size_note})"),
                 path: disk.path.clone(),
                 can_grow: editable && matches!(size, Some(Some(_))),

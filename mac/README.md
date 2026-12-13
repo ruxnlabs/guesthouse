@@ -40,7 +40,9 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 The boot disk and new data disks use NVMe. For a Linux guest with the
 `virtio_pci` and `virtio_blk` drivers, you can change the controller of
-an individual data disk. Shut the machine down first. Check the disk number
+an individual data disk. Shut the machine down first. In Storage under Virtual Disks,
+choose NVMe or VirtIO block with an I/O thread below the disk's path.
+For the command line, check the disk number
 against its path each time, as removing a disk renumbers later entries.
 
 ```sh

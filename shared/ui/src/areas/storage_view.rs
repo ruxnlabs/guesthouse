@@ -5,7 +5,7 @@ mod ask;
 
 use super::display_view::rows::{Explain, RowText, row};
 use super::placement::CardId;
-use super::storage::{StorageAction, StorageArea, StorageAsk};
+use super::storage::{DiskControllerVm, StorageAction, StorageArea, StorageAsk};
 use super::{Cards, PageCx};
 use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};
 use crate::model::{TabId, UiAction};
@@ -237,6 +237,22 @@ fn extra_disks_card(
             StorageAction::AskRemoveDisk(disk.path.clone()),
         );
         card = card.child(setting_row(&disk.title, &disk.path, buttons([grow, remove]), cx.p));
+        if let Some(controller) = disk.controller {
+            let selected = match controller {
+                DiskControllerVm::Nvme => 0,
+                DiskControllerVm::VirtioThread => 1,
+                DiskControllerVm::Other => usize::MAX,
+            };
+            card = card.child(cx.choices(
+                &format!("st-controller-{n}"),
+                &["NVMe (default)".into(), "VirtIO block with an I/O thread".into()],
+                selected,
+                true,
+                |choice| {
+                    act(StorageAction::SetDiskController { path: disk.path.clone(), io_thread: choice == 1 })
+                },
+            ));
+        }
     }
     match asking {
         Some(StorageAsk::Grow { path: Some(path), smallest, size }) => {
