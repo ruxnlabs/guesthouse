@@ -593,3 +593,79 @@ fn data_disk_controller_is_a_stopped_linux_choice_and_changes_only_the_named_att
     rig.storage_act(choose(true));
     assert_eq!(work::of(&rig.app, "vm"), None);
 }
+
+#[test]
+fn disc_card_follows_the_machine_and_waits_for_the_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "vm", "Work", "linux");
+    let mut rig = Rig::new(tmp.path());
+    let empty = rig.storage().disc.unwrap();
+    assert!(empty.can_choose && !empty.can_eject);
+    rig.app.machines[0].state = "starting".into();
+    assert!(!rig.storage().disc.unwrap().can_choose);
+    rig.app.agent_connected = true;
+    rig.app.machines[0].state = "running".into();
+    assert!(rig.storage().disc.unwrap().can_choose);
+    rig.app.machines[0].state = "paused".into();
+    assert!(!rig.storage().disc.unwrap().can_choose);
+    rig.app.machines[0].state = "installing".into();
+    assert!(!rig.storage().disc.unwrap().can_choose);
+}
+
+#[test]
+fn stopped_disc_uses_the_worker_and_live_eject_waits_for_its_own_reply() {
+    use crate::actions::storage::{PathFor, chosen_path};
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::protocol::{MachineState, Response};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "vm", "Work", "linux");
+    let iso = tmp.path().join("My disc.iso");
+    std::fs::write(&iso, [0; 2048]).unwrap();
+    let mut rig = Rig::new(tmp.path());
+    chosen_path(&mut rig.app, PathFor::Iso("vm".into()), vec![iso.clone()]);
+    assert_eq!(work::of(&rig.app, "vm"), Some(Kind::InsertDisc));
+    assert!(!rig.storage().disc.unwrap().can_choose);
+    rig.finish();
+    assert_eq!(rig.storage().disc.unwrap().subtitle, "My disc.iso");
+    rig.storage_act(StorageAction::Eject);
+    rig.finish();
+    assert!(!rig.storage().disc.unwrap().can_eject);
+    chosen_path(&mut rig.app, PathFor::Iso("vm".into()), vec![iso.clone()]);
+    rig.finish();
+
+    rig.app.agent_connected = true;
+    let packet =
+        |app: &mut App, packet| app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(packet))));
+    packet(
+        &mut rig.app,
+        AgentPacket::State(MachineState::new("vm", &guesthouse_core::state::Status::Running)),
+    );
+    let sent = |app: &App| -> serde_json::Value {
+        serde_json::from_str(app.agent.sent.lock().unwrap().last().unwrap()).unwrap()
+    };
+    rig.storage_act(StorageAction::Eject);
+    let first = sent(&rig.app);
+    assert_eq!(first["op"], "disc");
+    assert_eq!(first["force"], false);
+    assert!(!rig.storage().disc.unwrap().can_eject);
+    rig.storage_act(StorageAction::Eject);
+    assert_eq!(first, sent(&rig.app));
+    packet(&mut rig.app, AgentPacket::Reply(Arc::new(Response::ok(0))));
+    assert_eq!(work::of(&rig.app, "vm"), Some(Kind::EjectDisc));
+    let refused = Response::error(first["id"].as_u64().unwrap(), guesthouse_core::control::DISC_LOCKED);
+    packet(&mut rig.app, AgentPacket::Reply(Arc::new(refused)));
+    assert_eq!(rig.storage().disc.unwrap().eject_label, "Force Eject");
+    rig.storage_act(StorageAction::Eject);
+    let second = sent(&rig.app);
+    assert_eq!(second["force"], true);
+    let old = Response::error(second["id"].as_u64().unwrap(), "unknown variant disc");
+    packet(&mut rig.app, AgentPacket::Reply(Arc::new(old)));
+    assert_eq!(rig.toast(), ("unknown variant disc".into(), true));
+    assert_eq!(rig.storage().disc.unwrap().eject_label, "Eject");
+    chosen_path(&mut rig.app, PathFor::Iso("vm".into()), vec![iso.clone()]);
+    assert_eq!(sent(&rig.app)["path"], iso.to_str().unwrap());
+    assert_eq!(work::of(&rig.app, "vm"), Some(Kind::InsertDisc));
+    rig.app.handle_message(AppMsg::Agent(AgentEvent::Disconnected { why: "EOF".into() }));
+    assert_eq!(work::of(&rig.app, "vm"), None);
+    assert!(!rig.storage().disc.unwrap().can_choose);
+}

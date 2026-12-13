@@ -722,6 +722,7 @@ impl App {
             }
             AgentEvent::Disconnected { why } => {
                 actions::storage::disconnected(self);
+                actions::storage::disc_disconnected(self);
                 self.agent_connected = false;
                 self.agent_error = Some(why.clone());
                 self.push_log(format!("Agent disconnected: {why}"));
@@ -755,6 +756,7 @@ impl App {
                 }
                 AgentPacket::Reply(resp) => {
                     actions::storage::reply(self, &resp);
+                    actions::storage::disc_reply(self, &resp);
                     if !resp.ok
                         && let Some(err) = &resp.error
                     {

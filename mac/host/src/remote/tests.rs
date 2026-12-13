@@ -19,6 +19,7 @@ fn launch() -> Launch {
         firmware_vars: "/m/w/vars.fd".into(),
         stick: None,
         installer: None,
+        disc: None,
         answer_disc: None,
         installer_boot: None,
         modes: vec![],

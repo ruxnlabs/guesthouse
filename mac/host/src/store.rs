@@ -78,6 +78,9 @@ struct Settings {
     /// Set only while a machine is being installed.
     #[serde(default)]
     installer: Option<String>,
+    /// An ISO chosen in Storage, independent of the installer's boot media.
+    #[serde(default)]
+    disc: Option<String>,
     #[serde(default)]
     answer_disc: Option<String>,
     /// The installer's kernel and initrd, taken from its disc, and its kernel line: set only
@@ -534,6 +537,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         firmware_code: resolve(folder, code),
         firmware_vars: resolve(folder, vars),
         stick: settings.stick.as_deref().map(|path| resolve(folder, path)),
+        disc: settings.disc.as_deref().map(|path| resolve(folder, path)),
         installer: settings.installer.as_deref().map(|path| resolve(folder, path)),
         answer_disc: settings.answer_disc.as_deref().map(|path| resolve(folder, path)),
         installer_boot: installer_boot(folder, settings),
@@ -577,6 +581,38 @@ pub fn find(machines: &Path, id: &str) -> Result<Machine, String> {
         return Err(format!("no machine called {id}"));
     }
     read_machine(&folder)
+}
+
+/// Changes the drive for the next start. A live drive belongs to the agent.
+pub fn set_disc(machines: &Path, id: &str, path: Option<&str>) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &machine)?;
+    check_disc(path)?;
+    remember_disc(machines, id, path)
+}
+
+pub(crate) fn check_disc(path: Option<&str>) -> Result<(), String> {
+    if let Some(path) = path {
+        let file = Path::new(path);
+        if !file.is_absolute()
+            || !file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+            || !file.is_file()
+        {
+            return Err(format!("Choose an existing ISO file: {path}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remember_disc(machines: &Path, id: &str, path: Option<&str>) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        if let Some(path) = path {
+            settings["disc"] = path.into();
+        } else if let Some(object) = settings.as_object_mut() {
+            object.remove("disc");
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

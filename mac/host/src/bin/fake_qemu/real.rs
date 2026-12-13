@@ -144,6 +144,7 @@ fn answer(stream: UnixStream, quirks: Quirks) {
         return;
     };
     let _ = writeln!(output, "{GREETING}");
+    let mut guest_opening = false;
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
         // Noted before the answer, so whoever got the answer finds it.
         if line.contains("system_reset") {
@@ -154,19 +155,56 @@ fn answer(stream: UnixStream, quirks: Quirks) {
         } else if line.contains("\"cont\"") {
             RUNNING.store(true, Ordering::SeqCst);
         }
-        if line.contains("query-status") {
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        let command = request["execute"].as_str().unwrap_or("");
+        // A second connection can ask for block stats as soon as the first gets OK.
+        // Publish the recorded key before either the counter or the reply.
+        if command == "send-key" {
+            append_line("fake-qemu.keys", "send-key");
+            KEYS.fetch_add(1, Ordering::SeqCst);
+        }
+        if matches!(
+            command,
+            "query-block"
+                | "device_add"
+                | "qom-set"
+                | "blockdev-change-medium"
+                | "eject"
+                | "blockdev-open-tray"
+                | "blockdev-remove-medium"
+        ) {
+            append_line("fake-qemu.disc", &line);
+        }
+        if command == "blockdev-open-tray" && std::path::Path::new("guest-ejects").exists() {
+            guest_opening = true;
+        }
+        if command == "query-status" {
             let running = RUNNING.load(Ordering::SeqCst);
             let status = if running { "running" } else { "paused" };
             let _ =
                 writeln!(output, "{}", serde_json::json!({"return": {"running":running, "status":status}}));
+        } else if command == "device_add" && request["arguments"]["driver"] == "scsi-cd" {
+            let _ = std::fs::write("fake-qemu.drive", "");
+        }
+        if command == "query-block" {
+            let locked = std::path::Path::new("tray-locked").exists();
+            let drives = if std::path::Path::new("fake-qemu.drive").exists() {
+                serde_json::json!([{"qdev":"disc", "locked":locked, "tray_open":!locked}])
+            } else {
+                serde_json::json!([])
+            };
+            let _ = writeln!(output, "{}", serde_json::json!({"return":drives}));
+            // The first query after the button press still sees the closed tray.
+            if guest_opening {
+                let _ = std::fs::remove_file("tray-locked");
+                guest_opening = false;
+            }
+        } else if command == "eject" && std::path::Path::new("disc-error").exists() {
+            let _ = output.write_all(b"{\"error\":{\"desc\":\"tray failed\"}}\n");
         } else if line.contains("query-blockstats") {
             let _ = writeln!(output, "{}", block_stats());
         } else {
             let _ = output.write_all(OK.as_bytes());
-        }
-        if line.contains("send-key") {
-            KEYS.fetch_add(1, Ordering::SeqCst);
-            append_line("fake-qemu.keys", "send-key");
         }
         let press = line.contains("system_powerdown").then(|| PRESSES.fetch_add(1, Ordering::SeqCst));
         if press.is_some() {

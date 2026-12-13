@@ -6,7 +6,7 @@ use std::path::Path;
 use guesthouse_core::extra_disks::DiskController;
 use guesthouse_core::snapshots::Shown as SnapshotShown;
 use guesthouse_ui::areas::storage::{
-    AutoSnapshotVm, CopiesVm, DiskControllerVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm,
+    AutoSnapshotVm, CopiesVm, DiscVm, DiskControllerVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm,
     SnapshotsVm, StorageArea,
 };
 
@@ -44,6 +44,24 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
 
     let choose_controller =
         off && entry.state != "paused" && !entry.is_installing() && m.kind == guesthouse_core::launch::LINUX;
+    if let Some(launch) = &m.launch {
+        let path = launch.disc.as_deref().or(launch.installer.as_deref());
+        let blocked = working.or_else(|| crate::actions::storage::disc_blocked(app, entry));
+        let locked = st.can_force(entry);
+        area.disc = Some(DiscVm {
+            title: "ISO".into(),
+            subtitle: path
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "No disc inserted".into()),
+            choose_shown: true,
+            can_choose: blocked.is_none(),
+            can_eject: blocked.is_none() && launch.disc.is_some(),
+            eject_label: if locked { "Force Eject" } else { "Eject" }.into(),
+            why_not: blocked.or(locked.then_some(guesthouse_core::control::DISC_LOCKED)).map(String::from),
+        });
+    }
+
     let extras = m
         .extra_disks
         .iter()

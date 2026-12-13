@@ -218,6 +218,8 @@ pub struct Launch {
     pub stick: Option<PathBuf>,
     /// An installer disc to boot from, while a machine is being installed.
     pub installer: Option<PathBuf>,
+    /// The user's removable CD. Never a setup disc and never first in the boot order.
+    pub disc: Option<PathBuf>,
     /// The answers the installer reads, on a disc of their own.
     pub answer_disc: Option<PathBuf>,
     /// The installer's kernel, when the installer disc is not to be booted by its own menu.
@@ -320,6 +322,14 @@ impl Launch {
                 return Some(format!("the {what} {} is not there", file.display()));
             }
         }
+        if let Some(path) = &self.disc
+            && !path.is_file()
+        {
+            return Some(format!(
+                "ISO not found: {}. Eject it in Storage or choose another.",
+                path.display()
+            ));
+        }
         for (idx, disk) in self.extra_disks.iter().enumerate() {
             if self.kind != LINUX && disk.controller != DiskController::Nvme {
                 return Some(format!("Extra disk {} requires a Linux guest for VirtIO block.", idx + 1));
@@ -419,6 +429,16 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             &format!("if=none,id=cd,format=raw,media=cdrom,readonly=on,file={}", value(installer)),
         ]);
         add(&["-device", "usb-storage,drive=cd,bootindex=0"]);
+    }
+    if let Some(disc) = &launch.disc {
+        add(&[
+            "-drive",
+            &format!("if=none,id=iso,format=raw,media=cdrom,readonly=on,file={}", value(disc)),
+            "-device",
+            "usb-bot,id=disc-usb,bus=xhci.0",
+            "-device",
+            "scsi-cd,id=disc,bus=disc-usb.0,lun=0,drive=iso",
+        ]);
     }
     // The firmware starts a kernel it is handed before it looks at any disk.
     if let Some(boot) = &launch.installer_boot {

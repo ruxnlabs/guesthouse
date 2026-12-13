@@ -27,6 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod clock;
+mod disc;
 mod ending;
 mod guard;
 mod helper;
@@ -184,6 +185,8 @@ struct Slot {
     /// What happened to the graphics process in this run, for the app to say.
     graphics: GraphicsNews,
     snapshotting: bool,
+    /// Serializes disc changes for this run and remembers a refused eject.
+    disc: Arc<Mutex<bool>>,
     /// The machine's screen sharing, when there is any.
     share: share::ShareSlot,
     /// The machine's install, when it has one.
@@ -274,7 +277,7 @@ impl Agent {
         }
     }
 
-    /// Only a snapshot or a simulated sleep waits for QEMU before answering the request.
+    /// Snapshots, simulated sleep and disc changes can wait for QEMU before answering.
     pub fn handle(&self, line: &str) -> String {
         let request = match protocol::parse_request(line) {
             Ok(request) => request,
@@ -304,6 +307,7 @@ impl Agent {
                 pairing.then(|| pairing_seconds.unwrap_or(crate::remote::PAIRING_SECONDS)),
                 requested(signed, rmhost.as_deref()),
             ),
+            Op::Disc { machine, path, force } => self.change_disc(&machine, path.as_deref(), force),
             Op::Shutdown { machine } => self.shut_down(&machine, None),
             Op::SyncClock { machine } => {
                 self.sync_clock(Some(&machine));
@@ -907,6 +911,7 @@ impl Agent {
         slot.graphics = GraphicsNews::default();
         slot.snapshotting = false;
         slot.again = None;
+        slot.disc = Arc::default();
         self.set(id, slot, new);
         Ok(slot.run)
     }

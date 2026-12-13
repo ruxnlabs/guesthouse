@@ -153,6 +153,7 @@ mod tests {
             firmware_vars: machines.join("demo").join(VARS_FILE),
             stick: None,
             installer: None,
+            disc: None,
             answer_disc: None,
             installer_boot: None,
             modes: vec![],
