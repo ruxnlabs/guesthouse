@@ -238,7 +238,9 @@ static size_t find_start_code(const uint8_t *buf, size_t len, size_t off, size_t
 }
 
 static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts, bool decode_vcl) {
-	uint8_t *avcc = decode_vcl ? malloc(len + 64) : NULL;
+	/* A unit behind a 3-byte start code grows by one byte (its 4-byte length), and every unit
+	 * takes at least 4 bytes of the input, so the AVCC copy is at most len + len / 4. */
+	uint8_t *avcc = decode_vcl ? malloc(len + len / 4 + 4) : NULL;
 	size_t avcc_len = 0;
 	size_t pos = 0, sc_len = 0;
 
