@@ -136,6 +136,9 @@ fn expected_like_run_sh() -> Vec<&'static str> {
         "unix:/s/Run/win/qmp.sock,server,nowait",
         "-serial",
         "file:/s/Run/win/serial.log",
+        // Not run.sh's: QEMU's own pid file, which tells a crash from a clean end.
+        "-pidfile",
+        "/s/Run/win/qemu.pid",
         "-netdev",
         "user,id=net,host-loopback=off",
         "-device",

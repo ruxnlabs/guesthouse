@@ -11,22 +11,23 @@
 use crate::control;
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
-use crate::protocol::{self, MachineState, Op, Response, StateChange};
+use crate::protocol::{self, GraphicsNews, MachineState, Op, Response, StateChange};
 use crate::state::{self, Event, Refused, Status};
 use crate::store;
 use crate::tools::{Programs, requested};
 use guesthouse_remote_view_core::pairing::Event as PairEvent;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod clock;
+mod ending;
 mod guard;
 mod install;
 use install::{Sizes, Tools};
@@ -158,6 +159,8 @@ struct Slot {
     vdec: Option<Pid>,
     /// When a graphics process was started in the place of one that ended (`guard`).
     host_restarts: Vec<Instant>,
+    /// What happened to the graphics process in this run, for the app to say.
+    graphics: GraphicsNews,
     /// The machine's screen sharing, when there is any.
     share: share::ShareSlot,
     /// The machine's install, when it has one.
@@ -167,6 +170,13 @@ struct Slot {
 impl Slot {
     fn status(&self) -> Status {
         self.status.clone().unwrap_or(Status::Stopped)
+    }
+
+    /// The slot as the app is told it, with `status` as its state.
+    fn told(&self, id: &str, status: &Status) -> MachineState {
+        let mut state = MachineState::new(id, status);
+        state.graphics = self.graphics.is_news().then(|| self.graphics.clone());
+        state
     }
 }
 
@@ -389,9 +399,9 @@ impl Agent {
         }
         ids.sort();
         ids.iter()
-            .map(|id| {
-                let status = slots.get(id).map_or(Status::Stopped, Slot::status);
-                MachineState::new(id, &status)
+            .map(|id| match slots.get(id) {
+                Some(slot) => slot.told(id, &slot.status()),
+                None => MachineState::new(id, &Status::Stopped),
             })
             .collect()
     }
@@ -655,6 +665,7 @@ impl Agent {
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
             &run_dir.join(PID_FILE),
+            &run_dir.join(launch::QEMU_PID_FILE),
             &run_dir.join(crate::security::TPM_PID_FILE),
             &run_dir.join(crate::security::TPM_SOCKET),
             &run_dir.join(vdec::VDEC_SOCKET_FILE),
@@ -731,11 +742,7 @@ impl Agent {
     fn watch_child(&self, id: &str, run: u64, mut child: std::process::Child, run_dir: &Path) {
         let status = child.wait();
         let _ = fs::remove_file(run_dir.join(PID_FILE));
-        let event = match status {
-            Ok(status) if status.success() => Event::Exited { clean: true, reason: String::new() },
-            Ok(status) => Event::Exited { clean: false, reason: failure_reason(run_dir, status) },
-            Err(error) => Event::Exited { clean: false, reason: format!("cannot wait for QEMU: {error}") },
-        };
+        let event = Event::Exited(ending::of_child(run_dir, status));
         self.share_stop(id);
         self.stop_vdec(id, run_dir);
         self.stop_host(id);
@@ -794,6 +801,7 @@ impl Agent {
                 continue;
             }
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
+            let found = ending::Found::now(&entry.path());
             let run = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
@@ -812,17 +820,19 @@ impl Agent {
                 thread::spawn(move || agent.share_when_ready(&id));
             }
             let agent = self.clone();
-            thread::spawn(move || agent.watch_found(&id, run, &pid, &file));
+            thread::spawn(move || agent.watch_found(&id, run, &pid, &file, &found));
         }
     }
 
-    /// Watches a QEMU that is not our child, by looking for it.
-    fn watch_found(&self, id: &str, run: u64, pid: &Pid, pid_file: &Path) {
+    /// Watches a QEMU that is not our child, by looking for it. The exit status of a process
+    /// that is not our child is not ours to know; how it ended is judged from what it left
+    /// (`ending::Found`), and said as not known when nothing tells.
+    fn watch_found(&self, id: &str, run: u64, pid: &Pid, pid_file: &Path, found: &ending::Found) {
         while process::is_running(pid) {
             thread::sleep(ADOPTED_POLL);
         }
         let _ = fs::remove_file(pid_file);
-        // The exit status of a process that is not our child is not ours to know.
+        let ending = pid_file.parent().map(|run_dir| found.ending(run_dir)).unwrap_or_default();
         self.share_stop(id);
         if let Some(run_dir) = pid_file.parent() {
             self.stop_vdec(id, run_dir);
@@ -832,7 +842,7 @@ impl Agent {
             self.stop_tpm(run_dir);
             crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
         }
-        self.apply(id, Some(run), Event::Exited { clean: true, reason: String::new() });
+        self.apply(id, Some(run), Event::Exited(ending));
     }
 
     /// A start: applies it and opens a new run.
@@ -843,6 +853,7 @@ impl Agent {
         slot.run += 1;
         slot.ticket += 1;
         slot.pid = None;
+        slot.graphics = GraphicsNews::default();
         self.set(id, slot, new);
         Ok(slot.run)
     }
@@ -880,9 +891,30 @@ impl Agent {
             new.name(),
             new.reason().map(|r| format!(": {r}")).unwrap_or_default()
         );
-        let line = StateChange::line(MachineState::new(id, &new));
+        if new == Status::Stopped {
+            slot.graphics = GraphicsNews::default();
+        }
+        let line = StateChange::line(slot.told(id, &new));
         slot.status = Some(new);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+    }
+
+    /// Notes what happened to the graphics process of `run`, and tells everyone the machine's
+    /// state again when `tell`: news that changes no status is news all the same.
+    fn note_graphics(&self, id: &str, run: u64, tell: bool, change: impl FnOnce(&mut GraphicsNews)) {
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
+            return;
+        };
+        // A graphics watcher can finish after the shutdown or QEMU's own exit.
+        if !slot.status().is_alive() || matches!(slot.status, Some(Status::ShuttingDown { .. })) {
+            return;
+        }
+        change(&mut slot.graphics);
+        if tell {
+            let line = StateChange::line(slot.told(id, &slot.status()));
+            lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+        }
     }
 }
 
@@ -894,18 +926,6 @@ fn id_of(run_dir: &Path) -> String {
 /// A lock that a panicking thread did not poison for good: the data is plain state.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Why QEMU ended badly: the first line it printed, else how it ended.
-fn failure_reason(run_dir: &Path, status: ExitStatus) -> String {
-    if let Some(line) = first_line(&run_dir.join(LOG_FILE)) {
-        return line;
-    }
-    match (status.code(), status.signal()) {
-        (Some(code), _) => format!("QEMU exited with status {code}"),
-        (None, Some(signal)) => format!("QEMU was stopped by signal {signal}"),
-        (None, None) => "QEMU ended".into(),
-    }
 }
 
 /// The first line of a file that is not blank, cut to a reasonable length.

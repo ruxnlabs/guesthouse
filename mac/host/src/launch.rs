@@ -45,6 +45,10 @@ pub const SCALE_FILE: &str = "opt/com.ruxn.guesthouse/scale";
 /// The firmware file a Linux guest reads its keyboard's layout from, as XKB names it: the layout,
 /// and the variant after a space (`de`, `ch fr`). Only when the Mac's is known.
 pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
+/// QEMU's own pid file in the run folder (`-pidfile`). QEMU removes it on its way out, so one left
+/// behind by a QEMU that is gone tells it never got there: it crashed or was killed. That is how
+/// an agent that found the machine running tells such an end from a guest powering off.
+pub const QEMU_PID_FILE: &str = "qemu.pid";
 
 /// The clipboard's port: a serial port of virtio's with this name, which the Mac has as a socket
 /// in the run folder (`clipboard`). A Linux guest has it as `/dev/virtio-ports/NAME`, a Windows
@@ -348,6 +352,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.control_socket))]);
     // QEMU takes all after `file:` as the path, commas too.
     add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
+    add(&["-pidfile", &path(&launch.run_dir.join(QEMU_PID_FILE))]);
     // Networking: user-mode NAT with host loopback disabled by default, vmnet bridged, or disabled.
     let linux = launch.kind == LINUX;
     let mut nic_device = NETWORK_DEVICE.to_string();

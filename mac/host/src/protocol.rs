@@ -205,13 +205,50 @@ pub fn install_event_line(info: &crate::install::state::InstallInfo) -> String {
     value.to_string()
 }
 
-/// A machine's state, as in a listing and in a state change.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+/// `failure` of a machine that could not start.
+pub const FAILURE_START: &str = "start";
+/// `failure` of a machine that had been running and ended without being asked.
+pub const FAILURE_RUN: &str = "run";
+
+/// A machine's state, as in a listing and in a state change. What came after `reason` is left
+/// out when there is nothing to say, and is absent from older agents' lines.
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineState {
     /// The machine's folder name.
     pub machine: String,
     pub state: String,
     pub reason: Option<String>,
+    /// With `failed`: `FAILURE_START` or `FAILURE_RUN`. A string, so a word a newer agent adds
+    /// does not stop an older app from reading the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// With `failed`: the file that tells more, QEMU's log or the graphics process's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+    /// What happened to the graphics process in this run, when anything did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics: Option<GraphicsNews>,
+}
+
+/// The graphics process of a run: started again in the place of one that ended, or lost.
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct GraphicsNews {
+    /// How many times another graphics process took the place of one that ended.
+    #[serde(default)]
+    pub restarts: u32,
+    /// It ended and none could take its place, so the machine was stopped.
+    #[serde(default)]
+    pub lost: bool,
+    /// The last line the one that ended printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+}
+
+impl GraphicsNews {
+    /// Whether there is anything to tell.
+    pub fn is_news(&self) -> bool {
+        self.restarts > 0 || self.lost
+    }
 }
 
 impl MachineState {
@@ -220,6 +257,15 @@ impl MachineState {
             machine: machine.to_string(),
             state: status.name(),
             reason: status.reason().map(String::from),
+            failure: status.stage().map(|stage| {
+                match stage {
+                    crate::state::Stage::Start => FAILURE_START,
+                    crate::state::Stage::Run => FAILURE_RUN,
+                }
+                .to_string()
+            }),
+            log: status.log().map(|path| path.display().to_string()),
+            graphics: None,
         }
     }
 }
@@ -425,10 +471,12 @@ mod tests {
             Response::error(2, "no such machine").to_line(),
             r#"{"v":1,"id":2,"ok":false,"error":"no such machine"}"#
         );
-        let state = MachineState::new("win", &Status::Failed { reason: "bad disk".into() });
+        let failed =
+            Status::Failed { reason: "bad disk".into(), stage: crate::state::Stage::Start, log: None };
+        let state = MachineState::new("win", &failed);
         assert_eq!(
             StateChange::line(state),
-            r#"{"v":1,"event":"state","machine":"win","state":"failed","reason":"bad disk"}"#
+            r#"{"v":1,"event":"state","machine":"win","state":"failed","reason":"bad disk","failure":"start"}"#
         );
         let state = MachineState::new("win", &Status::ShuttingDown { stalled: true });
         let line = StateChange::line(state);
@@ -465,6 +513,38 @@ mod tests {
         }
         let line = share_event_line(&ShareInfo::off("w"));
         assert!(line.contains(r#""event":"share""#) && line.contains(r#""state":"off""#));
+    }
+
+    #[test]
+    fn a_crash_in_the_middle_of_a_run_is_told_and_older_lines_still_read() {
+        let crashed = Status::Failed {
+            reason: "QEMU crashed (signal 11, SIGSEGV)".into(),
+            stage: crate::state::Stage::Run,
+            log: Some("/Run/win/qemu.log".into()),
+        };
+        let mut state = MachineState::new("win", &crashed);
+        state.graphics = Some(GraphicsNews { restarts: 1, lost: false, said: Some("gone".into()) });
+        let line = StateChange::line(state.clone());
+        assert!(line.contains(r#""failure":"run","log":"/Run/win/qemu.log""#), "{line}");
+        assert!(line.contains(r#""graphics":{"restarts":1,"lost":false,"said":"gone"}"#), "{line}");
+        let back: MachineState = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, state);
+        // A line of an older agent: none of the new fields.
+        let old = r#"{"v":1,"event":"state","machine":"win","state":"failed","reason":"bad disk"}"#;
+        let read: MachineState = serde_json::from_str(old).unwrap();
+        assert_eq!((read.failure, read.log, read.graphics), (None, None, None));
+        let listing = r#"{"v":1,"id":1,"ok":true,"machines":[{"machine":"a","state":"off","reason":null}]}"#;
+        let read: Response = serde_json::from_str(listing).unwrap();
+        assert_eq!(read.machines.unwrap()[0].failure, None);
+        // A word a newer agent may add, and a graphics part with fields left out, still read.
+        let newer =
+            r#"{"machine":"a","state":"failed","reason":"r","failure":"later","graphics":{},"more":1}"#;
+        let read: MachineState = serde_json::from_str(newer).unwrap();
+        assert_eq!(read.failure.as_deref(), Some("later"));
+        assert_eq!(read.graphics, Some(GraphicsNews::default()));
+        // Nothing new is written when there is nothing to say.
+        let plain = StateChange::line(MachineState::new("a", &Status::Running));
+        assert!(!plain.contains("failure") && !plain.contains("graphics") && !plain.contains("log"));
     }
 
     #[test]
