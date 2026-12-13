@@ -184,10 +184,14 @@ while True:
                     s = line.decode("utf-8", errors="replace").strip()
                     if not s:
                         continue
+                    req = None
                     try:
-                        resp = handle(json.loads(s))
+                        req = json.loads(s)
+                        resp = handle(req)
                     except Exception as exc:
                         resp = {"ok": False, "error": str(exc)}
+                    if isinstance(req, dict) and "sync_id" in req:
+                        resp["sync_id"] = req["sync_id"]
                     port.write((json.dumps(resp) + "\n").encode("utf-8"))
     except OSError:
         time.sleep(2)

@@ -30,6 +30,7 @@ const UP: Fakes = Fakes { runs: true, refuse: "", syncs: true };
 fn fake_qmp(run: &Path, fakes: Fakes, said: Sender<String>) {
     let listener = UnixListener::bind(run.join("qmp.sock")).unwrap();
     thread::spawn(move || {
+        let mut lost_stop = false;
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let mut writer = stream.try_clone().unwrap();
@@ -41,6 +42,11 @@ fn fake_qmp(run: &Path, fakes: Fakes, said: Sender<String>) {
             let request: Value = serde_json::from_str(&line).unwrap();
             let command = request["execute"].as_str().unwrap_or_default().to_string();
             let _ = said.send(format!("qmp {command}"));
+            if fakes.refuse == "lost-stop" && (command == "stop" || (lost_stop && command == "query-status"))
+            {
+                lost_stop = true;
+                continue;
+            }
             let reply = match command.as_str() {
                 "query-status" => format!(r#"{{"return": {{"running": {}, "status": "x"}}}}"#, fakes.runs),
                 name if name == fakes.refuse => {
@@ -65,7 +71,10 @@ fn fake_guest(run: &Path, fakes: Fakes, said: Sender<String>) {
                 let op = request["op"].as_str().unwrap_or_default().to_string();
                 let _ = said.send(format!("guest {op}"));
                 let reply = match op.as_str() {
-                    "sync" if fakes.syncs => serde_json::json!({"ok": true}),
+                    "sync" if fakes.syncs => {
+                        assert!(request["sync_id"].is_u64());
+                        json!({"ok": true, "sync_id": request["sync_id"]})
+                    }
                     "hello" => serde_json::json!({"ok": true, "guest": "linux", "version": 3,
                         "clock_ms": now_ms()}),
                     _ => serde_json::json!({"ok": false, "error": format!("Unknown operation: {op}")}),
@@ -209,6 +218,18 @@ fn when_qemu_will_not_go_on_the_snapshot_is_kept_and_the_machine_is_listed_pause
 }
 
 #[test]
+fn an_unconfirmed_stop_aborts_the_snapshot_and_undoes_the_temporary_hold() {
+    let world = World::new(Status::Running, Fakes { refuse: "lost-stop", ..UP });
+    assert_eq!(world.ask("Unconfirmed")["ok"], false);
+    assert_eq!(
+        world.said()[..5],
+        ["guest sync", "qmp query-status", "qmp stop", "qmp query-status", "qmp cont"]
+    );
+    assert!(world.snapshots().is_empty());
+    assert_eq!(world.state(), "running");
+}
+
+#[test]
 fn when_qemu_will_not_hold_the_machine_no_snapshot_is_taken_and_nothing_continued() {
     let world = World::new(Status::Running, Fakes { refuse: "stop", ..UP });
     let answer = world.ask("Unheld");
@@ -252,6 +273,10 @@ fn both_helpers_write_the_disks_out_when_asked() {
     );
     let windows = WIN_AGENT_SCRIPT.split("\n        'sync' {\n").nth(1).unwrap();
     let windows = windows.split("\n        }\n").next().unwrap();
-    assert!(windows.contains("Write-VolumeCache -DriveLetter $_.DriveLetter -ErrorAction Stop"), "{windows}");
+    let flush = windows.find("Write-VolumeCache -DriveLetter $letter -ErrorAction Stop").unwrap();
+    for check in ["$disk.IsReadOnly", "$partition.IsReadOnly", "[GhVioPort]::ReadOnlyVolume"] {
+        assert!(windows[..flush].contains(check), "{windows}");
+    }
+    assert!(windows.contains("if ($failure) { throw $failure }"));
     assert!(windows.contains("return @{ ok = $true }"));
 }

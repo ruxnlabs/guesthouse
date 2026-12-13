@@ -22,6 +22,7 @@ use crate::snapshots::{self, Hold, Taken};
 use crate::state::Event;
 use serde_json::json;
 use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// How long the guest has to write its disks out before the snapshot goes on without it.
@@ -85,7 +86,11 @@ impl Hold for AgentHold<'_> {
             return false;
         }
         let socket = guest_channel::socket_path(&self.agent.shared.config.machines, self.id);
-        match guest_channel::call(&socket, &json!({"op": "sync"}), FLUSH_TIMEOUT) {
+        // The helper may finish after we give up the port. Identify even a late error
+        // so the next caller cannot mistake it for its own answer.
+        static NEXT_SYNC: AtomicU64 = AtomicU64::new(1);
+        let request = json!({"op": "sync", "sync_id": NEXT_SYNC.fetch_add(1, Ordering::Relaxed)});
+        match guest_channel::call(&socket, &request, FLUSH_TIMEOUT) {
             Ok(_) => true,
             Err(why) => {
                 eprintln!(

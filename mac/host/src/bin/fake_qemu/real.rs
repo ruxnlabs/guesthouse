@@ -28,7 +28,7 @@ mod fake_parent;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::exit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -42,6 +42,8 @@ struct Quirks {
     first_press_ignored: bool,
 }
 
+/// A stop and a subsequent status query can arrive on different connections.
+static RUNNING: AtomicBool = AtomicBool::new(true);
 /// How many times `system_powerdown` has been asked, over all connections.
 static PRESSES: AtomicUsize = AtomicUsize::new(0);
 /// How many keys have been sent, over all connections.
@@ -124,7 +126,17 @@ fn answer(stream: UnixStream, quirks: Quirks) {
     };
     let _ = writeln!(output, "{GREETING}");
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
-        if line.contains("query-blockstats") {
+        if line.contains("\"stop\"") {
+            RUNNING.store(false, Ordering::SeqCst);
+        } else if line.contains("\"cont\"") {
+            RUNNING.store(true, Ordering::SeqCst);
+        }
+        if line.contains("query-status") {
+            let running = RUNNING.load(Ordering::SeqCst);
+            let status = if running { "running" } else { "paused" };
+            let _ =
+                writeln!(output, "{}", serde_json::json!({"return": {"running":running, "status":status}}));
+        } else if line.contains("query-blockstats") {
             let _ = writeln!(output, "{}", block_stats());
         } else {
             let _ = output.write_all(OK.as_bytes());
