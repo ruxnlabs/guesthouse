@@ -5,7 +5,7 @@
 //! - The guest's helper is asked to `sync` while the guest runs (not when it is paused: it could not
 //!   answer). An older helper says it does not know the request, a busy port says nothing within
 //!   `FLUSH_TIMEOUT`; either way the snapshot is taken without it and says so.
-//! - Then, with the turn of QMP `stop` and `cont` held (`Shared::run_state`, the pause path's), QEMU is
+//! - Then, with the turn of QMP `stop` and `cont` held (`Slot::run_state`, the pause path's), QEMU is
 //!   asked `query-status`: what QEMU says decides, not the listing, as a pause or continue asked a
 //!   moment ago may still wait for its turn. Running: `stop`, the clones, `cont`, the clock set as
 //!   after Continue. Held already: the clones only, and it stays held.
@@ -21,8 +21,8 @@ use crate::guest_channel;
 use crate::snapshots::{self, Hold, Taken};
 use crate::state::Event;
 use serde_json::json;
-use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// How long the guest has to write its disks out before the snapshot goes on without it.
@@ -59,7 +59,9 @@ impl Agent {
             Status::Starting => Err("the machine is still starting; take the snapshot once it runs".into()),
             Status::ShuttingDown { .. } => Err("the machine is shutting down".into()),
             Status::Running | Status::Paused => {
+                let run_state = self.run_state(id);
                 let mut hold = AgentHold {
+                    run_state: &run_state,
                     agent: self,
                     id,
                     guest_runs: status == Status::Running,
@@ -90,6 +92,7 @@ struct AgentHold<'a> {
     guest_runs: bool,
     /// The turn of QMP `stop` and `cont`, from `stop` until `cont`, or until the snapshot is done
     /// when the machine stood held: a continue asked meanwhile waits for it.
+    run_state: &'a Mutex<()>,
     turn: Option<MutexGuard<'a, ()>>,
     /// QEMU went on after the clones.
     continued: bool,
@@ -119,7 +122,7 @@ impl Hold for AgentHold<'_> {
     }
 
     fn stop(&mut self) -> Result<bool, String> {
-        let turn = lock(&self.agent.shared.run_state);
+        let turn = lock(self.run_state);
         let socket = self.agent.control_socket(self.id);
         let status = control::call(&socket, "query-status", None).map_err(|error| {
             format!("QEMU did not answer, so the machine was not held for a snapshot: {error}")

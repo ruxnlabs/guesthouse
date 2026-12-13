@@ -15,7 +15,8 @@
 //!
 //! The state changes at once, as for a shutdown, and a thread then tells QEMU, so a request
 //! never waits on it. A refusal rolls the state back unless another request has superseded it.
-//! A lost stop reply is checked against QEMU before rolling back. The threads take turns (`Shared::run_state`) and send only for the latest
+//! A lost stop reply is checked against QEMU before rolling back.
+//! The threads take turns per machine (`Slot::run_state`) and send only for the latest
 //! ask, so `stop` and `cont` reach QEMU in the order they were asked. QMP takes one client per
 //! socket, so each is one short conversation (`control`), as every other use of it.
 
@@ -24,6 +25,7 @@ use crate::control;
 use crate::state::{self, Event};
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -32,9 +34,13 @@ const TRIES: u32 = 3;
 const AGAIN_AFTER: Duration = Duration::from_millis(500);
 
 impl Agent {
+    pub(super) fn run_state(&self, id: &str) -> Arc<Mutex<()>> {
+        lock(&self.shared.slots).entry(id.to_owned()).or_default().run_state.clone()
+    }
+
     /// Holds a running machine.
     pub(super) fn pause(&self, id: &str) -> Result<(), String> {
-        if let Some(ticket) = self.change(id, Event::Pause)? {
+        if let Some(ticket) = self.change(id, Event::Pause, None)? {
             let agent = self.clone();
             let id = id.to_string();
             thread::spawn(move || agent.tell(&id, ticket, "stop"));
@@ -43,8 +49,8 @@ impl Agent {
     }
 
     /// Lets a paused machine go on, and sets its guest's clock.
-    pub(super) fn resume(&self, id: &str) -> Result<(), String> {
-        if let Some(ticket) = self.change(id, Event::Continue)? {
+    pub(super) fn resume(&self, id: &str, expected: Option<u64>) -> Result<(), String> {
+        if let Some(ticket) = self.change(id, Event::Continue, expected)? {
             let agent = self.clone();
             let id = id.to_string();
             thread::spawn(move || agent.tell(&id, ticket, "cont"));
@@ -53,9 +59,18 @@ impl Agent {
     }
 
     /// Applies a pause or continue asked for: its ticket, or none when it changes nothing.
-    fn change(&self, id: &str, event: Event) -> Result<Option<u64>, String> {
+    /// A sleep or wake can only act if no newer request has taken its place.
+    pub(super) fn change(
+        &self,
+        id: &str,
+        event: Event,
+        expected: Option<u64>,
+    ) -> Result<Option<u64>, String> {
         let mut slots = lock(&self.shared.slots);
         let slot = slots.entry(id.to_string()).or_default();
+        if expected.is_some_and(|ticket| slot.ticket != ticket) {
+            return Ok(None);
+        }
         if event == Event::Pause && slot.install.is_running() {
             return Err("the machine is being installed; it cannot be paused".into());
         }
@@ -73,7 +88,8 @@ impl Agent {
     /// Keep the requested state until QEMU confirms it or refuses it. An unanswered
     /// stop may have succeeded, so keep Continue available when even query-status failed.
     fn tell(&self, id: &str, ticket: u64, command: &str) {
-        let turn = lock(&self.shared.run_state);
+        let run_state = self.run_state(id);
+        let _turn = lock(&run_state);
         if !self.is_latest(id, ticket) {
             return;
         }
@@ -89,6 +105,10 @@ impl Agent {
         } else {
             self.continue_guest(id)
         };
+        self.finish_change(id, ticket, command, result);
+    }
+
+    pub(super) fn finish_change(&self, id: &str, ticket: u64, command: &str, result: io::Result<()>) {
         let mut slots = lock(&self.shared.slots);
         let Some(slot) = slots.get_mut(id).filter(|slot| slot.ticket == ticket) else { return };
         slot.resume_pending = false;
@@ -100,14 +120,14 @@ impl Agent {
             }
         } else if command == "cont" {
             drop(slots);
-            drop(turn);
             self.sync_clock(Some(id));
         }
     }
 
     /// Wait for any in-flight stop. A superseded Continue may never have reached QEMU.
     pub(super) fn prepare_shutdown(&self, id: &str, ticket: u64, needs_cont: bool) -> bool {
-        let _turn = lock(&self.shared.run_state);
+        let run_state = self.run_state(id);
+        let _turn = lock(&run_state);
         if !self.is_latest(id, ticket) {
             return false;
         }
@@ -164,7 +184,7 @@ pub(super) fn found(id: &str, socket: &Path) -> Status {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agent::Config;
     use crate::process;
@@ -217,7 +237,7 @@ mod tests {
         heard
     }
 
-    fn config(machines: PathBuf) -> Config {
+    pub(in crate::agent) fn config(machines: PathBuf) -> Config {
         Config {
             machines,
             qemu: None,
@@ -345,7 +365,8 @@ mod tests {
     #[test]
     fn shutdown_takes_over_a_continue_that_has_not_reached_qemu() {
         let (_dir, agent, heard) = agent_with(Status::Paused, "");
-        let turn = lock(&agent.shared.run_state);
+        let run_state = agent.run_state("m");
+        let turn = lock(&run_state);
         assert_eq!(ask(&agent, "continue")["ok"], true);
         assert_eq!(state(&agent), "running");
         assert_eq!(ask(&agent, "shutdown")["ok"], true);
@@ -381,7 +402,7 @@ mod tests {
         let heard = fake_qmp(&machines, "m", held, "lose-stop-reply");
         let agent = Agent::new(config(machines));
         lock(&agent.shared.slots).entry("m".into()).or_default().status = Some(Status::Running);
-        let ticket = agent.change("m", Event::Pause).unwrap().unwrap();
+        let ticket = agent.change("m", Event::Pause, None).unwrap().unwrap();
         agent.tell("m", ticket, "stop");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
@@ -417,7 +438,8 @@ mod tests {
     fn a_pause_overtaken_by_a_continue_leaves_the_machine_running() {
         let (_dir, agent, heard) = agent_with(Status::Running, "");
         // Both asked before either thread can have spoken: the latest ask wins.
-        let turn = lock(&agent.shared.run_state);
+        let run_state = agent.run_state("m");
+        let turn = lock(&run_state);
         assert_eq!(ask(&agent, "pause")["ok"], true);
         assert_eq!(ask(&agent, "continue")["ok"], true);
         drop(turn);

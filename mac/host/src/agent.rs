@@ -34,6 +34,7 @@ mod install;
 use install::{Sizes, Tools};
 mod pairing;
 mod pause;
+mod power;
 mod share;
 mod shared_folder;
 mod shutdown;
@@ -170,6 +171,9 @@ struct Slot {
     ticket: u64,
     /// Continue was requested, but QEMU has not yet acknowledged it.
     resume_pending: bool,
+    /// Serialize pause, continue and snapshots per QEMU. One silent machine must not
+    /// take the other machines' entire sleep budget.
+    run_state: Arc<Mutex<()>>,
     pid: Option<Pid>,
     /// The machine's graphics process.
     host: Option<Pid>,
@@ -206,9 +210,8 @@ struct Shared {
     config: Config,
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
-    /// Held while QMP `stop` or `cont` is sent, so they reach QEMU in the order asked (`pause`), and
-    /// by a snapshot from its `stop` to its `cont` (`snapshot`).
-    run_state: Mutex<()>,
+    sleep: Mutex<Option<power::Sleep>>,
+    debug_power: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
     subscribers: Mutex<Vec<(u64, Sender<String>)>>,
@@ -238,12 +241,17 @@ impl Drop for Subscription {
 impl Agent {
     /// An agent for `config`, which first finds the machines still running from before.
     pub fn new(config: Config) -> Agent {
+        Self::with_power_option(config, std::env::var("GUESTHOUSE_DEBUG_POWER").ok().as_deref())
+    }
+
+    fn with_power_option(config: Config, debug: Option<&str>) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
+                debug_power: !config.signed && debug == Some("1"),
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
-                run_state: Mutex::new(()),
+                sleep: Mutex::new(None),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
@@ -266,8 +274,7 @@ impl Agent {
         }
     }
 
-    /// Answers one request line with one answer line. Never waits on QEMU, but for `snapshot`,
-    /// which answers once its clones are made (`snapshot`).
+    /// Only a snapshot or a simulated sleep waits for QEMU before answering the request.
     pub fn handle(&self, line: &str) -> String {
         let request = match protocol::parse_request(line) {
             Ok(request) => request,
@@ -316,7 +323,8 @@ impl Agent {
             }
             Op::Reset { machine } => self.reset(&machine),
             Op::Pause { machine } => self.pause(&machine),
-            Op::Continue { machine } => self.resume(&machine),
+            Op::Continue { machine } => self.resume(&machine, None),
+            Op::DebugPower { event } => self.debug_power(&event),
             Op::Snapshot { machine, name } => match self.snapshot(&machine, &name) {
                 Ok(taken) => {
                     let mut response = Response::ok(id);

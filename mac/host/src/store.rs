@@ -104,6 +104,9 @@ struct Settings {
     /// Whether the machine starts when Guesthouse opens at login.
     #[serde(default)]
     start_with_pc: bool,
+    /// Hold a running guest while the Mac sleeps. Off unless explicitly requested.
+    #[serde(default)]
+    pause_on_sleep: bool,
     #[serde(default)]
     remote_port: Option<u16>,
     /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
@@ -187,6 +190,7 @@ pub struct Machine {
     pub memory_give_back: bool,
     /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
     pub tso: bool,
+    pub pause_on_sleep: bool,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     /// Host folder shared with this machine, if set.
@@ -323,6 +327,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         start_with_pc: settings.start_with_pc,
         memory_give_back,
         tso,
+        pause_on_sleep: settings.pause_on_sleep,
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only: settings.shared_folder_read_only,
