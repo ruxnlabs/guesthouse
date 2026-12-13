@@ -26,7 +26,7 @@ With the person's whole account, as any program of theirs:
 
 - `guesthouse-pvg-host`, the graphics process in `mac/pvg-host`, one per machine. It serves the machine's graphics device, Kosmodrom's, with `libkosm_host.dylib`: the guest's work runs on Metal 4 in this process, so if it fails, it's this process that goes, not QEMU or the agent. It hands the guest's picture to the viewer as IOSurfaces, through `rmframes`, with no copy on the way. It maps all of the guest's memory and uses the Mac's GPU.
 - QEMU, with the `pvg-fwd` device from `qemu/mac/`, made with `kosm-only=on`. The machine's RAM is shared memory. `pvg-fwd` shows the guest a PCI device with Kosmodrom's BAR 4 and hands the graphics process the guest's memory and Kosmodrom's doorbell over a socket. The interrupts come back the same way. QEMU has the hypervisor entitlement.
-- `guesthouse-share`, the WebDAV server of a Windows machine's shared folder (`shared/share`). QEMU starts one for each connection the guest makes to `10.0.2.4` on port 80, and it reads and writes the shared folder.
+- `guesthouse-share`, the WebDAV server for a Windows machine's shared folder (`shared/share`). QEMU forwards connections from the guest to `10.0.2.4` on port 80. The server applies the folder's read-only or read-write setting.
 - `rmhost`, while a machine may be seen from another device. It listens on the network, on the machine's port, and has a QEMU monitor socket of its own.
 
 In a sandbox each enters by itself, once it has opened what it needs:
