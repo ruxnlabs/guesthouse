@@ -605,7 +605,7 @@ mod tests {
         assert!(!script.contains("-EncodedCommand"));
         assert!(!script.contains("Say 'replaced'"));
         assert!(script.contains("-File "));
-        assert!(script.contains("if ((State) -eq 'Ready')"));
+        assert!(script.contains("((State) -eq 'Ready') -and ($agentTask.GetInstances(0).Count -eq 0)"));
         assert!(script.contains("if ((State) -eq 'Running')"));
         assert!(WIN_AGENT_SCRIPT.contains(r#"Move("$dir\pending", "$dir\confirmed")"#));
         let steps = [

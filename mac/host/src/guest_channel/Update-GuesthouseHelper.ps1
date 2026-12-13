@@ -83,12 +83,17 @@ function State {
         default { 'Other' }
     }
 }
+function Stopped {
+    # IgnoreNew is the default policy. Do not lose the start to a retiring
+    # instance even when the registered task already reports Ready.
+    ((State) -eq 'Ready') -and ($agentTask.GetInstances(0).Count -eq 0)
+}
 function Stop-Helper {
-    if ((State) -eq 'Ready') { return }
+    if (Stopped) { return }
     $agentTask.Stop(0)
     for ($i = 0; $i -lt 50; $i++) {
-        if ((State) -eq 'Ready') { return }
         Start-Sleep -Milliseconds 200
+        if (Stopped) { return }
     }
     throw 'helper did not stop'
 }
@@ -114,7 +119,7 @@ try {
         $watch = [Diagnostics.Stopwatch]::StartNew()
         while ($watch.Elapsed.TotalSeconds -lt 13) {
             if ([IO.File]::Exists($confirmed)) { break }
-            if ((State) -eq 'Ready') { break }
+            if (Stopped) { break }
             Start-Sleep -Milliseconds 250
         }
     }
