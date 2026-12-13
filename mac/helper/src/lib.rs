@@ -9,7 +9,7 @@ mod guest_memory;
 #[cfg(target_os = "macos")]
 mod guest_ram;
 #[cfg(target_os = "macos")]
-mod jail;
+pub mod jail;
 #[cfg(target_os = "macos")]
 pub mod keep;
 #[cfg(target_os = "macos")]

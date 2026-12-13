@@ -48,6 +48,10 @@ pub enum Otherwise {
 /// What a rule is about. Each is a fixed set of the sandbox's operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
+    /// Connect to a Unix socket at this path.
+    Connect,
+    /// Every kind of reading, extended attributes included.
+    AnyRead,
     /// Read files and their metadata, and list folders.
     Read,
     /// Write files, make them, and remove or rename them: not their metadata.
@@ -63,6 +67,8 @@ pub enum Access {
 impl Access {
     fn operations(self) -> &'static str {
         match self {
+            Self::Connect => "network-outbound",
+            Self::AnyRead => "file-read*",
             Self::Read => "file-read-data file-read-metadata",
             Self::Change => "file-write-data file-write-create file-write-unlink",
             Self::Unlink => "file-write-unlink",
@@ -161,6 +167,10 @@ impl Plan {
         let mut profile = Profile { text: String::from("(version 1)\n"), parameters: Vec::new() };
         let refused = self.otherwise == Otherwise::Refused;
         profile.line(if refused { "(deny default)" } else { "(allow default)" });
+        // A path rule may let a client connect to one socket within a general network refusal.
+        if self.network == refused {
+            profile.line(if self.network { "(allow network*)" } else { "(deny network*)" });
+        }
         for rule in &self.rules {
             let filter = match &rule.place {
                 Place::Anywhere => String::new(),
@@ -179,9 +189,6 @@ impl Plan {
             profile.line(&format!("({verb} {}{filter})", rule.access.operations()));
         }
         // Only what differs from the default needs a rule.
-        if self.network == refused {
-            profile.line(if self.network { "(allow network*)" } else { "(deny network*)" });
-        }
         if self.programs == refused {
             let verb = if self.programs { "allow" } else { "deny" };
             profile.line(&format!("({verb} process-fork process-exec*)"));
@@ -400,6 +407,20 @@ mod tests {
         assert!(!profile.text.contains("Shared") && !profile.text.contains("(allow default)"));
         assert_eq!(profile.parameters, [("PATH0".to_owned(), odd.as_os_str().as_bytes().to_vec())]);
         assert_eq!(profile.text.matches("(param \"PATH0\")").count(), 3, "one parameter, used three times");
+    }
+
+    #[test]
+    fn one_socket_can_be_reached_after_the_network_is_refused() {
+        let plan = Plan {
+            otherwise: Otherwise::Allowed,
+            rules: vec![Rule::allow(Access::Connect, Place::Exactly("/tmp/one.sock".into()))],
+            ..Plan::nothing()
+        };
+        let profile = plan.profile();
+        assert!(
+            profile.text.contains("(deny network*)\n(allow network-outbound (literal (param \"PATH0\")))\n")
+        );
+        assert_eq!(profile.parameters, [("PATH0".to_owned(), b"/tmp/one.sock".to_vec())]);
     }
 
     #[test]

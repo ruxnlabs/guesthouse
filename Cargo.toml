@@ -14,6 +14,7 @@ members = [
     "mac/host",
     "mac/pvg-host",
     "mac/screen",
+    "mac/vdec",
     "guest/linux/kosm-panel",
     "guest/linux/presenter",
     "guest/nvapi-shim",
