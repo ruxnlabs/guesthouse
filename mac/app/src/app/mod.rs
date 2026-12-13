@@ -393,6 +393,9 @@ impl App {
             self.set_toast("Wait until the driver is ready for the next start", false);
             return;
         }
+        if actions::work::refuse(self, &entry.machine.id) {
+            return;
+        }
         if entry.is_busy() {
             return;
         }
@@ -559,6 +562,7 @@ impl App {
                     }
                 }
             }
+            AppMsg::Work(msg) => actions::work::handle(self, msg),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
                 return (false, true);

@@ -8,11 +8,18 @@ use guesthouse_ui::areas::storage::{
     AutoSnapshotVm, CopiesVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
 };
 
+use crate::actions::work;
 use crate::app::{App, MachineEntry};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
     let m = &entry.machine;
-    let off = !entry.is_busy();
+    let stopped = !entry.is_busy();
+    // While a copy, a snapshot or a disk change runs, the card says so and its buttons wait.
+    let working = work::of(app, &m.id).map(work::Kind::doing);
+    let off = stopped && working.is_none();
+    let why = |stopped_first: &str| -> Option<String> {
+        working.map(String::from).or_else(|| (!stopped).then(|| stopped_first.into()))
+    };
     let st = &app.areas.storage;
     area.explained = st.explained.clone();
 
@@ -30,7 +37,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
         subtitle,
         grow_shown: true,
         can_grow: off,
-        why_not: (!off).then(|| "Shut down the machine first to grow the disk.".into()),
+        why_not: why("Shut down the machine first to grow the disk."),
     });
 
     let extras = m
@@ -47,7 +54,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
         note: "Additional virtual disks attached over NVMe.".into(),
         disks: extras,
         can_add: off,
-        why_not: (!off).then(|| "Shut down the machine first to change extra disks.".into()),
+        why_not: why("Shut down the machine first to change extra disks."),
     });
 
     let snaps = st.snapshots.get(&m.id).map(|list| map_snapshots(list));
@@ -62,12 +69,12 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
         each_start: None,
         snapshots: snaps,
         can_take: off,
-        why_not: (!off).then(|| "Shut down the machine before taking or reverting snapshots.".into()),
+        why_not: why("Shut down the machine before taking or reverting snapshots."),
     });
 
     area.copies = Some(CopiesVm {
         can: off,
-        why_not: (!off).then(|| "Shut down the machine to duplicate or export.".into()),
+        why_not: why("Shut down the machine to duplicate or export."),
         throwaway: m.throwaway,
         clean_state_behind: None,
     });

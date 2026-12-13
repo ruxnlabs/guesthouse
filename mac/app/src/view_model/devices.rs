@@ -6,6 +6,7 @@ use guesthouse_ui::areas::devices::{
     QuestionVm, StepperVm, SwitchVm,
 };
 
+use crate::actions::work;
 use crate::app::{App, MachineEntry};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
@@ -13,6 +14,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     let off = !entry.is_busy();
     let running = entry.is_running();
     let st = &app.areas.devices;
+    let working = work::of(app, &m.id);
     area.explained = st.explained.clone();
 
     let (host_cores, host_mem_mb) = host_limits(app);
@@ -87,14 +89,18 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
                 } else {
                     DevicesAction::AttachUsb(dev.id.clone())
                 },
-                enabled: running,
+                enabled: running && working.is_none(),
                 destructive: false,
             }],
         }));
     }
     area.usb = Some(CardVm {
         title: "USB Devices".into(),
-        note: if running {
+        note: if let Some(kind) = working
+            .filter(|k| matches!(k, work::Kind::LookAtUsb | work::Kind::AttachUsb | work::Kind::DetachUsb))
+        {
+            kind.doing().into()
+        } else if running {
             "Attach or detach USB devices live.".into()
         } else {
             "Start the machine to hot-plug USB devices.".into()
@@ -203,7 +209,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Start Over…".into(),
                 action: DevicesAction::StartOver,
-                enabled: off && entry.install.is_some(),
+                enabled: off && working.is_none() && entry.install.is_some(),
                 destructive: true,
             }],
         }),
@@ -216,7 +222,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Delete to Trash…".into(),
                 action: DevicesAction::Remove,
-                enabled: off,
+                enabled: off && working.is_none(),
                 destructive: true,
             }],
         }),

@@ -20,14 +20,22 @@ pub fn handle_banner_action(app: &mut App, machine_id: &str, action_id: &str) {
         "revert_auto_snapshot" => {
             let dir = app.machines_dir();
             if let Ok(Some(snap)) = auto_snapshot::latest(&dir, machine_id) {
-                match snapshots::go_back(&dir, machine_id, snap.id) {
-                    Ok(()) => {
-                        app.agent_states.remove(machine_id);
-                        app.set_toast("Reverted to fallback snapshot", false);
-                        app.reload_machines();
-                    }
-                    Err(e) => app.set_toast(e, true),
-                }
+                // Off the loop thread, as the Storage tab's go back: about a second on a used disk.
+                let (id, shown) = (machine_id.to_owned(), machine_id.to_owned());
+                super::work::run(
+                    app,
+                    super::work::Key::Machine(id.clone()),
+                    super::work::Kind::GoBack,
+                    move || snapshots::go_back(&dir, &id, snap.id),
+                    move |app, res| match res {
+                        Ok(()) => {
+                            app.agent_states.remove(&shown);
+                            app.set_toast("Reverted to fallback snapshot", false);
+                            app.reload_machines();
+                        }
+                        Err(e) => app.set_toast(e, true),
+                    },
+                );
             }
         }
         other => app.push_log(format!("Unhandled banner action '{other}' for '{machine_id}'")),

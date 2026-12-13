@@ -8,6 +8,7 @@ pub mod library;
 pub mod network;
 pub mod new_machine;
 pub mod storage;
+pub mod work;
 
 use guesthouse_core::protocol::Op;
 use guesthouse_ui::areas::devices::DevicesAction;
@@ -24,6 +25,7 @@ pub struct AreaState {
     pub devices: devices::DevicesState,
     pub new_machine: new_machine::NewMachineState,
     pub dialogs: dialogs::DialogsState,
+    pub work: work::WorkState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub fn act(app: &mut App, action: UiAction) {
     match action {
         UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
         UiAction::CloseWindow => {
-            if app.should_allow_close() {
+            if !work::hold_close(app) && app.should_allow_close() {
                 app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -153,7 +155,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.dialog = None;
             app.more_menu_open = false;
             app.areas.dialogs.open = None;
-            app.areas.new_machine.open = false;
+            app.areas.new_machine.open &= app.areas.new_machine.creating;
         }
         UiAction::SetTheme(flavor) => {
             use guesthouse_ui::ThemeFlavor;

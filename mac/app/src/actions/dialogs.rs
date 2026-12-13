@@ -42,7 +42,7 @@ pub fn act(app: &mut App, action: DialogsAction) {
             Key::NewMachine => {}
             Key::MachineSettings => app.settings_open = true,
             Key::Quit => {
-                if app.should_allow_close() {
+                if !super::work::hold_close(app) && app.should_allow_close() {
                     app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }

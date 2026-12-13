@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::thread;
 
+use super::work::{self, Key, Kind};
+
 use guesthouse_core::snapshots::Shown as SnapshotShown;
 use guesthouse_core::{auto_snapshot, carry, create, duplicate, extra_disks, snapshots, throwaway};
 use guesthouse_ui::areas::storage::{StorageAction, StorageAsk, StorageField};
@@ -59,6 +61,17 @@ pub fn act(app: &mut App, action: StorageAction) {
         return;
     };
     let id = entry.machine.id.clone();
+    // Only what changes nothing on disk goes on while work on this machine runs.
+    let looks = matches!(
+        action,
+        StorageAction::Explain(_)
+            | StorageAction::Cancel
+            | StorageAction::ToggleCopyThrowaway
+            | StorageAction::ToggleCopyDelete
+    );
+    if !looks && work::refuse(app, &id) {
+        return;
+    }
 
     match action {
         StorageAction::Explain(key) => {
@@ -106,8 +119,15 @@ pub fn act(app: &mut App, action: StorageAction) {
             if let Some((_, StorageAsk::RemoveDisk { path })) = app.areas.storage.asking.take()
                 && let Some(idx) = entry.machine.extra_disks.iter().position(|d| d.path == path)
             {
-                let res = extra_disks::detach_disk(&app.machines_dir(), &id, idx, delete);
-                finish_sync(app, "Remove Extra Disk", res);
+                // Deleting a used disk frees its blocks: about a second for 40000 of them.
+                let dir = app.machines_dir();
+                work::run(
+                    app,
+                    Key::Machine(id.clone()),
+                    Kind::RemoveDisk,
+                    move || extra_disks::detach_disk(&dir, &id, idx, delete),
+                    |app, res| finish_sync(app, "Remove Extra Disk", res),
+                );
             }
         }
         StorageAction::TakeSnapshot => {
@@ -196,12 +216,17 @@ fn confirm_ask(app: &mut App, id: &str) {
     };
     let machines_dir = app.machines_dir();
     let machine_id = id.to_string();
-    let tx = app.tx.clone();
     match ask {
         StorageAsk::Grow { size, .. } => {
             if let Ok(gb) = size.trim().parse::<u64>() {
-                let res = create::grow_disk(&machines_dir, &machine_id, gb).map(|_| ());
-                finish_sync(app, "Grow Disk", res);
+                // With automatic snapshots on, the older one is deleted first: seconds on a used disk.
+                work::run(
+                    app,
+                    Key::Machine(machine_id.clone()),
+                    Kind::GrowDisk,
+                    move || create::grow_disk(&machines_dir, &machine_id, gb).map(|_| ()),
+                    |app, res| finish_sync(app, "Grow Disk", res),
+                );
             } else {
                 app.set_toast("Enter a valid disk size in GiB", true);
             }
@@ -218,48 +243,60 @@ fn confirm_ask(app: &mut App, id: &str) {
         }
         StorageAsk::TakeSnapshot { name } => {
             let now = auto_snapshot::unix_now();
-            thread::Builder::new()
-                .name("take-snapshot".into())
-                .spawn(move || {
-                    let res = snapshots::take(&machines_dir, &machine_id, &name, now)
-                        .map(|_| Some(format!("Snapshot '{name}' taken")));
-                    let _ = tx.send(AppMsg::JobFinished {
-                        label: "Snapshot".into(),
-                        machine: Some(machine_id),
-                        install_info: None,
-                        result: res,
-                    });
-                })
-                .ok();
+            work::run(
+                app,
+                Key::Machine(machine_id.clone()),
+                Kind::TakeSnapshot,
+                move || {
+                    snapshots::take(&machines_dir, &machine_id, &name, now)
+                        .map(|_| Some(format!("Snapshot '{name}' taken")))
+                },
+                |app, res| work::report(app, "Snapshot", res),
+            );
         }
+        // Going back renames the clones over the disk, which frees the disk's own blocks, and a
+        // deleted snapshot frees its own: about a second each on a used disk.
         StorageAsk::GoBack { tag, .. } => {
             if let Ok(snap_id) = tag.parse::<u64>() {
-                let res = snapshots::go_back(&machines_dir, &machine_id, snap_id);
-                finish_sync(app, "Revert Snapshot", res);
-                refresh_snapshots(app, id);
+                let shown = machine_id.clone();
+                work::run(
+                    app,
+                    Key::Machine(machine_id.clone()),
+                    Kind::GoBack,
+                    move || snapshots::go_back(&machines_dir, &machine_id, snap_id),
+                    move |app, res| {
+                        finish_sync(app, "Revert Snapshot", res);
+                        refresh_snapshots(app, &shown);
+                    },
+                );
             }
         }
         StorageAsk::DeleteSnapshot { tag, .. } => {
             if let Ok(snap_id) = tag.parse::<u64>() {
-                let res = snapshots::delete(&machines_dir, &machine_id, snap_id);
-                finish_sync(app, "Delete Snapshot", res);
-                refresh_snapshots(app, id);
+                let shown = machine_id.clone();
+                work::run(
+                    app,
+                    Key::Machine(machine_id.clone()),
+                    Kind::DeleteSnapshot,
+                    move || snapshots::delete(&machines_dir, &machine_id, snap_id),
+                    move |app, res| {
+                        finish_sync(app, "Delete Snapshot", res);
+                        refresh_snapshots(app, &shown);
+                    },
+                );
             }
         }
         StorageAsk::Duplicate { name, throwaway, .. } => {
-            thread::Builder::new()
-                .name("duplicate-vm".into())
-                .spawn(move || {
-                    let res = duplicate::duplicate(&machines_dir, &machine_id, &name, throwaway)
-                        .map(|new_id| Some(format!("Duplicated as '{new_id}'")));
-                    let _ = tx.send(AppMsg::JobFinished {
-                        label: "Duplicate".into(),
-                        machine: None,
-                        install_info: None,
-                        result: res,
-                    });
-                })
-                .ok();
+            work::run(
+                app,
+                Key::Machine(machine_id.clone()),
+                Kind::Duplicate,
+                move || {
+                    duplicate::duplicate(&machines_dir, &machine_id, &name, throwaway)
+                        .map(|new_id| Some(format!("Duplicated as '{new_id}'")))
+                },
+                |app, res| work::report(app, "Duplicate", res),
+            );
         }
         _ => {}
     }
@@ -303,23 +340,23 @@ pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
             }
         }
         PathFor::AttachDisk(id) => {
+            if work::refuse(app, &id) {
+                return;
+            }
             let res = extra_disks::attach_disk(&machines_dir, &id, &first, false, None).map(|_| ());
             finish_sync(app, "Attach Extra Disk", res);
         }
         PathFor::ExportBundle(id) => {
-            thread::Builder::new()
-                .name("export-bundle".into())
-                .spawn(move || {
-                    let res = carry::export(&machines_dir, &id, &first)
-                        .map(|()| Some(format!("Exported to {}", first.display())));
-                    let _ = tx.send(AppMsg::JobFinished {
-                        label: "Export".into(),
-                        machine: Some(id),
-                        install_info: None,
-                        result: res,
-                    });
-                })
-                .ok();
+            work::run(
+                app,
+                Key::Machine(id.clone()),
+                Kind::Export,
+                move || {
+                    carry::export(&machines_dir, &id, &first)
+                        .map(|()| Some(format!("Exported to {}", first.display())))
+                },
+                |app, res| work::report(app, "Export", res),
+            );
         }
         PathFor::ImportBundle => {
             thread::Builder::new()

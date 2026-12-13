@@ -33,6 +33,8 @@ pub enum AppMsg {
     UpdateChecked(Result<Option<UpdateOffer>, String>),
     UpdateDownloaded(Result<PathBuf, String>),
     QuitAfterFired,
+    /// Work run off the loop thread finished, or the window was asked to close meanwhile.
+    Work(crate::actions::work::Msg),
     JobFinished {
         label: String,
         machine: Option<String>,
