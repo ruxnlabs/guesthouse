@@ -4,7 +4,8 @@
 //! a wake on their existing idle ticks, even without an AppKit run loop.
 
 use super::{Agent, Status, lock};
-use crate::guest_channel;
+use crate::guest_channel::{self, HELPER_VERSION};
+use crate::store;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -14,6 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // for uncertainty on the serial channel and still aim for less than a second.
 const THRESHOLD_MS: u64 = 500;
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// A guest is slow just after the Mac wakes: two more looks when nothing answered, about 20 s
+/// in all. Never after an answer.
+const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
 fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
@@ -39,6 +43,17 @@ impl Wake {
     }
 }
 
+/// What one look at the guest's helper found.
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    /// It answered, or never will (no port): the clock is right, was set, or is not ours to set.
+    Done,
+    /// Nothing answered yet: a busy port or a slow helper.
+    Silent,
+    /// It answered without a clock sample: a helper from before `HELPER_VERSION` 2.
+    Old,
+}
+
 impl Agent {
     pub(crate) fn check_for_wake(&self) {
         if self.shared.wake.noticed(slept_ms()) {
@@ -61,8 +76,7 @@ impl Agent {
             let agent = self.clone();
             let id = id.clone();
             thread::spawn(move || {
-                // Missing and busy ports are normal, as are older agents without a clock sample.
-                let _ = agent.check_clock(&id, run);
+                agent.check_clock(&id, run, &RETRY_AFTER);
                 if let Some(slot) = lock(&agent.shared.slots).get_mut(&id)
                     && slot.clock_check == Some(run)
                 {
@@ -72,20 +86,69 @@ impl Agent {
         }
     }
 
-    fn check_clock(&self, id: &str, run: u64) -> Result<(), String> {
-        let socket = guest_channel::socket_path(&self.shared.config.machines, id);
-        let mut port = guest_channel::connect(&socket, TIMEOUT)?;
-        let before = SystemTime::now();
-        let reply = guest_channel::exchange(&mut port, &json!({"op":"hello","clock":true}))?;
-        let Some(request) = adjustment(&reply, before, SystemTime::now()) else {
-            return Ok(());
-        };
-        let running =
-            lock(&self.shared.slots).get(id).is_some_and(|s| s.run == run && s.status() == Status::Running);
-        if running {
-            guest_channel::exchange(&mut port, &request)?;
+    /// Looks again after each of `retry_after` while nothing answers and the run goes on.
+    fn check_clock(&self, id: &str, run: u64, retry_after: &[Duration]) {
+        let mut waits = retry_after.iter();
+        while self.look(id, run) == Look::Silent
+            && let Some(wait) = waits.next()
+        {
+            thread::sleep(*wait);
+            if !self.still_running(id, run) {
+                return;
+            }
         }
-        Ok(())
+    }
+
+    fn still_running(&self, id: &str, run: u64) -> bool {
+        lock(&self.shared.slots).get(id).is_some_and(|s| s.run == run && s.status() == Status::Running)
+    }
+
+    fn look(&self, id: &str, run: u64) -> Look {
+        let socket = guest_channel::socket_path(&self.shared.config.machines, id);
+        if !socket.exists() {
+            return Look::Done;
+        }
+        let Ok(mut port) = guest_channel::connect(&socket, TIMEOUT) else {
+            return Look::Silent;
+        };
+        let before = SystemTime::now();
+        let Ok(line) = guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) else {
+            return Look::Silent;
+        };
+        let after = SystemTime::now();
+        let Ok(reply) = serde_json::from_str::<Value>(line.trim()) else {
+            return Look::Done;
+        };
+        if reply["ok"] != true {
+            return Look::Done;
+        }
+        if let Some(version) = reply["version"].as_u64()
+            && let Ok(machine) = store::find(&self.shared.config.machines, id)
+        {
+            guest_channel::record_helper(std::path::Path::new(&machine.folder), version);
+        }
+        if reply.get("clock_ms").is_none() {
+            self.old_helper(id, run, &reply);
+            return Look::Old;
+        }
+        if let Some(request) = adjustment(&reply, before, after)
+            && self.still_running(id, run)
+        {
+            let _ = guest_channel::exchange(&mut port, &request);
+        }
+        Look::Done
+    }
+
+    /// Tell the user once per run when the guest helper needs an update.
+    fn old_helper(&self, id: &str, run: u64, reply: &Value) {
+        match lock(&self.shared.slots).get_mut(id) {
+            Some(slot) if slot.run == run && slot.old_helper != Some(run) => slot.old_helper = Some(run),
+            _ => return,
+        }
+        let version = reply["version"].as_u64().unwrap_or(1);
+        eprintln!(
+            "guesthouse-agent: {id}: guest helper {version} cannot set the clock after the Mac sleeps. Update to helper {HELPER_VERSION} or later."
+        );
     }
 }
 
@@ -171,8 +234,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn continue_checks_one_running_machine_over_one_connection() {
+    /// An agent whose machine `test` has its guest port at the listener, kept with its folder.
+    fn agent_with_port() -> (Agent, UnixListener, tempfile::TempDir) {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let machines = dir.path().join("Machines");
         let socket = guest_channel::socket_path(&machines, "test");
@@ -191,6 +254,131 @@ mod tests {
             second_press_after: TIMEOUT,
             start_timeout: TIMEOUT,
         });
+        (agent, listener, dir)
+    }
+
+    fn running(agent: &Agent) {
+        lock(&agent.shared.slots).entry("test".into()).or_default().status = Some(Status::Running);
+    }
+
+    /// A guest that takes one connection after another and answers each request with the next
+    /// reply of that connection, or hangs up without answering at `None`. Gives back what it heard.
+    fn fake_guest(
+        listener: UnixListener,
+        connections: Vec<Vec<Option<Value>>>,
+    ) -> thread::JoinHandle<(UnixListener, Vec<Vec<Value>>)> {
+        thread::spawn(move || {
+            let mut heard = Vec::new();
+            for replies in connections {
+                let (port, _) = listener.accept().unwrap();
+                port.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let mut lines = BufReader::new(&port).lines();
+                let mut asked = Vec::new();
+                for reply in replies {
+                    asked.push(serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap());
+                    let Some(reply) = reply else { break };
+                    writeln!(&port, "{reply}").unwrap();
+                }
+                heard.push(asked);
+            }
+            (listener, heard)
+        })
+    }
+
+    fn no_more_connections(listener: &UnixListener) {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    fn behind(seconds: u64) -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 - seconds * 1000
+    }
+
+    const QUICK: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(20)];
+
+    fn hello() -> Value {
+        json!({"op":"hello","clock":true})
+    }
+
+    #[test]
+    fn a_guest_that_answers_the_second_time_has_its_clock_set() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let sample = behind(90);
+        let guest = fake_guest(
+            listener,
+            vec![
+                vec![None],
+                vec![
+                    Some(json!({"ok":true,"guest":"linux","version":2,"clock_ms":sample})),
+                    Some(json!({"ok":true})),
+                ],
+            ],
+        );
+        agent.check_clock("test", 0, &QUICK);
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard[0], [hello()]);
+        assert_eq!(heard[1][0], hello());
+        assert_eq!(heard[1][1]["op"], "adjust_clock");
+        assert_eq!(heard[1][1]["sample_ms"], sample);
+        no_more_connections(&listener);
+    }
+
+    #[test]
+    fn a_guest_that_never_answers_is_asked_three_times() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let guest = fake_guest(listener, vec![vec![None], vec![None], vec![None]]);
+        agent.check_clock("test", 0, &QUICK);
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard, [[hello()], [hello()], [hello()]]);
+        no_more_connections(&listener);
+    }
+
+    #[test]
+    fn no_second_look_once_the_machine_stopped() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let guest = fake_guest(listener, vec![vec![None]]);
+        let stopper = agent.clone();
+        let stop = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            lock(&stopper.shared.slots).get_mut("test").unwrap().status = Some(Status::Stopped);
+        });
+        agent.check_clock("test", 0, &[Duration::from_millis(200), Duration::from_millis(200)]);
+        stop.join().unwrap();
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard.len(), 1);
+        no_more_connections(&listener);
+    }
+
+    #[test]
+    fn an_old_linux_helper_is_not_asked_again_and_is_told_once_a_run() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let old = Some(json!({"ok":true,"guest":"linux","version":1}));
+        let guest = fake_guest(listener, vec![vec![old.clone()], vec![old]]);
+        // The first wake and the next one, in the same run.
+        agent.check_clock("test", 0, &QUICK);
+        assert_eq!(lock(&agent.shared.slots)["test"].old_helper, Some(0));
+        agent.check_clock("test", 0, &QUICK);
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard, [[hello()], [hello()]]);
+        no_more_connections(&listener);
+    }
+
+    #[test]
+    fn both_helpers_say_the_version_that_sets_the_clock() {
+        let line = format!("\nHELPER_VERSION = {HELPER_VERSION}\n");
+        assert!(LINUX_AGENT_SCRIPT.contains(&line));
+        assert!(LINUX_AGENT_SCRIPT.contains(r#""version": HELPER_VERSION,"#));
+        assert!(WIN_AGENT_SCRIPT.contains(&format!("\n$helperVersion = {HELPER_VERSION}\n")));
+        assert_eq!(WIN_AGENT_SCRIPT.matches("version = $helperVersion").count(), 2);
+    }
+
+    #[test]
+    fn continue_checks_one_running_machine_over_one_connection() {
+        let (agent, listener, _dir) = agent_with_port();
         let ask = r#"{"v":1,"id":2,"op":"sync_clock","machine":"test"}"#;
         assert!(agent.handle(ask).contains(r#""ok":true"#));
         assert!(lock(&agent.shared.slots).is_empty());

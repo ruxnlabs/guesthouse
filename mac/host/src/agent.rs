@@ -147,6 +147,8 @@ struct Slot {
     run: u64,
     /// The run with a clock check in flight, if any.
     clock_check: Option<u64>,
+    /// The run in which a guest helper too old for the clock was dealt with (`clock`).
+    old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
     pid: Option<Pid>,
