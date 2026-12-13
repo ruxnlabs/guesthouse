@@ -30,11 +30,7 @@ pub fn open(support: &Path, build: &str) -> std::io::Result<fs::File> {
     }
     let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&log)?;
     let now = guesthouse_report_core::clock::now();
-    writeln!(
-        file,
-        "guesthouse-agent: started {} (UTC), build {build}",
-        guesthouse_report_core::clock::utc(now)
-    )?;
+    writeln!(file, "guesthouse-agent: started {}, build {build}", guesthouse_report_core::clock::utc(now))?;
     Ok(file)
 }
 
