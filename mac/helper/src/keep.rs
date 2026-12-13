@@ -22,16 +22,14 @@
 //! The words between the two are QEMU's own messages, with their files, and two of the keeper's.
 
 use crate::guest_ram::{self, Shared};
-use crate::process::bind_private;
-use crate::wire::MESSAGE_BYTES;
+use crate::link::{MESSAGE_BYTES, Message, send};
+use crate::socket::bind_private;
 use std::io;
-use std::mem;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::ptr;
 
 // QEMU's kinds that are kept (`wire` and `bypass::transport` have them).
 const HELLO: u32 = 1;
@@ -50,8 +48,6 @@ pub const EXTENSION: &str = "keep";
 /// What the keeper is called in a process list, so that it is not taken for the process it keeps for.
 const KEEPER_NAME: &str = "guesthouse-pvg-keep";
 
-type Message = [u8; MESSAGE_BYTES];
-
 fn kind(message: &Message) -> u32 {
     u32::from_le_bytes(message[0..4].try_into().expect("four bytes"))
 }
@@ -60,44 +56,6 @@ fn word(kind: u32) -> Message {
     let mut message = [0; MESSAGE_BYTES];
     message[0..4].copy_from_slice(&kind.to_le_bytes());
     message
-}
-
-/// One message, with a file if it has one.
-fn send(stream: &UnixStream, message: &Message, file: Option<BorrowedFd>) -> io::Result<()> {
-    let room = unsafe { libc::CMSG_SPACE(mem::size_of::<libc::c_int>() as u32) } as usize;
-    let mut control = [0u64; 8];
-    let mut part = libc::iovec { iov_base: message.as_ptr().cast_mut().cast(), iov_len: MESSAGE_BYTES };
-    // SAFETY: a zeroed header is one with no parts, which the lines below fill.
-    let mut header: libc::msghdr = unsafe { mem::zeroed() };
-    header.msg_iov = &raw mut part;
-    header.msg_iovlen = 1;
-    if let Some(file) = file {
-        header.msg_control = control.as_mut_ptr().cast();
-        header.msg_controllen = room as _;
-        // SAFETY: the control buffer has room for one header and one descriptor, as CMSG_SPACE
-        // says, and is aligned as a header wants.
-        unsafe {
-            let entry = libc::CMSG_FIRSTHDR(&raw const header);
-            (*entry).cmsg_level = libc::SOL_SOCKET;
-            (*entry).cmsg_type = libc::SCM_RIGHTS;
-            (*entry).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as _;
-            ptr::write_unaligned(libc::CMSG_DATA(entry).cast::<libc::c_int>(), file.as_raw_fd());
-        }
-    }
-    loop {
-        // SAFETY: the header names one part of MESSAGE_BYTES bytes and the control buffer above.
-        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const header, 0) };
-        if sent == MESSAGE_BYTES as isize {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if sent >= 0 {
-            return Err(io::Error::other("a message to the keeper went out in part"));
-        }
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
 }
 
 /// The serving process's line to the keeper. Without a keeper it is nothing, and the process

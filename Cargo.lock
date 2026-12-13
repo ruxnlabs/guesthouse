@@ -2594,6 +2594,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-helper-mac"
+version = "0.20.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-host-mac"
 version = "0.20.1"
 dependencies = [
@@ -2739,6 +2746,8 @@ name = "guesthouse-pvg-host"
 version = "0.20.1"
 dependencies = [
  "guesthouse-basics",
+ "guesthouse-daemon-shell",
+ "guesthouse-helper-mac",
  "libc",
 ]
 
