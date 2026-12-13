@@ -58,6 +58,8 @@ pub const VDEC_PORT: &str = "com.ruxn.guesthouse.vdec";
 pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";
 /// Mount tag used for `virtio-9p-pci` in Linux guests.
 pub const SHARE_MOUNT_TAG: &str = "guesthouse-share";
+/// Relative to the machine's private run folder, the working directory of QEMU and the server.
+pub const WEBDAV_SOCKET: &str = "share.sock";
 
 /// The firmware file a Linux guest learns from that its processors run in x86's memory ordering:
 /// `1`, there only when they do. Only then may the guest turn off the ordering FEX makes for x86
@@ -154,8 +156,8 @@ pub struct InstallerBoot {
 /// How a host folder is exposed to the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShareWay {
-    /// Windows guest: WebDAV over QEMU user-mode `guestfwd=tcp:10.0.2.4:80-cmd:...`.
-    WebDav { program: PathBuf, key: String },
+    /// With a capable QEMU and helper, forward every stream to one server in the run folder.
+    WebDav { program: PathBuf, key: String, socket: bool },
     /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
     Virtio9p { mount_tag: String },
 }
@@ -278,7 +280,7 @@ impl Launch {
             if !share.path.is_dir() {
                 return Some(format!("the shared folder {} is not there", share.path.display()));
             }
-            if let ShareWay::WebDav { program, key } = &share.way {
+            if let ShareWay::WebDav { program, key, .. } = &share.way {
                 if self.network.mode != crate::network::NetworkMode::Nat {
                     return Some("Windows shared folders require NAT networking.".into());
                 }
@@ -361,13 +363,16 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             for fwd in &launch.network.forwards {
                 net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
             }
-            if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder {
-                let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
-                net += &format!(
-                    ",guestfwd=tcp:{}:80-cmd:{}",
-                    guesthouse_share_core::SHARE_ADDRESS,
-                    qemu_value(&quoted)
-                );
+            if let Some(SharedFolder { way: ShareWay::WebDav { program, socket, .. }, .. }) =
+                &launch.shared_folder
+            {
+                let target = if *socket {
+                    format!("unix-connect:{WEBDAV_SOCKET}")
+                } else {
+                    let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
+                    format!("cmd:{}", qemu_value(&quoted))
+                };
+                net += &format!(",guestfwd=tcp:{}:80-{target}", guesthouse_share_core::SHARE_ADDRESS);
             }
             add(&["-netdev", &net, "-device", &nic_device]);
         }
@@ -507,20 +512,25 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     args
 }
 
-/// Environment variables passed to the QEMU process for its `guestfwd` share helper.
+/// Only legacy command forwarding requires handing the folder and key to QEMU.
 pub fn qemu_env(launch: &Launch) -> Vec<(&'static str, String)> {
-    let Some(SharedFolder { path, read_only, way: ShareWay::WebDav { key, .. } }) = &launch.shared_folder
-    else {
-        return Vec::new();
-    };
-    let access = if *read_only {
+    match &launch.shared_folder {
+        Some(share @ SharedFolder { way: ShareWay::WebDav { socket: false, key, .. }, .. }) => {
+            share_env(share, key)
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn share_env(share: &SharedFolder, key: &str) -> Vec<(&'static str, String)> {
+    let access = if share.read_only {
         guesthouse_share_core::Access::ReadOnly
     } else {
         guesthouse_share_core::Access::ReadWrite
     };
     vec![
-        ("SHARE", path.display().to_string()),
-        ("SHARE_KEY", key.clone()),
+        ("SHARE", share.path.display().to_string()),
+        ("SHARE_KEY", key.to_owned()),
         ("SHARE_ACCESS", access.word().to_string()),
     ]
 }

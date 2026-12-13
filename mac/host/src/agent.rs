@@ -36,6 +36,7 @@ mod shared_folder;
 mod start_over;
 mod tpm;
 mod vdec;
+mod webdav;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
@@ -648,6 +649,7 @@ impl Agent {
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
+        webdav::stop_leftover(&run_dir);
         for stale in [
             &launch.control_socket,
             &launch.input_socket,
@@ -708,6 +710,7 @@ impl Agent {
             .stderr(log)
             // Its own process group, so a signal meant for the agent does not reach it.
             .process_group(0);
+        let webdav = webdav::start(launch)?;
         let child = command.spawn().map_err(|error| format!("cannot run {}: {error}", qemu.display()))?;
         let pid = process::identify(child.id() as i32).unwrap_or(Pid {
             pid: child.id() as i32,
@@ -720,7 +723,7 @@ impl Agent {
         }
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
-        thread::spawn(move || agent.watch_child(&watch_id, run, child, &watch_dir));
+        thread::spawn(move || agent.watch_child(&watch_id, run, child, &watch_dir, webdav));
         let agent = self.clone();
         let (ready_id, socket) = (id.to_string(), launch.control_socket.clone());
         thread::spawn(move || agent.wait_until_ready(&ready_id, run, &socket));
@@ -728,8 +731,16 @@ impl Agent {
     }
 
     /// Waits for QEMU, our own child, and tells how it ended.
-    fn watch_child(&self, id: &str, run: u64, mut child: std::process::Child, run_dir: &Path) {
+    fn watch_child(
+        &self,
+        id: &str,
+        run: u64,
+        mut child: std::process::Child,
+        run_dir: &Path,
+        webdav: Option<webdav::Server>,
+    ) {
         let status = child.wait();
+        drop(webdav);
         let _ = fs::remove_file(run_dir.join(PID_FILE));
         let event = match status {
             Ok(status) if status.success() => Event::Exited { clean: true, reason: String::new() },
@@ -783,6 +794,9 @@ impl Agent {
         for entry in entries.flatten() {
             let file = entry.path().join(PID_FILE);
             let Some(pid) = process::read_file(&file) else {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    webdav::stop_leftover(&entry.path());
+                }
                 continue;
             };
             let id = entry.file_name().to_string_lossy().into_owned();
@@ -791,6 +805,7 @@ impl Agent {
                 // A graphics process left without its QEMU is of no use to anyone.
                 self.end_leftover_host(&id_of(&entry.path()), &entry.path());
                 self.end_leftover_vdec(&id_of(&entry.path()), &entry.path());
+                webdav::stop_leftover(&entry.path());
                 continue;
             }
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
@@ -826,6 +841,7 @@ impl Agent {
         self.share_stop(id);
         if let Some(run_dir) = pid_file.parent() {
             self.stop_vdec(id, run_dir);
+            webdav::stop_leftover(run_dir);
         }
         self.stop_host(id);
         if let Some(run_dir) = pid_file.parent() {

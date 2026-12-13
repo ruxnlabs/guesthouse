@@ -108,6 +108,16 @@ pub fn qemu_has_virtfs(program: &Path) -> bool {
     qemu_has_device(program, "virtio-9p-pci")
 }
 
+/// Older QEMU builds only forward to a command or a single shared chardev.
+/// Probe both ends so an older helper can still serve one connection on stdio.
+pub(crate) fn webdav_socket(qemu: &Path, helper: &Path) -> bool {
+    cached(qemu, "guestfwd unix-connect", || {
+        say(qemu, &["-help"]).is_some_and(|text| text.contains("guestfwd=tcp:server:port-unix-connect:path"))
+    }) && cached(helper, "share socket", || {
+        say(helper, &["--help"]).is_some_and(|text| text.contains("guesthouse-share --socket"))
+    })
+}
+
 /// Whether QEMU supports network backend `backend` from `-netdev help`.
 pub fn qemu_has_netdev(program: &Path, backend: &str) -> bool {
     cached(program, &format!("netdev {backend}"), || {
