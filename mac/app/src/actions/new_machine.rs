@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! New Machine modal actions: Install Windows/Linux (`Op::Install`), Use Disk (`create`), Import (`carry`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 
+use guesthouse_core::install::steps::firmware_dirs_of;
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
-use guesthouse_core::{carry, create};
+use guesthouse_core::tools::{self, Tool};
+use guesthouse_core::{carry, create, lab};
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::{FileFilter, PathKind, PathRequest};
 
@@ -236,15 +238,14 @@ fn submit_create(app: &mut App) {
         }
         MacNewKind::Disk => {
             let (host_cores, host_mem_mb) = host_limits(app);
-            let fw_code = PathBuf::from("/opt/homebrew/share/qemu/edk2-aarch64-code.fd");
-            let fw_vars = PathBuf::from("/opt/homebrew/share/qemu/edk2-arm-vars.fd");
-            let req = create::NewMachine {
+            let firmware = firmware_dirs_for(app);
+            let mut req = create::NewMachine {
                 name: st.name.trim().to_string(),
                 cores: st.cores,
                 memory_mb: u64::from(st.ram_gb) * 1024,
                 disk: PathBuf::from(&st.source_path),
-                firmware_code: fw_code,
-                firmware_vars: fw_vars,
+                firmware_code: PathBuf::new(),
+                firmware_vars: PathBuf::new(),
                 disk_folder: (!st.place.is_empty()).then(|| PathBuf::from(&st.place)),
                 host_memory_mb: host_mem_mb,
                 host_cores,
@@ -255,7 +256,11 @@ fn submit_create(app: &mut App) {
                 app,
                 super::work::Key::NewMachine,
                 super::work::Kind::Create,
-                move || create::create(&dir, &req),
+                move || {
+                    (req.firmware_code, req.firmware_vars) =
+                        find_firmware_files(&firmware).map_err(|why| vec![why])?;
+                    create::create(&dir, &req)
+                },
                 |app, res| {
                     app.areas.new_machine.creating = false;
                     match res {
@@ -273,6 +278,67 @@ fn submit_create(app: &mut App) {
         }
         MacNewKind::Import => {}
     }
+}
+
+/// Homebrew's QEMU keeps its firmware here; the last place looked in.
+pub const HOMEBREW_FIRMWARE: &str = "/opt/homebrew/share/qemu";
+
+/// Where QEMU's firmware for ARM is looked for, in order, as the agent's install looks for it:
+/// beside the QEMU the app starts (`firmware_dirs_of`: its prefix's `share/qemu`, `pc-bios`, and
+/// for the app's own QEMU the bundle's `Contents/Resources/qemu`), the app bundle's own
+/// `Resources/qemu`, `GUESTHOUSE_FIRMWARE_DIR` for a build that is not signed (`env_dir`), the
+/// lab's folder, and Homebrew's last.
+pub fn firmware_dirs(
+    qemu: Option<&Path>,
+    exe: Option<&Path>,
+    env_dir: Option<PathBuf>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = qemu.map(firmware_dirs_of).unwrap_or_default();
+    dirs.extend(
+        exe.and_then(tools::helpers_beside)
+            .and_then(|helpers| helpers.parent().map(|contents| contents.join("Resources/qemu"))),
+    );
+    dirs.extend(env_dir);
+    dirs.extend(home.and_then(lab::firmware_dir));
+    dirs.push(PathBuf::from(HOMEBREW_FIRMWARE));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs
+}
+
+/// `firmware_dirs` for this app: the QEMU a start would take, its own program, the environment.
+pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
+    let qemu = app.resolved_tool(Tool::PvgQemu).or_else(|| app.resolved_tool(Tool::Qemu)).map(PathBuf::from);
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    let env_dir = (!app.shell.is_signed_build())
+        .then(|| std::env::var_os("GUESTHOUSE_FIRMWARE_DIR"))
+        .flatten()
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    firmware_dirs(qemu.as_deref(), exe.as_deref(), env_dir, home.as_deref())
+}
+
+/// The code and variables files from the first folder in `dirs` that has both: the variables as
+/// `edk2-aarch64-vars.fd` (the app bundle's name) or `edk2-arm-vars.fd` (QEMU's and Homebrew's).
+/// The error names the files and every folder looked in.
+pub fn find_firmware_files(dirs: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
+    for dir in dirs {
+        let code = dir.join("edk2-aarch64-code.fd");
+        let vars = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
+            .map(|name| dir.join(name))
+            .into_iter()
+            .find(|p| p.is_file());
+        if let (true, Some(vars)) = (code.is_file(), vars) {
+            return Ok((code, vars));
+        }
+    }
+    let looked: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
+    Err(format!(
+        "QEMU's firmware for ARM was not found: edk2-aarch64-code.fd with edk2-aarch64-vars.fd or edk2-arm-vars.fd. Looked in {}.",
+        looked.join(", ")
+    ))
 }
 
 pub fn set_field(app: &mut App, field: NewMachineField, value: String) {

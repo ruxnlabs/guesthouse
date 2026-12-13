@@ -7,6 +7,7 @@ pub mod display;
 pub mod library;
 pub mod network;
 pub mod new_machine;
+pub mod start;
 pub mod storage;
 pub mod work;
 
@@ -26,6 +27,7 @@ pub struct AreaState {
     pub new_machine: new_machine::NewMachineState,
     pub dialogs: dialogs::DialogsState,
     pub work: work::WorkState,
+    pub start: start::StartState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +155,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette_open = false;
             app.settings_open = false;
             app.dialog = None;
+            app.areas.start.asked = None;
             app.more_menu_open = false;
             app.areas.dialogs.open = None;
             app.areas.new_machine.open &= app.areas.new_machine.creating;
@@ -248,6 +251,8 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.set_toast(why, true);
             }
         }
+        UiAction::ConfirmDialog => start::answered(app, true),
+        UiAction::CancelDialog => start::answered(app, false),
         UiAction::DismissToast => app.toast = None,
         UiAction::DismissNews => app.updates.news_banner = None,
         _ => {}

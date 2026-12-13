@@ -139,6 +139,8 @@ fn a_machine_that_stopped_unexpectedly_says_so_on_its_status_and_in_its_activity
     let tmp = tempfile::tempdir().unwrap();
     write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
     let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    // The agent that tells the states is there (Start is offered only then).
+    app.agent_connected = true;
     let mut told = |state: MachineState| {
         app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::State(state)))));
     };

@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
-use guesthouse_core::{auto_snapshot, network};
+use guesthouse_core::{auto_snapshot, network, rules};
+use guesthouse_state_core::common::State;
 use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
@@ -32,7 +33,12 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     };
 
     let busy = entry.is_busy();
-    let can_start = (status == MachineStatus::Off || failed.is_some()) && !entry.is_installing();
+    // The core's rules (`rules.rs`): Start for an entry the agent can start (it names its
+    // firmware), with the agent there, while off or failed; Show Screen for one with a screen
+    // while a process may be up, shutting down included, or always for one run by hand.
+    let state = shared_state(&entry.state);
+    let can_start =
+        rules::can_start(m.startable, false, app.agent_connected, state) && !entry.is_installing();
     let can_stop =
         matches!(status, MachineStatus::Running | MachineStatus::Starting | MachineStatus::Stopping);
     let stop_label = if entry.state == "stopping_stalled" || entry.state == "stopping" {
@@ -40,7 +46,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     } else {
         "Shut Down".into()
     };
-    let can_screen = matches!(status, MachineStatus::Running | MachineStatus::Starting);
+    let can_screen = rules::can_open_screen(m.frames.is_some(), m.startable, state);
     let power_menu = power_menu(&entry.state);
 
     let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
@@ -192,6 +198,12 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         power_menu,
         ..MachineVm::default()
     }
+}
+
+/// The agent's word for a state as the shared names have it; what the app does not know (its own
+/// `stopped` before the agent has said anything) is off.
+pub fn shared_state(state: &str) -> State {
+    serde_json::from_value(serde_json::Value::String(state.to_owned())).unwrap_or(State::Off)
 }
 
 /// The more menu's power entries for a machine in the agent's `state`: all four while it runs,

@@ -401,6 +401,12 @@ impl App {
     }
 
     pub fn start_machine(&mut self, machine_id: &str) {
+        self.start_machine_past(machine_id, Vec::new());
+    }
+
+    /// Starts once memory and disk are judged (`actions::start`), leaving out the checks in
+    /// `passed`, which the person said to start without.
+    pub fn start_machine_past(&mut self, machine_id: &str, passed: Vec<actions::start::StartCheck>) {
         let Some(entry) = self.entry(machine_id).cloned() else {
             return;
         };
@@ -414,11 +420,16 @@ impl App {
         if entry.is_busy() {
             return;
         }
+        actions::start::check(self, &entry.machine.id, passed);
+    }
+
+    /// Sends the start, the checks done.
+    pub fn start_now(&mut self, machine_id: &str) {
         let StartInputs { qemu, rmhost, pvg_host, scale, refresh_hz, share_program } =
-            self.start_inputs(&entry.machine.id);
-        self.push_log(format!("Starting machine '{}'", entry.machine.id));
+            self.start_inputs(machine_id);
+        self.push_log(format!("Starting machine '{machine_id}'"));
         self.agent.send(Op::Start {
-            machine: entry.machine.id.clone(),
+            machine: machine_id.to_owned(),
             qemu,
             rmhost,
             pvg_host,

@@ -427,9 +427,10 @@ fn use_an_existing_disk_creates_off_the_loop_and_the_sheet_waits() {
 
     rig.finish();
     assert!(!rig.app.areas.new_machine.creating);
-    // The sheet takes the firmware from Homebrew's QEMU; without it the core refuses, and that
+    // The sheet takes the firmware the app's QEMU has, Homebrew's last; without any, the error
     // shows as the toast it did before.
-    let firmware = Path::new("/opt/homebrew/share/qemu/edk2-aarch64-code.fd").is_file();
+    let dirs = crate::actions::new_machine::firmware_dirs_for(&rig.app);
+    let firmware = crate::actions::new_machine::find_firmware_files(&dirs).is_ok();
     if firmware {
         assert_eq!(rig.toast(), ("Created machine".into(), false));
         assert!(!rig.app.areas.new_machine.open && rig.app.machines.len() == 1);
