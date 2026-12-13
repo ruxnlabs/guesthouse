@@ -591,12 +591,41 @@ fn send_input(state: &mut PumpState, ask: InputAsk) -> Result<usize, RpcError> {
             EvdevStep::Input(input) => state.view.input(input),
             EvdevStep::Sleep(ms) => {
                 flush_outgoing(state).map_err(RpcError::transport)?;
-                std::thread::sleep(Duration::from_millis(ms));
+                sleep_pumping(state, Duration::from_millis(ms));
             }
         }
     }
     flush_outgoing(state).map_err(RpcError::transport)?;
     Ok(count)
+}
+
+/// Waits for `duration` while continuing to drain incoming guest frames and send slot releases,
+/// so `wait_ms` actions never starve the guest's 3-slot ring and the next screenshot sees the
+/// settled frame.
+fn sleep_pumping(state: &mut PumpState, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    loop {
+        drain_incoming(state);
+        if state.link.is_some() || state.helper.is_some() {
+            let _ = flush_outgoing(state);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let wait_ms = (remaining.as_millis().min(50) as u32).max(1);
+        let mut events = Vec::new();
+        events.extend(state.link.as_ref().map(Link::arrived));
+        events.extend(state.later.as_ref().map(Later::arrived));
+        if events.is_empty() {
+            std::thread::sleep(Duration::from_millis(u64::from(wait_ms)));
+        } else {
+            // SAFETY: valid event handles owned by `link` and `later`.
+            unsafe { WaitForMultipleObjects(&events, false, wait_ms) };
+        }
+    }
 }
 
 fn send_resize(state: &mut PumpState, ask: ResizeAsk) -> Result<(u32, u32), RpcError> {
