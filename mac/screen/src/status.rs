@@ -83,7 +83,10 @@ impl MachineStatus {
     }
 
     pub fn is_alive(&self) -> bool {
-        matches!(self.state.as_str(), "starting" | "installing" | "running" | "stopping" | "stopping_stalled")
+        matches!(
+            self.state.as_str(),
+            "starting" | "installing" | "running" | "paused" | "stopping" | "stopping_stalled"
+        )
     }
 
     /// Whether the window closes on this state, the machine having been alive before (`was_alive`).
@@ -97,6 +100,7 @@ impl MachineStatus {
         match self.state.as_str() {
             "starting" => "Starting",
             "running" => "Running",
+            "paused" => "Paused",
             "stopping" => "Stopping",
             "stopping_stalled" => "Still stopping",
             "failed" => "Failed",
@@ -107,6 +111,7 @@ impl MachineStatus {
     pub fn sentence(&self, name: &str) -> String {
         match self.state.as_str() {
             "starting" => format!("{name} is starting. This takes a few seconds."),
+            "paused" => format!("{name} is paused. Continue to resume the machine."),
             "running" => format!("{name} is running."),
             "stopping_stalled" => format!(
                 "{name} is taking a long time to shut down. You can shut it down from inside the system, for example from the Start menu, or Force Off ends it at once and anything not saved in it is lost."
@@ -134,6 +139,7 @@ impl MachineStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmptyAction {
+    Continue,
     Start,
     ReportProblem,
 }
@@ -152,6 +158,9 @@ pub fn empty_screen(
     refused_reason: Option<&str>,
     seconds_without_picture: u64,
 ) -> EmptyScreen {
+    if status.state == "paused" {
+        return EmptyScreen { message: status.sentence(name), action: Some(EmptyAction::Continue) };
+    }
     if let Some(reason) = refused_reason {
         return EmptyScreen { message: reason.to_string(), action: None };
     }
@@ -362,5 +371,16 @@ mod tests {
         assert_eq!(fill_wording("{name} wants to pair", &[("name", "{name}")]), "{name} wants to pair");
         assert_eq!(fill_wording("Remove {name}?", &[("name", "Pat's iPad")]), "Remove Pat's iPad?");
         assert_eq!(wording_text("remote_view.no_such_sentence", &[], None), "remote_view.no_such_sentence");
+    }
+
+    #[test]
+    fn paused_keeps_the_picture_and_offers_continue_even_after_the_picture_timeout() {
+        let line = serde_json::json!({"event":"state","machine":"m","state":"paused","reason":null});
+        let status = MachineStatus::from_line(&line).unwrap();
+        assert!(!status.closes_window(true));
+        assert_eq!(status.title(), "Paused");
+        let overlay = empty_screen("Work", &status, None, 60);
+        assert!(overlay.message.contains("Work is paused"));
+        assert_eq!(overlay.action, Some(EmptyAction::Continue));
     }
 }

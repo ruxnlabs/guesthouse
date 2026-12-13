@@ -54,7 +54,10 @@ impl MachineEntry {
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self.state.as_str(), "starting" | "running" | "stopping" | "stopping_stalled" | "installing")
+        matches!(
+            self.state.as_str(),
+            "starting" | "running" | "paused" | "stopping" | "stopping_stalled" | "installing"
+        )
     }
 
     pub fn is_installing(&self) -> bool {
@@ -417,6 +420,10 @@ impl App {
         if actions::work::refuse(self, &entry.machine.id) {
             return;
         }
+        if entry.state == "paused" {
+            self.set_toast("The machine is paused. Choose Continue to resume it.", false);
+            return;
+        }
         if entry.is_busy() {
             return;
         }
@@ -450,6 +457,14 @@ impl App {
             refresh_hz: Some(sp.fixed_refresh_hz.clamp(30, 240) as u16),
             share_program: self.resolved_tool(Tool::Share),
         }
+    }
+
+    pub fn pause_machine(&mut self, machine: String) {
+        self.agent.send(Op::Pause { machine });
+    }
+
+    pub fn continue_machine(&mut self, machine: String) {
+        self.agent.send(Op::Continue { machine });
     }
 
     pub fn shutdown_machine(&mut self, machine_id: &str) {
@@ -508,7 +523,11 @@ impl App {
             .map(|m| MenuBarItem {
                 kind: "machine".into(),
                 id: m.machine.id.clone(),
-                title: m.machine.name.clone(),
+                title: if m.state == "paused" {
+                    format!("{} · Paused", m.machine.name)
+                } else {
+                    m.machine.name.clone()
+                },
                 detail: String::new(),
                 enabled: true,
             })
@@ -693,7 +712,10 @@ impl App {
                 AgentPacket::State(st) => {
                     let before = self.agent_states.get(&st.machine).cloned();
                     let prev = before.as_ref().map(|s| s.state.clone());
-                    if prev.as_deref() != Some("running") && st.state == "running" && self.at_login {
+                    if !matches!(prev.as_deref(), Some("running" | "paused"))
+                        && st.state == "running"
+                        && self.at_login
+                    {
                         self.shell.notify(
                             &format!("started.{}", st.machine),
                             "Machine Started",
@@ -847,11 +869,13 @@ impl App {
 
     pub fn refresh_telemetry_now(&mut self) {
         let dir = self.machines_dir();
+        let paused: Vec<_> =
+            self.machines.iter().filter(|m| m.state == "paused").map(|m| m.machine.id.clone()).collect();
         let tx = self.tx.clone();
         thread::Builder::new()
             .name("telemetry-tick".into())
             .spawn(move || {
-                if let Ok(snap) = telemetry::collect(&dir) {
+                if let Ok(snap) = telemetry::collect_except(&dir, &paused) {
                     let _ = tx.send(AppMsg::Telemetry(snap));
                 }
             })

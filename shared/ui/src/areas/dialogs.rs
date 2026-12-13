@@ -200,6 +200,8 @@ pub enum MacUiAction {
 /// How a machine is stopped or restarted from the more menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerAsk {
+    Pause,
+    Continue,
     /// The guest is asked to power off (ACPI power button).
     ShutDown,
     /// The guest is asked to power off, and the machine is started again once it has.

@@ -150,6 +150,8 @@ fn act_mac(app: &mut App, action: MacUiAction) {
         MacUiAction::Power(id, ask) => {
             app.more_menu_open = false;
             match ask {
+                PowerAsk::Pause => app.pause_machine(id),
+                PowerAsk::Continue => app.continue_machine(id),
                 PowerAsk::ShutDown => app.shutdown_machine(&id),
                 PowerAsk::Restart => app.restart_machine(&id),
                 PowerAsk::ForceRestart => app.force_restart_machine(&id),

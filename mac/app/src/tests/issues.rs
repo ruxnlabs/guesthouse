@@ -171,3 +171,63 @@ fn a_machine_that_stopped_unexpectedly_says_so_on_its_status_and_in_its_activity
     assert_eq!(model.machines[0].status, MachineStatus::Off);
     assert!(model.machines[0].activity_lines.iter().all(|line| !line.contains("unexpectedly")));
 }
+
+#[test]
+fn paused_is_busy_keeps_the_screen_and_continues_through_the_agent() {
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::protocol::{MachineState, Response};
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "m", "Work", "linux");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    let tell = |app: &mut crate::app::App, state: &str| {
+        let line = MachineState { machine: "m".into(), state: state.into(), ..Default::default() };
+        app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::State(line)))));
+    };
+    let choose = |app: &mut crate::app::App, label: &str| {
+        let model = app.build_model();
+        let entry = model.machines[0].power_menu.iter().find(|e| e.label == label && e.enabled).unwrap();
+        let action = MacUiAction::Power("m".into(), entry.ask);
+        app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::Mac(action))));
+    };
+    for state in ["off", "failed", "starting", "installing", "stopping", "stopping_stalled"] {
+        tell(&mut app, state);
+        assert!(
+            app.build_model().machines[0]
+                .power_menu
+                .iter()
+                .all(|e| !matches!(e.label.as_str(), "Pause" | "Continue"))
+        );
+    }
+    tell(&mut app, "running");
+    choose(&mut app, "Pause");
+    tell(&mut app, "paused");
+    assert!(app.machines[0].is_busy() && !app.machines[0].is_running());
+    app.palette_open = true;
+    let model = app.build_model();
+    let m = &model.machines[0];
+    assert_eq!(m.status.label(), "Paused");
+    assert!(m.can_screen && m.can_stop && !m.can_start && !m.can_delete);
+    assert!(!m.areas.storage.extra_disks.as_ref().unwrap().can_add);
+    assert_eq!(
+        m.power_menu.iter().filter(|e| e.enabled).map(|e| e.label.as_str()).collect::<Vec<_>>(),
+        ["Continue", "Shut Down", "Restart", "Force Off"]
+    );
+    assert!(model.palette.entries.iter().any(|e| e.title == "Continue Work"));
+    app.start_machine("m");
+    assert!(app.toast.as_ref().unwrap().0.contains("paused"));
+    choose(&mut app, "Continue");
+    let error = Response::error(2, "the machine is shutting down");
+    app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(error))))));
+    assert_eq!(app.toast.as_ref().unwrap().0, "the machine is shutting down");
+    tell(&mut app, "running");
+    assert_eq!(app.build_model().machines[0].status.label(), "Running");
+    let sent = app.agent.sent.lock().unwrap();
+    let ops: Vec<serde_json::Value> = sent.iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(ops.len(), 2);
+    for (line, op) in ops.iter().zip(["pause", "continue"]) {
+        assert_eq!(line["op"], op);
+        assert_eq!(line["machine"], "m");
+    }
+}

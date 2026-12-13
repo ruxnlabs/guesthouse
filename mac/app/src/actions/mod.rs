@@ -282,6 +282,8 @@ fn run_palette_command(app: &mut App, id: &str) {
         if app.entry(m_id).is_some() {
             app.selected = Some(m_id.to_string());
         }
+    } else if let Some(m_id) = id.strip_prefix("continue:") {
+        app.continue_machine(m_id.into());
     } else if let Some(m_id) = id.strip_prefix("screen:") {
         app.open_screen(m_id);
     } else if let Some(m_id) = id.strip_prefix("toggle:") {

@@ -1,7 +1,7 @@
 //! Overview tab showing the hero status card, 4 summary tiles, and live activity log.
 
 use crate::areas::SharedEmit;
-use crate::areas::dialogs::{DialogsAction, MacUiAction};
+use crate::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
 };
@@ -492,7 +492,7 @@ fn console_row(
 
 /// The screen preview the Overview draws for `m`: only an active machine's shows.
 pub(crate) fn drawn_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
-    m.preview_image.as_ref().filter(|_| m.status.is_active())
+    m.preview_image.as_ref().filter(|_| m.status.is_active() || m.status == MachineStatus::Paused)
 }
 
 // The guest may be waiting for confirmation of the power button press.
@@ -532,12 +532,13 @@ fn render_hero_preview(
     let e_card = emit_clone();
     let e_cancel = emit_clone();
 
-    if m.status.is_active() {
+    let paused = m.status == MachineStatus::Paused;
+    if m.status.is_active() || paused {
         let mut status_row = div().flex().items_center().flex_wrap().gap(px(8.0)).child(pill_badge(
             &m.status.label(),
-            p.green,
-            p.green_bg,
-            true,
+            if paused { p.amber } else { p.green },
+            if paused { p.amber_bg } else { p.green_bg },
+            !paused,
         ));
         if let Some(age) = &m.preview_age {
             status_row = status_row.child(
@@ -613,7 +614,9 @@ fn render_hero_preview(
                                     .child(m.compute_summary.clone()),
                             ),
                     )
-                    .child(div().text_size(px(11.0)).text_color(rgba(0x9095a5ff)).child(if m.can_screen {
+                    .child(div().text_size(px(11.0)).text_color(rgba(0x9095a5ff)).child(if paused {
+                        "Paused"
+                    } else if m.can_screen {
                         "Waiting for screen preview…"
                     } else {
                         "Screen connects once guest setup finishes"
@@ -621,14 +624,26 @@ fn render_hero_preview(
             );
         }
 
-        let action_row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
+        let mut action_row = div().flex().flex_wrap().items_center().gap(px(8.0));
+        if let Some(entry) =
+            m.power_menu.iter().find(|e| matches!(e.ask, PowerAsk::Pause | PowerAsk::Continue))
+        {
+            let emit = emit_clone();
+            let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(m.key().into(), entry.ask)));
+            action_row = action_row.child(clickable_btn(
+                "ov-pause",
+                &entry.label,
+                if paused { BtnKind::Primary } else { BtnKind::Secondary },
+                entry.enabled,
+                p,
+                move |_, w, cx| emit(action.clone(), w, cx),
+            ));
+        }
+        let action_row = action_row
             .child(clickable_btn(
                 "ov-open-screen",
                 "Open Screen",
-                BtnKind::Primary,
+                if paused { BtnKind::Secondary } else { BtnKind::Primary },
                 m.can_screen,
                 p,
                 move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
@@ -672,13 +687,11 @@ fn render_hero_preview(
                             .child(format!("{} · {}", m.system_label, m.graphics_summary)),
                     )
                     .when(m.can_screen, |d| {
-                        d.child(
-                            div()
-                                .pt(px(2.0))
-                                .text_size(px(11.5))
-                                .text_color(p.muted)
-                                .child("Click preview or Open Screen to interact"),
-                        )
+                        d.child(div().pt(px(2.0)).text_size(px(11.5)).text_color(p.muted).child(if paused {
+                            "Continue to interact with this machine"
+                        } else {
+                            "Click preview or Open Screen to interact"
+                        }))
                     }),
             )
             .child(action_row);

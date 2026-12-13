@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
 use guesthouse_core::{auto_snapshot, network, rules};
-use guesthouse_state_core::common::State;
 use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
@@ -24,6 +23,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let status = match entry.state.as_str() {
         "starting" => MachineStatus::Starting,
         "running" => MachineStatus::Running,
+        "paused" => MachineStatus::Paused,
         "stopping" | "stopping_stalled" => MachineStatus::Stopping,
         "installing" => MachineStatus::Installing { percent: None, label: "Installing".into() },
         _ => match &failed {
@@ -36,18 +36,20 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     // The core's rules (`rules.rs`): Start for an entry the agent can start (it names its
     // firmware), with the agent there, while off or failed; Show Screen for one with a screen
     // while a process may be up, shutting down included, or always for one run by hand.
-    let state = shared_state(&entry.state);
+    let state = rules::PageState::from_agent(&entry.state);
     let can_start =
         rules::can_start(m.startable, false, app.agent_connected, state) && !entry.is_installing();
-    let can_stop =
-        matches!(status, MachineStatus::Running | MachineStatus::Starting | MachineStatus::Stopping);
+    let can_stop = matches!(
+        status,
+        MachineStatus::Running | MachineStatus::Paused | MachineStatus::Starting | MachineStatus::Stopping
+    );
     let stop_label = if entry.state == "stopping_stalled" || entry.state == "stopping" {
         "Force Off".into()
     } else {
         "Shut Down".into()
     };
     let can_screen = rules::can_open_screen(m.frames.is_some(), m.startable, state);
-    let power_menu = power_menu(&entry.state);
+    let power_menu = power_menu(state, entry.is_installing());
 
     let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
 
@@ -200,30 +202,25 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     }
 }
 
-/// The agent's word for a state as the shared names have it; what the app does not know (its own
-/// `stopped` before the agent has said anything) is off.
-pub fn shared_state(state: &str) -> State {
-    serde_json::from_value(serde_json::Value::String(state.to_owned())).unwrap_or(State::Off)
-}
-
-/// The more menu's power entries for a machine in the agent's `state`: all four while it runs,
-/// what the agent takes otherwise (a starting or stopping machine only goes by Force Off), none
-/// while it is off.
-fn power_menu(state: &str) -> Vec<PowerEntryVm> {
-    let running = state == "running";
-    let alive = matches!(state, "starting" | "running" | "stopping" | "stopping_stalled");
-    if !alive {
+fn power_menu(state: rules::PageState, installing: bool) -> Vec<PowerEntryVm> {
+    if !rules::is_alive(state) {
         return Vec::new();
     }
-    [
-        ("Shut Down", PowerAsk::ShutDown, running),
-        ("Restart", PowerAsk::Restart, running),
-        ("Force Restart", PowerAsk::ForceRestart, running),
-        ("Force Off", PowerAsk::ForceOff, true),
-    ]
-    .into_iter()
-    .map(|(label, ask, enabled)| PowerEntryVm { label: label.into(), ask, enabled })
-    .collect()
+    let paused = rules::next_step(state) == Some(rules::Step::Continue);
+    let running = rules::next_step(state) == Some(rules::Step::OpenScreen);
+    let mut entries = Vec::new();
+    let mut add =
+        |label: &str, ask, enabled| entries.push(PowerEntryVm { label: label.into(), ask, enabled });
+    if paused {
+        add("Continue", PowerAsk::Continue, true);
+    } else if state.can_pause(installing) {
+        add("Pause", PowerAsk::Pause, true);
+    }
+    add("Shut Down", PowerAsk::ShutDown, running || paused);
+    add("Restart", PowerAsk::Restart, running || paused);
+    add("Force Restart", PowerAsk::ForceRestart, running);
+    add("Force Off", PowerAsk::ForceOff, true);
+    entries
 }
 
 fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<ResourceMonitorVm> {

@@ -3,8 +3,9 @@
 
 mod fit;
 
+use crate::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
 use crate::components::{BtnKind, DivWhenExt, clickable_btn};
-use crate::model::{AppModel, UiAction};
+use crate::model::{AppModel, MachineStatus, UiAction};
 use crate::theme::Palette;
 use crate::window_buttons::{ButtonLayout, WindowButton, window_buttons};
 use gpui::{
@@ -157,7 +158,7 @@ pub fn render_titlebar(
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child("Guesthouse"),
+                .child(fit::brand(current.map(|m| &m.status))),
         );
 
     if !model.title_version.is_empty() && !crowded {
@@ -292,7 +293,18 @@ pub fn render_titlebar(
         let e_power = emit_clone();
         let e_screen = emit_clone();
 
-        if m.can_stop {
+        if m.status == MachineStatus::Paused {
+            let action =
+                UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(m.key().into(), PowerAsk::Continue)));
+            right_actions = right_actions.child(tighten(clickable_btn(
+                "tb-continue",
+                "Continue",
+                BtnKind::Primary,
+                true,
+                p,
+                move |_, w, cx| e_power(action.clone(), w, cx),
+            )));
+        } else if m.can_stop {
             right_actions = right_actions.child(tighten(clickable_btn(
                 "tb-stop",
                 &m.stop_label,
@@ -315,7 +327,7 @@ pub fn render_titlebar(
         right_actions = right_actions.child(tighten(clickable_btn(
             "tb-screen",
             if fit.tight { fit::SCREEN_TIGHT } else { fit::SCREEN },
-            BtnKind::Primary,
+            if m.status == MachineStatus::Paused { BtnKind::Secondary } else { BtnKind::Primary },
             m.can_screen,
             p,
             move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),

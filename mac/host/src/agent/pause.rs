@@ -292,7 +292,10 @@ mod tests {
     fn what_is_not_up_is_neither_paused_nor_continued() {
         for (status, why) in [
             (Status::Stopped, "the machine is not running"),
-            (Status::Failed { reason: "x".into() }, "the machine is not running"),
+            (
+                Status::Failed { reason: "x".into(), stage: state::Stage::Start, log: None },
+                "the machine is not running",
+            ),
             (Status::Starting, "the machine is still starting"),
             (Status::ShuttingDown { stalled: false }, "the machine is shutting down"),
         ] {
@@ -352,6 +355,17 @@ mod tests {
     }
 
     #[test]
+    fn restart_continues_before_powerdown_and_refuses_pause_without_losing_the_restart() {
+        let (_dir, agent, heard) = agent_with(Status::Paused, "");
+        assert_eq!(ask(&agent, "reset")["error"], "Continue the machine before a force restart.");
+        assert_eq!(ask(&agent, "restart")["ok"], true);
+        assert_eq!(ask(&agent, "pause")["error"], "the machine is shutting down");
+        assert!(lock(&agent.shared.slots)["m"].again.is_some());
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "system_powerdown");
+    }
+
+    #[test]
     fn a_slow_disk_drain_is_allowed_to_finish_on_the_first_connection() {
         let (_dir, agent, heard) = agent_with(Status::Running, "slow-stop");
         assert!(matches!(agent.stop_guest("m"), Ok(control::Stop::Held)));
@@ -372,6 +386,24 @@ mod tests {
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
         assert_eq!(state(&agent), "paused");
+    }
+
+    #[test]
+    fn a_continue_checks_the_clock_after_releasing_the_guest() {
+        let (_dir, agent, heard) = agent_with(Status::Paused, "");
+        let socket = crate::guest_channel::socket_path(&agent.shared.config.machines, "m");
+        let listener = UnixListener::bind(socket).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (port, _) = listener.accept().unwrap();
+            let hello = BufReader::new(port).lines().next().unwrap().unwrap();
+            tx.send(serde_json::from_str::<Value>(&hello).unwrap()).unwrap();
+        });
+        agent.sync_clock(None);
+        assert!(rx.recv_timeout(QUIET).is_err());
+        assert_eq!(ask(&agent, "continue")["ok"], true);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), serde_json::json!({"op":"hello","clock":true}));
     }
 
     #[test]
@@ -397,10 +429,10 @@ mod tests {
     #[test]
     fn qemu_ending_while_paused_ends_the_machine() {
         let (_dir, agent, _heard) = agent_with(Status::Paused, "");
-        agent.apply("m", None, Event::Exited { clean: true, reason: String::new() });
+        agent.apply("m", None, Event::Exited(state::Ending::new(true, "")));
         assert_eq!(state(&agent), "off");
         let (_dir, agent, _heard) = agent_with(Status::Paused, "");
-        agent.apply("m", None, Event::Exited { clean: false, reason: "The graphics process ended".into() });
+        agent.apply("m", None, Event::Exited(state::Ending::new(false, "The graphics process ended")));
         assert_eq!(state(&agent), "failed");
     }
 

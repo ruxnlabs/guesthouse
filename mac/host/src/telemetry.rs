@@ -110,6 +110,11 @@ fn live_pid(path: &Path) -> Option<i32> {
 
 /// Collects a snapshot of host memory pressure and per-VM memory and graphics process frame counts.
 pub fn collect(machines_dir: &Path) -> Result<TelemetrySnapshot, String> {
+    collect_except(machines_dir, &[])
+}
+
+/// A paused guest still holds its memory. Skip its graphics query.
+pub fn collect_except(machines_dir: &Path, paused: &[String]) -> Result<TelemetrySnapshot, String> {
     let listing = store::list(machines_dir)
         .map_err(|e| format!("Cannot list machines in {}: {e}", machines_dir.display()))?;
     let host_total_memory_bytes = host_total_memory_bytes();
@@ -130,7 +135,7 @@ pub fn collect(machines_dir: &Path) -> Result<TelemetrySnapshot, String> {
             .flatten();
 
         let control = run_dir.join("control.sock");
-        let frames_published = (running && control.exists())
+        let frames_published = (running && !paused.contains(&m.id) && control.exists())
             .then(|| probe::graphics_status(&control).ok())
             .flatten()
             .and_then(|stats| stats.get("published").and_then(Value::as_u64));

@@ -25,6 +25,7 @@ pub enum MachineStatus {
     Off,
     Starting,
     Running,
+    Paused,
     Stopping,
     Installing {
         percent: Option<u8>,
@@ -42,6 +43,7 @@ impl MachineStatus {
             Self::Off => "Off".into(),
             Self::Starting => "Starting".into(),
             Self::Running => "Running".into(),
+            Self::Paused => "Paused".into(),
             Self::Stopping => "Stopping".into(),
             Self::Installing { percent: Some(pct), .. } => format!("Installing · {pct}%"),
             Self::Installing { percent: None, label } => label.clone(),
@@ -56,7 +58,7 @@ impl MachineStatus {
 
     /// Whether the status indicator should be styled amber.
     pub fn is_busy_or_warning(&self) -> bool {
-        matches!(self, Self::Stopping | Self::Installing { .. } | Self::NeedsSetup { .. })
+        matches!(self, Self::Paused | Self::Stopping | Self::Installing { .. } | Self::NeedsSetup { .. })
     }
 }
 
