@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::thread;
 
+use guesthouse_core::install::plan::Guest;
+use guesthouse_core::install::ubuntu::Desktop;
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
 use guesthouse_core::{carry, create};
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
@@ -37,10 +39,25 @@ impl MacNewKind {
     pub fn note(self) -> &'static str {
         match self {
             Self::Windows => "Windows 11 ARM64 with automatic setup & Guesthouse display driver",
-            Self::Linux => "Ubuntu / Linux ARM64 with Paravirtual Metal GPU",
+            Self::Linux => "Ubuntu, Debian or Fedora ARM64 with Paravirtual Metal GPU",
             Self::Disk => "Create a VM from an existing .img / .raw / .qcow2 disk image",
             Self::Import => "Import an exported .guesthouse bundle",
         }
+    }
+}
+
+/// What Install Linux installs: one of the core's Linux guests (`Guest::LINUX`) and one of the
+/// desktops the core takes for it (`Guest::desktops`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxChoice {
+    pub guest: Guest,
+    pub desktop: Desktop,
+}
+
+impl Default for LinuxChoice {
+    /// Ubuntu with GNOME, what the sheet installed before it offered a choice.
+    fn default() -> Self {
+        Self { guest: Guest::LINUX[0], desktop: Desktop::Gnome }
     }
 }
 
@@ -48,6 +65,7 @@ impl MacNewKind {
 pub struct NewMachineState {
     pub open: bool,
     pub kind: Option<MacNewKind>,
+    pub linux: LinuxChoice,
     pub name: String,
     pub source_path: String,
     pub place: String,
@@ -75,6 +93,7 @@ pub fn open(app: &mut App) {
     app.areas.new_machine = NewMachineState {
         open: true,
         kind: None,
+        linux: LinuxChoice::default(),
         name: "Windows 11".into(),
         source_path: String::new(),
         place: String::new(),
@@ -123,11 +142,25 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 app.areas.new_machine.kind = Some(kind);
                 app.areas.new_machine.name = match kind {
                     MacNewKind::Windows => "Windows 11".into(),
-                    MacNewKind::Linux => "Ubuntu".into(),
+                    MacNewKind::Linux => app.areas.new_machine.linux.guest.title().into(),
                     MacNewKind::Disk => "Custom VM".into(),
                     MacNewKind::Import => unreachable!(),
                 };
             }
+        }
+        NewMachineAction::ChooseSystem(n) => choose_system(&mut app.areas.new_machine, n),
+        NewMachineAction::ChooseDesktop(n) => {
+            let st = &mut app.areas.new_machine;
+            if st.kind == Some(MacNewKind::Linux)
+                && !st.creating
+                && let Some(&desktop) = st.linux.guest.desktops().get(n)
+            {
+                st.linux.desktop = desktop;
+            }
+        }
+        // Linux is downloaded when no file is chosen: Download goes back to that.
+        NewMachineAction::DownloadDisc if app.areas.new_machine.kind == Some(MacNewKind::Linux) => {
+            app.areas.new_machine.source_path.clear();
         }
         NewMachineAction::Back => app.areas.new_machine.kind = None,
         NewMachineAction::Cancel => app.areas.new_machine.open = false,
@@ -179,6 +212,24 @@ pub fn act(app: &mut App, action: NewMachineAction) {
     }
 }
 
+/// Install Linux's system: the name follows it until the person typed one of their own, a file
+/// chosen for another system is let go, and a desktop the new one does not take becomes its first.
+fn choose_system(st: &mut NewMachineState, n: usize) {
+    let Some(&guest) = Guest::LINUX.get(n) else { return };
+    if st.kind != Some(MacNewKind::Linux) || st.creating || guest == st.linux.guest {
+        return;
+    }
+    if st.name.trim() == st.linux.guest.title() {
+        st.name = guest.title().into();
+    }
+    st.source_path.clear();
+    st.linux.guest = guest;
+    let desktops = guest.desktops();
+    if !desktops.contains(&st.linux.desktop) {
+        st.linux.desktop = desktops[0];
+    }
+}
+
 fn submit_create(app: &mut App) {
     let dir = app.machines_dir();
     let st = &app.areas.new_machine;
@@ -201,13 +252,13 @@ fn submit_create(app: &mut App) {
             }
             let file = (!st.source_path.is_empty()).then(|| st.source_path.clone());
             let disk_folder = (!st.place.is_empty()).then(|| st.place.clone());
-            let guest = if kind == MacNewKind::Windows { "windows" } else { "ubuntu" };
+            let guest = if kind == MacNewKind::Windows { Guest::Windows } else { st.linux.guest };
             let qemu =
                 app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::Install {
                 name: st.name.trim().to_string(),
-                guest: guest.into(),
+                guest: guest.name().into(),
                 file,
                 qemu,
                 pvg_host,
@@ -215,7 +266,7 @@ fn submit_create(app: &mut App) {
                 cores: Some(st.cores),
                 memory_mb: Some(u64::from(st.ram_gb) * 1024),
                 disk_gb: Some(u64::from(st.disk_gb)),
-                desktop: (kind == MacNewKind::Linux).then(|| "gnome".into()),
+                desktop: (kind == MacNewKind::Linux).then(|| st.linux.desktop.word().into()),
                 account: (!st.user.trim().is_empty()).then(|| st.user.trim().to_string()),
                 password: (!pw.is_empty()).then(|| WireSecret(pw.to_string())),
                 remote_desktop: Some(st.remote_desktop),
