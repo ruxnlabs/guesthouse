@@ -3,6 +3,7 @@
 
 use crate::cli::Problem;
 use crate::cli::args::{DiskAction, ForwardAction, NewOptions};
+use crate::launch::DiskFlush;
 use crate::network::{self, NetworkMode, NetworkSettings, PortForward};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE, Machine};
@@ -50,6 +51,7 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Kind:            {}", machine.kind)?;
     writeln!(out, "Cores:           {}", machine.cores)?;
     writeln!(out, "RAM:             {} MiB", machine.memory_mb)?;
+    writeln!(out, "Disk flush:      {}", machine.disk_flush.name())?;
     writeln!(out, "Network mode:    {}", machine.network.mode.name())?;
     if let Some(mac) = &machine.network.mac {
         writeln!(out, "MAC:             {mac}")?;
@@ -97,6 +99,19 @@ pub fn set(
     let (host_cores, host_mem_mb) = host_cpu_and_memory_mb();
     let id = &machine.id;
     match key {
+        "disk-flush" => {
+            let mode = serde_json::from_value::<DiskFlush>(value.into())
+                .map_err(|_| Problem::Usage("disk-flush expects full, fsync, or none.".into()))?;
+            refuse_unless_stopped(machines, machine).map_err(fail)?;
+            store::update_settings_json(machines, id, |settings| {
+                settings["disk_flush"] = mode.name().into();
+                Ok(())
+            })
+            .map_err(fail)?;
+            if mode == DiskFlush::None {
+                writeln!(out, "Warning: guest flushes are ignored. A crash can corrupt the disk.")?;
+            }
+        }
         "cores" => {
             refuse_unless_stopped(machines, machine).map_err(fail)?;
             let cores: u32 =

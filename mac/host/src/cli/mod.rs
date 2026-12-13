@@ -44,7 +44,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
   set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
                              auto-snapshot, throwaway, share, share-read-only, tpm,
-                             secure-boot, remote-desktop, ssh, allow-mcp
+                             secure-boot, remote-desktop, ssh, allow-mcp, disk-flush
+  set MACHINE disk-flush full|fsync|none
+                             default fsync. none ignores flushes and risks data loss
   forward MACHINE add|remove tcp|udp HOST GUEST
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow GIB|remove N [--delete]
   disk MACHINE controller N nvme|virtio-blk|virtio-blk-iothread
@@ -539,5 +541,43 @@ mod tests {
         run_str(&machines, &["set", "testbox", "share", shared.0.to_str().unwrap()]).unwrap();
         let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
         assert!(share_cmd.contains("virtio-9p-pci"), "{share_cmd}");
+    }
+
+    #[test]
+    fn disk_flush_is_saved_per_machine_and_only_applied_to_writable_disks() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        for kind in ["windows", "linux"] {
+            let folder = machines.join(kind);
+            fs::create_dir_all(&folder).unwrap();
+            let settings = serde_json::json!({
+                "name": kind, "kind": kind, "cores": 2, "memory_mb": 2048,
+                "disk": "main,disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+                "stick": "stick.img",
+                "extra_disks": [{"path":"data.img"}, {"path":"fixed.img", "read_only":true}]
+            });
+            fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
+        }
+        let command = |id| run_str(&machines, &["command", id]).unwrap();
+        let original = command("linux");
+        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("Disk flush:      fsync"));
+        let set = |mode| run_str(&machines, &["set", "linux", "disk-flush", mode]);
+        for (mode, option) in [("full", "file.full-fsync=on"), ("none", "cache.no-flush=on")] {
+            let message = set(mode).unwrap();
+            assert_eq!(message.contains("Warning"), mode == "none");
+            let args = command("linux");
+            assert_eq!(args.matches(option).count(), 3);
+            for path in ["main,,disk.img", "stick.img", "data.img"] {
+                assert!(args.lines().any(|line| line.contains(path) && line.contains(option)));
+            }
+            assert!(!command("windows").contains(option));
+            assert!(
+                run_str(&machines, &["show", "linux"]).unwrap().contains(&format!("Disk flush:      {mode}"))
+            );
+            assert!(matches!(set("bad"), Err(Problem::Usage(_))));
+            assert_eq!(command("linux"), args);
+        }
+        set("fsync").unwrap();
+        assert_eq!(command("linux"), original);
     }
 }

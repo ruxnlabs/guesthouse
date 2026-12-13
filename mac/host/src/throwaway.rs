@@ -150,6 +150,7 @@ mod tests {
             cores: 2,
             memory_mb: 2048,
             disk: machines.join("demo").join(DISK_FILE),
+            disk_flush: Default::default(),
             firmware_code: machines.join("demo").join("code.fd"),
             firmware_vars: machines.join("demo").join(VARS_FILE),
             stick: None,

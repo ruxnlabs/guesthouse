@@ -16,6 +16,7 @@ fn launch() -> Launch {
         cores: 2,
         memory_mb: 4096,
         disk: "/m/w/disk.img".into(),
+        disk_flush: Default::default(),
         firmware_code: "/m/w/code.fd".into(),
         firmware_vars: "/m/w/vars.fd".into(),
         stick: None,
