@@ -17,7 +17,6 @@ The Mac host runs its machines in QEMU on Hypervisor.framework, with the guest's
 | `0017` | Guesthouse | Adds `guesthouse-usb-camera`, a high-speed USB Video Class webcam. Its `chardev` receives tight 640 × 480 YUY2 frames at 10 fps from the viewer. The controller has eight USB 2 root ports alongside its four USB 3 ports. At full speed, the camera offers 160 × 120. |
 | `0018` | Guesthouse | Preserves high-speed xHCI ASAP isochronous transfer cadence across host poll delays of up to 2 ms. |
 | `0019` | Guesthouse | Exposes per-backend playback volume and mute over QMP and applies them after the guest codec gain. |
-| `0023` | s3k000 | With libslirp 4.2 or newer, `guestfwd=tcp:server:port-unix-connect:path` opens a new connection to a Unix socket for each guest TCP connection. This lets a single WebDAV server serve the Windows shared folder without a listening TCP port on the Mac. |
 
 Each of the list's patches is as its author sent it, with his name, date, message and sign-off, and none of them is in QEMU yet. Patches 5 to 10 of the series are about QEMU's `apple-gfx` and its machine for macOS guests, which the Mac host doesn't use, so they aren't here. Nor is `apple-gfx` built: the Mac host has no device of Apple's ParavirtualizedGraphics framework. `0005`, `0009` and `0010` were for it and are gone; the numbers of the others stay.
 
@@ -44,3 +43,7 @@ In the app, QEMU is signed with the hardened runtime and the one entitlement Hyp
 `--configure-only` stops after QEMU's configure. `QEMU_SLIRP=disabled` builds without the network, if you don't have libslirp and don't want QEMU to fetch it.
 
 The patches are GPL-2.0-or-later, as the parts of QEMU they change are. QEMU itself is under its own licences, in its `COPYING` and `LICENSE`.
+
+## WebDAV connections
+
+Patch `0023` adds `guestfwd=tcp:server:port-unix-connect:path` on Unix with libslirp 4.2 or newer. Each guest TCP connection opens a separate stream to the same Unix socket. The Mac agent checks for this option in QEMU’s help before starting a shared folder server.

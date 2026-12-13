@@ -13,7 +13,7 @@ The guest's GPU is Kosmodrom, below: the guest's drivers send their work to the 
 
 ## How the pieces fit
 
-These programs can run for one machine.
+Six programs can run for one machine.
 
 - The app, `mac/app`, shows the machines and their settings. It doesn't run a machine itself.
 - The viewer, `mac/screen` (`guesthouse-screen`), runs in its own window per machine with a floating top pill, reading the guest's `IOSurface` frames from `rmframes` with no copy and displaying `BGRA8` or HDR `'RGhA'` surfaces on Metal.
@@ -24,8 +24,6 @@ These programs can run for one machine.
 - `guesthouse-pvg-host`, the graphics process in `mac/pvg-host`, one per machine. It serves the machine's graphics device, Kosmodrom's, with `libkosm_host.dylib`: the guest's work runs on Metal 4 in this process, so if it fails, it's this process that goes, not QEMU or the agent. It hands the guest's picture to the viewer as IOSurfaces, through `rmframes`, with no copy on the way.
 - QEMU, with the `pvg-fwd` device from `qemu/mac/`, made with `kosm-only=on`. The machine's RAM is shared memory. `pvg-fwd` shows the guest a PCI device with Kosmodrom's BAR 4 and hands the graphics process the guest's memory and Kosmodrom's doorbell over a socket. The interrupts come back the same way.
 - `guesthouse-vdec`, the VideoToolbox hardware decode helper in `mac/vdec/`. The agent starts it with each Windows machine, and it decodes H.264 and HEVC for the guest over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), which the Windows driver package doesn't carry yet. The Windows driver reports no Direct3D 11 video decoder profiles, and there is no video encode for a guest.
-
-- For a Windows machine with a shared folder on NAT, the agent starts one `guesthouse-share` WebDAV server before QEMU. Patch `0023` gives each guest connection to `10.0.2.4:80` a new stream to `share.sock` in the machine's private run folder. No TCP port opens on the Mac. The server takes at most 128 connections at a time and times out stalled reads and writes after 60 seconds. The agent that started it can replace it up to three times in a minute. Clients must reconnect after a restart. Older QEMU or helper builds still use one command per connection.
 
 To build the two programs for the app:
 
@@ -39,6 +37,10 @@ sh mac/build-kosm-host.sh
 That leaves QEMU, the libraries it needs, its firmware and licences, the graphics process and `libkosm_host.dylib` (Kosmodrom, below) in `target/mac-helpers/`, laid out for `mac/nightly.sh --helpers` (below). [qemu/mac/README.md](../qemu/mac/README.md) says what the patches are.
 
 The graphics process is s3k000's work.
+
+### Windows shared folders
+
+For a Windows machine with a shared folder on NAT, the agent starts one `guesthouse-share` WebDAV server before QEMU. Patch `0023` gives each guest connection to `10.0.2.4:80` a new stream to `share.sock` in the machine's private run folder. No TCP port opens on the Mac. The server takes at most 128 connections at a time and times out stalled reads and writes after 60 seconds. The agent that started it can replace it up to three times in a minute. Clients must reconnect after a restart. Older QEMU or helper builds still use one command per connection.
 
 ### Kosmodrom
 
