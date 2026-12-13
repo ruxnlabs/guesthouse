@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Connection to `guesthouse-agent` over Unix socket (dev/isolated) or XPC (signed bundle).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -210,14 +210,17 @@ fn run_worker(
     cmd_rx: mpsc::Receiver<OutboundCmd>,
 ) {
     let mut backoff = Duration::from_millis(250);
-    // A request taken off the queue while looking for a shutdown, before the session is up: it is
-    // written once this session is connected, and not kept past it.
-    let mut early = Vec::new();
+    // Keep unsent requests in order across failed connections. Never replay a command
+    // already handed to a transport, since the agent may have acted on it.
+    let mut early = VecDeque::new();
     loop {
-        match cmd_rx.try_recv() {
-            Ok(OutboundCmd::Shutdown) => return,
-            Ok(OutboundCmd::Send(line)) => early.push(line),
-            Ok(OutboundCmd::Reconnect) | Err(_) => {}
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(OutboundCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return,
+                Ok(OutboundCmd::Send(line)) => early.push_back(line),
+                Ok(OutboundCmd::Reconnect) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
         }
         let result = match transport {
             AgentTransport::Socket => {
@@ -225,7 +228,6 @@ fn run_worker(
             }
             AgentTransport::Xpc => run_xpc_session(shell.as_ref(), &msg_tx, &cmd_rx, &mut early),
         };
-        early.clear();
         match result {
             SessionEnd::Shutdown => return,
             SessionEnd::RetryImmediately => {
@@ -234,11 +236,11 @@ fn run_worker(
             SessionEnd::Disconnected(why) => {
                 let _ = msg_tx.send(AppMsg::Agent(AgentEvent::Disconnected { why }));
                 let deadline = Instant::now() + backoff;
-                while Instant::now() < deadline {
-                    match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(OutboundCmd::Shutdown) => return,
-                        Ok(OutboundCmd::Reconnect) => break,
-                        _ => {}
+                while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                    match cmd_rx.recv_timeout(left) {
+                        Ok(OutboundCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(OutboundCmd::Reconnect) | Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Ok(OutboundCmd::Send(line)) => early.push_back(line),
                     }
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(3));
@@ -258,7 +260,7 @@ fn run_socket_session(
     fake_agent: Option<&Path>,
     msg_tx: &Sender<AppMsg>,
     cmd_rx: &mpsc::Receiver<OutboundCmd>,
-    early: &mut Vec<String>,
+    early: &mut VecDeque<String>,
 ) -> SessionEnd {
     let sock = support_dir.join("agent.sock");
     let stream = match UnixStream::connect(&sock) {
@@ -320,17 +322,18 @@ fn run_socket_session(
 
     // Ask for initial snapshot immediately.
     let list_req = serde_json::to_string(&Request { v: protocol::VERSION, id: 0, op: Op::List }).unwrap();
-    let _ = writeln!(writer, "{list_req}");
-    for line in early.drain(..) {
-        let _ = writeln!(writer, "{line}");
-    }
-    let _ = writer.flush();
+    early.push_front(list_req);
 
     loop {
-        match cmd_rx.recv_timeout(Duration::from_millis(150)) {
+        let command = match early.pop_front() {
+            Some(line) => Ok(OutboundCmd::Send(line)),
+            None => cmd_rx.recv_timeout(Duration::from_millis(150)),
+        };
+        match command {
             Ok(OutboundCmd::Send(line)) => {
                 if writeln!(writer, "{line}").is_err() || writer.flush().is_err() {
                     let _ = reader_stop_tx.send(());
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
                     if let Ok(h) = reader_handle {
                         let _ = h.join();
                     }
@@ -369,7 +372,7 @@ fn run_xpc_session(
     shell: &dyn Shell,
     msg_tx: &Sender<AppMsg>,
     cmd_rx: &mpsc::Receiver<OutboundCmd>,
-    early: &mut Vec<String>,
+    early: &mut VecDeque<String>,
 ) -> SessionEnd {
     match shell.register_launch_agent() {
         AgentRegistration::Ready => {}
@@ -478,6 +481,75 @@ fn locate_agent_binary() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn shutdown_after_a_request_skips_the_connection_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        cmd_tx.send(OutboundCmd::Send("first".into())).unwrap();
+        cmd_tx.send(OutboundCmd::Shutdown).unwrap();
+        run_worker(
+            AgentTransport::Socket,
+            tmp.path().to_owned(),
+            Some(tmp.path().join("missing-agent")),
+            Arc::new(crate::shell::native::MockShell::new()),
+            msg_tx,
+            cmd_rx,
+        );
+        assert!(matches!(msg_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn requests_survive_failed_connect_and_backoff_without_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let support = tmp.path().to_owned();
+        let missing = support.join("missing-agent");
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        cmd_tx.send(OutboundCmd::Send("before connect".into())).unwrap();
+        let worker = thread::spawn(move || {
+            run_worker(
+                AgentTransport::Socket,
+                support,
+                Some(missing),
+                Arc::new(crate::shell::native::MockShell::new()),
+                msg_tx,
+                cmd_rx,
+            );
+        });
+        let wait = Duration::from_secs(5);
+        assert!(matches!(msg_rx.recv_timeout(wait).unwrap(), AppMsg::Agent(AgentEvent::Disconnected { .. })));
+        cmd_tx.send(OutboundCmd::Send("during backoff".into())).unwrap();
+        let listener = UnixListener::bind(tmp.path().join("agent.sock")).unwrap();
+        cmd_tx.send(OutboundCmd::Reconnect).unwrap();
+        cmd_tx.send(OutboundCmd::Send("after retry".into())).unwrap();
+        let check_session = |expected: &[&str]| {
+            // Closing the previous socket can also report EOF.
+            let deadline = Instant::now() + wait;
+            loop {
+                let left = deadline.checked_duration_since(Instant::now()).expect("no connection");
+                if matches!(msg_rx.recv_timeout(left).unwrap(), AppMsg::Agent(AgentEvent::Connected { .. })) {
+                    break;
+                }
+            }
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(wait)).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut next = || read_capped_line(&mut reader, 1024).unwrap().unwrap();
+            assert!(next().contains("\"list\""));
+            for line in expected {
+                assert_eq!(next(), *line);
+            }
+            reader
+        };
+        let _first = check_session(&["before connect", "during backoff", "after retry"]);
+        cmd_tx.send(OutboundCmd::Reconnect).unwrap();
+        cmd_tx.send(OutboundCmd::Send("new request".into())).unwrap();
+        let _second = check_session(&["new request"]);
+        cmd_tx.send(OutboundCmd::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
 
     /// The app sends its first request the moment it starts (`--start NAME`, a click as the agent
     /// comes back). The worker looks at the queue for a shutdown before each session: what it
