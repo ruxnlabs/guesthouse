@@ -412,7 +412,7 @@ fn a_quiet_connection_ends() {
 
 #[test]
 fn idle_connections_end_but_an_upload_can_pause_and_pipeline_another_request() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
@@ -427,9 +427,8 @@ fn idle_connections_end_but_an_upload_can_pause_and_pipeline_another_request() {
     });
     write!(guest, "PUT /k3y/slow HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").unwrap();
     let mut reader = BufReader::new(&guest);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert_eq!(line, "HTTP/1.1 100 Continue\r\n");
+    let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 128).unwrap().unwrap();
+    assert_eq!(line, "HTTP/1.1 100 Continue\r");
     std::thread::sleep(Duration::from_millis(350));
     write!(&guest, "dataGET /k3y/slow HTTP/1.1\r\n\r\n").unwrap();
     let response = io::read_to_string(reader).unwrap();
