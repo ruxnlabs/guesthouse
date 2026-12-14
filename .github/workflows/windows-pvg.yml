@@ -14,8 +14,8 @@
 #            WINDOWS_PVG_TEST_PFX_PASSWORD). It signs the driver and the Kosmodrom panel and
 #            creates and signs the catalog (release/sign.ps1). Without a certificate the workflow
 #            stops before packaging.
-#   package  on Linux, no secret: lays the signed files out as the Mac app's installer expects
-#            (release/package.sh).
+#   package  on Linux, no secret: stages the guest setup payload including the two decoder DLLs
+#            and keeps the loose-file package for older Mac apps.
 #   publish  on Linux: signs guesthouse-windows-driver-latest.json with the release key (the
 #            GUESTHOUSE_RELEASE_KEY secret, given to that one step; RELEASING.md, "The release key"),
 #            without which the Mac app takes no package, then puts the package on files.ruxn.com, in
@@ -115,6 +115,8 @@ jobs:
           sh tests/kosm/check-protocol.sh "$ROOT/.tools/src/mesa"
       - name: Mesa native tools and libkk SPIR-V
         run: sh guest/drivers/windows-pvg/vk-win/mesa-tools-build.sh "$ROOT"
+      - name: VideoToolbox decoder for Media Foundation
+        run: sh guest/drivers/windows-pvg/ruxnmft/build.sh "$ROOT"
       - name: Vulkan ICD (ruxnvk.dll)
         run: sh guest/drivers/windows-pvg/vk-win/build.sh "$ROOT"
       - name: OpenGL ICD (ruxngl.dll)
@@ -123,6 +125,7 @@ jobs:
         run: |
           out="$RUNNER_TEMP/driver"
           mkdir -p "$out"
+          cp "$ROOT/build/ruxnmft/ruxnmft.dll" "$ROOT/build/ruxnmft/ruxnmft32.dll" "$out/"
           cp "$ROOT/build/ruxnwddm/ruxnwddm.sys" "$ROOT/build/ruxnwddm/ruxnumd.dll" \
             "$ROOT/build/ruxnwddm/ruxnumd32.dll" \
             guest/drivers/windows-pvg/ruxnwddm/ruxnwddm-full.inf \
@@ -156,15 +159,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the panel
+      - name: Build the panel and the display helper required by guest setup
         shell: pwsh
         run: |
           rustup target add aarch64-pc-windows-msvc
           cargo build --locked --release --target aarch64-pc-windows-msvc -p guesthouse-kosm-panel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build -c Release guest/drivers/windows-pvg/release/GuesthouseResize.csproj -o "$env:RUNNER_TEMP/resize"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item "$env:RUNNER_TEMP/resize/GuesthouseResize.exe" target/aarch64-pc-windows-msvc/release/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-pvg-panel
-          path: target/aarch64-pc-windows-msvc/release/guesthouse-kosm-panel.exe
+          path: |
+            target/aarch64-pc-windows-msvc/release/guesthouse-kosm-panel.exe
+            target/aarch64-pc-windows-msvc/release/GuesthouseResize.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -229,7 +238,15 @@ jobs:
         with:
           name: windows-pvg-signed
           path: ${{ runner.temp }}/signed
-      - name: Package
+      - name: Stage the signed files for the guest setup packer
+        run: sh guest/drivers/windows-pvg/release/payload.sh "$RUNNER_TEMP/signed" "$RUNNER_TEMP/payload"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-pvg-setup-payload
+          path: ${{ runner.temp }}/payload
+          if-no-files-found: error
+          retention-days: 7
+      - name: Package loose files for older Mac apps
         run: sh guest/drivers/windows-pvg/release/package.sh "$RUNNER_TEMP/signed" "$RUNNER_TEMP/package"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
