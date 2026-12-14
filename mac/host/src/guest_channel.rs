@@ -24,6 +24,10 @@ pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HELPER_VERSION: u64 = 4;
 /// Windows helper 3 flushes the guest's disks before a running snapshot (`sync`).
 pub const WINDOWS_HELPER_VERSION: u64 = 3;
+/// At most 18 probes fit in the restart window (3 seconds, then 1 second apart).
+pub(crate) const MAX_RESTART_PROBES: usize = 18;
+// Two earlier clock retries and one apply_lean reply can also be queued.
+const MAX_LATE_REPLIES: usize = MAX_RESTART_PROBES + 3;
 /// The first helper version that sets the clock.
 pub const CLOCK_HELPER: u64 = 2;
 /// The version the machine's helper last said, beside `driver-version.txt`.
@@ -125,7 +129,7 @@ fn ask(reader: &mut BufReader<UnixStream>, request: &Value, confirming: bool) ->
             && (reply.get("output").is_some() || (reply["guest"] == "windows" && reply["version"] == 1));
         if late_clock || retiring {
             late_replies += 1;
-            if late_replies > 4 {
+            if late_replies > MAX_LATE_REPLIES {
                 return Err(Error::other("Too many late Windows helper replies."));
             }
         }
@@ -281,6 +285,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Scratch(path)
+    }
+
+    #[test]
+    fn more_replies_than_the_restart_can_queue_abort_the_probe() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut reader = BufReader::new(host);
+        let old = json!({"ok":true,"guest":"windows","version":1});
+        for _ in 0..=MAX_LATE_REPLIES {
+            writeln!(guest, "{old}").unwrap();
+        }
+        let error = clock_hello(&mut reader, true).unwrap_err();
+        assert_eq!(error.to_string(), "Too many late Windows helper replies.");
     }
 
     #[test]

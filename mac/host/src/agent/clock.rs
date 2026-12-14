@@ -129,7 +129,7 @@ impl Agent {
                     #[cfg(test)]
                     let delays = retry_after.iter().copied();
                     let mut result = "new helper did not come back, awaiting rollback";
-                    for settle in delays {
+                    for settle in delays.take(guest_channel::MAX_RESTART_PROBES) {
                         if !self.still_running(id, run) {
                             return;
                         }
@@ -780,7 +780,9 @@ mod tests {
             "ok": true, "guest": "windows", "version": WINDOWS_HELPER_VERSION, "clock_ms": behind(0)
         });
         let ack = json!({"ok":true,"confirmed":true});
-        writeln!(guest, "{scheduled}\n{old}\n{current}\n{ack}").unwrap();
+        // The old process can flush its scheduling result and all four
+        // unanswered probes in one burst when PowerShell finally returns.
+        writeln!(guest, "{scheduled}\n{old}\n{old}\n{old}\n{old}\n{current}\n{ack}").unwrap();
         assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut pending), Look::Done);
         let mut lines = BufReader::new(guest).lines();
         let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
