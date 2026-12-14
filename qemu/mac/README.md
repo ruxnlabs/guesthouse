@@ -54,3 +54,7 @@ The patches are GPL-2.0-or-later, as the parts of QEMU they change are. QEMU its
 ## WebDAV connections
 
 Patch `0023` adds `guestfwd=tcp:server:port-unix-connect:path` on Unix with libslirp 4.2 or newer. Each guest TCP connection opens a separate stream to the same Unix socket. The Mac agent checks for this option in QEMU’s help before starting a shared folder server.
+
+## NVMe transfers
+
+Patch `0024` counts the pages left after the first, possibly partial, page of an NVMe transfer. QEMU reserves the scatter-gather entries once and reads only the physical region page (PRP) entries it needs. For an aligned 32 KiB transfer with 4 KiB pages, PRP1 names the first page and the list supplies seven more addresses (56 bytes). A list that starts partway through a page can still link to a longer list on the next page. Lists of up to 32 entries use a local buffer. The patch leaves the data transfers, disk cache and flush policy unchanged.
