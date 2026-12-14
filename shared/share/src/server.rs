@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! A small WebDAV server for the folder a machine shares with its guest.
 //!
-//! QEMU starts this for each connection the guest makes to the share's address, with the connection
-//! on stdin and stdout, so no port on the host is open to anything else. Windows has a WebDAV client
+//! QEMU forwards connections through a private socket or a command's stdin and stdout.
+//! Neither needs a TCP port on the host. Windows has a WebDAV client
 //! built in, which works with no account and no change to the guest's security settings.
 //!
 //! The folder is served under the machine's share key, at `/KEY/`, and nothing is served without it:
@@ -73,8 +73,7 @@ pub fn run_stdio() -> ExitCode {
     // stdout is line buffered. Send the headers and short listings together.
     // serve_inner flushes each response and Request::read flushes 100 Continue.
     let writer = io::BufWriter::with_capacity(16 * 1024, io::stdout().lock());
-    match Share::new(folder.as_ref(), &key, access)
-        .and_then(|mut share| share.serve_inner(reader, writer, idle))
+    match Share::new(folder.as_ref(), &key, access).and_then(|share| share.serve_inner(reader, writer, idle))
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -158,12 +157,22 @@ impl Share {
     }
 
     /// Answers requests until the connection ends.
-    pub fn serve(&mut self, input: impl BufRead, output: impl Write) -> io::Result<()> {
+    pub fn serve(&self, input: impl BufRead, output: impl Write) -> io::Result<()> {
         self.serve_inner(input, output, None)
     }
 
+    /// One connection from the shared Unix listener. Give each worker its
+    /// own buffers and the same idle limits as the stdio fallback.
+    pub fn serve_socket(&self, stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+        self.serve_inner(
+            BufReader::with_capacity(UPLOAD_BUFFER, stream),
+            io::BufWriter::with_capacity(16 * 1024, stream),
+            Some((stream.as_fd(), FIRST_REQUEST)),
+        )
+    }
+
     pub(crate) fn serve_inner(
-        &mut self,
+        &self,
         mut input: impl BufRead,
         mut output: impl Write,
         mut idle: Option<(BorrowedFd<'_>, Duration)>,

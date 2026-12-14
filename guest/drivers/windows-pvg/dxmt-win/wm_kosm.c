@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 //
 // Kosmodrom BAR 4 transport for winemetal.dll: context open, ring/doorbell,
-// ID & serial allocation, waits, guest slabs, staging ring, and reaping.
+// waits, guest slabs, staging ring, and reaping.
 
 #include "wm_internal.h"
 #include "wm_kosm.h"
 #include "ruxnwddm_escape.h"
+#include "wm_kosm_open.h"
 
 #ifdef _WIN64
 #define SLAB_BYTES		(16u << 20)
@@ -77,14 +78,12 @@ static unsigned uncommitted_work_cbs;
 static uint32_t vs_table_id, fs_table_id, cs_table_id, os_table_id, ms_table_id;
 static uint32_t resolve_fence_id, kosm_version;
 
-static uint32_t next_low_id = 1, next_high_id;
-static uint32_t *free_low_ids, *free_high_ids;
-static unsigned free_low_count, free_low_cap, free_high_count, free_high_cap;
-static uint32_t next_serial = 1, next_event_slot;
+static uint32_t next_event_slot;
 
 static struct wm_kosm_slab slabs[MOST_SLABS];
 static struct retire_item retires[MOST_RETIRE];
 static unsigned retire_count;
+static uint64_t retire_earliest = UINT64_MAX;
 
 static uint32_t stage_region_id, stage_region_serial;
 static uint8_t *stage_va;
@@ -146,64 +145,6 @@ uint32_t wm_kosm_ms_table(void) { return ms_table_id; }
 uint32_t wm_kosm_resolve_fence(void) { return resolve_fence_id; }
 const struct kosm_device_page *wm_kosm_device_page(void) { return connected ? dp : NULL; }
 uint32_t wm_kosm_version(void) { return kosm_version; }
-
-uint32_t wm_kosm_next_serial(void)
-{
-	uint32_t s = next_serial++;
-
-	if (!next_serial)
-		next_serial = 1;
-	return s;
-}
-
-uint32_t wm_kosm_alloc_id(bool need_value_slot)
-{
-	if (need_value_slot) {
-		if (free_low_count)
-			return free_low_ids[--free_low_count];
-		if (next_low_id < values_count)
-			return next_low_id++;
-		return 0;
-	}
-	if (free_high_count)
-		return free_high_ids[--free_high_count];
-	if (next_high_id <= KOSM_ID_MAX)
-		return next_high_id++;
-	if (free_low_count)
-		return free_low_ids[--free_low_count];
-	if (next_low_id < values_count)
-		return next_low_id++;
-	return 0;
-}
-
-void wm_kosm_free_id(uint32_t id)
-{
-	if (!id || id > KOSM_ID_MAX)
-		return;
-	if (id < values_count) {
-		if (free_low_count == free_low_cap) {
-			unsigned cap = free_low_cap ? free_low_cap * 2 : 1024;
-			uint32_t *m = realloc(free_low_ids, cap * sizeof(*m));
-
-			if (!m)
-				return;
-			free_low_ids = m;
-			free_low_cap = cap;
-		}
-		free_low_ids[free_low_count++] = id;
-	} else {
-		if (free_high_count == free_high_cap) {
-			unsigned cap = free_high_cap ? free_high_cap * 2 : 1024;
-			uint32_t *m = realloc(free_high_ids, cap * sizeof(*m));
-
-			if (!m)
-				return;
-			free_high_ids = m;
-			free_high_cap = cap;
-		}
-		free_high_ids[free_high_count++] = id;
-	}
-}
 
 uint32_t wm_kosm_alloc_event_slot(void)
 {
@@ -554,8 +495,11 @@ static void queue_retire(const struct retire_item *it)
 			wm_kosm_wait_queue(next_commit_no, 10000000000ULL);
 		wm_kosm_reap();
 	}
-	if (retire_count < MOST_RETIRE)
+	if (retire_count < MOST_RETIRE) {
+		if (it->after_commit < retire_earliest)
+			retire_earliest = it->after_commit;
 		retires[retire_count++] = *it;
+	}
 }
 
 void wm_kosm_region_free_deferred(uint32_t region, uint32_t serial, uint64_t after_commit)
@@ -657,13 +601,23 @@ void wm_kosm_reap(void)
 	uint64_t done = wm_kosm_completed();
 	unsigned keep = 0;
 
+	// Retirements need not arrive in commit order. Until the earliest
+	// one completes, every entry would simply be copied back in place.
+	if (done < retire_earliest)
+		return;
+	retire_earliest = UINT64_MAX;
 	for (unsigned i = 0; i < retire_count; i++) {
-		struct retire_item it = retires[i];
+		uint64_t after = retires[i].after_commit;
 
-		if (it.after_commit > done) {
-			retires[keep++] = it;
+		if (after > done) {
+			if (after < retire_earliest)
+				retire_earliest = after;
+			if (keep != i)
+				retires[keep] = retires[i];
+			keep++;
 			continue;
 		}
+		struct retire_item it = retires[i];
 		if (it.kind == RETIRE_ID) {
 			uint32_t rec[2] = { KOSM_HDR(KOSM_OP_DESTROY, 2, 1), it.id };
 
@@ -734,15 +688,29 @@ static bool alloc_from_slab(bool streams, uint64_t size, uint64_t align, bool gp
 				uint32_t rem_before = (uint32_t)(start - bo);
 				uint32_t rem_after = (uint32_t)(((uint64_t)bo + bl) - end);
 
-				if (rem_before && rem_after && s->free_count == MOST_FREE_BLOCKS)
-					continue;
-				for (unsigned j = bi; j + 1 < s->free_count; j++)
-					s->free[j] = s->free[j + 1];
-				s->free_count--;
-				if (rem_before)
-					slab_return_block(s, bo, rem_before);
+				// Both remnants are inside this block, so they already
+				// have their sorted position. Only move the tail when
+				// the number of free blocks actually changes.
+				struct slab_block *block = &s->free[bi];
+				unsigned tail = s->free_count - bi - 1;
+
+				if (rem_before && rem_after) {
+					if (s->free_count == MOST_FREE_BLOCKS)
+						continue;
+					if (tail)
+						memmove(block + 2, block + 1, tail * sizeof(*block));
+					s->free_count++;
+				} else if (!rem_before && !rem_after) {
+					if (tail)
+						memmove(block, block + 1, tail * sizeof(*block));
+					s->free_count--;
+				}
+				if (rem_before) {
+					block->length = rem_before;
+					block++;
+				}
 				if (rem_after)
-					slab_return_block(s, (uint32_t)end, rem_after);
+					*block = (struct slab_block){ (uint32_t)end, rem_after };
 				*slab_out = s;
 				*offset_out = (uint32_t)start;
 				*alloc_len_out = (uint32_t)need;
@@ -932,25 +900,17 @@ static bool create_arg_table(uint32_t *id_out)
 
 bool wm_kosm_try_open(void)
 {
-	struct ruxnwddm_escape_kosm_open esc = {0};
-	LONG st = 0;
+	struct ruxnwddm_escape_kosm_open esc;
 
 	if (connected)
 		return true;
-	esc.version = KOSM_VERSION;
-	esc.queues = 1;
-#ifdef _WIN64
-	esc.ring_size = 262144u; esc.values_count = 262144u;
-#else
-	esc.ring_size = 131072u; esc.values_count = 65536u;
-#endif
-	esc.events_count = 2048u; esc.compl_count = 256u;
-	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_OPEN, &esc, sizeof(esc), &st)) {
-		pvg_log("kosm: OPEN failed (status 0x%08lx)", (unsigned long)st);
+	if (!wm_open_context(&esc))
 		return false;
-	}
+	wm_open_log_line("KOSM_OPEN ok ctx=%u version=0x%x values=%u block=%u ring=%u",
+		      esc.ctx_index, esc.version, esc.values_count, esc.block_size, esc.ring_size);
 	if (esc.version < ((KOSM_VERSION_MAJOR << 16) | 4u) || !esc.block_va || !esc.device_va) {
-		pvg_log("kosm: unusable context with negotiated version 0x%x", esc.version);
+		wm_open_log_line("KOSM_OPEN unusable ctx=%u block_mapped=%d device_mapped=%d",
+			      esc.ctx_index, !!esc.block_va, !!esc.device_va);
 		return false;
 	}
 	hdr = (struct kosm_ctx_header *)(uintptr_t)esc.block_va;
@@ -961,20 +921,23 @@ bool wm_kosm_try_open(void)
 	values = (struct kosm_value_slot *)((uint8_t *)hdr + hdr->values_offset);
 	events = (volatile uint64_t *)((uint8_t *)hdr + hdr->events_offset);
 	values_count = hdr->values_count; events_count = hdr->events_count;
-	next_high_id = values_count;
+	wm_kosm_ids_init(values_count);
 
 	if (!create_arg_table(&vs_table_id) || !create_arg_table(&fs_table_id) ||
-	    !create_arg_table(&cs_table_id) ||
-	    !wm_kosm_region_alloc_guest(STAGE_BYTES, false, false, &stage_region_id,
+	    !create_arg_table(&cs_table_id)) {
+		pvg_log("FAILED: kosm ctx %u initial argument tables", esc.ctx_index);
+		return false;
+	}
+	if (!wm_kosm_region_alloc_guest(STAGE_BYTES, false, false, &stage_region_id,
 					&stage_region_serial, NULL, (void **)&stage_va)) {
-		pvg_log("FAILED: kosm initial table/staging setup");
+		pvg_log("FAILED: kosm ctx %u initial staging", esc.ctx_index);
 		return false;
 	}
 	kosm_version = esc.version;
 	if (kosm_version >= ((KOSM_VERSION_MAJOR << 16) | 10u)) {
 		if ((dp->caps.features & KOSM_FEATURE_MESH) &&
 		    (!create_arg_table(&os_table_id) || !create_arg_table(&ms_table_id))) {
-			pvg_log("FAILED: kosm 1.10 object/mesh arg table setup");
+			pvg_log("FAILED: kosm ctx %u object/mesh arg table setup", esc.ctx_index);
 			return false;
 		}
 		if (dp->caps.features & KOSM_FEATURE_TIMESTAMPS) {

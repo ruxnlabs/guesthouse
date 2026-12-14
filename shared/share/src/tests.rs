@@ -411,6 +411,24 @@ fn a_quiet_connection_ends() {
 }
 
 #[test]
+fn shared_socket_releases_an_idle_worker_after_the_last_response() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let share = Share::new(&shared(&scratch), KEY, Access::ReadOnly).unwrap();
+    let (ours, mut guest) = UnixStream::pair().unwrap();
+    guest.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let worker = std::thread::spawn(move || share.serve_socket(&ours));
+    guest.write_all(b"GET /k3y/hello.txt HTTP/1.1\r\n\r\n").unwrap();
+    let response = io::read_to_string(guest).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.ends_with("hi"));
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn idle_connections_end_but_an_upload_can_pause_and_pipeline_another_request() {
     use std::io::{BufReader, Write};
     use std::os::fd::AsFd;
@@ -421,7 +439,7 @@ fn idle_connections_end_but_an_upload_can_pause_and_pipeline_another_request() {
     let root = shared(&scratch);
     let (ours, mut guest) = UnixStream::pair().unwrap();
     guest.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-    let mut share = Share::new(&root, KEY, Access::ReadWrite).unwrap();
+    let share = Share::new(&root, KEY, Access::ReadWrite).unwrap();
     let worker = std::thread::spawn(move || {
         share.serve_inner(BufReader::new(&ours), &ours, Some((ours.as_fd(), Duration::from_millis(150))))
     });

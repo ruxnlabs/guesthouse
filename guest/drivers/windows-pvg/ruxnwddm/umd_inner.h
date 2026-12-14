@@ -77,6 +77,12 @@ typedef struct umd_state {
 typedef struct umd_query {
 	D3D10DDI_QUERY type;
 	ID3D11Query *inner;
+	union {
+		LARGE_INTEGER timestamp;	// CPU performance counter at End
+		UINT64 samples;			// stable until the next Begin
+		BOOL visible;
+	};
+	BOOL resolved;
 } UMD_QUERY;
 
 // umd_inner.c: the inner device.
@@ -112,6 +118,7 @@ BOOL umd_async_order_present(UMD_DEVICE *dev);
 BOOL umd_async_wait_idle(UMD_DEVICE *dev);
 // umd_blt.c
 void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src);
+void umd_blt_window(UMD_DEVICE *dev, UMD_RESOURCE *src);
 void umd_blt_convert_primary(UMD_DEVICE *dev, UMD_RESOURCE *src);
 void umd_blt_forget(UMD_DEVICE *dev, ULONG64 tok1, ULONG64 tok2);
 HRESULT umd_blt_resources(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT src_sub, const RECT *src_rect,

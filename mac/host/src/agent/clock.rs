@@ -5,7 +5,7 @@
 
 use super::{Agent, Status, lock};
 use crate::guest_channel::scripts::{WIN_AGENT_SCRIPT, WIN_HELPER_UPDATE_SCRIPT};
-use crate::guest_channel::{self, HELPER_VERSION, WINDOWS_HELPER_VERSION};
+use crate::guest_channel::{self, CLOCK_HELPER, HELPER_VERSION, WINDOWS_HELPER_VERSION};
 use crate::store;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,7 @@ const REOPEN: Duration = Duration::from_millis(2250);
 /// Replacing a Windows helper starts PowerShell and registers a task.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn slept_ms() -> u64 {
+pub(super) fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: both clock ids are valid on macOS and time is writable.
@@ -47,7 +47,7 @@ impl Wake {
         Self(AtomicU64::new(slept_ms()))
     }
 
-    fn noticed(&self, slept: u64) -> bool {
+    pub(super) fn noticed(&self, slept: u64) -> bool {
         let previous = self.0.fetch_max(slept, Ordering::Relaxed);
         slept.saturating_sub(previous) > THRESHOLD_MS
     }
@@ -60,7 +60,7 @@ enum Look {
     Done,
     /// Nothing answered yet: a busy port or a slow helper, or one being replaced.
     Silent,
-    /// It answered without a clock sample: a helper from before `HELPER_VERSION`.
+    /// It answered without a clock sample: a helper from before `CLOCK_HELPER`.
     Old,
     /// A separate task will undo the swap unless we confirm the new helper's reply.
     Updating,
@@ -68,9 +68,7 @@ enum Look {
 
 impl Agent {
     pub(crate) fn check_for_wake(&self) {
-        if self.shared.wake.noticed(slept_ms()) {
-            self.sync_clock(None);
-        }
+        self.wake(false, slept_ms());
     }
 
     /// Check all running guests on wake, or one after an external continue.
@@ -105,7 +103,7 @@ impl Agent {
             && store::find(&self.shared.config.machines, id).is_ok_and(|m| {
                 m.kind == crate::launch::WINDOWS
                     && guest_channel::reported_helper(std::path::Path::new(&m.folder))
-                        .is_none_or(|v| v < HELPER_VERSION)
+                        .is_none_or(|v| v < CLOCK_HELPER)
             })
             && lock(&self.shared.slots).get(id).is_some_and(|s| s.run == run && s.old_helper != Some(run))
     }
@@ -185,8 +183,8 @@ impl Agent {
             }
         }
         let before = SystemTime::now();
-        let line = match guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) {
-            Ok(line) => line,
+        let reply = match guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) {
+            Ok(reply) => reply,
             Err(error) => {
                 if replace_windows_helper() {
                     eprintln!("guesthouse-agent: {id}: clock hello failed ({error})");
@@ -195,9 +193,6 @@ impl Agent {
             }
         };
         let after = SystemTime::now();
-        let Ok(reply) = serde_json::from_str::<Value>(line.trim()) else {
-            return if confirming { Look::Silent } else { Look::Done };
-        };
         if reply["ok"] != true {
             return if confirming { Look::Silent } else { Look::Done };
         }
@@ -272,35 +267,14 @@ impl Agent {
     }
 }
 
-/// A slow port can still be delivering clock replies from earlier probes. Never
-/// treat one as an acknowledgement or repeat the update. Bound the outstanding
-/// replies by the number of earlier probes and share one response deadline.
+/// Only an explicit acknowledgement commits the update. The guest channel
+/// filters late clock and snapshot replies within the original timeout.
 fn confirm_helper(port: &mut BufReader<UnixStream>) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + TIMEOUT;
-    let mut line = guest_channel::ask(port, &json!({"op":"confirm_helper"}))?;
-    let mut outstanding = 4;
-    loop {
-        let reply: Value = serde_json::from_str(line.trim()).map_err(|_| "invalid confirmation")?;
-        if reply["ok"] != true {
-            return Err("guest rejected confirmation".into());
-        }
-        if reply["confirmed"] == true {
-            return Ok(());
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if outstanding == 0
-            || remaining.is_zero()
-            || reply["guest"] != "windows"
-            || reply["version"] != WINDOWS_HELPER_VERSION
-            || reply["clock_ms"].as_u64().is_none()
-        {
-            return Err("missing confirmation".into());
-        }
-        outstanding -= 1;
-        eprintln!("guesthouse-agent: waiting for confirmation after a late clock reply");
-        port.get_ref().set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
-        line = guest_channel::read_reply(port)?;
+    let reply = guest_channel::exchange(port, &json!({"op":"confirm_helper"}))?;
+    if reply["confirmed"] != true {
+        return Err("missing confirmation".into());
     }
+    Ok(())
 }
 
 fn update_request() -> Value {
