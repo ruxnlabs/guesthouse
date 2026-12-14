@@ -320,6 +320,7 @@ impl App {
         self.selected = prev_selected
             .filter(|id| self.machines.iter().any(|m| &m.machine.id == id))
             .or_else(|| self.machines.first().map(|m| m.machine.id.clone()));
+        crate::view_model::keep_to_offered_tabs(self);
         self.loaded = true;
         let running = self.machines.iter().filter(|m| m.is_busy()).count();
         self.running_count_shared.store(running, Ordering::Relaxed);
@@ -435,8 +436,20 @@ impl App {
     }
 
     pub fn open_screen(&mut self, machine_id: &str) {
+        actions::apps::cancel(self, machine_id);
+        self.open_viewer(machine_id, None);
+    }
+
+    pub fn open_viewer(&mut self, machine_id: &str, program: Option<&str>) {
         let force_socket = self.agent.transport() == crate::agent::AgentTransport::Socket;
-        match self.screen.open(machine_id, &self.support_dir, force_socket, self.shell.as_ref(), &self.tx) {
+        match self.screen.open(
+            machine_id,
+            &self.support_dir,
+            force_socket,
+            self.shell.as_ref(),
+            &self.tx,
+            program,
+        ) {
             Ok(()) => self.push_log(format!("Opened screen viewer for '{machine_id}'")),
             Err(err) => {
                 self.push_log(format!("Screen open failed: {err}"));
@@ -538,6 +551,7 @@ impl App {
                 self.window_visible = visible;
                 dirty = false;
             }
+            AppMsg::Programs(id, result) => actions::apps::found(self, id, result),
             AppMsg::Tick => dirty = self.on_tick(),
             AppMsg::Telemetry(snap) => {
                 self.telemetry = Some(snap);
@@ -673,22 +687,27 @@ impl App {
                     } else if prev.as_deref() != Some("failed") || st.state != "failed" {
                         self.tell_what_died(before.as_ref(), &st);
                     }
+                    let id = st.machine.clone();
                     // Windows needs the person to review the licence and complete OOBE.
                     // Open once as Setup starts, never on a background machine or a progress tick.
                     let show_setup = st.state == "running"
                         && prev.as_deref() != Some("running")
                         && !self.at_login
-                        && self.selected.as_ref() == Some(&st.machine)
-                        && self.install_states.get(&st.machine).is_some_and(|info| {
+                        && self.selected.as_deref() == Some(id.as_str())
+                        && self.install_states.get(&id).is_some_and(|info| {
                             info.windows_express
                                 && info.state == InstallPhase::Running
                                 && info.current == Some(guesthouse_core::install::plan::Step::InstallSystem)
                         });
-                    if show_setup && !self.screen.is_open(&st.machine) {
-                        self.open_screen(&st.machine);
+                    if show_setup && !self.screen.is_open(&id) {
+                        self.open_screen(&id);
                     }
-                    self.agent_states.insert(st.machine.clone(), st);
+                    if matches!(st.state.as_str(), "off" | "failed" | "stopped") {
+                        actions::apps::cancel(self, &id);
+                    }
+                    self.agent_states.insert(id.clone(), st);
                     self.reload_machines();
+                    actions::apps::resume(self, &id);
                 }
                 AgentPacket::Share(sh) => {
                     self.share_states.insert(sh.machine.clone(), sh);

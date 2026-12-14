@@ -2327,6 +2327,7 @@ dependencies = [
  "guesthouse-settings-core",
  "guesthouse-state-core",
  "guesthouse-ui",
+ "guesthouse-window-cells-core",
  "libc",
  "serde",
  "serde_json",
