@@ -114,40 +114,36 @@ impl Agent {
     fn check_clock(&self, id: &str, run: u64, retry_after: &[Duration]) {
         let started = Instant::now();
         let mut waits = retry_after.iter();
+        let mut pending = None;
         let upgrading = self.wait_for_legacy_port(id, run);
         let mut connected_wait = if upgrading { REOPEN } else { Duration::ZERO };
         loop {
-            match self.look(id, run, false, connected_wait) {
+            match self.look(id, run, false, connected_wait, &mut pending) {
                 Look::Updating => {
-                    let scheduled = started.elapsed();
-                    // The old task has two seconds to finish its reply. A look during restart
-                    // can still hear helper 1. Never send it another update.
-                    let delays = if cfg!(test) {
-                        retry_after
-                    } else {
-                        &[
-                            Duration::from_secs(4),
-                            Duration::from_secs(2),
-                            Duration::from_secs(2),
-                            Duration::from_secs(2),
-                            Duration::from_secs(2),
-                        ]
-                    };
+                    let scheduled = Instant::now();
+                    // Keep a client attached while Windows opens the replacement
+                    // port. A timeout does not mean QEMU closed the connection.
+                    #[cfg(not(test))]
+                    let delays = std::iter::once(Duration::from_secs(3))
+                        .chain(std::iter::repeat(Duration::from_secs(1)));
+                    #[cfg(test)]
+                    let delays = retry_after.iter().copied();
                     let mut result = "new helper did not come back, awaiting rollback";
-                    for &wait in delays {
-                        // The replacement opens its port after compiling the PowerShell helper.
-                        let settle = wait.min(Duration::from_secs(1));
-                        thread::sleep(wait - settle);
+                    for settle in delays {
                         if !self.still_running(id, run) {
                             return;
                         }
-                        if self.look(id, run, true, settle) == Look::Done {
+                        if scheduled.elapsed() >= Duration::from_secs(20) {
+                            break;
+                        }
+                        if self.look(id, run, true, settle, &mut pending) == Look::Done {
                             result = "guesthouse: helper replaced";
                             break;
                         }
                     }
                     eprintln!(
-                        "guesthouse-agent: {id}: helper scheduling check after {scheduled:.2?}, restart check after {:.2?}",
+                        "guesthouse-agent: {id}: helper scheduling check after {:.2?}, restart check after {:.2?}",
+                        scheduled.duration_since(started),
                         started.elapsed()
                     );
                     eprintln!(
@@ -160,7 +156,8 @@ impl Agent {
             }
             let Some(&wait) = waits.next() else { return };
             if upgrading {
-                connected_wait = wait.min(REOPEN);
+                connected_wait =
+                    if pending.is_some() { wait.min(Duration::from_millis(100)) } else { wait.min(REOPEN) };
             } else {
                 thread::sleep(wait);
             }
@@ -174,12 +171,19 @@ impl Agent {
         lock(&self.shared.slots).get(id).is_some_and(|s| s.run == run && s.status() == Status::Running)
     }
 
-    fn look(&self, id: &str, run: u64, confirming: bool, connected_wait: Duration) -> Look {
+    fn look(
+        &self,
+        id: &str,
+        run: u64,
+        confirming: bool,
+        connected_wait: Duration,
+        pending: &mut Option<BufReader<UnixStream>>,
+    ) -> Look {
         let socket = guest_channel::socket_path(&self.shared.config.machines, id);
-        if !socket.exists() {
-            return if confirming { Look::Silent } else { Look::Done };
+        if !confirming && !socket.exists() {
+            return Look::Done;
         }
-        let Ok(mut port) = guest_channel::connect(&socket, TIMEOUT) else {
+        let Some(mut port) = pending.take().or_else(|| guest_channel::connect(&socket, TIMEOUT).ok()) else {
             thread::sleep(connected_wait);
             return Look::Silent;
         };
@@ -193,6 +197,12 @@ impl Agent {
         let reply = match guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) {
             Ok(reply) => reply,
             Err(error) => {
+                if (confirming || !connected_wait.is_zero())
+                    && matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                    && port.get_ref().set_read_timeout(Some(TIMEOUT)).is_ok()
+                {
+                    *pending = Some(port);
+                }
                 if replace_windows_helper() {
                     eprintln!("guesthouse-agent: {id}: clock hello failed ({error})");
                 }
@@ -257,6 +267,11 @@ impl Agent {
         let _ = port.get_ref().set_read_timeout(Some(SCHEDULE_TIMEOUT));
         match guest_channel::exchange(port, &update_request()) {
             Ok(reply) => {
+                // A late version-1 hello can precede the scheduling reply.
+                // Keep looking for the candidate without repeating the update.
+                if reply["guest"] == "windows" && reply["version"] == 1 && reply.get("output").is_none() {
+                    return true;
+                }
                 let said = reply["output"].as_str().unwrap_or_default().trim();
                 // Helper 1 returns a literal empty string when the updater writes its
                 // diagnostic separately. Only confirm_helper can prove a successful swap.
@@ -627,6 +642,7 @@ mod tests {
     fn a_lost_answer_or_a_failed_restart_never_sends_a_second_update() {
         for answer in [
             None,
+            Some(json!({"ok":true,"guest":"windows","version":1})),
             Some(json!({"ok":true,"output":""})),
             Some(json!({"ok":true,"output":"guesthouse: helper scheduled"})),
         ] {
@@ -674,6 +690,33 @@ mod tests {
     }
 
     #[test]
+    fn a_late_hello_during_restart_keeps_the_same_port_until_confirmation() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let worker = thread::spawn(move || {
+            let mut pending = None;
+            assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut pending), Look::Silent);
+            assert!(pending.is_some());
+            assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut pending), Look::Done);
+        });
+        let (port, _) = listener.accept().unwrap();
+        port.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut lines = BufReader::new(&port).lines();
+        let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(next(), hello());
+        // The first probe got no response. Only the next one reaches the new reader.
+        assert_eq!(next(), hello());
+        let current = json!({
+            "ok": true, "guest": "windows", "version": WINDOWS_HELPER_VERSION, "clock_ms": behind(0)
+        });
+        writeln!(&port, "{current}").unwrap();
+        assert_eq!(next(), json!({"op":"confirm_helper"}));
+        writeln!(&port, "{}", json!({"ok":true,"confirmed":true})).unwrap();
+        worker.join().unwrap();
+        no_more_connections(&listener);
+    }
+
+    #[test]
     fn only_a_possible_legacy_windows_port_needs_a_connected_wait() {
         let (agent, _listener, _dir) = agent_with_port();
         running(&agent);
@@ -698,7 +741,8 @@ mod tests {
         let (agent, listener, _dir) = agent_with_port();
         running(&agent);
         let probe = agent.clone();
-        let worker = thread::spawn(move || probe.look("test", 0, false, Duration::from_millis(150)));
+        let worker =
+            thread::spawn(move || probe.look("test", 0, false, Duration::from_millis(150), &mut None));
         let (stream, _) = listener.accept().unwrap();
         lock(&agent.shared.slots).get_mut("test").unwrap().status = Some(Status::Stopped);
         assert_eq!(worker.join().unwrap(), Look::Silent);
@@ -734,8 +778,8 @@ mod tests {
             listener,
             vec![vec![current.clone(), None], vec![current, Some(json!({"ok":true,"confirmed":true}))]],
         );
-        assert_eq!(agent.look("test", 0, true, Duration::ZERO), Look::Silent);
-        assert_eq!(agent.look("test", 0, true, Duration::ZERO), Look::Done);
+        assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut None), Look::Silent);
+        assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut None), Look::Done);
         let (listener, heard) = guest.join().unwrap();
         for requests in heard {
             assert_eq!(requests, [hello(), json!({"op":"confirm_helper"})]);
@@ -761,7 +805,7 @@ mod tests {
             ],
         );
         for _ in 0..3 {
-            assert_eq!(agent.look("test", 0, true, Duration::ZERO), Look::Silent);
+            assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut None), Look::Silent);
         }
         let (listener, heard) = guest.join().unwrap();
         assert_eq!(heard[0], [hello()]);
