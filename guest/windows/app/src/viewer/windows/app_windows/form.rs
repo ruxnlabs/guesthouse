@@ -96,7 +96,7 @@ pub fn begin_invoke(shared: &Shared, job: Job) {
 }
 
 // Runs until the overlay closes, which the stop script asks for with the quit file.
-pub fn run(key: String) -> i32 {
+pub fn run(key: String, port: Option<super::serial::Port>) -> i32 {
     // SAFETY: per-monitor v2, before any window exists.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let (sender, receiver) = channel::<Job>();
@@ -116,6 +116,10 @@ pub fn run(key: String) -> i32 {
     JOBS.with(|jobs| *jobs.borrow_mut() = Some(receiver));
     HELPER.with(|slot| *slot.borrow_mut() = Some(helper));
     with_helper(|helper| helper.on_handle_created());
+    std::thread::spawn(move || match port {
+        Some(port) => super::serial::serve(&shared, port),
+        None => super::link::listen(&shared),
+    });
     // SAFETY: shown without activation, as ShowWithoutActivation said.
     unsafe { wm::ShowWindow(hwnd(window), SW_SHOWNOACTIVATE) };
     // SAFETY: the message loop of this thread, with a message of its own.
@@ -152,7 +156,11 @@ fn create_overlay(helper: &Helper) -> Option<Hwnd> {
         description.hInstance = instance;
         description.hCursor = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
         description.lpszClassName = class.as_ptr();
-        if wm::RegisterClassExW(&description) == 0 {
+        // The serial helper can open several successive overlays in this process.
+        if wm::RegisterClassExW(&description) == 0
+            && windows_sys::Win32::Foundation::GetLastError()
+                != windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+        {
             return None;
         }
         let ex =
@@ -358,8 +366,6 @@ impl Helper {
         unsafe { wm::SetTimer(hwnd(self.hwnd), HEARTBEAT_TIMER, HEARTBEAT_MS as u32, None) };
         self.scan_due = true;
         self.kick();
-        let shared = self.shared.clone();
-        std::thread::spawn(move || super::link::listen(&shared));
     }
 
     fn on_dpi_changed(&mut self) {
