@@ -5,7 +5,9 @@
 
 use super::{Agent, Status, lock};
 use crate::guest_channel::scripts::{WIN_AGENT_SCRIPT, WIN_HELPER_UPDATE_SCRIPT};
-use crate::guest_channel::{self, CLOCK_HELPER, HELPER_VERSION, WINDOWS_HELPER_VERSION};
+use crate::guest_channel::{
+    self, CLOCK_HELPER, HELPER_VERSION, WINDOWS_HELPER_VERSION, WINDOWS_UPDATE_TIMEOUT,
+};
 use crate::store;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,9 +28,9 @@ const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(
 // Keep the socket connected during this interval, including on the first
 // probe after wake. Two full 5 s / 15 s backoffs leave no time for the swap.
 const REOPEN: Duration = Duration::from_millis(2250);
-// The old process may exit without answering. Its reply is advisory. Start
-// probing in time to confirm the candidate inside its 13 s rollback window.
-const SCHEDULE_TIMEOUT: Duration = Duration::from_secs(5);
+// Scheduling took up to 17 s on a cold Windows guest. Let the old helper
+// finish before queuing probes, but reserve time if it exits without replying.
+const SCHEDULE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
@@ -118,9 +120,10 @@ impl Agent {
         let upgrading = self.wait_for_legacy_port(id, run);
         let mut connected_wait = if upgrading { REOPEN } else { Duration::ZERO };
         loop {
-            match self.look(id, run, false, connected_wait, &mut pending) {
+            match self.look(id, run, None, connected_wait, &mut pending) {
                 Look::Updating => {
                     let scheduled = Instant::now();
+                    let deadline = started + WINDOWS_UPDATE_TIMEOUT;
                     // Keep a client attached while Windows opens the replacement
                     // port. A timeout does not mean QEMU closed the connection.
                     #[cfg(not(test))]
@@ -133,10 +136,10 @@ impl Agent {
                         if !self.still_running(id, run) {
                             return;
                         }
-                        if scheduled.elapsed() >= Duration::from_secs(20) {
+                        if Instant::now() + settle >= deadline {
                             break;
                         }
-                        if self.look(id, run, true, settle, &mut pending) == Look::Done {
+                        if self.look(id, run, Some(deadline), settle, &mut pending) == Look::Done {
                             result = "guesthouse: helper replaced";
                             break;
                         }
@@ -175,11 +178,12 @@ impl Agent {
         &self,
         id: &str,
         run: u64,
-        confirming: bool,
+        confirmation_deadline: Option<Instant>,
         connected_wait: Duration,
         pending: &mut Option<BufReader<UnixStream>>,
     ) -> Look {
         let socket = guest_channel::socket_path(&self.shared.config.machines, id);
+        let confirming = confirmation_deadline.is_some();
         if !confirming && !socket.exists() {
             return Look::Done;
         }
@@ -192,6 +196,11 @@ impl Agent {
             if !self.still_running(id, run) {
                 return Look::Silent;
             }
+        }
+        if let Some(deadline) = confirmation_deadline
+            && !limit_probe(&port, deadline)
+        {
+            return Look::Silent;
         }
         let before = SystemTime::now();
         let reply = match guest_channel::clock_hello(&mut port, confirming) {
@@ -213,11 +222,12 @@ impl Agent {
         if reply["ok"] != true {
             return if confirming { Look::Silent } else { Look::Done };
         }
-        if confirming {
+        if let Some(deadline) = confirmation_deadline {
             if reply["guest"] != "windows"
                 || reply["version"] != WINDOWS_HELPER_VERSION
                 || reply["clock_ms"].as_u64().is_none()
                 || !self.still_running(id, run)
+                || !limit_probe(&port, deadline)
             {
                 return Look::Silent;
             }
@@ -236,6 +246,7 @@ impl Agent {
         }
         if let Some(request) = adjustment(&reply, before, after)
             && self.still_running(id, run)
+            && confirmation_deadline.is_none_or(|deadline| limit_probe(&port, deadline))
         {
             let _ = guest_channel::exchange(&mut port, &request);
         }
@@ -287,6 +298,14 @@ impl Agent {
             }
         }
     }
+}
+
+/// A slow probe must not grant the next request a fresh two seconds at expiry.
+fn limit_probe(port: &BufReader<UnixStream>, deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now()).min(TIMEOUT);
+    !remaining.is_zero()
+        && port.get_ref().set_read_timeout(Some(remaining)).is_ok()
+        && port.get_ref().set_write_timeout(Some(remaining)).is_ok()
 }
 
 /// Only an explicit acknowledgement commits the update. The guest channel
@@ -663,12 +682,27 @@ mod tests {
     }
 
     #[test]
+    fn replacement_deadline_includes_scheduling_and_bounds_each_request() {
+        let start = Instant::now();
+        let deadline = start + WINDOWS_UPDATE_TIMEOUT;
+        assert_eq!(deadline - start, Duration::from_secs(60));
+        assert!(WIN_HELPER_UPDATE_SCRIPT.contains("while ($watch.Elapsed.TotalSeconds -lt 60)"));
+        let (host, _guest) = UnixStream::pair().unwrap();
+        let port = BufReader::new(host);
+        assert!(limit_probe(&port, deadline));
+        assert_eq!(port.get_ref().read_timeout().unwrap(), Some(TIMEOUT));
+        assert!(limit_probe(&port, start + Duration::from_millis(500)));
+        assert!(port.get_ref().read_timeout().unwrap().unwrap() < TIMEOUT);
+        assert!(!limit_probe(&port, start));
+    }
+
+    #[test]
     fn a_silent_scheduler_leaves_time_to_confirm_the_new_helper() {
         let (agent, listener, _dir) = agent_with_port();
         running(&agent);
         let worker = thread::spawn(move || agent.check_clock("test", 0, &QUICK));
         let (port, _) = listener.accept().unwrap();
-        port.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        port.set_read_timeout(Some(SCHEDULE_TIMEOUT + TIMEOUT)).unwrap();
         let mut lines = BufReader::new(&port).lines();
         assert_eq!(serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap(), hello());
         writeln!(&port, "{}", json!({"ok":true,"guest":"windows","version":1})).unwrap();
@@ -676,7 +710,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&update).unwrap(), update_request());
 
         // QEMU keeps the socket open even when the task exits without replying.
-        // The host must give it up before the candidate's 13 s watchdog expires.
+        // The host must leave time for confirmation even if this reply is lost.
         assert!(lines.next().is_none());
         let current = json!({
             "ok": true, "guest": "windows", "version": WINDOWS_HELPER_VERSION, "clock_ms": behind(0)
@@ -695,9 +729,27 @@ mod tests {
         running(&agent);
         let worker = thread::spawn(move || {
             let mut pending = None;
-            assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut pending), Look::Silent);
+            assert_eq!(
+                agent.look(
+                    "test",
+                    0,
+                    Some(Instant::now() + WINDOWS_UPDATE_TIMEOUT),
+                    Duration::ZERO,
+                    &mut pending
+                ),
+                Look::Silent
+            );
             assert!(pending.is_some());
-            assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut pending), Look::Done);
+            assert_eq!(
+                agent.look(
+                    "test",
+                    0,
+                    Some(Instant::now() + WINDOWS_UPDATE_TIMEOUT),
+                    Duration::ZERO,
+                    &mut pending
+                ),
+                Look::Done
+            );
         });
         let (port, _) = listener.accept().unwrap();
         port.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -742,7 +794,7 @@ mod tests {
         running(&agent);
         let probe = agent.clone();
         let worker =
-            thread::spawn(move || probe.look("test", 0, false, Duration::from_millis(150), &mut None));
+            thread::spawn(move || probe.look("test", 0, None, Duration::from_millis(150), &mut None));
         let (stream, _) = listener.accept().unwrap();
         lock(&agent.shared.slots).get_mut("test").unwrap().status = Some(Status::Stopped);
         assert_eq!(worker.join().unwrap(), Look::Silent);
@@ -783,7 +835,16 @@ mod tests {
         // The old process can flush its scheduling result and all four
         // unanswered probes in one burst when PowerShell finally returns.
         writeln!(guest, "{scheduled}\n{old}\n{old}\n{old}\n{old}\n{current}\n{ack}").unwrap();
-        assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut pending), Look::Done);
+        assert_eq!(
+            agent.look(
+                "test",
+                0,
+                Some(Instant::now() + WINDOWS_UPDATE_TIMEOUT),
+                Duration::ZERO,
+                &mut pending
+            ),
+            Look::Done
+        );
         let mut lines = BufReader::new(guest).lines();
         let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(next(), hello());
@@ -802,8 +863,14 @@ mod tests {
             listener,
             vec![vec![current.clone(), None], vec![current, Some(json!({"ok":true,"confirmed":true}))]],
         );
-        assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut None), Look::Silent);
-        assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut None), Look::Done);
+        assert_eq!(
+            agent.look("test", 0, Some(Instant::now() + WINDOWS_UPDATE_TIMEOUT), Duration::ZERO, &mut None),
+            Look::Silent
+        );
+        assert_eq!(
+            agent.look("test", 0, Some(Instant::now() + WINDOWS_UPDATE_TIMEOUT), Duration::ZERO, &mut None),
+            Look::Done
+        );
         let (listener, heard) = guest.join().unwrap();
         for requests in heard {
             assert_eq!(requests, [hello(), json!({"op":"confirm_helper"})]);
@@ -829,7 +896,16 @@ mod tests {
             ],
         );
         for _ in 0..3 {
-            assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut None), Look::Silent);
+            assert_eq!(
+                agent.look(
+                    "test",
+                    0,
+                    Some(Instant::now() + WINDOWS_UPDATE_TIMEOUT),
+                    Duration::ZERO,
+                    &mut None
+                ),
+                Look::Silent
+            );
         }
         let (listener, heard) = guest.join().unwrap();
         assert_eq!(heard[0], [hello()]);

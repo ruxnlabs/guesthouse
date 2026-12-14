@@ -24,8 +24,10 @@ pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HELPER_VERSION: u64 = 4;
 /// Windows helper 3 flushes the guest's disks before a running snapshot (`sync`).
 pub const WINDOWS_HELPER_VERSION: u64 = 3;
-/// At most 18 probes fit in the restart window (3 seconds, then 1 second apart).
-pub(crate) const MAX_RESTART_PROBES: usize = 18;
+/// One deadline covers detection, scheduling and confirmation after resume.
+pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The first probe waits three seconds, subsequent ones at least one second.
+pub(crate) const MAX_RESTART_PROBES: usize = WINDOWS_UPDATE_TIMEOUT.as_secs() as usize - 2;
 // Two earlier clock retries and one apply_lean reply can also be queued.
 const MAX_LATE_REPLIES: usize = MAX_RESTART_PROBES + 3;
 /// The first helper version that sets the clock.

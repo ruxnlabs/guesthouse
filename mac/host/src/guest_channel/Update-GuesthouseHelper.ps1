@@ -124,7 +124,9 @@ try {
         [IO.File]::Replace($new, $dst, "$dir\previous")
         Start-Helper
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        while ($watch.Elapsed.TotalSeconds -lt 13) {
+        # Count from the candidate's start so a slow scheduler never takes
+        # time away from the Mac's confirmation window. Recover early on exit.
+        while ($watch.Elapsed.TotalSeconds -lt 60) {
             if ([IO.File]::Exists($confirmed)) { break }
             if (Stopped) { break }
             Start-Sleep -Milliseconds 250
