@@ -194,7 +194,7 @@ impl Agent {
             }
         }
         let before = SystemTime::now();
-        let reply = match guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) {
+        let reply = match guest_channel::clock_hello(&mut port, confirming) {
             Ok(reply) => reply,
             Err(error) => {
                 if (confirming || !connected_wait.is_zero())
@@ -765,6 +765,28 @@ mod tests {
             BufReader::new(server).read_line(&mut asked).unwrap();
             assert_eq!(serde_json::from_str::<Value>(&asked).unwrap(), json!({"op":"confirm_helper"}));
         }
+    }
+
+    #[test]
+    fn old_replies_do_not_hide_the_new_helpers_buffered_clock() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut pending = Some(BufReader::new(host));
+        let old = json!({"ok":true,"guest":"windows","version":1});
+        let scheduled = json!({"ok":true,"output":""});
+        let current = json!({
+            "ok": true, "guest": "windows", "version": WINDOWS_HELPER_VERSION, "clock_ms": behind(0)
+        });
+        let ack = json!({"ok":true,"confirmed":true});
+        writeln!(guest, "{scheduled}\n{old}\n{current}\n{ack}").unwrap();
+        assert_eq!(agent.look("test", 0, true, Duration::ZERO, &mut pending), Look::Done);
+        let mut lines = BufReader::new(guest).lines();
+        let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(next(), hello());
+        assert_eq!(next(), json!({"op":"confirm_helper"}));
+        no_more_connections(&listener);
     }
 
     #[test]

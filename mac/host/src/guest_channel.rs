@@ -73,7 +73,7 @@ pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<BufReader<Unix
 }
 
 pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
-    let reply = ask(reader, request).map_err(|e| e.to_string())?;
+    let reply = ask(reader, request, false).map_err(|e| e.to_string())?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
         let reason =
             reply.get("error").and_then(Value::as_str).unwrap_or("The guest agent refused the request.");
@@ -82,9 +82,13 @@ pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> R
     Ok(reply)
 }
 
+pub(crate) fn clock_hello(reader: &mut BufReader<UnixStream>, confirming: bool) -> std::io::Result<Value> {
+    ask(reader, &json!({"op":"hello","clock":true}), confirming)
+}
+
 /// The serial port outlives each socket connection. Discard delayed snapshot replies
 /// without issuing another request or granting each stale line a fresh timeout.
-pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> std::io::Result<Value> {
+fn ask(reader: &mut BufReader<UnixStream>, request: &Value, confirming: bool) -> std::io::Result<Value> {
     use std::io::Error;
     let stream = reader.get_mut();
     let payload = format!("{}\n", serde_json::to_string(request)?);
@@ -95,7 +99,7 @@ pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> std::i
     let timeout = stream.read_timeout()?;
     let started = Instant::now();
     let mut skipped = false;
-    let mut late_clocks = 0;
+    let mut late_replies = 0;
     loop {
         let line = read_capped_line(reader, LINE_CAP)
             .map_err(|e| Error::new(e.kind(), format!("Guest agent response failed: {e}")))?
@@ -113,13 +117,22 @@ pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> std::i
             && reply["guest"] == "windows"
             && reply["version"] == WINDOWS_HELPER_VERSION
             && reply["clock_ms"].as_u64().is_some();
-        if late_clock {
-            late_clocks += 1;
-            if late_clocks > 4 {
-                return Err(Error::other("Too many late Windows clock replies."));
+        // The retiring process can still answer apply_lean or an earlier hello.
+        // Dropping the reader here would also discard the new clock behind it.
+        // A normal clock probe must still see version 1 to offer the upgrade.
+        let retiring = confirming
+            && reply["ok"] == true
+            && (reply.get("output").is_some() || (reply["guest"] == "windows" && reply["version"] == 1));
+        if late_clock || retiring {
+            late_replies += 1;
+            if late_replies > 4 {
+                return Err(Error::other("Too many late Windows helper replies."));
             }
         }
-        if !bare && !late_clock && (reply.get("sync_id").is_none() || reply["sync_id"] == request["sync_id"])
+        if !bare
+            && !late_clock
+            && !retiring
+            && (reply.get("sync_id").is_none() || reply["sync_id"] == request["sync_id"])
         {
             if skipped {
                 reader.get_ref().set_read_timeout(timeout)?;
@@ -278,7 +291,7 @@ mod tests {
         for stale in [json!({"ok": true}), json!({"ok": false, "sync_id": 7, "error": "late"})] {
             writeln!(guest, "{stale}").unwrap();
             writeln!(guest, "{}", json!({"ok": true, "guest": "windows", "clock_ms": 42})).unwrap();
-            let hello = ask(&mut reader, &json!({"op":"hello","clock":true})).unwrap();
+            let hello = clock_hello(&mut reader, false).unwrap();
             assert_eq!(hello["clock_ms"], 42);
         }
         writeln!(guest, "{}", json!({"ok": true, "sync_id": 8})).unwrap();
