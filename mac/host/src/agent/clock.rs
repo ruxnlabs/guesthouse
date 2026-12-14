@@ -13,7 +13,7 @@ use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Leave small offsets to the guest's own time service. Allow another half second
 // for uncertainty on the serial channel and still aim for less than a second.
@@ -26,8 +26,9 @@ const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(
 // Keep the socket connected during this interval, including on the first
 // probe after wake. Two full 5 s / 15 s backoffs leave no time for the swap.
 const REOPEN: Duration = Duration::from_millis(2250);
-/// Replacing a Windows helper starts PowerShell and registers a task.
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
+// The old process may exit without answering. Its reply is advisory. Start
+// probing in time to confirm the candidate inside its 13 s rollback window.
+const SCHEDULE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
@@ -111,12 +112,14 @@ impl Agent {
     /// Probe again only after silence. A legacy Windows port needs a connected
     /// wait in place of the ordinary clock retry delay.
     fn check_clock(&self, id: &str, run: u64, retry_after: &[Duration]) {
+        let started = Instant::now();
         let mut waits = retry_after.iter();
         let upgrading = self.wait_for_legacy_port(id, run);
         let mut connected_wait = if upgrading { REOPEN } else { Duration::ZERO };
         loop {
             match self.look(id, run, false, connected_wait) {
                 Look::Updating => {
+                    let scheduled = started.elapsed();
                     // The old task has two seconds to finish its reply. A look during restart
                     // can still hear helper 1. Never send it another update.
                     let delays = if cfg!(test) {
@@ -143,6 +146,10 @@ impl Agent {
                             break;
                         }
                     }
+                    eprintln!(
+                        "guesthouse-agent: {id}: helper scheduling check after {scheduled:.2?}, restart check after {:.2?}",
+                        started.elapsed()
+                    );
                     eprintln!(
                         "guesthouse-agent: {id}: the guest's helper (version 1) cannot set the clock; putting helper {WINDOWS_HELPER_VERSION} in its place: {result}"
                     );
@@ -247,7 +254,7 @@ impl Agent {
             eprintln!("{says} after the Mac sleeps");
             return false;
         }
-        let _ = port.get_ref().set_read_timeout(Some(UPDATE_TIMEOUT));
+        let _ = port.get_ref().set_read_timeout(Some(SCHEDULE_TIMEOUT));
         match guest_channel::exchange(port, &update_request()) {
             Ok(reply) => {
                 let said = reply["output"].as_str().unwrap_or_default().trim();
@@ -584,7 +591,8 @@ mod tests {
         assert!(WIN_AGENT_SCRIPT.contains(r#"Move("$dir\pending", "$dir\confirmed")"#));
         let steps = [
             "ParseInput($text, [ref]$tokens, [ref]$errors)",
-            "Get-ScheduledTask -TaskName 'GuesthouseAgent'",
+            "$folder.GetTask('GuesthouseAgent')",
+            "$folder.GetTasks(1)",
             "Assert-Private $dir",
             "Write-New $new",
             "Assert-Private $new",
@@ -604,8 +612,9 @@ mod tests {
             "$folder.DeleteTask('GuesthouseAgentRestart', 0)",
             "'@",
             "Assert-Private $restart",
-            "Register-ScheduledTask -TaskName GuesthouseAgentRestart",
-            "Start-ScheduledTask -TaskName GuesthouseAgentRestart",
+            "$definition.Triggers.Create(8)",
+            "$folder.RegisterTaskDefinition('GuesthouseAgentRestart', $definition, 2, 'SYSTEM', $null, 5)",
+            "$restartTask.Run($null)",
             "Say 'scheduled'",
         ];
         let mut from = 0;
@@ -635,6 +644,33 @@ mod tests {
             assert_eq!(heard[1..], [vec![hello()], vec![hello()], vec![hello()]]);
             no_more_connections(&listener);
         }
+    }
+
+    #[test]
+    fn a_silent_scheduler_leaves_time_to_confirm_the_new_helper() {
+        let (agent, listener, _dir) = agent_with_port();
+        running(&agent);
+        let worker = thread::spawn(move || agent.check_clock("test", 0, &QUICK));
+        let (port, _) = listener.accept().unwrap();
+        port.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut lines = BufReader::new(&port).lines();
+        assert_eq!(serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap(), hello());
+        writeln!(&port, "{}", json!({"ok":true,"guest":"windows","version":1})).unwrap();
+        let update = lines.next().unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&update).unwrap(), update_request());
+
+        // QEMU keeps the socket open even when the task exits without replying.
+        // The host must give it up before the candidate's 13 s watchdog expires.
+        assert!(lines.next().is_none());
+        let current = json!({
+            "ok": true, "guest": "windows", "version": WINDOWS_HELPER_VERSION, "clock_ms": behind(0)
+        });
+        let guest =
+            fake_guest(listener, vec![vec![Some(current), Some(json!({"ok":true,"confirmed":true}))]]);
+        worker.join().unwrap();
+        let (listener, heard) = guest.join().unwrap();
+        assert_eq!(heard, [[hello(), json!({"op":"confirm_helper"})]]);
+        no_more_connections(&listener);
     }
 
     #[test]

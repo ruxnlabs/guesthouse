@@ -38,8 +38,15 @@ try {
     $tokens = $null; $errors = $null
     [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0 -or $text -notmatch '(?m)^\$helperVersion = @VERSION@\s*$') { Say 'refused'; exit 1 }
-    $null = Get-ScheduledTask -TaskName 'GuesthouseAgent' -TaskPath '\'
-    if (Get-ScheduledTask -TaskName GuesthouseAgentRestart -ErrorAction SilentlyContinue) { throw 'update in progress' }
+    # Use the same Task Scheduler interface as the restart worker. Loading the
+    # ScheduledTasks CIM module here holds up the old helper's only port.
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\')
+    if (!$folder.GetTask('GuesthouseAgent')) { throw 'missing helper task' }
+    foreach ($task in $folder.GetTasks(1)) { # include hidden tasks
+        if ($task.Name -eq 'GuesthouseAgentRestart') { throw 'update in progress' }
+    }
     foreach ($path in @('C:\ProgramData\Guesthouse', $dst)) {
         if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "unsafe $path" }
     }
@@ -143,12 +150,17 @@ try {
 }
 '@
     Assert-Private $restart
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$restart`""
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    $trigger = New-ScheduledTaskTrigger -AtStartup
-    Register-ScheduledTask -TaskName GuesthouseAgentRestart -Action $action -Principal $principal -Settings $settings -Trigger $trigger | Out-Null
-    Start-ScheduledTask -TaskName GuesthouseAgentRestart
+    $definition = $scheduler.NewTask(0)
+    $definition.Settings.DisallowStartIfOnBatteries = $false
+    $definition.Settings.StopIfGoingOnBatteries = $false
+    $definition.Principal.RunLevel = 1 # TASK_RUNLEVEL_HIGHEST
+    $null = $definition.Triggers.Create(8) # TASK_TRIGGER_BOOT for recovery
+    $action = $definition.Actions.Create(0) # TASK_ACTION_EXEC
+    $action.Path = 'powershell.exe'
+    $action.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$restart`""
+    # TASK_CREATE only. Never replace a recovery task registered in the meantime.
+    $restartTask = $folder.RegisterTaskDefinition('GuesthouseAgentRestart', $definition, 2, 'SYSTEM', $null, 5)
+    $null = $restartTask.Run($null)
     Say 'scheduled'
 } catch {
     Say ('failed ' + $_.Exception.Message)
