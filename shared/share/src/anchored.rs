@@ -32,7 +32,7 @@ pub struct Info {
     pub size: u64,
     pub modified: i64,
     pub created: i64,
-    pub version: (u64, i64, i64, i64),
+    pub version: (u64, u32, i64, u32),
 }
 
 pub enum Child {
@@ -163,7 +163,9 @@ pub(super) fn info_from_stat(found: rustix::fs::Stat) -> Info {
         size: found.st_size as u64,
         modified: found.st_mtime,
         created,
-        version: (found.st_ino, found.st_mtime_nsec, found.st_ctime, found.st_ctime_nsec),
+        // The fractional seconds are always below one billion. Stat uses
+        // signed fields on macOS and unsigned fields on Linux.
+        version: (found.st_ino, found.st_mtime_nsec as u32, found.st_ctime, found.st_ctime_nsec as u32),
     }
 }
 
