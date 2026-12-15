@@ -10,6 +10,7 @@
 
 #include "umd_inner.h"
 #include "umd_compose.h"
+#include "umd_monitor.h"
 #include "umd_blt_shaders.h"
 #include <dwmapi.h>
 
@@ -40,7 +41,7 @@ struct umd_blt_pair {
 	ID3D11RenderTargetView *rtv;
 	UINT src_width, src_height, src_format;
 	UINT width, height, dst_format;
-	ULONG last_used;
+	ULONG last_used, previous_trim;
 };
 
 struct umd_blt {
@@ -129,6 +130,30 @@ static void drop_surfaces(struct umd_blt *b)
 
 	for (i = 0; i < UMD_BLT_CACHE; i++)
 		drop_pair(b, &b->pairs[i]);
+}
+
+// The same lock covers get_pair, drawing and resource destruction. Release
+// just the cache's references, as on replacement. Commands retain their own.
+UINT umd_blt_trim(UMD_DEVICE *dev, const DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
+{
+	struct umd_blt *b;
+	UINT i, dropped = 0;
+
+	if (!dev->lock_ready || !TryEnterCriticalSection(&dev->lock))
+		return 0;
+	b = dev->blt;
+	if (b) {
+		for (i = 0; i < UMD_BLT_CACHE; i++) {
+			struct umd_blt_pair *p = &b->pairs[i];
+
+			if (p->dst && umd_trim_import(args, p->last_used, &p->previous_trim)) {
+				drop_pair(b, p);
+				dropped++;
+			}
+		}
+	}
+	LeaveCriticalSection(&dev->lock);
+	return dropped;
 }
 
 // The kernel driver's note of where this surface was last blt to.
@@ -323,6 +348,38 @@ static void draw_rect(UMD_DEVICE *dev, struct umd_blt *b, struct umd_blt_pair *p
 		ID3D11DeviceContext1_SwapDeviceContextState(dev->context_inner, prev, NULL);
 		ID3DDeviceContextState_Release(prev);
 	}
+}
+
+// Before any copy or conversion, while the frame is still in the game's
+// target. bind_frame may have redirected the render target to a BGRA8
+// composition buffer for this frame. UpdateSubresource consumes the CPU
+// data before returning and leaves the pipeline bindings alone.
+void umd_blt_overlay(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT sub)
+{
+	struct umd_overlay overlay;
+	struct umd_blt *b;
+	ID3D11Resource *redirect = NULL;
+	DXGI_FORMAT format;
+
+	if (!dev->context_inner || !src || !src->inner || sub || src->type != D3D10DDIRESOURCE_TEXTURE2D ||
+	    src->samples != 1 || src->mip_levels != 1 || src->array_size != 1)
+		return;
+	umd_lock(dev);
+	b = dev->blt;
+	if (b && b->saved && b->game_token == src->surface_token)
+		ID3D11RenderTargetView_GetResource(b->targets[b->active], &redirect);
+	format = redirect ? DXGI_FORMAT_B8G8R8A8_UNORM : (DXGI_FORMAT)src->format;
+	if (umd_monitor_read(KOSM_FEED_API_D3D11, src->width, src->height, format, &overlay)) {
+		const struct kosm_overlay_picture *p = overlay.picture;
+		D3D11_BOX box = { p->x, p->y, 0, p->x + p->width, p->y + p->height, 1 };
+
+		ID3D11DeviceContext1_UpdateSubresource(dev->context_inner, redirect ? redirect : src->inner,
+						      0, &box, overlay.data, overlay.stride, 0);
+		umd_monitor_drop(&overlay);
+	}
+	if (redirect)
+		ID3D11Resource_Release(redirect);
+	umd_unlock(dev);
 }
 
 // Before a blt present of src: its frame into the compositor's surface,
