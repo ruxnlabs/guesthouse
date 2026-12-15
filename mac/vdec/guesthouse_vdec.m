@@ -433,11 +433,12 @@ static uint32_t rb_ue(struct rbsp *r) {
 }
 
 static void h264_hrd_skip(struct rbsp *r) {
-	uint32_t cpb_cnt = rb_ue(r) + 1;
-	if (cpb_cnt > 32) {
+	uint32_t cpb_minus1 = rb_ue(r);
+	if (r->bad || cpb_minus1 >= 32) {
 		r->bad = true;
 		return;
 	}
+	uint32_t cpb_cnt = cpb_minus1 + 1;
 	rb_u(r, 8);
 	for (uint32_t i = 0; i < cpb_cnt && !r->bad; i++) {
 		rb_ue(r);
