@@ -54,6 +54,13 @@ impl Port {
         }
     }
 
+    pub fn cancel(&self) {
+        // SAFETY: cancels pending overlapped I/O on this handle so reader/writer wake promptly.
+        unsafe {
+            CancelIoEx(self.0.as_raw_handle(), std::ptr::null());
+        }
+    }
+
     pub fn line(&self, text: &str) -> io::Result<()> {
         for mut part in format!("{text}\n").as_bytes().chunks(4096) {
             while !part.is_empty() {
@@ -94,11 +101,11 @@ pub fn run() -> i32 {
         if let Ok(file) = file {
             let port = Port(Arc::new(file));
             if port.line("ready").is_ok() {
-                match next(&mut BufReader::new(port.clone())).as_deref() {
+                let mut reader = BufReader::new(port.clone());
+                match next(&mut reader).as_deref() {
                     Some("begin") => {
                         // Each overlay owns its UI thread and its thread-local hooks.
-                        let session = port.clone();
-                        let _ = std::thread::spawn(move || overlay(String::new(), Some(session))).join();
+                        let _ = std::thread::spawn(move || overlay(String::new(), Some(reader))).join();
                         let _ = port.line("stopped");
                     }
                     Some("catalog") => super::com::in_apartment(|| {
@@ -114,15 +121,16 @@ pub fn run() -> i32 {
     }
 }
 
-pub fn serve(shared: &Arc<Shared>, port: Port) {
-    let link = Arc::new(Link::new(Output::Serial(port.clone()), false));
+pub fn serve(shared: &Arc<Shared>, mut reader: BufReader<Port>) {
+    let link = Arc::new(Link::new(Output::Serial(reader.get_ref().clone()), false));
     shared.links().current = Some(link.clone());
     let writing = link.clone();
     let writer = std::thread::spawn(move || writing.write_loop());
     let greeted = link.clone();
     begin_invoke(shared, Box::new(move |helper| helper.greet(&greeted)));
-    let mut reader = BufReader::new(port);
-    while let Some(line) = next(&mut reader) {
+    while !link.is_closed()
+        && let Some(line) = next(&mut reader)
+    {
         if line == "end" {
             break;
         }
@@ -134,6 +142,6 @@ pub fn serve(shared: &Arc<Shared>, port: Port) {
         begin_invoke(shared, Box::new(move |helper| helper.on_request(&asked, &line)));
     }
     link.close();
-    post_message(shared.window.load(Ordering::SeqCst), WM_CLOSE);
     let _ = writer.join();
+    post_message(shared.window.load(Ordering::SeqCst), WM_CLOSE);
 }

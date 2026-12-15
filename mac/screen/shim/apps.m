@@ -15,6 +15,9 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic,strong) NSEvent *captionDown;
 @property(nonatomic) BOOL draggingCaption;
 @property(nonatomic,strong) NSMutableArray<NSEvent *> *pendingKeys;
+@property(nonatomic) BOOL pendingKeysOverflow;
+@property(nonatomic) NSUInteger pendingKeysGen;
+- (void)clearPendingKeys;
 - (void)activateForInput;
 - (void)acceptFocus;
 @end
@@ -55,17 +58,24 @@ static GHCellView *viewOf(NSWindow *window) {
     self.needsLayout = YES;
 }
 
+- (void)clearPendingKeys {
+    _pendingKeys = nil;
+    _pendingKeysOverflow = NO;
+    _pendingKeysGen++;
+}
+
 // AppKit can already have made this window key while another Windows app
 // still owns the keyboard. A click or Dock selection must also cover that case.
 - (void)requestFocus {
-    if (blocked || [_cell[@"popup"] boolValue] || _pendingKeys) return;
+    if (blocked || [_cell[@"popup"] boolValue] || _pendingKeys || _pendingKeysOverflow) return;
     if (![_cell[@"focus"] boolValue]) {
         _pendingKeys = [NSMutableArray array];
+        _pendingKeysOverflow = NO;
+        NSUInteger gen = ++_pendingKeysGen;
         __weak GHCellView *view = self;
-        __weak NSArray *batch = _pendingKeys;
         // The helper gives up after 800 ms. Never replay a failed handoff later.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (view.pendingKeys == batch) view.pendingKeys = nil;
+            if (view && view.pendingKeysGen == gen) [view clearPendingKeys];
         });
     }
     ask(@"focus", _cell[@"id"]);
@@ -90,7 +100,7 @@ static GHCellView *viewOf(NSWindow *window) {
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
-    _pendingKeys = nil;
+    [self clearPendingKeys];
     _cb.on_release_keyboard(_cb.ctx, true);
     _cb.on_window_key_changed(_cb.ctx, false);
 }
@@ -144,11 +154,12 @@ static GHCellView *viewOf(NSWindow *window) {
 }
 - (void)mouseDown:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    NSDictionary *caption = _cell[@"caption"];
+    id rawCaption = _cell[@"caption"];
+    NSDictionary *caption = [rawCaption isKindOfClass:NSDictionary.class] ? rawCaption : nil;
     // WinUI places live tabs and buttons in the caption. Delay the click
     // until we know whether the pointer is moving the Mac window.
     _draggingCaption = NO;
-    BOOL captionHit = ![_cell[@"popup"] boolValue] && p.y * _ratio < [caption[@"h"] doubleValue] &&
+    BOOL captionHit = caption && ![_cell[@"popup"] boolValue] && p.y * _ratio < [caption[@"h"] doubleValue] &&
         (self.bounds.size.width - p.x) * _ratio > [caption[@"buttons_w"] doubleValue];
     _captionDown = captionHit ? event : nil;
     if (!captionHit) [self button:event down:YES];
@@ -172,16 +183,20 @@ static GHCellView *viewOf(NSWindow *window) {
     if (blocked) return YES;
     if ([_cell[@"focus"] boolValue]) return NO;
     if (!self.window.keyWindow || [_cell[@"popup"] boolValue]) return YES;
+    if (_pendingKeysOverflow) return YES;
     [self requestFocus];
     if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
-    else _pendingKeys = nil;
+    else {
+        _pendingKeys = nil;
+        _pendingKeysOverflow = YES;
+    }
     return YES;
 }
 - (void)acceptFocus {
-    if (!_pendingKeys || ![_cell[@"focus"] boolValue]) return;
+    if (![_cell[@"focus"] boolValue]) return;
     NSArray<NSEvent *> *keys = _pendingKeys;
-    _pendingKeys = nil;
-    if (!self.window.keyWindow || self.window.firstResponder != self) return;
+    [self clearPendingKeys];
+    if (!keys || !self.window.keyWindow || self.window.firstResponder != self) return;
     for (NSEvent *event in keys) {
         if (event.type == NSEventTypeFlagsChanged) [self flagsChanged:event];
         else if (event.type == NSEventTypeKeyUp) [self keyUp:event];
@@ -192,7 +207,16 @@ static GHCellView *viewOf(NSWindow *window) {
     if (![self deferKey:event]) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
 }
 - (void)keyUp:(NSEvent *)event {
-    if (![self deferKey:event]) _cb.on_key(_cb.ctx, event.keyCode, false, false);
+    if (blocked) return;
+    if (![_cell[@"focus"] boolValue] && _pendingKeys && !_pendingKeysOverflow) {
+        if (_pendingKeys.count < 64) {
+            [_pendingKeys addObject:event];
+            return;
+        }
+        _pendingKeys = nil;
+        _pendingKeysOverflow = YES;
+    }
+    _cb.on_key(_cb.ctx, event.keyCode, false, false);
 }
 - (void)flagsChanged:(NSEvent *)event {
     if (event.keyCode != 54 && event.keyCode != 55 && ![self deferKey:event])
@@ -348,7 +372,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         view.syncing = YES;
         NSDictionary *old = view.cell;
         view.cell = cell;
-        if (hidden || minimized) view.pendingKeys = nil;
+        if (hidden || minimized) [view clearPendingKeys];
         // A WinUI modal prompt can take away WS_THICKFRAME temporarily.
         if (!popup && [cell[@"resizable"] boolValue] != !!(win.styleMask & NSWindowStyleMaskResizable)) {
             win.styleMask ^= NSWindowStyleMaskResizable;

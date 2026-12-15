@@ -96,7 +96,7 @@ pub fn begin_invoke(shared: &Shared, job: Job) {
 }
 
 // Runs until the overlay closes, which the stop script asks for with the quit file.
-pub fn run(key: String, port: Option<super::serial::Port>) -> i32 {
+pub fn run(key: String, reader: Option<std::io::BufReader<super::serial::Port>>) -> i32 {
     // SAFETY: per-monitor v2, before any window exists.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let (sender, receiver) = channel::<Job>();
@@ -116,10 +116,13 @@ pub fn run(key: String, port: Option<super::serial::Port>) -> i32 {
     JOBS.with(|jobs| *jobs.borrow_mut() = Some(receiver));
     HELPER.with(|slot| *slot.borrow_mut() = Some(helper));
     with_helper(|helper| helper.on_handle_created());
-    std::thread::spawn(move || match port {
-        Some(port) => super::serial::serve(&shared, port),
-        None => super::link::listen(&shared),
-    });
+    let server = match reader {
+        Some(reader) => Some(std::thread::spawn(move || super::serial::serve(&shared, reader))),
+        None => {
+            std::thread::spawn(move || super::link::listen(&shared));
+            None
+        }
+    };
     // SAFETY: shown without activation, as ShowWithoutActivation said.
     unsafe { wm::ShowWindow(hwnd(window), SW_SHOWNOACTIVATE) };
     // SAFETY: the message loop of this thread, with a message of its own.
@@ -133,6 +136,9 @@ pub fn run(key: String, port: Option<super::serial::Port>) -> i32 {
     // Whatever was left waiting, and the shutdown if WM_CLOSE found the helper busy.
     run_later();
     with_helper(Helper::shutdown);
+    if let Some(server) = server {
+        let _ = server.join();
+    }
     0
 }
 

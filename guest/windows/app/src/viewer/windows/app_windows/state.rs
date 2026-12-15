@@ -405,11 +405,18 @@ impl Link {
         self.greeted.store(true, Ordering::SeqCst);
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.outbox().closed
+    }
+
     pub fn close(&self) {
         self.outbox().closed = true;
         self.wake.notify_all();
-        if let Output::Tcp(stream) = &self.stream {
-            let _ = stream.shutdown(Shutdown::Both);
+        match &self.stream {
+            Output::Tcp(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            Output::Serial(port) => port.cancel(),
         }
     }
 
