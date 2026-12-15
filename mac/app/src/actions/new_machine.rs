@@ -69,14 +69,8 @@ impl Default for LinuxChoice {
     }
 }
 
-#[derive(Default)]
-pub enum WindowsDisc {
-    #[default]
-    Empty,
-    Checking,
-    Invalid(String),
-    Ready(windows::Installer),
-}
+mod windows_iso;
+pub use windows_iso::WindowsDisc;
 
 #[derive(Default)]
 pub struct NewMachineState {
@@ -86,6 +80,7 @@ pub struct NewMachineState {
     pub name: String,
     pub source_path: String,
     pub windows_disc: WindowsDisc,
+    pub microsoft: Option<&'static str>,
     pub place: String,
     pub cores: u32,
     pub ram_gb: u32,
@@ -109,6 +104,8 @@ pub enum PathFor {
 impl NewMachineState {
     pub fn close(&mut self) {
         self.open = false;
+        self.windows_disc = WindowsDisc::Empty;
+        self.microsoft = None;
         self.password = String::new();
         self.show_password = false;
     }
@@ -128,7 +125,7 @@ impl NewMachineState {
     }
 
     pub fn windows_ready(&self, (cores, memory): (u32, u64)) -> bool {
-        matches!(self.windows_disc, WindowsDisc::Ready(_))
+        matches!(self.windows_disc, WindowsDisc::Ready(..))
             && !self.source_path.is_empty()
             && (2..=cores).contains(&self.cores)
             && (4..=memory.saturating_sub(2048) / 1024).contains(&u64::from(self.ram_gb))
@@ -148,6 +145,7 @@ pub fn open(app: &mut App) {
         name: "Windows 11".into(),
         source_path: String::new(),
         windows_disc: WindowsDisc::Empty,
+        microsoft: None,
         place: String::new(),
         cores: 4,
         ram_gb: 8,
@@ -199,6 +197,7 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 let st = &mut app.areas.new_machine;
                 st.source_path.clear();
                 st.windows_disc = WindowsDisc::Empty;
+                st.microsoft = None;
                 st.kind = Some(kind);
                 st.remote_desktop = false;
                 st.ssh = false;
@@ -246,10 +245,18 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         NewMachineAction::DownloadDisc if app.areas.new_machine.kind == Some(MacNewKind::Linux) => {
             app.areas.new_machine.source_path.clear();
         }
-        NewMachineAction::DownloadDisc if windows => app.shell.open_url(windows::INSTALLER_PAGE),
+        NewMachineAction::DownloadDisc
+        | NewMachineAction::PasteWindowsLink(_)
+        | NewMachineAction::TrustWindowsIso
+            if windows =>
+        {
+            windows_iso::act(app, action)
+        }
         NewMachineAction::Back => {
             let st = &mut app.areas.new_machine;
             st.kind = None;
+            st.windows_disc = WindowsDisc::Empty;
+            st.microsoft = None;
             st.password = String::new();
             st.user.clear();
             st.show_password = false;
@@ -405,6 +412,7 @@ fn submit_create(app: &mut App) {
                 desktop: (kind == MacNewKind::Linux).then(|| st.linux.desktop.word().into()),
                 windows_express: express,
                 keep_windows_auto_logon: false,
+                windows_sha256: st.windows_disc.approved(),
                 account: (!express).then(|| st.user.trim().to_string()),
                 keychain_id,
                 password: (!express).then(|| WireSecret(st.password.clone())),
@@ -548,32 +556,7 @@ pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
     };
     match target {
         PathFor::Disc if app.areas.new_machine.kind == Some(MacNewKind::Windows) => {
-            let path = first.to_string_lossy().into_owned();
-            let st = &mut app.areas.new_machine;
-            st.source_path = path.clone();
-            st.windows_disc = WindowsDisc::Checking;
-            let started = super::work::run(
-                app,
-                super::work::Key::NewMachine,
-                super::work::Kind::CheckInstaller,
-                move || windows::inspect_installer(&first),
-                move |app, result| {
-                    let st = &mut app.areas.new_machine;
-                    if st.kind == Some(MacNewKind::Windows)
-                        && st.source_path == path
-                        && matches!(st.windows_disc, WindowsDisc::Checking)
-                    {
-                        st.windows_disc = match result {
-                            Ok(disc) => WindowsDisc::Ready(disc),
-                            Err(why) => WindowsDisc::Invalid(why),
-                        };
-                    }
-                },
-            );
-            if !started {
-                app.areas.new_machine.windows_disc =
-                    WindowsDisc::Invalid("Choose the ISO again once the previous check finishes.".into());
-            }
+            windows_iso::choose(app, first);
         }
         PathFor::Disc => {
             app.areas.new_machine.source_path = first.to_string_lossy().into_owned();

@@ -33,27 +33,22 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
         let linux = (kind == MacNewKind::Linux).then_some(st.linux);
         let needs_disc =
             matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::LinuxIso | MacNewKind::Disk);
-        let subtitle = if st.source_path.is_empty() {
-            match kind {
-                MacNewKind::Windows => {
-                    "Download from Microsoft, pick a language, then choose the saved ARM64 ISO.".into()
-                }
+        let (subtitle, windows_iso) = if windows {
+            let (line, vm) = st.windows_source();
+            (line, Some(vm))
+        } else if st.source_path.is_empty() {
+            (match kind {
+                MacNewKind::Windows => unreachable!(),
                 MacNewKind::Linux => download_line(st.linux.guest),
                 MacNewKind::LinuxIso => "Choose a bootable ARM64 UEFI Linux ISO".into(),
                 MacNewKind::Disk => "Choose an existing raw/qcow2 disk image".into(),
                 MacNewKind::Import => "Choose a .guesthouse machine bundle".into(),
-            }
+            }, None)
         } else {
-            match &st.windows_disc {
-                WindowsDisc::Checking => "Checking Windows edition, architecture and build…".into(),
-                WindowsDisc::Ready(disc) => {
-                    let language = disc.language.as_deref().map_or(String::new(), |s| format!(" · {s}"));
-                    format!("ARM64 · Build {}{language} · {}", disc.build, st.source_path)
-                }
-                _ => st.source_path.clone(),
-            }
+            (st.source_path.clone(), None)
         };
         DetailsVm {
+            windows_iso,
             verdict_title: kind.title().into(),
             verdict_text: if windows {
                 "Express prepares the new disk and installs Windows 11 Pro, Kosmodrom, Guesthouse Tools and the clipboard helper. You accept the licence and set up your account in Windows. Sign in again after the restart.".into()
@@ -68,7 +63,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             disc: needs_disc.then_some(SourceRowVm {
                 subtitle,
                 can_download: matches!(kind, MacNewKind::Windows | MacNewKind::Linux),
-                can_choose: !st.creating && !matches!(st.windows_disc, WindowsDisc::Checking),
+                can_choose: !st.creating && !st.windows_disc.busy(),
             }),
             image: None,
             play: None,
@@ -162,8 +157,9 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             Some(match &st.windows_disc {
                 WindowsDisc::Invalid(why) => why.clone(),
                 _ if max_ram < 4 => "Windows needs 4 GiB RAM plus 2 GiB for macOS.".into(),
-                _ => "Compare the ISO’s SHA-256 with Microsoft’s before installing. Kosmodrom uses test signing. \
-                      Without TPM and Secure Boot, Microsoft support and updates are not guaranteed.".into(),
+                _ => "Guesthouse checks the ISO’s SHA-256. Kosmodrom uses test signing. \
+                      Without TPM and Secure Boot, Microsoft support and updates are not guaranteed."
+                    .into(),
             })
         } else {
             size_problem

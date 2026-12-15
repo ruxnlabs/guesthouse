@@ -147,6 +147,9 @@ pub enum Op {
         /// Keep signing in after unattended Windows setup (automation only).
         #[serde(default)]
         keep_windows_auto_logon: bool,
+        /// Exact Windows image approved in the sheet, also for retries. Absent for older clients.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        windows_sha256: Option<String>,
         /// Custom guest account name; left out, derived from the Mac user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,

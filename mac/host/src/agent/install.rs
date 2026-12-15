@@ -35,6 +35,7 @@ use std::time::Duration;
 pub(super) struct Tools {
     pub windows_express: bool,
     pub keep_windows_auto_logon: bool,
+    pub windows_sha256: Option<String>,
     pub qemu: Option<String>,
     pub pvg_host: Option<String>,
     pub driver_dir: Option<PathBuf>,
@@ -308,6 +309,9 @@ pub(super) fn prepare_install_info(
     let mut info = InstallInfo::new(id, &Plan::for_guest(guest), source);
     info.windows_express = tools.windows_express;
     info.keep_windows_auto_logon = tools.keep_windows_auto_logon;
+    if info.windows_express {
+        info.windows_sha256 = tools.windows_sha256.clone();
+    }
     if !info.windows_express {
         info.keychain_id = tools.keychain_id;
         info.account = custom_account

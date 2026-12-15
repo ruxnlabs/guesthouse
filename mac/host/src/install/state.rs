@@ -107,6 +107,9 @@ pub struct InstallInfo {
     pub keep_windows_auto_logon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_tools: Option<crate::guest_channel::health::Tools>,
+    /// Exact Windows image approved in the sheet, also for retries. Absent for older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_sha256: Option<String>,
     /// Non-secret identifier for this installation's item. Older entries used the account alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain_id: Option<[u8; 16]>,
@@ -185,6 +188,7 @@ impl InstallInfo {
             windows_express: false,
             keep_windows_auto_logon: false,
             windows_tools: None,
+            windows_sha256: None,
             account: String::new(),
             keychain_id: None,
             disk_gb: None,

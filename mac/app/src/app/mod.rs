@@ -640,6 +640,7 @@ impl App {
                     }
                 }
             }
+            AppMsg::WindowsProgress(value) => self.areas.new_machine.windows_disc.update(value),
             AppMsg::Work(msg) => actions::work::handle(self, msg),
             AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {

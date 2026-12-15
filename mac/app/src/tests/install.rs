@@ -257,10 +257,10 @@ fn the_first_step_names_the_cores_linux_guests() {
 fn ready_iso(app: &mut App) {
     use crate::actions::new_machine::WindowsDisc;
     app.areas.new_machine.source_path = "/tmp/windows.iso".into();
-    app.areas.new_machine.windows_disc = WindowsDisc::Ready(guesthouse_core::install::windows::Installer {
-        build: 26100,
-        language: Some("de-DE".into()),
-    });
+    app.areas.new_machine.windows_disc = WindowsDisc::Ready(
+        guesthouse_core::install::windows::Installer { build: 26100, language: Some("de-DE".into()) },
+        "10cb224a54aee8022ed250da75b00cc8e614b0336d975100a0f80dbbc38ecdc2".into(),
+    );
 }
 
 #[test]
@@ -291,12 +291,25 @@ fn windows_express_opens_microsoft_and_sends_only_verified_media_without_credent
     assert!(app.build_model().areas.new_machine.dialog.unwrap().note.unwrap().contains("SHA-256"));
     assert!(app.build_model().areas.new_machine.dialog.unwrap().can_create);
     ui(&mut app, NewMachineAction::Create);
-    let Op::Install { windows_express, account, password, file, cores, memory_mb, disk_gb, .. } =
-        agent.next_install()
+    let Op::Install {
+        windows_express,
+        windows_sha256,
+        account,
+        password,
+        file,
+        cores,
+        memory_mb,
+        disk_gb,
+        ..
+    } = agent.next_install()
     else {
         unreachable!()
     };
     assert!(windows_express && account.is_none() && password.is_none());
+    assert_eq!(
+        windows_sha256.as_deref(),
+        Some("10cb224a54aee8022ed250da75b00cc8e614b0336d975100a0f80dbbc38ecdc2")
+    );
     assert_eq!((cores, memory_mb, disk_gb), (Some(2), Some(4096), Some(64)));
     assert_eq!(file.as_deref(), Some("/tmp/windows.iso"));
     assert!(shell.keychain.lock().unwrap().is_empty());
@@ -514,4 +527,55 @@ fn linux_sizes_follow_the_host_and_keep_manual_choices_across_distributions() {
     ui(&mut app, NewMachineAction::Create);
     let Op::Install { cores, memory_mb, disk_gb, .. } = agent.next_install() else { panic!() };
     assert_eq!((cores, memory_mb, disk_gb), (Some(4), Some(4096), Some(32)));
+}
+
+#[test]
+fn windows_requires_a_deliberate_browser_handoff_and_suggests_the_macs_language() {
+    use crate::shell::Shell;
+    use guesthouse_ui::areas::new_machine::Secret;
+    let tmp = tempfile::tempdir().unwrap();
+    let shell = Arc::new(MockShell::new());
+    shell.defaults_set_string_array(None, "AppleLanguages", &["de-CH".into()]);
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    open_kind(&mut app, MacNewKind::Windows);
+    let paste = NewMachineAction::PasteWindowsLink(Secret("not a link".into()));
+    ui(&mut app, paste);
+    assert!(shell.urls.lock().unwrap().is_empty());
+    assert!(app.areas.new_machine.microsoft.is_none());
+    assert!(!app.areas.new_machine.windows_disc.busy());
+    assert!(!details(&app).windows_iso.unwrap().paste);
+    ui(&mut app, NewMachineAction::DownloadDisc);
+    let model = details(&app);
+    assert!(model.windows_iso.unwrap().paste);
+    assert!(model.disc.unwrap().subtitle.contains("German"));
+    assert_eq!(shell.urls.lock().unwrap().len(), 1);
+    assert!(!tmp.path().join("Downloads/Windows").exists());
+    ui(&mut app, NewMachineAction::Back);
+    assert!(app.areas.new_machine.microsoft.is_none());
+}
+
+#[test]
+fn unknown_windows_sha256_needs_a_separate_choice_and_never_looks_verified() {
+    use crate::actions::new_machine::WindowsDisc;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    open_kind(&mut app, MacNewKind::Windows);
+    ready_iso(&mut app);
+    let sum = "a".repeat(64);
+    app.areas.new_machine.windows_disc = WindowsDisc::Unknown(sum.clone());
+    let dialog = app.build_model().areas.new_machine.dialog.unwrap();
+    let vm = dialog.details.unwrap();
+    assert!(vm.windows_iso.unwrap().confirm && !dialog.can_create);
+    let line = vm.disc.unwrap().subtitle;
+    assert!(line.contains("matches no known Microsoft") && line.contains(&sum));
+    assert!(app.areas.new_machine.windows_disc.approved().is_none());
+    ui(&mut app, NewMachineAction::Create);
+    assert!(app.areas.new_machine.open);
+    app.areas.new_machine.windows_disc = WindowsDisc::Ready(
+        guesthouse_core::install::windows::Installer { build: 26100, language: None },
+        sum.clone(),
+    );
+    assert_eq!(app.areas.new_machine.windows_disc.approved(), Some(sum));
+    assert!(details(&app).disc.unwrap().subtitle.contains("not recognized"));
+    assert!(app.build_model().areas.new_machine.dialog.unwrap().can_create);
 }

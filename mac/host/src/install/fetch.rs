@@ -276,7 +276,7 @@ impl CurlTransport {
 /// What a server's headers say of the file: its size from `Content-Length` or, for a part, the
 /// total after the slash in `Content-Range`, and whether it takes ranges. After redirects the last
 /// answer's headers count, so they are read from the end.
-fn read_head(headers: &str) -> Head {
+pub(super) fn read_head(headers: &str) -> Head {
     // curl emits a status line and a header block per response, including redirects.
     // An absent final header must stay absent even when an earlier reply supplied it.
     let headers = headers.to_ascii_lowercase();

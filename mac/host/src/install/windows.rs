@@ -2,12 +2,8 @@
 //! Windows 11 for ARM: where the installer comes from, the answers its setup is given, and what
 //! the first logon runs.
 //!
-//! **The installer is chosen by the person.** Microsoft's download page for Windows 11 on ARM makes
-//! its links in a browser session, for a day, behind a check that a person is there. The other
-//! hosts (`docs/windows-host.md` of the public repo, the Linux app) take a Windows ISO the person
-//! has, and so does this: Guesthouse opens Microsoft's own page and the person saves the file
-//! (`INSTALLER_PAGE`). Automating the page would mean answering its check as a browser, which is
-//! not done.
+//! The person uses Microsoft's own form in their browser. Guesthouse can take the resulting
+//! temporary link or check an ISO already on the Mac. It never submits that form.
 
 use super::driver;
 use guesthouse_account_core::common::{MOST_WINDOWS_NAME_CHARS, WINDOWS_RESERVED};
@@ -30,6 +26,7 @@ fn osmose_in(executable: &Path) -> Option<PathBuf> {
     std::fs::symlink_metadata(&file).ok()?.is_file().then_some(file)
 }
 
+pub mod get;
 mod media;
 mod scripts;
 pub use guesthouse_answers_core::linux_host::editions::WINDOWS_EDITION as EDITION;

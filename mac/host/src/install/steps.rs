@@ -108,6 +108,7 @@ pub struct Setup {
 mod linux;
 mod windows_boot;
 mod windows_express;
+mod windows_iso;
 pub(crate) use windows_express::finish_express_cleanup;
 
 /// How often the serial port is read while waiting for the guest, and how long each wait may last.
@@ -882,6 +883,12 @@ impl RealSteps<'_> {
 
 impl Steps for RealSteps<'_> {
     fn run(&mut self, step: Step, info: &InstallInfo, progress: Progress) -> Result<Ended, StepError> {
+        if let Some(approved) = info.windows_sha256.as_deref()
+            && matches!(step, Step::Fetch | Step::InstallSystem)
+            && !self.verify_windows_iso(step, info, approved, progress)?
+        {
+            return Ok(Ended::Stopped);
+        }
         match step {
             Step::Fetch => self.fetch(info, progress),
             Step::MakeDisk => self.make_disk(),

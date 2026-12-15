@@ -352,6 +352,7 @@ impl Agent {
                 file,
                 windows_express,
                 keep_windows_auto_logon,
+                windows_sha256,
                 qemu,
                 pvg_host,
                 driver_dir,
@@ -373,6 +374,7 @@ impl Agent {
                 Tools {
                     windows_express,
                     keep_windows_auto_logon,
+                    windows_sha256,
                     qemu: requested(signed, qemu),
                     pvg_host: requested(signed, pvg_host),
                     driver_dir: requested(signed, driver_dir).map(PathBuf::from),
@@ -441,6 +443,7 @@ impl Agent {
                     disk_folder: None,
                     windows_express: false,
                     keep_windows_auto_logon,
+                    windows_sha256: None,
                     keychain_id: None,
                     lean: lean.unwrap_or(false),
                     sizes: Sizes { cores, memory_mb, disk_gb },

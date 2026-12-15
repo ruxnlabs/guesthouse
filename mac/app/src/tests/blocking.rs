@@ -835,3 +835,31 @@ fn windows_express_checks_the_iso_off_the_ui_thread_and_rejects_bad_media() {
     assert!(!sheet.can_create && sheet.note.unwrap().contains("too small"));
     assert!(sheet.details.unwrap().disc.unwrap().can_choose);
 }
+
+#[test]
+fn a_changed_custom_iso_and_a_bad_link_return_to_the_picker() {
+    use crate::actions::new_machine::WindowsDisc;
+    use guesthouse_ui::areas::new_machine::{NewMachineAction as Action, Secret};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(tmp.path());
+    rig.act(UiAction::OpenNewMachine);
+    rig.act(UiAction::NewMachine(Action::Pick(0)));
+    let file = tmp.path().join("own.iso");
+    std::fs::write(&file, b"new contents").unwrap();
+    rig.app.areas.new_machine.source_path = file.display().to_string();
+    rig.app.areas.new_machine.windows_disc = WindowsDisc::Unknown("a".repeat(64));
+    rig.act(UiAction::NewMachine(Action::TrustWindowsIso));
+    rig.finish();
+    let dialog = rig.app.build_model().areas.new_machine.dialog.unwrap();
+    assert!(!dialog.can_create && dialog.note.unwrap().contains("changed"));
+    rig.act(UiAction::NewMachine(Action::DownloadDisc));
+    let paste = Action::PasteWindowsLink(Secret("https://example.invalid/a?private".into()));
+    assert!(!format!("{paste:?}").contains("private"));
+    rig.act(UiAction::NewMachine(paste));
+    rig.finish();
+    let dialog = rig.app.build_model().areas.new_machine.dialog.unwrap();
+    let note = dialog.note.unwrap();
+    assert!(!dialog.can_create && note.contains("changed its download page") && !note.contains("private"));
+    assert!(dialog.details.unwrap().disc.unwrap().can_choose);
+    assert!(!tmp.path().join("Downloads/Windows").exists());
+}
