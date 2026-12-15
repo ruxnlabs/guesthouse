@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 pub fn main() -> ExitCode {
-    let machines = std::env::var_os("GUESTHOUSE_MACHINES")
+    let machines = guesthouse_core::environment::development("GUESTHOUSE_MACHINES")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(store::default_folder);

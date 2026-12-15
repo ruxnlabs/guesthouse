@@ -24,7 +24,7 @@ use guesthouse_basics::clock::{Clock, RealClock};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -92,7 +92,8 @@ struct AgentControl {
 impl MachineControl for AgentControl {
     fn make_disc(&mut self, folder: &Path, label: &str, out: &Path) -> Result<(), String> {
         let _ = fs::remove_file(out);
-        let output = Command::new("hdiutil")
+        let output = crate::environment::Child::Tool
+            .command("hdiutil")
             .args(["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", label, "-o"])
             .arg(out)
             .arg(folder)
@@ -124,7 +125,8 @@ impl MachineControl for AgentControl {
 
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {
         fs::create_dir_all(folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
-        let output = Command::new(TAR)
+        let output = crate::environment::Child::Tool
+            .command(TAR)
             .arg("-xf")
             .arg(image)
             .arg("-C")
@@ -143,7 +145,8 @@ impl MachineControl for AgentControl {
     }
 
     fn unpack_disk(&mut self, archive: &Path, name: &str, out: &Path) -> Result<(), String> {
-        let mut child = Command::new(TAR)
+        let mut child = crate::environment::Child::Tool
+            .command(TAR)
             .arg("-xOf")
             .arg(archive)
             .arg(name)
@@ -185,7 +188,8 @@ impl MachineControl for AgentControl {
                     .map(|found| found.path)
             })
             .ok_or("No QEMU was found to make the disk with.")?;
-        fs::create_dir_all(&self.run_dir)
+        // QEMU's control socket for the copy is made here, before the machine's first start.
+        store::make_run_folder_private(&self.run_dir)
             .map_err(|e| format!("Cannot make {}: {e}", self.run_dir.display()))?;
         crate::install::convert::qcow2_to_raw(&qemu, image, out, &self.run_dir.join("convert.sock"))
     }
@@ -507,7 +511,7 @@ impl Agent {
             let mut control = FakeGuest::quick(runner.info.guest);
             // Slower on request, so a person can watch the screens go through the steps.
             if let Some(ms) =
-                std::env::var("GUESTHOUSE_INSTALL_FAKE_PAUSE_MS").ok().and_then(|v| v.parse().ok())
+                crate::environment::text("GUESTHOUSE_INSTALL_FAKE_PAUSE_MS").and_then(|v| v.parse().ok())
             {
                 control.real_pause_ms = ms;
             }

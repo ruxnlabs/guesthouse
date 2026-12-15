@@ -10,14 +10,13 @@ pub mod scripts;
 use crate::{driver_version, store};
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
-use std::io::{BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const LINE_CAP: usize = 512 * 1024;
 const TOTAL_LOG_CAP: usize = 256 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Linux helper 4 advertises persistent file drops.
@@ -73,7 +72,7 @@ pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<BufReader<Unix
         return Err("The guest channel is not ready (machine may be stopped or pre-Phase 4).".into());
     }
     let stream = UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout.max(CONNECT_TIMEOUT)));
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
     Ok(BufReader::new(stream))
 }
@@ -92,6 +91,51 @@ pub(crate) fn clock_hello(reader: &mut BufReader<UnixStream>, confirming: bool) 
     ask(reader, &json!({"op":"hello","clock":true}), confirming)
 }
 
+/// Socket timeouts apply to one read. Keep the same deadline across every
+/// refill and every delayed reply, preserving already buffered messages.
+struct Reply<'a> {
+    port: &'a mut BufReader<UnixStream>,
+    deadline: Instant,
+    original: Option<Duration>,
+}
+
+impl Reply<'_> {
+    fn limit(&self) -> io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Guest agent response timed out."));
+        }
+        if self.port.buffer().is_empty() {
+            self.port.get_ref().set_read_timeout(Some(left))?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for Reply<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.limit()?;
+        self.port.read(buf)
+    }
+}
+
+impl BufRead for Reply<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.limit()?;
+        self.port.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.port.consume(n);
+    }
+}
+
+impl Drop for Reply<'_> {
+    fn drop(&mut self) {
+        let _ = self.port.get_ref().set_read_timeout(self.original);
+    }
+}
+
 /// The serial port outlives each socket connection. Discard delayed snapshot replies
 /// without issuing another request or granting each stale line a fresh timeout.
 fn ask(reader: &mut BufReader<UnixStream>, request: &Value, confirming: bool) -> std::io::Result<Value> {
@@ -103,11 +147,11 @@ fn ask(reader: &mut BufReader<UnixStream>, request: &Value, confirming: bool) ->
         .map_err(|e| Error::other(format!("Could not send request to guest agent: {e}")))?;
     let _ = stream.flush();
     let timeout = stream.read_timeout()?;
-    let started = Instant::now();
-    let mut skipped = false;
+    let mut reply_reader =
+        Reply { deadline: Instant::now() + timeout.unwrap_or(RPC_TIMEOUT), original: timeout, port: reader };
     let mut late_replies = 0;
     loop {
-        let line = read_capped_line(reader, LINE_CAP)
+        let line = read_capped_line(&mut reply_reader, LINE_CAP)
             .map_err(|e| Error::new(e.kind(), format!("Guest agent response failed: {e}")))?
             .ok_or_else(|| Error::other("Guest agent closed the connection without answering."))?;
         let reply: Value =
@@ -140,17 +184,8 @@ fn ask(reader: &mut BufReader<UnixStream>, request: &Value, confirming: bool) ->
             && !retiring
             && (reply.get("sync_id").is_none() || reply["sync_id"] == request["sync_id"])
         {
-            if skipped {
-                reader.get_ref().set_read_timeout(timeout)?;
-            }
             return Ok(reply);
         }
-        skipped = true;
-        let left = timeout
-            .and_then(|limit| limit.checked_sub(started.elapsed()))
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| Error::other("Guest agent response timed out."))?;
-        reader.get_ref().set_read_timeout(Some(left))?;
     }
 }
 
@@ -267,7 +302,6 @@ fn sanitize_log_name(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;
@@ -287,6 +321,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Scratch(path)
+    }
+
+    #[test]
+    fn one_deadline_covers_a_reply_written_one_byte_at_a_time() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let limit = Duration::from_millis(120);
+        host.set_read_timeout(Some(limit)).unwrap();
+        let mut reader = BufReader::new(host);
+        let writer = thread::spawn(move || {
+            for byte in b"{\"ok\":true}\n" {
+                if guest.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let error = ask(&mut reader, &json!({"op":"idle"}), false).unwrap_err();
+        assert!(
+            matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock),
+            "{error}"
+        );
+        assert_eq!(reader.get_ref().read_timeout().unwrap(), Some(limit));
+        drop(reader);
+        writer.join().unwrap();
     }
 
     #[test]

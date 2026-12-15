@@ -6,7 +6,9 @@ use std::thread;
 use guesthouse_core::protocol::Op;
 use guesthouse_core::usb::UsbDevice;
 use guesthouse_core::{create, lean, scan_exclusions, security, sound, startup, store, usb};
-use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::devices::{
+    DevicesAction, DevicesChoice, DevicesField, DevicesStepper, DevicesSwitch,
+};
 
 use super::work::{self, Key, Kind};
 use crate::app::message::AppMsg;
@@ -113,12 +115,42 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 Err(errs) => app.set_toast(errs.join("; "), true),
             }
         }
+        DevicesAction::Choose(DevicesChoice::OnClose, index)
+            if !entry.is_installing() && work::of(app, &id).is_none() =>
+        {
+            let Some(&action) = store::OnClose::ALL.get(index) else { return };
+            work::run(
+                app,
+                Key::Machine(id.clone()),
+                Kind::OnClose,
+                move || store::set_on_close(&dir, &id, action),
+                |app, result| match result {
+                    Ok(()) => app.reload_machines(),
+                    Err(error) => app.set_toast(error, true),
+                },
+            );
+        }
         DevicesAction::Toggle(sw) => match sw {
             DevicesSwitch::Sound if off => match sound::set_enabled(&dir, &id, !entry.machine.sound) {
                 Ok(()) => app.reload_machines(),
                 Err(e) => app.set_toast(e, true),
             },
-            DevicesSwitch::StartWithPc => {
+            DevicesSwitch::PauseOnSleep if !entry.is_installing() && work::of(app, &id).is_none() => {
+                let on = !entry.machine.pause_on_sleep;
+                work::run(
+                    app,
+                    Key::Machine(id.clone()),
+                    Kind::PauseOnSleep,
+                    move || store::set_pause_on_sleep(&dir, &id, on),
+                    |app, result| match result {
+                        Ok(()) => app.reload_machines(),
+                        Err(error) => app.set_toast(error, true),
+                    },
+                );
+            }
+            DevicesSwitch::StartWithPc
+                if !matches!(work::of(app, &id), Some(Kind::PauseOnSleep | Kind::OnClose)) =>
+            {
                 match startup::set_start_with_pc(&dir, &id, !entry.machine.start_with_pc) {
                     Ok(()) => app.reload_machines(),
                     Err(e) => app.set_toast(e, true),

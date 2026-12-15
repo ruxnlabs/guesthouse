@@ -23,7 +23,6 @@
 
 use crate::link::connect_long;
 use crate::store::{self, MACHINE_FILE};
-use guesthouse_basics::json_file::write_json;
 pub use guesthouse_clipboard_core::wire::{DRAG, DROP, FILES, MOST_DATA, PNG, RICH};
 use guesthouse_clipboard_core::{Arrival, Out, Session, passes, read_line, wire};
 pub use guesthouse_clipboard_core::{FetchError, GuestOffer, ImageRefused};
@@ -43,11 +42,12 @@ use std::time::{Duration, Instant};
 pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     let machine = store::find(machines, id)?;
     let path = Path::new(&machine.folder).join(MACHINE_FILE);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let text = store::read_settings(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     settings["clipboard"] = on.into();
-    write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+    crate::create::write_settings(Path::new(&machine.folder), &settings)
+        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 
 /// The port's name in the guest: `/dev/virtio-ports/NAME` in Linux, `\\.\Global\NAME` in Windows.

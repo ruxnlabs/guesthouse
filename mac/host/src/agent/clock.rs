@@ -330,7 +330,7 @@ fn update_request() -> Value {
 
 /// Keep Windows replacement opt-in until both upgrade and rollback pass on the guest.
 fn replace_windows_helper() -> bool {
-    cfg!(test) || std::env::var("GUESTHOUSE_REPLACE_WINDOWS_HELPER").as_deref() == Ok("1")
+    cfg!(test) || crate::environment::text("GUESTHOUSE_REPLACE_WINDOWS_HELPER").as_deref() == Some("1")
 }
 
 /// The guest sampled somewhere inside the round trip. Only step when the

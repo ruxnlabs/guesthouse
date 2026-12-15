@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -50,7 +51,7 @@ fn standard_iso(iso: &Path) -> Option<String> {
     }
     let version = standard_version(&header[40..])?;
     // An Alpine image with its own overlay must keep that configuration.
-    let list = Command::new(TAR).arg("-tf").arg(iso).output().ok()?;
+    let list = crate::environment::Child::Tool.command(TAR).arg("-tf").arg(iso).output().ok()?;
     (list.status.success() && standard_contents(&String::from_utf8_lossy(&list.stdout)))
         .then(|| version.to_owned())
 }
@@ -180,7 +181,7 @@ fn stage_driver(root: &Path, bundle: &Path, memory_mb: u64) -> io::Result<()> {
 }
 
 fn archive(folder: &Path, args: &[&str]) -> io::Result<()> {
-    let tar = Command::new(TAR).current_dir(folder).env("COPYFILE_DISABLE", "1").args(args).output()?;
+    let tar = crate::environment::Child::Archive.command(TAR).current_dir(folder).args(args).output()?;
     if !tar.status.success() {
         return Err(io::Error::other(String::from_utf8_lossy(&tar.stderr).into_owned()));
     }

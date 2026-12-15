@@ -311,6 +311,24 @@ pub fn socket_problem(sockets: &[&Path]) -> Option<String> {
 }
 
 impl Launch {
+    /// Every file of the Mac this start hands to QEMU for the guest to read, write or run:
+    /// disks, discs, firmware and an installer's kernel. A new field that names one belongs here,
+    /// since importing a machine checks this list (`carry::import`).
+    pub fn host_files(&self) -> Vec<&Path> {
+        let mut files = vec![self.disk.as_path(), &self.firmware_code, &self.firmware_vars];
+        files.extend(
+            [&self.stick, &self.installer, &self.disc, &self.answer_disc, &self.kosm_rom]
+                .into_iter()
+                .flatten()
+                .map(PathBuf::as_path),
+        );
+        if let Some(boot) = &self.installer_boot {
+            files.extend([boot.kernel.as_path(), &boot.initrd]);
+        }
+        files.extend(self.extra_disks.iter().map(|disk| disk.path.as_path()));
+        files
+    }
+
     /// Why this cannot be started as it stands, if it cannot.
     pub fn problem(&self) -> Option<String> {
         let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
@@ -663,11 +681,7 @@ pub(crate) fn share_env(share: &SharedFolder, key: &str) -> Vec<(&'static str, S
     } else {
         guesthouse_share_core::Access::ReadWrite
     };
-    vec![
-        ("SHARE", share.path.display().to_string()),
-        ("SHARE_KEY", key.to_owned()),
-        ("SHARE_ACCESS", access.word().to_string()),
-    ]
+    crate::environment::share(&share.path, key, access.word())
 }
 
 /// Rewrites each `WxH@R` entry in `modes` to advertise `refresh_hz` (clamped to `1..=240`),

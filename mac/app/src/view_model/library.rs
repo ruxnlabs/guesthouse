@@ -25,6 +25,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         "starting" => MachineStatus::Starting,
         "running" => MachineStatus::Running,
         "paused" => MachineStatus::Paused,
+        "unresponsive" => MachineStatus::NeedsSetup { label: "Not responding".into() },
         "stopping" | "stopping_stalled" => MachineStatus::Stopping,
         "installing" => MachineStatus::Installing { percent: None, label: "Installing".into() },
         _ => match &failed {
@@ -40,11 +41,15 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let state = rules::PageState::from_agent(&entry.state);
     let can_start =
         rules::can_start(m.startable, false, app.agent_connected, state) && !entry.is_installing();
-    let can_stop = matches!(
-        status,
-        MachineStatus::Running | MachineStatus::Paused | MachineStatus::Starting | MachineStatus::Stopping
-    );
-    let stop_label = if entry.state == "stopping_stalled" || entry.state == "stopping" {
+    let can_stop = entry.state == "unresponsive"
+        || matches!(
+            status,
+            MachineStatus::Running
+                | MachineStatus::Paused
+                | MachineStatus::Starting
+                | MachineStatus::Stopping
+        );
+    let stop_label = if matches!(entry.state.as_str(), "unresponsive" | "stopping_stalled" | "stopping") {
         "Force Off".into()
     } else {
         "Shut Down".into()
@@ -55,6 +60,16 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
 
     let mut banners = Vec::new();
+    if entry.state == "unresponsive" {
+        banners.push(OverviewBannerVm {
+            id: "monitor_unresponsive".into(),
+            title: "Not responding".into(),
+            detail: "The machine is still open. Guesthouse will keep checking its status. Forcing it off may lose unsaved work.".into(),
+            action_label: "Show Log".into(),
+            action_id: "show_run_folder".into(),
+            is_error: true,
+        });
+    }
     if app.resolved_qemu().is_none() {
         banners.push(OverviewBannerVm {
             id: "missing_qemu".into(),

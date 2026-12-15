@@ -45,7 +45,10 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
                              auto-snapshot, throwaway, share, share-read-only,
                              share-virtiofs, share-project-files, tpm, secure-boot,
-                             remote-desktop, ssh, allow-mcp, disk-flush
+                             remote-desktop, ssh, allow-mcp, disk-flush, pause-on-sleep
+  set MACHINE pause-on-sleep on|off
+  set MACHINE on-close default|keep|pause|shutdown
+                             pause on Mac sleep and resume on wake (default off)
   set MACHINE disk-flush full|fsync|none
                              default fsync. none ignores flushes and risks data loss
   forward MACHINE add|remove tcp|udp HOST GUEST
@@ -186,6 +189,7 @@ fn list_machines(machines: &Path, json: bool, out: &mut dyn Write) -> Result<(),
                     "name": m.name,
                     "os": m.kind,
                     "running": state.state.eq_ignore_ascii_case("running"),
+                    "state": state.state,
                     "allow_mcp": m.allow_mcp,
                     "remote_view": remote,
                 })
@@ -354,7 +358,8 @@ fn running_version() -> String {
         .filter(|plist| plist.is_file());
     plist
         .and_then(|plist| {
-            let out = std::process::Command::new("/usr/libexec/PlistBuddy")
+            let out = crate::environment::Child::Tool
+                .command("/usr/libexec/PlistBuddy")
                 .args(["-c", "Print :CFBundleShortVersionString"])
                 .arg(plist)
                 .output()
@@ -638,6 +643,48 @@ mod tests {
         run_str(&machines, &["set", "testbox", "share", shared.0.to_str().unwrap()]).unwrap();
         let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
         assert!(share_cmd.contains("virtio-9p-pci"), "{share_cmd}");
+    }
+
+    #[test]
+    fn on_close_follows_the_app_until_the_machine_has_its_own_choice() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let folder = machines.join("vm");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(store::MACHINE_FILE);
+        fs::write(&file, r#"{"name":"Work","kind":"linux","disk":"main.img","cores":2,"memory_mb":2048,"pause_on_sleep":true}"#).unwrap();
+        let show = || run_str(&machines, &["show", "vm"]).unwrap();
+        assert!(show().contains("On close:        default"));
+        for value in ["keep", "pause", "shutdown", "default"] {
+            run_str(&machines, &["set", "vm", "on-close", value]).unwrap();
+            assert!(show().contains(&format!("On close:        {value}")));
+            assert!(show().contains("Pause on sleep:  on"));
+        }
+        assert!(run_str(&machines, &["set", "vm", "on-close", "force"]).is_err());
+    }
+
+    #[test]
+    fn pause_on_sleep_is_opt_in_and_keeps_other_settings() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let folder = machines.join("vm");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(store::MACHINE_FILE);
+        fs::write(
+            &file,
+            r#"{"name":"Work","kind":"windows","disk":"main.img","cores":2,"memory_mb":2048,"future":17}"#,
+        )
+        .unwrap();
+        let set = |value| run_str(&machines, &["set", "vm", "pause-on-sleep", value]);
+        let show = || run_str(&machines, &["show", "vm"]).unwrap();
+        assert!(show().contains("Pause on sleep:  off"));
+        set("on").unwrap();
+        assert!(set("sometimes").is_err());
+        assert!(show().contains("Pause on sleep:  on"));
+        set("off").unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved["future"], 17);
+        assert_eq!(saved["pause_on_sleep"], false);
     }
 
     #[test]

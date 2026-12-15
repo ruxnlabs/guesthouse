@@ -678,6 +678,17 @@ impl ScreenSession {
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Only a regular viewer that is still showing a running guest. The
+        // agent rechecks the setting and run state. No action on a crash,
+        // automatic close after power-off, or a timed diagnostics session.
+        if self.pid_file.lock().unwrap().is_some() && self.status.lock().unwrap().state == "running" {
+            let reply = self
+                .agent
+                .ask(serde_json::json!({"op":"close", "machine": self.machine.id}), Duration::from_secs(2));
+            if let Some(reason) = reply["error"].as_str() {
+                eprintln!("guesthouse-screen: close: {reason}");
+            }
+        }
         apps::stop(self);
         self.resources.lock().unwrap().stop();
         {

@@ -81,7 +81,7 @@ fn populate_copy(
     if source_tpm.is_dir() {
         crate::security::copy_tpm_state(&source_tpm, &dest.join(crate::security::TPM_DIR))?;
     }
-    let raw = fs::read_to_string(Path::new(&source.folder).join(MACHINE_FILE))
+    let raw = store::read_settings(&Path::new(&source.folder).join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;

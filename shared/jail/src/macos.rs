@@ -32,7 +32,7 @@ pub const OFF: &str = "off";
 
 /// Whether this process should be put in its sandbox: unless [`VARIABLE`] is [`OFF`].
 pub fn wanted() -> bool {
-    std::env::var(VARIABLE).as_deref() != Ok(OFF)
+    !cfg!(debug_assertions) || std::env::var(VARIABLE).as_deref() != Ok(OFF)
 }
 
 /// What a process may do that no rule names.
@@ -396,6 +396,11 @@ pub fn apply(plan: &Plan) -> Result<Applied, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_development_build_can_opt_out() {
+        assert_eq!(wanted(), !cfg!(debug_assertions) || std::env::var(VARIABLE).as_deref() != Ok(OFF));
+    }
 
     #[test]
     fn a_path_is_a_parameter_and_never_part_of_the_text() {

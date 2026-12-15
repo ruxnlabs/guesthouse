@@ -64,6 +64,8 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     }
     writeln!(out, "Sound:           {}", on_off(machine.sound))?;
     writeln!(out, "Start with Mac:  {}", on_off(machine.start_with_pc))?;
+    writeln!(out, "On close:        {}", machine.on_close.name())?;
+    writeln!(out, "Pause on sleep:  {}", on_off(machine.pause_on_sleep))?;
     writeln!(out, "Allow MCP:       {}", on_off(machine.allow_mcp))?;
     writeln!(out, "Auto-snapshot:   {}", on_off(machine.auto_snapshot))?;
     writeln!(out, "Throwaway:       {}", on_off(machine.throwaway))?;
@@ -156,6 +158,14 @@ pub fn set(
         }
         "sound" => sound::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "start-with-pc" => startup::set_start_with_pc(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "on-close" => {
+            let action = store::OnClose::ALL
+                .into_iter()
+                .find(|action| action.name() == value)
+                .ok_or_else(|| Problem::Usage("on-close expects default, keep, pause or shutdown.".into()))?;
+            store::set_on_close(machines, id, action).map_err(fail)?;
+        }
+        "pause-on-sleep" => store::set_pause_on_sleep(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "allow-mcp" => store::set_allow_mcp(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "auto-snapshot" => auto_snapshot::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "throwaway" => throwaway::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,

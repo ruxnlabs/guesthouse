@@ -59,7 +59,8 @@ impl AgentClient {
             return true;
         }
         let signed = unsafe { gh_screen_is_signed_build() };
-        let use_launchd = signed || std::env::var("GUESTHOUSE_AGENT").as_deref() != Ok("socket");
+        let use_launchd =
+            signed || guesthouse_core::environment::text("GUESTHOUSE_AGENT").as_deref() != Some("socket");
         if use_launchd {
             self.open_xpc();
             let reply = self.ask(json!({ "op": "list" }), Duration::from_secs(2));

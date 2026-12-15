@@ -156,6 +156,8 @@ pub enum DevicesSwitch {
     #[default]
     Sound,
     StartWithPc,
+    /// Pause a running machine when the Mac sleeps and resume it on wake.
+    PauseOnSleep,
     VcachePin,
     /// Start Without a Jail.
     NoJail,
@@ -177,6 +179,8 @@ pub enum DevicesChoice {
     /// The performance profile: cores, memory and pinning set in one go.
     #[default]
     Profile,
+    /// Mac viewer close and app quit.
+    OnClose,
 }
 
 /// The Devices area's numbers.

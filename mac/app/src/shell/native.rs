@@ -302,7 +302,8 @@ impl Shell for NativeShell {
     }
 
     fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()> {
-        let status = std::process::Command::new("/usr/bin/open")
+        let status = guesthouse_core::environment::Child::Tool
+            .command("/usr/bin/open")
             .args(["-a", "Terminal"])
             .arg(std::path::absolute(command)?)
             .status()?;

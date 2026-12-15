@@ -256,7 +256,7 @@ pub struct CurlTransport;
 
 impl CurlTransport {
     fn curl() -> Command {
-        let mut command = Command::new("curl");
+        let mut command = crate::environment::Child::Tool.command("curl");
         command.args(CURL_ARGS);
         command.stdin(Stdio::null());
         command

@@ -6,7 +6,7 @@
 use super::lock;
 use crate::launch::{self, Launch, ShareWay, WEBDAV_SOCKET};
 use crate::process::{self, Pid};
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
@@ -86,8 +86,9 @@ pub(super) fn start(launch: &Launch) -> Result<Option<Server>, String> {
     let Some(share) = &launch.shared_folder else { return Ok(None) };
     let ShareWay::WebDav { program, key, socket: true } = &share.way else { return Ok(None) };
     let dir = launch.run_dir.clone();
-    let log = File::create(dir.join(LOG)).map_err(|error| format!("cannot write {LOG}: {error}"))?;
-    let mut command = Command::new(program);
+    let log = crate::agent_log::output(&dir.join(LOG), false)
+        .map_err(|error| format!("cannot write {LOG}: {error}"))?;
+    let mut command = crate::environment::Child::Tool.command(program);
     command
         .args(["--socket", WEBDAV_SOCKET])
         .envs(launch::share_env(share, key))

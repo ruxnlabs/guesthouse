@@ -65,6 +65,9 @@ fn compile(source: &str, arc: bool, out: &Path) -> PathBuf {
         "-Ishim",
         "-I../rmframes",
     ]);
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        command.arg("-DGH_DEVELOPMENT");
+    }
     if arc {
         command.arg("-fobjc-arc");
         if live_drag_test() {

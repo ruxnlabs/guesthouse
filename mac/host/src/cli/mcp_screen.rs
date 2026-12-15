@@ -20,7 +20,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -81,7 +80,8 @@ impl MacScreenBackend {
         let helper = self.snap_helper.as_ref().ok_or("guesthouse-frame-snap not found")?;
         let service = self.frames_service.as_deref().ok_or("no rmframes service")?;
         let out = self.run_dir.join(format!("mcp-snap-{}.raw", std::process::id()));
-        let status = Command::new(helper)
+        let status = crate::environment::Child::Tool
+            .command(helper)
             .arg(service)
             .arg(&out)
             .arg("1500")

@@ -81,7 +81,7 @@ unsafe extern "C" {
 }
 
 #[test]
-fn the_program_is_confined_before_it_connects_unless_explicitly_disabled() {
+fn only_development_builds_honor_the_decoder_sandbox_override() {
     for off in [false, true] {
         let path = env::temp_dir().join(format!("vdec-{}-{off}.sock", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
@@ -99,11 +99,12 @@ fn the_program_is_confined_before_it_connects_unless_explicitly_disabled() {
         let output = child.wait_with_output().unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(ready, 1, "{output:?}");
-        assert_eq!(confined, i32::from(!off));
+        let disabled = off && cfg!(debug_assertions);
+        assert_eq!(confined, i32::from(!disabled));
         let said = String::from_utf8(output.stderr).unwrap();
         let opt_out = "guesthouse-vdec: running without a sandbox (GUESTHOUSE_JAIL=off)\n";
-        assert_eq!(said.starts_with(opt_out), off, "{said}");
-        assert_eq!(said.matches("without a sandbox").count(), usize::from(off), "{said}");
+        assert_eq!(said.starts_with(opt_out), disabled, "{said}");
+        assert_eq!(said.matches("without a sandbox").count(), usize::from(disabled), "{said}");
     }
 }
 

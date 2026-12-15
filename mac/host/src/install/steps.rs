@@ -14,7 +14,6 @@ use super::state::{InstallInfo, Source, StepStatus};
 use super::{debian, driver, fedora, password, ubuntu, virtio_win, windows};
 use crate::driver_update::{self, windows_task};
 use crate::store::MACHINE_FILE;
-use guesthouse_basics::json_file::write_json;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -146,8 +145,8 @@ fn from_fetch(error: FetchError) -> StepError {
 /// Sets and removes keys in the machine's `machine.json`, keeping every other.
 pub fn set_keys(folder: &Path, changes: &[(&str, Option<&str>)]) -> Result<(), StepError> {
     let path = folder.join(MACHINE_FILE);
-    let text =
-        fs::read_to_string(&path).map_err(|e| StepError::new(format!("Cannot read {MACHINE_FILE}: {e}")))?;
+    let text = crate::store::read_settings(&path)
+        .map_err(|e| StepError::new(format!("Cannot read {MACHINE_FILE}: {e}")))?;
     let mut settings: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| StepError::new(format!("{MACHINE_FILE} is not valid: {e}")))?;
     for (key, value) in changes {
@@ -158,7 +157,8 @@ pub fn set_keys(folder: &Path, changes: &[(&str, Option<&str>)]) -> Result<(), S
             }
         }
     }
-    write_json(&path, &settings).map_err(|e| StepError::new(format!("Cannot write {MACHINE_FILE}: {e}")))
+    crate::create::write_settings(folder, &settings)
+        .map_err(|e| StepError::new(format!("Cannot write {MACHINE_FILE}: {e}")))
 }
 
 /// The installer the fetch named in the machine's file.
@@ -172,7 +172,7 @@ fn path_key(folder: &Path, key: &str) -> Option<PathBuf> {
 }
 
 fn setting(folder: &Path, key: &str) -> Option<String> {
-    let text = fs::read_to_string(folder.join(MACHINE_FILE)).ok()?;
+    let text = crate::store::read_settings(&folder.join(MACHINE_FILE)).ok()?;
     let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
     settings[key].as_str().map(str::to_owned)
 }
@@ -183,7 +183,8 @@ fn read_firmware(path: &Path) -> Option<Vec<u8>> {
         return fs::read(path).ok();
     }
     let compressed = PathBuf::from(format!("{}.bz2", path.display()));
-    let output = std::process::Command::new("bunzip2").arg("-c").arg(&compressed).output().ok()?;
+    let output =
+        crate::environment::Child::Tool.command("bunzip2").arg("-c").arg(&compressed).output().ok()?;
     (compressed.is_file() && output.status.success()).then_some(output.stdout)
 }
 
@@ -354,7 +355,7 @@ impl RealSteps<'_> {
 
     fn disk_path(&self) -> PathBuf {
         let folder = self.folder();
-        fs::read_to_string(folder.join(MACHINE_FILE))
+        crate::store::read_settings(&folder.join(MACHINE_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|json| json["disk"].as_str().map(|d| folder.join(d)))

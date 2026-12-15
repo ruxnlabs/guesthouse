@@ -447,7 +447,7 @@ pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
     let qemu = app.resolved_tool(Tool::PvgQemu).or_else(|| app.resolved_tool(Tool::Qemu)).map(PathBuf::from);
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     let env_dir = (!app.shell.is_signed_build())
-        .then(|| std::env::var_os("GUESTHOUSE_FIRMWARE_DIR"))
+        .then(|| guesthouse_core::environment::development("GUESTHOUSE_FIRMWARE_DIR"))
         .flatten()
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);

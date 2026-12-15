@@ -83,8 +83,9 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::StopMachine(id) => {
             let target = (!id.is_empty()).then_some(id).or_else(|| app.current_id());
             if let Some(id) = target {
-                let stalled =
-                    app.entry(&id).is_some_and(|e| e.state == "stopping_stalled" || e.state == "stopping");
+                let stalled = app.entry(&id).is_some_and(|e| {
+                    matches!(e.state.as_str(), "unresponsive" | "stopping_stalled" | "stopping")
+                });
                 if stalled {
                     app.force_off_machine(&id);
                 } else {

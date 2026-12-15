@@ -12,17 +12,41 @@ use std::path::{Path, PathBuf};
 
 /// The file in each machine's folder that holds its settings.
 pub const MACHINE_FILE: &str = "machine.json";
+/// Settings are paths and choices. Disk images and firmware live in separate files.
+pub(crate) const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn read_settings(file: &Path) -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let input = fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(file)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a regular settings file"));
+    }
+    let limit = MAX_SETTINGS_BYTES as u64;
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "settings exceed 4 MiB");
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    // Keep the bound even if another writer grows the file after the metadata check.
+    let mut text = String::new();
+    input.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() > MAX_SETTINGS_BYTES {
+        return Err(too_large());
+    }
+    Ok(text)
+}
 
 /// Where the app keeps its things, under the user's home folder.
 const SUPPORT_UNDER_HOME: &str = "Library/Application Support/Guesthouse";
 
 /// Set to move everything the app keeps (machines, run folders, the agent's socket) somewhere
 /// else, for trying the app without touching the real folder.
-pub const SUPPORT_ENV: &str = "GUESTHOUSE_SUPPORT_DIR";
+pub use crate::environment::SUPPORT as SUPPORT_ENV;
 
 /// `~/Library/Application Support/Guesthouse`, or `None` without a home folder.
 pub fn support_folder() -> Option<PathBuf> {
-    if let Some(folder) = std::env::var_os(SUPPORT_ENV) {
+    if let Some(folder) = crate::environment::development(SUPPORT_ENV) {
         return Some(PathBuf::from(folder));
     }
     let home = std::env::var_os("HOME")?;
@@ -54,6 +78,39 @@ pub fn make_run_folder_private(run_dir: &Path) -> io::Result<()> {
         fs::set_permissions(folder, fs::Permissions::from_mode(RUN_FOLDER_MODE))?;
     }
     Ok(())
+}
+
+/// Makes the `Run` folder itself, for what lives in it before any machine starts (the agent's log,
+/// the app's own socket, an install's QEMU), with the same mode.
+pub fn make_private_folder(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(folder)?;
+    fs::set_permissions(folder, fs::Permissions::from_mode(RUN_FOLDER_MODE))
+}
+
+/// What closing the viewer or quitting the app asks the agent to do.
+/// Default keeps the viewer independent and follows the app's quit preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnClose {
+    #[default]
+    Default,
+    Keep,
+    Pause,
+    Shutdown,
+}
+
+impl OnClose {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Keep, Self::Pause, Self::Shutdown];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Keep => "keep",
+            Self::Pause => "pause",
+            Self::Shutdown => "shutdown",
+        }
+    }
 }
 
 /// What a machine's `machine.json` holds.
@@ -97,7 +154,7 @@ struct Settings {
     #[serde(default)]
     installer_command_line: Option<String>,
     #[serde(default)]
-    modes: Option<Vec<String>>,
+    modes: Option<Modes>,
     /// Off unless the person turned it on: nothing listens for other devices by default.
     #[serde(default)]
     allow_remote_view: bool,
@@ -115,6 +172,8 @@ struct Settings {
     /// Hold a running guest while the Mac sleeps. Off unless explicitly requested.
     #[serde(default)]
     pause_on_sleep: bool,
+    #[serde(default)]
+    on_close: OnClose,
     #[serde(default)]
     remote_port: Option<u16>,
     /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
@@ -235,6 +294,7 @@ pub struct Machine {
     /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
     pub tso: bool,
     pub pause_on_sleep: bool,
+    pub on_close: OnClose,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     /// Host folder shared with this machine, if set.
@@ -325,8 +385,13 @@ pub fn list(folder: &Path) -> io::Result<Listing> {
     Ok(listing)
 }
 
+/// The machine in `folder`, wherever that is: an import reads the one it is staging.
+pub(crate) fn machine_in(folder: &Path) -> Result<Machine, String> {
+    read_machine(folder)
+}
+
 fn read_machine(folder: &Path) -> Result<Machine, String> {
-    let text = fs::read_to_string(folder.join(MACHINE_FILE))
+    let text = read_settings(&folder.join(MACHINE_FILE))
         .map_err(|error| format!("cannot read {MACHINE_FILE}: {error}"))?;
     let settings: Settings =
         serde_json::from_str(&text).map_err(|error| format!("{MACHINE_FILE} is not valid: {error}"))?;
@@ -400,6 +465,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         memory_give_back,
         tso,
         pause_on_sleep: settings.pause_on_sleep,
+        on_close: settings.on_close,
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only,
@@ -436,11 +502,11 @@ pub(crate) fn update_settings_json(
         fs::File::open(&machine.folder).map_err(|e| format!("Cannot open {}: {e}", machine.folder))?;
     folder.lock().map_err(|e| format!("Cannot lock {} for a settings change: {e}", machine.name))?;
     let file = Path::new(&machine.folder).join(MACHINE_FILE);
-    let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let text = read_settings(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     edit(&mut settings)?;
-    guesthouse_basics::json_file::write_json(&file, &settings)
+    crate::create::write_settings(Path::new(&machine.folder), &settings)
         .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 
@@ -454,6 +520,21 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
 
 mod linux_switches;
 pub use linux_switches::{set_memory_give_back, set_tso};
+
+pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["on_close"] = action.name().into();
+        Ok(())
+    })
+}
+
+/// Read by the agent at each sleep notification, including for machines already running.
+pub fn set_pause_on_sleep(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["pause_on_sleep"] = on.into();
+        Ok(())
+    })
+}
 
 /// A larger link is meaningful only on Linux with QEMU user networking.
 pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> {
@@ -571,7 +652,7 @@ pub fn set_shared_folder(
         }
     }
     let file = Path::new(&machine.folder).join(MACHINE_FILE);
-    let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let text = read_settings(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     let virtiofs = settings["shared_folder_virtiofs"] == true;
@@ -587,7 +668,7 @@ pub fn set_shared_folder(
         fields.remove("shared_folder_virtiofs_project");
     }
     settings["shared_folder_read_only"] = (virtiofs || read_only).into();
-    guesthouse_basics::json_file::write_json(&file, &settings)
+    crate::create::write_settings(Path::new(&machine.folder), &settings)
         .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
     if clean.is_some() && machine.kind == crate::launch::WINDOWS {
         crate::share::share_key(Path::new(&machine.folder))
@@ -599,7 +680,7 @@ pub fn set_shared_folder(
 /// Whether the `machine.json` at `file` has the clipboard on. Off when the key is absent, or the
 /// file is missing or not valid.
 pub fn clipboard_enabled(file: &Path) -> bool {
-    fs::read_to_string(file)
+    read_settings(file)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|settings| settings["clipboard"].as_bool())
@@ -650,40 +731,46 @@ fn default_modes(folder: &Path) -> Vec<String> {
 
 /// The width and height of `text` when it is a mode a guest can be given.
 fn mode_size(text: &str) -> Option<(u32, u32)> {
-    is_mode(text).then(|| {
-        let (size, _) = text.split_once('@').unwrap_or_default();
-        let (width, height) = size.split_once('x').unwrap_or_default();
-        (width.parse().unwrap_or(0), height.parse().unwrap_or(0))
-    })
+    guesthouse_helper_mac::modes::parse(text).map(|(w, h, _)| (w.into(), h.into()))
 }
 
-/// Whether `text` is a mode a guest can be given: `WxH@R`, at least 320 by 200 and at most what
-/// the graphics process offers (`screen_size::MOST_PIXELS`).
-fn is_mode(text: &str) -> bool {
-    let number = |text: &str| -> Option<u32> {
-        (!text.is_empty() && text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| text.parse().ok())
-            .flatten()
-    };
-    let Some((size, hertz)) = text.split_once('@') else {
-        return false;
-    };
-    let Some((width, height)) = size.split_once('x') else {
-        return false;
-    };
-    let (most_width, most_height) = crate::screen_size::MOST_PIXELS;
-    matches!(
-        (number(width), number(height), number(hertz)),
-        (Some(w), Some(h), Some(r)) if (320..=most_width).contains(&w)
-            && (200..=most_height).contains(&h)
-            && (1..=240).contains(&r)
-    )
+/// Refuse excess entries as the list is decoded, before building the launch arguments.
+struct Modes(Vec<String>);
+
+impl<'de> Deserialize<'de> for Modes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use guesthouse_helper_mac::modes::MAX_MODES;
+        use serde::de::{Error, SeqAccess, Visitor};
+        struct List;
+        impl<'de> Visitor<'de> for List {
+            type Value = Modes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "1 to {MAX_MODES} display modes")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Modes, A::Error> {
+                let mut modes = Vec::new();
+                while let Some(mode) = seq.next_element::<String>()? {
+                    if modes.len() == MAX_MODES || mode_size(&mode).is_none() {
+                        return Err(Error::custom(format!(
+                            "expected up to {MAX_MODES} modes from 320x200 to 5120x2880 at 1 to 240 Hz"
+                        )));
+                    }
+                    modes.push(mode);
+                }
+                if modes.is_empty() {
+                    return Err(Error::custom("modes cannot be empty"));
+                }
+                Ok(Modes(modes))
+            }
+        }
+        deserializer.deserialize_seq(List)
+    }
 }
 
 /// Keeps `mode`, which the graphics process of the machine in `folder` took for its screen
 /// window, as the first mode of its next start. Nothing for a mode that is not one.
 pub fn remember_screen_mode(folder: &Path, _kind: &str, mode: &str) -> io::Result<()> {
-    if !is_mode(mode) {
+    if mode_size(mode).is_none() {
         return Ok(());
     }
     // Through a file beside it renamed over it, so an agent starting the machine meanwhile reads
@@ -698,7 +785,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
     let code = settings.firmware_code.as_deref()?;
     let vars = settings.firmware_vars.as_deref()?;
     let run_dir = run_folder(folder.parent()?, id);
-    let modes = settings.modes.clone().unwrap_or_else(|| default_modes(folder));
+    let modes = settings.modes.as_ref().map_or_else(|| default_modes(folder), |modes| modes.0.clone());
     Some(Launch {
         kind: settings.kind.clone(),
         // The app says Sharp or Standard when it starts the machine.

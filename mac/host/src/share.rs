@@ -276,6 +276,7 @@ mod tests {
             memory_give_back: false,
             tso: false,
             pause_on_sleep: false,
+            on_close: Default::default(),
             remote_port: None,
             shared_folder: None,
             shared_folder_read_only: false,

@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub const CONTROL: &str = "apps.ctl";
 pub const PINS: &str = "apps-dock.json";
-pub const INITIAL: &str = "GUESTHOUSE_OPEN_APP";
+pub use crate::environment::OPEN_APP as INITIAL;
 
 /// First Windows package that retries a failed contiguous Kosmodrom allocation
 /// with the smaller value table. Older guests can still run Osmose.

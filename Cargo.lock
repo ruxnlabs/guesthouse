@@ -2614,6 +2614,7 @@ dependencies = [
  "guesthouse-carry-core",
  "guesthouse-clipboard-core",
  "guesthouse-guest-names-core",
+ "guesthouse-helper-mac",
  "guesthouse-idle-core",
  "guesthouse-mcp-core",
  "guesthouse-recipes-core",

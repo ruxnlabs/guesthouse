@@ -64,7 +64,8 @@ fn hand_over(off: bool) {
     assert_eq!(&word, b"next");
     // SAFETY: a null operation only asks whether that process has a sandbox at all.
     let confined = unsafe { sandbox_check(keeper.id().cast_signed(), std::ptr::null(), 0) } == 1;
-    assert_eq!(confined, !off);
+    let disabled = off && cfg!(debug_assertions);
+    assert_eq!(confined, !disabled);
     drop(qemu);
     while keeper.try_wait().unwrap().is_none() {
         if Instant::now() >= until {
@@ -77,7 +78,8 @@ fn hand_over(off: bool) {
     let output = keeper.wait_with_output().unwrap();
     assert!(output.status.success());
     // Nothing is said when the sandbox was entered: the agent reads the log's last line.
-    let said = if off { "pvg-host: keeper: running without a sandbox (GUESTHOUSE_JAIL=off)\n" } else { "" };
+    let said =
+        if disabled { "pvg-host: keeper: running without a sandbox (GUESTHOUSE_JAIL=off)\n" } else { "" };
     assert_eq!(output.stderr, said.as_bytes());
     assert!(!path.exists());
     std::fs::remove_dir(folder).unwrap();
@@ -89,6 +91,6 @@ fn the_keeper_hands_over_from_inside_its_sandbox() {
 }
 
 #[test]
-fn the_keeper_can_be_started_without_its_sandbox() {
+fn only_development_builds_honor_the_keeper_sandbox_override() {
     hand_over(true);
 }
