@@ -38,11 +38,41 @@ fn monitor_asked() -> bool {
     args.windows(2).any(|pair| pair[0] == "--page" && pair[1].eq_ignore_ascii_case("monitor"))
 }
 
+/// The Monitor page starts a windowless publisher with `--in-game [CORNER]`.
+#[cfg(any(windows, target_os = "linux"))]
+fn overlay_asked() -> Option<monitor::hud::Corner> {
+    monitor::hud::asked(&std::env::args().skip(1).collect::<Vec<_>>())
+}
+
+/// The overlay, until it is asked to go. One that runs already is left to itself.
+#[cfg(any(windows, target_os = "linux"))]
+fn overlay(corner: monitor::hud::Corner) -> Result<(), String> {
+    let dir = monitor::hud::dir().ok_or("this account has no folder for the overlay's lock")?;
+    if std::env::args().any(|arg| arg == "--toggle-overlay") && monitor::hud::runs(&dir) {
+        return monitor::hud::ask_to_go(&dir).map_err(|e| e.to_string());
+    }
+    match monitor::hud::claim(&dir) {
+        Some(claim) => monitor::overlay::run(corner, claim),
+        None => Ok(()),
+    }
+}
+
 #[cfg(not(windows))]
 const PROGRAM: &str = "guesthouse-kosm-panel";
 
 #[cfg(unix)]
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(corner) = overlay_asked() {
+        let went = overlay(corner);
+        return match went {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("{PROGRAM}: the overlay can't open here: {why}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let seen = guest::look();
     let why = match open(&seen) {
         Ok(()) => return ExitCode::SUCCESS,
@@ -75,7 +105,11 @@ fn main() -> ExitCode {
 
     // GPUI reports window errors as a Result, but initial D3D11 device creation can panic
     // before open_window runs. A GUI-subsystem executable has no terminal to show either error.
-    let message = match std::panic::catch_unwind(|| window::run(monitor_asked())) {
+    let run = || match overlay_asked() {
+        Some(corner) => overlay(corner),
+        None => window::run(monitor_asked()),
+    };
+    let message = match std::panic::catch_unwind(run) {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(why)) => format!("Could not open the Kosmodrom window.\n{why}"),
         Err(panic) => {

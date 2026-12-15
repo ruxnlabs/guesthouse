@@ -20,9 +20,17 @@ Where the numbers come from, with no administrator and no switch set before the 
 | Missing graphics features | The record's notes | The record's notes: table entries the driver has no code for |
 | Mac's GPU | The word `gpu_busy_sample` of Kosmodrom's device page, mapped read-only through the render node | The same word through `D3DKMTEscape` |
 
-The record is `guest/drivers/windows-pvg/kosm_monitor_feed.h`: 10 496 bytes of shared memory a process and API, which the driver alone writes; a picture costs it one read of the clock and two stores. A program started with `KOSM_MONITOR=0` in its environment writes none. A program whose driver is older than the record still shows its API, processor and memory; the page then says that it has no frame times, and shows no number in their place. `sh tests/kosm/check-monitor-feed.sh` checks the reader against the drivers' writer.
+The record is `guest/drivers/windows-pvg/kosm_monitor_feed.h`: 10 496 bytes of shared memory per process and API. The driver owns the counters. The overlay publisher uses one previously reserved word at byte 140 as a heartbeat. The record size and all counter offsets are unchanged. A program started with `KOSM_MONITOR=0` in its environment writes none. A program whose driver is older than the record still shows its API, processor and memory; the page then says that it has no frame times, and shows no number in their place. `sh tests/kosm/check-monitor-feed.sh` checks the reader against the drivers' writer.
 
 **Diagnostics package.** "Show contents…" makes the package in memory and lists what is in it; "Write file" writes exactly that as `kosmodrom-diagnostics-DATE-TIME.json` (UTC) into `Documents/Kosmodrom` of the account. Nothing is sent anywhere. A program is in it by its file name alone: no arguments, no folders, no window contents.
+
+### In-game overlay
+
+Choose a corner and click **Show overlay** on the Monitor page. The overlay starts off. **Hide overlay** stops it while the game keeps running. On Windows and X11, **Ctrl+Shift+F10** also hides it if the shortcut is available. Under Wayland, assign a global shortcut to `guesthouse-kosm-panel --toggle-overlay` in the desktop settings. Wayland gives the compositor control over global keys. The shortcut command accepts an optional corner, for example `--toggle-overlay bottom-right`.
+
+The button starts `guesthouse-kosm-panel --in-game` with `top-left`, `top-right`, `bottom-left` or `bottom-right`. The older `--overlay` spelling also works. This background process has no window. It follows the active 3D program and publishes opaque pixels four times a second. The driver draws those pixels directly into the game image, including in full screen. This requires a driver with in-game overlay support and its monitor feed enabled. The 288 × 144 panel needs an image at least that large. A dash means the measurement is unavailable.
+
+Linux uses a tmpfs file beside the feed, replaced by rename. Windows uses a session section named `Local\KosmodromOverlay-PID-API` with a sequence counter. Both use the layout in `guest/drivers/windows-pvg/kosm_monitor_overlay.h`. The driver checks the heartbeat in the existing feed before opening either. If the publisher dies, its heartbeat expires after three seconds. Run `sh tests/kosm/check-monitor-feed.sh PATH_TO_MESA` to check both header copies and the bounds tests.
 
 | File | What it is |
 |---|---|
@@ -45,6 +53,7 @@ The record is `guest/drivers/windows-pvg/kosm_monitor_feed.h`: 10 496 bytes of s
 | `src/monitor/report.rs` | The compatibility report: findings from what was measured |
 | `src/monitor/bundle.rs` | The diagnostics package |
 | `src/monitor/page.rs` | The Monitor page, a view both windows show |
+| `src/monitor/overlay.rs`, `overlay_linux.rs`, `overlay_windows.rs`, `hud.rs` | Draw and publish the overlay, handle shortcuts and manage its lifetime |
 | `src/windows.rs` | The Windows window: its Graphics page (adapter query, display status, links to Windows Settings) and the Monitor page |
 | `src/field.rs` | A one-line text field in the shared window's look, on `guesthouse_ui::line_edit` |
 

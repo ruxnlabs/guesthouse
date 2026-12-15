@@ -273,7 +273,7 @@ impl Linux {
             let exe = fs::read_link(self.proc.join(pid.to_string()).join("exe"))
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            // The Kosmodrom window and its overlay draw too, and are nobody's game.
+            // Exclude both the Kosmodrom window and the in-game overlay publisher.
             if !exe.is_empty() && exe == own_exe {
                 continue;
             }

@@ -6,11 +6,13 @@
 
 use super::bundle::{self, Input, Package};
 use super::collect::{ALIVE_S, Collector};
+use super::hud::{self, Corner};
 use super::model::{Driver, FrameStats, Gpu, Program, Renderer, Snapshot, bytes_text};
 use super::report::{self, Level};
 use gpui::{
-    AnyElement, Bounds, Canvas, Context, Div, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels,
-    Render, Rgba, Styled, Window, canvas, div, fill, point, px,
+    AnyElement, Bounds, Canvas, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathBuilder, Pixels, Render, Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
+    px,
 };
 use guesthouse_ui::components::{BtnKind, clickable_btn, pill_badge};
 use guesthouse_ui::setup::{NoticeKind, caption, card, notice_banner, plain_row};
@@ -41,6 +43,10 @@ pub struct Monitor {
     preview: Option<Package>,
     /// How the last package went.
     message: Option<Result<PathBuf, String>>,
+    /// The overlay: the corner it is started in, whether one runs, and why the last start failed.
+    corner: Corner,
+    overlay_runs: bool,
+    overlay_error: Option<String>,
 }
 
 impl Monitor {
@@ -56,7 +62,40 @@ impl Monitor {
             showing: 0,
             preview: None,
             message: None,
+            corner: Corner::default(),
+            overlay_runs: hud::dir().is_some_and(|dir| hud::runs(&dir)),
+            overlay_error: None,
         }
+    }
+
+    /// Starts the overlay as a process of its own, or asks the running one to go.
+    fn toggle_overlay(&mut self, cx: &mut Context<Self>) {
+        self.overlay_error = None;
+        let Some(dir) = hud::dir() else {
+            self.overlay_error = Some("This account has no folder for the overlay's lock.".to_owned());
+            cx.notify();
+            return;
+        };
+        if hud::runs(&dir) {
+            if let Err(why) = hud::ask_to_go(&dir) {
+                self.overlay_error = Some(format!("The overlay could not be asked to go: {why}"));
+            }
+        } else {
+            let started = std::env::current_exe().and_then(|program| {
+                std::process::Command::new(program).args(["--in-game", self.corner.word()]).spawn()
+            });
+            match started {
+                // The overlay outlives this window; waiting for it only clears it away when it ends.
+                Ok(mut overlay) => drop(std::thread::spawn(move || overlay.wait())),
+                Err(why) => self.overlay_error = Some(format!("The overlay could not be started: {why}")),
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_corner(&mut self, corner: Corner, cx: &mut Context<Self>) {
+        self.corner = corner;
+        cx.notify();
     }
 
     /// The page came up or went away: it looks at the guest only while it is there.
@@ -89,6 +128,7 @@ impl Monitor {
                         return false;
                     }
                     (monitor.snapshot, monitor.current) = looked;
+                    monitor.overlay_runs = hud::dir().is_some_and(|dir| hud::runs(&dir));
                     cx.notify();
                     true
                 });
@@ -228,14 +268,14 @@ fn percent(value: Option<f32>) -> String {
 }
 
 /// The scale for these frame times: the smallest that holds 99 of 100 of them.
-fn scale_ms(times: &[f32]) -> f32 {
+pub(super) fn scale_ms(times: &[f32]) -> f32 {
     let p99 = FrameStats::of(times).map_or(0.0, |stats| stats.p99_ms);
     SCALES_MS.into_iter().find(|scale| *scale >= p99).unwrap_or(SCALES_MS[SCALES_MS.len() - 1])
 }
 
 /// The frame times as a line, the newest on the right, `frames` of them across the width, with a
 /// line across at the scale and at its half. A time over the scale touches the top.
-fn frame_line(times: Vec<f32>, scale: f32, frames: usize, line: Rgba, grid: Rgba) -> Canvas<()> {
+pub(super) fn frame_line(times: Vec<f32>, scale: f32, frames: usize, line: Rgba, grid: Rgba) -> Canvas<()> {
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
@@ -514,6 +554,60 @@ impl Monitor {
         Some(card(rows, p))
     }
 
+    /// The overlay's row: the switch, and the corner it goes to while none runs.
+    fn overlay_part(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let runs = self.overlay_runs;
+        let switch = clickable_btn(
+            "monitor-overlay",
+            if runs { "Hide overlay" } else { "Show overlay" },
+            if runs { BtnKind::Secondary } else { BtnKind::Primary },
+            true,
+            p,
+            cx.listener(|monitor, _, _, cx| monitor.toggle_overlay(cx)),
+        );
+        let mut rows = vec![plain_row(
+            "Overlay",
+            Some(if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                "Draw statistics in the game, including full screen. For a Wayland shortcut, bind guesthouse-kosm-panel --toggle-overlay in your desktop settings."
+            } else {
+                "Draw statistics in the game, including full screen. Press Ctrl+Shift+F10 to hide them if the shortcut is available."
+            }),
+            Some(switch.into_any_element()),
+            p,
+        )];
+        let mut corners = div().flex_shrink_0().flex().items_center().gap(px(6.0));
+        for corner in Corner::ALL {
+            let chosen = corner == self.corner;
+            let mut chip = div()
+                .id(gpui::SharedString::from(format!("monitor-overlay-{}", corner.word())))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .whitespace_nowrap()
+                .text_size(px(12.0))
+                .child(corner.label());
+            chip = if chosen {
+                chip.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
+            } else if runs {
+                chip.bg(p.surface0).border_color(p.border).text_color(p.muted)
+            } else {
+                chip.bg(p.surface0)
+                    .border_color(p.border)
+                    .text_color(p.subtext)
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .on_click(cx.listener(move |monitor, _, _, cx| monitor.set_corner(corner, cx)))
+            };
+            corners = corners.child(chip);
+        }
+        let where_words = if runs { "Hide the overlay to move it." } else { "Where the overlay goes." };
+        rows.push(plain_row("Corner", Some(where_words), Some(corners.into_any_element()), p));
+        if let Some(why) = &self.overlay_error {
+            rows.push(plain_row("Not done", Some(why), None, p));
+        }
+        card(rows, p)
+    }
+
     fn package_parts(&self, p: &Palette, parts: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
         let Some(package) = &self.preview else {
             let make = clickable_btn(
@@ -619,6 +713,7 @@ impl Render for Monitor {
             parts.push(caption(&format!("The Mac's GPU usage is not reported: {why}"), &p));
         }
         parts.extend(self.others(&p, cx));
+        parts.push(self.overlay_part(&p, cx));
         self.package_parts(&p, &mut parts, cx);
         div()
             .flex()

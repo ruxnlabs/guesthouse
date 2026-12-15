@@ -421,7 +421,7 @@ impl Windows {
                 None => {
                     let Some(process) = Process::open(pid) else { continue };
                     let Some(name) = process.name().filter(|name| !name.is_empty()) else { continue };
-                    // The Kosmodrom window and its overlay draw too, and are nobody's game.
+                    // Exclude both the Kosmodrom window and the in-game overlay publisher.
                     if own_name.as_deref().is_some_and(|own| own.eq_ignore_ascii_case(&name)) {
                         continue;
                     }

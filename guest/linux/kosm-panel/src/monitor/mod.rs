@@ -2,16 +2,20 @@
 //! machine, in a Linux and in a Windows guest alike. `model` is what is known, `feed` reads the
 //! driver's record of a drawing program, `collect` makes snapshots of looks a `Backend` takes
 //! (`linux`, `win` with its names in `win_names`), `gpu` reads the Mac's GPU share, `report` says
-//! what the measurements mean for how a program runs, `bundle` is the diagnostics package, and
-//! `page` the window's Monitor page.
+//! what the measurements mean for how a program runs, `bundle` is the diagnostics package, `page`
+//! the window's Monitor page, and `overlay` the pixels published to a game's driver.
+//! `hud` manages the publisher's lifetime.
 
 pub mod bundle;
 pub mod collect;
 pub mod feed;
 pub mod gpu;
+pub mod hud;
 #[cfg(unix)]
 pub mod linux;
 pub mod model;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod overlay;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod page;
 pub mod report;
