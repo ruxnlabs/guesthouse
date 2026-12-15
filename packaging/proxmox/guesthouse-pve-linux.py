@@ -136,8 +136,10 @@ base64 -d | tar -xf - -C "$dir"
 /bin/bash "$dir/guesthouse-pve-guest.sh" --profile "$1" --distro "$2" --preflight >/dev/null
 systemd-run --quiet --unit=guesthouse-pve-amd-setup --collect --service-type=exec \
     /bin/bash -c '
-        trap "rm -rf -- $1" EXIT
-        bash "$1/guesthouse-pve-guest.sh" --profile "$2" --distro "$3" --apply
+        stage=$1
+        cleanup() { rm -rf -- "$stage"; }
+        trap cleanup EXIT
+        /bin/bash "$stage/guesthouse-pve-guest.sh" --profile "$2" --distro "$3" --apply
     ' guesthouse "$dir" "$1" "$2"
 trap - EXIT
 echo guesthouse-pve-job-accepted
@@ -203,7 +205,7 @@ def guest_setup(options):
 
 def configure(options):
     vmid = options.vmid
-    print(f"VM {vmid} ({options.distro}, {options.profile}) — AMD native context, "
+    print(f"VM {vmid} ({options.distro}, {options.profile}) - AMD native context, "
           + ("apply" if options.apply else "plan"))
     print("Use only with trusted guests. Keep the VM stopped and prevent concurrent starts or migration.")
     print("Proxmox runs QEMU outside the Guesthouse jail. The GPU is shared with the host.")

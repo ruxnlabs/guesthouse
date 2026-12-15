@@ -97,6 +97,16 @@ class ServerMedia(unittest.TestCase):
             "Media metadata check only.",
         ])
 
+    def test_missing_7zip(self):
+        argv = ["windows-server", "--iso", str(path)]
+        stdout, stderr = StringIO(), StringIO()
+        with (patch.object(sys, "argv", argv), patch.object(media.shutil, "which", return_value=None),
+              redirect_stdout(stdout), redirect_stderr(stderr)):
+            result = media.main()
+        self.assertEqual(result, media.MISSING_7ZIP)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("apt install 7zip", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

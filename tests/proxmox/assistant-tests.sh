@@ -372,6 +372,32 @@ STUB
     grep -A1 -x -- --windows-server-index "$T/vm-args" | grep -qx 4 || fail "lost the Server index"
 }
 
+test_assistant_defers_server_media_check_until_host_installs_7zip() {
+    make_assistant
+    touch "$R/media/server.iso"
+    cat >>"$T/scripts/guesthouse-pve-host.sh" <<EOF_STUB
+host() { echo "host \$*" >>"$T/parts"; touch "$T/has-7zip"; }
+EOF_STUB
+    cat >"$T/bin/python3" <<EOF_STUB
+#!/bin/sh
+if [ ! -f "$T/has-7zip" ]; then
+    echo "Error: 7-Zip (7z or 7zz) is required." >&2
+    exit 3
+fi
+case "\$*" in
+    *guesthouse-pve-windows-server.py*"--windows-server-index 4") echo "validated after host" ;;
+    *) exit 98 ;;
+esac
+EOF_STUB
+    chmod +x "$T/bin/python3"
+    printf '%s\n' windows server gpu '' '' '' /media/server.iso 4 /media/driver.exe '' '' '' yes >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    exit_was 0
+    said "skipping ISO edition listing for now"
+    said "validated after host"
+    grep -A1 -x -- --windows-server-index "$T/vm-args" | grep -qx 4 || fail "lost the Server index after deferred check"
+}
+
 test_vm_prepare_forwards_only_a_validated_server_index() {
     make_vm_stand_ins
     local -a args

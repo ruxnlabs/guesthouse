@@ -113,7 +113,8 @@ fi
 virtio=no
 for node in /sys/class/drm/renderD[0-9]*; do
     [ -c "/dev/dri/${node##*/}" ] || continue
-    case $(readlink "$node/device/driver") in */virtio_gpu) virtio=yes ;; esac
+    driver=$(readlink "$node/device/driver" 2>/dev/null || true)
+    case $driver in */virtio_gpu) virtio=yes ;; esac
 done
 [ "$virtio" = yes ] || fail 'No virtio_gpu render node. Check the guest kernel and VM display.'
 fw=/sys/firmware/qemu_fw_cfg/by_name/opt/guesthouse

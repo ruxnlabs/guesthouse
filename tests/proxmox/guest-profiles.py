@@ -19,10 +19,13 @@ spec.loader.exec_module(create)
 
 
 class Profiles(unittest.TestCase):
-    def invoke(self, *args):
+    def invoke(self, *args, probe_result=None):
         argv = ["create", "--vmid", "301", "--storage", "ssd", "--iso", "local:iso/test.iso", *args]
+        if probe_result is None:
+            probe_result = subprocess.CompletedProcess([], 0, stdout="", stderr="")
         with (patch.object(sys, "argv", argv), patch.object(create, "check_target", return_value=("/test.iso", 1)),
-              patch.object(create, "run") as run, patch.object(create.subprocess, "run") as probe,
+              patch.object(create, "run") as run,
+              patch.object(create.subprocess, "run", return_value=probe_result) as probe,
               patch.object(create.os, "cpu_count", return_value=4), patch("builtins.print")):
             create.main()
             return run, probe
@@ -47,6 +50,27 @@ class Profiles(unittest.TestCase):
         run.assert_called_once()
         self.assertIn("order=sata0;ide2", run.call_args.args)
         self.assertNotIn("--args", run.call_args.args)
+
+    def test_windows_without_7zip(self):
+        missing = subprocess.CompletedProcess([], 3, stdout="", stderr="Error: 7-Zip missing\n")
+        stdout = io.StringIO()
+        argv = ["create", "--vmid", "301", "--storage", "ssd", "--iso", "local:iso/test.iso",
+                "--profile", "windows-server", "--apply"]
+        with (patch.object(sys, "argv", argv), patch.object(create, "check_target", return_value=("/test.iso", 1)),
+              patch.object(create, "run") as run,
+              patch.object(create.subprocess, "run", return_value=missing) as probe,
+              patch.object(create.os, "cpu_count", return_value=4),
+              patch.object(sys, "stdout", stdout)):
+            create.main()
+        probe.assert_called_once()
+        run.assert_called_once()
+        self.assertIn("skipping Windows Server ISO inspection", stdout.getvalue())
+        self.assertIn("apt install 7zip", stdout.getvalue())
+
+    def test_windows_probe_failure(self):
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="Error: invalid ISO\n")
+        with self.assertRaisesRegex(ValueError, "Windows Server ISO inspection failed"):
+            self.invoke("--profile", "windows-server", "--apply", probe_result=failed)
 
     def test_cancel(self):
         with patch("builtins.open", mock_open(read_data="no\n")):
@@ -116,7 +140,7 @@ class GuestAgent(unittest.TestCase):
             member.size = len(helper)
             archive.addfile(member, io.BytesIO(helper))
         stubs = """
-            mktemp() { command mktemp -d ./stage.XXXXXXXX; }
+            mktemp() { command mktemp -d './stage dir.XXXXXXXX'; }
             systemd-run() {
                 while [[ $1 == --* ]]; do shift; done
                 "$@"

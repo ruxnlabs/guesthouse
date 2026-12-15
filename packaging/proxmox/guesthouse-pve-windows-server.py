@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 INSTALL_IMAGES = {"sources/install.wim", "sources/install.esd"}
 X64 = "9"  # WIM architecture code for AMD64.
 MAX_XML_SIZE = 64 << 20
+MISSING_7ZIP = 3
 IMAGE_INDEX = re.compile(r"[1-9][0-9]{0,8}")
 SERVER_MODES = {"server": "Desktop Experience", "server core": "Server Core"}
 SERVER_EDITION = re.compile(
@@ -186,7 +187,9 @@ def main():
             raise ValueError("ISO path must point to a readable regular file.")
         archive = shutil.which("7z") or shutil.which("7zz")
         if not archive:
-            raise ValueError("7-Zip is required (7z or 7zz on PATH).")
+            print("Error: 7-Zip (7z or 7zz) is required to inspect Windows Server ISOs. "
+                  "Install the 7zip package: apt install 7zip.", file=sys.stderr)
+            return MISSING_7ZIP
         member = install_image(archive, iso)
         metadata = image_metadata(archive, iso, member, iso.stat().st_size)
         index = args.windows_server_index[0] if args.windows_server_index else None

@@ -183,7 +183,14 @@ setup_collect() {
     setup_ask "$windows_title ISO (absolute path on this host)"; iso=$reply
     if [ "$edition" = server ]; then
         case $iso in /*) ;; *) die "give the ISO's absolute path on this host." ;; esac
-        server_media || die "cannot list this Server ISO."
+        [ -f "$(file "$iso")" ] || die "there is no ISO at $iso."
+        rc=0
+        server_media || rc=$?
+        if [ "$rc" = 3 ]; then
+            say "7-Zip is not installed yet; skipping ISO edition listing for now. Host setup installs 7zip, or install it now with: apt install 7zip."
+        elif [ "$rc" != 0 ]; then
+            die "cannot list this Server ISO."
+        fi
         setup_ask "Image index for Server 2025 Standard or Datacenter with Desktop Experience"
         server_index=$reply
         number_between "$server_index" 1 999999999 || die "select the numeric image index."
@@ -265,7 +272,7 @@ setup_windows() {
         die "finish the pending Windows Server plan first."
     fi
     state=$(file "$state_dir")
-    stage=new card='' storage='' lsm_before=''
+    stage=new card='' storage='' lsm_before='' server_media_deferred=''
     if [ -f "$state/plan" ]; then
         read_setup
         setup_identity
@@ -306,7 +313,18 @@ setup_windows() {
         [ "$ram" -le "$spare" ] || die "the host can only spare $spare GiB now."
         setup_media
         if [ "$edition" = server ]; then
-            server_media --windows-server-index "$server_index" || die "choose a supported Server 2025 image."
+            rc=0
+            server_media --windows-server-index "$server_index" || rc=$?
+            if [ "$rc" = 3 ]; then
+                if [ "$stage" = new ] || [ "$stage" = host ]; then
+                    server_media_deferred=1
+                    say "7-Zip is not installed yet; image index $server_index will be validated after host setup installs 7zip."
+                else
+                    die "7-Zip (7z or 7zz) is required to validate the Server 2025 image. Install the 7zip package (apt install 7zip)."
+                fi
+            elif [ "$rc" != 0 ]; then
+                die "choose a supported Server 2025 image."
+            fi
         fi
     fi
 
@@ -338,6 +356,15 @@ setup_windows() {
         fi
         sh "$HERE/guesthouse-pve.sh" "$@" 9>&- || return $?
         sh "$HERE/guesthouse-pve.sh" qemu 9>&- || return $?
+    fi
+    if [ -n "$server_media_deferred" ] && [ ! -e "$machine/machine.json" ]; then
+        rc=0
+        server_media --windows-server-index "$server_index" || rc=$?
+        if [ "$rc" = 3 ]; then
+            die "7-Zip (7z or 7zz) is required to validate the Server 2025 image. Install the 7zip package (apt install 7zip)."
+        elif [ "$rc" != 0 ]; then
+            die "choose a supported Server 2025 image."
+        fi
     fi
     current=$(cat "$(file /sys/kernel/security/lsm)") || die "cannot read the running security modules."
     case ,$current, in

@@ -607,8 +607,13 @@ sys.exit(0 if server.get("index") == int(sys.argv[2]) else 1)
         esac
         [ -n "$iso" ] && [ -f "$(file "$iso")" ] || die "making the machine takes --iso PATH to a Windows ISO."
         if [ -n "$server_index" ]; then
-            python3 -IB "$HERE/guesthouse-pve-windows-server.py" --iso "$(file "$iso")" --windows-server-index "$server_index" ||
+            rc=0
+            python3 -IB "$HERE/guesthouse-pve-windows-server.py" --iso "$(file "$iso")" --windows-server-index "$server_index" || rc=$?
+            if [ "$rc" = 3 ]; then
+                die "7-Zip (7z or 7zz) is required to validate the Server 2025 ISO. Install the 7zip package (apt install 7zip)."
+            elif [ "$rc" != 0 ]; then
                 die "the ISO does not have the requested Server 2025 Desktop Experience image."
+            fi
         fi
         if [ "$maker" != NVIDIA ] || [ "$default_card" = unset ]; then
             [ -n "$driver" ] && [ -f "$(file "$driver")" ] || die "making the machine takes --driver PATH to $maker's Windows installer."

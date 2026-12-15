@@ -99,13 +99,24 @@ def main():
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,14}", args.bridge):
         parser.error("invalid bridge name")
     if not (1 <= args.cores <= (os.cpu_count() or 1) and 1 <= args.ram <= 1024 and 8 <= args.disk <= 65536):
-        parser.error("check CPU count, memory (1–1024 GiB) and disk (8–65536 GiB)")
+        parser.error("check CPU count, memory (1-1024 GiB) and disk (8-65536 GiB)")
     if windows and (args.cores < 2 or args.ram < 4 or args.disk < 64):
         parser.error("the Server template requires 2 cores, 4 GiB RAM and 64 GiB disk or more")
     media = check_target(args)
     if windows:
         probe = Path(__file__).with_name("guesthouse-pve-windows-server.py")
-        subprocess.run([sys.executable, "-IB", probe, "--iso", media[0]], check=True)
+        result = subprocess.run([sys.executable, "-IB", probe, "--iso", media[0]],
+                                text=True, capture_output=True)
+        if result.returncode == 0:
+            if result.stdout:
+                print(result.stdout, end="")
+        elif result.returncode == 3:
+            print("Note: 7-Zip (7z or 7zz) is not installed; skipping Windows Server ISO inspection. "
+                  "Install the optional 7zip package (apt install 7zip) to inspect Server ISOs.")
+        else:
+            if result.stderr:
+                print(result.stderr, end="", file=sys.stderr)
+            raise ValueError("Windows Server ISO inspection failed.")
     command = plan(args)
     print("Manual OS installation. No GPU, automatic start or guest drivers.")
     if args.bridge == "none":
