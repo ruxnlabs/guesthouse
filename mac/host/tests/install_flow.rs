@@ -309,7 +309,8 @@ fn start_over_erases_the_machine_and_reinstalls_in_place() {
     let made = request(&agent, &install_line("Reinstallable", "debian", None));
     assert!(made.ok, "{:?}", made.error);
     let id = made.machine.unwrap();
-    wait_for(&agent, &id, "initial install to stop at driver", |i| i.failure.is_some());
+    // The failure is published before the worker exits. Start over requires both.
+    wait_for(&agent, &id, "initial install to stop at driver", |i| i.failure.is_some() && agent.is_idle());
     let folder = support.0.join("Machines").join(&id);
     fs::create_dir_all(folder.join("snapshots")).unwrap();
     fs::write(folder.join("snapshots/1.img"), "old snap").unwrap();

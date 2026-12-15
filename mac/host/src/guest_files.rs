@@ -333,11 +333,14 @@ mod tests {
             let mut finished: Vec<(String, Vec<u8>)> = Vec::new();
             for stream in listener.incoming().flatten() {
                 let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut line).unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
                 match req["op"].as_str().unwrap() {
                     "hello" => {
-                        writeln!(&stream, r#"{{"ok":true,"guest":"linux","version":2}}"#).unwrap();
+                        writeln!(reader.get_mut(), r#"{{"ok":true,"guest":"linux","version":2}}"#).unwrap();
+                        // Let the host set its read timeout and take the reply before we close.
+                        assert!(reader.fill_buf().unwrap().is_empty());
                         continue;
                     }
                     "drop_begin" => {
@@ -359,8 +362,8 @@ mod tests {
                     }
                     op => panic!("unexpected operation: {op}"),
                 }
-                let mut writer = stream;
-                writeln!(writer, r#"{{"ok":true}}"#).unwrap();
+                writeln!(reader.get_mut(), r#"{{"ok":true}}"#).unwrap();
+                assert!(reader.fill_buf().unwrap().is_empty());
                 if finished.len() == 2 {
                     break;
                 }
@@ -418,6 +421,8 @@ mod tests {
                 assert_eq!(req["sha256"], digest);
                 writeln!(stream, "{}", json!({"ok":true,"name":name})).unwrap();
             }
+            // Keep the shared port open until the host has taken the last reply.
+            assert!(reader.fill_buf().unwrap().is_empty());
         });
         let report = send_files(&sock, &paths).unwrap();
         assert_eq!(report.sent, ["data (2).bin", "empty"]);

@@ -4,7 +4,7 @@
 
 use guesthouse_helper_mac::keep;
 use guesthouse_helper_mac::link::{MESSAGE_BYTES, send};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
@@ -53,11 +53,20 @@ fn hand_over(off: bool) {
         std::thread::sleep(Duration::from_millis(1));
     }
     drop(connection);
-    let mut resumed = keep::resume(&path).unwrap_or_else(|why| {
-        let _ = keeper.kill();
-        let _ = keeper.wait();
-        panic!("handover: {why}");
-    });
+    // bind creates the path just before listen makes it possible to connect.
+    let mut resumed = loop {
+        match keep::resume(&path) {
+            Ok(resumed) => break resumed,
+            Err(why) if why.kind() == ErrorKind::ConnectionRefused && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(why) => {
+                let _ = keeper.kill();
+                let _ = keeper.wait();
+                panic!("handover: {why}");
+            }
+        }
+    };
     let mut word = [0; 4];
     resumed.qemu.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     resumed.qemu.read_exact(&mut word).unwrap();
