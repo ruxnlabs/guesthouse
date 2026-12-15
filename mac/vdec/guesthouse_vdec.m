@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef VDEC_TIMING
@@ -32,8 +33,8 @@ struct vdec_timing {
 #include "vdec_proto.h"
 
 #define MAX_SESSIONS 16
-#define MAX_PS_COUNT 4
-#define MAX_PS_BYTES 2048
+#define MAX_PS_COUNT VDEC_PS_COUNT
+#define MAX_PS_BYTES VDEC_PS_BYTES
 #define MAX_PAYLOAD VDEC_MAX_AU
 /* Frames a session holds back for display order: the most any H.264 or HEVC stream may need
  * (a DPB of 16). Held frames are packed NV12, 3.1 MB at 1920x1080, 12.4 MB at 3840x2160. */
@@ -41,8 +42,15 @@ struct vdec_timing {
 /* All sessions of a connection together hold at most this much (20 frames of 3840x2160). A
  * stream beyond it loses display order before the Mac loses memory. */
 #define MAX_HELD_BYTES ((size_t)256 << 20)
-/* Lines a connection may write to the log about what a guest sent. */
-#define MAX_GUEST_LINES 64
+/* Pixels the decoders of a connection may be made for together: two pictures of 8192x4320, eight
+ * of 3840x2160. A decoder keeps up to 17 pictures of its size, so without this sixteen sessions
+ * with the largest parameter sets would ask the Mac for more memory than it has. */
+#define MAX_PICTURE_AREA ((uint64_t)2 * 8192 * 4320)
+/* Lines the process may write to its log: this many at once, then one more every LOG_LINE_SECONDS.
+ * A guest makes every one of them, as often as it likes (it ends the connection with one bad
+ * header, and the decoder connects again), and the log is a file that nothing shortens. */
+#define MAX_LOG_LINES 64
+#define LOG_LINE_SECONDS 10
 
 struct vdec_ps {
 	uint8_t data[MAX_PS_BYTES];
@@ -56,7 +64,11 @@ struct vdec_held {
 	size_t bytes;
 	uint32_t w, h;
 	int64_t pts;  /* the guest's sample time, which may be negative */
-	uint64_t dur; /* as the guest gave it with the access unit, 0 if not */
+};
+
+struct h264_order {
+	uint32_t frame_bits, poc_bits, next_poc;
+	bool consecutive;
 };
 
 struct vdec_session {
@@ -74,24 +86,22 @@ struct vdec_session {
 	bool params_dirty;
 	CMFormatDescriptionRef fmt;
 	VTDecompressionSessionRef dec;
+	uint64_t area;   /* of the picture `dec` was made for, counted in g_area; 0 without one */
+	bool too_large;  /* the newest parameter sets were refused for their picture size */
 	int sock_fd;
 	int send_err;
-	/* Display order (the guest asked for it at OPEN): decoded frames wait in held[], sorted by
-	 * presentation time (decode order among equal times). The earliest leaves when more than
-	 * `reorder` wait, or at once when it starts where the last frame out ended (its time is the
-	 * last one's time plus duration, so nothing can come between). DRAIN empties held[], FLUSH
-	 * drops it. */
+	/* Presentation order, stable for equal times. Nominal durations can
+	 * overlap or repeat, so they cannot prove that a later B picture
+	 * won't precede the next queued picture. Use the SPS reorder depth. */
 	bool display_order;
 	bool lz4, prefer_raw;
 	uint64_t frame_count, nv12_bytes, payload_bytes;
 	uint32_t reorder;
+	struct h264_order order;
 	struct vdec_held held[MAX_HELD];
 	size_t nheld;
-	uint64_t cur_dur;      /* duration of the access unit being decoded */
 	int64_t last_out_pts;
-	uint64_t last_out_dur;
 	bool any_out;
-	bool trust_dur;        /* cleared once a frame came after its turn */
 	bool cur_idr;          /* the access unit being decoded is an IDR or BLA */
 	uint32_t logged_reorder; /* the depth last written to the log, UINT32_MAX before the first */
 	uint32_t late;
@@ -101,14 +111,33 @@ struct vdec_session {
 #endif
 };
 
-static volatile sig_atomic_t g_stop = 0;
 /* One connection at a time: both are reset when a client connects. */
 static size_t g_held_bytes;
-static unsigned g_guest_lines;
+static uint64_t g_area;
 
+/* The decoder waits in read() for the guest's next message, in write() for QEMU to take a frame,
+ * or inside VideoToolbox, and none of them returns for a signal: a flag set here was only seen
+ * once the guest sent something more. Nothing needs to be put in order before the end. */
 static void on_sig(int sig) {
 	(void)sig;
-	g_stop = 1;
+	_exit(0);
+}
+
+/* Whether one more line may go to the log (see MAX_LOG_LINES). */
+static bool log_line(void) {
+	static unsigned left = MAX_LOG_LINES;
+	static time_t since;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (left < MAX_LOG_LINES && now.tv_sec - since >= LOG_LINE_SECONDS) {
+		time_t more = (now.tv_sec - since) / LOG_LINE_SECONDS;
+		left = more > MAX_LOG_LINES - left ? MAX_LOG_LINES : left + (unsigned)more;
+		since += more * LOG_LINE_SECONDS;
+	}
+	if (left == 0) return false;
+	if (left == MAX_LOG_LINES) since = now.tv_sec;
+	left--;
+	return true;
 }
 
 static bool write_all(int fd, const void *buf, size_t len) {
@@ -189,7 +218,7 @@ static uint8_t *frame_pack(CVPixelBufferRef pb, size_t *w_out, size_t *h_out, si
 	return packed;
 }
 
-static void frame_write(struct vdec_session *s, int64_t pts, uint64_t dur, size_t w, size_t h,
+static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 			const uint8_t *nv12, size_t bytes) {
 	if (s->send_err) return;
 	uint32_t extra = ((uint32_t)w & 0xffffu) | (((uint32_t)w & 0xffffu) << 16);
@@ -220,7 +249,6 @@ static void frame_write(struct vdec_session *s, int64_t pts, uint64_t dur, size_
 	if (s->timing && slot < VDEC_TIMING_MAX) s->timing[slot].written = mach_absolute_time();
 #endif
 	s->last_out_pts = pts;
-	s->last_out_dur = dur;
 	s->any_out = true;
 }
 
@@ -231,21 +259,8 @@ static void held_emit(struct vdec_session *s, size_t keep) {
 		s->nheld--;
 		g_held_bytes -= f.bytes;
 		memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
-		frame_write(s, f.pts, f.dur, f.w, f.h, f.nv12, f.bytes);
+		frame_write(s, f.pts, f.w, f.h, f.nv12, f.bytes);
 		free(f.nv12);
-	}
-}
-
-/* Writes what may leave now: beyond the depth, and the earliest frames while each one starts
- * where the one before it ended (within an eighth of a duration, for times rounded to 100 ns). */
-static void held_release(struct vdec_session *s) {
-	held_emit(s, s->reorder);
-	while (s->nheld > 0 && s->trust_dur && s->any_out && s->last_out_dur > 0 && !s->send_err) {
-		/* unsigned, so that no time a guest sends can overflow */
-		uint64_t next = (uint64_t)s->last_out_pts + s->last_out_dur, at = (uint64_t)s->held[0].pts;
-		uint64_t off = (int64_t)(at - next) < 0 ? next - at : at - next;
-		if (off > s->last_out_dur / 8) break;
-		held_emit(s, s->nheld - 1);
 	}
 }
 
@@ -256,8 +271,6 @@ static void held_drop(struct vdec_session *s) {
 	}
 	s->nheld = 0;
 	s->any_out = false;
-	/* what comes next may start anywhere (a seek): durations count again */
-	s->trust_dur = true;
 	s->late = 0;
 }
 
@@ -265,24 +278,22 @@ static void held_drop(struct vdec_session *s) {
 static void held_insert(struct vdec_session *s, uint8_t *nv12, size_t bytes, size_t w, size_t h, int64_t pts) {
 	if (s->any_out && pts < s->last_out_pts && s->cur_idr) {
 		/* Time starts again at an IDR or BLA (a loop, a splice): everything before it has
-		 * left already, so nothing is late; the chain of durations starts anew. */
+		 * left already, so nothing is late. */
 		s->any_out = false;
 	} else if (s->any_out && pts < s->last_out_pts) {
 		/* The stream reorders deeper than its parameter sets said: this frame leaves late,
 		 * and the next ones wait one frame longer. */
-		if (s->late++ == 0 && g_guest_lines < MAX_GUEST_LINES) {
-			g_guest_lines++;
+		if (s->late++ == 0 && log_line()) {
 			fprintf(stderr, "guesthouse-vdec: session %u: a frame came after its turn\n", s->id);
 		}
 		if (s->reorder < MAX_HELD - 1) s->reorder++;
-		s->trust_dur = false;
 	}
 	if (s->nheld == MAX_HELD) held_emit(s, MAX_HELD - 1);
 	size_t i = s->nheld;
 	while (i > 0 && s->held[i - 1].pts > pts) i--;
 	memmove(&s->held[i + 1], &s->held[i], sizeof(s->held[0]) * (s->nheld - i));
 	s->held[i] = (struct vdec_held){ .nv12 = nv12, .bytes = bytes, .w = (uint32_t)w, .h = (uint32_t)h,
-					 .pts = pts, .dur = s->cur_dur };
+					 .pts = pts };
 	s->nheld++;
 	g_held_bytes += bytes;
 	/* Over the connection's budget: this session's earliest frames leave now. Either that
@@ -315,13 +326,12 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 		held_insert(s, packed, total, w, h, pts_val);
 		return;
 	}
-	frame_write(s, pts_val, 0, w, h, packed, total);
+	frame_write(s, pts_val, w, h, packed, total);
 	free(packed);
 }
 
 static void session_destroy(struct vdec_session *s) {
-	if (s->lz4 && s->frame_count && g_guest_lines < MAX_GUEST_LINES) {
-		g_guest_lines++;
+	if (s->lz4 && s->frame_count && log_line()) {
 		fprintf(stderr, "guesthouse-vdec: session %u: %llu frames, %llu NV12 bytes, %llu payload bytes\n",
 			s->id, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
 			(unsigned long long)s->payload_bytes);
@@ -352,6 +362,7 @@ static void session_destroy(struct vdec_session *s) {
 		CFRelease(s->fmt);
 		s->fmt = NULL;
 	}
+	g_area -= s->area;
 	held_drop(s);
 	memset(s, 0, sizeof(*s));
 }
@@ -451,18 +462,20 @@ static void h264_hrd_skip(struct rbsp *r) {
 /* H.264 (the NAL with its header): max_num_reorder_frames from the VUI when it is there; else 0 for
  * Baseline and the intra profiles, which have no B slices, and else what the standard infers, the
  * DPB size of the level (4 frames at 1920x1080 level 4.x, 5 at 3840x2160 level 5.1). -1: unreadable. */
-static int sps_reorder_h264(const uint8_t *nal, size_t len) {
+static int sps_reorder_h264(const uint8_t *nal, size_t len, struct h264_order *order) {
+	*order = (struct h264_order){0};
 	struct rbsp *r = malloc(sizeof(*r));
 	if (!r) return -1;
 	rbsp_init(r, nal, len);
 	rb_u(r, 8);
+	bool separate_planes = false;
 	uint32_t profile = rb_u(r, 8), constraints = rb_u(r, 8), level = rb_u(r, 8);
 	rb_ue(r);
 	if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 ||
 	    profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 138 ||
 	    profile == 139 || profile == 134 || profile == 135) {
 		uint32_t chroma_format = rb_ue(r);
-		if (chroma_format == 3) rb_u(r, 1);
+		if (chroma_format == 3) separate_planes = rb_u(r, 1);
 		rb_ue(r);
 		rb_ue(r);
 		rb_u(r, 1);
@@ -487,10 +500,10 @@ static int sps_reorder_h264(const uint8_t *nal, size_t len) {
 			}
 		}
 	}
-	rb_ue(r);
+	uint32_t frame_minus4 = rb_ue(r), poc_minus4 = 0;
 	uint32_t poc_type = rb_ue(r);
 	if (poc_type == 0) {
-		rb_ue(r);
+		poc_minus4 = rb_ue(r);
 	} else if (poc_type == 1) {
 		rb_u(r, 1);
 		rb_ue(r);
@@ -551,7 +564,12 @@ static int sps_reorder_h264(const uint8_t *nal, size_t len) {
 	if (profile == 66 || ((constraints & 0x10u) && (profile == 44 || profile == 86 || profile == 100 ||
 							 profile == 110 || profile == 122 || profile == 244)))
 		return 0;
-	if (bad && level == 0) return -1;
+	if (bad) return -1;
+	if (poc_type == 2) return 0; /* decoding order is output order */
+	if (poc_type == 0 && frame_mbs_only && !separate_planes && frame_minus4 <= 12 && poc_minus4 <= 12) {
+		order->frame_bits = frame_minus4 + 4;
+		order->poc_bits = poc_minus4 + 4;
+	}
 	static const struct { uint32_t level, mbs; } dpb[] = {
 		{ 9, 396 }, { 10, 396 }, { 11, 900 }, { 12, 2376 }, { 13, 2376 }, { 20, 2376 }, { 21, 4752 },
 		{ 22, 8100 }, { 30, 8100 }, { 31, 18000 }, { 32, 20480 }, { 40, 32768 }, { 41, 32768 },
@@ -659,11 +677,10 @@ static int ps_id(uint32_t codec, uint8_t type, const uint8_t *nal, size_t len) {
 static void session_reorder(struct vdec_session *s) {
 	if (!s->nsps) return;
 	const struct vdec_ps *sps = &s->sps[s->nsps - 1];
-	int n = s->codec == VDEC_CODEC_H264 ? sps_reorder_h264(sps->data, sps->len)
+	int n = s->codec == VDEC_CODEC_H264 ? sps_reorder_h264(sps->data, sps->len, &s->order)
 					    : sps_reorder_hevc(sps->data, sps->len);
 	uint32_t want = n < 0 ? MAX_HELD - 1 : (uint32_t)n;
-	if (want != s->logged_reorder && g_guest_lines < MAX_GUEST_LINES) {
-		g_guest_lines++;
+	if (want != s->logged_reorder && log_line()) {
 		s->logged_reorder = want;
 		fprintf(stderr, "guesthouse-vdec: session %u: %s, frames wait for %u later one(s)%s\n", s->id,
 			s->codec == VDEC_CODEC_H264 ? "H.264" : "HEVC", want, n < 0 ? " (SPS not read)" : "");
@@ -673,6 +690,7 @@ static void session_reorder(struct vdec_session *s) {
 
 static bool ensure_decoder(struct vdec_session *s) {
 	if (s->dec && !s->params_dirty) return true;
+	s->too_large = false;
 	if (!s->nsps || !s->npps) return false;
 	if (s->codec == VDEC_CODEC_HEVC && !s->nvps) return false;
 
@@ -695,6 +713,17 @@ static bool ensure_decoder(struct vdec_session *s) {
 		st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, cnt, ptrs, sizes, 4, NULL, &fmt);
 	}
 	if (st != noErr || !fmt) return false;
+	/* The picture size is the guest's word (its parameter sets). A decoder is made only for one
+	 * that a frame may have (frame_pack takes no larger one), and only while all decoders of the
+	 * connection stay within MAX_PICTURE_AREA; the decoder there was stays as it is. */
+	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
+	uint64_t area = dim.width > 0 && dim.height > 0 ? (uint64_t)dim.width * (uint64_t)dim.height : 0;
+	s->too_large = !area || (uint32_t)dim.width > VDEC_MAX_SIDE || (uint32_t)dim.height > VDEC_MAX_SIDE ||
+		       g_area - s->area + area > MAX_PICTURE_AREA;
+	if (s->too_large) {
+		CFRelease(fmt);
+		return false;
+	}
 	if (s->display_order) session_reorder(s);
 
 	if (s->dec) {
@@ -702,6 +731,8 @@ static bool ensure_decoder(struct vdec_session *s) {
 			if (s->fmt) CFRelease(s->fmt);
 			s->fmt = fmt;
 			s->params_dirty = false;
+			g_area += area - s->area;
+			s->area = area;
 			return true;
 		}
 		VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
@@ -709,6 +740,8 @@ static bool ensure_decoder(struct vdec_session *s) {
 		CFRelease(s->dec);
 		s->dec = NULL;
 	}
+	g_area -= s->area;
+	s->area = 0;
 	if (s->fmt) CFRelease(s->fmt);
 	s->fmt = fmt;
 
@@ -725,16 +758,18 @@ static bool ensure_decoder(struct vdec_session *s) {
 					  (__bridge CFDictionaryRef)attrs,
 					  &cb, &s->dec);
 	s->params_dirty = false;
-	if (st == noErr && s->dec && s->display_order && g_guest_lines < MAX_GUEST_LINES) {
+	if (st == noErr && s->dec && s->display_order && log_line()) {
 		CFTypeRef hardware = NULL;
 		VTSessionCopyProperty(s->dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
 				      kCFAllocatorDefault, &hardware);
-		g_guest_lines++;
 		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s\n", s->id,
 			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown");
 		if (hardware) CFRelease(hardware);
 	}
-	return st == noErr && s->dec != NULL;
+	if (st != noErr || !s->dec) return false;
+	s->area = area;
+	g_area += area;
+	return true;
 }
 
 static size_t find_start_code(const uint8_t *buf, size_t len, size_t off, size_t *sc_len) {
@@ -748,6 +783,31 @@ static size_t find_start_code(const uint8_t *buf, size_t len, size_t off, size_t
 	return len;
 }
 
+/* With no declared depth, a progressive stream can still prove that there
+ * is no gap for a B picture. Follow consecutive picture order counts from
+ * IDR, never sample durations or the number of reference frames. A gap
+ * (including encoders counting by twos) restores the full DPB until IDR. */
+static bool h264_consecutive(struct vdec_session *s, const uint8_t *slice, size_t len, bool idr) {
+	struct h264_order *o = &s->order;
+	if (!o->poc_bits || s->nsps != 1 || s->npps != 1 || !slice || (!idr && !o->consecutive))
+		return false;
+	struct rbsp r;
+	rbsp_init(&r, s->pps->data + 1, s->pps->len - 1);
+	uint32_t pps = rb_ue(&r), sps = rb_ue(&r);
+	rb_u(&r, 1);
+	if (rb_u(&r, 1) || r.bad || sps != (uint32_t)s->sps->id) return false; /* bottom field offset */
+	rbsp_init(&r, slice + 1, len > 33 ? 32 : len - 1);
+	if (rb_ue(&r) != 0) return false;
+	uint32_t type = rb_ue(&r);
+	if (type > 9 || type % 5 != (idr ? 2u : 0u) || rb_ue(&r) != pps) return false;
+	rb_u(&r, o->frame_bits);
+	if (idr) rb_ue(&r);
+	uint32_t poc = rb_u(&r, o->poc_bits);
+	if (r.bad || poc != (idr ? 0 : o->next_poc)) return false;
+	o->next_poc = (poc + 1) & ((1u << o->poc_bits) - 1);
+	return true;
+}
+
 static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts, bool decode_vcl) {
 	/* A unit behind a 3-byte start code grows by one byte (its 4-byte length), and every unit
 	 * takes at least 4 bytes of the input, so the AVCC copy is at most len + len / 4. */
@@ -755,7 +815,9 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 	if (decode_vcl && !avcc) return false;
 	size_t avcc_len = 0;
 	size_t pos = 0, sc_len = 0;
-	bool idr = false;
+	bool idr = false, no_leading = false;
+	const uint8_t *slice = NULL;
+	size_t slice_len = 0;
 
 	pos = find_start_code(buf, len, 0, &sc_len);
 	while (pos < len) {
@@ -768,17 +830,24 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 			bool is_ps = false;
 			if (s->codec == VDEC_CODEC_H264) {
 				uint8_t t = nal[0] & 0x1f;
+				if (!slice && (t == 1 || t == 5)) {
+					slice = nal;
+					slice_len = nal_len;
+				}
 				if (t == 7) { s->params_dirty |= ps_store(s->sps, &s->nsps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
 				else if (t == 8) { s->params_dirty |= ps_store(s->pps, &s->npps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
 				else if (t == 9) is_ps = true;
-				else if (t == 5) idr = true;
+				else if (t == 5) idr = no_leading = true;
 			} else {
 				uint8_t t = (nal[0] >> 1) & 0x3f;
 				if (t == 32) { s->params_dirty |= ps_store(s->vps, &s->nvps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
 				else if (t == 33) { s->params_dirty |= ps_store(s->sps, &s->nsps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
 				else if (t == 34) { s->params_dirty |= ps_store(s->pps, &s->npps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
 				else if (t == 35) is_ps = true;
-				else if (t >= 16 && t <= 20) idr = true; /* BLA, IDR */
+				else if (t >= 16 && t <= 20) {
+					idr = true;
+					no_leading = t == 18 || t == 20; /* BLA_N_LP, IDR_N_LP */
+				}
 			}
 			if (!is_ps && decode_vcl && avcc) {
 				uint32_t be_len = CFSwapInt32HostToBig((uint32_t)nal_len);
@@ -793,13 +862,20 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 
 	bool ok = true;
 	if (decode_vcl && avcc_len > 0) {
+		/* In continuous playback an IDR without leading pictures can
+		 * stay behind the queued frames. Emptying the queue here would
+		 * stall one DECODE on several full serial transfers every GOP. */
+		bool continuous = no_leading && !s->params_dirty && s->nheld &&
+				  s->held[s->nheld - 1].pts <= (int64_t)pts;
 		if (!ensure_decoder(s)) {
 			free(avcc);
 			return false;
 		}
 		/* Every frame decoded before an IDR or BLA is shown before it. */
-		if (s->display_order && idr) held_emit(s, 0);
+		if (s->display_order && idr && !continuous) held_emit(s, 0);
 		s->cur_idr = idr;
+		s->order.consecutive = s->display_order && !s->nheld && s->codec == VDEC_CODEC_H264 &&
+				       h264_consecutive(s, slice, slice_len, idr);
 		CMBlockBufferRef bb = NULL;
 		OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, avcc, avcc_len,
 								 kCFAllocatorNull, NULL, 0, avcc_len, 0, &bb);
@@ -816,8 +892,9 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 				if (!s->timing) s->timing = calloc(VDEC_TIMING_MAX, sizeof(*s->timing));
 				if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming].submit = mach_absolute_time();
 #endif
+				/* With neither asynchronous nor temporal processing enabled,
+				 * VideoToolbox completes the callback before returning. */
 				st = VTDecompressionSessionDecodeFrame(s->dec, sb, 0, NULL, NULL);
-				VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
 #ifdef VDEC_TIMING
 				if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming++].waited = mach_absolute_time();
 #endif
@@ -829,7 +906,13 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 			if (bb) CFRelease(bb);
 			ok = false;
 		}
-		if (s->display_order) held_release(s);
+		/* H.264 IDRs and HEVC random access pictures without leading
+		 * pictures are first in display order. Don't wait for the DPB
+		 * to fill before a player can paint a seek preview. */
+		if (s->display_order) {
+			bool immediate = (no_leading && !continuous) || (s->order.consecutive && !s->late);
+			held_emit(s, immediate ? 0 : s->reorder);
+		}
 	}
 	free(avcc);
 	return ok;
@@ -840,9 +923,9 @@ static void handle_client(int fd) {
 	memset(sessions, 0, sizeof(sessions));
 	uint32_t next_sid = 1;
 	g_held_bytes = 0;
-	g_guest_lines = 0;
+	g_area = 0;
 
-	while (!g_stop) {
+	for (;;) {
 		struct vdec_msg_hdr hdr;
 		if (!read_all(fd, &hdr, sizeof(hdr))) break;
 		if (hdr.magic != VDEC_MAGIC || hdr.payload_len > MAX_PAYLOAD) break;
@@ -858,6 +941,16 @@ static void handle_client(int fd) {
 		uint64_t pts = ((uint64_t)hdr.pts_hi << 32) | hdr.pts_lo;
 
 		if (hdr.cmd == VDEC_CMD_OPEN) {
+			if (hdr.payload_len > VDEC_MAX_HEADER) {
+				send_hdr(fd, VDEC_RSP_ERR, 0, 0, 0, 0, 0, VDEC_ERR_TOO_LARGE);
+				free(payload);
+				continue;
+			}
+			/* The guest's port has one owner at a time, and one that went away without CLOSE
+			 * (a program that was ended) left its sessions here: the next owner says so. */
+			bool reset = (hdr.session_id & VDEC_OPEN_RESET) != 0;
+			for (int i = 0; reset && i < MAX_SESSIONS; i++)
+				if (sessions[i].active) session_destroy(&sessions[i]);
 			struct vdec_session *slot = NULL;
 			for (int i = 0; i < MAX_SESSIONS; i++) {
 				if (!sessions[i].active) { slot = &sessions[i]; break; }
@@ -877,14 +970,14 @@ static void handle_client(int fd) {
 			/* An older guest sends 0 here and keeps frames in decode order, one DECODE's own. */
 			slot->lz4 = (hdr.session_id & VDEC_OPEN_LZ4) != 0;
 			slot->display_order = (hdr.session_id & VDEC_OPEN_DISPLAY_ORDER) != 0;
-			slot->trust_dur = true;
 			slot->logged_reorder = UINT32_MAX;
 			if (payload && hdr.payload_len > 0) {
 				parse_and_decode(slot, payload, hdr.payload_len, 0, false);
 				ensure_decoder(slot);
 			}
-			send_hdr(fd, VDEC_RSP_OK, slot->id, 0, 0, slot->width, slot->height,
-				 (slot->display_order ? VDEC_FEAT_DISPLAY_ORDER : 0) | (slot->lz4 ? VDEC_FEAT_LZ4 : 0));
+			send_hdr(fd, VDEC_RSP_OK, slot->id, 0, reset ? pts : 0, slot->width, slot->height,
+				 (slot->display_order ? VDEC_FEAT_DISPLAY_ORDER : 0) | (slot->lz4 ? VDEC_FEAT_LZ4 : 0) |
+					 (reset ? VDEC_FEAT_RESET : 0));
 		} else {
 			struct vdec_session *s = NULL;
 			for (int i = 0; i < MAX_SESSIONS; i++) {
@@ -895,12 +988,11 @@ static void handle_client(int fd) {
 			} else if (hdr.cmd == VDEC_CMD_DECODE) {
 				s->send_err = 0;
 				s->prefer_raw = (hdr.w & VDEC_DECODE_RAW) != 0;
-				s->cur_dur = s->display_order ? hdr.extra : 0;
 				bool ok = payload && hdr.payload_len > 0
 					  ? parse_and_decode(s, payload, hdr.payload_len, pts, true)
 					  : true;
 				if (!ok || s->send_err)
-					send_hdr(fd, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 3);
+					send_hdr(fd, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, !ok && s->too_large ? VDEC_ERR_TOO_LARGE : 3);
 				else
 					send_hdr(fd, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
 			} else if (hdr.cmd == VDEC_CMD_DRAIN && s->display_order) {
@@ -908,8 +1000,8 @@ static void handle_client(int fd) {
 				if (s->dec) VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
 				held_emit(s, 0);
 				s->any_out = false; /* what comes next may start anywhere (a seek) */
-				s->trust_dur = true;
 				s->late = 0;
+				s->order.consecutive = false;
 				if (s->send_err)
 					send_hdr(fd, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 3);
 				else
@@ -918,6 +1010,7 @@ static void handle_client(int fd) {
 				/* A seek: frames still held are dropped, as an MFT drops its output. */
 				if (s->dec) VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
 				held_drop(s);
+				s->order.consecutive = false;
 				send_hdr(fd, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
 			} else if (hdr.cmd == VDEC_CMD_CLOSE) {
 				session_destroy(s);
@@ -949,7 +1042,7 @@ int main(int argc, char **argv) {
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 
-	while (!g_stop) {
+	for (;;) {
 		int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 		if (fd < 0) { usleep(100000); continue; }
 		struct sockaddr_un addr;
@@ -967,13 +1060,13 @@ int main(int argc, char **argv) {
 					break;
 				}
 			}
-			fprintf(stderr, "guesthouse-vdec: connected to %s (send buffer %d KiB)\n", sock_path,
-				sndbuf >> 10);
+			if (log_line())
+				fprintf(stderr, "guesthouse-vdec: connected to %s (send buffer %d KiB)\n", sock_path,
+					sndbuf >> 10);
 			handle_client(fd);
-			fprintf(stderr, "guesthouse-vdec: disconnected from %s\n", sock_path);
+			if (log_line()) fprintf(stderr, "guesthouse-vdec: disconnected from %s\n", sock_path);
 		}
 		close(fd);
-		if (!g_stop) usleep(100000);
+		usleep(100000);
 	}
-	return 0;
 }
