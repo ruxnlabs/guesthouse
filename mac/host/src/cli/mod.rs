@@ -294,7 +294,7 @@ fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) ->
             let Some(program) = find_share_program() else { return Ok(()) };
             let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return Ok(()) };
             // A standalone QEMU command has no agent to run a socket server.
-            launch::ShareWay::WebDav { program, key, socket: false }
+            launch::ShareWay::WebDav { program, key, socket: false, folders: vec![] }
         }
         _ => return Ok(()),
     };
@@ -305,6 +305,7 @@ fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) ->
             folder.into()
         },
         read_only: machine.shared_folder_read_only,
+        quarantine: machine.share_quarantine,
         way,
     });
     Ok(())

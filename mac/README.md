@@ -107,6 +107,30 @@ The core's tests run without a guest:
 cargo test -p guesthouse-host-mac
 ```
 
+## Sharing folders with Windows
+
+With the machine shut down, go to **Sharing**. Choose a folder or turn on
+**Mac Folders** to put Desktop, Documents and Downloads on one drive.
+Each starts read-only. Choose Off to keep a folder private or Read & Write
+to allow changes and deletion. Windows libraries stay where they are.
+Shut down Windows to change or remove these permissions.
+
+The agent opens the selected folders when the machine starts. If macOS asks,
+allow access for each folder you want to share. To change a denial, use
+**System Settings → Privacy & Security → Files and Folders** or deselect
+that folder in Guesthouse.
+
+The drive needs NAT networking and Windows WebClient. With GuesthouseStart
+installed, the mapping task tries **Preferred Drive** first, then a free
+letter. The app shows the letter reported by Windows. Older installations
+can still use the displayed WebDAV address. Mac Folders also requires the
+bundled QEMU and share server with Unix socket support.
+
+On both Windows and Linux, **Quarantine Guest Files** marks files the guest
+writes. macOS may ask before opening programs or scripts from that drive,
+including local builds. The option starts off. Use matching QEMU and helper
+builds, and a Mac volume that supports extended attributes.
+
 ## Experimental VirtIO-FS for Linux
 
 Use a trusted Linux guest and a dedicated folder owned by your Mac account. The
@@ -165,17 +189,18 @@ the effective settings with `guesthouse-vm show NAME`.
 
 ### Git and editors
 
-Ordinary shares expose files to all guest users. New Mac files are private
-(0600) and directories use 0700. Project Files presents the Mac owner's
-permissions to the first Linux user (UID and GID 1000). It does not change
+Ordinary VirtIO-FS shares expose files to all guest users. New Mac files are private
+(0600) and directories use 0700. For existing files, Project Files presents the Mac owner's
+permissions to the first Linux user (UID and GID 1000) until Linux chooses a mode. It does not change
 ownership on the Mac or isolate the files from guest administrators. Use
 `id -u` in Linux to check which account owns the project in the guest.
 
 With both Project Files and writes enabled, Git can create read-only objects
 and track the executable bit. Editors can save via hidden files and atomic
-rename. Linux can set access and modification times and change owner permissions
-below the share root. Creating entries and changing permissions only keeps
-owner bits, so `chmod 755` produces 0700 on the Mac. Files must remain readable
+rename. Linux can set access and modification times below the share root.
+The guest's owner bits live in the `com.ruxn.guesthouse.project-mode` extended
+attribute. For example, `chmod 755` shows 0700 in Linux and leaves Mac permissions
+alone. Files must remain readable
 by the owner and directories must remain readable and searchable. Special
 bits, changing ownership, links, extended attributes and shared writable
 memory mappings are unsupported.

@@ -192,6 +192,12 @@ struct Settings {
     /// Host folder shared with this machine, or absent for none.
     #[serde(default)]
     shared_folder: Option<String>,
+    #[serde(default)]
+    share_drive: Option<String>,
+    #[serde(default)]
+    mac_folders: crate::share::folders::Folders,
+    #[serde(default)]
+    share_quarantine: bool,
     /// Whether the guest can only read the shared folder.
     #[serde(default)]
     shared_folder_read_only: Option<bool>,
@@ -309,6 +315,9 @@ pub struct Machine {
     pub(crate) virtiofs_folder: Option<VirtioFsFolder>,
     /// WebDAV URL inside Windows (`http://10.0.2.4/<key>/`) when sharing is set up.
     pub share_address: Option<String>,
+    pub share_drive: Option<char>,
+    pub mac_folders: crate::share::folders::Folders,
+    pub share_quarantine: bool,
     /// Whether each start runs on disposable clones so disk/NVRAM changes are discarded on stop.
     pub throwaway: bool,
     /// Whether this throwaway copy deletes itself once a run finishes and stops.
@@ -423,7 +432,9 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         // A leftover VirtIO-FS grant cannot authorize a different transport.
         settings.shared_folder_virtiofs_write.is_some() || settings.shared_folder_read_only.unwrap_or(false)
     };
-    let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
+    let share_address = if (shared_folder.is_some() || settings.mac_folders.enabled)
+        && settings.kind == crate::launch::WINDOWS
+    {
         crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
     } else {
         None
@@ -473,6 +484,12 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         shared_folder_project_files,
         virtiofs_folder,
         share_address,
+        mac_folders: settings.mac_folders,
+        share_quarantine: settings.share_quarantine,
+        share_drive: settings
+            .share_drive
+            .and_then(|s| s.parse::<char>().ok())
+            .filter(char::is_ascii_uppercase),
         throwaway: settings.throwaway,
         delete_when_stopped,
         auto_snapshot: settings.auto_snapshot,
@@ -656,11 +673,18 @@ pub fn set_shared_folder(
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     let virtiofs = settings["shared_folder_virtiofs"] == true;
+    if settings["mac_folders"]["enabled"] == true && clean.is_some() {
+        return Err("Turn off Mac Folders before choosing a shared folder.".into());
+    }
     if virtiofs {
         crate::snapshots::refuse_unless_stopped(machines, &machine)?;
     }
+    let replaced = settings["shared_folder"].as_str() != clean;
     settings["shared_folder"] = clean.into();
     if let Some(fields) = settings.as_object_mut() {
+        if replaced {
+            fields.remove("share_quarantine");
+        }
         if clean.is_none() {
             fields.remove("shared_folder_virtiofs");
         }

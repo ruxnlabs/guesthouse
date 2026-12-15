@@ -333,6 +333,42 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
         card = card.child(setting_row("Drag Files", "Both ways, as copies", toggle, cx.p));
     }
     let edit = sharing.can_edit;
+    #[cfg(target_os = "macos")]
+    let mac_on = sharing.mac_folders.as_ref().is_some_and(|f| f.enabled);
+    #[cfg(not(target_os = "macos"))]
+    let mac_on = false;
+    #[cfg(target_os = "macos")]
+    if let Some(mac) = &sharing.mac_folders {
+        let can_change = edit && !sharing.has_folder;
+        let toggle = switch("mac-folders", mac.enabled, can_change, act(NetworkAction::ToggleMacFolders), cx);
+        let detail = if sharing.has_folder {
+            "Clear the shared folder first to use this drive for Mac folders."
+        } else if mac.enabled {
+            "Windows sees these folders on one drive. Its own libraries stay in place."
+        } else {
+            "Preview what Windows will see on one drive when you turn this on."
+        };
+        card = card.child(setting_row("Mac Folders", detail, toggle, cx.p));
+        if !sharing.has_folder {
+            for (index, (name, choices)) in mac.folders.iter().enumerate() {
+                let mode = cx.choices(
+                    &format!("mac-folder-{index}"),
+                    &choices.names,
+                    choices.chosen,
+                    can_change,
+                    |n| act(NetworkAction::MacFolderMode(index, n)),
+                );
+                card = card.child(setting_row(name, &format!("~/{name}"), mode.into_any_element(), cx.p));
+            }
+            card = card.child(note("Read & Write lets Windows change and delete files. macOS may ask for access to each selected folder at startup.",cx));
+            if !edit {
+                card = card.child(note(
+                    "Shut down Windows to change or remove access. Changes require a restart.",
+                    cx,
+                ));
+            }
+        }
+    }
     let buttons = div()
         .flex()
         .gap(px(6.0))
@@ -354,8 +390,42 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
                 cx,
             )
         }));
-    card = card.child(setting_row("Shared Folder", &sharing.folder, buttons.into_any_element(), cx.p));
-    card = card.child(note(&format!("The guest sees it {}.", sharing.folder_place), cx));
+    if !mac_on {
+        card = card.child(setting_row("Shared Folder", &sharing.folder, buttons.into_any_element(), cx.p));
+    }
+    if sharing.has_folder || mac_on {
+        card = card.child(note(&format!("The guest sees it {}.", sharing.folder_place), cx));
+    }
+    #[cfg(target_os = "macos")]
+    if sharing.has_folder || mac_on {
+        let toggle = switch(
+            "mac-share-quarantine",
+            sharing.quarantine,
+            edit,
+            act(NetworkAction::ToggleShareQuarantine),
+            cx,
+        );
+        card = card.child(setting_row(
+            "Quarantine Guest Files",
+            "Mark files the guest writes. macOS may ask before opening programs or scripts, including your own builds.",
+            toggle,
+            cx.p,
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(drive) = &sharing.drive {
+        let control = if edit {
+            entry("drive", NetworkField::Drive, drive, edit, cx)
+        } else {
+            note(if drive.saved.is_empty() { "Automatic" } else { &drive.saved }, cx).into_any_element()
+        };
+        card = card.child(setting_row(
+            "Preferred Drive",
+            "A–Z or blank for automatic. Windows uses a free letter if the preferred one is taken.",
+            control,
+            cx.p,
+        ));
+    }
     if sharing.has_folder {
         let virtiofs = sharing.virtiofs.as_ref().filter(|v| v.on);
         let toggle =
@@ -370,8 +440,10 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
             "Turn off to let all guest users change and delete files in this folder."
         } else if virtiofs.is_some() {
             "All guest users can change and delete files in this folder."
+        } else if sharing.read_only {
+            "The guest can read the files in this folder."
         } else {
-            "The guest can open the folder's files and not change them"
+            "The guest can change and delete files in this folder."
         };
         card = card.child(setting_row("Read Only", line, toggle, cx.p));
     }
@@ -402,7 +474,7 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
             let toggle =
                 switch("network-project-files", on, edit, act(NetworkAction::ToggleProjectFiles), cx);
             let line = if edit {
-                "The guest sees UID 1000 as owner. With write access it can change owner permissions and timestamps."
+                "Linux sees UID 1000 as owner. It can change guest permissions and file times. Mac permissions stay the same."
             } else {
                 "Shut down the machine to change Project Files."
             };

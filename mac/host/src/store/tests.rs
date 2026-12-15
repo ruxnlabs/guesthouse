@@ -534,9 +534,14 @@ fn shared_folder_round_trips_and_creates_key_for_windows() {
     assert_eq!(updated.shared_folder.as_deref(), Some(shared.to_string_lossy().as_ref()));
     assert!(updated.shared_folder_read_only);
     assert!(updated.share_address.as_deref().is_some_and(|a| a.starts_with("http://10.0.2.4/")));
+    assert!(!updated.share_quarantine);
+    crate::share::set_quarantine(&machines, "win", true).unwrap();
+    set_share_read_only(&machines, &updated, false).unwrap();
+    assert!(find(&machines, "win").unwrap().share_quarantine);
 
     set_shared_folder(&machines, "win", None, false).unwrap();
     let cleared = find(&machines, "win").unwrap();
+    assert!(!cleared.share_quarantine);
     assert_eq!(cleared.shared_folder, None);
     assert!(!cleared.shared_folder_read_only);
     assert_eq!(cleared.share_address, None);

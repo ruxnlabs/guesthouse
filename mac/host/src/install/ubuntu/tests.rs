@@ -342,7 +342,7 @@ fn the_firmware_selects_the_share_and_virtiofs_never_falls_back_to_9p() {
     fs::write(&fwcfg, "guesthouse-fs-unknown\0").unwrap();
     assert_eq!(run("", "0"), (0, String::new()));
     fs::write(&fwcfg, "guesthouse-share\0").unwrap();
-    let options = "trans=virtio,version=9p2000.L,msize=1048576,cache=loose";
+    let options = "trans=virtio,version=9p2000.L,msize=1048576,cache=loose,nosuid,nodev";
     assert_eq!(run("", "0"), (0, format!("-t 9p -o {options} guesthouse-share ./mnt/Guesthouse\n")));
 }
 

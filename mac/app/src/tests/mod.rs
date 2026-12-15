@@ -701,6 +701,9 @@ fn virtiofs_project_files_and_writes_toggle_independently_while_stopped_and_rese
     .unwrap();
     let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
     let enabled = |app: &App| virtiofs_toggle_enabled(app, app.current().unwrap());
+    assert!(!app.current().unwrap().machine.share_quarantine);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleShareQuarantine)));
+    assert!(app.current().unwrap().machine.share_quarantine);
     use std::os::unix::fs::PermissionsExt;
     let qemu = support.path().join("qemu-system-aarch64");
     let helper = support.path().join("guesthouse-fsd");
@@ -741,6 +744,7 @@ fn virtiofs_project_files_and_writes_toggle_independently_while_stopped_and_rese
         vec![other.path().to_owned()],
     );
     assert_eq!(app.current().unwrap().machine.shared_folder.as_deref(), other.path().to_str());
+    assert!(!app.current().unwrap().machine.share_quarantine);
     assert_eq!(project(&app), Some((false, true)));
     assert!(app.current().unwrap().machine.shared_folder_read_only);
     assert!(app.current().unwrap().machine.shared_folder_virtiofs);
@@ -850,4 +854,71 @@ fn app_windows_drop_a_launch_when_the_machine_cannot_start() {
     app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::OpenApp("notepad.exe".into()))));
     let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
     assert!(page.programs.iter().any(|p| p.id == "notepad.exe" && !p.opening));
+}
+
+#[test]
+fn windows_share_keeps_the_preference_separate_from_the_report() {
+    let support = tempfile::tempdir().unwrap();
+    let share = tempfile::tempdir().unwrap();
+    write_test_machine(support.path(), "win", "Windows", "windows");
+    let machines = support.path().join("Machines");
+    guesthouse_core::store::set_shared_folder(&machines, "win", share.path().to_str(), true).unwrap();
+    let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
+    let sharing = |app: &App| {
+        let mut area = guesthouse_ui::areas::network::NetworkArea::default();
+        crate::view_model::network::fill(app, app.current().unwrap(), &mut area);
+        area.sharing.unwrap()
+    };
+    for (typed, expected) in [("s", "S"), ("A:", "S"), ("", ""), ("D", "D")] {
+        crate::actions::network::set_field(&mut app, NetworkField::Drive, typed.into());
+        app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::Apply(NetworkField::Drive))));
+        assert_eq!(sharing(&app).drive.unwrap().saved, expected);
+    }
+    app.machines[0].state = "running".into();
+    assert!(!sharing(&app).folder_place.contains("D:"));
+    let run = guesthouse_core::store::run_folder(&machines, "win");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("share.drive"), "1:Q").unwrap();
+    assert_eq!(sharing(&app).folder_place, "on Q:");
+    assert_eq!(sharing(&app).drive.unwrap().saved, "D");
+}
+
+#[test]
+fn windows_share_previews_each_mac_folder_and_changes_access_only_while_stopped() {
+    use NetworkAction::{MacFolderMode, ToggleMacFolders};
+    let support = tempfile::tempdir().unwrap();
+    write_test_machine(support.path(), "win", "Windows", "windows");
+    let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
+    let show = |app: &App| {
+        let mut area = guesthouse_ui::areas::network::NetworkArea::default();
+        crate::view_model::network::fill(app, app.current().unwrap(), &mut area);
+        area.sharing.unwrap()
+    };
+    let act = |app: &mut App, action| {
+        app.handle_message(AppMsg::Ui(UiAction::Network(action)));
+    };
+    let preview = show(&app).mac_folders.unwrap();
+    assert!(!preview.enabled);
+    assert_eq!(preview.folders.len(), 3);
+    assert!(preview.folders.iter().all(|(_, c)| c.chosen == 1));
+    act(&mut app, MacFolderMode(0, 0));
+    act(&mut app, MacFolderMode(2, 2));
+    act(&mut app, ToggleMacFolders);
+    let enabled = show(&app);
+    let mac = enabled.mac_folders.unwrap();
+    assert!(mac.enabled && enabled.drive.is_some());
+    assert!(!enabled.quarantine);
+    act(&mut app, NetworkAction::ToggleShareQuarantine);
+    assert!(show(&app).quarantine);
+    assert_eq!(mac.folders.iter().map(|(_, c)| c.chosen).collect::<Vec<_>>(), [0, 1, 2]);
+    app.machines[0].state = "running".into();
+    act(&mut app, ToggleMacFolders);
+    assert!(!show(&app).can_edit);
+    act(&mut app, NetworkAction::ToggleShareQuarantine);
+    assert!(show(&app).quarantine);
+    assert!(show(&app).mac_folders.unwrap().enabled);
+    app.machines[0].state = "stopped".into();
+    act(&mut app, ToggleMacFolders);
+    assert!(show(&app).drive.is_none());
+    assert!(app.current().unwrap().machine.share_address.is_none());
 }

@@ -18,6 +18,9 @@ pub const EXTENSION: &str = "guesthouse";
 const DROP_KEYS: &[&str] = &[
     "disk_folder",
     "shared_folder",
+    "mac_folders",
+    "share_drive",
+    "share_quarantine",
     "shared_folder_read_only",
     "shared_folder_virtiofs",
     "shared_folder_virtiofs_write",
@@ -431,6 +434,9 @@ mod tests {
                 "firmware_code": CODE_FILE,
                 "firmware_vars": VARS_FILE,
                 "shared_folder": machines.join("Shared"),
+                "mac_folders": {"enabled": true},
+                "share_drive": "G",
+                "share_quarantine": true,
                 "shared_folder_virtiofs_write": {"path": machines.join("Shared"), "device": 1, "inode": 2},
                 "shared_folder_virtiofs_project": {"path": machines.join("Shared"), "device": 1, "inode": 2},
                 "allow_remote_view": true,
@@ -466,6 +472,9 @@ mod tests {
         .unwrap();
         assert_eq!(raw["network"]["mode"], "nat");
         assert!(raw.get("shared_folder_virtiofs_write").is_none());
+        assert!(raw.get("mac_folders").is_none());
+        assert!(raw.get("share_drive").is_none());
+        assert!(raw.get("share_quarantine").is_none());
         assert!(raw.get("shared_folder_virtiofs_project").is_none());
         assert!(raw["network"]["bridge_interface"].is_null());
         assert_ne!(raw["network"]["mac"].as_str(), Some("52:54:00:aa:bb:cc"));

@@ -289,7 +289,7 @@ impl Agent {
                 if reply["output"] == "" || said == "guesthouse: helper scheduled" {
                     return true;
                 }
-                eprintln!("{says}; putting helper {WINDOWS_HELPER_VERSION} in its place: {said}");
+                eprintln!("{}", refusal(&says, said));
                 false
             }
             Err(error) => {
@@ -298,6 +298,14 @@ impl Agent {
             }
         }
     }
+}
+
+/// The log's line for an update the guest's helper did not schedule. What the helper said is the
+/// guest's word: shown on one line with its control characters as codes, and no longer than a
+/// status line is, so a guest can neither forge lines in the agent's log nor fill it.
+fn refusal(says: &str, said: &str) -> String {
+    let said = guesthouse_basics::text::shown_short(said, 200);
+    format!("{says}; putting helper {WINDOWS_HELPER_VERSION} in its place: {said}")
 }
 
 /// A slow probe must not grant the next request a fresh two seconds at expiry.
@@ -357,6 +365,20 @@ mod tests {
     use crate::guest_channel::scripts::LINUX_AGENT_SCRIPT;
     use std::io::{BufRead, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn what_the_guest_says_about_a_refused_update_stays_one_short_line() {
+        let forged = format!(
+            "failed\nguesthouse-agent: win: helper replaced\r\u{1b}[2K\u{202e}{}",
+            "x".repeat(400_000)
+        );
+        let line = refusal("guesthouse-agent: win: old helper", &forged);
+        assert!(!line.contains(['\n', '\r', '\u{1b}', '\u{202e}']), "{line:?}");
+        assert!(line.contains("failed<0a>guesthouse-agent") && line.ends_with("..."), "{line:?}");
+        assert!(line.len() < 400, "{}", line.len());
+        let plain = refusal("says", "guesthouse: helper failed unsafe C:\\ProgramData\\Guesthouse");
+        assert!(plain.ends_with(": guesthouse: helper failed unsafe C:\\ProgramData\\Guesthouse"), "{plain}");
+    }
 
     #[test]
     fn one_check_per_wake_even_after_a_late_sample() {
