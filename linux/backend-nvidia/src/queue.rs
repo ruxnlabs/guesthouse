@@ -564,13 +564,16 @@ impl<R: Rm> NvidiaBackend<R> {
         }
         let mut invalidated = true;
         if let Some(previous) = queue.position {
+            // A move names the destination, but these indices still belong
+            // to the running ring. A wrapped gap can include slot zero,
+            // where the guest has already put the new ring's continuation.
             let start = end.wrapping_sub(entries);
             let size = channel.ring_entries();
-            Self::clear_ring_gap(host, work.space, ring_address, size, previous, start, work.may_run);
+            Self::clear_ring_gap(host, work.space, *running, size, previous, start, work.may_run);
             if work.may_run {
                 let entry = channel.entry_ahead();
                 invalidated =
-                    Self::invalidate_in_gap(host, work.space, ring_address, size, previous, start, entry);
+                    Self::invalidate_in_gap(host, work.space, *running, size, previous, start, entry);
                 if invalidated {
                     channel.entry_ahead_placed();
                 }
