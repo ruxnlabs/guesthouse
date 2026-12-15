@@ -419,6 +419,37 @@ obj_handle_t wm_kosm_new_heap(const struct WMTHeapInfo *info)
 	uint64_t req_align = (size >= (4ull << 20) && size <= (252ull << 20)) ? (4ull << 20) : 65536u;
 	uint64_t aligned = align_up(size + (size + req_align <= (256ull << 20) ? req_align : 0), KOSM_HOST_PAGE);
 
+#ifdef _WIN64
+	// Readback workloads create many equal heaps together. Preserve the
+	// same GPU alignment, zeroing and heap-relative offsets as the
+	// dedicated path. The heap owns the slice until its last buffer dies.
+	char pool[2];
+	if (size >= (4ull << 20) && size <= (8ull << 20) &&
+	    GetEnvironmentVariableA("RUXN_HEAP_POOL", pool, sizeof(pool)) == 1 && pool[0] == '1') {
+		struct wm_kosm_slab *slab;
+		uint32_t off, len;
+
+		if (wm_kosm_shared_alloc(size, req_align, true, &slab, &reg, &off, &len, &gpu, &va)) {
+			h = new_object(K_HEAP);
+			if (!h) {
+				wm_kosm_shared_free_deferred(slab, off, len, 0);
+				return 0;
+			}
+			memset(va, 0, (size_t)size);
+			k = &objects[h].u.kosm;
+			k->subkind = WK_HEAP;
+			k->region_id = reg;
+			k->slab = slab;
+			k->slab_offset = off;
+			k->slab_alloc_size = len;
+			k->size = size;
+			k->heap_shift = off;
+			k->gpu_address = gpu;
+			k->cpu_va = va;
+			return h;
+		}
+	}
+#endif
 	if (!wm_kosm_region_alloc_guest(aligned, false, false, &reg, &ser, &gpu, &va)) {
 		aligned = align_up(size + 65536u, KOSM_HOST_PAGE);
 		if (req_align <= 65536u || !wm_kosm_region_alloc_guest(aligned, false, false, &reg, &ser, &gpu, &va)) {
