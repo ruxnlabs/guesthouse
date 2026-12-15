@@ -12,12 +12,16 @@ mod fex;
 mod field;
 #[cfg(unix)]
 mod guest;
+#[cfg(any(unix, windows))]
+mod monitor;
 #[cfg(target_os = "linux")]
 mod pages;
 #[cfg(unix)]
 mod root;
 #[cfg(unix)]
 mod steam;
+#[cfg(any(windows, target_os = "linux"))]
+mod tabs;
 #[cfg(target_os = "linux")]
 mod view;
 #[cfg(any(windows, target_os = "linux"))]
@@ -26,6 +30,13 @@ mod window;
 mod windows;
 
 use std::process::ExitCode;
+
+/// `--page monitor` opens the window on its Monitor page: the app menu's second entry, say.
+#[cfg(any(windows, target_os = "linux"))]
+fn monitor_asked() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.windows(2).any(|pair| pair[0] == "--page" && pair[1].eq_ignore_ascii_case("monitor"))
+}
 
 #[cfg(not(windows))]
 const PROGRAM: &str = "guesthouse-kosm-panel";
@@ -50,7 +61,7 @@ fn main() -> ExitCode {
 fn open(seen: &guest::Seen) -> Result<(), String> {
     // Before anything of GPUI's: it panics where no window can open.
     guesthouse_ui::check_window().map_err(|why| why.to_string())?;
-    window::run(seen.clone())
+    window::run(seen.clone(), monitor_asked())
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -64,7 +75,7 @@ fn main() -> ExitCode {
 
     // GPUI reports window errors as a Result, but initial D3D11 device creation can panic
     // before open_window runs. A GUI-subsystem executable has no terminal to show either error.
-    let message = match std::panic::catch_unwind(window::run) {
+    let message = match std::panic::catch_unwind(|| window::run(monitor_asked())) {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(why)) => format!("Could not open the Kosmodrom window.\n{why}"),
         Err(panic) => {
