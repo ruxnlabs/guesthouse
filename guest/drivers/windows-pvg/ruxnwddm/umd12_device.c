@@ -5,6 +5,7 @@
 // command signatures.
 
 #include "umd12_trace.h"
+#include "umd_monitor.h"
 
 static UMD12_DEVICE *dev_of(D3D12DDI_HDEVICE h)
 {
@@ -51,6 +52,7 @@ HRESULT APIENTRY umd12_create_device(D3D12DDI_HADAPTER adapter,
 		dev->lock_ready = FALSE;
 		return umd12_ret("CreateDevice", hr);
 	}
+	umd_monitor_device(KOSM_FEED_API_D3D12, args->Interface);
 	return S_OK;
 }
 

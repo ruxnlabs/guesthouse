@@ -5,6 +5,7 @@
 // kernel allocations to d3d12core/dxgkrnl.
 
 #include "umd12_trace.h"
+#include "umd_monitor.h"
 
 // Before a present: the work it shows done, so the kernel shows a finished
 // frame. A drain; or, when the queue marks its submits (umd12_async.c), its
@@ -29,6 +30,12 @@ void APIENTRY umd12_cl_blt(D3D12DDI_HCOMMANDLIST hcl, const D3D12DDIARG_BLT *arg
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
 }
 
+// The runtime's present of a swap chain, once a picture (by itself or by
+// DDI 0082's present, umd12_ddi0082.c): counted for the monitor
+// (umd_monitor.c) at its end, after the wait or ordering before the
+// kernel's present, where the D3D11 side counts too (umd_present.c). The
+// DXGI table's present entries below are not counted: a Direct3D 12 swap
+// chain presents through this one.
 void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE hq,
 			       const D3D12DDIARG_PRESENT_0001 *args,
 			       D3D12DDI_PRESENT_0003 *out)
@@ -77,6 +84,9 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		((ULONG64)(src ? src->allocation : 0) << 32) |
 		((ULONG64)(dst ? dst->allocation : 0) << 8) |
 		(out->AddedGpuWork ? 1ULL : 0ULL));
+	if (args)
+		umd_monitor_shown(KOSM_FEED_API_D3D12, src ? (UINT)src->desc.Width : 0, src ? src->desc.Height : 0,
+				  args->FlipInterval);
 }
 
 static UMD12_DEVICE *dxgi_dev12(DXGI_DDI_HDEVICE h)
