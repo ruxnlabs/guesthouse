@@ -382,14 +382,14 @@ fn render_monitor(
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(0xc4c9d8ff))
+                        .text_color(rgba(0xd8ddeeff))
                         .child(hint),
                 )
                 .child(
                     div()
                         .font_family(monospace_family())
                         .text_size(px(11.0))
-                        .text_color(rgba(0x676d82ff))
+                        .text_color(rgba(0x8c93abff))
                         .child(format!("{} · {}", m.graphics_summary, m.compute_summary)),
                 ),
         );

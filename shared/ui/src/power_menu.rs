@@ -51,7 +51,7 @@ pub fn render_power_control(
     let border = if menu_open { p.accent } else { p.border_strong };
     let left = div()
         .id("power-split-main")
-        .h(px(34.0))
+        .h_full()
         .pl(px(15.0))
         .pr(px(12.0))
         .flex()
@@ -64,12 +64,12 @@ pub fn render_power_control(
         .on_click(move |_, w, cx| e_stop(UiAction::StopMachine(key.clone()), w, cx))
         .child(m.stop_label.clone());
 
+    let divider = div().w(px(1.0)).h(px(16.0)).bg(p.border_strong).flex_shrink_0();
+
     let chevron = div()
         .id("power-split-chevron")
-        .h(px(34.0))
+        .h_full()
         .px(px(11.0))
-        .border_l_1()
-        .border_color(p.rule)
         .flex()
         .items_center()
         .justify_center()
@@ -91,6 +91,7 @@ pub fn render_power_control(
         .flex()
         .items_center()
         .child(left)
+        .child(divider)
         .child(chevron)
 }
 
