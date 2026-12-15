@@ -85,7 +85,7 @@ pub use model::{
     GuestKind, HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm,
     MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, NetworkDraftVm, NewMachineVm,
     NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm,
-    RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
+    PowerEntryVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
     SnapshotVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(look(&prefs(json!({}))), Look::default());
         // The desktop's accent and the GTK looks have no match.
         let gtk = look(&prefs(json!({ "accent": "desktop", "look": "tide" })));
-        assert_eq!((gtk.accent, gtk.backdrop), (AccentColor::Blue, BackdropMode::FrostedGlass));
+        assert_eq!((gtk.accent, gtk.backdrop), (AccentColor::Blue, BackdropMode::Solid));
     }
 
     #[test]

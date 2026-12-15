@@ -10,7 +10,7 @@ use crate::theme::{Palette, monospace_family};
 use crate::window_buttons::{ButtonLayout, WindowButton, window_buttons};
 use gpui::{
     ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WindowControlArea, div, px, rgba,
+    StatefulInteractiveElement, Styled, WindowControlArea, div, px,
 };
 
 use fit::{DRAG_GAP, DRAG_GAP_TIGHT, GAP, GAP_TIGHT, SQUARE, TAB_ROW_HEIGHT};
@@ -90,8 +90,8 @@ fn win_caption_btn(
     is_close: bool,
     p: &Palette,
 ) -> StatefulDiv {
-    let hover_bg = if is_close { rgba(0xe81123ff) } else { p.hover_bg };
-    let hover_fg = if is_close { rgba(0xffffffff) } else { p.text };
+    let hover_bg = if is_close { gpui::rgba(0xe81123ff) } else { p.hover_bg };
+    let hover_fg = if is_close { gpui::rgba(0xffffffff) } else { p.text };
 
     div()
         .id(id)
