@@ -408,9 +408,16 @@ fn render_resource_monitor(
                 .items_center()
                 .justify_between()
                 .child(card_header("Host GPU & Memory Share", None, p))
-                .child(clickable_btn("ov-mon-refresh", "Refresh", BtnKind::Ghost, true, p, move |_, w, cx| {
-                    e_ref(UiAction::Dialogs(DialogsAction::Mac(MacUiAction::RefreshTelemetry)), w, cx)
-                })),
+                .child(clickable_btn(
+                    "ov-mon-refresh",
+                    "Refresh",
+                    BtnKind::Ghost,
+                    true,
+                    p,
+                    move |_, w, cx| {
+                        e_ref(UiAction::Dialogs(DialogsAction::Mac(MacUiAction::RefreshTelemetry)), w, cx)
+                    },
+                )),
         )
         .when(!mon.gpu_name.is_empty(), |c| {
             c.child(setting_row(

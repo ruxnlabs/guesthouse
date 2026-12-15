@@ -137,7 +137,10 @@ mod tests {
                 let room = if f.tab_row {
                     width as f32 - 28.0
                 } else {
-                    width as f32 - left_w(&model, &c, true, f.tight) - caption_w(&c) - actions_w(&model, f.tight)
+                    width as f32
+                        - left_w(&model, &c, true, f.tight)
+                        - caption_w(&c)
+                        - actions_w(&model, f.tight)
                 };
                 let tabs = tabs_w(&model, f.tight && !f.tab_row);
                 assert!(tabs <= room, "width {width}: {f:?} tabs={tabs} room={room}");

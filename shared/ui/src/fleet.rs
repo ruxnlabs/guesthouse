@@ -42,17 +42,13 @@ pub fn render_fleet(
                 .flex_col()
                 .gap(px(6.0))
                 .child(eyebrow("All Machines · Live Overview", p.green))
-                .child(
-                    div()
-                        .text_size(px(30.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .child(if running == 1 {
-                            "1 machine running right now".to_owned()
-                        } else {
-                            format!("{running} machines running right now")
-                        }),
-                ),
+                .child(div().text_size(px(30.0)).font_weight(FontWeight::BOLD).text_color(p.text).child(
+                    if running == 1 {
+                        "1 machine running right now".to_owned()
+                    } else {
+                        format!("{running} machines running right now")
+                    },
+                )),
         )
         .child(clickable_btn(
             "fleet-new-machine",
@@ -65,42 +61,31 @@ pub fn render_fleet(
 
     let stats = monolith(p)
         .child(
-            monolith_cell(p)
-                .flex_1()
-                .child(eyebrow("Running Now", p.muted))
-                .child(
-                    div()
-                        .text_size(px(24.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if running > 0 { p.green } else { p.text })
-                        .child(format!("{running} / {total}")),
-                ),
+            monolith_cell(p).flex_1().child(eyebrow("Running Now", p.muted)).child(
+                div()
+                    .text_size(px(24.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if running > 0 { p.green } else { p.text })
+                    .child(format!("{running} / {total}")),
+            ),
         )
         .child(
-            monolith_cell(p)
-                .flex_1()
-                .child(eyebrow("Graphics", p.muted))
-                .child(
-                    div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .truncate()
-                        .child(first_gpu.to_owned()),
-                ),
+            monolith_cell(p).flex_1().child(eyebrow("Graphics", p.muted)).child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text)
+                    .truncate()
+                    .child(first_gpu.to_owned()),
+            ),
         )
-        .child(
-            monolith_cell(p)
-                .flex_1()
-                .child(eyebrow("Library", p.muted))
-                .child(
-                    div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .child(if total == 1 { "1 machine".to_owned() } else { format!("{total} machines") }),
-                ),
-        );
+        .child(monolith_cell(p).flex_1().child(eyebrow("Library", p.muted)).child(
+            div().text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(p.text).child(if total == 1 {
+                "1 machine".to_owned()
+            } else {
+                format!("{total} machines")
+            }),
+        ));
 
     let mut grid = div().w_full().flex().flex_wrap().gap(px(16.0));
     for m in &model.machines {
@@ -143,7 +128,8 @@ fn machine_monitor_card(
         .justify_center();
 
     if let Some(preview) = drawn_preview(m) {
-        screen = screen.child(img(preview.clone()).size_full().rounded(px(11.0)).object_fit(ObjectFit::Cover));
+        screen =
+            screen.child(img(preview.clone()).size_full().rounded(px(11.0)).object_fit(ObjectFit::Cover));
     } else {
         screen = screen.child(
             div()
@@ -162,13 +148,12 @@ fn machine_monitor_card(
         );
     }
 
-    screen = screen.child(
-        div()
-            .absolute()
-            .top(px(10.0))
-            .left(px(10.0))
-            .child(pill_badge(&m.status.label(), badge_fg, badge_bg, active)),
-    );
+    screen = screen.child(div().absolute().top(px(10.0)).left(px(10.0)).child(pill_badge(
+        &m.status.label(),
+        badge_fg,
+        badge_bg,
+        active,
+    )));
 
     let action_btn = if active && m.can_screen {
         Some(clickable_btn(

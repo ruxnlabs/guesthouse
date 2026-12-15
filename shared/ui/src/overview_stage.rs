@@ -40,9 +40,14 @@ pub fn render_machine_actions(
             let emit = emit_clone();
             let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(m.key().into(), entry.ask)));
             row = row.child(if paused {
-                clickable_btn("ov-pause", &entry.label, BtnKind::Primary, entry.enabled, p, move |_, w, cx| {
-                    emit(action.clone(), w, cx)
-                })
+                clickable_btn(
+                    "ov-pause",
+                    &entry.label,
+                    BtnKind::Primary,
+                    entry.enabled,
+                    p,
+                    move |_, w, cx| emit(action.clone(), w, cx),
+                )
             } else {
                 pill_btn("ov-pause", &entry.label, entry.enabled, p, move |_, w, cx| {
                     emit(action.clone(), w, cx)
@@ -163,22 +168,15 @@ pub fn render_masthead(
         .justify_between()
         .gap(px(14.0))
         .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(meta)
-                .child(
-                    div()
-                        .text_size(px(32.0))
-                        .line_height(px(34.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .truncate()
-                        .child(m.name.clone()),
-                ),
+            div().min_w_0().flex_1().flex().flex_col().gap(px(6.0)).child(meta).child(
+                div()
+                    .text_size(px(32.0))
+                    .line_height(px(34.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text)
+                    .truncate()
+                    .child(m.name.clone()),
+            ),
         )
         .child(render_machine_actions(m, p, power_menu_open, on_toggle_power, emit_clone))
 }
@@ -292,35 +290,41 @@ fn render_monitor(
         });
 
     if let Some(preview) = drawn_preview(m) {
-        frame = frame.child(img(preview.clone()).size_full().rounded(px(16.0)).object_fit(ObjectFit::Cover)).child(
-            div()
-                .absolute()
-                .top(px(12.0))
-                .left(px(12.0))
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded_full()
-                .bg(rgba(0x05060bd4))
-                .border_1()
-                .border_color(rgba(0xffffff22))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(if paused { p.amber } else { p.green }))
-                .child(
-                    div()
-                        .font_family(monospace_family())
-                        .text_size(px(11.0))
-                        .text_color(rgba(0xf3f5fcff))
-                        .child(if paused {
-                            "Paused · Click Continue to resume".to_owned()
-                        } else if let Some(age) = &m.preview_age {
-                            format!("Live preview · {age}")
-                        } else {
-                            "Live preview · Click to open screen".to_owned()
-                        }),
-                ),
-        );
+        frame = frame
+            .child(img(preview.clone()).size_full().rounded(px(16.0)).object_fit(ObjectFit::Cover))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .left(px(12.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(rgba(0x05060bd4))
+                    .border_1()
+                    .border_color(rgba(0xffffff22))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(if paused {
+                        p.amber
+                    } else {
+                        p.green
+                    }))
+                    .child(
+                        div()
+                            .font_family(monospace_family())
+                            .text_size(px(11.0))
+                            .text_color(rgba(0xf3f5fcff))
+                            .child(if paused {
+                                "Paused · Click Continue to resume".to_owned()
+                            } else if let Some(age) = &m.preview_age {
+                                format!("Live preview · {age}")
+                            } else {
+                                "Live preview · Click to open screen".to_owned()
+                            }),
+                    ),
+            );
     } else if let MachineStatus::Installing { percent, label } = &m.status {
         let pct = percent.unwrap_or(24).clamp(4, 100);
         let step = m.install_step.clone().unwrap_or_else(|| label.clone());

@@ -878,20 +878,14 @@ impl Render for GuesthouseView {
                             view_cx.notify();
                         });
                     })
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .pr(px(24.0))
-                            .pt(px(74.0))
-                            .child(render_power_popover(m, &p, move |action, win, app| {
-                                ent_power_pick.update(app, |view, view_cx| {
-                                    view.power_menu_open = false;
-                                    view.emit_action(action, win, view_cx);
-                                });
-                            })),
-                    ),
+                    .child(div().w_full().flex().justify_end().pr(px(24.0)).pt(px(74.0)).child(
+                        render_power_popover(m, &p, move |action, win, app| {
+                            ent_power_pick.update(app, |view, view_cx| {
+                                view.power_menu_open = false;
+                                view.emit_action(action, win, view_cx);
+                            });
+                        }),
+                    )),
             );
         }
 

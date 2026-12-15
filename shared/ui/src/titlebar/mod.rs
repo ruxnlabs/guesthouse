@@ -139,13 +139,8 @@ pub fn render_titlebar(
     let running = model.running_count();
     let hover_bg = p.hover_bg;
 
-    let mut brand = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .h_full()
-        .window_control_area(WindowControlArea::Drag)
-        .child(
+    let mut brand =
+        div().flex().items_center().gap(px(8.0)).h_full().window_control_area(WindowControlArea::Drag).child(
             div()
                 .text_size(px(14.0))
                 .font_weight(FontWeight::BOLD)
@@ -395,7 +390,8 @@ pub fn render_titlebar(
         .child(top_row);
 
     if let Some(tabs_strip) = row_tabs {
-        let row_drag = div().flex_1().min_w(px(DRAG_GAP)).h_full().window_control_area(WindowControlArea::Drag);
+        let row_drag =
+            div().flex_1().min_w(px(DRAG_GAP)).h_full().window_control_area(WindowControlArea::Drag);
         #[cfg(target_os = "linux")]
         let row_drag = crate::client_frame::drag_to_move(row_drag);
         bar = bar.child(

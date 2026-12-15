@@ -158,7 +158,13 @@ fn power_row(
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(entry.label.clone()))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(entry.label.clone()),
+        )
         .child(div().text_size(px(11.0)).text_color(p.muted).child(subtitle(entry.ask)));
 
     if entry.enabled {

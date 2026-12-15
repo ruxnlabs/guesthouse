@@ -28,11 +28,7 @@ pub fn tail_for_machine(context: &Context, machine: &Machine, status: &Status) -
         return Vec::new();
     }
 
-    let sources = [
-        ("qemu", "qemu.log"),
-        ("qemu", vm_args::OUTPUT_FILE),
-        ("daemon", daemon::OUTPUT_FILE),
-    ];
+    let sources = [("qemu", "qemu.log"), ("qemu", vm_args::OUTPUT_FILE), ("daemon", daemon::OUTPUT_FILE)];
     let mut out = Vec::new();
     for (tag, name) in sources {
         let path = folder.join(name);
@@ -59,10 +55,6 @@ fn read_tail(path: &Path) -> Option<String> {
     let mut buf = Vec::new();
     file.take(TAIL_BYTES).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let trimmed = if start > 0 {
-        text.find('\n').map_or("", |idx| &text[idx + 1..])
-    } else {
-        text.as_ref()
-    };
+    let trimmed = if start > 0 { text.find('\n').map_or("", |idx| &text[idx + 1..]) } else { text.as_ref() };
     Some(trimmed.to_owned())
 }

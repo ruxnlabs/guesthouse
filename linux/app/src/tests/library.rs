@@ -327,10 +327,7 @@ fn power_menu_offers_graceful_and_forced_options_and_dispatches_each() {
     app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
     let model = crate::view_model::build(&app);
     let asks: Vec<PowerAsk> = model.machines[0].power_menu.iter().map(|i| i.ask).collect();
-    assert_eq!(
-        asks,
-        [PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]
-    );
+    assert_eq!(asks, [PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]);
 
     act(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::Restart))));
     assert!(app.jobs.whats().contains(&"restart w11".to_owned()));

@@ -10,7 +10,5 @@ const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf"
 
 /// Registers the bundled UI and monospace fonts with GPUI's text system.
 pub fn register(cx: &mut gpui::App) {
-    let _ = cx
-        .text_system()
-        .add_fonts(vec![Cow::Borrowed(SPACE_GROTESK), Cow::Borrowed(JETBRAINS_MONO)]);
+    let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(SPACE_GROTESK), Cow::Borrowed(JETBRAINS_MONO)]);
 }

@@ -43,14 +43,7 @@ pub fn card(p: &Palette) -> Div {
 /// cells, because GPUI clips `overflow_hidden()` to a rectangle and square child backgrounds
 /// would otherwise bleed into the four outer corners.
 pub fn monolith(p: &Palette) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(16.0))
-        .bg(p.card_bg)
-        .border_1()
-        .border_color(p.rule)
-        .flex()
+    div().w_full().min_w_0().rounded(px(16.0)).bg(p.card_bg).border_1().border_color(p.rule).flex()
 }
 
 /// One transparent cell inside a [`monolith`] 1px hairline container.
@@ -273,11 +266,8 @@ pub fn pill_btn(
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    let (bg, fg, border) = if enabled {
-        (p.card_bg, p.text, p.border_strong)
-    } else {
-        (p.surface0, p.muted, p.rule)
-    };
+    let (bg, fg, border) =
+        if enabled { (p.card_bg, p.text, p.border_strong) } else { (p.surface0, p.muted, p.rule) };
     let hover_bg = p.hover_bg;
     let mut btn = div()
         .id(id.into())

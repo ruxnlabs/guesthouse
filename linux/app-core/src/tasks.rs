@@ -34,7 +34,8 @@ const STILL_BUSY: &str = "Something else is still in progress.";
 const QEMU_PAUSED_WORDS: [&str; 2] = ["paused", "debug"];
 /// The tasks that set the guest's screen to the size in the machine's settings: the ones that end
 /// with Windows' desktop up, and a change to the display's settings.
-const SCREEN_TASKS: [&str; 6] = ["start", "restart", "install", "after_reboot", "install_display", "apply_display"];
+const SCREEN_TASKS: [&str; 6] =
+    ["start", "restart", "install", "after_reboot", "install_display", "apply_display"];
 const TASK_DIED: &str = "The task stopped before it finished. The log has more.";
 /// How a machine is told it would be one too many.
 /// Why there's no slot. Slots and their shared memory are the whole PC's, so another user's or another

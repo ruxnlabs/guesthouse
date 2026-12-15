@@ -39,7 +39,8 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
             PowerEntryVm { label: "Force Off".into(), ask: PowerAsk::ForceOff, enabled: true },
         ]
     };
-    let screen_detail = if status.screen.is_empty() { machine_screen(machine) } else { status.screen.clone() };
+    let screen_detail =
+        if status.screen.is_empty() { machine_screen(machine) } else { status.screen.clone() };
     let graphics_detail = if status.guest_gpu.is_empty() {
         screen_detail
     } else {

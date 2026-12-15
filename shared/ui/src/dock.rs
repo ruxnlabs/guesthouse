@@ -125,33 +125,32 @@ pub fn render_dock(
             .gap(px(9.0))
             .child(blade_tile(m, p))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .child(name_row)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .font_family(monospace_family())
-                                    .text_size(px(10.5))
-                                    .text_color(status_color)
-                                    .whitespace_nowrap()
-                                    .child(m.status.label()),
-                            ),
-                    ),
+                div().flex().flex_col().gap(px(1.0)).child(name_row).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .font_family(monospace_family())
+                                .text_size(px(10.5))
+                                .text_color(status_color)
+                                .whitespace_nowrap()
+                                .child(m.status.label()),
+                        ),
+                ),
             );
         strip = strip.child(blade);
     }
 
     if model.machines.is_empty() {
         strip = strip.child(
-            div().px(px(8.0)).text_size(px(12.0)).text_color(p.muted).child("No machines yet — click + New Machine"),
+            div()
+                .px(px(8.0))
+                .text_size(px(12.0))
+                .text_color(p.muted)
+                .child("No machines yet — click + New Machine"),
         );
     }
 
