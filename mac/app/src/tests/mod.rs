@@ -793,3 +793,19 @@ fn app_windows_drop_a_launch_when_the_machine_cannot_start() {
     let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
     assert!(page.programs.iter().any(|p| p.id == "notepad.exe" && !p.opening));
 }
+
+#[test]
+fn kosmodrom_monitor_reveals_the_bundled_launcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    app.handle_message(AppMsg::Ui(UiAction::OpenPalette));
+    app.palette_query = "Kosmodrom Monitor".into();
+    let items = app.build_model().palette.entries;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key, "cmd:kosm-monitor");
+    app.handle_message(AppMsg::Ui(UiAction::PaletteRunSelected));
+    let shown = shell.revealed.lock().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].ends_with("/Resources/Kosmodrom/Kosmodrom Monitor.command"));
+}
