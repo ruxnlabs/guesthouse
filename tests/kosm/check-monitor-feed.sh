@@ -10,10 +10,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mesa=${1:-}
 if [ -n "$mesa" ]; then
+	cmp "$root/guest/drivers/windows-pvg/kosm_monitor_overlay.h" "$mesa/src/kosmickrisp/vulkan/kosm_monitor_overlay.h"
 	cmp "$root/guest/drivers/windows-pvg/kosm_monitor_feed.h" "$mesa/src/kosmickrisp/vulkan/kosm_monitor_feed.h" ||
 		{ echo "FAIL: Mesa's copy of kosm_monitor_feed.h differs" >&2; exit 1; }
 fi
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -I "$root/guest/drivers/windows-pvg" -o "$work/writer" "$root/tests/kosm/monitor-feed.c"
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -I "$root/guest/drivers/windows-pvg" -o "$work/overlay" "$root/tests/kosm/monitor-overlay.c"
+XDG_RUNTIME_DIR="$work" "$work/overlay"
 pid=$(XDG_RUNTIME_DIR="$work" "$work/writer")
 file=$work/kosmodrom/feed-$pid-1
 [ "$(wc -c < "$file" | tr -d ' ')" = 10496 ] || { echo "FAIL: the record is not 10496 bytes" >&2; exit 1; }

@@ -9,6 +9,19 @@
 #define RUXNWDDM_UMD_MONITOR_H
 
 #include "kosm_monitor_feed.h"
+#include "kosm_monitor_overlay.h"
+
+// Private pixels in the format of the game's back buffer. Only FP16 needs
+// a larger allocation. A successful read is paired with umd_monitor_drop.
+struct umd_overlay {
+	struct kosm_overlay_picture *picture;
+	BYTE *data;
+	UINT stride, row_bytes;
+};
+
+BOOL umd_monitor_active(UINT api);
+BOOL umd_monitor_read(UINT api, UINT width, UINT height, DXGI_FORMAT fmt, struct umd_overlay *out);
+void umd_monitor_drop(struct umd_overlay *overlay);
 
 // A device was made: its DDI interface version, for the record's api_detail
 // (the last device made before the record is opened gives it).

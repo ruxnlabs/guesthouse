@@ -74,3 +74,100 @@ void umd_monitor_note(UINT api, UINT kind, const char *name)
 {
 	kosm_feed_note(feed_of(api), kind, name);
 }
+
+// Do not open a feed or a mapping here. The first submitted picture
+// creates the feed in umd_monitor_shown, as it does without a monitor.
+BOOL umd_monitor_active(UINT api)
+{
+	return __atomic_load_n(&monitors[api].ready, __ATOMIC_ACQUIRE) &&
+	       kosm_overlay_active(monitors[api].feed);
+}
+
+// Non-zero 8-bit values divided by 255 are normal in both binary32
+// and binary16. Rebase the exponent and round the significand.
+static USHORT half_channel(BYTE value)
+{
+	union { float f; UINT bits; } u = { (float)value / 255.0f };
+
+	return value ? (USHORT)((u.bits - (112u << 23) + 4096u) >> 13) : 0;
+}
+
+static UINT ten_channel(BYTE value)
+{
+	return (UINT)value << 2 | value >> 6;
+}
+
+void umd_monitor_drop(struct umd_overlay *overlay)
+{
+	if (overlay->data != overlay->picture->pixels)
+		umd_free(overlay->data);
+	kosm_overlay_free(overlay->picture);
+}
+
+BOOL umd_monitor_read(UINT api, UINT width, UINT height, DXGI_FORMAT fmt, struct umd_overlay *out)
+{
+	struct kosm_overlay_picture *pic = kosm_overlay_read(monitors[api].feed, width, height);
+	BOOL ten = FALSE, half = FALSE;
+	UINT x, y;
+
+	if (!pic)
+		return FALSE;
+	out->picture = pic;
+	out->data = pic->pixels;
+	out->row_bytes = pic->width * 4;
+	out->stride = pic->stride;
+	switch (fmt) {
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8X8_UNORM:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+		return TRUE;
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+		break;
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+		ten = TRUE;
+		break;
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+		half = TRUE;
+		out->stride = out->row_bytes = pic->width * 8;
+		out->data = umd_alloc((SIZE_T)out->stride * pic->height);
+		if (!out->data) {
+			kosm_overlay_free(pic);
+			return FALSE;
+		}
+		break;
+	default:
+		kosm_overlay_free(pic);
+		return FALSE;
+	}
+	for (y = 0; y < pic->height; y++) {
+		BYTE *s = pic->pixels + y * pic->stride;
+		USHORT *d = (USHORT *)(out->data + y * out->stride);
+
+		for (x = 0; x < pic->width; x++, s += 4) {
+			if (half) {
+				*d++ = half_channel(s[2]);
+				*d++ = half_channel(s[1]);
+				*d++ = half_channel(s[0]);
+				*d++ = 0x3c00;
+			} else if (ten) {
+				UINT pixel = ten_channel(s[2]) | (ten_channel(s[1]) << 10) |
+					     (ten_channel(s[0]) << 20) | 0xc0000000u;
+
+				__builtin_memcpy(s, &pixel, sizeof(pixel));
+			} else {
+				BYTE blue = s[0];
+
+				s[0] = s[2];
+				s[2] = blue;
+			}
+		}
+	}
+	return TRUE;
+}

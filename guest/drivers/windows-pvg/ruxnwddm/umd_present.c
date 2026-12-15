@@ -137,6 +137,8 @@ static HRESULT APIENTRY present(DXGI_DDI_ARG_PRESENT *args)
 
 	if (!dev->presents)
 		umd_log("first present: a destination given", args->hDstResource != 0);
+	if (umd_monitor_active(KOSM_FEED_API_D3D11))
+		umd_blt_overlay(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, args->SrcSubResourceIndex);
 	copy_to_destination(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, args->SrcSubResourceIndex,
 			    (UMD_RESOURCE *)args->hDstResource, args->DstSubResourceIndex);
 	return submit_present(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, (UMD_RESOURCE *)args->hDstResource,
@@ -161,6 +163,8 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 	}
 	if (args->SurfacesToPresent && args->phSurfacesToPresent) {
 		src = (UMD_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
+		if (umd_monitor_active(KOSM_FEED_API_D3D11))
+			umd_blt_overlay(dev, src, args->phSurfacesToPresent[0].SubResourceIndex);
 		// A blt with no destination given: the kernel's, copied on the
 		// inner device and ordered behind the frame before PresentCb.
 		if (args->Flags.Blt && !args->hDstResource && dev->inner && !umd_compose_worker())

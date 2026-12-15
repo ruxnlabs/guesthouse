@@ -291,6 +291,9 @@ static void APIENTRY destroy_queue12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDQUEUE 
 		return;
 	umd12_queue_drain(q);
 	umd12_async_queue_stop(q);
+	for (UINT i = 0; i < UMD12_OWN_SLOTS; i++)
+		if (q->overlay[i].upload)
+			ID3D12Resource_Release(q->overlay[i].upload);
 	if (q->tiles)
 		umd12_tiles_queue_free(q);
 	if (dev && dev->last_queue == q)
