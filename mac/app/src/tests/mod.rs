@@ -896,9 +896,13 @@ fn windows_share_keeps_the_preference_separate_from_the_report() {
         assert_eq!(sharing(&app).drive.unwrap().saved, expected);
     }
     app.machines[0].state = "running".into();
-    assert!(!sharing(&app).folder_place.contains("D:"));
+    assert_eq!(sharing(&app).folder_place, "connecting…");
     let run = guesthouse_core::store::run_folder(&machines, "win");
     std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("share.drive"), "E:M").unwrap();
+    assert_eq!(sharing(&app).folder_place, "Windows could not map the drive");
+    std::fs::write(run.join("share.drive"), b"!\x00\x35").unwrap();
+    assert_eq!(sharing(&app).folder_place, "drive mapping failed (Windows error 53)");
     std::fs::write(run.join("share.drive"), "1:Q").unwrap();
     assert_eq!(sharing(&app).folder_place, "on Q:");
     assert_eq!(sharing(&app).drive.unwrap().saved, "D");

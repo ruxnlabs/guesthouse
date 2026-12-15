@@ -179,11 +179,11 @@ fn response(reader: &mut impl BufRead) -> Result<(u16, String), String> {
     let mut headers = Vec::new();
     let mut bounded = reader.take(64 * 1024);
     loop {
-        let start = headers.len();
-        if bounded.read_until(b'\n', &mut headers).map_err(|_| INTERRUPTED)? == 0 {
-            return Err(INTERRUPTED.into());
-        }
-        if matches!(&headers[start..], b"\r\n" | b"\n") {
+        let line = guesthouse_basics::capped_line::read_capped_bytes(&mut bounded, 64 * 1024)
+            .map_err(|_| INTERRUPTED)?
+            .ok_or(INTERRUPTED)?;
+        headers.extend_from_slice(&line);
+        if matches!(line.as_slice(), b"\r\n" | b"\n") {
             break;
         }
     }

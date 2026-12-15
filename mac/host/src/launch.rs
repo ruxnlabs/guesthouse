@@ -703,7 +703,10 @@ pub(crate) fn share_env(share: &SharedFolder, key: &str, run_dir: &Path) -> Vec<
         policy.push_str("-quarantine");
     }
     let mut env = crate::environment::share(&share.path, key, &policy);
-    env.push(("SHARE_DRIVE_STATUS", run_dir.join(guesthouse_share_core::drive::STATUS).display().to_string()));
+    env.push((
+        "SHARE_DRIVE_STATUS",
+        run_dir.join(guesthouse_share_core::drive::STATUS).display().to_string(),
+    ));
     env
 }
 

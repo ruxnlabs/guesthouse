@@ -183,6 +183,9 @@ pub fn locate_screen_binary() -> Option<PathBuf> {
             }
         }
     }
+    if guesthouse_core::environment::isolated() {
+        return None;
+    }
     let app_helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-screen");
     app_helper.is_file().then_some(app_helper)
 }

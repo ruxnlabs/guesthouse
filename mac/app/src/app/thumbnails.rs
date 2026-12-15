@@ -155,6 +155,9 @@ fn locate_frame_snap() -> Option<PathBuf> {
             }
         }
     }
+    if guesthouse_core::environment::isolated() {
+        return None;
+    }
     let bundled = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-frame-snap");
     bundled.is_file().then_some(bundled)
 }

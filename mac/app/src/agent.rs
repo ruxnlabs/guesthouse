@@ -473,6 +473,9 @@ fn locate_agent_binary() -> Option<PathBuf> {
             }
         }
     }
+    if guesthouse_core::environment::isolated() {
+        return None;
+    }
     let app_helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-agent");
     app_helper.is_file().then_some(app_helper)
 }

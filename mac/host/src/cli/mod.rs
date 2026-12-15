@@ -255,6 +255,10 @@ fn shell_quote(arg: &str) -> String {
 
 fn find_share_program() -> Option<std::path::PathBuf> {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    if crate::environment::isolated() {
+        let local = exe_dir?.join(guesthouse_share_core::SHARE_PROGRAM);
+        return local.is_file().then_some(local);
+    }
     for candidate in [
         exe_dir.map(|d| d.join(guesthouse_share_core::SHARE_PROGRAM)),
         Some(

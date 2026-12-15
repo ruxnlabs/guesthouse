@@ -98,17 +98,18 @@ function Find-Stick {
 }
 
 if ($Register) {
-  New-Item -ItemType Directory -Force -Path $Folder | Out-Null
+  New-Item -ItemType Directory -Force -Path $Folder -ErrorAction Stop | Out-Null
+}
+# Apply the same protection on every start, even with no stick attached.
+$dir = $Folder
+@LOCK@
+if ($Register) {
   if ($PSCommandPath -ne $Self) { Copy-Item -Force $PSCommandPath $Self }
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $Self)
   $trigger = New-ScheduledTaskTrigger -AtStartup
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes @LIMIT@)
   Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
 }
-
-# Only SYSTEM and administrators may change what SYSTEM runs from this folder. Said at every start,
-# so a machine set up before this rule has it once a stick has brought this task.
-if (Test-Path -LiteralPath $Folder -PathType Container) { @LOCK@ }
 
 $d = Find-Stick
 if (-not $d) { exit 0 }

@@ -123,10 +123,18 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
 
     let folder_label = m.shared_folder.clone().unwrap_or_else(|| "None".to_string());
     let folder_place = if running
-        && m.share_address.is_some()
-        && let Some(drive) = guesthouse_core::share::connected_drive(&app.machines_dir(), &m.id)
+        && m.kind == "windows"
+        && (m.shared_folder.is_some() || m.mac_folders.enabled)
     {
-        format!("on {drive}:")
+        use guesthouse_core::share::{DriveReport, drive_report};
+        match drive_report(&app.machines_dir(), &m.id) {
+            Some(DriveReport::Connected(drive)) => format!("on {drive}:"),
+            Some(DriveReport::NoLetter) => "no free drive letter".into(),
+            Some(DriveReport::WindowsError(code)) => format!("drive mapping failed (Windows error {code})"),
+            Some(DriveReport::MappingFailed) => "Windows could not map the drive".into(),
+            Some(DriveReport::Unreachable) => "drive unavailable".into(),
+            None => "connecting…".into(),
+        }
     } else if let Some(addr) = &m.share_address {
         format!("at {addr}")
     } else if m.shared_folder.is_some() {

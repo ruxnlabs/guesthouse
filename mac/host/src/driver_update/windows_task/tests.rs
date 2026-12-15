@@ -129,8 +129,9 @@ fn the_version_function_keeps_three_of_the_inf_versions_four_numbers() {
 fn the_task_keeps_its_folder_for_system_and_administrators_before_it_looks_for_a_stick() {
     // ProgramData lets every account add files to a new folder, and SYSTEM runs this one's scripts.
     let script = start_task_script();
-    let lock =
-        script.find("icacls.exe 'C:\\ProgramData\\Guesthouse' /inheritance:r").expect("the folder is locked");
+    let lock = script.find("icacls.exe $dir /inheritance:r").expect("the folder is locked");
+    assert!(script.contains(crate::guest_channel::scripts::WIN_LOCK_FOLDER));
+    assert!(lock < script.find("Copy-Item").unwrap());
     assert!(lock < script.find("$d = Find-Stick").unwrap(), "also at a start with no stick");
     assert!(lock > script.find("if ($Register) {").unwrap(), "after the folder is made");
     for rule in ["'*S-1-5-18:(OI)(CI)F'", "'*S-1-5-32-544:(OI)(CI)F'", "'*S-1-5-32-545:(OI)(CI)RX'"] {

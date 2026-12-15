@@ -1003,7 +1003,8 @@ fn drive_reports_are_keyed_fixed_size_and_never_part_of_the_share() {
     };
     assert_eq!(crate::drive::current(run.root()), None);
     send(unkeyed("GHDRIVE", "/wrong/", &[], b"1:S"), 404);
-    for bad in [b"".as_slice(), b"1:a", b"1:0", b"1: ", b"2:X", b"1:X:", b"1:X\n", b"1:\xff"] {
+    for bad in [b"".as_slice(), b"1:a", b"1:0", b"E:X", b"E:m", b"1: ", b"2:X", b"1:X:", b"1:X\n", b"1:\xff"]
+    {
         send(request("GHDRIVE", "/", &[], bad), 400);
     }
     send(request("GHDRIVE", "/", &[("Content-Length", "999999999")], b""), 400);
@@ -1011,6 +1012,17 @@ fn drive_reports_are_keyed_fixed_size_and_never_part_of_the_share() {
     for drive in b'A'..=b'Z' {
         send(request("GHDRIVE", "/", &[], &[b'1', b':', drive]), 204);
         assert_eq!(crate::drive::current(run.root()), Some(char::from(drive)));
+    }
+    use crate::drive::Report;
+    for (wire, expected) in [
+        (b"!\x04\xb3", Report::WindowsError(1203)),
+        (b"E:L", Report::NoLetter),
+        (b"E:M", Report::MappingFailed),
+        (b"E:R", Report::Unreachable),
+    ] {
+        send(request("GHDRIVE", "/", &[], wire), 204);
+        assert_eq!(crate::drive::last_report(run.root()), Some(expected));
+        assert_eq!(crate::drive::current(run.root()), None);
     }
     assert!(sorted_names(dir.root()).is_empty());
     fs::File::open(&status).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();

@@ -10,9 +10,22 @@ use std::time::Duration;
 
 pub const STATUS: &str = "share.drive";
 
-fn letter(report: &[u8]) -> Option<char> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Report {
+    Connected(char),
+    NoLetter,
+    MappingFailed,
+    WindowsError(u16),
+    Unreachable,
+}
+
+fn parse(report: &[u8]) -> Option<Report> {
     match report {
-        [b'1', b':', drive @ b'A'..=b'Z'] => Some(char::from(*drive)),
+        [b'1', b':', drive @ b'A'..=b'Z'] => Some(Report::Connected(char::from(*drive))),
+        b"E:L" => Some(Report::NoLetter),
+        [b'!', hi, lo] => Some(Report::WindowsError(u16::from_be_bytes([*hi, *lo]))),
+        b"E:M" => Some(Report::MappingFailed),
+        b"E:R" => Some(Report::Unreachable),
         _ => None,
     }
 }
@@ -35,7 +48,7 @@ fn status_file(path: &Path, write: bool) -> io::Result<File> {
 }
 
 pub(crate) fn record(path: &Path, report: &[u8; 3]) -> io::Result<u16> {
-    if letter(report).is_none() {
+    if parse(report).is_none() {
         return Ok(400);
     }
     let mut file = status_file(path, true)?;
@@ -44,12 +57,19 @@ pub(crate) fn record(path: &Path, report: &[u8; 3]) -> io::Result<u16> {
 }
 
 /// The mapping task reports once a minute. Don't keep showing a logged-out user's drive.
-pub fn current(run_dir: &Path) -> Option<char> {
+pub fn last_report(run_dir: &Path) -> Option<Report> {
     let file = status_file(&run_dir.join(STATUS), false).ok()?;
     if file.metadata().ok()?.modified().ok()?.elapsed().ok()? > Duration::from_secs(150) {
         return None;
     }
     let mut report = Vec::new();
     file.take(4).read_to_end(&mut report).ok()?;
-    letter(&report)
+    parse(&report)
+}
+
+pub fn current(run_dir: &Path) -> Option<char> {
+    match last_report(run_dir)? {
+        Report::Connected(letter) => Some(letter),
+        _ => None,
+    }
 }

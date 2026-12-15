@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 pub fn main() -> ExitCode {
     let machines = guesthouse_core::environment::development("GUESTHOUSE_MACHINES")
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !guesthouse_core::environment::isolated())
         .map(PathBuf::from)
         .or_else(store::default_folder);
     let Some(machines) = machines else {

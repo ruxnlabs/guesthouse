@@ -11,26 +11,18 @@ pub const LINUX_AGENT_FILE: &str = "guesthouse-guest-agent.py";
 /// Systemd unit file installed inside Ubuntu, Debian, and Fedora guests.
 pub const LINUX_SERVICE_FILE: &str = "guesthouse-guest-agent.service";
 
-/// One PowerShell line that makes `C:\ProgramData\Guesthouse` SYSTEM's and the administrators' to
-/// change and everyone's to read. Windows lets every account add files and folders to a new folder
-/// under ProgramData, and SYSTEM runs the scripts kept here at every start: a folder a person could
-/// put first where the agent later writes a script (`Lean`) would be theirs to change. The groups
-/// are named by their identifiers, which read the same in every language.
-pub const WIN_LOCK_FOLDER: &str = "& icacls.exe 'C:\\ProgramData\\Guesthouse' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null";
+/// Shared by the agent installer and the start task before either writes a script as SYSTEM.
+pub const WIN_LOCK_FOLDER: &str = include_str!("Protect-GuesthouseFolder.ps1");
 
-pub const WIN_INSTALL_SCRIPT: &str = r#"# Guesthouse: installs and starts the virtio-serial guest agent task on Windows.
+pub const WIN_INSTALL_SCRIPT: &str = concat!(
+    r#"# Guesthouse: installs and starts the virtio-serial guest agent task on Windows.
 param([string]$Drive)
 $ErrorActionPreference = 'Stop'
 $dir = 'C:\ProgramData\Guesthouse'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-if (((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-    (Get-Acl -LiteralPath $dir).GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18','S-1-5-32-544') {
-    throw 'Unsafe Guesthouse folder'
-}
-# Only SYSTEM and administrators may change what SYSTEM runs from this folder.
-& icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Cannot protect the agent folder' }
-$src = Join-Path $PSScriptRoot 'guesthouse-agent.ps1'
+"#,
+    include_str!("Protect-GuesthouseFolder.ps1"),
+    r#"$src = Join-Path $PSScriptRoot 'guesthouse-agent.ps1'
 $dst = Join-Path $dir 'guesthouse-agent.ps1'
 if (Get-ScheduledTask -TaskName GuesthouseAgentRestart -ErrorAction SilentlyContinue) {
     throw 'Helper recovery in progress'
@@ -59,25 +51,67 @@ if ($errors.Count -or (Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -L
     throw 'Invalid agent script'
 }
 $task = Get-ScheduledTask -TaskName GuesthouseAgent -ErrorAction SilentlyContinue
-if ($task -and $task.State -eq 'Running') { Stop-ScheduledTask -InputObject $task }
+$installed = $null
+$placed = $false
 try {
+    # IgnoreNew can silently drop a start while the previous process retires.
+    # Check the instance list as well as State, just like the restart worker.
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\')
+    if ($task) {
+        $prior = $folder.GetTask('GuesthouseAgent')
+        if ($prior.State -eq 4 -or $prior.GetInstances(0).Count) { $prior.Stop(0) }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while ($prior.State -eq 4 -or $prior.GetInstances(0).Count) {
+            if ($watch.Elapsed.TotalSeconds -ge 10) { throw 'Previous helper did not stop' }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     if ($existing) { [IO.File]::Replace($new, $dst, $old) }
     else { [IO.File]::Move($new, $dst) }
+    $placed = $true
 
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dst`""
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
 Register-ScheduledTask -TaskName 'GuesthouseAgent' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName 'GuesthouseAgent'
+$installed = $folder.GetTask('GuesthouseAgent')
+$log = Join-Path $dir 'agent.log'
+$before = [IO.File]::GetLastWriteTimeUtc($log)
+$instance = $installed.Run($null)
+$watch = [Diagnostics.Stopwatch]::StartNew()
+while ($installed.State -ne 4 -or !$installed.GetInstances(0).Count) {
+    if ($watch.Elapsed.TotalSeconds -ge 10) { throw 'Helper task did not start' }
+    Start-Sleep -Milliseconds 100
+}
+# Running can mean PowerShell is still checking the script. Watch for an early
+# exit, allowing a fresh startup message to end the wait. Logging is optional,
+# and on first logon the serial driver may still need a restart.
+$watch.Restart()
+do {
+    Start-Sleep -Milliseconds 200
+    if ($installed.State -ne 4 -or !$installed.GetInstances(0).Count) {
+        'guesthouse: agent failed startup-' + $installed.LastTaskResult
+        throw 'Helper task exited during startup'
+    }
+    if ([IO.File]::GetLastWriteTimeUtc($log) -ne $before -and
+        ((Get-Content -LiteralPath $log -Tail 4 -ErrorAction SilentlyContinue) -match '^\[.+\] agent starting$')) { break }
+} while ($watch.Elapsed.TotalSeconds -lt 10)
 } catch {
-    if ([IO.File]::Exists($old)) { [IO.File]::Replace($old, $dst, $null) }
+    if ($installed -and !$task) { Unregister-ScheduledTask -TaskName GuesthouseAgent -Confirm:$false }
+    if ([IO.File]::Exists($old)) {
+        if ([IO.File]::Exists($dst)) { [IO.File]::Replace($old, $dst, $new) }
+        else { [IO.File]::Move($old, $dst) }
+    } elseif ($placed -and !$existing) { [IO.File]::Delete($dst) }
     if ($task) { Start-ScheduledTask -TaskName GuesthouseAgent -ErrorAction SilentlyContinue }
     throw
 } finally { [IO.File]::Delete($new) }
 [IO.File]::Delete($old)
 'guesthouse: agent installed ok'
-"#;
+"#
+);
 
 /// Sent to helper 1 through apply_lean. A separate SYSTEM task owns both swap and rollback.
 pub const WIN_HELPER_UPDATE_SCRIPT: &str = include_str!("Update-GuesthouseHelper.ps1");
@@ -603,6 +637,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_install_waits_for_retirement_and_checks_the_new_instance() {
+        let steps = [
+            "$prior.Stop(0)",
+            "while ($prior.State -eq 4 -or $prior.GetInstances(0).Count)",
+            "throw 'Previous helper did not stop'",
+            "[IO.File]::Replace($new, $dst, $old)",
+            "Register-ScheduledTask",
+            "$installed.Run($null)",
+            "while ($installed.State -ne 4 -or !$installed.GetInstances(0).Count)",
+            "throw 'Helper task did not start'",
+            "throw 'Helper task exited during startup'",
+            "[IO.File]::Replace($old, $dst, $new)",
+            "'guesthouse: agent installed ok'",
+        ];
+        let mut tail = WIN_INSTALL_SCRIPT;
+        for step in steps {
+            tail = tail.split_once(step).unwrap_or_else(|| panic!("missing step {step}")).1;
+        }
+    }
+
+    #[test]
+    fn windows_install_rejects_an_early_exit_before_discarding_the_backup() {
+        let (_, start) = WIN_INSTALL_SCRIPT.split_once("$watch.Restart()").unwrap();
+        let (monitor, rollback) = start.split_once("} catch {").unwrap();
+        assert!(monitor.contains("$installed.State -ne 4 -or !$installed.GetInstances(0).Count"));
+        assert!(monitor.contains("'guesthouse: agent failed startup-' + $installed.LastTaskResult"));
+        assert!(monitor.contains("GetLastWriteTimeUtc($log) -ne $before"));
+        assert!(monitor.contains(r"^\[.+\] agent starting$"));
+        assert!(monitor.contains("$watch.Elapsed.TotalSeconds -lt 10"));
+        let (restore, success) = rollback.split_once("finally { [IO.File]::Delete($new) }").unwrap();
+        assert!(restore.contains("Replace($old, $dst, $new)") && restore.contains("Move($old, $dst)"));
+        assert!(restore.contains("Start-ScheduledTask") && restore.contains("throw"));
+        assert!(success.contains("[IO.File]::Delete($old)"));
+    }
+
+    #[test]
     fn the_agents_folder_is_locked_before_anything_is_copied_into_it() {
         // Users may add files and folders to a new folder under ProgramData; SYSTEM runs this one's.
         let lock = WIN_INSTALL_SCRIPT.find("icacls.exe $dir /inheritance:r").expect("the folder is locked");
@@ -612,7 +682,7 @@ mod tests {
             assert!(WIN_INSTALL_SCRIPT.contains(rule), "{rule}");
             assert!(WIN_LOCK_FOLDER.contains(rule), "{rule}");
         }
-        assert!(WIN_LOCK_FOLDER.contains(r"'C:\ProgramData\Guesthouse' /inheritance:r"));
+        assert!(WIN_INSTALL_SCRIPT.contains(WIN_LOCK_FOLDER));
     }
 
     #[test]

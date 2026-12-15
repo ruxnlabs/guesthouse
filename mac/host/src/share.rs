@@ -161,46 +161,76 @@ if (-not ($Line -cmatch '^# (http://10\.0\.2\.4/([A-Za-z0-9]{1,128})/) ([A-Z]|-)
 $Address = $Matches[1]
 $Key = $Matches[2]
 $Prefer = $Matches[3]
-$Remote = "\\10.0.2.4\DavWWWRoot\$Key"
-$Network = New-Object -ComObject WScript.Network
+# Select WebClient explicitly instead of trying an SMB share first.
+$Remote = "\\10.0.2.4@80\DavWWWRoot\$Key"
 function Find-Drive {
   $Drives = $Network.EnumNetworkDrives()
-  for ($i = 0; $i -lt $Drives.Count; $i += 2) {
+  # WshCollection exposes Count as a method. Length is its numeric property.
+  for ($i = 0; $i -lt $Drives.Length; $i += 2) {
     $Path = $Drives.Item($i+1).TrimEnd('\')
-    if ($Path -in @($Remote, "\\10.0.2.4\$Key", "\\10.0.2.4@80\DavWWWRoot\$Key", $Address.TrimEnd('/'))) {
+    # EnumNetworkDrives can retain @80 but drop DavWWWRoot from a WebClient path.
+    if ($Path -in @($Remote, "\\10.0.2.4@80\$Key", "\\10.0.2.4\$Key", "\\10.0.2.4\DavWWWRoot\$Key", $Address.TrimEnd('/'))) {
       $Local = $Drives.Item($i).ToUpperInvariant()
       if ($Local -cmatch '^[A-Z]:$') { return $Local }
     }
   }
 }
 function Sync-Drive {
+  $Network = New-Object -ComObject WScript.Network
   $Local = Find-Drive
   if (-not $Local) {
     $Used = [IO.DriveInfo]::GetDrives().Name
     foreach ($Letter in (@($Prefer) + [char[]](90..68))) {
       if ($Letter -eq '-' -or $Used -contains ("$Letter" + ':\')) { continue }
       try {
-        $Network.MapNetworkDrive(("$Letter" + ':'), $Remote, $false)
+        $Local = "$Letter" + ':'
+        $Network.MapNetworkDrive($Local, $Remote, $false)
         break
-      } catch {}
+      } catch {
+        # Only a letter collision can be resolved by trying another letter.
+        $Code = $_.Exception.GetBaseException().HResult -band 65535
+        if ($Code -ne 85) { return '!' + $Code }
+        $Local = $null
+      }
     }
-    $Local = Find-Drive
   }
-  if (-not $Local -or -not [IO.Directory]::Exists("$Local\")) { return }
-  $Bytes = [Text.Encoding]::ASCII.GetBytes('1:' + $Local[0])
+  if (-not $Local) { return 'E:L' }
+  if (-not [IO.Directory]::Exists("$Local\")) { return 'E:R' }
+  return '1:' + $Local[0]
+}
+function Send-Report([string]$Report) {
+  # Keep the fixed-size body. A Windows error is ! followed by a big-endian WORD.
+  if ($Report.StartsWith('!')) {
+    $Code = [uint16]$Report.Substring(1)
+    $Bytes = [byte[]]@(33, ($Code -shr 8), ($Code -band 255))
+  } else { $Bytes = [Text.Encoding]::ASCII.GetBytes($Report) }
   $Request = [Net.HttpWebRequest]::Create($Address)
   $Request.Proxy = $null
   $Request.AllowAutoRedirect = $false
-  $Request.Timeout = 5000
+  $Request.Timeout = 2000
+  $Request.ReadWriteTimeout = 2000
+  $Request.KeepAlive = $false
   $Request.Method = 'GHDRIVE'
   $Request.ContentLength = $Bytes.Length
   $Stream = $Request.GetRequestStream()
   try { $Stream.Write($Bytes, 0, $Bytes.Length) } finally { $Stream.Dispose() }
-  $Request.GetResponse().Close()
+  $Response = $Request.GetResponse()
+  try { if ([int]$Response.StatusCode -ne 204) { throw 'Report rejected' } }
+  finally { $Response.Close() }
 }
 do {
-  try { Sync-Drive } catch {}
-  Start-Sleep -Seconds 60
+  try { $Report = Sync-Drive } catch { $Report = 'E:M' }
+  $Sent = $false
+  foreach ($Delay in 0,1,2,4) {
+    if ($Delay) {
+      Start-Sleep -Seconds $Delay
+      if ((Get-Content -LiteralPath $File -TotalCount 1 -ErrorAction SilentlyContinue) -cne $Line) { exit }
+    }
+    try { Send-Report $Report; $Sent = $true; break }
+    catch { Write-Warning "Drive report failed ($($_.Exception.HResult))" }
+  }
+  if ($Sent -and $Report.StartsWith('1:')) { Start-Sleep -Seconds 60 }
+  else { Start-Sleep -Seconds 10 }
 } while ((Get-Content -LiteralPath $File -TotalCount 1 -ErrorAction SilentlyContinue) -ceq $Line)
 '@
 $Encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Map.Replace('@DRIVE@',$Drive)))
@@ -261,6 +291,12 @@ pub fn prepare_windows_share_stick(
     let made = crate::install::stick::make(&image, &files);
     let _ = fs::remove_dir_all(&staging);
     made.map(|()| image)
+}
+
+pub use guesthouse_share_core::drive::Report as DriveReport;
+
+pub fn drive_report(machines: &Path, id: &str) -> Option<DriveReport> {
+    guesthouse_share_core::drive::last_report(&store::run_folder(machines, id))
 }
 
 /// Only a fresh, per-run report is a connected drive. A preference is not a report.
@@ -408,6 +444,52 @@ mod tests {
         assert!(check(&support).is_some());
         assert!(check(&outside).is_some(), "contains win.img");
         assert_eq!(check(&docs), None);
+    }
+
+    #[test]
+    fn explorer_drive_pairs_use_the_numeric_wsh_collection_length() {
+        let script = windows_share_script("abc123", Some('S')).unwrap();
+        let find = script
+            .split_once("function Find-Drive {")
+            .unwrap()
+            .1
+            .split_once("function Sync-Drive")
+            .unwrap()
+            .0;
+        assert!(find.contains("$Drives = $Network.EnumNetworkDrives()"));
+        assert!(find.contains("$i -lt $Drives.Length; $i += 2"));
+        assert!(find.contains("$Drives.Item($i+1)") && find.contains("$Drives.Item($i)"));
+        assert!(!find.contains("$Drives.Count"));
+    }
+
+    #[test]
+    fn explorer_recognizes_the_webclient_path_on_the_next_refresh() {
+        let script = windows_share_script("abc123", Some('S')).unwrap();
+        let find = script.split_once("function Sync-Drive").unwrap().0;
+        assert!(find.contains(r#"$Path -in @($Remote, "\\10.0.2.4@80\$Key","#));
+        assert!(find.contains("return $Local"));
+    }
+
+    #[test]
+    fn mapping_uses_webclient_and_preserves_the_underlying_error() {
+        let script = windows_share_script("abc123", Some('S')).unwrap();
+        assert!(script.contains(r#"$Remote = "\\10.0.2.4@80\DavWWWRoot\$Key""#));
+        assert!(script.contains("GetBaseException().HResult -band 65535"));
+        assert!(script.contains("if ($Code -ne 85) { return '!' + $Code }"));
+        assert!(script.contains("[byte[]]@(33, ($Code -shr 8), ($Code -band 255))"));
+    }
+
+    #[test]
+    fn report_retries_without_remapping_and_stops_on_a_changed_stick() {
+        let script = windows_share_script("abc123", None).unwrap();
+        let retries = script.split_once("foreach ($Delay in 0,1,2,4)").unwrap().1;
+        assert!(!retries.contains("Sync-Drive"));
+        assert!(retries.find("-cne $Line").unwrap() < retries.find("Send-Report $Report").unwrap());
+        assert!(retries.contains("$Sent = $true; break"));
+        assert!(retries.contains("else { Start-Sleep -Seconds 10 }"));
+        for code in ["E:L", "E:M", "E:R"] {
+            assert!(script.contains(code));
+        }
     }
 
     #[test]

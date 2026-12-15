@@ -38,6 +38,22 @@ const GRAPHICS: &[&str] = &[
 const JAIL: &[&str] = &["GUESTHOUSE_JAIL"];
 const BROKER: &[&str] = &["GUESTHOUSE_NO_FRAME_SYNC_BROKER"];
 pub const SUPPORT: &str = "GUESTHOUSE_SUPPORT_DIR";
+/// A launcher can require a particular development store. This is only a veto:
+/// even a matching value can never enable a release override.
+pub const REQUIRE_SUPPORT: &str = "GUESTHOUSE_REQUIRE_SUPPORT_DIR";
+
+pub fn isolated() -> bool {
+    std::env::var_os(REQUIRE_SUPPORT).is_some()
+}
+
+pub fn support_allowed() -> bool {
+    matches_requirement(std::env::var_os(REQUIRE_SUPPORT).as_deref(), development(SUPPORT).as_deref())
+}
+
+fn matches_requirement(required: Option<&OsStr>, selected: Option<&OsStr>) -> bool {
+    required.is_none_or(|path| Path::new(path).is_absolute() && Some(path) == selected)
+}
+
 pub const OPEN_APP: &str = "GUESTHOUSE_OPEN_APP";
 
 /// Runtime switches for development builds only. Do not even look up a release override.
@@ -93,6 +109,9 @@ impl Child<'_> {
         if !debug {
             return;
         }
+        if matches!(self, Self::Agent(_) | Self::Viewer { .. } | Self::Graphics) {
+            copy(cmd, &[REQUIRE_SUPPORT]);
+        }
         match self {
             Self::Tool | Self::Archive => {}
             Self::Agent(support) => {
@@ -132,6 +151,18 @@ pub fn share(path: &Path, key: &str, access: &str) -> Vec<(&'static str, String)
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_required_store_must_be_selected_even_when_a_release_ignores_overrides() {
+        let own = OsStr::new("/tmp/gw1");
+        assert!(matches_requirement(None, None));
+        assert!(matches_requirement(Some(own), Some(own)));
+        assert!(!matches_requirement(Some(own), None));
+        assert!(!matches_requirement(Some(own), Some(OsStr::new("/tmp/gw2"))));
+        for path in ["", "relative"] {
+            assert!(!matches_requirement(Some(OsStr::new(path)), Some(OsStr::new(path))));
+        }
+    }
 
     #[test]
     fn release_children_start_empty_and_get_only_the_base_and_explicit_requests() {
@@ -174,6 +205,10 @@ mod tests {
             role.configure(&mut cmd, true, |_| Some("test".into()));
             cmd.get_envs().any(|(key, _)| key == name)
         };
+        assert!(has(Child::Agent(dir), REQUIRE_SUPPORT));
+        assert!(has(Child::Viewer { support: dir, socket: true, program: None }, REQUIRE_SUPPORT));
+        assert!(has(Child::Graphics, REQUIRE_SUPPORT));
+        assert!(!has(Child::Tool, REQUIRE_SUPPORT));
         assert!(has(Child::Agent(dir), "GUESTHOUSE_DEBUG_POWER"));
         assert!(!has(Child::Graphics, "GUESTHOUSE_DEBUG_POWER"));
         assert!(has(Child::Graphics, "GUESTHOUSE_KOSM_HOST"));

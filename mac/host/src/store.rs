@@ -46,6 +46,9 @@ pub use crate::environment::SUPPORT as SUPPORT_ENV;
 
 /// `~/Library/Application Support/Guesthouse`, or `None` without a home folder.
 pub fn support_folder() -> Option<PathBuf> {
+    if !crate::environment::support_allowed() {
+        return None;
+    }
     if let Some(folder) = crate::environment::development(SUPPORT_ENV) {
         return Some(PathBuf::from(folder));
     }

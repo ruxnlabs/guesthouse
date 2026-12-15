@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! One bounded post-logon snapshot. The guest supplies no display strings.
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
+use std::io::BufRead;
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -53,25 +55,11 @@ fn parse(line: &[u8]) -> Option<Tools> {
 fn exchange(mut port: BufReader<UnixStream>) -> Option<Tools> {
     let deadline = Instant::now() + TIMEOUT;
     port.get_mut().write_all(b"{\"op\":\"tools_health\",\"health\":1}\n").ok()?;
-    let mut line = Vec::new();
-    while line.len() < CAP {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        port.get_ref().set_read_timeout(Some(left)).ok()?;
-        let buf = port.fill_buf().ok()?;
-        if buf.is_empty() {
-            break;
-        }
-        let count = buf.iter().position(|b| *b == b'\n').map_or(buf.len(), |i| i + 1);
-        if count > CAP - line.len() {
-            return None;
-        }
-        line.extend_from_slice(&buf[..count]);
-        port.consume(count);
-        if line.ends_with(b"\n") {
-            return parse(&line);
-        }
-    }
-    None
+    let original = port.get_ref().read_timeout().ok()?;
+    let mut reply = super::Reply { port: &mut port, deadline, original };
+    // read_capped_bytes counts the payload. This protocol includes LF in its cap.
+    let line = guesthouse_basics::capped_line::read_capped_bytes(&mut reply, CAP - 1).ok()??;
+    parse(&line)
 }
 
 pub fn check(socket: &Path) -> Option<Tools> {
@@ -111,6 +99,15 @@ mod tests {
         let mut request = String::new();
         BufReader::new(server).read_line(&mut request).unwrap();
         assert_eq!(request, "{\"op\":\"tools_health\",\"health\":1}\n");
+    }
+
+    #[test]
+    fn report_limit_includes_the_terminating_newline() {
+        for size in [CAP, CAP + 1] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            writeln!(server, "{GOOD:width$}", width = size - 1).unwrap();
+            assert_eq!(exchange(BufReader::new(client)).is_some(), size == CAP);
+        }
     }
 
     #[test]

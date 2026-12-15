@@ -43,6 +43,15 @@ mod mac_main {
             return;
         }
 
+        if guesthouse_core::environment::isolated()
+            && (opts.unregister_agent
+                || opts.fake_agent.is_some()
+                || opts.support_dir.is_none()
+                || opts.agent_mode != Some(guesthouse_app_mac::args::AgentMode::Socket))
+        {
+            eprintln!("An isolated launch requires --support-dir and --agent socket.");
+            std::process::exit(2);
+        }
         if opts.unregister_agent {
             let shell = NativeShell;
             match shell.unregister_launch_agent() {

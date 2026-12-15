@@ -26,8 +26,8 @@ pub const HELPER_VERSION: u64 = 4;
 pub const WINDOWS_HELPER_VERSION: u64 = 4;
 /// One deadline covers detection, scheduling and confirmation after resume.
 pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
-/// The first probe waits three seconds, subsequent ones at least one second.
-pub(crate) const MAX_RESTART_PROBES: usize = WINDOWS_UPDATE_TIMEOUT.as_secs() as usize - 2;
+/// One initial probe, then at most one per second before the deadline.
+pub(crate) const MAX_RESTART_PROBES: usize = WINDOWS_UPDATE_TIMEOUT.as_secs() as usize;
 // Two earlier clock retries and one apply_lean reply can also be queued.
 const MAX_LATE_REPLIES: usize = MAX_RESTART_PROBES + 3;
 /// The first helper version that sets the clock.
@@ -354,10 +354,15 @@ mod tests {
         host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut reader = BufReader::new(host);
         let old = json!({"ok":true,"guest":"windows","version":1});
-        for _ in 0..=MAX_LATE_REPLIES {
-            writeln!(guest, "{old}").unwrap();
-        }
+        // Drain concurrently so this exercises the protocol cap even on small sockets.
+        let writer = thread::spawn(move || {
+            for _ in 0..=MAX_LATE_REPLIES {
+                writeln!(guest, "{old}").unwrap();
+            }
+            guest
+        });
         let error = clock_hello(&mut reader, true).unwrap_err();
+        writer.join().unwrap();
         assert_eq!(error.to_string(), "Too many late Windows helper replies.");
     }
 
