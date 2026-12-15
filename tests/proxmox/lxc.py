@@ -4,9 +4,11 @@ from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -31,12 +33,14 @@ def node(major, minor, mode=stat.S_IFCHR):
 
 class Lxc(unittest.TestCase):
     def setUp(self):
-        self.current = "unprivileged: 1\ndev0: /dev/null\n"
+        self.current = {"unprivileged": 1, "dev0": "/dev/null"}
         self.status = "stopped"
         self.warning = ""
+        self.digest_override = None
         self.writes = []
         self.enterContext(patch.dict(os.environ, GUESTHOUSE_PVE_ROOT=""))
         self.enterContext(patch.object(os, "geteuid", return_value=0))
+        self.enterContext(patch.object(socket, "gethostname", return_value="pve.local"))
         self.enterContext(patch.object(Path, "exists", return_value=False))
         self.raw = self.enterContext(patch.object(Path, "read_bytes", side_effect=lambda: self.config()))
         self.sysfs = self.enterContext(patch.object(Path, "read_text", return_value="226:128\n"))
@@ -46,20 +50,30 @@ class Lxc(unittest.TestCase):
         self.enterContext(patch.object(subprocess, "run", side_effect=self.command))
 
     def config(self):
-        return self.current.encode() + SNAPSHOT
+        comments = "".join(f"#{line}\n" for line in str(self.current.get("description", "")).splitlines())
+        body = json.dumps(self.current, sort_keys=True)
+        return (comments + body).encode() + SNAPSHOT
+
+    def digest(self):
+        return hashlib.sha1(self.config(), usedforsecurity=False).hexdigest()
 
     def command(self, args, **kwargs):
         if args == ("pveversion",):
             return subprocess.CompletedProcess(args, 0, "pve-manager/9.3\n", "")
-        if args == ("pct", "config", "303", "--current", "1"):
-            return subprocess.CompletedProcess(args, 0, self.current, self.warning)
+        if args == ("pvesh", "get", "/nodes/pve/lxc/303/config", "--current", "1", "--output-format", "json"):
+            payload = dict(self.current)
+            if self.digest_override is None:
+                payload["digest"] = self.digest()
+            elif self.digest_override != "":
+                payload["digest"] = self.digest_override
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload) + "\n", self.warning)
         if args == ("pct", "status", "303"):
             return subprocess.CompletedProcess(args, 0, f"status: {self.status}\n", "")
         self.assertEqual(args[:3], ("pct", "set", "303"))
         self.writes.append(args)
-        if args[4] != hashlib.sha1(self.config(), usedforsecurity=False).hexdigest():
+        if args[4] != self.digest():
             return subprocess.CompletedProcess(args, 1, "", "configuration modified")
-        self.current += f"{args[5][2:]}: {args[6]}\n"
+        self.current[args[5][2:]] = args[6]
         return subprocess.CompletedProcess(args, 0, "", "")
 
     def invoke(self, *options, device=DEVICE):
@@ -69,7 +83,7 @@ class Lxc(unittest.TestCase):
         return output.getvalue()
 
     def test_preview_and_apply_use_the_full_digest_and_first_free_slot(self):
-        digest = hashlib.sha1(self.config(), usedforsecurity=False).hexdigest()
+        digest = self.digest()
         expected = ("pct", "set", "303", "--digest", digest, "--dev1", MAPPING)
         for options in ((), ("--dry-run",)):
             preview = self.invoke(*options)
@@ -81,10 +95,21 @@ class Lxc(unittest.TestCase):
         self.assertEqual(self.writes, [expected])
 
     def test_first_device_uses_dev0(self):
-        self.current = "unprivileged: 1\n"
+        self.current = {"unprivileged": 1}
         self.assertIn("Added dev0", self.invoke("--apply"))
         self.assertEqual(self.writes[0][-2:], ("--dev0", MAPPING))
-        self.assertEqual(self.current, f"unprivileged: 1\ndev0: {MAPPING}\n")
+        self.assertEqual(self.current, {"unprivileged": 1, "dev0": MAPPING})
+
+    def test_multiline_description_with_colons_is_accepted(self):
+        self.current["description"] = (
+            "GPU render container\n"
+            "owner: media:team\n"
+            "url: https://example.invalid:8443/path\n"
+            "[PENDING]\n"
+        )
+        self.assertIn("Added dev1", self.invoke("--apply"))
+        self.assertEqual(self.writes[0][-2:], ("--dev1", MAPPING))
+        self.assertEqual(self.current["dev1"], MAPPING)
 
     def test_changed_device_is_refused_before_set(self):
         self.device.side_effect = [node(226, 128), node(226, 0)]
@@ -94,7 +119,7 @@ class Lxc(unittest.TestCase):
 
     def test_digest_rejection_does_not_retry(self):
         def changed():
-            self.current += "memory: 1024\n"
+            self.current["memory"] = 1024
             return "yes\n"
 
         tty = mock_open()
@@ -103,6 +128,13 @@ class Lxc(unittest.TestCase):
             self.invoke("--confirm")
         self.assertEqual(len(self.writes), 1)
         self.assertNotIn("dev1", self.current)
+
+    def test_invalid_or_missing_digest_is_refused(self):
+        for bad in ("", "not-a-digest"):
+            self.digest_override = bad
+            with self.subTest(digest=bad), self.assertRaisesRegex(ValueError, "digest"):
+                self.invoke("--apply")
+        self.assertEqual(self.writes, [])
 
     def test_mixed_config_revisions_are_refused(self):
         self.raw.side_effect = [self.config(), self.config() + b"\n"]
@@ -134,9 +166,10 @@ class Lxc(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_only_unlocked_unprivileged_containers(self):
-        for settings in ("unprivileged: 0", "hostname: example", "unprivileged: 1\nlock: backup",
-                         "unprivileged: 1\ntemplate: 1"):
-            self.current = settings + "\n"
+        for settings in ({"unprivileged": 0}, {"unprivileged": "0"}, {"hostname": "example"},
+                         {"unprivileged": 1, "lock": "backup"},
+                         {"unprivileged": 1, "template": 1}, {"unprivileged": 1, "template": "1"}):
+            self.current = dict(settings)
             with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, "unprivileged"):
                 self.invoke("--apply")
         self.assertEqual(self.writes, [])
@@ -160,19 +193,20 @@ class Lxc(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_conflicting_devices_and_mounts_are_left_alone(self):
-        for line in (f"dev1: {DEVICE},gid=105", f"dev1: {DEVICE},gid=104,mode=0666",
-                     f"dev1: {MAPPING},gid=104", f"dev1: {MAPPING}\ndev2: {MAPPING}",
-                     "lxc.mount.entry: example", "mp0: /dev/dri,mp=/mnt", "mp0: /mnt,mp=/dev"):
-            self.current = "unprivileged: 1\n" + line + "\n"
-            with self.subTest(line=line), self.assertRaises(ValueError):
+        for extra in ({"dev1": f"{DEVICE},gid=105"}, {"dev1": f"{DEVICE},gid=104,mode=0666"},
+                      {"dev1": f"{MAPPING},gid=104"}, {"dev1": MAPPING, "dev2": MAPPING},
+                      {"lxc": [["lxc.mount.entry", "example"]]}, {"lxc.mount.entry": "example"},
+                      {"mp0": "/dev/dri,mp=/mnt"}, {"mp0": "/mnt,mp=/dev"}):
+            self.current = {"unprivileged": 1, **extra}
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
                 self.invoke("--apply")
-        self.current = "unprivileged: 1\ndev0: /dev/alias\n"
+        self.current = {"unprivileged": 1, "dev0": "/dev/alias"}
         self.other.return_value = node(226, 0)
         with self.assertRaisesRegex(ValueError, "DRM"):
             self.invoke("--apply")
         self.assertEqual(self.writes, [])
 
-    def test_pct_warning_blocks_changes(self):
+    def test_pvesh_warning_blocks_changes(self):
         self.warning = "ignoring invalid line"
         with self.assertRaisesRegex(ValueError, "warning"):
             self.invoke("--apply")

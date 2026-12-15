@@ -1,11 +1,12 @@
 """Share one host DRM render node with a stopped, unprivileged Proxmox CT."""
 
 import argparse
-import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -17,7 +18,7 @@ DEVICE_SLOTS = 256  # Proxmox dev0 through dev255.
 def run(*words):
     result = subprocess.run(words, stdin=subprocess.DEVNULL, capture_output=True,
                             text=True, env={**os.environ, "LC_ALL": "C"})
-    # pct may warn about ignored configuration lines even on success.
+    # pct and pvesh may warn about ignored configuration lines even on success.
     if result.returncode or result.stderr.strip():
         raise ValueError(f"{words[0]} failed or reported a warning. Check the CT configuration.")
     return result.stdout.strip()
@@ -34,26 +35,37 @@ def check_render(device):
 
 
 def configuration(ctid):
-    # /etc/pve/lxc points at the local node. Like PVE, hash the full file
-    # (including snapshots), but inspect only the current, parsed settings.
+    # /etc/pve/lxc points at the local node. Check the raw file for pending
+    # sections, and read the parsed current settings and digest from pvesh JSON
+    # so multi-line notes (description) are preserved intact.
     path = Path(f"/etc/pve/lxc/{ctid}.conf")
     raw = path.read_bytes()
     if re.search(rb"(?im)^[ \t]*\[(?:pve:)?pending\]\s*$", raw):
         raise ValueError("Resolve the CT's pending changes first.")
-    config = {}
-    for line in run("pct", "config", ctid, "--current", "1").splitlines():
-        key, sep, value = line.partition(":")
-        if not sep or key in config or key.startswith("lxc."):
-            raise ValueError("Cannot verify raw LXC overrides or ambiguous CT settings.")
-        if re.fullmatch(r"mp[0-9]+", key) and re.search(r"(?:^|,)(?:volume=|mp=)?/dev(?:/|,|$)", value.strip()):
-            raise ValueError("Check existing /dev mounts manually.")
-        config[key] = value.strip()
-    if config.get("unprivileged") != "1" or "lock" in config or config.get("template", "0") != "0":
+    node = socket.gethostname().split(".")[0]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", node):
+        raise ValueError("Cannot determine the local Proxmox node name.")
+    config = json.loads(run("pvesh", "get", f"/nodes/{node}/lxc/{ctid}/config",
+                            "--current", "1", "--output-format", "json"))
+    if not isinstance(config, dict):
+        raise ValueError("Cannot read the current Proxmox configuration.")
+    digest = config.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{40}", digest):
+        raise ValueError("Cannot read the current Proxmox configuration digest.")
+    if config.get("lxc") or any(key.startswith("lxc.") for key in config):
+        raise ValueError("Cannot verify raw LXC overrides or ambiguous CT settings.")
+    for key, value in config.items():
+        if re.fullmatch(r"mp[0-9]+", key):
+            if not isinstance(value, str) or re.search(r"(?:^|,)(?:volume=|mp=)?/dev(?:/|,|$)", value.strip()):
+                raise ValueError("Check existing /dev mounts manually.")
+    if (config.get("unprivileged") not in (1, "1")
+            or "lock" in config
+            or config.get("template", 0) not in (0, "0")):
         raise ValueError("Choose an unlocked, unprivileged local CT that is not a template.")
     # Do not report a match or pick a slot from a different revision than the digest.
     if path.read_bytes() != raw:
         raise ValueError("The CT configuration changed while reading it. Try again.")
-    return config, hashlib.sha1(raw, usedforsecurity=False).hexdigest()
+    return config, digest
 
 
 def find_device(config, device, gid):
@@ -61,8 +73,10 @@ def find_device(config, device, gid):
     for key, value in config.items():
         if not re.fullmatch(r"dev[0-9]+", key):
             continue
+        if not isinstance(value, str):
+            raise ValueError(f"Ambiguous device settings on {key}.")
         props = {}
-        for field in value.split(","):
+        for field in value.strip().split(","):
             name, sep, val = field.partition("=")
             if not sep:
                 name, val = "path", field
