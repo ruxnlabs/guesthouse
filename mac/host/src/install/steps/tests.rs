@@ -64,6 +64,7 @@ impl World {
             firmware_dirs: vec![self.root.join("firmware")],
             desktop: Default::default(),
             remote_access: Default::default(),
+            keep_windows_auto_logon: false,
             lean: false,
         }
     }
@@ -134,7 +135,7 @@ fn ubuntu_is_downloaded_checked_installed_and_stops_at_the_driver_when_it_could_
     // The answers went on a CIDATA disc with the account named after the Mac's user.
     let (label, text) = &control.discs[0];
     assert_eq!(label, "CIDATA");
-    assert!(text.contains("username: nick") && text.contains("instance-id: guesthouse-m"));
+    assert!(text.contains("username: 'nick'") && text.contains("instance-id: guesthouse-m"));
     // Once the system is installed the disc, with the password in it, is gone.
     assert!(file.get("answer_disc").is_none());
     assert!(!folder.join("answers.iso").exists());
@@ -186,11 +187,14 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
+    wanted.push(windows::SIGN_IN_FILE);
     wanted.push(windows::FIRST_START_FILE);
     wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
     wanted.push(windows::STATUS_FILE);
     wanted.push(windows::CLIPBOARD_SOURCE_FILE);
     wanted.push(windows::CLIPBOARD_INSTALL_FILE);
+    wanted.push(windows::REMOVE_FILE);
+    wanted.push(windows::OSMOSE_LOGON_FILE);
     wanted.push(crate::driver_update::carrier::VIRTIO_SERIAL.file);
     wanted.push(crate::driver_update::carrier::CLIPBOARD_HELPER.file);
     wanted.push(crate::guest_channel::scripts::WIN_AGENT_FILE);
@@ -199,10 +203,13 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     assert_eq!(files, wanted);
     for name in [
         windows::FIRST_LOGON_FILE,
+        windows::SIGN_IN_FILE,
         windows::FIRST_START_FILE,
         windows::STATUS_FILE,
         windows::CLIPBOARD_SOURCE_FILE,
         windows::CLIPBOARD_INSTALL_FILE,
+        windows::REMOVE_FILE,
+        windows::OSMOSE_LOGON_FILE,
         crate::driver_update::carrier::VIRTIO_SERIAL.file,
         crate::driver_update::carrier::CLIPBOARD_HELPER.file,
         crate::guest_channel::scripts::WIN_AGENT_FILE,
@@ -460,11 +467,14 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
+    wanted.push(windows::SIGN_IN_FILE);
     wanted.push(windows::FIRST_START_FILE);
     wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
     wanted.push(windows::STATUS_FILE);
     wanted.push(windows::CLIPBOARD_SOURCE_FILE);
     wanted.push(windows::CLIPBOARD_INSTALL_FILE);
+    wanted.push(windows::REMOVE_FILE);
+    wanted.push(windows::OSMOSE_LOGON_FILE);
     wanted.push(crate::driver_update::carrier::VIRTIO_SERIAL.file);
     wanted.push(crate::driver_update::carrier::CLIPBOARD_HELPER.file);
     wanted.push(crate::guest_channel::scripts::WIN_AGENT_FILE);
@@ -473,10 +483,13 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     assert_eq!(files, wanted);
     for name in [
         windows::FIRST_LOGON_FILE,
+        windows::SIGN_IN_FILE,
         windows::FIRST_START_FILE,
         windows::STATUS_FILE,
         windows::CLIPBOARD_SOURCE_FILE,
         windows::CLIPBOARD_INSTALL_FILE,
+        windows::REMOVE_FILE,
+        windows::OSMOSE_LOGON_FILE,
         crate::driver_update::carrier::VIRTIO_SERIAL.file,
         crate::driver_update::carrier::CLIPBOARD_HELPER.file,
         crate::guest_channel::scripts::WIN_AGENT_FILE,
@@ -625,7 +638,7 @@ fn debian_is_downloaded_unpacked_into_its_disk_set_up_by_its_seed_and_stops_at_t
     // cloud-init's answers and the setup on a CIDATA disc.
     let (label, text) = &control.discs[0];
     assert_eq!(label, "CIDATA");
-    assert!(text.contains("#cloud-config") && text.contains("  - name: nick"));
+    assert!(text.contains("#cloud-config") && text.contains("  - name: 'nick'"));
     assert!(text.contains("trixie-backports") && text.contains(&format!("nick:{PASSWORD}")));
     assert!(text.contains("instance-id: guesthouse-m-"));
 
@@ -923,4 +936,103 @@ fn a_driver_folder_counts_only_for_the_guest_whose_files_it_holds() {
     assert!(steps.lab_folder(driver::SETUP).is_none(), "a Linux package is not a Windows install's");
     assert!(steps.lab_folder(driver::LINUX_SCRIPT).is_some());
     let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
+fn answers_are_private_and_cleaned_up_even_when_preparation_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("answers-private");
+    let folder = world.machines.join("m");
+    let mut guest = Control::default();
+    let mut steps =
+        RealSteps { setup: world.setup(Guest::Windows, false), transport: &mut Network, control: &mut guest };
+    assert!(steps.start_installer(false).is_err());
+    assert!(!folder.join("answers").exists());
+    steps.setup = world.setup(Guest::Debian, false);
+    steps.start_installer(false).unwrap();
+    assert_eq!(fs::metadata(folder.join("answers.iso")).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!folder.join("answers").exists());
+    // File cleanup must still run if saving the detached state fails.
+    fs::remove_file(folder.join(MACHINE_FILE)).unwrap();
+    assert!(steps.forget_answers().is_err());
+    assert!(!folder.join("answers.iso").exists());
+    fs::remove_dir_all(world.root).unwrap();
+}
+
+#[test]
+fn cloud_config_keeps_names_and_norwegian_keyboard_codes_as_strings() {
+    let keyboard = Some(crate::keyboard_layout::Xkb { layout: "no", variant: "" });
+    let (user, host, desktop) = ("null", "2026", ubuntu::Desktop::Gnome);
+    let text = ubuntu::user_data(user, host, "UTC", desktop, keyboard);
+    assert!(text.contains("username: 'null'") && text.contains("hostname: '2026'"));
+    assert!(text.contains("layout: 'no'"));
+    for data in [debian::user_data, fedora::user_data] {
+        let text = data(user, host, "UTC", desktop, keyboard);
+        assert!(text.contains("name: 'null'") && text.contains("hostname: '2026'"));
+        assert!(text.contains(" null gnome no "));
+    }
+    for meta in [ubuntu::meta_data("2026"), debian::meta_data("2026", 1)] {
+        assert!(meta.contains("local-hostname: '2026'"));
+    }
+}
+
+#[test]
+fn linux_driver_media_contains_only_the_signed_release() {
+    use crate::install::fake::FakeSite;
+    let world = World::new("linux-release");
+    let setup = world.setup(Guest::Ubuntu, false);
+    let mut site = FakeSite::default();
+    let dir = driver::fetch_package_of(&driver::LINUX, &mut site, &setup.downloads).unwrap();
+    fs::write(dir.join("notes.txt"), "local notes").unwrap();
+    let mut control =
+        Control { says: vec![(5_000, ubuntu::marker::DRIVER_INSTALLED.into())], ..Default::default() };
+    let mut steps = RealSteps { setup, transport: &mut site, control: &mut control };
+    steps.linux_driver(&mut |_| true).unwrap();
+    control.stick_files.sort();
+    assert_eq!(control.stick_files, [driver::LINUX.manifest, driver::LINUX_SCRIPT]);
+    assert!(driver::release_files(&driver::LINUX, &dir, &[]).is_none());
+    fs::write(dir.join(driver::LINUX_SCRIPT), "incomplete").unwrap();
+    assert!(driver::release_files(&driver::LINUX, &dir, &site.release_keys()).is_none());
+    fs::remove_dir_all(world.root).unwrap();
+}
+
+/// The stand-in's network as the real one is checked: its made-up lists carry no publisher's signature.
+struct Unsigned;
+
+impl Transport for Unsigned {
+    fn head(&mut self, url: &str) -> Result<fetch::Head, fetch::FetchError> {
+        Network.head(url)
+    }
+
+    fn get_from(
+        &mut self,
+        url: &str,
+        _from: u64,
+        _out: &mut dyn std::io::Write,
+        _progress: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(), fetch::FetchError> {
+        panic!("nothing is downloaded on the word of an unsigned list: {url}")
+    }
+
+    fn text(&mut self, url: &str) -> Result<String, fetch::FetchError> {
+        if url.ends_with(ubuntu::SUMS_SIGNATURE_FILE) {
+            return Ok(include_str!("../testdata/ubuntu-26.04-arm64-SHA256SUMS.gpg").to_owned());
+        }
+        Network.text(url)
+    }
+}
+
+#[test]
+fn a_list_of_checksums_its_publisher_did_not_sign_downloads_nothing() {
+    for (guest, name) in [(Guest::Ubuntu, "unsigned-ubuntu"), (Guest::Fedora, "unsigned-fedora")] {
+        let world = World::new(name);
+        let mut control = Control::default();
+        let info = run_on(&world, guest, Source::Download, &mut control, false, None, &mut Unsigned);
+        assert_eq!(info.state, Phase::Failed);
+        let failure = info.failure.clone().unwrap();
+        assert_eq!(failure.code.as_deref(), Some("unsigned_checksums"), "{}", failure.reason);
+        assert!(failure.reason.contains("nothing was downloaded"), "{}", failure.reason);
+        assert!(control.started.is_empty(), "no machine starts");
+        let _ = fs::remove_dir_all(world.root);
+    }
 }

@@ -284,7 +284,11 @@ fn windows_express_opens_microsoft_and_sends_only_verified_media_without_credent
     let vm = details(&app);
     assert_eq!((vm.cores.value, vm.ram.value, vm.disk.value), (2, 4, 64));
     assert!(!vm.cores.can_less && !vm.ram.can_less && !vm.disk.can_less);
-    assert!(vm.disc.unwrap().subtitle.contains("26100"));
+    let source = vm.disc.unwrap().subtitle;
+    assert!(source.contains("26100") && source.contains("de-DE"));
+    assert!(vm.verdict_text.contains("clipboard helper") && vm.verdict_text.contains("Sign in again"));
+    assert!(vm.access.unwrap().note.contains("Firewall"));
+    assert!(app.build_model().areas.new_machine.dialog.unwrap().note.unwrap().contains("SHA-256"));
     assert!(app.build_model().areas.new_machine.dialog.unwrap().can_create);
     ui(&mut app, NewMachineAction::Create);
     let Op::Install { windows_express, account, password, file, cores, memory_mb, disk_gb, .. } =
@@ -328,6 +332,36 @@ fn windows_express_progress_distinguishes_interactive_setup_failure_and_skipped_
     info.quiet_minutes = Some(6);
     assert!(view(&info).subtitle.contains("6 min"));
     info.finish_step(Step::InstallSystem);
+    let mut verified = info.clone();
+    verified.finish_step(Step::InstallDriver);
+    verified.finish_step(Step::FirstStart);
+    let summary = view(&verified).subtitle;
+    assert!(summary.contains("No component report"));
+    use guesthouse_core::guest_channel::health::{State, Tools};
+    verified.windows_tools = Some(Tools {
+        graphics: State::Ready,
+        version: [0, 3, 242, 0],
+        clipboard: State::Ready,
+        osmose: State::Installed,
+        decoder: State::Ready,
+        share: State::Installed,
+        ssh: State::Missing,
+        rdp: State::Ready,
+        lean: State::Ready,
+    });
+    let summary = view(&verified).subtitle;
+    assert!(summary.contains("running 0.3.242.0") && summary.contains("Clipboard helper — running"));
+    assert!(summary.contains("Osmose — not active. Update Tools"));
+    assert!(summary.contains("Video decoder — registered") && summary.contains("Shared drive"));
+    assert!(!summary.contains("SSH"));
+    assert!(!summary.contains("requested"));
+    verified.ssh = true;
+    verified.lean = true;
+    let summary = view(&verified).subtitle;
+    assert!(summary.contains("Lean Windows — completed") && !summary.contains("Remote Desktop"));
+    assert!(summary.contains("SSH — missing. Check OpenSSH Server"));
+    verified.remote_desktop = true;
+    assert!(view(&verified).subtitle.contains("Remote Desktop"));
     info.fail(Step::InstallDriver, Some("driver".into()), "driver failed");
     let failed = view(&info);
     assert_eq!(failed.subtitle, "driver failed");
@@ -336,4 +370,148 @@ fn windows_express_progress_distinguishes_interactive_setup_failure_and_skipped_
     assert!(info.open_without_driver());
     info.finish_step(Step::FirstStart);
     assert!(view(&info).subtitle.contains("without verified drivers"));
+}
+
+#[test]
+fn switching_from_windows_does_not_enable_hidden_options_for_linux() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut agent) = new_app(tmp.path());
+    open_kind(&mut app, MacNewKind::Windows);
+    ui(&mut app, NewMachineAction::ToggleRemoteDesktop);
+    ui(&mut app, NewMachineAction::ToggleSsh);
+    ui(&mut app, NewMachineAction::ToggleLean);
+    ui(&mut app, NewMachineAction::Back);
+    ui(
+        &mut app,
+        NewMachineAction::Pick(MacNewKind::ALL.iter().position(|&k| k == MacNewKind::Linux).unwrap()),
+    );
+    ui(&mut app, NewMachineAction::Create);
+    let Op::Install { remote_desktop, ssh, lean, .. } = agent.next_install() else { panic!() };
+    assert_eq!((remote_desktop, ssh, lean), (Some(false), Some(false), Some(false)));
+}
+
+#[test]
+fn each_linux_sheet_has_a_fresh_password_and_drops_it_when_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut agent) = new_app(tmp.path());
+    open_kind(&mut app, MacNewKind::Linux);
+    let first = app.areas.new_machine.password.clone();
+    open_kind(&mut app, MacNewKind::Linux);
+    let second = &app.areas.new_machine.password;
+    assert!(&first != second);
+    assert!(guesthouse_core::install::password::check(second).is_ok());
+    ui(&mut app, NewMachineAction::Create);
+    agent.next_install();
+    assert!(app.areas.new_machine.password.is_empty());
+    open_kind(&mut app, MacNewKind::Linux);
+    ui(&mut app, NewMachineAction::Cancel);
+    assert!(app.areas.new_machine.password.is_empty());
+}
+
+#[test]
+fn linux_account_errors_stay_in_the_sheet_and_password_spaces_are_preserved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut agent = StandInAgent::listen(tmp.path());
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    open_kind(&mut app, MacNewKind::Linux);
+    app.areas.new_machine.user = "Upper Case".into();
+    app.areas.new_machine.password = "no:colon".into();
+    let vm = details(&app).account.unwrap();
+    assert!(vm.user_problem.is_some() && vm.password_problem.is_some());
+    ui(&mut app, NewMachineAction::Create);
+    assert!(app.areas.new_machine.open && shell.keychain.lock().unwrap().is_empty());
+    app.areas.new_machine.user = "desk".into();
+    app.areas.new_machine.password.clear();
+    assert!(!app.build_model().areas.new_machine.dialog.unwrap().can_create);
+    let typed = " a & 'word' ";
+    app.areas.new_machine.password = typed.into();
+    ui(&mut app, NewMachineAction::Create);
+    let Op::Install { password: Some(sent), .. } = agent.next_install() else { panic!() };
+    assert!(sent.0 == typed && shell.keychain.lock().unwrap().values().any(|pw| pw == typed));
+}
+
+#[test]
+fn two_linux_installs_with_the_same_account_keep_both_keychain_entries() {
+    use crate::actions::library::saved_password;
+    use crate::shell::prefs::keychain_service;
+    use guesthouse_core::install::{
+        plan::Plan,
+        state::{InstallInfo, Source},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut agent = StandInAgent::listen(tmp.path());
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    let mut entries = Vec::new();
+    for name in ["Personal", "Work"] {
+        open_kind(&mut app, MacNewKind::Linux);
+        type_name(&mut app, name);
+        app.areas.new_machine.user = "desk".into();
+        ui(&mut app, NewMachineAction::Create);
+        let Op::Install { keychain_id: Some(id), account: Some(account), password: Some(pw), .. } =
+            agent.next_install()
+        else {
+            panic!()
+        };
+        let mut info = InstallInfo::new(name, &Plan::for_guest(Guest::Ubuntu), Source::Download);
+        info.account = account;
+        info.keychain_id = Some(id);
+        entries.push((info, pw));
+    }
+    assert_eq!(shell.keychain.lock().unwrap().len(), 2);
+    for (info, pw) in &entries {
+        assert!(saved_password(&app, info).as_ref() == Some(&pw.0));
+    }
+    // Older machines keep their existing lookup. A missing new item never reads that one.
+    let mut legacy = entries[0].0.clone();
+    legacy.keychain_id = None;
+    let service = keychain_service(app.custom_support_dir, None);
+    shell.keychain.lock().unwrap().clear();
+    shell.keychain.lock().unwrap().insert((service, legacy.account.clone()), "older".into());
+    assert!(saved_password(&app, &legacy).as_deref() == Some("older"));
+    assert!(saved_password(&app, &entries[0].0).is_none());
+}
+
+#[test]
+fn a_failed_keychain_write_keeps_the_install_sheet_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _agent = StandInAgent::listen(tmp.path());
+    let shell = Arc::new(MockShell { keychain_locked: true, ..MockShell::new() });
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    open_kind(&mut app, MacNewKind::Linux);
+    ui(&mut app, NewMachineAction::Create);
+    assert!(app.areas.new_machine.open);
+    assert!(!app.areas.new_machine.password.is_empty());
+    assert!(shell.keychain.lock().unwrap().is_empty());
+}
+
+#[test]
+fn linux_sizes_follow_the_host_and_keep_manual_choices_across_distributions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut agent) = new_app(tmp.path());
+    app.telemetry = Some(guesthouse_core::telemetry::TelemetrySnapshot {
+        host_total_memory_bytes: 8 << 30,
+        host_available_memory_bytes: 6 << 30,
+        host_cpu_count: 8,
+        total_guest_allocated_mb: 0,
+        total_guest_resident_bytes: 0,
+        machines: vec![],
+    });
+    for kind in [MacNewKind::LinuxIso, MacNewKind::Linux] {
+        open_kind(&mut app, kind);
+        let vm = details(&app);
+        assert_eq!((vm.cores.value, vm.ram.value, vm.disk.value), (4, 4, 32));
+    }
+    ui(&mut app, NewMachineAction::Ram(1));
+    ui(&mut app, NewMachineAction::ChooseSystem(1));
+    assert_eq!(details(&app).ram.value, 5);
+    app.telemetry.as_mut().unwrap().host_total_memory_bytes = 6 << 30;
+    assert!(!app.build_model().areas.new_machine.dialog.unwrap().can_create);
+    ui(&mut app, NewMachineAction::Create);
+    assert!(app.areas.new_machine.open);
+    ui(&mut app, NewMachineAction::Ram(-1));
+    ui(&mut app, NewMachineAction::Create);
+    let Op::Install { cores, memory_mb, disk_gb, .. } = agent.next_install() else { panic!() };
+    assert_eq!((cores, memory_mb, disk_gb), (Some(4), Some(4096), Some(32)));
 }

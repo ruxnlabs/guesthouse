@@ -84,6 +84,47 @@ After the first administrator sign-in the installer runs the graphics package an
 
 Once Windows Setup starts, shut down the guest to pause it. Choose **Try Again** to resume with the existing disk and firmware. A failed Tools check keeps the RUXN drive attached for repair. Follow the error on screen before retrying. For later driver updates shut down the guest and use **Display**. The existing updater checks the signed release, applies it on the next boot and verifies the active driver, including after a required restart.
 
+Express shows a Windows report after sign-in. Open **Display** to check again. The report checks helper processes in the active session, both decoder registrations, the shared drive and selected services. It does not play a video or try a network login.
+
+Windows serial ports use the prefix `com.ruxn.guesthouse.`. The installer grants interactive users read and write access to the clipboard device alone. The SYSTEM agent renews device permissions when it opens its port. It never grants interactive access to a whole class. A migration from the old class rule restarts Windows once.
+
+| Port | Who uses it |
+| --- | --- |
+| `agent` | GuesthouseAgent, SYSTEM. No interactive access. |
+| `clipboard` | The signed-in user's clipboard and drag and drop helper. |
+| `apps` | The signed-in user's Osmose helper, only when Osmose is enabled. |
+| `vdec` | The Media Foundation decoder loaded into a user's player. |
+
+Shared drives use WebDAV through the Windows WebClient service. They have no serial port.
+
+To remove the Mac guest tools and Guesthouse Graphics, finish any pending update, close Windows applications and run this in an administrator PowerShell window inside the guest.
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Guesthouse\guesthouse-remove.ps1"
+
+Restart Windows afterwards. The script lists what was removed and what remains. To also remove the current package's driver certificate or turn off test signing, append `-RemoveCertificate` or `-DisableTestSigning` to the same command **before** uninstalling. Other test drivers may stop working. VirtIO drivers, personal files and Windows settings without a saved previous value stay in place.
+
+### Updating Windows Tools
+
+Shut Windows down and choose **Display → Update Windows Tools**. Start Windows
+and sign in after any required restart. Display shows the agent's report when
+you reopen it. A graphics driver update also carries the session helpers.
+Guests predating the startup task need the one-time administrator command shown
+in Display. App bundles with GuesthouseOsmose.exe install it for each sign-in.
+
+### Unattended Windows sign-in
+
+For new non-Express Windows installations, the first sign-in installs the driver.
+The reboot signs in once more to finish desktop setup. Windows asks for credentials
+on subsequent starts. The elevated cleanup task removes the Winlogon password,
+the LSA secret and the cached answer file. It disables automatic sign-in even if
+the desktop script fails to finish within 150 seconds.
+
+Only automation that needs a desktop after every reboot should include
+`"keep_windows_auto_logon": true` in its `install` or `start_over` request. Windows
+then keeps the password as an LSA secret. Anyone with console access can use the
+account after a restart. The app leaves this off. Express and Linux reject the
+option. Updating the tools on an existing machine leaves its sign-in settings alone.
+
 See `mac/README.md` for how to build it.
 
 ## Nightly builds

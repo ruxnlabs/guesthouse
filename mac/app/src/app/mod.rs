@@ -368,6 +368,10 @@ impl App {
                     e.machine.id.clone(),
                     e.machine.folder.clone(),
                     drivers::supported(e),
+                    self.tab == TabId::Display
+                        && self.selected.as_ref() == Some(&e.machine.id)
+                        && e.machine.kind == "windows"
+                        && !e.is_installing(),
                     e.install.as_ref().map(|i| i.guest),
                     e.is_running(),
                     e.is_busy(),
@@ -377,7 +381,7 @@ impl App {
         let worker = thread::Builder::new().name("machine-cache".into()).spawn(move || {
             let mut drivers = HashMap::new();
             let mut sec = HashMap::new();
-            for (id, folder_str, supported, guest, running, busy) in items {
+            for (id, folder_str, supported, check_tools, guest, running, busy) in items {
                 let m_folder = std::path::Path::new(&folder_str);
                 if supported {
                     let run_dir = store::run_folder(&machines_dir, &id);
@@ -395,6 +399,9 @@ impl App {
                         driver_update::Machine { support: &support, folder: m_folder, run_folder: &run_dir };
                     let status = driver_update::status(&dm, busy);
                     let mut info = CachedDriverInfo::from_status(&status);
+                    if check_tools && running {
+                        info.windows_tools = guest_channel::health::check(&run_dir.join("agent.sock"));
+                    }
                     info.host_advice = guest.and_then(|g| {
                         driver_update::published_host_advice(&support, g, &host_version, &status)
                     });

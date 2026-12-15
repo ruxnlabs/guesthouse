@@ -258,6 +258,31 @@ mod tests {
         assert_eq!(standard_version(b"alpine-std 3.25.0 x86_64"), None);
         assert_eq!(standard_version(b"alpine-std custom aarch64"), None);
         assert_eq!(standard_version(b"ubuntu 26.04 aarch64"), None);
+        // A label is the image's own word: only three plain numbers count, and no other byte.
+        for label in [
+            &b"alpine-std 3..0 aarch64"[..],
+            b"alpine-std 3.25 aarch64",
+            b"alpine-std 3.25.0.1 aarch64",
+            b"alpine-std 3.25.0/../x aarch64",
+            b"alpine-std 3.25.0\n aarch64",
+            b"alpine-std \xff.25.0 aarch64",
+            b"alpine-std  aarch64",
+            b"",
+        ] {
+            assert_eq!(standard_version(label), None, "{label:?}");
+        }
+        // An image that ends before its volume descriptor, and one with Alpine's label and nothing
+        // a disc has behind it: neither is Alpine's standard image.
+        let dir = tempfile::tempdir().unwrap();
+        let short = dir.path().join("short.iso");
+        fs::write(&short, vec![0; 16 * 2048 + 71]).unwrap();
+        assert_eq!(standard_iso(&short), None);
+        let mut hollow = vec![0u8; 20 * 2048];
+        hollow[16 * 2048..16 * 2048 + 7].copy_from_slice(b"\x01CD001\x01");
+        hollow[16 * 2048 + 40..16 * 2048 + 72].copy_from_slice(b"alpine-std 3.25.0 aarch64       ");
+        let hollow_iso = dir.path().join("hollow.iso");
+        fs::write(&hollow_iso, hollow).unwrap();
+        assert_eq!(standard_iso(&hollow_iso), None);
         assert!(driver_bundle("3.24.0").is_none());
         let files = ".alpine-release\napks/.boot_repository\nboot/modloop-lts\n";
         assert!(standard_contents(files));

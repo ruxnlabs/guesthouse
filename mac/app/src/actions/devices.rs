@@ -270,6 +270,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::StartOver {
+                keep_windows_auto_logon: false,
                 machine: id,
                 guest: Some(entry.machine.kind.clone()),
                 file: None,

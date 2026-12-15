@@ -2612,6 +2612,7 @@ dependencies = [
  "guesthouse-answers-core",
  "guesthouse-basics",
  "guesthouse-carry-core",
+ "guesthouse-catalog-core",
  "guesthouse-clipboard-core",
  "guesthouse-guest-names-core",
  "guesthouse-helper-mac",

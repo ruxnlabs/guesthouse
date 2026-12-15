@@ -51,6 +51,8 @@ guesthouse-guest-names-core.workspace = true
 guesthouse-snapshot-core.workspace = true
 # Whether a newer Guesthouse is out, for every host.
 guesthouse-update-check.workspace = true
+# The distributions' pinned OpenPGP keys, which sign the checksum lists of the ARM64 images too.
+guesthouse-catalog-core.workspace = true
 # Shared MCP wire/encoding/input contract for `guesthouse-vm mcp-screen`.
 guesthouse-mcp-core.workspace = true
 

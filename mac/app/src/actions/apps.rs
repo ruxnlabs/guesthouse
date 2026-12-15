@@ -65,22 +65,27 @@ pub fn page(app: &App, entry: &MachineEntry) -> Option<AppsVm> {
     vm.graphics_advice =
         app.driver_cache.get(&m.id).and_then(|d| d.installed.as_deref()).and_then(viewer::graphics_advice);
     let active = ready && run(app, &m.id).join("apps.active").exists();
-    if helper().is_some() && !active {
+    let tools = guesthouse_core::driver_update::clipboard_parts::record(Path::new(&m.folder));
+    let managed = tools.helper_version >= 4 && tools.helper_failed.is_none();
+    let bundled = helper().is_some();
+    let guidance = if managed {
+        "Guesthouse Tools starts Osmose automatically when you sign in to Windows."
+    } else if bundled {
+        "For automatic startup, shut down Windows and choose Display → Update Windows Tools. On older guests you can copy GuesthouseOsmose.exe to the desktop, open it and add a shortcut in shell:startup."
+    } else {
+        "This build does not include the Osmose helper. Use a Mac build with GuesthouseOsmose.exe to update Windows Tools."
+    };
+    vm.note = Some(match vm.note {
+        Some(restart) => format!("{restart} {guidance}"),
+        None => guidance.into(),
+    });
+    if !managed && bundled && !active {
         vm.setup = Some(guesthouse_ui::areas::devices::ButtonVm {
             label: "Copy Osmose Helper to Windows Desktop".into(),
             action: guesthouse_ui::areas::devices::DevicesAction::OpenApp("setup".into()),
             enabled: ready && m.guest_agent.is_some(),
             destructive: false,
         });
-        if ready {
-            vm.note = Some(
-                concat!(
-                    "For first use, copy GuesthouseOsmose.exe to Windows and open it there. ",
-                    "Add a shortcut in shell:startup to run it at sign-in."
-                )
-                .into(),
-            );
-        }
     }
     let pins = viewer::pins(Path::new(&m.folder));
     let mut add = |id: &str, name: &str, subtitle: &str| {
@@ -230,9 +235,7 @@ pub fn found(app: &mut App, id: String, result: Result<Vec<Program>, String>) {
 }
 
 fn helper() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let file = exe.parent()?.parent()?.join("Resources/GuesthouseOsmose.exe");
-    file.is_file().then_some(file)
+    guesthouse_core::install::windows::osmose_helper()
 }
 
 pub fn cancel(app: &mut App, id: &str) {

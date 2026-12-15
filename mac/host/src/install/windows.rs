@@ -16,16 +16,30 @@ use guesthouse_answers_core::linux_host::zones;
 use guesthouse_answers_core::windows_host::escape;
 use std::path::{Path, PathBuf};
 
+/// Both the app and its agent have the signed app's Resources folder as a sibling.
+pub fn osmose_helper() -> Option<PathBuf> {
+    osmose_in(&std::env::current_exe().ok()?)
+}
+
+fn osmose_in(executable: &Path) -> Option<PathBuf> {
+    let contents = executable.parent()?.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let file = contents.join("Resources/GuesthouseOsmose.exe");
+    std::fs::symlink_metadata(&file).ok()?.is_file().then_some(file)
+}
+
 mod media;
 mod scripts;
 pub use guesthouse_answers_core::linux_host::editions::WINDOWS_EDITION as EDITION;
 pub use media::{Installer, inspect_installer};
 pub use scripts::{
-    CLIPBOARD_INSTALL_FILE, CLIPBOARD_SOURCE_FILE, FIRST_LOGON_FILE, FIRST_START_FILE, STATUS_BYTES,
-    STATUS_FILE, clipboard_files, clipboard_helper_files, first_logon_script, first_logon_script_with,
-    first_start_script,
+    CLIPBOARD_INSTALL_FILE, CLIPBOARD_SOURCE_FILE, FIRST_LOGON_FILE, FIRST_START_FILE, OSMOSE_LOGON_FILE,
+    REMOVE_FILE, STATUS_BYTES, STATUS_FILE, clipboard_files, clipboard_helper_files, first_logon_script,
+    first_logon_script_with, first_start_script,
 };
-pub(crate) use scripts::{logon_script, say_helper};
+pub(crate) use scripts::{SIGN_IN_FILE, SIGN_IN_SCRIPT, logon_script, say_helper};
 
 /// Microsoft's own page for the ARM installer, which the app opens for the person.
 pub const INSTALLER_PAGE: &str = "https://www.microsoft.com/software-download/windows11arm64";
@@ -259,7 +273,7 @@ fn answer_file(answers: &Answers, express: bool) -> String {
       </UserAccounts>
       <AutoLogon>
         <Enabled>true</Enabled>
-        <LogonCount>3</LogonCount>
+        <LogonCount>2</LogonCount>
         <Username>{account}</Username>
         <Password><Value>{password}</Value><PlainText>true</PlainText></Password>
       </AutoLogon>

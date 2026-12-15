@@ -5,6 +5,7 @@
 //! owner-only Unix domain socket inside the machine's run folder. Each request is one JSON object
 //! line and returns one JSON object line. A helper can advertise a multi-request file transfer.
 
+pub mod health;
 pub mod scripts;
 
 use crate::{driver_version, store};
@@ -21,8 +22,8 @@ pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Linux helper 4 advertises persistent file drops.
 pub const HELPER_VERSION: u64 = 4;
-/// Windows helper 3 flushes the guest's disks before a running snapshot (`sync`).
-pub const WINDOWS_HELPER_VERSION: u64 = 3;
+/// Windows helper 4 reports tools health, renews per-port access and checks the Lean directory.
+pub const WINDOWS_HELPER_VERSION: u64 = 4;
 /// One deadline covers detection, scheduling and confirmation after resume.
 pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The first probe waits three seconds, subsequent ones at least one second.

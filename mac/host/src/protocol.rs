@@ -144,9 +144,15 @@ pub enum Op {
         /// Keep the licence and account prompts in Windows Setup. No credentials are sent.
         #[serde(default)]
         windows_express: bool,
+        /// Keep signing in after unattended Windows setup (automation only).
+        #[serde(default)]
+        keep_windows_auto_logon: bool,
         /// Custom guest account name; left out, derived from the Mac user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
+        /// Non-secret keychain item identifier scoped to this installation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keychain_id: Option<[u8; 16]>,
         /// The password of the guest's account, made by the app and kept in the Mac's Keychain.
         /// The agent holds it in memory and writes it to the answer files only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +188,8 @@ pub enum Op {
     /// Reinstalls an existing stopped machine in place, erasing its disk and snapshots.
     StartOver {
         machine: String,
+        #[serde(default)]
+        keep_windows_auto_logon: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

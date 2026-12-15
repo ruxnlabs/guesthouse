@@ -555,6 +555,42 @@ fn updates_accent_custom_colors_and_backdrop_in_model_and_prefs() {
 }
 
 #[test]
+fn windows_tools_offer_is_independent_of_the_graphics_package_and_requires_a_stopped_vm() {
+    use crate::app::drivers::CachedDriverInfo;
+    use guesthouse_ui::areas::display::{DisplayAction, DisplayRow};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "Windows", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    for (state, pending, command) in
+        [("stopped", false, None), ("running", false, None), ("running", true, Some("once"))]
+    {
+        app.machines[0].state = state.into();
+        app.driver_cache.insert("win".into(), CachedDriverInfo::from_status(&serde_json::json!({
+            "offers": [], "clipboard": {"offer": {"enabled": true}, "pending": pending, "command": command}
+        })));
+        let model = app.build_model();
+        let tools = model.machines[0]
+            .areas
+            .display
+            .display_rows
+            .iter()
+            .find_map(|r| match r {
+                DisplayRow::Note(note) if note.id == "mac_windows_tools" => Some(note),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tools.block.as_deref(), command);
+        if pending {
+            assert!(tools.buttons.is_empty());
+        } else {
+            assert_eq!(tools.buttons[0].action, DisplayAction::UpdateWindowsTools);
+            assert_eq!(tools.buttons[0].enabled, state == "stopped");
+        }
+    }
+}
+
+#[test]
 fn driver_update_button_uses_the_package_offer_and_requires_a_stopped_vm() {
     use crate::app::drivers::CachedDriverInfo;
     use guesthouse_core::install::{
@@ -748,6 +784,28 @@ fn app_windows_offer_display_settings_only_for_older_reported_drivers() {
     }
     app.driver_cache.clear();
     assert!(page(&app).graphics_advice.is_none());
+}
+
+#[test]
+fn app_windows_only_promise_automatic_start_for_a_confirmed_managed_install() {
+    use guesthouse_core::driver_update::clipboard_parts::{keep_heard, parse};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "win", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows))));
+    let folder = tmp.path().join("Machines/win");
+    for (report, automatic) in
+        [("ok ready-v2", false), ("ok ready-v3", false), ("ok ready-v4", true), ("failed 0xosmose", false)]
+    {
+        keep_heard(&folder, &parse(&format!("guesthouse: clipboard-helper {report}")));
+        let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
+        let note = page.note.unwrap();
+        assert_eq!(note.contains("starts Osmose automatically"), automatic, "{note}");
+        if automatic {
+            assert!(page.setup.is_none());
+        }
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ use guesthouse_basics::json_file::write_json;
 use std::fs;
 use std::path::Path;
 
-const FILES_TO_WIPE: [&str; 8] = [
+const FILES_TO_WIPE: [&str; 13] = [
     "disk.img",
     "vars.fd",
     "stick.img",
@@ -21,6 +21,11 @@ const FILES_TO_WIPE: [&str; 8] = [
     "install.json",
     "driver-version.txt",
     "driver-request.json",
+    "driver-update.json",
+    "driver-update-last.json",
+    "start-task.txt",
+    "helper-version.txt",
+    "clipboard-parts.json",
     "screen-mode",
 ];
 
@@ -169,7 +174,20 @@ mod tests {
         fs::create_dir_all(folder.join("snapshots")).unwrap();
         fs::write(folder.join("snapshots/1.img"), "snap").unwrap();
 
+        let tools = [
+            "driver-update.json",
+            "driver-update-last.json",
+            "start-task.txt",
+            "helper-version.txt",
+            "clipboard-parts.json",
+        ];
+        for file in tools {
+            fs::write(folder.join(file), "old").unwrap();
+        }
         reset_machine(&folder, Guest::Ubuntu, 2, 4096).unwrap();
+        for file in tools {
+            assert!(!folder.join(file).exists(), "{file}");
+        }
 
         assert!(!folder.join("disk.img").exists());
         assert!(!folder.join("snapshots").exists());
