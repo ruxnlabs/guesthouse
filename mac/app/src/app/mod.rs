@@ -147,6 +147,7 @@ pub struct App {
     pub pending_shut_down: Option<String>,
     pub pending_force_off: Option<String>,
     pub pending_screen: Option<String>,
+    pub pending_osmose: Option<(String, String)>,
     pub pending_share: Option<String>,
     pub pending_pair: Option<String>,
     pub pending_accept: Option<String>,
@@ -241,6 +242,7 @@ impl App {
             pending_shut_down: opts.shut_down_machine.clone(),
             pending_force_off: opts.force_off_machine.clone(),
             pending_screen: opts.screen_machine.clone(),
+            pending_osmose: opts.osmose.clone(),
             pending_share: opts.share_machine.clone(),
             pending_pair: opts.pair_machine.clone(),
             pending_accept: opts.accept_machine.clone(),
@@ -266,7 +268,10 @@ impl App {
     }
 
     pub fn entry(&self, id: &str) -> Option<&MachineEntry> {
-        self.machines.iter().find(|m| m.machine.id == id || m.machine.name == id)
+        self.machines
+            .iter()
+            .find(|m| m.machine.id == id)
+            .or_else(|| self.machines.iter().find(|m| m.machine.name == id))
     }
 
     pub fn current(&self) -> Option<&MachineEntry> {

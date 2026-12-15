@@ -148,6 +148,8 @@ pub struct ProgramVm {
     /// Its Open was pressed and the opening has not finished.
     pub opening: bool,
     pub in_launcher: bool,
+    #[cfg(target_os = "macos")]
+    pub mac_shortcut: Option<(String, bool)>,
 }
 
 /// The Devices area's switches.
@@ -231,6 +233,8 @@ pub enum DevicesAction {
     OpenApp(String),
     /// Put the program with this app id in this desktop's launcher, or take it out.
     Launcher(String, bool),
+    #[cfg(target_os = "macos")]
+    MacShortcut(String, String, bool),
     /// Mac: reveal the machine's folder in Finder.
     ShowInFinder,
     /// Mac: reinstall the machine in place.

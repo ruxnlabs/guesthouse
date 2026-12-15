@@ -162,6 +162,7 @@ impl ScreenSession {
                 on_output_gain: Some(cb_output_gain),
                 on_output_retry: Some(cb_output_retry),
                 on_will_terminate: Some(cb_will_terminate),
+                app_pins: Some(apps::pins),
             };
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let ui = unsafe {

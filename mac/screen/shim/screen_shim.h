@@ -51,6 +51,7 @@ typedef struct {
     void (*on_output_gain)(void *ctx, int level, bool muted);
     void (*on_output_retry)(void *ctx);
     void (*on_will_terminate)(void *ctx);
+    char *(*app_pins)(const char *folder); // JSON, freed by the caller.
 } GHScreenCallbacks;
 
 typedef struct GHScreenUI GHScreenUI;

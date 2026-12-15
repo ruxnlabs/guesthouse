@@ -42,6 +42,7 @@ pub enum Kind {
     Create,
     CheckStart,
     CheckInstaller,
+    MacShortcut,
 }
 
 impl Kind {
@@ -66,6 +67,7 @@ impl Kind {
             Self::Export => "Exporting…",
             Self::Create => "Creating…",
             Self::CheckInstaller => "Checking the Windows ISO…",
+            Self::MacShortcut => "Updating Mac Applications…",
             Self::CheckStart => "Checking memory and disk…",
         }
     }

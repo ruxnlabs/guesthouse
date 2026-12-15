@@ -88,6 +88,9 @@ pub fn act(app: &mut App, action: DevicesAction) {
     match action {
         DevicesAction::Toggle(DevicesSwitch::AppWindows) => super::apps::toggle(app, &entry),
         DevicesAction::OpenApp(key) => super::apps::open(app, &entry, key),
+        DevicesAction::MacShortcut(machine, key, add) => {
+            super::apps::shortcuts::change(app, &entry, machine, key, add)
+        }
         DevicesAction::LookAtApps => super::apps::look(app),
         DevicesAction::Launcher(key, on) => super::apps::pin(app, &entry, key, on),
         DevicesAction::ShowAllApps => super::apps::show_all(app, id),
@@ -298,8 +301,11 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 && let Some(e) = app.entry(&mid).cloned()
                 && !work::refuse(app, &mid)
             {
+                let cleanup = super::apps::shortcuts::cleanup(app, &mid);
                 if app.shell.move_to_trash(&e.machine.folder) {
                     app.set_toast(format!("Moved '{}' to Trash", e.machine.name), false);
+                    cleanup(app);
+                    super::apps::cancel(app, &mid);
                     app.selected = None;
                     app.reload_machines();
                 } else {
