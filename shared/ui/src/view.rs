@@ -923,13 +923,14 @@ impl Render for GuesthouseView {
                     .right(px(18.0))
                     .max_w(px(420.0))
                     .rounded(px(10.0))
-                    .bg(if toast.is_error { p.red_bg } else { p.surface0 })
+                    .bg(p.modal_bg)
+                    .shadow_lg()
                     .border_1()
                     .border_color(if toast.is_error { p.red } else { p.border_strong })
                     .px(px(14.0))
                     .py(px(10.0))
                     .text_size(px(12.5))
-                    .text_color(p.text)
+                    .text_color(if toast.is_error { p.red } else { p.text })
                     .on_click(move |_, w, cx| e_toast(UiAction::DismissToast, w, cx))
                     .child(toast.message.clone()),
             );

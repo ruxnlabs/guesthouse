@@ -143,7 +143,7 @@ fn machine_monitor_card(
         .justify_center();
 
     if let Some(preview) = drawn_preview(m) {
-        screen = screen.child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover));
+        screen = screen.child(img(preview.clone()).size_full().rounded(px(11.0)).object_fit(ObjectFit::Cover));
     } else {
         screen = screen.child(
             div()

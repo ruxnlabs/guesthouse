@@ -292,7 +292,7 @@ fn render_monitor(
         });
 
     if let Some(preview) = drawn_preview(m) {
-        frame = frame.child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover)).child(
+        frame = frame.child(img(preview.clone()).size_full().rounded(px(16.0)).object_fit(ObjectFit::Cover)).child(
             div()
                 .absolute()
                 .top(px(12.0))
@@ -403,16 +403,24 @@ fn render_telemetry_spine(m: &MachineVm, p: &Palette) -> Div {
         .w(px(320.0))
         .flex_shrink_0()
         .flex_col()
-        .child(spine_cell("Graphics", &m.graphics_summary, &m.graphics_detail, p.accent, p))
-        .child(spine_cell("Compute", &m.compute_summary, &m.compute_detail, p.muted, p))
-        .child(spine_cell("Network", &m.network_summary, &m.network_detail, p.muted, p))
-        .child(spine_cell("Access", &m.access_summary, &m.access_detail, p.muted, p))
+        .child(spine_cell("Graphics", &m.graphics_summary, &m.graphics_detail, p.accent, p, false))
+        .child(spine_cell("Compute", &m.compute_summary, &m.compute_detail, p.muted, p, true))
+        .child(spine_cell("Network", &m.network_summary, &m.network_detail, p.muted, p, true))
+        .child(spine_cell("Access", &m.access_summary, &m.access_detail, p.muted, p, true))
 }
 
-fn spine_cell(label: &str, value: &str, detail: &str, eyebrow_color: gpui::Rgba, p: &Palette) -> Div {
+fn spine_cell(
+    label: &str,
+    value: &str,
+    detail: &str,
+    eyebrow_color: gpui::Rgba,
+    p: &Palette,
+    top_rule: bool,
+) -> Div {
     monolith_cell(p)
         .flex_1()
         .justify_center()
+        .when(top_rule, |d| d.border_t_1().border_color(p.rule))
         .child(eyebrow(label, eyebrow_color))
         .child(
             div()

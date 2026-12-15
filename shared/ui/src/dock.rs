@@ -1,7 +1,7 @@
 //! Bottom floating live-blade machine dock replacing the bulky left sidebar.
 //!
 //! Keeps horizontal screen space dedicated to the GPU Stage monitor while offering single-click
-//! machine switching, live status dots, `+ New Machine`, Settings, Report, and Service health.
+//! machine switching, live status dots, `+ New Machine`, and Service health.
 
 use crate::components::DivWhenExt;
 use crate::icon_tiles;
@@ -48,9 +48,6 @@ pub fn render_dock(
 ) -> Div {
     let selected_key = (!fleet_open).then(|| model.current_machine().map(|m| m.key())).flatten();
     let e_new = emit_clone();
-    let e_settings = emit_clone();
-    let e_report = emit_clone();
-    let host_menu = model.areas.dialogs.menu;
 
     let mut strip = div()
         .id("dock-machine-strip")
@@ -222,26 +219,6 @@ pub fn render_dock(
         .border_color(p.rule)
         .when(model.machines.len() > 1, |d| d.child(fleet_btn))
         .child(new_btn)
-        .children((!host_menu).then(|| {
-            div()
-                .id("dock-settings")
-                .cursor(CursorStyle::PointingHand)
-                .text_size(px(11.5))
-                .text_color(p.subtext)
-                .hover(|s| s.text_color(p.text))
-                .on_click(move |_, w, cx| e_settings(UiAction::OpenSettings, w, cx))
-                .child("Settings")
-        }))
-        .children((!host_menu).then(|| {
-            div()
-                .id("dock-report")
-                .cursor(CursorStyle::PointingHand)
-                .text_size(px(11.5))
-                .text_color(p.subtext)
-                .hover(|s| s.text_color(p.text))
-                .on_click(move |_, w, cx| e_report(UiAction::OpenReport, w, cx))
-                .child("Report")
-        }))
         .children(service.map(|(svc_color, svc_text)| {
             div()
                 .flex()

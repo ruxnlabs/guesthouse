@@ -38,22 +38,24 @@ pub fn card(p: &Palette) -> Div {
 }
 
 /// Signature 1px hairline grid container (`ruxn.com` `.gridline` / monolith).
+///
+/// The background is painted on the rounded outer container itself rather than on square child
+/// cells, because GPUI clips `overflow_hidden()` to a rectangle and square child backgrounds
+/// would otherwise bleed into the four outer corners.
 pub fn monolith(p: &Palette) -> Div {
     div()
         .w_full()
         .min_w_0()
-        .overflow_hidden()
         .rounded(px(16.0))
-        .bg(p.rule)
+        .bg(p.card_bg)
         .border_1()
         .border_color(p.rule)
         .flex()
-        .gap(px(1.0))
 }
 
-/// One cell inside a [`monolith`] 1px hairline container.
-pub fn monolith_cell(p: &Palette) -> Div {
-    div().min_w_0().bg(p.card_bg).p(px(14.0)).flex().flex_col().gap(px(4.0))
+/// One transparent cell inside a [`monolith`] 1px hairline container.
+pub fn monolith_cell(_p: &Palette) -> Div {
+    div().min_w_0().p(px(14.0)).flex().flex_col().gap(px(4.0))
 }
 
 /// Tracked monospace uppercase eyebrow label (`ruxn.com` `.eyebrow`).

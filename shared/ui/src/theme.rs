@@ -103,8 +103,9 @@ impl Palette {
         os: WindowAppearance,
     ) -> Self {
         let os_is_dark = !matches!(os, WindowAppearance::Light | WindowAppearance::VibrantLight);
-        let opaque_modals = cfg!(any(target_os = "linux", target_os = "macos"));
-        let p = ThemePalette::build(flavor, accent, backdrop, custom, os_is_dark, opaque_modals);
+        // Window backdrop blur applies behind the window, not behind in-window overlays, so
+        // popups and sheets stay opaque on every OS to avoid unblurred text bleeding through.
+        let p = ThemePalette::build(flavor, accent, backdrop, custom, os_is_dark, true);
         Self {
             is_dark: p.is_dark,
             sidebar_bg: to_gpui(p.sidebar_bg),
@@ -175,9 +176,9 @@ mod tests {
         assert_eq!(resolve_flavor(ThemeFlavor::Custom, WindowAppearance::Light), ThemeFlavor::Custom);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
-    fn sheets_are_opaque_over_a_see_through_window_on_linux() {
+    fn sheets_are_opaque_over_a_see_through_window() {
         for backdrop in [BackdropMode::FrostedGlass, BackdropMode::Subtle] {
             for flavor in [ThemeFlavor::Dark, ThemeFlavor::Light] {
                 let p = Palette::build(

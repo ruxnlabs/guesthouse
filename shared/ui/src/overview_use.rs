@@ -2,7 +2,7 @@
 //! (processor, memory, storage, and graphics card). Calm single-accent bars: a guest holding its
 //! allotted memory is normal, not a fault.
 
-use crate::components::{eyebrow, monolith, monolith_cell};
+use crate::components::{DivWhenExt, eyebrow, monolith, monolith_cell};
 use crate::model::UseRowVm;
 use crate::theme::{Palette, monospace_family};
 use gpui::{Div, FontWeight, ParentElement, Styled, div, px, relative};
@@ -22,10 +22,11 @@ fn bar(percent: u8, p: &Palette) -> Div {
 
 pub fn render_use(rows: &[UseRowVm], p: &Palette) -> Div {
     let mut strip = monolith(p).flex_wrap();
-    for row in rows {
+    for (idx, row) in rows.iter().enumerate() {
         let mut cell = monolith_cell(p)
             .flex_1()
             .min_w(px(170.0))
+            .when(idx > 0, |d| d.border_l_1().border_color(p.rule))
             .gap(px(6.0))
             .child(eyebrow(&row.label, p.muted))
             .child(

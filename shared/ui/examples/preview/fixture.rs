@@ -51,7 +51,7 @@ pub fn model_from_env() -> AppModel {
     model.backdrop = match std::env::var(BACKDROP).as_deref() {
         Ok("frosted") => BackdropMode::FrostedGlass,
         Ok("subtle") => BackdropMode::Subtle,
-        _ => BackdropMode::Solid,
+        _ => BackdropMode::FrostedGlass,
     };
     model.active_tab = match std::env::var(SECTION).as_deref() {
         Ok("Overview") => TabId::Overview,

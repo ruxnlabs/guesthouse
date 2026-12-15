@@ -67,7 +67,7 @@ impl Default for Preferences {
             when_out: WhenOut::Download,
             theme: ThemeFlavor::System,
             accent: AccentColor::Blue,
-            backdrop: BackdropMode::Solid,
+            backdrop: BackdropMode::FrostedGlass,
             custom_theme: CustomThemeColors::default(),
         }
     }
@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(default.when_out, WhenOut::Download, "and a newer one is downloaded, never installed");
         assert_eq!(default.theme, ThemeFlavor::System);
         assert_eq!(default.accent, AccentColor::Blue);
-        assert_eq!(default.backdrop, BackdropMode::Solid);
+        assert_eq!(default.backdrop, BackdropMode::FrostedGlass);
     }
 
     #[test]
@@ -147,7 +147,7 @@ mod tests {
                 when_out: WhenOut::Tell,
                 theme: ThemeFlavor::Dark,
                 accent: AccentColor::Blue,
-                backdrop: BackdropMode::Solid,
+                backdrop: BackdropMode::FrostedGlass,
                 custom_theme: CustomThemeColors::default(),
             }
         );

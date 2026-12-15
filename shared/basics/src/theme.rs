@@ -116,11 +116,11 @@ impl AccentColor {
 #[serde(rename_all = "kebab-case")]
 pub enum BackdropMode {
     /// Blurred frosted glass backdrop over desktop wallpaper.
+    #[default]
     FrostedGlass,
     /// Blurred backdrop with higher surface opacity.
     Subtle,
     /// Opaque obsidian or light surface without blur.
-    #[default]
     Solid,
 }
 

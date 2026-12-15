@@ -52,9 +52,15 @@ pub fn look(prefs: &Fields) -> Look {
     }
 }
 
-/// The look on this desktop: defaults to Solid obsidian unless the user chose a frosted backdrop.
+/// The look on this desktop: as `look`, and where no backdrop was ever chosen, Frosted Glass where
+/// the desktop says it blurs behind windows and Solid where it doesn't. A saved choice always wins.
 pub fn look_here(prefs: &Fields) -> Look {
-    look(prefs)
+    let mut chosen = look(prefs);
+    if !prefs.contains_key(BACKDROP) {
+        chosen.backdrop =
+            if guesthouse_ui::blur_offered() { BackdropMode::FrostedGlass } else { BackdropMode::Solid };
+    }
+    chosen
 }
 
 /// The fields that save `look`.
@@ -130,7 +136,7 @@ mod tests {
         assert_eq!(look(&prefs(json!({}))), Look::default());
         // The desktop's accent and the GTK looks have no match.
         let gtk = look(&prefs(json!({ "accent": "desktop", "look": "tide" })));
-        assert_eq!((gtk.accent, gtk.backdrop), (AccentColor::Blue, BackdropMode::Solid));
+        assert_eq!((gtk.accent, gtk.backdrop), (AccentColor::Blue, BackdropMode::FrostedGlass));
     }
 
     #[test]
