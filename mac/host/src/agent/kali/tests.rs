@@ -281,3 +281,153 @@ fn finish_hook_requires_kali_arm64_and_kosmodrom_and_preserves_local_rules() {
     run("arm64");
     assert_eq!(fs::read(stage.join("install.sh")).unwrap(), b"local");
 }
+
+#[test]
+fn setup_dkms_handles_offline_headers_lock_wait_and_existing_builds() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::create_dir_all(dir.join("etc")).unwrap();
+    fs::create_dir_all(dir.join("sys/bus/pci/devices/0000:00:05.0")).unwrap();
+    fs::create_dir_all(dir.join("usr/src/guesthouse-kosm-0.1.0+kali4")).unwrap();
+    fs::create_dir_all(dir.join("boot")).unwrap();
+    fs::create_dir_all(dir.join("var/lib/dpkg")).unwrap();
+    fs::create_dir_all(dir.join("var/lib/dkms/guesthouse-kosm/0.1.0+kali4")).unwrap();
+    fs::create_dir_all(dir.join("lib/modules/7.1.5+kali-arm64/build")).unwrap();
+    fs::create_dir_all(dir.join("lib/modules/7.2.0+kali-arm64/build")).unwrap();
+    fs::write(dir.join("etc/os-release"), "ID=kali\n").unwrap();
+    fs::write(dir.join("sys/bus/pci/devices/0000:00:05.0/uevent"), "PCI_ID=1AF4:10F1\n").unwrap();
+    fs::write(dir.join("usr/src/guesthouse-kosm-0.1.0+kali4/dkms.conf"), "PACKAGE_NAME=guesthouse-kosm\n")
+        .unwrap();
+    for rel in ["7.1.5+kali-arm64", "7.2.0+kali-arm64", "7.3.0+kali-arm64"] {
+        fs::write(dir.join(format!("boot/vmlinuz-{rel}")), "").unwrap();
+    }
+    let lock = dir.join("var/lib/dpkg/lock-frontend");
+    fs::write(&lock, "").unwrap();
+
+    let script = include_str!("../../../../../guest/drivers/linux-pvg/package/kali/setup-dkms.sh")
+        .replace("@VERSION@", "0.1.0+kali4")
+        .replace("@ABI@", "7.1.5+kali-arm64")
+        .replace("/etc/os-release", "./etc/os-release")
+        .replace("/sys/bus/pci/devices/*/uevent", "./sys/bus/pci/devices/*/uevent")
+        .replace("/usr/src/", "./usr/src/")
+        .replace("/boot/", "./boot/")
+        .replace("/var/lib/dpkg/", "./var/lib/dpkg/")
+        .replace("/var/lib/dkms/", "./var/lib/dkms/")
+        .replace("/lib/modules/", "./lib/modules/")
+        .replace("apt-get", "apt_stub")
+        .replace("apt-cache", "apt_cache_stub")
+        .replace("lock_timeout=180", "lock_timeout=2");
+
+    let stubs = r#"
+        dpkg() { [ "$1" = --print-architecture ] && echo arm64; }
+        apt_cache_stub() { echo "  Depends: linux-headers-7.3.0+kali-arm64"; }
+        apt_stub() {
+            echo "apt: $*" >> log
+            case " $* " in
+                *" install "*) mkdir -p ./lib/modules/7.3.0+kali-arm64/build ;;
+            esac
+        }
+        modinfo() {
+            [ -f "./lib/modules/$2/pvg.ko" ] || return 1
+            echo "./lib/modules/$2/pvg.ko"
+        }
+        dkms() {
+            echo "dkms: $*" >> log
+            case "$1" in
+                add) ln -sfn "$PWD/usr/src/guesthouse-kosm-0.1.0+kali4" ./var/lib/dkms/guesthouse-kosm/0.1.0+kali4/source ;;
+                install)
+                    if [ "${SKIP_INSTALL_OUTPUT:-0}" = 0 ]; then
+                        : > "./lib/modules/$7/pvg.ko"
+                    fi
+                    ;;
+            esac
+        }
+    "#;
+    let run = |arg: &str, skip_output: bool| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(dir)
+            .env("SKIP_INSTALL_OUTPUT", if skip_output { "1" } else { "0" })
+            .arg("-c")
+            .arg(format!("{stubs}\n{script}"))
+            .arg("setup-dkms.sh");
+        if !arg.is_empty() {
+            cmd.arg(arg);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Offline upgrade while dpkg holds its lock and the latest kernel lacks headers:
+    //    must register DKMS, build for 7.2.0, skip APT and lock waits, and exit 0.
+    let mut holder = Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR); \
+             fcntl.lockf(fd, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(10)",
+            lock.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(holder.stdout.take().unwrap()), &mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "locked");
+
+    let out = run("--offline", false);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = fs::read_to_string(dir.join("log")).unwrap();
+    assert!(!log.contains("apt:"), "{log}");
+    assert!(log.contains("dkms: add -m guesthouse-kosm -v 0.1.0+kali4"), "{log}");
+    assert!(log.contains("dkms: install -m guesthouse-kosm -v 0.1.0+kali4 -k 7.2.0+kali-arm64"), "{log}");
+    assert!(!log.contains("7.3.0+kali-arm64") && !log.contains("7.1.5+kali-arm64"), "{log}");
+
+    // Online run while lock stays held must time out without touching dkms or apt.
+    fs::write(dir.join("log"), "").unwrap();
+    let timed_out = run("", false);
+    assert!(!timed_out.status.success());
+    assert!(fs::read_to_string(dir.join("log")).unwrap().is_empty());
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    // 2. Online run fetches headers without --no-upgrade and skips already-built 7.2.0.
+    fs::write(dir.join("log"), "").unwrap();
+    let out = run("", false);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = fs::read_to_string(dir.join("log")).unwrap();
+    assert!(log.contains("--no-install-recommends --no-remove -y install"), "{log}");
+    assert!(!log.contains("--no-upgrade"), "{log}");
+    assert!(!log.contains("7.2.0+kali-arm64"), "{log}");
+    assert!(log.contains("dkms: install -m guesthouse-kosm -v 0.1.0+kali4 -k 7.3.0+kali-arm64"), "{log}");
+
+    // 3. Offline run still fails when the latest kernel has headers but pvg is missing.
+    fs::remove_file(dir.join("lib/modules/7.3.0+kali-arm64/pvg.ko")).unwrap();
+    let failed = run("--offline", true);
+    assert!(!failed.status.success());
+
+    // 4. Online run waits for an active dpkg transaction (which builds pvg before releasing the
+    //    lock) even when dkms and headers already exist, avoiding a race with header_postinst.d.
+    fs::write(dir.join("log"), "").unwrap();
+    let pvg_path = dir.join("lib/modules/7.3.0+kali-arm64/pvg.ko");
+    let mut dpkg_tx = Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR); \
+             fcntl.lockf(fd, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(0.4); \
+             open(sys.argv[2], 'wb').close()",
+            lock.to_str().unwrap(),
+            pvg_path.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    line.clear();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(dpkg_tx.stdout.take().unwrap()), &mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "locked");
+
+    let out = run("", false);
+    let _ = dpkg_tx.wait();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::read_to_string(dir.join("log")).unwrap().is_empty());
+}

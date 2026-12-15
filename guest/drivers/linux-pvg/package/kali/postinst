@@ -17,8 +17,9 @@ if command -v systemctl >/dev/null; then
     systemctl enable "$unit"
 fi
 
-# Rebuild synchronously on package upgrades. dpkg must see any build error
-# before it marks the replacement configured. Never nest APT inside dpkg.
+# Rebuild synchronously for installed headers on package upgrades so dpkg sees
+# any build error before marking the replacement configured. Never nest APT
+# inside dpkg; the service below fetches missing headers after dpkg exits.
 if [ -n "${2:-}" ] && command -v dkms >/dev/null; then
     /usr/lib/guesthouse-kosm/setup-dkms.sh --offline
 fi
