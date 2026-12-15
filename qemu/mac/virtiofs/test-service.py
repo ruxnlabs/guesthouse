@@ -235,40 +235,58 @@ def read_write(fs, root, old, reader, visible):
 
 
 def moved_entries(fs, root):
-    # A host move or new hard link must revoke writes even for an open file.
+    # A host move, hidden rename, or hard link must revoke new opens, stats, and writes.
     folder = root / "moving"
     folder.mkdir()
     item = folder / "data"
     item.write_bytes(b"keep")
     directory = node(fs("LOOKUP", ROOT, b"moving\0"))
     ino = node(fs("LOOKUP", directory, b"data\0"))
-    fh = fs.open(ino, RDWR)
     outside = root.parent / "moved"
-    os.link(item, outside)
-    deny_metadata(fs, ino, outside)
-    fs("WRITE", ino, io(fh, 0, 1, RDWR) + b"x", error=None)
-    fs("SETATTR", ino, truncate(fh, 0), error=None)
-    assert outside.read_bytes() == b"keep"
-    outside.unlink()
     targets = (outside,) if fs.project else (root / ".hidden-dir", outside)
-    for target in targets:
-        folder.rename(target)
-        deny_metadata(fs, ino, target / "data")
-        fs("CREATE", directory, CREATE + b"bad\0", error=None)
-        fs("UNLINK", directory, b"data\0", error=None)
-        fs("WRITE", ino, io(fh, 0, 1, RDWR) + b"x", error=None)
-        fs("SETATTR", ino, truncate(fh, 0), error=None)
-        fs("OPEN", ino, pack("=II", WRONLY | TRUNC, 0), error=None)
-        assert (target / "data").read_bytes() == b"keep"
-        target.rename(folder)
-    fs.release(ino, fh, RDWR)
-    fh = fs.open(ino, WRONLY | TRUNC)
-    assert item.read_bytes() == b""
-    fs.write(ino, fh, 0, b"new", WRONLY)
-    fs.release(ino, fh, WRONLY)
-    assert item.read_bytes() == b"new"
-    fs("SETATTR", ino, setattr_in(SIZE, size=2))
-    assert item.read_bytes() == b"ne"
+
+    def check_denied(fh=None):
+        fs("OPEN", ino, pack("=II", RDONLY, 0), error=None)
+        fs("GETATTR", ino, bytes(16), error=None)
+        if fs.writable:
+            fs("OPEN", ino, pack("=II", WRONLY | TRUNC, 0), error=None)
+            if fh is not None:
+                fs("WRITE", ino, io(fh, 0, 1, RDWR) + b"x", error=None)
+                fs("SETATTR", ino, truncate(fh, 0), error=None)
+
+    # First while unopened (pinned only in dcache), then while already open.
+    for open_mode in (None, RDWR if fs.writable else RDONLY):
+        fh = fs.open(ino, open_mode) if open_mode is not None else None
+        os.link(item, outside)
+        deny_metadata(fs, ino, outside)
+        check_denied(fh)
+        assert outside.read_bytes() == b"keep"
+        outside.unlink()
+        if not fs.project:
+            dot = folder / ".dot"
+            item.rename(dot)
+            check_denied(fh)
+            dot.rename(item)
+        for target in targets:
+            folder.rename(target)
+            deny_metadata(fs, ino, target / "data")
+            fs("GETATTR", directory, bytes(16), error=None)
+            if fs.writable:
+                fs("CREATE", directory, CREATE + b"bad\0", error=None)
+                fs("UNLINK", directory, b"data\0", error=None)
+            check_denied(fh)
+            assert (target / "data").read_bytes() == b"keep"
+            target.rename(folder)
+        if fh is not None:
+            fs.release(ino, fh, open_mode)
+    if fs.writable:
+        fh = fs.open(ino, WRONLY | TRUNC)
+        assert item.read_bytes() == b""
+        fs.write(ino, fh, 0, b"new", WRONLY)
+        fs.release(ino, fh, WRONLY)
+        assert item.read_bytes() == b"new"
+        fs("SETATTR", ino, setattr_in(SIZE, size=2))
+        assert item.read_bytes() == b"ne"
     item.unlink()
     folder.rmdir()
 
@@ -446,8 +464,13 @@ def mixed_reads(fs, root):
     replacement.write_bytes(b"new")
     replacement.replace(path)
     assert node(fs("LOOKUP", ROOT, b"mixed\0")) != ino
+    assert unpack_from("=Q", fs("GETATTR", ino, bytes(16)), 24) == (len(payload),)
+    assert unpack_from("=Q", fs("GETATTR", ino, pack("=IIQ", 1, 0, fh)), 24) == (len(payload),)
+    fs("GETATTR", ino, pack("=IIQ", 1, 0, fh + 1), error=-9)
+    fs("OPEN", ino, pack("=II", RDONLY, 0), error=None)
     assert fs("READ", ino, io(fh, 0, 4096)) == payload[:4096]
     fs.release(ino, fh, RDONLY)
+    fs("GETATTR", ino, bytes(16), error=-2)
     path.unlink()
     fs("LOOKUP", ROOT, b"mixed\0", error=-2)
 
@@ -478,6 +501,7 @@ def exercise(fs, root):
         project_files(fs, root, ino)
     if not fs.project or not fs.writable:
         deny_metadata(fs, ino, root / "file")
+    moved_entries(fs, root)
     if fs.writable:
         if not fs.project:
             fs("CREATE", ROOT, CREATE + b".new\0", error=None)
@@ -485,7 +509,6 @@ def exercise(fs, root):
             fs("CREATE", ROOT, CREATE + name, error=None)
         fs("LINK", ROOT, pack("=Q", ino) + b"alias\0", error=None)
         fs("SYMLINK", ROOT, b"alias\0file\0", error=None)
-        moved_entries(fs, root)
         read_write(fs, root, ino, reader, visible)
     else:
         read_only(fs, ino, reader)

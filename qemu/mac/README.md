@@ -94,16 +94,17 @@ those permissions. Writable projects also need chmod and futimens. On macOS
 descendants of the selected root. The profile explicitly denies changes to
 ownership, ACLs, flags, extended attributes and set-ID bits. The handler
 limits metadata updates to owner mode and access and modification times.
-The helper closes standard error after startup, leaving only the export and
-the two QEMU pipes.
+The helper redirects standard error to `/dev/null` after startup, leaving only
+`/dev/null`, the export and the two QEMU pipes.
 If the private macOS interface `sandbox_init_with_parameters` is missing or
 setup fails, the helper exits and the share fails without a fallback.
 
 Use a dedicated folder and a trusted guest. The sandbox covers the file service
 only. Its permissions cover the whole subtree, including files the FUSE handler
 hides. The handler checks single-component names and both ends of a rename.
-It rechecks the pinned path, owner, volume and link count before writing or
-truncating. It refuses further writes to unlinked files. Keep the root in place
+It rechecks the pinned path, owner, volume and link count before opening,
+reading attributes of an unopened node, writing or truncating. It refuses
+further writes to unlinked files. Keep the root in place
 and avoid concurrent changes to the same entries on the Mac. Checks and
 filesystem operations are separate, and already open files may remain readable
 after a move. Mac case and Unicode normalization rules apply.

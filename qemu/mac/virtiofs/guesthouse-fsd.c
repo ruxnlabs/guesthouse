@@ -393,6 +393,25 @@ static bool same_file(Node *n, int fd)
     return !fstat(fd, &st) && S_ISREG(st.st_mode) && allowed(&st) && st.st_ino == n->ino;
 }
 
+static bool valid_stat(Node *n, const struct stat *st)
+{
+    char path[PATH_MAX];
+    if (!current_path(n, path) || st->st_dev != device ||
+        st->st_uid != owner || st->st_ino != n->ino) {
+        return false;
+    }
+    return n->dir ? S_ISDIR(st->st_mode) : (S_ISREG(st->st_mode) && st->st_nlink == 1);
+}
+
+static int open_reader(Node *n)
+{
+    char path[PATH_MAX];
+    if (!current_path(n, path) || !same_file(n, n->fd)) {
+        return -2;
+    }
+    return n->fd;
+}
+
 /* Never truncate on open(2). Reopen the current path without symlinks,
  * then match the pinned inode before modifying any data. */
 static int open_writer(Node *n)
@@ -453,7 +472,7 @@ static int open_file(Node *node, unsigned flags, struct fuse_open_out *out)
     if (!f) {
         return -24;
     }
-    int fd = access ? open_writer(node) : node->fd;
+    int fd = access ? open_writer(node) : open_reader(node);
     if (fd < 0) {
         return fd;
     }
@@ -554,10 +573,26 @@ static int request(const struct fuse_in_header *h, const void *arg,
         return sizeof(out);
     }
     case FUSE_GETATTR: {
-        struct fuse_attr_out out = {0};
-        if (!attributes(node, &out.attr)) {
+        const struct fuse_getattr_in *in = arg;
+        if (len < sizeof(*in)) {
+            return -22;
+        }
+        if ((in->getattr_flags & FUSE_GETATTR_FH) &&
+            (node->dir ? !listing(node, in->fh) : !handle(node, in->fh))) {
+            return -9;
+        }
+        struct stat st;
+        if (fstat(node->fd, &st)) {
             return -5;
         }
+        bool open_unlinked = node->opens && !node->dir && !st.st_nlink &&
+                             S_ISREG(st.st_mode) && st.st_dev == device &&
+                             st.st_uid == owner && st.st_ino == node->ino;
+        if (!valid_stat(node, &st) && !open_unlinked) {
+            return -2;
+        }
+        struct fuse_attr_out out = {0};
+        fill_attributes(node, &st, &out.attr);
         memcpy(reply.data, &out, sizeof(out));
         return sizeof(out);
     }
@@ -840,6 +875,7 @@ int main(int argc, char **argv)
     if (argc != 3 || argv[2][0] != '/' || !argv[2][1] || !service_pipes()) {
         return 1;
     }
+    umask(0077);
     project = !strcmp(argv[1], "--sandbox-project") || !strcmp(argv[1], "--sandbox-project-rw");
     writable = !strcmp(argv[1], "--sandbox-rw") || !strcmp(argv[1], "--sandbox-project-rw");
     if (!project && !writable && strcmp(argv[1], "--sandbox")) {
@@ -858,11 +894,15 @@ int main(int argc, char **argv)
     if (fd < 0 || fstat(fd, &st) || st.st_uid != getuid()) {
         return 1;
     }
+    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull < 0) {
+        return 1;
+    }
     if (!sandbox_export(fd, writable, project, export_path)) {
         fprintf(stderr, "guesthouse-fsd: cannot sandbox the shared folder\n");
         return 1;
     }
-    if (close(STDERR_FILENO)) {
+    if (dup2(devnull, STDERR_FILENO) < 0 || close(devnull)) {
         return 1;
     }
     nodes[0] = (Node){ .id = FUSE_ROOT_ID, .ino = st.st_ino, .fd = fd, .dir = true };
