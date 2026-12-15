@@ -143,6 +143,8 @@ pub struct ServiceVm {
 pub struct SharingVm {
     /// The clipboard and dragged files, Windows machines only.
     pub clipboard: Option<bool>,
+    #[cfg(target_os = "macos")]
+    pub clipboard_policy: guesthouse_clipboard_core::policy::Policy,
     pub drag_files: Option<bool>,
     /// The folder, or "None", and that the machine must be off to change it.
     pub folder: String,
@@ -232,6 +234,10 @@ pub enum NetworkAction {
     /// Remote Access's row `n` turned.
     ToggleService(usize),
     ToggleClipboard,
+    #[cfg(target_os = "macos")]
+    ClipboardMode(guesthouse_clipboard_core::policy::ToGuest),
+    #[cfg(target_os = "macos")]
+    ClipboardSwitch(guesthouse_clipboard_core::policy::Switch, bool),
     ToggleDragFiles,
     ChooseFolder,
     #[cfg(target_os = "macos")]

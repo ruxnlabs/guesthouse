@@ -147,6 +147,7 @@ impl ScreenSession {
                 on_window_key_changed: Some(cb_window_key_changed),
                 on_size_settled: Some(cb_size_settled),
                 on_drop_files: Some(cb_drop_files),
+                on_send_clipboard: Some(cb_send_clipboard),
                 on_visible: Some(cb_visible),
                 on_release_leaving: Some(cb_release_leaving),
                 on_send_keys_index: Some(cb_send_keys_index),
@@ -221,20 +222,12 @@ impl ScreenSession {
                 ticker_thread: Mutex::new(None),
                 input: Mutex::new(InputState {
                     conn: input_conn,
-                    clipboard: None,
-                    captured: false,
-                    pointer_taken: false,
-                    pointer_inside: false,
-                    live_resizing: false,
-                    key_window: true,
-                    cursor_glyph: None,
                     cursor_shown: true,
-                    release_chord: Default::default(),
                     last_pointer_xy: (-1.0, -1.0),
                     machine_kind: machine.kind.clone(),
                     machine_name: machine.name.clone(),
                     system_name: system_name(&machine.kind).to_string(),
-                    note_seq: 0,
+                    ..Default::default()
                 }),
                 media: crate::media::MediaControls::new(&machine.id, ui),
                 machine,
@@ -716,7 +709,11 @@ impl ScreenSession {
         }
         // The app owns the session until process exit. Release staged Finder
         // files explicitly once the clipboard ticker can no longer use them.
-        self.input.lock().unwrap().clipboard = None;
+        {
+            let mut input = self.input.lock().unwrap();
+            input.transfers.cancel();
+            input.clipboard = None;
+        }
         self.media.shutdown();
         // Serialize with the last frame. BYE frees all holds just like RELEASE.
         unsafe {

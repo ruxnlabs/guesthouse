@@ -37,6 +37,10 @@ static NSWindow *waiting;
 static NSTextField *statusLabel;
 
 BOOL GHAppsActive(void) { return windows != nil; }
+BOOL GHAppWindowFocused(void) {
+    return !blocked && NSApp.active && NSApp.keyWindow && !NSApp.keyWindow.attachedSheet &&
+           [windows.allValues containsObject:NSApp.keyWindow];
+}
 
 static void ask(NSString *action, NSString *key) {
     if (key.length) gh_apps_action(action.UTF8String, key.UTF8String, 0, 0);
@@ -120,7 +124,7 @@ static GHCellView *viewOf(NSWindow *window) {
     [self.window makeFirstResponder:self];
     if (!_syncing) [self requestFocus];
     NSApp.applicationIconImage = dockIcon(_icon);
-    _cb.on_window_key_changed(_cb.ctx, true);
+    _cb.on_window_key_changed(_cb.ctx, NSApp.active && self.window.keyWindow && !self.window.attachedSheet);
     _cb.on_capture_keyboard(_cb.ctx);
 }
 - (void)windowDidResignKey:(NSNotification *)note {
@@ -251,6 +255,13 @@ static GHCellView *viewOf(NSWindow *window) {
         _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown &&
+        GHClipboardShortcut(event.modifierFlags, event.charactersIgnoringModifiers)) {
+        // Never defer a clipboard command for replay after a focus handoff.
+        if (!blocked && !event.isARepeat && [_cell[@"focus"] boolValue] && self.window.firstResponder == self)
+            GHSendClipboard(self.window, _cb);
+        return YES;
+    }
     // Let macOS keep its window and application shortcuts. The common editing
     // shortcuts use Control in a Windows application.
     if ((event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |

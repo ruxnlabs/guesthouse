@@ -47,8 +47,12 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
                              share-virtiofs, share-project-files, tpm, secure-boot,
                              remote-desktop, ssh, allow-mcp, disk-flush, pause-on-sleep
   set MACHINE pause-on-sleep on|off
-  set MACHINE on-close default|keep|pause|shutdown
                              pause on Mac sleep and resume on wake (default off)
+  set MACHINE on-close default|keep|pause|shutdown
+  set MACHINE clipboard-to-guest off|command|automatic (default while sharing is on)
+  set MACHINE KEY on|off     clipboard, clipboard-to-mac, clipboard-plain-text,
+                             clipboard-files-to-guest, clipboard-files-to-mac,
+                             clipboard-drag-to-guest, clipboard-drag-to-mac
   set MACHINE disk-flush full|fsync|none
                              default fsync. none ignores flushes and risks data loss
   forward MACHINE add|remove tcp|udp HOST GUEST

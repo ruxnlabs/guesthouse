@@ -185,6 +185,27 @@ fn prefs_sync_writes_exact_screen_prefs_keys() {
 }
 
 #[test]
+fn clipboard_choices_persist_for_the_selected_machine() {
+    use guesthouse_core::clipboard::{Policy, Switch, ToGuest};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    let policy =
+        |app: &App| app.build_model().machines[0].areas.network.sharing.as_ref().unwrap().clipboard_policy;
+    assert_eq!(policy(&app), Policy::default());
+    assert_eq!(policy(&app).clipboard_to_guest, ToGuest::Automatic);
+    for switch in Switch::ALL {
+        let on = !switch.on(policy(&app));
+        app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ClipboardSwitch(switch, on))));
+        assert_eq!(switch.on(policy(&app)), on);
+    }
+    for mode in [ToGuest::Automatic, ToGuest::Off, ToGuest::Command] {
+        app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ClipboardMode(mode))));
+        assert_eq!(policy(&app).clipboard_to_guest, mode);
+    }
+}
+
+#[test]
 fn display_network_sharing_devices_and_storage_actions_update_model() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_machine(tmp.path(), "win11", "Windows 11", "windows");

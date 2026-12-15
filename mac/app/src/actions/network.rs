@@ -229,6 +229,14 @@ pub fn act(app: &mut App, action: NetworkAction) {
                 save_network(app, &id, net);
             }
         }
+        NetworkAction::ClipboardMode(mode) => match clipboard::set_to_guest(&dir, &id, mode) {
+            Ok(()) => app.reload_machines(),
+            Err(e) => app.set_toast(e, true),
+        },
+        NetworkAction::ClipboardSwitch(switch, on) => match clipboard::set_switch(&dir, &id, switch, on) {
+            Ok(()) => app.reload_machines(),
+            Err(e) => app.set_toast(e, true),
+        },
         NetworkAction::ToggleClipboard => {
             match clipboard::set_enabled(&dir, &id, !entry.machine.clipboard_shared) {
                 Ok(()) => app.reload_machines(),

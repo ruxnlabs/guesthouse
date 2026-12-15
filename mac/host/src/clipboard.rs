@@ -11,7 +11,7 @@
 //!
 //! A helper of version 2 says `{"hello":2,"kinds":[...]}` and is answered with this end's hello;
 //! then PNG images cross too, as raw bytes after a header (`guesthouse_clipboard_core::wire`):
-//! the Mac sends on change. The viewer fetches guest offers on a worker and checks the
+//! the viewer sends on command or answers a negotiated offer. It fetches guest offers and checks the
 //! pasteboard generation before publishing them. Windows advertises extra RTF, file and drag
 //! kinds on this port. An older helper is sent nothing of version 2.
 //!
@@ -22,16 +22,22 @@
 //! round twice.
 
 use crate::link::connect_long;
-use crate::store::{self, MACHINE_FILE};
+use crate::store;
+#[cfg(test)]
+use crate::store::MACHINE_FILE;
+pub use guesthouse_clipboard_core::image::png_from_guest;
+pub use guesthouse_clipboard_core::policy::{Policy, Switch, ToGuest};
+pub use guesthouse_clipboard_core::wire;
 pub use guesthouse_clipboard_core::wire::{DRAG, DROP, FILES, MOST_DATA, PNG, RICH};
-use guesthouse_clipboard_core::{Arrival, Out, Session, passes, read_line, wire};
+use guesthouse_clipboard_core::{Arrival, Out, Session, passes, read_line};
 pub use guesthouse_clipboard_core::{FetchError, GuestOffer, ImageRefused};
+#[cfg(test)]
 use serde_json::Value;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -40,14 +46,45 @@ use std::time::{Duration, Instant};
 /// Turns the machine's clipboard sharing on or off: the `clipboard` key of its `machine.json`, off
 /// unless the person turned it on, as on the Linux host. Every other setting in the file stays.
 pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
-    let machine = store::find(machines, id)?;
-    let path = Path::new(&machine.folder).join(MACHINE_FILE);
-    let text = store::read_settings(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
-    let mut settings: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
-    settings["clipboard"] = on.into();
-    crate::create::write_settings(Path::new(&machine.folder), &settings)
-        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+    set_switch(machines, id, Switch::Clipboard, on)
+}
+
+pub fn set_switch(machines: &Path, id: &str, switch: Switch, on: bool) -> Result<(), String> {
+    store::update_settings_json(machines, id, |settings| {
+        settings[switch.key()] = on.into();
+        Ok(())
+    })
+}
+
+pub fn set_to_guest(machines: &Path, id: &str, mode: ToGuest) -> Result<(), String> {
+    store::update_settings_json(machines, id, |settings| {
+        settings["clipboard_to_guest"] = mode.name().into();
+        Ok(())
+    })
+}
+
+pub fn policy(file: &Path) -> Policy {
+    store::read_settings(file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+pub fn plain_text_only(settings: &Path) -> bool {
+    policy(settings).clipboard_plain_text
+}
+
+/// A rich item of the guest (its plain text, one NUL, its RTF) as the Mac's pasteboard gets it:
+/// the text, and the item again with the RTF rewritten by `guesthouse_clipboard_core::rtf`, which
+/// lets through text, formatting and web or mail links only. `None` for the item when `plain` is
+/// set or the RTF cannot be rewritten: the text goes alone then. `None` at all when the item is
+/// not of that form.
+pub fn rich_from_guest(item: &[u8], plain: bool) -> Option<(String, Option<Vec<u8>>)> {
+    let (text, rtf) = guesthouse_clipboard_core::rtf::split(item)?;
+    let rich = rtf.filter(|_| !plain).map(|rtf| [text.as_bytes(), &[0], &rtf].concat());
+    Some((text.to_string(), rich))
+}
+
+/// Turns the plain-text limit of the machine's clipboard on or off, leaving every other setting.
+pub fn set_plain_text_only(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    set_switch(machines, id, Switch::PlainText, on)
 }
 
 /// The port's name in the guest: `/dev/virtio-ports/NAME` in Linux, `\\.\Global\NAME` in Windows.
@@ -61,6 +98,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// sends slower than about 2 MiB/s is cut off and the port is free again.
 const BODY_IDLE: Duration = Duration::from_secs(5);
 const BODY_WHOLE: Duration = Duration::from_secs(30);
+/// The most answers that may wait for the writing thread. Only a hello is answered, so a helper
+/// never has more than a few waiting; a guest that says hello without end, faster than the
+/// answers leave or without reading them, is cut off here instead of growing the queue.
+const MOST_ANSWERS_WAITING: usize = 64;
 /// What a body's buffer starts at: it grows with the bytes that came, not with what the header
 /// said, so a header alone makes the Mac hold no more than this.
 const BODY_START: usize = 1 << 20;
@@ -71,10 +112,11 @@ enum Message {
     /// The Mac's clipboard holds this PNG, numbered by `Clipboard::offer_image`.
     OfferImage(u64, Arc<Vec<u8>>),
     /// The `want` line of a fetch.
-    Want(Out),
-    Extended(u64, &'static str, Arc<Vec<u8>>, Arc<AtomicBool>),
+    Want(u64, Out),
+    Announce(Vec<&'static str>, Arc<Transfer>),
+    Send(u64, &'static str, Arc<Vec<u8>>, Arc<Transfer>),
     /// What to write, from the thread that reads connection number `.0`.
-    Answer(u64, Vec<Out>),
+    Answer(u64, u64, Vec<Out>),
     /// Connection number `.0` ended.
     Gone(u64),
     Close,
@@ -85,6 +127,83 @@ enum Message {
 struct Shared {
     session: Mutex<Session>,
     changed: Condvar,
+    reader: AtomicU64,
+    /// Answers the reading thread handed to the writing thread that it has not taken yet.
+    answers_waiting: AtomicUsize,
+}
+
+/// One action in one helper session. A file worker obtains this before packing a tree.
+pub struct Transfer {
+    shared: Arc<Shared>,
+    epoch: u64,
+    policy: Policy,
+    automatic: Option<Announcement>,
+    cancelled: Arc<AtomicBool>,
+    sent: AtomicU64,
+    total: AtomicU64,
+}
+
+struct Announcement {
+    id: u64,
+    granted: std::sync::OnceLock<&'static str>,
+    current: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Transfer {
+    fn stale(&self) -> bool {
+        self.cancelled() || self.automatic.as_ref().is_some_and(|a| !(a.current)())
+    }
+
+    pub fn take_request(&self) -> Option<&'static str> {
+        let id = self.automatic.as_ref()?.id;
+        if self.stale() {
+            return None;
+        }
+        let kind = locked(&self.shared).take_request(id)?;
+        self.automatic.as_ref()?.granted.set(kind).ok()?;
+        Some(kind)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let mut session = locked(&self.shared);
+        if let Some(a) = &self.automatic {
+            session.withdraw(a.id);
+        }
+        self.shared.changed.notify_all();
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn progress(&self) -> (u64, u64) {
+        (self.sent.load(Ordering::Acquire), self.total.load(Ordering::Acquire))
+    }
+
+    /// Text has no receipt in v1 or v2. For text only, wait for the local write.
+    pub fn wait(&self, id: u64, text: bool, wait: Duration) -> Result<(), String> {
+        let result = |session: &Session| {
+            if self.epoch != session.epoch() || self.cancelled() {
+                return Some(Err("Clipboard transfer interrupted".into()));
+            }
+            if text {
+                let (sent, total) = self.progress();
+                (total != 0 && sent == total).then_some(Ok(()))
+            } else {
+                session.delivery(id)
+            }
+        };
+        let (session, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(locked(&self.shared), wait, |s| result(s).is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        result(&session).unwrap_or_else(|| {
+            self.cancelled.store(true, Ordering::Release);
+            Err("Clipboard transfer was not confirmed".into())
+        })
+    }
 }
 
 /// The window's end. Dropping it closes the socket.
@@ -98,7 +217,7 @@ pub struct Clipboard {
 /// Whether the machine's `machine.json` has sharing on. Read at each call, so turning it off
 /// stops text and images in both directions at once; a file that cannot be read means off.
 fn switched_on(settings: &Path) -> bool {
-    store::clipboard_enabled(settings)
+    policy(settings).clipboard
 }
 
 fn locked(shared: &Shared) -> MutexGuard<'_, Session> {
@@ -128,7 +247,7 @@ impl Clipboard {
     /// The Mac's clipboard holds `text`. It goes to the guest unless both ends have it already,
     /// or sharing is off.
     pub fn offer(&self, text: &str) {
-        if passes(text) && self.enabled() {
+        if passes(text) && policy(&self.settings).sends("text") {
             let _ = self.sender.send(Message::Offer(text.to_string()));
         }
     }
@@ -136,7 +255,12 @@ impl Clipboard {
     /// What the guest copied since the last call, if anything.
     pub fn take(&self) -> Option<String> {
         let taken = locked(&self.shared).take_text();
-        taken.filter(|_| self.enabled())
+        taken.filter(|_| policy(&self.settings).receives("text"))
+    }
+
+    /// Whether a text the guest copied waits for `take`. The window's tests wait on it.
+    pub fn text_waiting(&self) -> bool {
+        locked(&self.shared).texts().waiting_for_host().is_some()
     }
 
     pub fn supports(&self, kind: &str) -> bool {
@@ -153,15 +277,107 @@ impl Clipboard {
         data: Vec<u8>,
         cancel: Arc<AtomicBool>,
     ) -> Result<u64, String> {
-        if !self.enabled() || !self.supports(kind) || !wire::EXTRA.contains(&kind) || kind == DRAG {
+        let transfer = self.begin_transfer(cancel)?;
+        self.send_transfer(kind, data, transfer)
+    }
+
+    pub fn begin_transfer(&self, cancelled: Arc<AtomicBool>) -> Result<Arc<Transfer>, String> {
+        self.transfer(cancelled, None)
+    }
+
+    pub fn offer_epoch(&self) -> Option<u64> {
+        let session = locked(&self.shared);
+        session.accepts_mac_offers().then(|| session.epoch())
+    }
+
+    pub fn announce(
+        &self,
+        kinds: Vec<&'static str>,
+        expected: Policy,
+        epoch: u64,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<Arc<Transfer>> {
+        if expected.clipboard_to_guest != ToGuest::Automatic || !kinds.iter().all(|k| expected.sends(k)) {
+            return None;
+        }
+        // Distinct from guest IDs and explicit copies, including across viewer restarts.
+        let mut nonce = [0; 8];
+        std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut nonce).ok()?;
+        let id = (1 << 48) | (u64::from_ne_bytes(nonce) & ((1 << 48) - 1));
+        let transfer = self
+            .transfer(
+                Arc::default(),
+                Some(Announcement { id, granted: Default::default(), current: Box::new(current) }),
+            )
+            .ok()?;
+        if transfer.policy != expected || transfer.epoch != epoch {
+            return None;
+        }
+        self.sender.send(Message::Announce(kinds, transfer.clone())).ok()?;
+        Some(transfer)
+    }
+
+    fn transfer(
+        &self,
+        cancelled: Arc<AtomicBool>,
+        automatic: Option<Announcement>,
+    ) -> Result<Arc<Transfer>, String> {
+        let session = locked(&self.shared);
+        if session.version() == 0 {
+            return Err("Clipboard is connecting. Try again when ready.".into());
+        }
+        Ok(Arc::new(Transfer {
+            shared: self.shared.clone(),
+            epoch: session.epoch(),
+            policy: policy(&self.settings),
+            automatic,
+            cancelled,
+            sent: AtomicU64::default(),
+            total: AtomicU64::default(),
+        }))
+    }
+
+    pub fn send_transfer(
+        &self,
+        kind: &'static str,
+        data: Vec<u8>,
+        transfer: Arc<Transfer>,
+    ) -> Result<u64, String> {
+        if transfer.automatic.as_ref().is_some_and(|a| a.granted.get().copied() != Some(kind))
+            || !transfer.policy.sends(kind)
+            || policy(&self.settings) != transfer.policy
+            || (kind != "text" && !self.supports(kind))
+        {
             return Err("Clipboard sharing unavailable".into());
         }
-        if data.len() as u64 > MOST_DATA {
-            return Err("Transfer exceeds 64 MiB".into());
+        if !Arc::ptr_eq(&self.shared, &transfer.shared)
+            || transfer.stale()
+            || locked(&self.shared).epoch() != transfer.epoch
+        {
+            return Err("Clipboard transfer interrupted".into());
+        }
+        if data.len() as u64 > wire::body_limit(kind) {
+            return Err("Transfer exceeds the clipboard format limit".into());
+        }
+        if (kind == PNG && !wire::is_png(&data))
+            || (kind == "text" && !std::str::from_utf8(&data).is_ok_and(|s| passes(s) && !s.contains('\0')))
+        {
+            return Err("Invalid clipboard contents".into());
         }
         // Keep the helper's low offer numbers distinct from outbound file acknowledgements.
-        let id = (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed);
-        self.sender.send(Message::Extended(id, kind, Arc::new(data), cancel)).map_err(|_| "Disconnected")?;
+        let id = transfer
+            .automatic
+            .as_ref()
+            .map_or_else(|| (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed), |a| a.id);
+        if data.is_empty()
+            || transfer
+                .total
+                .compare_exchange(0, data.len() as u64, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Err("Invalid or repeated clipboard transfer".into());
+        }
+        self.sender.send(Message::Send(id, kind, Arc::new(data), transfer)).map_err(|_| "Disconnected")?;
         Ok(id)
     }
 
@@ -175,8 +391,8 @@ impl Clipboard {
         session.delivery(id).unwrap_or_else(|| Err("File transfer was not confirmed".into()))
     }
 
-    pub fn current(&self, id: u64) -> bool {
-        locked(&self.shared).current_offer().is_some_and(|o| o.id == id)
+    pub fn current(&self, offer: &GuestOffer) -> bool {
+        locked(&self.shared).current_offer() == Some(offer)
     }
 
     /// The version the guest's helper said hello with on this connection, 0 before it did.
@@ -194,7 +410,7 @@ impl Clipboard {
     /// It goes to the guest unless both ends have it already: now if its helper takes images, else
     /// at its next hello if it does then. Its number is for `delivery`.
     pub fn offer_image(&self, png: Vec<u8>) -> Result<u64, ImageRefused> {
-        if !self.enabled() {
+        if !policy(&self.settings).sends(PNG) {
             return Err(ImageRefused::Off);
         }
         wire::image_passes(&png)?;
@@ -212,7 +428,7 @@ impl Clipboard {
     /// One offer from the helper. The caller chooses whether to fetch it.
     pub fn take_offer(&self) -> Option<GuestOffer> {
         let taken = locked(&self.shared).take_offer();
-        taken.filter(|_| self.enabled())
+        taken.filter(|o| policy(&self.settings).receives(&o.kind))
     }
 
     /// The image-only interface used by the Linux clipboard probe.
@@ -226,10 +442,25 @@ impl Clipboard {
         if !self.enabled() {
             return Err(FetchError::Off);
         }
-        let want = locked(&self.shared).want(id)?;
-        let _ = self.sender.send(Message::Want(want));
-        let until = Instant::now() + wait;
+        let offer = locked(&self.shared).current_offer().cloned().ok_or(FetchError::NoOffer)?;
+        if offer.id != id {
+            return Err(FetchError::NoOffer);
+        }
+        self.fetch_offer(&offer, wait)
+    }
+
+    pub fn fetch_offer(&self, offer: &GuestOffer, wait: Duration) -> Result<Arc<Vec<u8>>, FetchError> {
+        if !policy(&self.settings).receives(&offer.kind) {
+            return Err(FetchError::Off);
+        }
+        let id = offer.id;
         let mut session = locked(&self.shared);
+        if session.current_offer() != Some(offer) {
+            return Err(FetchError::NoOffer);
+        }
+        let want = session.want(id)?;
+        let _ = self.sender.send(Message::Want(session.epoch(), want));
+        let until = Instant::now() + wait;
         loop {
             if let Some(result) = session.take_fetched(id) {
                 return result;
@@ -280,40 +511,82 @@ fn run(
             }
         }
         let mut stop = None;
-        let outs = match receiver.recv_timeout(RETRY) {
-            Ok(Message::Offer(text)) => switched_on(settings)
+        let message = receiver.recv_timeout(RETRY);
+        if matches!(message, Ok(Message::Answer(..))) {
+            shared.answers_waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+        let outs = match message {
+            Ok(Message::Offer(text)) => policy(settings)
+                .sends("text")
                 .then(|| locked(shared).offered(&text))
                 .flatten()
                 .map(Out::Line)
                 .into_iter()
                 .collect(),
             Ok(Message::OfferImage(id, png)) => {
-                let out = switched_on(settings).then(|| locked(shared).offered_image(id, png).ok().flatten());
+                let out =
+                    policy(settings).sends(PNG).then(|| locked(shared).offered_image(id, png).ok().flatten());
                 out.flatten().into_iter().collect()
             }
-            Ok(Message::Extended(id, kind, data, cancel)) => {
-                stop = Some(cancel);
-                if switched_on(settings) {
-                    locked(shared).extended(id, kind, data).into_iter().collect()
-                } else {
-                    Vec::new()
+            Ok(Message::Announce(kinds, transfer)) => {
+                let Some(a) = transfer.automatic.as_ref() else { continue };
+                if transfer.stale() || policy(settings) != transfer.policy {
+                    continue;
                 }
+                let mut session = locked(shared);
+                if session.epoch() != transfer.epoch || transfer.cancelled() {
+                    continue;
+                }
+                let line = session.announce(a.id, kinds);
+                stop = Some(transfer);
+                line.into_iter().collect()
             }
-            Ok(Message::Want(out)) => vec![out],
-            Ok(Message::Answer(from, outs)) if from == number => outs,
+            Ok(Message::Send(id, kind, data, transfer)) => {
+                let mut session = locked(shared);
+                if transfer.cancelled()
+                    || session.epoch() != transfer.epoch
+                    || policy(settings) != transfer.policy
+                {
+                    drop(session);
+                    transfer.cancel();
+                    continue;
+                }
+                let out = if transfer.automatic.is_some() {
+                    session.reply(id, kind, data)
+                } else {
+                    session.send_once(id, kind, data)
+                };
+                stop = Some(transfer);
+                out.into_iter().collect()
+            }
+            Ok(Message::Want(epoch, out)) if epoch == locked(shared).epoch() => vec![out],
+            Ok(Message::Answer(from, epoch, outs)) if from == number && epoch == locked(shared).epoch() => {
+                // Legacy callers may have offered an item before the first hello.
+                // Keep the handshake even when sharing changed while they waited.
+                let p = policy(settings);
+                outs.into_iter()
+                    .filter(|out| match out {
+                        Out::Data { .. } => p.sends(PNG),
+                        Out::Line(line) => {
+                            p.sends("text") || line == &wire::hello_line() || line == &wire::extended_hello()
+                        }
+                    })
+                    .collect()
+            }
             Ok(Message::Gone(from)) if from == number => {
                 hang_up(&mut socket, shared);
                 next_try = Instant::now() + RETRY;
                 Vec::new()
             }
-            Ok(Message::Answer(..) | Message::Gone(_)) | Err(RecvTimeoutError::Timeout) => Vec::new(),
+            Ok(Message::Answer(..) | Message::Want(..) | Message::Gone(_))
+            | Err(RecvTimeoutError::Timeout) => Vec::new(),
             Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
                 hang_up(&mut socket, shared);
                 return;
             }
         };
         if let Some(stream) = socket.as_mut()
-            && outs.iter().any(|out| write_out(stream, out, settings, stop.as_deref()).is_err())
+            && outs.iter().any(|out| write_out(stream, out, settings, shared, stop.as_deref()).is_err())
         {
             // Part of a line or a body may be on its way; the guest drops what it cannot read.
             hang_up(&mut socket, shared);
@@ -326,14 +599,33 @@ fn write_out(
     stream: &mut UnixStream,
     out: &Out,
     settings: &Path,
-    cancel: Option<&AtomicBool>,
+    shared: &Shared,
+    transfer: Option<&Transfer>,
 ) -> std::io::Result<()> {
-    let stopped = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) || !switched_on(settings);
+    let until = Instant::now() + BODY_WHOLE;
+    let stopped = || {
+        Instant::now() >= until
+            || transfer.is_some_and(|t| t.stale() || t.epoch != locked(shared).epoch())
+            || transfer.map_or_else(|| !switched_on(settings), |t| policy(settings) != t.policy)
+    };
     if stopped() && !matches!(out, Out::Line(s) if s == &wire::hello_line() || s == &wire::extended_hello()) {
         return Err(std::io::Error::other("Sharing stopped"));
     }
     match out {
-        Out::Line(line) => stream.write_all(line.as_bytes()),
+        Out::Line(line) => {
+            for chunk in line.as_bytes().chunks(32768) {
+                if transfer.is_some() && stopped() {
+                    return Err(std::io::Error::other("Transfer cancelled"));
+                }
+                stream.write_all(chunk)?;
+            }
+            if let Some(t) = transfer {
+                let _session = locked(shared);
+                t.sent.store(t.total.load(Ordering::Acquire), Ordering::Release);
+                shared.changed.notify_all();
+            }
+            Ok(())
+        }
         Out::Data { header, body } => {
             stream.write_all(header.as_bytes())?;
             // Never append another header to a cancelled frame. The receiver
@@ -343,6 +635,9 @@ fn write_out(
                     return Err(std::io::Error::other("Transfer cancelled"));
                 }
                 stream.write_all(chunk)?;
+                if let Some(t) = transfer {
+                    t.sent.fetch_add(chunk.len() as u64, Ordering::Release);
+                }
             }
             Ok(())
         }
@@ -360,7 +655,9 @@ fn hang_up(socket: &mut Option<UnixStream>, shared: &Shared) {
     if let Some(socket) = socket.take() {
         let _ = socket.shutdown(Shutdown::Both);
     }
-    locked(shared).hung_up();
+    let mut session = locked(shared);
+    shared.reader.store(0, Ordering::Release);
+    session.hung_up();
     shared.changed.notify_all();
 }
 
@@ -402,22 +699,42 @@ fn read_on_a_thread(
     settings: &Arc<PathBuf>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
+    shared.reader.store(number, Ordering::Release);
     let (to_writer, shared, settings) = (to_writer.clone(), shared.clone(), settings.clone());
     thread::Builder::new().name("guesthouse-clipboard-read".into()).spawn(move || {
         // A line too long or not UTF-8, a body cut off or a header not asked for ends the
         // connection, and the next one starts clean.
         while let Ok(Some(line)) = read_line(&mut reader) {
-            let arrival = locked(&shared).arrived(&line, switched_on(&settings));
+            let mut session = locked(&shared);
+            if shared.reader.load(Ordering::Acquire) != number {
+                return;
+            }
+            let p = policy(&settings);
+            let arrival = session.arrived_if(&line, p.clipboard, |kind| p.receives(kind));
+            let epoch = session.epoch();
+            drop(session);
             shared.changed.notify_all();
             match arrival {
                 Arrival::Answer(outs) if !outs.is_empty() => {
-                    let _ = to_writer.send(Message::Answer(number, outs));
+                    if shared.answers_waiting.fetch_add(1, Ordering::AcqRel) >= MOST_ANSWERS_WAITING {
+                        shared.answers_waiting.fetch_sub(1, Ordering::AcqRel);
+                        // The writing thread may be held in a write the guest does not read.
+                        let _ = reader.get_ref().shutdown(Shutdown::Both);
+                        break;
+                    }
+                    if to_writer.send(Message::Answer(number, epoch, outs)).is_err() {
+                        shared.answers_waiting.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
                 Arrival::Answer(_) => {}
                 Arrival::Body { id, bytes } => {
                     let body = read_body(&mut reader, bytes);
                     let ended = body.is_err();
-                    locked(&shared).body_read(id, body, switched_on(&settings));
+                    let mut session = locked(&shared);
+                    if session.epoch() != epoch {
+                        return;
+                    }
+                    session.body_read(id, body, switched_on(&settings));
                     shared.changed.notify_all();
                     if ended {
                         break;
@@ -525,6 +842,34 @@ mod tests {
     }
 
     #[test]
+    fn cli_clipboard_settings_round_trip_and_preserve_unrelated_keys() {
+        let (root, machines) = a_machine();
+        let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
+        let run = |args: &[&str]| {
+            let mut out = Vec::new();
+            crate::cli::run(&machines, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &mut out)?;
+            Ok::<_, crate::cli::Problem>(String::from_utf8(out).unwrap())
+        };
+        assert!(run(&["show", "m"]).unwrap().contains("clipboard-to-guest: automatic"));
+        for switch in Switch::ALL {
+            let key = switch.key().replace('_', "-");
+            let value = if switch.on(Policy::default()) { "off" } else { "on" };
+            run(&["set", "m", &key, value]).unwrap();
+            assert!(run(&["show", "m"]).unwrap().contains(&format!("{key}: {value}")));
+        }
+        for mode in ["off", "automatic", "command"] {
+            run(&["set", "m", "clipboard-to-guest", mode]).unwrap();
+            assert_eq!(policy(&file).clipboard_to_guest.name(), mode);
+        }
+        assert!(run(&["set", "m", "clipboard-to-guest", "on"]).is_err());
+        assert!(run(&["set", "m", "clipboard-to-mac", "always"]).is_err());
+        assert_eq!(store::find(&machines, "m").unwrap().cores, 2);
+        std::fs::write(&file, r#"{"clipboard":true,"clipboard_to_mac":"bad"}"#).unwrap();
+        assert!(!policy(&file).clipboard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn sharing_is_off_when_the_key_is_absent_and_reads_back_what_was_set() {
         let (root, machines) = a_machine();
         let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
@@ -540,6 +885,31 @@ mod tests {
         set_enabled(&machines, "m", false).unwrap();
         assert!(!store::find(&machines, "m").unwrap().clipboard_shared);
         assert!(set_enabled(&machines, "nobody", true).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_guests_rich_item_reaches_the_mac_rewritten_or_as_text_alone() {
+        let item =
+            b"link\0{\\rtf1 {\\field{\\*\\fldinst HYPERLINK \"file:///x\"}{\\fldrslt link}}{\\pict 00}}";
+        let (text, rich) = rich_from_guest(item, false).unwrap();
+        assert_eq!((text.as_str(), rich.as_deref()), ("link", Some(&b"link\0{\\rtf1 {link}}"[..])));
+        assert_eq!(rich_from_guest(item, true).unwrap(), ("link".to_string(), None));
+        assert_eq!(rich_from_guest(b"t\0{\\rtf1 \\bin1 x}", false).unwrap(), ("t".to_string(), None));
+        assert!(rich_from_guest(b"{\\rtf1 no text}", false).is_none());
+    }
+
+    #[test]
+    fn the_plain_text_limit_is_off_unless_set_and_leaves_the_other_settings() {
+        let (root, machines) = a_machine();
+        let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
+        assert!(!plain_text_only(&file));
+        set_enabled(&machines, "m", true).unwrap();
+        set_plain_text_only(&machines, "m", true).unwrap();
+        assert!(plain_text_only(&file) && switched_on(&file));
+        set_plain_text_only(&machines, "m", false).unwrap();
+        assert!(!plain_text_only(&file) && switched_on(&file));
+        assert!(!plain_text_only(&root.join("nothing.json")), "no file is off");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -666,6 +1036,31 @@ mod tests {
     }
 
     #[test]
+    fn running_port_rechecks_directions_and_revokes_prepared_copies() {
+        let (root, listener, settings) = a_port(true);
+        let cb = Clipboard::open(root.join("clip.sock"), settings.clone());
+        let mut guest = Guest::accept(&listener, NEW_HELLO);
+        assert_eq!(guest.line(), wire::hello_line());
+        let prepared = cb.begin_transfer(Arc::default()).unwrap();
+        std::fs::write(&settings, r#"{"clipboard":true,"clipboard_to_guest":"off"}"#).unwrap();
+        assert!(cb.send_transfer("text", b"before".to_vec(), prepared).is_err());
+        assert!(cb.send_item("text", b"after".to_vec()).is_err());
+        cb.offer("blocked legacy text");
+        assert_eq!(cb.offer_image(png(1, 100)), Err(ImageRefused::Off));
+        guest.send(b"{\"text\":\"inbound\"}\n");
+        until("the incoming copy", || cb.take().as_deref() == Some("inbound"));
+        std::fs::write(&settings, r#"{"clipboard":true,"clipboard_to_mac":false}"#).unwrap();
+        guest.send(b"{\"text\":\"ignored\"}\n{\"offer\":{\"id\":7,\"kind\":\"image/png\"}}\n");
+        let id = cb.send_item(PNG, png(2, 100)).unwrap();
+        assert_eq!(guest.data().0, id);
+        guest.send(format!("{{\"took\":{id}}}\n").as_bytes());
+        until("the receipt", || cb.delivery(id).is_some());
+        assert!(cb.take().is_none() && cb.take_offer().is_none());
+        drop(cb);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn images_go_both_ways_with_a_new_helper_and_not_round_again() {
         let (root, listener, settings) = a_port(true);
         let clipboard = Clipboard::open(root.join("clip.sock"), settings);
@@ -737,6 +1132,33 @@ mod tests {
         let _ = guest.lines.read_to_end(&mut rest);
         assert!(rest.is_empty(), "nothing more: {:?}", String::from_utf8_lossy(&rest));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each restart hello is answered, and the answers wait for the writing thread: a guest
+    /// that floods them without reading is cut off, and the next connection works.
+    #[test]
+    fn a_flood_of_restart_hellos_ends_the_connection_and_not_the_port() {
+        let (root, listener, settings) = a_port(true);
+        let clipboard = Clipboard::open(root.join("clip.sock"), settings);
+        let (mut flood, _) = listener.accept().unwrap();
+        flood.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        flood.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let hello = b"{\"hello\":2,\"start\":true}\n";
+        // Written without reading one answer. The host may hang up before all of it is written.
+        let started = Instant::now();
+        let _ = flood.write_all(&hello.repeat(20_000));
+        let mut answers = Vec::new();
+        let _ = flood.read_to_end(&mut answers);
+        let answered = answers.iter().filter(|&&byte| byte == b'\n').count();
+        assert!(answered < 20_000, "every hello of the flood was answered");
+        // Cut off by the count of waiting answers, not by a write that timed out with the queue
+        // still growing behind it.
+        assert!(started.elapsed() < WRITE_TIMEOUT, "the flood ended only with the write timeout");
+        assert!(clipboard.shared.answers_waiting.load(Ordering::Acquire) <= MOST_ANSWERS_WAITING);
+        drop(flood);
+        let mut guest = Guest::accept(&listener, NEW_HELLO);
+        assert_eq!(guest.line(), wire::hello_line());
+        until("the queue to drain", || clipboard.shared.answers_waiting.load(Ordering::Acquire) == 0);
     }
 
     #[test]
@@ -865,6 +1287,37 @@ mod tests {
         assert_eq!(clipboard.fetch(2, Duration::from_secs(10)), Err(FetchError::Off));
         line_and_off.join().unwrap();
         assert_eq!(clipboard.offer_image(png(1, 100)), Err(ImageRefused::Off));
+        drop(clipboard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_transfers_belong_to_one_helper_and_report_written_bytes() {
+        let (root, listener, settings) = a_port(true);
+        let clipboard = Clipboard::open(root.join("clip.sock"), settings);
+        let hello = wire::extended_hello();
+        let mut guest = Guest::accept(&listener, hello.as_bytes());
+        assert_eq!(guest.line(), hello);
+        let begin = || clipboard.begin_transfer(Arc::default()).unwrap();
+        let waiting = begin();
+        let old = begin();
+        let id = clipboard.send_transfer(DROP, vec![2; 300_000], old.clone()).unwrap();
+        assert_eq!(guest.data(), (id, vec![2; 300_000]));
+        assert_eq!(old.progress(), (300_000, 300_000));
+        guest.send(hello.replacen('{', "{\"start\":true,", 1).as_bytes());
+        assert_eq!(guest.line(), hello);
+        assert!(old.wait(id, false, Duration::ZERO).is_err());
+        assert!(clipboard.send_transfer(DROP, vec![3], waiting).is_err());
+        for _ in 0..2 {
+            let copy = begin();
+            let id = clipboard.send_transfer("text", b"sample".to_vec(), copy.clone()).unwrap();
+            assert_eq!(guest.line(), "{\"text\":\"sample\"}\n");
+            assert_eq!(copy.wait(id, true, Duration::from_secs(2)), Ok(()));
+            assert!(clipboard.send_transfer("text", b"sample".to_vec(), copy).is_err());
+        }
+        let cancelled = begin();
+        cancelled.cancel();
+        assert!(clipboard.send_transfer(DROP, vec![1], cancelled).is_err());
         drop(clipboard);
         let _ = std::fs::remove_dir_all(&root);
     }

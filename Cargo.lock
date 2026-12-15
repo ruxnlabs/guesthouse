@@ -2438,6 +2438,8 @@ name = "guesthouse-clipboard-core"
 version = "0.20.1"
 dependencies = [
  "guesthouse-basics",
+ "png 0.18.1",
+ "serde",
  "serde_json",
  "sha2",
 ]
@@ -2858,6 +2860,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2954,6 +2957,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "guesthouse-basics",
+ "guesthouse-clipboard-core",
  "raw-window-handle",
  "serde",
  "serde_json",

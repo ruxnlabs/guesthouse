@@ -141,6 +141,17 @@ fn collect_entries(paths: &[PathBuf]) -> Result<Vec<Entry>, String> {
 
 /// Sends `paths` onto the guest's Desktop over `socket`.
 pub fn send_files(socket: &Path, paths: &[PathBuf]) -> Result<TransferReport, String> {
+    send_files_while(socket, paths, || true)
+}
+
+/// The viewer can lose focus or revoke a drop between any two agent requests.
+pub fn send_files_while(
+    socket: &Path,
+    paths: &[PathBuf],
+    allowed: impl Fn() -> bool,
+) -> Result<TransferReport, String> {
+    let check = || allowed().then_some(()).ok_or_else(|| "File transfer cancelled".to_owned());
+    check()?;
     let entries = collect_entries(paths)?;
     let mut connection = guest_channel::connect(socket, RPC_TIMEOUT)?;
     let hello = guest_channel::exchange(&mut connection, &json!({ "op": "hello" }))?;
@@ -149,11 +160,17 @@ pub fn send_files(socket: &Path, paths: &[PathBuf]) -> Result<TransferReport, St
             .get_ref()
             .set_read_timeout(Some(DROP_TIMEOUT))
             .map_err(|e| format!("Could not set the guest transfer timeout: {e}"))?;
-        return transfer_files(entries, true, |request, _| guest_channel::exchange(&mut connection, request));
+        return transfer_files(entries, true, |request, _| {
+            check()?;
+            guest_channel::exchange(&mut connection, request)
+        });
     }
 
     drop(connection);
-    transfer_files(entries, false, |request, timeout| guest_channel::call(socket, request, timeout))
+    transfer_files(entries, false, |request, timeout| {
+        check()?;
+        guest_channel::call(socket, request, timeout)
+    })
 }
 
 fn transfer_files(
@@ -275,6 +292,12 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn disabled_desktop_drop_never_opens_the_source_or_agent() {
+        let path = Path::new("absent");
+        assert_eq!(send_files_while(path, &[path.into()], || false).unwrap_err(), "File transfer cancelled");
     }
 
     #[test]

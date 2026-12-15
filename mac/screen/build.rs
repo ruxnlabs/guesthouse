@@ -29,10 +29,11 @@ const HEADERS: [&str; 10] = [
     "../rmframes/rmframes_sub.h",
     "../rmframes/rmframes_peer.h",
 ];
-const FRAMEWORKS: [&str; 16] = [
+const FRAMEWORKS: [&str; 17] = [
     "AppKit",
     "QuartzCore",
     "CoreGraphics",
+    "ImageIO",
     "Carbon",
     "Metal",
     "IOSurface",
@@ -85,6 +86,7 @@ fn live_drag_test() -> bool {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(private_drag_board)");
     println!("cargo:rerun-if-env-changed=GH_TEST_FULL_DRAG");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Info.plist");
@@ -98,6 +100,7 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut objects: Vec<PathBuf> = OBJECTIVE_C.iter().map(|s| compile(s, true, &out)).collect();
     if live_drag_test() {
+        println!("cargo:rustc-cfg=private_drag_board");
         println!("cargo:rerun-if-changed=tests/finder_drag.m");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
         objects.push(compile("tests/finder_drag.m", true, &out));

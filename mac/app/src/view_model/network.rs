@@ -136,6 +136,9 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
     };
     area.sharing = Some(SharingVm {
         clipboard: Some(m.clipboard_shared),
+        clipboard_policy: guesthouse_core::clipboard::policy(
+            &Path::new(&m.folder).join(guesthouse_core::store::MACHINE_FILE),
+        ),
         drag_files: None,
         folder: folder_label,
         folder_place,
