@@ -31,11 +31,11 @@ sed -n '/^enum wm_kosm_subkind {/,/^};/p; /^struct wm_kosm_slab;$/p; /^struct wm
 	sed -n '/^#ifdef _WIN64$/,/^struct stage_entry {/p; /^struct stage_entry {/q' "$wm/wm_kosm.c" | sed '$d'
 	sed -n '/^static struct wm_kosm_slab slabs/,/^static uint64_t retire_earliest/p
 		/^static ULONG64 align_up_u64(/,/^}/p
-		/^uint64_t wm_kosm_last_commit(/,/^uint32_t wm_kosm_vs_table(/ { /^uint32_t wm_kosm_vs_table(/!p; }
-		/^static void queue_retire(/,/^static bool wait_stage_consumed(/ { /^static bool wait_stage_consumed(/!p; }' "$wm/wm_kosm.c"
-	sed -n '/^static ULONG64 align_up(/,/^}/p
-		/^obj_handle_t wm_kosm_new_heap(/,/^}/p
-		/^obj_handle_t wm_kosm_heap_new_buffer(/,/^}/p' "$wm/wm_kosm_res.c"
+		/^uint64_t wm_kosm_last_commit(/,/^uint32_t wm_kosm_vs_table(/ { /^uint32_t wm_kosm_vs_table(/!p; }' "$wm/wm_kosm.c"
+	cat "$wm/wm_kosm_slabs.inc"
+	sed -n '/^static ULONG64 align_up(/,/^}/p' "$wm/wm_kosm_res.c"
+	sed -n '/^obj_handle_t wm_kosm_new_heap(/,/^}/p
+		/^obj_handle_t wm_kosm_heap_new_buffer(/,/^}/p' "$wm/wm_kosm_heaps.inc"
 	sed -n '/^obj_handle_t wm_kosm_destroy_object(/,/^}/p' "$wm/wm_kosm_state.c"
 	sed -n '/^bool wm_kosm_buf_info(/,/^}/p' "$wm/wm_kosm_cb.c"
 } > "$work/pool.inc"
