@@ -35,6 +35,11 @@ if ($LiveDirectory) {
     throw 'Specify LiveDirectory to enable live export.'
 }
 
+# Keep progress visible on the information stream and out of the success pipeline.
+function Write-ProfileStatus([string] $Text) {
+    Write-Information -MessageData $Text -InformationAction Continue
+}
+
 # Windows PowerShell's ProcessStartInfo accepts a single command line.
 # Double backslashes before a quote or the closing delimiter for the CRT.
 function ConvertTo-KosmArgument([string] $Value) {
@@ -89,10 +94,10 @@ $start.EnvironmentVariables['RUXNUMD_FRAME_STATS'] = '1'
 
 [void][IO.Directory]::CreateDirectory($root)
 [void](New-Item -ItemType Directory -Path $folder)
-Write-Host "Kosmodrom profile folder $folder"
+Write-ProfileStatus "Kosmodrom profile folder $folder"
 if ($LiveDirectory) {
-    Write-Host "Live export for up to $LiveSeconds seconds, $LiveMiB MiB sent or $LiveRawMiB MiB read."
-    Write-Host "To stop export, create STOP in the exchange directory or here: $folder"
+    Write-ProfileStatus "Live export for up to $LiveSeconds seconds, $LiveMiB MiB sent or $LiveRawMiB MiB read."
+    Write-ProfileStatus "To stop export, create STOP in the exchange directory or here: $folder"
     Write-Warning 'Local UMD logs keep growing until the game and its children exit. Check disk space before playing.'
     $live = [KosmLiveProfile]::new($folder, $exchange.FullName, $LiveSeconds,
                                    ([long]$LiveMiB * 1MB), ([long]$LiveRawMiB * 1MB))
@@ -101,7 +106,7 @@ if ($LiveDirectory) {
         $process = [Diagnostics.Process]::Start($start)
         if ($LiveEngine -eq 'Godot') { $live.StartGodot($process) }
         else { $live.Start($process.Id) }
-        Write-Host "Started PID $($process.Id). Watching this launch and inherited profiles, including after launcher exit."
+        Write-ProfileStatus "Started PID $($process.Id). Watching this launch and inherited profiles, including after launcher exit."
         $nextGpu = [DateTime]::UtcNow
         $sampleGpu = $LiveGpu.IsPresent
         while ($true) {
@@ -129,13 +134,13 @@ if ($LiveDirectory) {
             }
             Start-Sleep -Milliseconds 100
         }
-        Write-Host "Live export ended ($($live.Reason)), $($live.RawBytes) local bytes read."
+        Write-ProfileStatus "Live export ended ($($live.Reason)), $($live.RawBytes) local bytes read."
         if ($live.RawBytes -eq 0) { Write-Warning 'No UMD data. Verify the driver and process inheritance.' }
         if ($live.Reason -eq 'staging_closed') {
             Write-Warning 'Packet staging closed. Check the Mac receiver for confirmation of a requested stop.'
         } elseif ($live.Reason -notin 'stop', 'time_limit') { throw "Incomplete export ($($live.Reason))." }
         if ($process.HasExited) { exit $process.ExitCode }
-        Write-Host 'The application is still running. Its exit status is unknown.'
+        Write-ProfileStatus 'The application is still running. Its exit status is unknown.'
     } finally {
         try { $live.Dispose() }
         finally {
@@ -143,7 +148,7 @@ if ($LiveDirectory) {
                 # The game still owns the other end of the redirected pipe.
                 # Keep draining it locally after STOP without publishing data.
                 if ($LiveEngine -eq 'Godot' -and !$process.HasExited) {
-                    Write-Host 'Export closed. Leave this window open until the game exits to drain stdout.'
+                    Write-ProfileStatus 'Export closed. Leave this window open until the game exits to drain stdout.'
                     $process.WaitForExit()
                 }
                 $process.Dispose()
@@ -154,7 +159,7 @@ if ($LiveDirectory) {
 }
 $process = [Diagnostics.Process]::Start($start)
 try {
-    Write-Host "Waiting for $($file.Name) (PID $($process.Id)). Child programs can inherit the profile settings."
+    Write-ProfileStatus "Waiting for $($file.Name) (PID $($process.Id)). Child programs can inherit the profile settings."
     if ($CheckRenderer -and !$process.WaitForExit(2000)) {
         try {
             # Only the launched process. Omit paths, window titles and arguments.
@@ -175,7 +180,7 @@ try {
 }
 
 $logs = [IO.Directory]::GetFiles($folder, 'umd-*.log')
-Write-Host "$($file.Name) exited with code $code. Found $($logs.Length) UMD log(s)."
+Write-ProfileStatus "$($file.Name) exited with code $code. Found $($logs.Length) UMD log(s)."
 if (!$logs.Length) {
     Write-Warning 'No UMD log yet. A launcher may hand off to another process. Check for a profiling-capable Kosmodrom driver and a D3D11 or D3D12 workload.'
 } else {
@@ -194,9 +199,9 @@ if (!$logs.Length) {
         }
     }
 }
-Write-Host 'Only the requested EXE was awaited. If a game or child is still running, close it before copying this folder.'
-Write-Host 'On the host, run kosm-apps on the copied folder.'
+Write-ProfileStatus 'Only the requested EXE was awaited. If a game or child is still running, close it before copying this folder.'
+Write-ProfileStatus 'On the host, run kosm-apps on the copied folder.'
 if ($CheckRenderer) {
-    Write-Host 'For the optional graphics module sample, use kosm-apps --renderer on that folder.'
+    Write-ProfileStatus 'For the optional graphics module sample, use kosm-apps --renderer on that folder.'
 }
 exit $code
