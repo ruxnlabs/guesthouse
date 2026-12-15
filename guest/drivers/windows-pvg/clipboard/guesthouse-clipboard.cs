@@ -75,6 +75,51 @@ static class Protocol
         catch (InvalidOperationException) { return null; }
     }
 
+    public static bool TryGetDict(IDictionary<string, object> map, string key, out IDictionary<string, object> value)
+    {
+        object raw;
+        value = map != null && map.TryGetValue(key, out raw) ? raw as IDictionary<string, object> : null;
+        return value != null;
+    }
+
+    public static bool TryGetString(IDictionary<string, object> map, string key, out string value)
+    {
+        object raw;
+        value = map != null && map.TryGetValue(key, out raw) ? raw as string : null;
+        return value != null;
+    }
+
+    public static bool TryGetArray(IDictionary<string, object> map, string key, out object[] value)
+    {
+        object raw;
+        value = map != null && map.TryGetValue(key, out raw) ? raw as object[] : null;
+        return value != null;
+    }
+
+    public static bool TryGetInt64(IDictionary<string, object> map, string key, out long value)
+    {
+        value = 0;
+        object raw;
+        if (map == null || !map.TryGetValue(key, out raw) || raw == null) return false;
+        if (raw is int) { value = (int)raw; return true; }
+        if (raw is long) { value = (long)raw; return true; }
+        if (raw is decimal)
+        {
+            decimal d = (decimal)raw;
+            if (d == Math.Truncate(d) && d >= long.MinValue && d <= long.MaxValue) { value = (long)d; return true; }
+        }
+        return false;
+    }
+
+    public static bool TryGetInt32(IDictionary<string, object> map, string key, out int value)
+    {
+        value = 0;
+        long wide;
+        if (!TryGetInt64(map, key, out wide) || wide < int.MinValue || wide > int.MaxValue) return false;
+        value = (int)wide;
+        return true;
+    }
+
     static JavaScriptSerializer Json()
     {
         return new JavaScriptSerializer { MaxJsonLength = ClipboardText.MostLineBytes };
@@ -84,15 +129,21 @@ static class Protocol
 // One read can end in a header or body, or contain the end of one item and the next.
 sealed class Frames
 {
+    const int BodyIdleMs = 5000;
+    const int BodyWholeMs = 30000;
     readonly MemoryStream line = new MemoryStream();
     Item item;
     int offset;
     string checksum;
     readonly Stopwatch age = new Stopwatch();
+    readonly Stopwatch idle = new Stopwatch();
+
+    public bool Pending { get { return item != null || line.Length > 0; } }
 
     public void CheckTime()
     {
-        if (item != null && age.ElapsedMilliseconds > 30000) throw new IOException("Incomplete body");
+        if (item != null && age.ElapsedMilliseconds > BodyWholeMs) throw new IOException("Incomplete body");
+        if (Pending && idle.ElapsedMilliseconds > BodyIdleMs) throw new IOException("Incomplete frame");
     }
 
     public void Add(byte[] bytes, int count, Action<IDictionary<string, object>> message, Action<Item, bool> put)
@@ -123,15 +174,23 @@ sealed class Frames
             line.SetLength(0);
             if (header == null) continue;
             if (!header.ContainsKey("data")) { message(header); continue; }
-            var data = (IDictionary<string, object>)header["data"];
-            int size = Convert.ToInt32(data["bytes"]);
-            if (size <= 0 || size > Item.Limit) throw new IOException("Invalid body length");
-            item = new Item { Kind = (string)data["kind"], Id = Convert.ToInt64(data["id"]), Body = new byte[size] };
+            IDictionary<string, object> data;
+            int size;
+            long id;
+            string kind, sum;
+            if (!Protocol.TryGetDict(header, "data", out data) ||
+                !Protocol.TryGetInt32(data, "bytes", out size) || size <= 0 || size > Item.Limit ||
+                !Protocol.TryGetString(data, "kind", out kind) || kind.Length == 0 ||
+                !Protocol.TryGetInt64(data, "id", out id) || id < 0 ||
+                !Protocol.TryGetString(data, "sha256", out sum) || sum.Length == 0)
+                throw new IOException("Invalid data header");
+            item = new Item { Kind = kind, Id = id, Body = new byte[size] };
             if (item.Kind == Item.Drop) item.Target = ExplorerTarget.Capture();
-            checksum = (string)data["sha256"];
+            checksum = sum;
             offset = 0;
             age.Restart();
         }
+        if (count > 0 && Pending) idle.Restart();
     }
 }
 
@@ -273,15 +332,19 @@ sealed class MacPort
                 }
                 bool probed = woke == WaitHandle.WaitTimeout;
                 if (probed) Native.CancelIoEx(port.SafeFileHandle, IntPtr.Zero);
-                int count = FinishRead(port, reading);
+                int count = FinishRead(port, reading, probed);
                 reading = null;
-                // A read that ends by itself with nothing is the port saying it has no more.
-                if (count == 0 && !probed) throw new IOException("the port ended");
-                if (probed && count == 0)
+                // EndRead returning 0 bytes means the host disconnected, even if a probe raced with it.
+                // Exit Converse so Serve discards partial Frames and starts fresh with Protocol.Start.
+                if (count == 0) throw new IOException("the port ended");
+                if (count < 0)
                 {
-                    // Probe the write side: throws ErrorCantWait (554) if the Mac closed the socket,
-                    // or wakes a freshly reconnected Mac viewer that missed our initial hello.
-                    port.Write(Protocol.Hello, 0, Protocol.Hello.Length);
+                    if (!lines.Pending)
+                    {
+                        // Probe the write side only on a clean frame boundary so a reconnected host's
+                        // hello can never be swallowed as body bytes of a cancelled transfer.
+                        port.Write(Protocol.Hello, 0, Protocol.Hello.Length);
+                    }
                     continue;
                 }
                 lines.Add(buffer, count, h => Received(port, h), (item, valid) => {
@@ -307,41 +370,59 @@ sealed class MacPort
         }
     }
 
-    static int FinishRead(FileStream port, IAsyncResult reading)
+    static int FinishRead(FileStream port, IAsyncResult reading, bool probed)
     {
         try { return port.EndRead(reading); }
-        catch (OperationCanceledException) { return 0; }
+        catch (OperationCanceledException)
+        {
+            if (probed) return -1;
+            throw;
+        }
         catch (IOException e)
         {
-            if (Win32Error(e) == ErrorOperationAborted) return 0;
+            if (probed && Win32Error(e) == ErrorOperationAborted) return -1;
             throw;
         }
     }
 
     void Received(FileStream port, IDictionary<string, object> message)
     {
-        if (message.ContainsKey("hello") && Convert.ToInt32(message["hello"]) >= 2)
+        if (message.ContainsKey("hello"))
         {
+            long version;
+            object[] advertised;
             lock (gate)
             {
                 kinds.Clear();
-                foreach (object k in (object[])message["kinds"]) kinds.Add((string)k);
+                if (Protocol.TryGetInt64(message, "hello", out version) && version >= 2 &&
+                    Protocol.TryGetArray(message, "kinds", out advertised))
+                {
+                    foreach (object entry in advertised)
+                    {
+                        var kind = entry as string;
+                        if (!string.IsNullOrEmpty(kind)) kinds.Add(kind);
+                    }
+                }
             }
         }
         else if (message.ContainsKey("text"))
         {
-            var text = message["text"] as string;
-            if (!ClipboardText.Passes(text)) return;
+            string text;
+            if (!Protocol.TryGetString(message, "text", out text) || !ClipboardText.Passes(text)) return;
             lock (gate) { waiting = offered = null; }
             fromMac(new Item { Text = text });
         }
         else if (message.ContainsKey("want"))
         {
-            var want = (IDictionary<string, object>)message["want"];
-            long id = Convert.ToInt64(want["id"]);
+            IDictionary<string, object> want;
+            long id;
+            string kind;
+            if (!Protocol.TryGetDict(message, "want", out want) ||
+                !Protocol.TryGetInt64(want, "id", out id) ||
+                !Protocol.TryGetString(want, "kind", out kind)) return;
             Item current;
             lock (gate) { current = offered; }
-            if (current == null || current.Id != id || current.Kind != (string)want["kind"])
+            if (current == null || current.Id != id || current.Kind != kind)
             {
                 Write(port, Protocol.Line(new { refuse = new { id, why = "No longer available" } }));
                 return;

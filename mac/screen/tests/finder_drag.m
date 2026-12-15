@@ -335,7 +335,8 @@ NSPasteboard *GHSessionBoard(void) {
 void GHTestAttach(GHScreenUI *viewer) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     root = env[@"GH_TEST_DRAG_DIR"];
-    if (![env[@"GUESTHOUSE_SUPPORT_DIR"] hasSuffix:@"/w13-win"] ||
+    NSString *support = env[@"GUESTHOUSE_SUPPORT_DIR"];
+    if (!support.isAbsolutePath || ![support.lastPathComponent hasPrefix:@"GH-Drag-"] ||
         !root.isAbsolutePath || ![root.lastPathComponent hasPrefix:@"GH-Drag-"] ||
         !AXIsProcessTrusted() || !CGPreflightPostEventAccess()) exit(3);
     ui = viewer;

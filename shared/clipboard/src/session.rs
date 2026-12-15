@@ -7,7 +7,11 @@
 
 use crate::wire::{self, ImageRefused, MOST_DATA, PNG, Word};
 use crate::{Texts, passes};
+use std::collections::VecDeque;
 use std::sync::Arc;
+
+/// Maximum in-flight extended IDs and recent delivery acknowledgements kept per session.
+const MAX_DELIVERIES: usize = 32;
 
 /// What to write to the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,9 +92,9 @@ pub struct Session {
     late: Option<u64>,
     reading: Option<(u64, [u8; 32], bool)>,
     fetched: Option<(u64, Fetched)>,
-    /// What the guest said of the host's last image: on its clipboard, or why not.
-    extended_id: Option<u64>,
-    delivered: Option<(u64, Result<(), String>)>,
+    /// Pending outbound extended transfers and recent guest delivery acknowledgements.
+    pending_extended: VecDeque<u64>,
+    delivered: VecDeque<(u64, Result<(), String>)>,
 }
 
 impl Session {
@@ -129,9 +133,35 @@ impl Session {
             self.guest_copied();
             self.texts.forget();
         }
-        self.extended_id = Some(id);
+        self.track_extended(id);
         let header = wire::data_line(id, kind, body.len() as u64, &wire::sha256(&body));
         Some(Out::Data { header, body })
+    }
+
+    fn track_extended(&mut self, id: u64) {
+        self.delivered.retain(|(at, _)| *at != id);
+        self.pending_extended.retain(|&at| at != id);
+        if self.pending_extended.len() >= MAX_DELIVERIES {
+            self.pending_extended.pop_front();
+        }
+        self.pending_extended.push_back(id);
+    }
+
+    fn take_pending_extended(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.pending_extended.iter().position(|&at| at == id) {
+            self.pending_extended.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_delivery(&mut self, id: u64, result: Result<(), String>) {
+        self.delivered.retain(|(at, _)| *at != id);
+        if self.delivered.len() >= MAX_DELIVERIES {
+            self.delivered.pop_front();
+        }
+        self.delivered.push_back((id, result));
     }
 
     /// Everything the host's side said came from the guest is older now: the host copied.
@@ -168,7 +198,7 @@ impl Session {
         self.host_copied();
         self.texts.forget();
         self.shared_image = Some(sum);
-        self.delivered = None;
+        self.delivered.retain(|(at, _)| *at != id);
         let image = HostImage { id, png, sum };
         let out = self.takes_images().then(|| data_out(&image));
         self.image = Some(image);
@@ -219,22 +249,19 @@ impl Session {
             }
             Word::Gone(id) if self.offer.as_ref().is_some_and(|offer| offer.id == id) => self.host_copied(),
             Word::Refuse { id, why } if v2 => {
-                if self.extended_id == Some(id) {
-                    self.extended_id = None;
-                    self.delivered = Some((id, Err(why)));
+                if self.take_pending_extended(id) {
+                    self.record_delivery(id, Err(why));
                 } else if self.asked == Some(id) {
                     self.asked = None;
                     self.fetched = Some((id, Err(FetchError::Refused(why))));
                 } else if self.image.as_ref().is_some_and(|image| image.id == id) {
                     self.shared_image = None;
-                    self.delivered = Some((id, Err(why)));
+                    self.record_delivery(id, Err(why));
                 }
             }
             Word::Took(id) if v2 => {
-                if self.extended_id == Some(id) {
-                    self.extended_id = None;
-                }
-                self.delivered = Some((id, Ok(())));
+                self.take_pending_extended(id);
+                self.record_delivery(id, Ok(()));
             }
             Word::Data { id, kind, bytes, sha256 } => {
                 let asked = self.asked == Some(id) || self.late == Some(id);
@@ -328,9 +355,9 @@ impl Session {
         self.offer.as_ref()
     }
 
-    /// What the guest said of the host's image `id`: on its clipboard, or why not.
+    /// What the guest said of the host's outbound item `id`: accepted, or why not.
     pub fn delivery(&self, id: u64) -> Option<Result<(), String>> {
-        self.delivered.as_ref().filter(|(at, _)| *at == id).map(|(_, result)| result.clone())
+        self.delivered.iter().rev().find(|(at, _)| *at == id).map(|(_, result)| result.clone())
     }
 
     /// The connection ended: the guest says hello again before it is sent anything, and its offer
@@ -339,8 +366,8 @@ impl Session {
         self.texts.hung_up();
         self.version = 0;
         self.guest_kinds.clear();
-        if let Some(id) = self.extended_id.take() {
-            self.delivered = Some((id, Err("Guest clipboard disconnected".into())));
+        while let Some(id) = self.pending_extended.pop_front() {
+            self.record_delivery(id, Err("Guest clipboard disconnected".into()));
         }
         self.reading = None;
         self.late = None;

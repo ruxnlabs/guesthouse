@@ -57,7 +57,7 @@ const RETRY: Duration = Duration::from_millis(250);
 /// How long a text may take to write before the socket is given up on.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the guest may leave a body it is sending without a byte, and how long a whole body may
-/// take: 64 MiB took about 2 s on the port (31 MiB/s measured, `w4-drop.md`), so a guest that
+/// take: 64 MiB took about 2 s on the port (around 31 MiB/s measured), so a guest that
 /// sends slower than about 2 MiB/s is cut off and the port is free again.
 const BODY_IDLE: Duration = Duration::from_secs(5);
 const BODY_WHOLE: Duration = Duration::from_secs(30);

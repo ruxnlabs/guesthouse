@@ -426,3 +426,53 @@ fn copying_files_and_dropping_them_are_independent_capabilities() {
         assert!(session.extended(2, enabled, body).is_some());
     }
 }
+
+#[test]
+fn interleaved_extended_and_image_deliveries_do_not_clobber_each_other() {
+    use std::sync::Arc;
+    let mut session = Session::default();
+    let hello = wire::extended_hello();
+    session.arrived(&hello, true);
+
+    let drop_body = Arc::new(vec![1, 0, 0, 0, b'a', 0, 0, 0, 0]);
+    let rich_body = Arc::new(b"hi\0{\\rtf1 hi}".to_vec());
+    let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_bytes.resize(32, 5);
+    let png = Arc::new(png_bytes);
+
+    assert!(session.extended(100, wire::DROP, drop_body.clone()).is_some());
+    assert!(session.extended(101, wire::RICH, rich_body.clone()).is_some());
+    assert!(matches!(session.offered_image(102, png.clone()), Ok(Some(_))));
+
+    // Acknowledgements arrive interleaved and out of order.
+    session.arrived(r#"{"took":101}"#, true);
+    session.arrived(r#"{"took":102}"#, true);
+    session.arrived(r#"{"refuse":{"id":100,"why":"target changed"}}"#, true);
+
+    assert_eq!(session.delivery(100), Some(Err("target changed".into())));
+    assert_eq!(session.delivery(101), Some(Ok(())));
+    assert_eq!(session.delivery(102), Some(Ok(())));
+
+    // Offering a new image afterwards must not erase earlier delivery results.
+    let mut png2 = b"\x89PNG\r\n\x1a\n".to_vec();
+    png2.resize(32, 9);
+    assert!(matches!(session.offered_image(103, Arc::new(png2)), Ok(Some(_))));
+    assert_eq!(session.delivery(100), Some(Err("target changed".into())));
+    assert_eq!(session.delivery(101), Some(Ok(())));
+
+    // Disconnect fails all concurrently pending extended transfers.
+    assert!(session.extended(200, wire::DROP, drop_body).is_some());
+    assert!(session.extended(201, wire::RICH, rich_body.clone()).is_some());
+    session.hung_up();
+    assert!(matches!(session.delivery(200), Some(Err(_))));
+    assert!(matches!(session.delivery(201), Some(Err(_))));
+
+    // Bounded history evicts the oldest entries once the cap is exceeded.
+    session.arrived(&hello, true);
+    for id in 300..350 {
+        assert!(session.extended(id, wire::RICH, rich_body.clone()).is_some());
+        session.arrived(&format!("{{\"took\":{id}}}"), true);
+    }
+    assert_eq!(session.delivery(300), None);
+    assert_eq!(session.delivery(349), Some(Ok(())));
+}
