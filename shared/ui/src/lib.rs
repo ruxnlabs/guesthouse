@@ -15,6 +15,8 @@ mod fields;
 #[cfg(target_os = "linux")]
 mod file_chooser;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod fonts;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod icon_tiles;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod install_view;
@@ -191,6 +193,7 @@ pub fn run_window(launch: WindowLaunch) {
     let WindowLaunch { initial, updates, on_action, initial_window, on_window_bounds } = launch;
 
     gpui_platform::application().run(move |cx| {
+        fonts::register(cx);
         #[cfg(target_os = "macos")]
         register_macos_menus(cx);
         #[cfg(target_os = "linux")]
