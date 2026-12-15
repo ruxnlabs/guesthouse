@@ -11,9 +11,13 @@ pub mod components;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod dock;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod fields;
 #[cfg(target_os = "linux")]
 mod file_chooser;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod fleet;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod fonts;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -34,7 +38,11 @@ pub mod new_machine_modal;
 pub mod new_machine_sections;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod overview;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod overview_stage;
 mod overview_use;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod power_menu;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod preview_release;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
