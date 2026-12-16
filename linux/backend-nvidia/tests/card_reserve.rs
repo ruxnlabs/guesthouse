@@ -116,3 +116,41 @@ fn two_surfaces_in_one_message_share_one_allowance_and_respect_the_spill_cap() {
         assert_eq!(session.video_use().on_card, expected_local);
     }
 }
+
+#[test]
+fn a_surfaces_first_gpu_map_can_use_free_card_memory_after_a_burst() {
+    use guesthouse_backend_nvidia::fake_guest::{message, set_io_space, surface_handles};
+    use guesthouse_messages::Command;
+    use guesthouse_messages::wire::set_u32;
+
+    const WINDOW: u64 = 1 << 40;
+    const SURFACE: u64 = 16 * MIB;
+    let mut backend = fake_backend(FakeRm::new());
+    backend.track_card_usage();
+    report(&mut backend, 0, RESERVE);
+    let mut config = Config::new(MemoryLimits::new(backend.facts(), None, 16 << 30));
+    config.card_reserve = RESERVE;
+    let mut session = Session::new(backend, SparseMemory::new(WINDOW + (1 << 30)), config);
+    let mut reply = Vec::new();
+    let ticket = Some(ReplyTicket::default());
+    assert_eq!(session.handle_message(&set_io_space(WINDOW), ticket, &mut reply), Answer::Now);
+    assert_eq!(u32_at(&reply, 0), Ok(Status::SUCCESS.0));
+    reply.clear();
+    let create = create_surfaces(2048, 2048);
+    assert_eq!(session.handle_message(&create, ticket, &mut reply), Answer::Now);
+    assert_eq!(u32_at(&reply, 0), Ok(Status::SUCCESS.0));
+    let (primary, other) = surface_handles(&reply);
+    assert_eq!(session.video_use().spilled, 2 * SURFACE);
+
+    // A primary stays in place. Only the second, still private surface moves.
+    report(session.backend_mut(), 1000, RESERVE + 512 * MIB);
+    for (handle, local) in [(primary, 0), (other, SURFACE)] {
+        let mut map = message(Command::MapGpuAddresses, 0x50);
+        set_u32(&mut map, 0x38, handle);
+        reply.clear();
+        assert_eq!(session.handle_message(&map, ticket, &mut reply), Answer::Now);
+        assert_eq!(u32_at(&reply, 16), Ok(Status::SUCCESS.0));
+        assert_eq!(session.video_use().on_card, local);
+        assert_eq!(session.video_use().spilled, 2 * SURFACE - local);
+    }
+}

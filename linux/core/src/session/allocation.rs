@@ -261,6 +261,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return Ok(());
         }
         let owner = MessageHeader::process_of(message)?;
+        // A settings change often frees one pool just before requesting its
+        // replacement. Reap completed releases once per request, before the
+        // reserve check. Never wait for an unfinished queue to make room.
+        if !guest_backed && self.config.card_reserve != 0 && !self.deferred.is_empty() {
+            self.run_deferred();
+        }
         let resource = self.take_handle()?;
         self.resources.insert(resource, Vec::with_capacity(request.count));
         CreateAllocationAnswer::set_resource(resource, out);
