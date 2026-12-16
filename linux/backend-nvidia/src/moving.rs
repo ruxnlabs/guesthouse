@@ -41,7 +41,7 @@ impl<R: Rm> NvidiaBackend<R> {
             let piece = (size - offset).min(COPY_WINDOW);
             if !self.move_piece(host, own_space, from, to, offset, piece)? {
                 log::warn!("a copy of {piece:#x} bytes at {offset:#x} of {size:#x} never finished");
-                break;
+                return Err(BackendError::new("the copy did not finish on either channel"));
             }
             offset += piece;
         }
@@ -258,7 +258,7 @@ mod tests {
         assert!(matches!(backend.start_frame_copy(&mut host, &frame), StagingStart::Running));
         let (from, _) = backend.allocate_video_memory(0x2000, MemoryKind::PLAIN).unwrap();
         let (to, _) = backend.allocate_video_memory(0x2000, MemoryKind::PLAIN).unwrap();
-        backend.preserve_contents(&mut host, space, from, to, 0x2000).unwrap();
+        assert!(backend.preserve_contents(&mut host, space, from, to, 0x2000).is_err());
         assert_eq!(backend.take_fault(), Some(space));
         assert_eq!(backend.take_fault(), None, "one move, one fault, however it ends");
         // The third channel is idle, which would read as the frame copy done.

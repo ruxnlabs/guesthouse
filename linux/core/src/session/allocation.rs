@@ -558,7 +558,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let own = if has_mappings { Some(self.own_space()?) } else { None };
         if let (true, false, Some(own)) = (preserve, untouched, own) {
             let host = &mut super::services!(self);
-            self.backend.preserve_contents(host, own, memory, shared, size)?;
+            if let Err(error) = self.backend.preserve_contents(host, own, memory, shared, size) {
+                // No GPU address has changed yet. A retry must see the original data
+                // and be able to use this part of the guest window again.
+                self.backend.release_memory(shared);
+                self.guest_ranges.release(address, size);
+                log::warn!("copying {handle:#x} for a CPU lock: {error}");
+                lock_answer(Status::UNSUCCESSFUL, 0, out);
+                return Ok(());
+            }
         }
         let copied = started.elapsed();
         for mapping in &self.allocations[&handle].mappings {
