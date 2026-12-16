@@ -328,6 +328,10 @@ impl<R: Rm> NvidiaBackend<R> {
     /// Account for bursts between sensor readings when this guest reserves card memory.
     pub fn track_card_usage(&mut self) {
         self.device.track_card_usage();
+        self.device.shader_slots = record::shader_slots(&self.guest.record, self.answers.record());
+        if let Some(slots) = self.device.shader_slots {
+            log::info!("fallback shader pools cover {slots} slots, including holes in the card layout");
+        }
     }
 
     /// Where live readings come from. Nothing is read from the card unless this is called.

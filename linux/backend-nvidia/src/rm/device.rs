@@ -153,6 +153,8 @@ pub struct Device<R> {
     freed_handles: VecDeque<Handle>,
     userd: UserdPool,
     card_usage: Option<CardUsage>,
+    /// Upper bound on physical slots for fallback shader pools, if verified.
+    pub(crate) shader_slots: Option<u32>,
     sizes: &'static HostBranch,
 }
 
@@ -209,6 +211,7 @@ impl<R: Rm> Device<R> {
             freed_handles: VecDeque::new(),
             userd: UserdPool::default(),
             card_usage: None,
+            shader_slots: None,
             sizes,
         })
     }

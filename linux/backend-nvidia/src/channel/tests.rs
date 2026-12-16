@@ -111,6 +111,22 @@ fn a_late_pool_runs_once_ahead_of_the_next_submission_and_leaves_the_prelude_alo
 }
 
 #[test]
+fn a_shorter_pool_still_has_the_same_bytes_per_unit() {
+    let (mut device, space) = device();
+    device.shader_slots = Some(99);
+    let mut channel = channel(&mut device, &space, Engine::Graphics);
+    channel.add_late_local_memory(&mut device, &space, 0x5000_0000, WINDOW).unwrap();
+    let ahead = RingEntry::parse(channel.entry_ahead().to_le_bytes());
+    let words = channel.area().load_words((ahead.address - AREA_ADDRESS) as usize, ahead.length as usize);
+    let size = [increasing(COMPUTE_SUBCHANNEL, SET_LOCAL_MEMORY_SIZE, 2), 0, 128 << 10];
+    assert!(words.windows(3).any(|three| three == size));
+    let units = [increasing(COMPUTE_SUBCHANNEL, SET_LOCAL_MEMORY_UNITS, 1), 112];
+    assert!(words.windows(2).any(|two| two == units));
+    assert_eq!(channel.local_memory.unwrap().2, 14 << 20);
+    channel.close(&mut device, &space).unwrap();
+}
+
+#[test]
 fn our_pool_is_split_between_its_units() {
     let (mut device, space) = device();
     let mut channel = channel(&mut device, &space, Engine::Graphics);

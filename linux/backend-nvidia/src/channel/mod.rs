@@ -473,7 +473,20 @@ impl Channel {
         if self.engine != Engine::Graphics || self.local_memory.is_some() {
             return Ok(None);
         }
-        let (handle, given) = device.alloc_video_memory(LOCAL_MEMORY_BYTES, MemoryKind::PLAIN)?;
+        // The fallback uses 128 KiB per unit. Keep this figure and the
+        // full virtual range. Only the physical backing shrinks. Pools
+        // explicitly set by the guest are never resized here.
+        let stride = LOCAL_MEMORY_BYTES / u64::from(LOCAL_MEMORY_SMS);
+        let units = device
+            .shader_slots
+            .filter(|n| (1..LOCAL_MEMORY_SMS).contains(n))
+            .map_or(LOCAL_MEMORY_SMS, |n| n.next_multiple_of((LOCAL_MEMORY_ALIGN / stride) as u32));
+        let wanted = u64::from(units) * stride;
+        let (handle, given) = device.alloc_video_memory(wanted, MemoryKind::PLAIN)?;
+        if given < wanted || given > LOCAL_MEMORY_BYTES {
+            let _ = device.free(handle);
+            return Err(RmError::System("unexpected size for a fallback shader pool".into()));
+        }
         let mapped = device.map(
             space,
             &Mapping {
@@ -492,12 +505,7 @@ impl Channel {
         }
         self.local_memory = Some((handle, address, given));
         log::info!("shader local memory {given:#x} bytes at {address:#x}");
-        let pool = GuestPool {
-            address,
-            per_unit: given / u64::from(LOCAL_MEMORY_SMS),
-            units: LOCAL_MEMORY_SMS,
-            window,
-        };
+        let pool = GuestPool { address, per_unit: stride, units, window };
         Ok(Some(local_memory_methods(&pool)))
     }
 
