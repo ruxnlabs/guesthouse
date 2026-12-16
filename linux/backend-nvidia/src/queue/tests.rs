@@ -372,6 +372,7 @@ mod moves {
             let length = match address {
                 OLD_RING => OLD_RING_BYTES,
                 NEW_RING => NEW_RING_BYTES,
+                THIRD_RING => THIRD_BYTES,
                 _ => return None,
             };
             Some(SharedSpan { guest_address: address, offset_in_mapping: 0, mapping_length: length })
@@ -571,6 +572,11 @@ mod moves {
         let started = backend.start_work(&mut host, &ring_work(space, &private, MOVED));
         assert_eq!(started, WorkStart::QueueFailed);
     }
+
+    const THIRD_RING: u64 = 0x1_0100_0000;
+    const THIRD_BYTES: u64 = 0x40_0000;
+
+    mod growth;
 
     #[test]
     fn a_short_submission_leaves_the_rest_of_the_ring_stale() {
