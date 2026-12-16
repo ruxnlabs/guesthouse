@@ -412,19 +412,32 @@ impl ScreenSession {
         let status = vm_status(&self.context, &self.machine);
         if self.settings_checked.elapsed() >= Duration::from_secs(1) {
             self.settings_checked = Instant::now();
-            if let Ok(fresh) = load_machine(&self.context, &self.machine.id)
-                && fresh.clipboard != self.machine.clipboard
-            {
-                self.machine.clipboard = fresh.clipboard;
-                self.known.clipboard = fresh.clipboard;
-                let slot = slot_of(&self.context, &self.machine);
-                self.clipboard = start_clipboard(
-                    &self.context,
-                    &self.machine,
-                    slot,
-                    &self.run_folder,
-                    self.clipboard_tx.clone(),
-                );
+            if let Ok(fresh) = load_machine(&self.context, &self.machine.id) {
+                if fresh.window_size_off != self.machine.window_size_off {
+                    self.machine.window_size_off = fresh.window_size_off;
+                    self.known.window_size_off = fresh.window_size_off;
+                    if self.machine.sizes_to_window() {
+                        if self.window_size.is_none() {
+                            let slot = slot_of(&self.context, &self.machine);
+                            self.window_size =
+                                WindowSize::new(self.context.clone(), self.machine.clone(), slot);
+                        }
+                    } else {
+                        self.window_size = None;
+                    }
+                }
+                if fresh.clipboard != self.machine.clipboard {
+                    self.machine.clipboard = fresh.clipboard;
+                    self.known.clipboard = fresh.clipboard;
+                    let slot = slot_of(&self.context, &self.machine);
+                    self.clipboard = start_clipboard(
+                        &self.context,
+                        &self.machine,
+                        slot,
+                        &self.run_folder,
+                        self.clipboard_tx.clone(),
+                    );
+                }
             }
         }
         if let Some(ws) = self.window_size.as_mut() {
