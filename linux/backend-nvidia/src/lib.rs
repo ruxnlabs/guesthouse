@@ -325,6 +325,11 @@ impl<R: Rm> NvidiaBackend<R> {
         })
     }
 
+    /// Account for bursts between sensor readings when this guest reserves card memory.
+    pub fn track_card_usage(&mut self) {
+        self.device.track_card_usage();
+    }
+
     /// Where live readings come from. Nothing is read from the card unless this is called.
     pub fn set_sensors(&mut self, sensors: Box<dyn SnapshotReader>) {
         self.sensors = Some(sensors);
@@ -446,7 +451,8 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
 
     fn card_memory_free(&self) -> Option<u64> {
         let live = self.sensors.as_ref()?.latest()?;
-        Some(live.memory_total_bytes?.saturating_sub(live.memory_used_bytes?))
+        let free = live.memory_total_bytes?.saturating_sub(live.memory_used_bytes?);
+        Some(self.device.estimated_free(free))
     }
 
     fn engine_time(&mut self, space: Option<SpaceId>, node: u32) -> Option<u64> {
