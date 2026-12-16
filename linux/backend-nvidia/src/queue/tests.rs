@@ -896,6 +896,12 @@ mod context_groups {
         lab.queue(2, Some(COMPUTES));
         lab.submit(1, CONTEXT, 2, &drawing_work());
         assert!(matches!(lab.submit(2, CONTEXT, 2, &compute_work()), WorkStart::Started { .. }));
+        // A settings change can introduce an indirect payload after thousands
+        // of compute submissions. Keep the queue alive and its guards intact.
+        let mut indirect = [0; 68];
+        indirect[0] = increasing(1, 0x2b4, 3);
+        indirect[4] = increasing(0, 0x400, 0x140c);
+        assert!(matches!(lab.submit(2, CONTEXT, 2, &indirect), WorkStart::Started { .. }));
         let doorbells = lab.backend.device.rm.doorbells().len();
         // A subchannel no graphics channel has an object on is as it always was.
         let software = [increasing(6, 0x100, 1), 0, increasing(7, 0x100, 1), 0];
