@@ -758,31 +758,36 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.backend.poll_work(&mut services!(self), now);
         }
         self.count_backend_faults(now);
-        if self.pending.is_empty() {
-            return self.how_soon(now);
-        }
-        // The two lists swap places, so polling does not allocate.
-        let spare = std::mem::take(&mut self.pending_spare);
-        let mut items = std::mem::replace(&mut self.pending, spare);
-        for item in items.drain(..) {
-            if let Some(item) = self.try_finish(item, now) {
-                self.pending.push(item);
+        if !self.pending.is_empty() {
+            // The two lists swap places, so polling does not allocate.
+            let spare = std::mem::take(&mut self.pending_spare);
+            let mut items = std::mem::replace(&mut self.pending, spare);
+            for item in items.drain(..) {
+                if let Some(item) = self.try_finish(item, now) {
+                    self.pending.push(item);
+                }
             }
+            self.pending_spare = items;
         }
-        self.pending_spare = items;
+        if self.is_paused() {
+            self.try_release_video_memory();
+        }
         self.how_soon(now)
     }
 
     fn how_soon(&self, now: Instant) -> Waiting {
+        // While paused, only work still running on the card needs polling. Once settled, sleep with
+        // no timer so an hours-long pause costs no wakeups.
+        if self.is_paused() {
+            return if self.paused_work_in_flight() { Waiting::Background } else { Waiting::Nothing };
+        }
         let copies_or_frames = !self.copies.is_empty() || self.frames.is_urgent();
         // A gate held only until a doorbell's time comes needs no hurry.
         let resting = |queue: u32| self.rings_not_before.contains_key(&queue);
         let waiting = Waiting::of(self.pending.iter(), copies_or_frames, resting, now);
         let look_again = self.frames.wants_a_look() || self.backend.needs_polling();
-        // A paused guest waits for nothing, so what the card still has is watched without hurry.
         match waiting {
             Waiting::Nothing if look_again => Waiting::Background,
-            Waiting::Urgent if self.is_paused() => Waiting::Background,
             waiting => waiting,
         }
     }

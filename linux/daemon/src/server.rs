@@ -86,6 +86,8 @@ pub struct Server<B, M> {
     said_screen: Option<ScreenNote>,
     /// What the app is told about the guest's video memory.
     use_note: UseNote,
+    /// Video memory currently moved off the card while paused, so changes tell the app.
+    said_released: u64,
 }
 
 impl<B: Backend, M: GuestMemory> Server<B, M> {
@@ -129,6 +131,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             said_stopped: false,
             said_screen: None,
             use_note,
+            said_released: 0,
         })
     }
 
@@ -301,6 +304,11 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         self.router.session_mut().offer_frames(&mut self.viewers);
         self.keep_the_app_told();
         let session = self.router.session();
+        let released = session.released_video_memory();
+        if released != self.said_released {
+            self.said_released = released;
+            self.use_note.guest_spoke();
+        }
         self.use_note.tell(Instant::now(), || session.video_use());
         Ok(())
     }

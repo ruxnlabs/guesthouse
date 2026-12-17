@@ -30,7 +30,7 @@ fn a_gate_held_across_an_hour_long_pause_stays_shut_and_opens_on_its_fence() {
     gpu_wait(&mut session, context, sync, 4);
     submit(&mut session, queue, 1);
     session.pause(start);
-    assert_eq!(session.poll(start + AN_HOUR), Waiting::Background, "nothing is urgent while paused");
+    assert_eq!(session.poll(start + AN_HOUR), Waiting::Nothing, "a settled pause sleeps without polling");
     assert!(session.backend().doorbells.is_empty(), "the gate's time ran out while paused");
     session.resume(start + AN_HOUR);
     let _ = session.poll(start + AN_HOUR + GATE_TIMEOUT - A_SECOND);
@@ -169,4 +169,56 @@ fn a_queue_with_nothing_given_is_settled() {
     let mut session = running_session();
     let _ = queue_of(&mut session);
     assert!(session.queues_settled());
+}
+
+#[test]
+fn video_memory_is_released_only_after_queues_settle_and_restored_on_resume() {
+    let mut session = running_session();
+    let alloc = allocate(&mut session, private(64 * 1024));
+    assert_eq!(session.video_use().on_card, 64 * 1024);
+    session.host_ram_budget = Some(1024 * 1024);
+    session.backend_mut().release_bytes = 64 * 1024;
+    let (queue, _, queue_fence) = queue_of(&mut session);
+    let start = Instant::now();
+    submit(&mut session, queue, 1);
+
+    session.pause(start);
+    assert_eq!(session.backend().release_calls, 0, "work is still on the card");
+    assert_eq!(session.poll(start + A_SECOND), Waiting::Background, "keeps polling until settled");
+    assert_eq!(session.backend().release_calls, 0);
+
+    session.memory_mut().write_u64(queue_fence, 1).unwrap();
+    assert_eq!(session.poll(start + 2 * A_SECOND), Waiting::Nothing, "stops polling once settled");
+    assert_eq!(session.backend().release_calls, 1);
+    assert_eq!(session.backend().last_ram_budget, Some(1024 * 1024));
+    assert_eq!(session.video_use().on_card, 0);
+    assert_eq!(session.video_use().spilled, 64 * 1024);
+
+    session.resume(start + AN_HOUR);
+    assert_eq!(session.backend().restore_calls, 1);
+    assert_eq!(session.video_use().on_card, 64 * 1024);
+    assert_eq!(session.video_use().spilled, 0);
+    let _ = alloc;
+}
+
+#[test]
+fn video_memory_stays_on_card_when_host_ram_budget_is_too_small() {
+    let mut session = running_session();
+    let _ = allocate(&mut session, private(64 * 1024));
+    session.host_ram_budget = Some(32 * 1024);
+    session.backend_mut().release_bytes = 64 * 1024;
+    let start = Instant::now();
+    session.pause(start);
+    assert_eq!(session.backend().release_calls, 0);
+    assert_eq!(session.video_use().on_card, 64 * 1024);
+    assert_eq!(session.poll(start + A_SECOND), Waiting::Nothing);
+    session.resume(start + A_SECOND);
+    assert_eq!(session.backend().restore_calls, 0);
+}
+
+#[test]
+fn parses_mem_available_from_proc_meminfo() {
+    let sample = "MemTotal:       32768000 kB\nMemFree:        10000000 kB\nMemAvailable:   24576000 kB\n";
+    assert_eq!(crate::session::pause::parse_mem_available_bytes(sample), Some(24_576_000 * 1024));
+    assert_eq!(crate::session::pause::parse_mem_available_bytes("MemTotal: 100 kB\n"), None);
 }

@@ -3,20 +3,33 @@
 //!
 //! Every limit on how long the guest's work may take runs on the host's clock, and a paused guest
 //! sends nothing. So while the VM is paused no deadline runs out: no queue is failed, nothing counts
-//! toward the fault rate, and no gate opens before its fence. [`Session::poll`] still runs, and still
-//! sees fences move, as work already on the card finishes in milliseconds and what waited for it goes
-//! on. When the VM goes on, each deadline moves later by the time it was paused, so what had three
-//! seconds left still has three. What the host driver says faulted is still counted while paused: it
-//! did fault, and the fault rate is what keeps a guest from stalling the card for others.
-//!
-//! What is left on the host clock, and why: a doorbell the backend holds until a time (its time to
-//! give way, which is the card's), the rest a freed address range gets before it is used again (the
-//! card's work went on), the still screen a viewer catches up to (so a paused VM can still be seen),
-//! and the times kept only for the log.
+//! toward the fault rate, and no gate opens before its fence. [`Session::poll`] still watches work
+//! already on the card so it finishes and, once settled, moves video memory off the card when host
+//! RAM has room. Once settled and done, polling stops so a pause over hours costs no wakeups.
+//! When the VM goes on, video memory placement is restored and each deadline moves later by the
+//! time it was paused, so what had three seconds left still has three. What the host driver says
+//! faulted is still counted while paused: it did fault, and the fault rate is what keeps a guest
+//! from stalling the card for others.
 
 use super::Session;
 use guesthouse_backend::{Backend, GuestMemory};
+use std::fs;
 use std::time::Instant;
+
+/// Host RAM kept free before moving a paused guest's video memory into host RAM.
+const HOST_RAM_HEADROOM: u64 = 1024 * 1024 * 1024;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Where the guest's video memory stands during a pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VramHold {
+    /// Video memory stays on the card (running, nothing to move, skipped for RAM, or unsupported).
+    Kept,
+    /// Waiting for work already on the card to settle before moving video memory off it.
+    Pending,
+    /// Moved off the card while paused, by this many bytes, to restore on resume.
+    Released(u64),
+}
 
 impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// The VM has been paused at `now`. Pausing a paused VM changes nothing.
@@ -25,14 +38,19 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return;
         }
         self.paused_at = Some(now);
+        self.vram_hold = VramHold::Pending;
         log::info!("the VM is paused, so none of its deadlines run until it goes on");
-        self.release_video_memory_while_paused();
+        self.try_release_video_memory();
     }
 
-    /// The VM goes on at `now`. Every deadline moves later by the time it was paused. Going on with a
-    /// VM that wasn't paused changes nothing.
+    /// The VM goes on at `now`. Video memory placement is restored, and every deadline moves later
+    /// by the time it was paused. Going on with a VM that wasn't paused changes nothing.
     pub fn resume(&mut self, now: Instant) {
         let Some(from) = self.paused_at.take() else { return };
+        let released = std::mem::replace(&mut self.vram_hold, VramHold::Kept);
+        if matches!(released, VramHold::Released(_)) {
+            self.backend.restore_video_memory();
+        }
         let gap = now.saturating_duration_since(from);
         self.pending.iter_mut().for_each(|item| item.shift(gap));
         self.gates.values_mut().flatten().for_each(|step| step.shift(gap));
@@ -46,24 +64,90 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.paused_at.is_some()
     }
 
+    /// Bytes of video memory currently moved off the card for this pause, if any.
+    pub fn released_video_memory(&self) -> u64 {
+        match self.vram_hold {
+            VramHold::Released(bytes) => bytes,
+            VramHold::Kept | VramHold::Pending => 0,
+        }
+    }
+
     /// The time a new deadline counts from: now, or while paused the moment the pause began, so that
     /// moving it on by the pause when the VM goes on leaves it all its time.
     pub(crate) fn clock_now(&self) -> Instant {
         self.paused_at.unwrap_or_else(Instant::now)
     }
 
-    /// Whether every queue with work on the card has reached its last fence. Work held behind a gate
-    /// hasn't, nor has a queue whose work never ends until the guest ends it, which is left out.
+    /// Whether every queue with work on the card has reached its last rung fence. Work still held
+    /// behind a gate has not been sent to the card, and a queue whose work never ends until the
+    /// guest ends it is left out.
     pub fn queues_settled(&self) -> bool {
         self.queues.values().all(|queue| {
             queue.failed
                 || queue.stays
-                || queue.last_fence.is_none_or(|value| self.fence_value(queue.fence) >= value)
+                || queue.rung.is_none_or(|rung| self.fence_value(queue.fence) >= rung.value)
         })
     }
 
-    /// Where the guest's video memory would be let go while the VM is paused: nothing is yet. When it
-    /// is, it must wait for [`Session::queues_settled`], and be put back in [`Session::resume`] before
-    /// any deadline starts again.
-    fn release_video_memory_while_paused(&mut self) {}
+    /// Whether the card still has work running that must be polled while paused. Once this is
+    /// false, the daemon can sleep without a timer until unparked or spoken to.
+    pub(crate) fn paused_work_in_flight(&self) -> bool {
+        !self.queues_settled() || !self.copies.is_empty() || self.backend.needs_polling()
+    }
+
+    /// Moves video memory off the card once work already on it has settled, if host RAM has room.
+    pub(crate) fn try_release_video_memory(&mut self) {
+        if !self.is_paused() || !matches!(self.vram_hold, VramHold::Pending) {
+            return;
+        }
+        if self.paused_work_in_flight() {
+            return;
+        }
+        let on_card = self.video_in_use();
+        if on_card == 0 {
+            self.vram_hold = VramHold::Kept;
+            return;
+        }
+        let budget = self.ram_budget_for_release();
+        if on_card > budget {
+            log::info!(
+                "leaving {} MiB of video memory on the card while paused: host RAM budget is {} MiB",
+                on_card / BYTES_PER_MIB,
+                budget / BYTES_PER_MIB
+            );
+            self.vram_hold = VramHold::Kept;
+            return;
+        }
+        let moved = self.backend.release_video_memory(budget);
+        if moved > 0 {
+            log::info!("moved {} MiB of video memory off the card while paused", moved / BYTES_PER_MIB);
+            self.vram_hold = VramHold::Released(moved);
+        } else {
+            self.vram_hold = VramHold::Kept;
+        }
+    }
+
+    fn ram_budget_for_release(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(budget) = self.host_ram_budget {
+            return budget;
+        }
+        read_host_ram_budget()
+    }
+}
+
+/// Available host RAM minus [`HOST_RAM_HEADROOM`], read from `/proc/meminfo`, or `0` if unreadable.
+fn read_host_ram_budget() -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else { return 0 };
+    parse_mem_available_bytes(&text).unwrap_or(0).saturating_sub(HOST_RAM_HEADROOM)
+}
+
+/// Parses `MemAvailable: <n> kB` from `/proc/meminfo` into bytes.
+pub(crate) fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemAvailable:") else { continue };
+        let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        return kib.checked_mul(1024);
+    }
+    None
 }
