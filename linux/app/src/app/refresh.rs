@@ -9,11 +9,12 @@ use guesthouse_app_core::app_windows::open_windows::{OpenProgram, open_in};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::machine::{Kind, Machine, load_all};
 use guesthouse_app_core::machine_use::{self, Counters};
+use guesthouse_app_core::pause::left_paused;
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::processes::all_leftovers;
 use guesthouse_app_core::screen::thumbnail_file;
 use guesthouse_app_core::slots;
-use guesthouse_app_core::tasks::{State, Status, free_slot, is_paused, status_looking};
+use guesthouse_app_core::tasks::{State, Status, free_slot, status_looking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::{Instant, SystemTime};
@@ -89,9 +90,8 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         found.state == State::Running && !found.busy && machine.has_gpu()
     };
     let running: Vec<&Machine> = machines.iter().filter(is_idle_gpu).collect();
-    let paused = |machine: &&&Machine| {
-        checked && context.run_state(slot_of(machine)).is_some_and(|state| is_paused(&state))
-    };
+    // Held by QEMU without being paused on purpose: one paused on purpose is left alone.
+    let paused = |machine: &&&Machine| checked && left_paused(context, machine, slot_of(machine));
     let restarted = |machine: &&&Machine| checked && rebooted(context, slot_of(machine));
     let idle = !statuses.values().any(|found| found.busy);
     let open_windows = machines
