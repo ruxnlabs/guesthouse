@@ -77,3 +77,33 @@ fn guest_install_packages_are_refused_at_review() {
     zip(&file, &[("plugin.toml", &manifest), ("guest/windows/app.exe", "changed")]);
     assert!(open(&file).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_chosen_zip_follows_the_same_checks_as_its_target() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sample.zip");
+    let link = dir.path().join("latest.zip");
+    symlink(&file, &link).unwrap();
+    assert!(open(&link).is_err());
+    zip(&file, &[("plugin.toml", MANIFEST), ("bin/host", "program")]);
+    assert_eq!(open(&link).unwrap().sha256, open(&file).unwrap().sha256);
+    File::create(&file).unwrap().set_len((520 << 20) + 1).unwrap();
+    assert!(open(&link).err().unwrap().0.contains("520 MiB"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(open(&link).is_err());
+}
+
+#[test]
+fn a_link_inside_the_zip_is_still_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plugin.zip");
+    let mut writer = ZipWriter::new(File::create(&file).unwrap());
+    writer.start_file("plugin.toml", SimpleFileOptions::default()).unwrap();
+    writer.write_all(MANIFEST.as_bytes()).unwrap();
+    writer.add_symlink("bin/host", "other", SimpleFileOptions::default()).unwrap();
+    writer.finish().unwrap();
+    assert!(open(&file).unwrap_err().0.contains("plain files"));
+}

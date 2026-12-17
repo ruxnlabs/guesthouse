@@ -99,3 +99,21 @@ fn the_folders_sha256_follows_every_file_and_refuses_a_link() {
     let error = install(&folder, &root.join("yours")).unwrap_err();
     assert_eq!(error.0, "bin/passwd in the plugin's folder is a link, which a plugin can't hold.");
 }
+
+#[test]
+fn installation_checks_the_manifest_before_creating_the_shelf() {
+    let tmp = tempfile::tempdir().unwrap();
+    let yours = tmp.path().join("shelf");
+    let file = tmp.path().join("plugin.toml");
+    fs::File::create(&file).unwrap().set_len(65537).unwrap();
+    assert!(install(tmp.path(), &yours).unwrap_err().0.contains("not a plugin's manifest"));
+    assert!(!yours.exists());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&file).unwrap();
+        fs::write(tmp.path().join("other"), common::read("echo.plugin.toml")).unwrap();
+        std::os::unix::fs::symlink("other", &file).unwrap();
+        assert!(install(tmp.path(), &yours).unwrap_err().0.contains("not a plugin's manifest"));
+        assert!(!yours.exists());
+    }
+}

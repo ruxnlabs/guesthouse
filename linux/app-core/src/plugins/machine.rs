@@ -12,7 +12,7 @@ use crate::processes::running_machine;
 use crate::slots;
 use guesthouse_daemon::slot::Slot;
 use guesthouse_plugins_core::{
-    AppPlugins, AskAgain, Capability, Entry, Listing, MachinePlugins, Run, Scope, SettingValue,
+    AppPlugins, AskAgain, Capability, Entry, Listing, MachinePlugins, Manifest, Run, Scope, SettingValue,
     folder_sha256, sentences, settings_now,
 };
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ pub struct OnMachine {
     pub enabled: bool,
     /// Why it waits for the user to say yes before it runs here, if it does.
     pub waits: Option<AskAgain>,
-    /// Why this Guesthouse can't run it, if it can't: one too old, or a folder that can't be read.
+    /// Why this Guesthouse can't run it, if it can't: guest, version or folder problem.
     pub unfit: Option<String>,
     /// The SHA-256 of its folder as read, which a yes to what it asks is for, or None when the folder
     /// can't be read.
@@ -53,6 +53,13 @@ impl OnMachine {
     }
 }
 
+/// The same check before review, before granting access and whenever a plugin would run.
+pub fn compatible(machine: &Machine, manifest: &Manifest) -> Result<()> {
+    manifest.fits_guesthouse(VERSION)?;
+    manifest.fits_guest(os_word(machine))?;
+    Ok(())
+}
+
 /// Each plugin of the listing, as it stands on this machine.
 pub fn on_machine(context: &Context, machine: &Machine, listing: &Listing) -> Vec<OnMachine> {
     let record = MachinePlugins::read(&machine.folder(context));
@@ -62,7 +69,7 @@ pub fn on_machine(context: &Context, machine: &Machine, listing: &Listing) -> Ve
         .iter()
         .map(|entry| {
             let agreed = record.plugins.get(&entry.manifest.id);
-            let mut unfit = entry.manifest.fits_guesthouse(VERSION).err().map(|failure| failure.0);
+            let mut unfit = compatible(machine, &entry.manifest).err().map(|failure| failure.0);
             let sha256 = match folder_sha256(&entry.folder) {
                 Ok(sha256) => Some(sha256),
                 Err(failure) => {
@@ -114,7 +121,7 @@ pub fn agreed_as_is(context: &Context, machine: &Machine) -> Vec<Runnable> {
     for (id, agreed) in record.plugins.iter().filter(|(_, agreed)| agreed.enabled) {
         let Some(entry) = listing.find(id) else { continue };
         let manifest = &entry.manifest;
-        if manifest.fits_guesthouse(VERSION).is_err() {
+        if compatible(machine, manifest).is_err() {
             continue;
         }
         let Ok(sha256) = folder_sha256(&entry.folder) else { continue };
@@ -154,7 +161,7 @@ pub fn enable(context: &Context, machine: &Machine, id: &str, agreed: Option<&st
     let Some(entry) = listing.find(id) else {
         return Err(Failure(format!("There is no plugin called {id}.")));
     };
-    entry.manifest.fits_guesthouse(VERSION)?;
+    compatible(machine, &entry.manifest)?;
     let sha256 = folder_sha256(&entry.folder)?;
     let folder = machine.folder(context);
     let mut record = MachinePlugins::read(&folder);
@@ -200,6 +207,7 @@ pub fn set_setting(
     let Some(entry) = listing.find(id) else {
         return Err(Failure(format!("There is no plugin called {id}.")));
     };
+    compatible(machine, &entry.manifest)?;
     let name = &entry.manifest.name;
     let Some(setting) = entry.manifest.setting(key) else {
         let key = guesthouse_basics::text::shown(key, false);
@@ -236,7 +244,10 @@ pub fn apply(context: &Context, machine: &Machine, slot: Slot) -> Result<bool> {
     let record = MachinePlugins::read(&machine.folder(context));
     let listing = listing(context);
     let any = record.plugins.iter().any(|(id, agreed)| {
-        agreed.enabled && listing.find(id).is_some_and(|entry| entry.manifest.run() != Run::Nothing)
+        agreed.enabled
+            && listing.find(id).is_some_and(|entry| {
+                entry.manifest.run() != Run::Nothing && compatible(machine, &entry.manifest).is_ok()
+            })
     });
     if !any {
         return Ok(false);

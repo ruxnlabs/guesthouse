@@ -213,3 +213,26 @@ fn v1_rejects_deferred_features() {
         assert!(said(&format!("{HEAD}{row}")).contains(kind));
     }
 }
+
+#[test]
+fn targets_are_optional_distinct_guest_systems() {
+    let any = Manifest::parse(HEAD).unwrap();
+    let two = Manifest::parse(&format!("{HEAD}targets=['windows','macos']")).unwrap();
+    for os in ["windows", "ubuntu", "macos", "android", "plain"] {
+        assert!(any.fits_guest(os).is_ok());
+        let one = Manifest::parse(&format!("{HEAD}targets=['{os}']")).unwrap();
+        assert!(one.fits_guest(os).is_ok());
+        assert_eq!(two.fits_guest(os).is_ok(), matches!(os, "windows" | "macos"));
+    }
+    assert_eq!(two.fits_guest("ubuntu").unwrap_err().0, "Requires Windows or macOS.");
+    for bad in [
+        "target='windows'",
+        "targets=[]",
+        "targets='windows'",
+        "targets=['windows','windows']",
+        "targets=['Windows']",
+        "targets=['ubuntu','unknown']",
+    ] {
+        assert!(Manifest::parse(&format!("{HEAD}{bad}")).is_err(), "{bad}");
+    }
+}

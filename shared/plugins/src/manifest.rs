@@ -18,7 +18,7 @@ pub const API_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "plugin.toml";
 /// `run` for a plugin whose program the user starts themselves, and which connects to Guesthouse.
 pub const EXTERNAL: &str = "external";
-const FILE_LONGEST: usize = 64 * 1024;
+pub(crate) const FILE_LONGEST: usize = 64 * 1024;
 
 /// What runs on this PC for a plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +44,9 @@ pub struct Manifest {
     /// The oldest Guesthouse it works with, when that is newer than the first to speak its API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_guesthouse: Option<String>,
+    /// Guest systems the plugin supports. Omit for any guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
     /// A path in the plugin's folder, or `external`. Optional for manifests without capabilities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
@@ -58,7 +61,28 @@ pub struct Manifest {
     pub settings: Vec<Setting>,
 }
 
+fn guest_name(os: &str) -> Result<&'static str> {
+    match os {
+        "windows" => Ok("Windows"),
+        "ubuntu" => Ok("Ubuntu"),
+        "macos" => Ok("macOS"),
+        "android" => Ok("Android"),
+        "plain" => Ok("a plain guest"),
+        _ => Err(Failure::new("Choose targets from windows, ubuntu, macos, android and plain.")),
+    }
+}
+
 impl Manifest {
+    /// Uses the same guest identifiers as the machine event.
+    pub fn fits_guest(&self, os: &str) -> Result<()> {
+        let Some(targets) = &self.targets else { return Ok(()) };
+        if targets.iter().any(|target| target == os) {
+            return Ok(());
+        }
+        let names = targets.iter().map(|target| guest_name(target)).collect::<Result<Vec<_>>>()?;
+        Err(Failure(format!("Requires {}.", names.join(" or "))))
+    }
+
     /// Reads a manifest from its text and checks all of it, so that nothing past here has to.
     pub fn parse(text: &str) -> Result<Self> {
         if text.len() > FILE_LONGEST {
@@ -101,6 +125,18 @@ impl Manifest {
         plain_line("name", &self.name, NAME_LONGEST)?;
         if let Some(description) = &self.description {
             plain_line("description", description, DESCRIPTION_LONGEST)?;
+        }
+        if let Some(targets) = &self.targets {
+            if targets.is_empty() {
+                return Err(Failure::new("List at least one guest in targets, or omit it for any guest."));
+            }
+            let mut seen = BTreeSet::new();
+            for target in targets {
+                guest_name(target)?;
+                if !seen.insert(target) {
+                    return Err(Failure(format!("The plugin lists {target} twice in targets.")));
+                }
+            }
         }
         let versions =
             [("version", Some(&self.version)), ("needs_guesthouse", self.needs_guesthouse.as_ref())];

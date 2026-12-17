@@ -72,7 +72,7 @@ pub fn setting_rows(facts: &PluginFacts) -> impl Iterator<Item = (&PluginFact, &
     facts
         .plugins
         .iter()
-        .filter(|fact| fact.on.enabled)
+        .filter(|fact| fact.on.enabled && fact.on.unfit.is_none())
         .flat_map(|fact| fact.on.entry.manifest.settings.iter().map(move |setting| (fact, setting)))
 }
 
@@ -289,12 +289,7 @@ pub fn open_zip(app: &mut App, id: String, path: PathBuf) {
     }
     app.areas.devices.plugins.changing = true;
     app.jobs.spawn("review plugin ZIP".to_owned(), move |_| {
-        let result = archive::open(&path)
-            .and_then(|package| {
-                package.manifest.fits_guesthouse(env!("CARGO_PKG_VERSION"))?;
-                Ok(Box::new(package))
-            })
-            .map_err(|e| e.0);
+        let result = archive::open(&path).map(Box::new).map_err(|e| e.0);
         Message::Devices(DevicesMsg::PluginZip(id, result))
     });
 }
@@ -313,6 +308,10 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         return;
     }
     let manifest = &package.manifest;
+    if let Err(problem) = plugins::compatible(machine, manifest) {
+        app.problem(problem.0);
+        return;
+    }
     let mut lines = sentences(manifest);
     lines.insert(
         0,
@@ -339,6 +338,7 @@ pub fn install_zip(app: &mut App, machine: &Machine, agreed: &str) {
     }
     let machine = machine.clone();
     run(app, "install plugin ZIP", move |context| {
+        plugins::compatible(&machine, &package.manifest).map_err(|e| e.0)?;
         if guesthouse_plugins_core::folder_sha256(package.folder()).map_err(|e| e.0)? != package.sha256 {
             return Err("The package changed. Choose the ZIP again.".to_owned());
         }
@@ -373,6 +373,10 @@ pub fn add(app: &mut App, folder: PathBuf) {
 /// as it was read, and the SHA-256 of the folder that was so, which the yes is for.
 pub fn turn_on(app: &mut App, machine: &Machine, id: &str) {
     let Some(fact) = fact(app, machine, id) else { return };
+    if let Some(reason) = &fact.on.unfit {
+        app.problem(reason.clone());
+        return;
+    }
     if fact.on.waits.is_none() {
         return switch(app, machine, id, true, None);
     }

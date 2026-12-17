@@ -41,8 +41,8 @@ pub use events::Look;
 pub use host::Host;
 pub use link::{Connection, Listener};
 pub use machine::{
-    Enabling, OnMachine, Runnable, agreed_as_is, apply, disable, enable, log_file, on_machine, os_word,
-    runnable, set_setting,
+    Enabling, OnMachine, Runnable, agreed_as_is, apply, compatible, disable, enable, log_file, on_machine,
+    os_word, runnable, set_setting,
 };
 pub use ports::{PlannedPort, SERIAL_PORTS_MOST, has_serial_ports, keep_started_ports, planned_ports};
 pub use process::{end, pid, reap, start, write_pid_file};
