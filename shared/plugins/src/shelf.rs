@@ -113,7 +113,8 @@ pub fn read_plugin(folder: &Path) -> Result<Manifest> {
 
 /// Copies the plugin in `from` to the user's plugins in `yours`, in a folder named for its id, in place
 /// of an earlier copy of the same id. Its manifest and every file are checked before anything changes,
-/// and the earlier copy stays until the new one is whole. `from` may have any name.
+/// each file of its Windows payload against the SHA-256 the manifest gives it too, and the earlier copy
+/// stays until the new one is whole. `from` may have any name.
 pub fn install(from: &Path, yours: &Path) -> Result<Entry> {
     if !fs::symlink_metadata(from).is_ok_and(|found| found.is_dir()) {
         return Err(Failure::new("A plugin is added from its folder, the one with its plugin.toml in it."));
@@ -124,6 +125,9 @@ pub fn install(from: &Path, yours: &Path) -> Result<Entry> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .ok_or_else(|| Failure(format!("The folder has no {MANIFEST_FILE} that can be read.")))?;
     let manifest = Manifest::parse(&text)?;
+    if let Some(windows) = &manifest.guest.windows {
+        windows.check_files(from)?;
+    }
     let target = yours.join(&manifest.id);
     if same_folder(from, &target) {
         return Err(Failure(format!("{} is already one of your plugins.", manifest.name)));

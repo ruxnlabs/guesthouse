@@ -183,11 +183,18 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         return;
     }
     let manifest = &package.manifest;
+    if manifest.guest.windows.is_some() && machine.kind != guesthouse_app_core::machine::Kind::Windows {
+        app.problem("This plugin requires a Windows machine.".to_owned());
+        return;
+    }
     let mut lines = sentences(manifest);
     lines.insert(
         0,
         format!("Plugin ID: {}. Installing replaces any user copy with this ID on this PC.", manifest.id),
     );
+    if manifest.guest.windows.is_some() {
+        lines.push("Guesthouse will install the Windows component automatically at the next machine start. Check Windows for any additional prompts.".to_owned());
+    }
     if !manifest.guest_ports.is_empty() || manifest.capabilities.iter().any(|c| c == "watch-screen") {
         lines.push("Guest ports and the screen mirror take effect at the next machine start.".to_owned());
     }
@@ -215,7 +222,11 @@ pub fn install_zip(app: &mut App, machine: &Machine, agreed: &str) {
         match enable(context, &machine, id, Some(&package.sha256)).map_err(|e| e.0)? {
             Enabling::Done => {
                 let name = &entry.manifest.name;
-                Ok(format!("{name} is on for {}.", machine.name))
+                if entry.manifest.guest.windows.is_some() {
+                    Ok(format!("{name} is on. Windows installation is pending the next machine start."))
+                } else {
+                    Ok(format!("{name} is on for {}.", machine.name))
+                }
             }
             Enabling::Asks { .. } => {
                 Err("The installed plugin changed. Review it before turning it on.".to_owned())
