@@ -124,7 +124,8 @@ fn serve_jailed(folder: &Path, environment: &[(&str, &str)]) {
         .unwrap();
     let socket = folder.join("run-2/vgpu.sock");
     let end = Instant::now() + PATIENCE;
-    while !folder.join("run-2/control.sock").exists() {
+    // The control socket is in the control folder beside the run folder, which the jail owns too.
+    while !folder.join("run-2-control/control.sock").exists() {
         assert!(Instant::now() < end && daemon.try_wait().unwrap().is_none(), "{}", log_of(folder));
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -132,7 +133,7 @@ fn serve_jailed(folder: &Path, environment: &[(&str, &str)]) {
     // The app's file for the guest's video memory is made after Landlock and mapped before the filter.
     let use_file = guesthouse_sensors::guest_use::SharedGuestUse::open_to_read(&folder.join("run-2"));
     let told = use_file.ok().and_then(|file| file.read_from(daemon.id()));
-    // The app's control socket answers from inside the filter, and the note can be written there.
+    // The app's control socket answers from inside the filter, and the note can be written beside it.
     let run_folder = folder.join("run-2");
     let ask = |op| guesthouse_daemon::park::ask(&run_folder, op, Duration::from_secs(5)).ok();
     let parked = ask(Op::Park).map(|state| state.parked);

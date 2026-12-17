@@ -8,7 +8,7 @@ use guesthouse_core::{Config, MemoryLimits, Session};
 use guesthouse_daemon::park::{self, Op, State};
 use guesthouse_daemon::router::Router;
 use guesthouse_daemon::server::Server;
-use guesthouse_daemon::slot::{CONTROL_SOCKET, PARKED_NOTE};
+use guesthouse_daemon::slot::{CONTROL_SOCKET, PARKED_NOTE, control_beside};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -24,10 +24,16 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 type TestServer = Server<StandIn, SparseMemory>;
 
+/// A run folder in a scratch folder of its own, which the control folder goes beside.
 fn run_folder(name: &str) -> PathBuf {
-    let folder = env::temp_dir().join(format!("guesthouse-control-{}-{name}", process::id()));
-    let _ = fs::remove_dir_all(&folder);
-    folder
+    let scratch = env::temp_dir().join(format!("guesthouse-control-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    scratch.join("run")
+}
+
+/// Takes away the run folder's scratch folder, and the control folder with it.
+fn remove(run_folder: &Path) {
+    fs::remove_dir_all(run_folder.parent().unwrap()).unwrap();
 }
 
 fn server(folder: &Path) -> TestServer {
@@ -58,7 +64,7 @@ fn ask(server: &mut TestServer, folder: &Path, op: Op) -> State {
 
 /// Sends `bytes` as they are and gives whatever comes back before the daemon closes.
 fn exchange(folder: &Path, bytes: &[u8]) -> String {
-    let mut stream = UnixStream::connect(folder.join(CONTROL_SOCKET)).unwrap();
+    let mut stream = UnixStream::connect(control_beside(folder).join(CONTROL_SOCKET)).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
     stream.write_all(bytes).unwrap();
     read_to_close(&mut stream)
@@ -86,14 +92,19 @@ fn exchanged(server: &mut TestServer, folder: &Path, bytes: &[u8]) -> String {
 #[test]
 fn only_its_owner_can_reach_the_socket_and_a_daemon_starts_unparked() {
     let folder = run_folder("modes");
+    let control = control_beside(&folder);
     fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join(PARKED_NOTE), "1\n").unwrap();
+    fs::create_dir_all(&control).unwrap();
+    fs::set_permissions(&control, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(control.join(PARKED_NOTE), "1\n").unwrap();
     let server = server(&folder);
-    let mode = fs::metadata(folder.join(CONTROL_SOCKET)).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&control.join(CONTROL_SOCKET)), 0o600);
+    assert_eq!(mode(&control), 0o700, "a control folder that was there is closed to others");
+    assert!(!folder.join(CONTROL_SOCKET).exists(), "nothing of it in the run folder, which QEMU writes in");
     assert_eq!(park::read_note(&folder), None, "what a daemon before it left is gone");
     drop(server);
-    fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 #[test]
@@ -113,7 +124,7 @@ fn park_status_and_unpark_say_how_things_stand_and_the_note_follows() {
     assert_eq!(park::read_note(&folder), None);
     assert_eq!(ask(&mut server, &folder, Op::Unpark), running, "unparking twice is running");
     drop(server);
-    fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 #[test]
@@ -127,7 +138,7 @@ fn a_line_that_is_no_request_is_refused_and_changes_nothing() {
     let state = ask(&mut server, &folder, Op::Status);
     assert!(!state.parked, "it still answers");
     drop(server);
-    fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 #[test]
@@ -142,7 +153,7 @@ fn a_line_past_the_limit_is_refused() {
     assert_eq!(exchanged(&mut server, &folder, &padded), "{\"ok\":false,\"error\":\"too long\"}\n");
     assert!(!server.router().session().is_paused());
     drop(server);
-    fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 #[test]
@@ -151,7 +162,7 @@ fn a_client_that_says_nothing_holds_nobody_up_and_is_let_go() {
     let mut server = server(&folder);
     let client_folder = folder.clone();
     let (answered, after, silent) = while_serving(&mut server, move || {
-        let mut silent = UnixStream::connect(client_folder.join(CONTROL_SOCKET)).unwrap();
+        let mut silent = UnixStream::connect(control_beside(&client_folder).join(CONTROL_SOCKET)).unwrap();
         silent.set_read_timeout(Some(PATIENCE)).unwrap();
         let asked = Instant::now();
         let answered = park::ask(&client_folder, Op::Park, PATIENCE).unwrap();
@@ -163,7 +174,7 @@ fn a_client_that_says_nothing_holds_nobody_up_and_is_let_go() {
     assert_eq!(silent, "{\"ok\":false,\"error\":\"too slow\"}\n");
     assert!(server.router().session().is_paused());
     drop(server);
-    fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 #[test]
@@ -171,10 +182,12 @@ fn a_client_that_goes_at_once_or_sends_without_a_newline_is_no_trouble() {
     let folder = run_folder("gone");
     let mut server = server(&folder);
     let client_folder = folder.clone();
-    while_serving(&mut server, move || drop(UnixStream::connect(client_folder.join(CONTROL_SOCKET))));
+    while_serving(&mut server, move || {
+        drop(UnixStream::connect(control_beside(&client_folder).join(CONTROL_SOCKET)))
+    });
     let client_folder = folder.clone();
     let answer = while_serving(&mut server, move || {
-        let mut stream = UnixStream::connect(client_folder.join(CONTROL_SOCKET)).unwrap();
+        let mut stream = UnixStream::connect(control_beside(&client_folder).join(CONTROL_SOCKET)).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream.write_all(b"{\"op\":\"status\"}").unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
@@ -182,7 +195,7 @@ fn a_client_that_goes_at_once_or_sends_without_a_newline_is_no_trouble() {
     });
     assert_eq!(answer, State { parked: false, settled: true }.line());
     drop(server);
-    fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 #[test]
@@ -191,13 +204,14 @@ fn many_clients_at_once_cost_only_the_oldest() {
     let mut server = server(&folder);
     let client_folder = folder.clone();
     let answered = while_serving(&mut server, move || {
-        let silent: Vec<UnixStream> =
-            (0..16).map(|_| UnixStream::connect(client_folder.join(CONTROL_SOCKET)).unwrap()).collect();
+        let silent: Vec<UnixStream> = (0..16)
+            .map(|_| UnixStream::connect(control_beside(&client_folder).join(CONTROL_SOCKET)).unwrap())
+            .collect();
         let answered = park::ask(&client_folder, Op::Status, PATIENCE);
         drop(silent);
         answered
     });
     assert!(!answered.unwrap().parked);
     drop(server);
-    fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }

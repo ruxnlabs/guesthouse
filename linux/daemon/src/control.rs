@@ -7,20 +7,31 @@
 
 use crate::park::{MOST_LINE_BYTES, Op, State, refusal};
 use crate::server::OWNER_ONLY;
-use crate::slot::CONTROL_SOCKET;
-use std::fs::{self, Permissions};
+use crate::slot::{CONTROL_SOCKET, control_beside};
+use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How many clients may be connected at once. One more takes the place of the one there longest.
 pub(crate) const MOST_CLIENTS: usize = 4;
+/// The control folder, which nobody but its owner has business in.
+const OWNER_ONLY_FOLDER: u32 = 0o700;
 /// How long a client has to send its line. The app's is out at once.
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(1);
 const NO_DESCRIPTOR: i32 = -1;
+
+/// Makes the control folder beside `run_folder`, if it isn't there, open to its owner only, and gives
+/// its path. One that was there is made so too.
+pub(crate) fn make_control_folder(run_folder: &Path) -> io::Result<PathBuf> {
+    let folder = control_beside(run_folder);
+    DirBuilder::new().recursive(true).mode(OWNER_ONLY_FOLDER).create(&folder)?;
+    fs::set_permissions(&folder, Permissions::from_mode(OWNER_ONLY_FOLDER))?;
+    Ok(folder)
+}
 
 struct Client {
     stream: UnixStream,
@@ -41,9 +52,11 @@ pub struct ControlPort {
 }
 
 impl ControlPort {
-    /// Listens in `run_folder`, replacing a socket a previous daemon left behind.
+    /// Listens in the control folder beside `run_folder`, which it makes if it isn't there, replacing a
+    /// socket a previous daemon left behind.
     pub fn bind(run_folder: &Path) -> io::Result<Self> {
-        let path = run_folder.join(CONTROL_SOCKET);
+        let folder = make_control_folder(run_folder)?;
+        let path = folder.join(CONTROL_SOCKET);
         match fs::remove_file(&path) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             _ => {}

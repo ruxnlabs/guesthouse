@@ -197,6 +197,7 @@ mod linux {
     #[cfg(all(feature = "stand-in", not(any(feature = "nvidia", feature = "amd", feature = "intel"))))]
     mod stand_in {
         use super::{OsStr, run, slot, stderr};
+        use guesthouse_daemon::slot::control_beside;
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::process::{Command, Stdio};
@@ -224,10 +225,13 @@ mod linux {
             let (mut daemon, log) = start(folder, arguments, variables, run_folder);
             let _ = daemon.kill();
             let _ = daemon.wait();
-            for socket in ["global.sock", "vgpu.sock", "frames.sock", "control.sock"] {
+            for socket in ["global.sock", "vgpu.sock", "frames.sock"] {
                 assert!(run_folder.join(socket).exists(), "{socket}");
             }
-            assert!(!run_folder.join("parked").exists(), "a daemon starts unparked");
+            let control = control_beside(run_folder);
+            assert!(control.join("control.sock").exists(), "the control socket is beside the run folder");
+            assert!(!run_folder.join("control.sock").exists(), "and not in it, where QEMU writes");
+            assert!(!control.join("parked").exists(), "a daemon starts unparked");
             super::plain(&fs::read_to_string(&log).unwrap())
         }
 
@@ -252,7 +256,7 @@ mod linux {
                 .unwrap();
             let end = Instant::now() + PATIENCE;
             // The control socket is the last one bound.
-            while !run_folder.join("control.sock").exists() {
+            while !control_beside(run_folder).join("control.sock").exists() {
                 let gone = daemon.try_wait().unwrap();
                 assert!(
                     gone.is_none() && Instant::now() < end,

@@ -2,8 +2,9 @@
 //! then lets none of the guest's deadlines run out until it is unparked (`Session::pause`). QEMU and
 //! the daemon stay alive meanwhile, however long that is.
 //!
-//! The app says it over the control socket in the run folder, [`CONTROL_SOCKET`]: one line of JSON
-//! each way, then the daemon closes the connection.
+//! The app says it over the control socket, [`CONTROL_SOCKET`], in the control folder beside the run
+//! folder ([`crate::slot::control_beside`]), which QEMU's jail does not reach: one line of JSON each
+//! way, then the daemon closes the connection.
 //!
 //! ```text
 //! {"op":"park"}    {"op":"unpark"}    {"op":"status"}
@@ -13,10 +14,10 @@
 //! ```
 //!
 //! `settled` says whether every queue with work on the card has reached its last fence. While the
-//! daemon is parked it also leaves [`PARKED_NOTE`] in the run folder, which holds its process id, as
-//! a daemon that dies leaves its note behind.
+//! daemon is parked it also leaves [`PARKED_NOTE`] in the control folder, which holds its process id,
+//! as a daemon that dies leaves its note behind.
 
-use crate::slot::{CONTROL_SOCKET, PARKED_NOTE};
+use crate::slot::{CONTROL_SOCKET, PARKED_NOTE, control_beside};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -111,16 +112,16 @@ fn packed(line: &[u8]) -> Option<String> {
     Some(packed)
 }
 
-/// Asks the daemon whose run folder this is, and gives its answer, waiting no longer than `patience`
-/// in all. A daemon that is busy on its one thread, as with a run on the card it waits for, may not
-/// answer in that time.
+/// Asks the daemon whose run folder this is, at the control folder beside it, and gives its answer,
+/// waiting no longer than `patience` in all. A daemon that is busy on its one thread, as with a run on
+/// the card it waits for, may not answer in that time.
 pub fn ask(run_folder: &Path, op: Op, patience: Duration) -> io::Result<State> {
     let end = Instant::now() + patience;
     let left = || {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() { Err(io::Error::from(ErrorKind::TimedOut)) } else { Ok(left) }
     };
-    let mut stream = UnixStream::connect(run_folder.join(CONTROL_SOCKET))?;
+    let mut stream = UnixStream::connect(control_beside(run_folder).join(CONTROL_SOCKET))?;
     stream.set_write_timeout(Some(left()?))?;
     stream.write_all(op.line().as_bytes())?;
     let mut line = Vec::new();
@@ -145,9 +146,10 @@ pub fn ask(run_folder: &Path, op: Op, patience: Duration) -> io::Result<State> {
     }
 }
 
-/// Leaves the note while parked, with the process id of the daemon that wrote it, or takes it away.
+/// Leaves the note in the control folder beside `run_folder` while parked, with the process id of the
+/// daemon that wrote it, or takes it away.
 pub fn write_note(run_folder: &Path, parked: bool) -> io::Result<()> {
-    let path = run_folder.join(PARKED_NOTE);
+    let path = control_beside(run_folder).join(PARKED_NOTE);
     if parked {
         return fs::write(path, format!("{}\n", std::process::id()));
     }
@@ -157,9 +159,10 @@ pub fn write_note(run_folder: &Path, parked: bool) -> io::Result<()> {
     }
 }
 
-/// The process id in the note, if there is one. Whether that daemon still runs is the reader's to see.
+/// The process id in the note of the daemon whose run folder this is, if there is one. Whether that
+/// daemon still runs is the reader's to see.
 pub fn read_note(run_folder: &Path) -> Option<u32> {
-    crate::note_file::read_capped(&run_folder.join(PARKED_NOTE))?.trim().parse().ok()
+    crate::note_file::read_capped(&control_beside(run_folder).join(PARKED_NOTE))?.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -215,12 +218,15 @@ mod tests {
     fn the_note_is_there_only_while_parked() {
         let folder = std::env::temp_dir().join(format!("guesthouse-parked-note-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(control_beside(&folder)).unwrap();
         write_note(&folder, false).unwrap();
         assert_eq!(read_note(&folder), None);
         write_note(&folder, true).unwrap();
         assert_eq!(read_note(&folder), Some(std::process::id()));
+        assert!(!folder.join(PARKED_NOTE).exists(), "not in the run folder, which QEMU writes in");
         write_note(&folder, false).unwrap();
         assert_eq!(read_note(&folder), None);
+        fs::remove_dir_all(control_beside(&folder)).unwrap();
         fs::remove_dir_all(folder).unwrap();
     }
 }
