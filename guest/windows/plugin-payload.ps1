@@ -360,7 +360,9 @@
     # A live removal can clear the last pending guest operation. Retire obsolete rules now,
     # including any left by an interrupted install with no files. Never grant a new port here.
     try {
-        foreach ($rule in @(Get-NetFirewallRule -DisplayName 'guesthouse-plugin.*' -ErrorAction Stop)) {
+        # Windows PowerShell 5.1 can report an unmatched DisplayName as ObjectNotFound.
+        # Match locally so an empty result succeeds and real query errors still reach catch.
+        foreach ($rule in @(Get-NetFirewallRule -ErrorAction Stop)) {
             if ($rule.DisplayName -cmatch '^guesthouse-plugin\.([a-z][a-z0-9-]+)\.[a-z][a-z0-9-]*$' -and
                 -not $ids.ContainsKey($Matches[1])) {
                 Remove-NetFirewallRule -InputObject $rule -ErrorAction Stop

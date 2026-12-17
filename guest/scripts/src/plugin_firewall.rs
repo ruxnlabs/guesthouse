@@ -14,7 +14,9 @@ const FIREWALL: &str = "
         $rules[$Name] = [pscustomobject]@{ DisplayName = $Name; Port = $Port; Remote = $Remote; Profile = $Where
             Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP' } }
     function Get-NetFirewallRule { [CmdletBinding()] param([string]$DisplayName)
-        foreach ($found in @($rules.Values)) { if ($found.DisplayName -like $DisplayName) { $found } } }
+        if ($failQuery) { Write-Error -Category PermissionDenied 'query denied' }
+        if ($DisplayName -and -not $rules.Count) { Write-Error -Category ObjectNotFound 'no matching rules' }
+        foreach ($found in @($rules.Values)) { if (-not $DisplayName -or $found.DisplayName -like $DisplayName) { $found } } }
     function Get-NetFirewallPortFilter { [CmdletBinding()] param($AssociatedNetFirewallRule)
         [pscustomobject]@{ Protocol = $AssociatedNetFirewallRule.Protocol; LocalPort = $AssociatedNetFirewallRule.Port } }
     function Get-NetFirewallAddressFilter { [CmdletBinding()] param($AssociatedNetFirewallRule)
@@ -81,4 +83,13 @@ fn a_rule_windows_refuses_is_said() {
     let Some(shell) = shell() else { return };
     let said = rules_after(shell, "$refuse = $true", r#"[{"Name":"bridge.bulk","Port":43241}]"#, 1);
     assert_eq!(said.lines(), ["FAILED plugin firewall: refused"], "{said}");
+}
+
+#[test]
+fn an_empty_firewall_is_valid_but_a_failed_query_must_not_add_rules() {
+    let Some(shell) = shell() else { return };
+    let said = rules_after(shell, "", "[]", 1);
+    assert_eq!(said.lines(), ["kept"], "{said}");
+    let said = rules_after(shell, "$failQuery = $true", r#"[{"Name":"bridge.bulk","Port":43241}]"#, 1);
+    assert_eq!(said.lines(), ["FAILED plugin firewall: query denied"], "{said}");
 }

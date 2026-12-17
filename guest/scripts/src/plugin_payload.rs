@@ -25,6 +25,8 @@ $global:codes = @{}
 $global:processes = @()
 $global:ended = [System.Collections.ArrayList]::new()
 function Get-NetFirewallRule { [CmdletBinding()] param($DisplayName)
+    if ($global:failQuery) { Write-Error -Category PermissionDenied 'query denied' }
+    if ($DisplayName -and -not $global:rules) { Write-Error -Category ObjectNotFound 'no matching rules' }
     foreach ($rule in $global:rules) { [pscustomobject]@{ DisplayName = $rule } } }
 function Remove-NetFirewallRule { [CmdletBinding()] param($InputObject)
     if ($global:deny) { throw 'access denied' }
@@ -442,6 +444,22 @@ fn live_removal_retires_only_obsolete_plugin_rules_and_reports_failures() {
     let answer = guest.run(&format!("{rules}\n$global:deny = $true"), &empty);
     assert!(
         said(&answer).iter().any(|s| s.starts_with("FAILED plugin payloads: firewall cleanup failed")),
+        "{answer}"
+    );
+}
+
+#[test]
+fn no_firewall_rules_is_a_clean_apply_but_a_failed_lookup_stays_pending() {
+    let Some(_) = shell() else { return };
+    let guest = Guest::new();
+    let empty = asked("apply", &[], &[]);
+    let answer = guest.run("", &empty);
+    assert_eq!(said(&answer), ["applied"], "{answer}");
+    assert!(did(&answer).is_empty(), "{answer}");
+    let answer = guest.run("$global:failQuery = $true", &empty);
+    assert_eq!(
+        said(&answer),
+        ["FAILED plugin payloads: firewall cleanup failed: query denied", "applied"],
         "{answer}"
     );
 }

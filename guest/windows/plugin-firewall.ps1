@@ -20,7 +20,9 @@
             if ($rule) { $want[$prefix + $rule.Name] = [int]$rule.Port }
         }
         $changed = 0
-        foreach ($found in @(Get-NetFirewallRule -DisplayName "$prefix*" -ErrorAction SilentlyContinue)) {
+        # Filter locally as in plugin-payload.ps1. A failed query must not create duplicate rules.
+        foreach ($found in @(Get-NetFirewallRule -ErrorAction Stop)) {
+            if ($found.DisplayName -notlike "$prefix*") { continue }
             $name = $found.DisplayName
             $port = $want[$name]
             $ports = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $found
