@@ -1,0 +1,21 @@
+{
+  "plugins": {
+    "pad-bridge": {
+      "enabled": true,
+      "version": "1.2.0",
+      "folder_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "granted": [
+        "events",
+        "guest-port",
+        "usb-devices",
+        "watch-screen",
+        "move-vcpus",
+        "show-screen"
+      ],
+      "settings": {
+        "pads": "off",
+        "poll_hz": 5
+      }
+    }
+  }
+}

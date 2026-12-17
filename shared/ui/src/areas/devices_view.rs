@@ -85,6 +85,7 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ca
         (CardId::Guest, &area.guest),
         (CardId::Security, &area.security),
         (CardId::Startup, &area.startup),
+        (CardId::Plugins, &area.plugins),
         (CardId::Machine, &area.machine),
     ];
     for (id, vm) in plain {
