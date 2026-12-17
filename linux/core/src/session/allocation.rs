@@ -225,19 +225,21 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         let wanted = shapes.iter().map(|shape| shape.size).fold(0, u64::saturating_add);
         let too_large = shapes.iter().any(|shape| shape.size > ADDRESSES_END);
-        (too_large || self.over_video_cap(wanted)).then_some(Status::NO_VIDEO_MEMORY)
+        (too_large || self.refuse_over_video_cap(wanted)).then_some(Status::NO_VIDEO_MEMORY)
     }
 
-    /// Whether `wanted` more bytes of video memory would pass the guest's cap, if it has one.
-    pub(super) fn over_video_cap(&self, wanted: u64) -> bool {
-        self.config.limits.video_cap.is_some_and(|cap| {
-            let used = self.video_in_use();
-            let over = used.saturating_add(wanted) > cap;
-            if over {
-                log::warn!("{}", cap_warning(cap, used, wanted));
-            }
-            over
-        })
+    /// The cap and current use if the request would exceed the guest's video cap.
+    pub(super) fn exceeded_video_cap(&self, wanted: u64) -> Option<(u64, u64)> {
+        let cap = self.config.limits.video_cap?;
+        let used = self.video_in_use();
+        (used.saturating_add(wanted) > cap).then_some((cap, used))
+    }
+
+    /// Warn only when refusing a guest request. Optional moves can stay in system memory.
+    pub(super) fn refuse_over_video_cap(&self, wanted: u64) -> bool {
+        let Some((cap, used)) = self.exceeded_video_cap(wanted) else { return false };
+        log::warn!("{}", cap_warning(cap, used, wanted));
+        true
     }
 
     pub(super) fn create_allocation(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {

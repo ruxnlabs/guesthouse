@@ -98,7 +98,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             // A vendor's size can be too small, and nothing is stored here yet. Growing is held to
             // the guest's video memory cap like any new allocation.
             let held = if allocation.spilled { 0 } else { allocation.size };
-            if self.over_video_cap(needed - held) {
+            if self.refuse_over_video_cap(needed - held) {
                 map_answer(0, Status::NO_VIDEO_MEMORY, out);
                 return Ok(());
             }

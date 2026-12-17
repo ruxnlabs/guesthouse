@@ -40,6 +40,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             || self.resource_users.get(&allocation.resource).is_some_and(|&n| n > 1)
             || self.shared_objects.values().any(|&resource| resource == allocation.resource)
             || self.copy_uses(handle)
+            || !self.backend.can_promote_spill(map.memory)
         {
             return false;
         }
@@ -68,7 +69,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
         let Some(free) = self.backend.card_memory_free() else { return false };
         let room = free.saturating_sub(self.config.card_reserve).saturating_sub(EXTRA_ROOM);
-        if size == 0 || room < size || self.over_video_cap(size) {
+        if size == 0 || room < size || self.exceeded_video_cap(size).is_some() {
             return false;
         }
 

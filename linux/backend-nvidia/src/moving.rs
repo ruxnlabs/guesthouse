@@ -248,6 +248,20 @@ mod tests {
     }
 
     #[test]
+    fn a_read_that_times_out_twice_leaves_the_callers_bytes_alone() {
+        let mut rm = FakeRm::new();
+        rm.engine.running = true;
+        rm.engine.hang_next_channels = 2;
+        let (mut backend, space) = backend(rm);
+        let (from, _) = backend.allocate_video_memory(0x1000, MemoryKind::PLAIN).unwrap();
+        let mut bytes = [0xA5; 16];
+        assert!(backend.read_memory_start(&mut AreaOnly(AREA), space, from, &mut bytes).is_err());
+        assert_eq!(bytes, [0xA5; 16]);
+        assert_eq!(backend.take_fault(), Some(space));
+        assert!(windows_empty(&backend.device().rm));
+    }
+
+    #[test]
     fn a_move_that_hangs_on_two_channels_fails_the_copy_under_way_and_leaves_nothing_behind() {
         let mut rm = FakeRm::new();
         rm.engine.running = true;

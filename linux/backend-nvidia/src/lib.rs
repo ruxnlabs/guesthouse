@@ -453,6 +453,10 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         Ok((memory, given))
     }
 
+    fn can_promote_spill(&self, memory: MemoryId) -> bool {
+        !self.ring_moves.pending(memory)
+    }
+
     fn card_memory_free(&self) -> Option<u64> {
         let live = self.sensors.as_ref()?.latest()?;
         let free = live.memory_total_bytes?.saturating_sub(live.memory_used_bytes?);

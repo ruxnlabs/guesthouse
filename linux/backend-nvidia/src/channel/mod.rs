@@ -483,7 +483,9 @@ impl Channel {
             .map_or(LOCAL_MEMORY_SMS, |n| n.next_multiple_of((LOCAL_MEMORY_ALIGN / stride) as u32));
         let wanted = u64::from(units) * stride;
         let (handle, given) = device.alloc_video_memory(wanted, MemoryKind::PLAIN)?;
-        if given < wanted || given > LOCAL_MEMORY_BYTES {
+        // RM may round up beyond the reserved GPU address range. Map only
+        // the requested slots and keep the full allocation charged to the device.
+        if given < wanted {
             let _ = device.free(handle);
             return Err(RmError::System("unexpected size for a fallback shader pool".into()));
         }
@@ -492,7 +494,7 @@ impl Channel {
             &Mapping {
                 memory: handle,
                 offset: 0,
-                length: given,
+                length: wanted,
                 address,
                 small_pages: false,
                 gpu_cached: true,
@@ -503,8 +505,8 @@ impl Channel {
             let _ = device.free(handle);
             return Err(error);
         }
-        self.local_memory = Some((handle, address, given));
-        log::info!("shader local memory {given:#x} bytes at {address:#x}");
+        self.local_memory = Some((handle, address, wanted));
+        log::info!("shader local memory {wanted:#x} bytes at {address:#x}");
         let pool = GuestPool { address, per_unit: stride, units, window };
         Ok(Some(local_memory_methods(&pool)))
     }

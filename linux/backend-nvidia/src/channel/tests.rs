@@ -187,6 +187,29 @@ fn a_closed_channel_gives_its_local_memory_back() {
 }
 
 #[test]
+fn a_pool_rounded_up_by_rm_stays_inside_its_reserved_range() {
+    let (mut device, space) = device();
+    let mut channel = channel(&mut device, &space, Engine::Graphics);
+    device.track_card_usage();
+    let free = 4 * LOCAL_MEMORY_BYTES;
+    assert_eq!(device.estimated_free(free), free);
+    device.rm.round_memory_to = 2 * LOCAL_MEMORY_BYTES;
+    let address = 0x5000_0000;
+    channel.add_local_memory(&mut device, &space, address, WINDOW).unwrap();
+    let (pool, _, _) = channel.local_memory.unwrap();
+    assert_eq!(device.estimated_free(free), free - 2 * LOCAL_MEMORY_BYTES);
+    assert!(device.rm.calls.iter().any(|call| {
+        matches!(call, Call::MapDma(map) if map.address == address && map.length == LOCAL_MEMORY_BYTES)
+    }));
+    channel.close(&mut device, &space).unwrap();
+    assert_eq!(device.estimated_free(free), free);
+    assert!(device.rm.calls.iter().any(|call| {
+        matches!(call, Call::UnmapDma { memory, length, .. } if *memory == pool && *length == LOCAL_MEMORY_BYTES)
+    }));
+    assert!(device.rm.calls.iter().any(|call| matches!(call, Call::Free { handle, .. } if *handle == pool)));
+}
+
+#[test]
 fn a_pool_that_cannot_be_mapped_is_freed_and_left_out() {
     let (mut device, space) = device();
     let mut channel = channel(&mut device, &space, Engine::Graphics);
