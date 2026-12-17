@@ -25,6 +25,7 @@
 //!   the plugin by itself.
 //! - [`pid`] and [`read_state`] to say how each plugin runs.
 //! - [`planned_ports`] for QEMU's words at a start.
+//! - [`wants_mirror`] at a start, for the daemon to serve a mirror to a plugin that may watch the screen.
 
 mod companion;
 mod events;
@@ -42,7 +43,7 @@ pub use host::Host;
 pub use link::{Connection, Listener};
 pub use machine::{
     Enabling, OnMachine, Runnable, agreed_as_is, apply, compatible, disable, enable, log_file, on_machine,
-    os_word, runnable, set_setting,
+    os_word, runnable, set_setting, wants_mirror,
 };
 pub use ports::{PlannedPort, SERIAL_PORTS_MOST, has_serial_ports, keep_started_ports, planned_ports};
 pub use process::{end, pid, reap, start, write_pid_file};

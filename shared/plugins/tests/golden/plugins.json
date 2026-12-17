@@ -8,6 +8,7 @@
         "events",
         "guest-port",
         "usb-devices",
+        "watch-screen",
         "move-vcpus",
         "show-screen"
       ],
