@@ -9,11 +9,15 @@ use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
 use crate::machine::Machine;
 use crate::monitor::{Command, Monitor};
+use crate::parking::Parking;
+use crate::parking::stand_in::{RecordingDaemon, fake_daemon};
 use crate::processes::stand_in::fake_process;
 use crate::tasks::{State, status};
 use crate::testing::Scratch;
 use crate::vm_host::stand_in::RecordingHost;
+use guesthouse_daemon::park;
 use serde_json::{Value, json};
+use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -72,6 +76,22 @@ impl Monitor for Qemu {
     }
 }
 
+/// Its daemon too, which is heard in the same list, by the op's word, and fails the one in `refuse`.
+impl Parking for Qemu {
+    fn ask(&self, run_folder: &Path, op: Op) -> io::Result<park::State> {
+        let word = match op {
+            Op::Park => "park",
+            Op::Unpark => "unpark",
+            Op::Status => "status",
+        };
+        self.heard.lock().unwrap().push((word.to_owned(), self.note.exists()));
+        if self.refuse == word {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        RecordingDaemon::default().ask(run_folder, op)
+    }
+}
+
 /// A context with pause on, its machine's QEMU running in the first slot, and that QEMU's monitor.
 fn running(
     scratch: &Scratch,
@@ -87,9 +107,16 @@ fn running(
     let socket = format!("unix:{}/qmp.sock,server=on", context.run_folder(None).display());
     let disk = format!("file={},format=qcow2", vm.disk);
     fake_process(&context, 40, &[&qemu, "-qmp", &socket, &disk], &[], "");
+    fake_daemon(&context, crate::slots::first());
     let monitor = Qemu::new(&context, state, refuse);
     context.monitor = monitor.clone();
+    context.parking = monitor.clone();
     (context, vm, monitor)
+}
+
+/// Whether the daemon in the first slot has left its note that it is parked.
+fn parked(context: &Context) -> bool {
+    context.daemon_parked(None)
 }
 
 fn plain(context: &Context) -> Machine {
@@ -186,7 +213,7 @@ fn a_windows_guest_has_its_clock_set_and_one_that_is_not_is_a_line_on_its_row() 
         let host = RecordingHost::default();
         let mut task = Task::new(&context, &host, CONTINUE_TASK, vm.clone());
         go_on(&mut task).unwrap();
-        assert_eq!(qemu.names(), ["cont", "query-status"]);
+        assert_eq!(qemu.names(), ["unpark", "cont", "query-status"]);
         assert_eq!(task.error, error);
         let requests = agent.requests.lock().unwrap();
         assert!(requests[0].2.contains("Set-Date -Adjust"), "{:?}", requests[0].2);
@@ -241,7 +268,7 @@ fn a_gpu_machine_on_a_card_pause_was_not_tried_on_is_refused_in_a_sentence() {
     let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "");
     let host = RecordingHost::default();
     pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap();
-    assert_eq!(qemu.names(), ["stop", "query-status"]);
+    assert_eq!(qemu.names(), ["stop", "query-status", "park"]);
 }
 
 #[test]
@@ -295,4 +322,113 @@ fn what_needs_the_guest_is_refused_while_it_is_paused_and_shutdown_is_not() {
     let mut task = Task::new(&context, &host, "stop", vm);
     super::super::run_action(&mut task, &[]).unwrap();
     assert_eq!(qemu.names(), ["cont", "query-status"]);
+}
+
+/// A Windows guest on an AMD card, which the daemon serves, held with its note and its daemon parked,
+/// and an agent that sets its clock.
+fn paused_gpu_guest(scratch: &Scratch, refuse: &'static str) -> (Context, Machine, Arc<Qemu>) {
+    let (mut context, vm, qemu) = running(scratch, windows_on(GpuMaker::Amd), "paused", refuse);
+    context.agent = Arc::new(ScriptedAgent::answering(&["clock set\r\n"]));
+    crate::agent::make_token(&context, &vm).unwrap();
+    crate::pause::write_note(&context, &vm).unwrap();
+    context.ask_daemon(None, Op::Park).unwrap();
+    qemu.heard();
+    (context, vm, qemu)
+}
+
+#[test]
+fn a_gpu_guest_is_noted_then_stopped_then_its_daemon_parked() {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "");
+    let host = RecordingHost::default();
+    pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap();
+    let heard = qemu.heard();
+    let expected =
+        [("stop", true), ("query-status", true), ("park", true)].map(|(name, note)| (name.to_owned(), note));
+    assert_eq!(heard, expected);
+    assert!(parked(&context));
+    assert_eq!(status(&context, &vm).state, State::Paused);
+}
+
+#[test]
+fn a_gpu_guest_has_its_daemon_unparked_before_cont() {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = paused_gpu_guest(&scratch, "");
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, CONTINUE_TASK, vm.clone());
+    go_on(&mut task).unwrap();
+    assert_eq!(qemu.names(), ["unpark", "cont", "query-status"]);
+    assert!(!parked(&context) && !paused_on_purpose(&context, &vm));
+    assert_eq!((status(&context, &vm).state, task.error.as_str()), (State::Running, ""));
+}
+
+#[test]
+fn a_daemon_that_will_not_park_leaves_the_guest_running_with_no_note() {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "park");
+    let host = RecordingHost::default();
+    let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err();
+    assert_eq!(refused.0, PARK_FAILED);
+    // Unparked, in case it parks late, and only then let go.
+    assert_eq!(qemu.names(), ["stop", "query-status", "park", "unpark", "cont"]);
+    assert!(!paused_on_purpose(&context, &vm) && !parked(&context));
+    assert_eq!(status(&context, &vm).state, State::Running);
+}
+
+#[test]
+fn a_daemon_with_no_socket_fails_the_pause_and_the_guest_runs_on() {
+    let scratch = Scratch::new();
+    let (mut context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "");
+    context.parking = Arc::new(crate::parking::ControlSocket);
+    let host = RecordingHost::default();
+    let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err();
+    assert_eq!(refused.0, PARK_FAILED);
+    assert_eq!(qemu.names(), ["stop", "query-status", "cont"]);
+    assert!(!paused_on_purpose(&context, &vm));
+    assert_eq!(status(&context, &vm).state, State::Running);
+}
+
+#[test]
+fn a_daemon_that_will_not_unpark_still_lets_the_guest_go_on_and_says_so() {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = paused_gpu_guest(&scratch, "unpark");
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, CONTINUE_TASK, vm.clone());
+    go_on(&mut task).unwrap();
+    assert_eq!(qemu.names(), ["unpark", "cont", "query-status"]);
+    assert_eq!(status(&context, &vm).state, State::Running);
+    assert!(!paused_on_purpose(&context, &vm));
+    assert_eq!(task.error, UNPARK_FAILED, "a line on its row");
+}
+
+#[test]
+fn a_gpu_guest_qemu_keeps_held_has_its_daemon_parked_again() {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = paused_gpu_guest(&scratch, "cont");
+    let host = RecordingHost::default();
+    let refused = go_on(&mut Task::new(&context, &host, CONTINUE_TASK, vm.clone())).unwrap_err();
+    assert_eq!(refused.0, CONT_REFUSED);
+    assert_eq!(qemu.names(), ["unpark", "cont", "query-status", "park"]);
+    assert!(parked(&context) && paused_on_purpose(&context, &vm));
+}
+
+#[test]
+fn a_gpu_guest_shut_down_while_paused_has_its_daemon_unparked_first() {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = paused_gpu_guest(&scratch, "");
+    let host = RecordingHost::default();
+    super::super::stop(&mut Task::new(&context, &host, "stop", vm)).unwrap();
+    assert_eq!(qemu.names(), ["unpark", "cont", "query-status"]);
+    assert!(!parked(&context));
+}
+
+#[test]
+fn a_machine_no_daemon_serves_has_none_parked_or_unparked() {
+    let scratch = Scratch::new();
+    let (mut context, vm, qemu) = running(&scratch, plain, "running", "");
+    context.agent = Arc::new(ScriptedAgent::answering(&[]));
+    let host = RecordingHost::default();
+    pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap();
+    go_on(&mut Task::new(&context, &host, CONTINUE_TASK, vm)).unwrap();
+    assert_eq!(qemu.names(), ["stop", "query-status", "cont", "query-status"]);
 }

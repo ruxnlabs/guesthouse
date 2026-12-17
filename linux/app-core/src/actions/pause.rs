@@ -1,7 +1,7 @@
 //! Pause and continue as tasks, by the rules in [`crate::pause`]. Each is a list of steps, taken in
 //! order: one that fails undoes those before it, the latest first, so a refused `stop` leaves no
-//! note. The daemon's own park, once it has one, is a step after `Hold`, and its unpark one before
-//! `Release`.
+//! note, and a daemon that won't park leaves the guest running and no note. A guest the daemon serves
+//! has the daemon parked after `Hold` and unparked before `Release`.
 
 use super::Task;
 use crate::failure::{Failure, Result};
@@ -9,11 +9,18 @@ use crate::machine::Kind;
 use crate::monitor::{Command as Qmp, failed};
 use crate::pause;
 use crate::tasks::is_paused;
+use guesthouse_daemon::park::Op;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const NOT_RUNNING: &str = "The machine is not running.";
 const STOP_REFUSED: &str = "QEMU would not pause the machine, so it runs on.";
 const CONT_REFUSED: &str = "QEMU would not let the machine go on, so it is still paused.";
+/// A guest held with its daemon's deadlines running would have its GPU work failed, so it goes on.
+pub(crate) const PARK_FAILED: &str =
+    "The GPU daemon did not answer, so the machine was not paused and runs on.";
+/// The guest runs either way: a daemon left parked only holds its deadlines, and the app's look
+/// unparks it once it answers.
+pub(crate) const UNPARK_FAILED: &str = "The machine runs again, but the GPU daemon did not answer.";
 const NOT_SHUT_DOWN: &str = "The machine is paused and would not continue, so it can't be asked to shut down. Force Off turns it off.";
 /// A guest whose clock wasn't set runs behind by the time it was held, until its own time service
 /// sets it.
@@ -31,6 +38,10 @@ enum Step {
     Note,
     /// QMP `stop`, and `query-status` to see it held.
     Hold,
+    /// The daemon is parked, so none of the guest's deadlines runs out while it is held.
+    Park,
+    /// The daemon is unparked. One that doesn't answer is a line on the row, and the guest goes on.
+    Unpark,
     /// QMP `cont`, and `query-status` to see it go on.
     Release,
     /// The note goes.
@@ -40,9 +51,17 @@ enum Step {
 }
 
 const PAUSE: [Step; 2] = [Step::Note, Step::Hold];
+const PAUSE_PARKED: [Step; 3] = [Step::Note, Step::Hold, Step::Park];
 const CONTINUE: [Step; 3] = [Step::Release, Step::Unnote, Step::Clock];
+const CONTINUE_PARKED: [Step; 4] = [Step::Unpark, Step::Release, Step::Unnote, Step::Clock];
 /// A guest that is about to shut down is let go so it hears the power button. Its clock can wait.
 const BEFORE_SHUTDOWN: [Step; 2] = [Step::Release, Step::Unnote];
+const BEFORE_SHUTDOWN_PARKED: [Step; 3] = [Step::Unpark, Step::Release, Step::Unnote];
+
+/// The steps for this task's machine: with the daemon's, if a daemon serves its guest.
+fn steps<'a>(task: &Task, plain: &'a [Step], parked: &'a [Step]) -> &'a [Step] {
+    if pause::parks_daemon(&task.machine) { parked } else { plain }
+}
 
 /// Holds the running machine in this task's slot. A second pause changes nothing.
 pub(super) fn pause(task: &mut Task) -> Result<()> {
@@ -59,7 +78,7 @@ pub(super) fn pause(task: &mut Task) -> Result<()> {
         return Ok(());
     }
     task.step("Pausing the machine");
-    take(task, &PAUSE)
+    take(task, steps(task, &PAUSE, &PAUSE_PARKED))
 }
 
 /// Lets a machine paused on purpose go on, and sets its guest's clock. One that isn't paused is left
@@ -74,7 +93,7 @@ pub(super) fn go_on(task: &mut Task) -> Result<()> {
         return Err(Failure::new(NOT_RUNNING));
     }
     task.step("Continuing the machine");
-    take(task, &CONTINUE)
+    take(task, steps(task, &CONTINUE, &CONTINUE_PARKED))
 }
 
 /// A machine paused on purpose goes on before it is asked to shut down, so its guest hears it.
@@ -83,7 +102,8 @@ pub(super) fn before_shutdown(task: &mut Task) -> Result<()> {
         return Ok(());
     }
     task.step("Continuing the machine, so it can shut down");
-    take(task, &BEFORE_SHUTDOWN).map_err(|_| Failure::new(NOT_SHUT_DOWN))
+    take(task, steps(task, &BEFORE_SHUTDOWN, &BEFORE_SHUTDOWN_PARKED))
+        .map_err(|_| Failure::new(NOT_SHUT_DOWN))
 }
 
 fn take(task: &mut Task, steps: &[Step]) -> Result<()> {
@@ -102,6 +122,11 @@ fn one(task: &mut Task, step: Step) -> Result<()> {
     match step {
         Step::Note => Ok(pause::write_note(task.context, &task.machine)?),
         Step::Hold => ask_qemu(task, "stop", is_paused, STOP_REFUSED),
+        Step::Park => park(task),
+        Step::Unpark => {
+            unpark(task);
+            Ok(())
+        }
         Step::Release => ask_qemu(task, "cont", |state| state == "running", CONT_REFUSED),
         Step::Unnote => Ok(pause::remove_note(task.context)?),
         Step::Clock => {
@@ -112,7 +137,7 @@ fn one(task: &mut Task, step: Step) -> Result<()> {
 }
 
 /// What undoes a step a later one failed after. A guest let go is not held again: it runs, and
-/// its note is what is still to go.
+/// its note is what is still to go. A guest that stays held has its daemon parked again.
 fn undo(task: &mut Task, step: Step) {
     match step {
         Step::Note => {
@@ -121,8 +146,46 @@ fn undo(task: &mut Task, step: Step) {
         Step::Hold => {
             task.context.ask_monitor(None, &Qmp::bare("cont"));
         }
+        Step::Park => {
+            let _ = task.context.ask_daemon(None, Op::Unpark);
+        }
+        Step::Unpark => {
+            if let Err(error) = task.context.ask_daemon(None, Op::Park) {
+                log(task, &format!("the GPU daemon was not parked again: {error}"));
+            }
+        }
         Step::Release | Step::Unnote | Step::Clock => {}
     }
+}
+
+/// Parks the daemon. One that doesn't answer in time may still park later, so it is told to unpark,
+/// before the steps before this one let the guest go.
+fn park(task: &Task) -> Result<()> {
+    let Err(error) = task.context.ask_daemon(None, Op::Park) else { return Ok(()) };
+    log(task, &format!("the GPU daemon did not park: {error}"));
+    let _ = task.context.ask_daemon(None, Op::Unpark);
+    Err(Failure::new(PARK_FAILED))
+}
+
+/// Unparks the daemon. One that doesn't answer leaves a line on the row, and the guest goes on.
+fn unpark(task: &mut Task) {
+    if let Err(error) = task.context.ask_daemon(None, Op::Unpark) {
+        log(task, &format!("the GPU daemon did not unpark: {error}"));
+        say(task, UNPARK_FAILED);
+    }
+}
+
+/// A line for the row, after any said before it in this task.
+fn say(task: &mut Task, line: &str) {
+    if task.error.is_empty() {
+        task.error = line.to_owned();
+    } else {
+        task.error = format!("{} {line}", task.error);
+    }
+}
+
+fn log(task: &Task, line: &str) {
+    let _ = crate::log::write_log(task.context, &format!("{}: {line}", task.machine.name));
 }
 
 /// Sends `command`, then asks QEMU where the guest stands. A busy monitor that answered the command
@@ -145,7 +208,7 @@ fn set_clock(task: &mut Task) {
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     if !task.ask_guest(&clock_script(now), CLOCK_SECONDS).contains(CLOCK_SET) {
-        task.error = CLOCK_NOT_SET.to_owned();
+        say(task, CLOCK_NOT_SET);
     }
 }
 

@@ -1,8 +1,10 @@
 //! Pause and continue of a running machine, with the Mac host's names and rules
 //! (`mac/host/src/agent/pause.rs`). Pause is QMP `stop`: the guest's processors stand, QEMU flushes
-//! the disks, and its memory, QEMU and the daemon stay as they are. Continue is `cont`, and then the
-//! guest's clock is set, as its wall clock is behind by the length of the hold. The task's side is
-//! in `actions::pause`; here is what every program asks of it.
+//! the disks, and its memory, QEMU and the daemon stay as they are. A guest the daemon serves then has
+//! its daemon parked, so none of its deadlines runs out on the host's clock ([`parks_daemon`],
+//! [`crate::parking`]). Continue unparks it, sends `cont`, and then the guest's clock is set, as its
+//! wall clock is behind by the length of the hold. The task's side is in `actions::pause`; here is
+//! what every program asks of it.
 //!
 //! - A machine is paused on purpose when its slot's notes hold [`NOTE_FILE`] naming it. The note is
 //!   written before `stop` and taken away when QEMU refuses, so a QEMU held without one was left
@@ -64,10 +66,22 @@ pub fn write_note(context: &Context, machine: &Machine) -> std::io::Result<()> {
 
 /// Takes the note away from this process's slot, if there is one.
 pub fn remove_note(context: &Context) -> std::io::Result<()> {
-    match fs::remove_file(note_file(context, None)) {
+    remove_note_in(context, None)
+}
+
+/// Takes the note away from this slot, if there is one.
+pub fn remove_note_in(context: &Context, slot: Option<Slot>) -> std::io::Result<()> {
+    match fs::remove_file(note_file(context, slot)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
+}
+
+/// Whether a daemon serves this machine's guest, and is parked while it is paused. Only a Windows
+/// guest's GPU is the daemon's (`Boot::Gpu`): a machine with no GPU, a macOS or Android guest, and a
+/// Linux guest on the forwarded GPU or a card of its own have none.
+pub fn parks_daemon(machine: &Machine) -> bool {
+    machine.has_gpu()
 }
 
 /// Whether QEMU in this slot holds the machine without its being paused on purpose: as a stop it

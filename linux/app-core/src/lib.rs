@@ -76,6 +76,7 @@ pub mod network;
 pub mod network_settings;
 pub mod only_through;
 pub mod overlay;
+pub mod parking;
 pub mod paths;
 pub mod pause;
 pub mod payload_install;
