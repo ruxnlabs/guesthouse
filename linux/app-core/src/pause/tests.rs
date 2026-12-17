@@ -11,16 +11,6 @@ fn plain() -> Machine {
 }
 
 #[test]
-fn only_a_one_turns_pause_on() {
-    assert!(turned_on(Some(OsStr::new("1"))));
-    for value in [None, Some(""), Some("0"), Some("yes"), Some("true")] {
-        assert!(!turned_on(value.map(OsStr::new)), "{value:?}");
-    }
-    let scratch = Scratch::new();
-    assert!(!scratch_context(&scratch).pause, "off unless the process was started with it");
-}
-
-#[test]
 fn the_note_is_the_machines_own_and_in_its_own_slot() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

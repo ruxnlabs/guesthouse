@@ -404,7 +404,6 @@ fn outer() {
         .env("GUESTHOUSE_PROGRAM", &program)
         .env("QEMU", bin.join("qemu"))
         // Pause is turned on for the flow's tasks, which inherit it.
-        .env(guesthouse_app_core::pause::VARIABLE, "1")
         .status()
         .unwrap();
     let _ = fs::remove_dir_all(&folder);

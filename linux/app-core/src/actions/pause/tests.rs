@@ -100,7 +100,6 @@ fn running(
     refuse: &'static str,
 ) -> (Context, Machine, Arc<Qemu>) {
     let mut context = plain_task_context(scratch);
-    context.pause = true;
     let vm = vm(&context);
     context.make_run_folder(None).unwrap();
     let qemu = context.paths.qemu.display().to_string();
@@ -283,21 +282,9 @@ fn a_machine_being_installed_is_not_paused() {
 }
 
 #[test]
-fn pause_is_refused_where_it_is_turned_off() {
-    let scratch = Scratch::new();
-    let (mut context, vm, qemu) = running(&scratch, plain, "running", "");
-    context.pause = false;
-    let host = RecordingHost::default();
-    let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err();
-    assert_eq!(refused.0, crate::pause::TURNED_OFF);
-    assert!(qemu.heard().is_empty());
-}
-
-#[test]
 fn a_machine_that_is_not_running_is_not_paused() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);
-    context.pause = true;
     let qemu = Qemu::new(&context, "running", "");
     context.monitor = qemu.clone();
     let host = RecordingHost::default();
@@ -382,7 +369,7 @@ fn a_daemon_with_no_socket_fails_the_pause_and_the_guest_runs_on() {
     context.parking = Arc::new(crate::parking::ControlSocket);
     let host = RecordingHost::default();
     let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err();
-    assert_eq!(refused.0, PARK_FAILED);
+    assert_eq!(refused.0, OLDER_DAEMON);
     assert_eq!(qemu.names(), ["stop", "query-status", "cont"]);
     assert!(!paused_on_purpose(&context, &vm));
     assert_eq!(status(&context, &vm).state, State::Running);

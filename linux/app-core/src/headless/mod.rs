@@ -196,10 +196,6 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::Lean { name, wait } => recipes::lean_again(context, &find(context, name)?, wait, out)?,
         Command::ScanAll { name, wait } => recipes::scan_all(context, &find(context, name)?, wait, out)?,
         Command::Stop(name) => stop(context, &find(context, name)?, "stop", out)?,
-        // Unreachable unless pause is turned on, as nothing of it has run on a real guest yet.
-        Command::Pause(_) if !context.pause => {
-            return Err(args::mistake("there is no command called pause."));
-        }
         Command::Pause(name) => pause::pause(context, &find(context, name)?, out)?,
         Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
@@ -272,6 +268,9 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
         }
     }
     let (machines, unreadable) = load_all(context);
+    for machine in &machines {
+        pause::reconcile_machine(context, machine);
+    }
     if json {
         let items: Vec<serde_json::Value> = machines
             .iter()
@@ -322,6 +321,7 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
 }
 
 fn show_status(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+    pause::reconcile_machine(context, machine);
     let found = status(context, machine);
     writeln!(out, "Name:  {}", machine.name)?;
     writeln!(out, "Id:    {}", machine.id)?;

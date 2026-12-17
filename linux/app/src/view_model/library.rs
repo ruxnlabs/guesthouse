@@ -37,7 +37,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         let mut menu = Vec::new();
         if paused {
             menu.push(entry("Continue", PowerAsk::Continue, !status.busy));
-        } else if app.context.pause && status.state == State::Running {
+        } else if status.state == State::Running {
             menu.push(entry("Pause", PowerAsk::Pause, running_idle));
         }
         menu.extend([

@@ -19,25 +19,26 @@ fn pause_and_continue_take_a_machine_and_nothing_else() {
 }
 
 #[test]
-fn pause_is_no_command_where_it_is_turned_off() {
+fn headless_reconciles_a_machine_continued_from_outside() {
     let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    make(&context, "lab", "Lab", Kind::Plain);
-    match said(&context, "pause lab").1 {
-        Err(Problem::Usage(text)) => {
-            assert!(text.starts_with("guesthouse-vm: there is no command called pause."), "{text}")
-        }
-        other => panic!("{other:?}"),
-    }
-    // Continue changes nothing but a machine paused before, so it is always there.
-    assert_eq!(failed(said(&context, "continue lab")), "Lab is off, not paused.");
+    let mut context = scratch_context(&scratch);
+    context.monitor = std::sync::Arc::new(crate::monitor::stand_in::RecordingMonitor::answering(Some(
+        serde_json::json!({"return": {"status": "running"}}),
+    )));
+    let lab = make(&context, "lab", "Lab", Kind::Plain);
+    context.make_run_folder(None).unwrap();
+    running(&context, &lab, 40);
+    crate::pause::write_note(&context, &lab).unwrap();
+    let (out, res) = said(&context, "status lab");
+    assert!(res.is_ok());
+    assert!(out.contains("State: Running\n"), "{out}");
+    assert!(!crate::pause::on_purpose(&context, &lab, None));
 }
 
 #[test]
 fn only_a_running_machine_is_paused_and_only_a_paused_one_continued() {
     let scratch = Scratch::new();
-    let mut context = scratch_context(&scratch);
-    context.pause = true;
+    let context = scratch_context(&scratch);
     let lab = make(&context, "lab", "Lab", Kind::Plain);
     assert_eq!(failed(said(&context, "pause lab")), "Lab is off. Only a running machine can be paused.");
     assert_eq!(failed(said(&context, "continue lab")), "Lab is off, not paused.");
@@ -53,8 +54,7 @@ fn only_a_running_machine_is_paused_and_only_a_paused_one_continued() {
 #[test]
 fn what_needs_the_guest_of_a_paused_machine_says_so() {
     let scratch = Scratch::new();
-    let mut context = scratch_context(&scratch);
-    context.pause = true;
+    let context = scratch_context(&scratch);
     let lab = make(&context, "lab", "Lab", Kind::Windows);
     context.make_run_folder(None).unwrap();
     running(&context, &lab, 40);

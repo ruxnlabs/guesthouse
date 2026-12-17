@@ -18,6 +18,9 @@ const CONT_REFUSED: &str = "QEMU would not let the machine go on, so it is still
 /// A guest held with its daemon's deadlines running would have its GPU work failed, so it goes on.
 pub(crate) const PARK_FAILED: &str =
     "The GPU daemon did not answer, so the machine was not paused and runs on.";
+/// A machine started by an older build has no control socket, so it must be restarted once first.
+pub(crate) const OLDER_DAEMON: &str =
+    "This machine was started by an older version and cannot be paused until it is restarted.";
 /// The guest runs either way: a daemon left parked only holds its deadlines, and the app's look
 /// unparks it once it answers.
 pub(crate) const UNPARK_FAILED: &str = "The machine runs again, but the GPU daemon did not answer.";
@@ -65,9 +68,6 @@ fn steps<'a>(task: &Task, plain: &'a [Step], parked: &'a [Step]) -> &'a [Step] {
 
 /// Holds the running machine in this task's slot. A second pause changes nothing.
 pub(super) fn pause(task: &mut Task) -> Result<()> {
-    if !task.context.pause {
-        return Err(Failure::new(pause::TURNED_OFF));
-    }
     if let Some(why) = pause::refusal(task.context, &task.machine) {
         return Err(Failure(why));
     }
@@ -163,6 +163,9 @@ fn undo(task: &mut Task, step: Step) {
 fn park(task: &Task) -> Result<()> {
     let Err(error) = task.context.ask_daemon(None, Op::Park) else { return Ok(()) };
     log(task, &format!("the GPU daemon did not park: {error}"));
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Err(Failure::new(OLDER_DAEMON));
+    }
     let _ = task.context.ask_daemon(None, Op::Unpark);
     Err(Failure::new(PARK_FAILED))
 }

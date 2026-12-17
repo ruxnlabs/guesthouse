@@ -60,18 +60,16 @@ NAME is a machine's id, or its name in any case. If a name fits two machines, it
 
 ## Pausing a machine
 
-Pause is not finished: it has not been tried on a real guest yet, so it is off. `guesthouse-vm pause` is no command, and the app offers no Pause, unless they were started with `GUESTHOUSE_PAUSE=1` in their environment.
-
 ```
 guesthouse-vm pause NAME
 guesthouse-vm continue NAME
 ```
 
 - `pause` holds a running machine where it is: its processors stop, and its memory, QEMU and its GPU's daemon stay as they are, so it takes no time to go on. It is listed as Paused. A second `pause` changes nothing. A machine being installed isn't paused, and nor is one on an NVIDIA or Intel card, as pause has only been tried on AMD's so far. A machine with no GPU and a macOS machine can be paused.
-- A Windows machine's GPU daemon is told it is paused once QEMU holds the guest, so none of the time limits on the guest's GPU work runs out however long it stays paused. If the daemon does not answer, the pause fails and the machine runs on, as a guest held with its limits running would have its GPU work stopped.
+- A Windows machine's GPU daemon is told it is paused once QEMU holds the guest, so none of the time limits on the guest's GPU work runs out however long it stays paused. On AMD cards, once work already on the card finishes, the daemon moves the guest's video memory into host RAM when enough host RAM is available, and restores its card placement on continue. If the daemon does not answer, the pause fails and the machine runs on, as a guest held with its limits running would have its GPU work stopped.
 - `continue` lets it go on. A Windows machine's GPU daemon is told first; if it does not answer, the machine goes on all the same and `continue` says so in a note, and the app, while it is open, tells the daemon again once it answers. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
 - While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app`, `recipe` or a snapshot, says the machine is paused rather than wait.
-- The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is listed as running again within a few seconds of the app's next look, and the app keeps its GPU daemon in step with QEMU while it is open.
+- The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is brought back in line by both the app and `guesthouse-vm`.
 
 ## Reading how busy a machine is
 

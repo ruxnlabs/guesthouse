@@ -5,10 +5,35 @@ use crate::actions::{CONTINUE_TASK, PAUSE_TASK};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
+use crate::pause::Reconciled;
+use crate::slots;
 use crate::tasks::{State, status};
 use std::io::Write;
 
+/// Brings QEMU, the paused note and the daemon back in line for `machine` when no task is active,
+/// matching what the open app does on its refresh pass.
+pub(super) fn reconcile_machine(context: &Context, machine: &Machine) {
+    let found = status(context, machine);
+    if found.busy {
+        return;
+    }
+    let Some(slot) = found.slot.map(slots::number) else { return };
+    match crate::pause::reconcile(context, machine, slot) {
+        Ok(Reconciled::Nothing) => {}
+        Ok(action) => {
+            let _ = crate::log::write_log(context, &format!("{}: {}", machine.name, action.line()));
+        }
+        Err(error) => {
+            let _ = crate::log::write_log(
+                context,
+                &format!("{}: its GPU daemon did not answer: {error}", machine.name),
+            );
+        }
+    }
+}
+
 pub(super) fn pause(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+    reconcile_machine(context, machine);
     let name = &machine.name;
     match status(context, machine).state {
         State::Paused => return Ok(writeln!(out, "{name} is already paused.")?),
@@ -26,6 +51,7 @@ pub(super) fn pause(context: &Context, machine: &Machine, out: &mut dyn Write) -
 }
 
 pub(super) fn go_on(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+    reconcile_machine(context, machine);
     let name = &machine.name;
     match status(context, machine).state {
         State::Running => return Ok(writeln!(out, "{name} is already running.")?),

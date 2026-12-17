@@ -327,7 +327,10 @@ fn power_menu_offers_graceful_and_forced_options_and_dispatches_each() {
     app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
     let model = crate::view_model::build(&app);
     let asks: Vec<PowerAsk> = model.machines[0].power_menu.iter().map(|i| i.ask).collect();
-    assert_eq!(asks, [PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]);
+    assert_eq!(
+        asks,
+        [PowerAsk::Pause, PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]
+    );
 
     act(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::Restart))));
     assert!(app.jobs.whats().contains(&"restart w11".to_owned()));
@@ -360,13 +363,6 @@ fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_conti
     let mut app = app_with(&scratch, machines(&scratch));
     app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
     app.palette = Some(Default::default());
-    // Off by default: nothing says Pause, and asking for it does nothing.
-    assert!(!asks(&app).contains(&PowerAsk::Pause));
-    assert!(!titles(&app).contains(&"Pause".to_owned()));
-    act(&mut app, power(PowerAsk::Pause));
-    assert!(!app.jobs.whats().contains(&"pause w11".to_owned()));
-
-    std::sync::Arc::get_mut(&mut app.context).expect("the app's own context").pause = true;
     assert_eq!(asks(&app)[0], PowerAsk::Pause);
     assert!(titles(&app).contains(&"Pause".to_owned()));
     act(&mut app, power(PowerAsk::Pause));

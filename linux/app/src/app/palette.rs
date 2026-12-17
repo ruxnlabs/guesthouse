@@ -48,10 +48,9 @@ impl App {
             };
             all.push(action("start", "Start", state == State::Off && !busy && !self.vm_running));
             all.push(action("stop", "Shut Down", matches!(state, State::Running | State::Paused) && !busy));
-            // Continue while paused, as the Mac's palette has it; Pause only where it is turned on.
             if state == State::Paused {
                 all.push(action("continue", "Continue", !busy));
-            } else if self.context.pause {
+            } else {
                 all.push(action("pause", "Pause", state == State::Running && !busy));
             }
             all.push(action(

@@ -16,27 +16,19 @@
 //! - Pause has been tried on a machine with no GPU, a macOS guest, and a GPU machine on an AMD
 //!   card only. A machine on any other maker's card is refused ([`refusal`]); [`TESTED_ON`] is the
 //!   one place a maker is added.
-//! - Nothing of this has run on a real guest yet, so it is turned off unless the process is started
-//!   with [`VARIABLE`] set to 1 (`Context::pause`).
-
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
 use crate::machine::Machine;
 use crate::tasks::{State, is_paused};
 use guesthouse_daemon::slot::Slot;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
 
-/// The variable that turns pause on for a process and the tasks it starts.
-pub const VARIABLE: &str = "GUESTHOUSE_PAUSE";
 /// The note that a machine was paused on purpose, in its slot's notes folder. It holds the
 /// machine's id, as a slot is any machine's.
 pub const NOTE_FILE: &str = "guesthouse-paused";
 /// What anything that needs the guest says of a paused machine, rather than waiting on it.
 pub const PAUSED: &str = "The machine is paused. Continue it first.";
-/// What a pause is refused with where it is turned off.
-pub const TURNED_OFF: &str = "Pause is not turned on.";
 /// The makers whose cards a GPU machine has been paused and continued on. One is added here once
 /// that has been seen working on a real PC.
 pub const TESTED_ON: [GpuMaker; 1] = [GpuMaker::Amd];
@@ -44,11 +36,6 @@ pub const TESTED_ON: [GpuMaker; 1] = [GpuMaker::Amd];
 /// Refuses what needs the guest of a machine in this state, if it is paused, rather than wait on it.
 pub fn refuse(state: State) -> crate::Result<()> {
     if state == State::Paused { Err(crate::Failure::new(PAUSED)) } else { Ok(()) }
-}
-
-/// Whether the variable's value turns pause on.
-pub fn turned_on(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
 }
 
 fn note_file(context: &Context, slot: Option<Slot>) -> PathBuf {

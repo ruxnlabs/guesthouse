@@ -224,7 +224,7 @@ impl App {
             PowerAsk::Restart if matches!(state, State::Running | State::Paused) && !busy => {
                 self.launch_on(id, "restart");
             }
-            PowerAsk::Pause if state == State::Running && !busy && self.context.pause => {
+            PowerAsk::Pause if state == State::Running && !busy => {
                 self.launch_on(id, PAUSE_TASK);
             }
             PowerAsk::Continue if state == State::Paused && !busy => self.launch_on(id, CONTINUE_TASK),
