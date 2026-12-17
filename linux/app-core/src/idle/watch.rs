@@ -26,6 +26,7 @@ use std::time::Duration;
 pub const WATCH_SUBCOMMAND: &str = "idle-watch";
 const PID_FILE: &str = "idle-watch.pid";
 const WATCH_INTERVAL: Duration = Duration::from_secs(60);
+const SLEEP_SLICE: Duration = Duration::from_secs(5);
 const QUIET_TICKS_REQUIRED: u32 = 2;
 const GENTLE_SHUTDOWN_SECONDS: u64 = 15;
 
@@ -117,8 +118,18 @@ pub fn run_watcher(context: &Context, machine_id: &str) -> Result<()> {
     );
 
     let mut tracker = WatchTracker::default();
-    loop {
-        context.clock.sleep(WATCH_INTERVAL);
+    let slices = (WATCH_INTERVAL.as_secs() / SLEEP_SLICE.as_secs()).max(1);
+    'watch: loop {
+        for _ in 0..slices {
+            context.clock.sleep(SLEEP_SLICE);
+            let Ok(machine) = load(context, machine_id) else { break 'watch };
+            if read_settings(context, &machine).idle_action == IdleAction::Off {
+                break 'watch;
+            }
+            if running_machine(context, &machine).is_none_or(|(s, _)| s != context.slot.number()) {
+                break 'watch;
+            }
+        }
         let Ok(machine) = load(context, machine_id) else { break };
         let settings = read_settings(context, &machine);
         if settings.idle_action == IdleAction::Off {

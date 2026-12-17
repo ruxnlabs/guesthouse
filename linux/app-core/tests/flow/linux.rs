@@ -258,7 +258,7 @@ fn pause_and_continue(context: &Context, machine: &Machine, slot: Slot) {
     let run_folder = slot.run_folder(&context.paths.runtime);
     collect(launch(context, "pause", &on_amd, &[], None).unwrap());
     let Some(daemon) = real_daemon(context) else {
-        let refused = |found: &Status| !found.busy && found.error.contains("GPU daemon did not answer");
+        let refused = |found: &Status| !found.busy && found.error.contains("older version");
         let found = wait_for(context, &on_amd, refused);
         assert_eq!(found.state, State::Running, "{found:?}");
         assert_eq!(park::read_note(&run_folder), None);
