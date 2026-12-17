@@ -128,3 +128,21 @@ fn a_payload_is_added_only_with_the_files_its_manifest_hashes() {
     let payload = entry.manifest.guest.windows.unwrap();
     assert_eq!(payload.check_files(&entry.folder), Ok(()));
 }
+
+#[test]
+fn installation_checks_the_manifest_before_creating_the_shelf() {
+    let tmp = tempfile::tempdir().unwrap();
+    let yours = tmp.path().join("shelf");
+    let file = tmp.path().join("plugin.toml");
+    fs::File::create(&file).unwrap().set_len(65537).unwrap();
+    assert!(install(tmp.path(), &yours).unwrap_err().0.contains("not a plugin's manifest"));
+    assert!(!yours.exists());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&file).unwrap();
+        fs::write(tmp.path().join("other"), common::read("echo.plugin.toml")).unwrap();
+        std::os::unix::fs::symlink("other", &file).unwrap();
+        assert!(install(tmp.path(), &yours).unwrap_err().0.contains("not a plugin's manifest"));
+        assert!(!yours.exists());
+    }
+}

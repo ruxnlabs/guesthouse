@@ -98,7 +98,7 @@ fn a_yes_is_only_for_the_folder_whose_sentences_were_read() {
     let Err(Problem::Failed(asked)) = said(&context, "plugins enable win watcher").1 else { panic!() };
     let seen = named_sha256(&asked.0).to_owned();
     let copy = context.paths.your_plugins().join("watcher/plugin.toml");
-    let more = WATCHER.replace("[\"events\"]", "[\"events\", \"watch-screen\"]");
+    let more = WATCHER.replace("[\"events\"]", "[\"events\", \"show-screen\"]");
     std::fs::write(&copy, more).unwrap();
     let (_, result) = said(&context, &format!("plugins enable win watcher --yes --sha256 {seen}"));
     let Err(Problem::Failed(again)) = result else { panic!("it took a yes to what it was before") };
@@ -109,7 +109,7 @@ fn a_yes_is_only_for_the_folder_whose_sentences_were_read() {
     assert_ne!(now, seen);
     said(&context, &format!("plugins enable win watcher --yes --sha256 {now}")).1.unwrap();
     let record = MachinePlugins::read(&machine.folder(&context));
-    assert_eq!(record.plugins["watcher"].granted, ["events", "watch-screen"]);
+    assert_eq!(record.plugins["watcher"].granted, ["events", "show-screen"]);
 }
 
 #[test]
@@ -191,4 +191,36 @@ fn the_plugins_words_are_checked() {
     assert!(usage_of("plugins enable win a --sha256 0").contains("--yes with --sha256"));
     assert!(usage_of("plugins list --sha256 0").contains("only for enable"));
     assert!(usage_of("plugins set win a key").contains("plugins needs list"));
+}
+
+#[test]
+fn guest_targets_apply_to_consent_settings_and_startup() {
+    use crate::plugins;
+    let scratch = Scratch::new();
+    let (context, mut machine) = with_plugin(&scratch);
+    let other = make(&context, "other", "Ubuntu", Kind::Linux);
+    scratch.write("download/watcher/plugin.toml", format!("{WATCHER}targets=['windows']\n"));
+    let entry = plugins::install(&context, &scratch.path("download/watcher")).unwrap();
+    let digest = guesthouse_plugins_core::folder_sha256(&entry.folder).unwrap();
+    let (text, result) = said(&context, "plugins list other --json");
+    result.unwrap();
+    let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed["plugins"][0]["machine"]["unfit"], "Requires Windows.");
+    for command in [
+        "plugins enable other watcher".to_owned(),
+        format!("plugins enable other watcher --yes --sha256 {digest}"),
+    ] {
+        let (_, Err(Problem::Failed(reason))) = said(&context, &command) else { panic!("expected refusal") };
+        assert_eq!(reason.0, "Requires Windows.");
+    }
+    assert!(MachinePlugins::read(&other.folder(&context)).plugins.is_empty());
+    assert_eq!(
+        plugins::set_setting(&context, &other, "watcher", "key", "x").unwrap_err().0,
+        "Requires Windows."
+    );
+    plugins::enable(&context, &machine, "watcher", Some(&digest)).unwrap();
+    assert_eq!(plugins::runnable(&context, &machine).len(), 1);
+    machine.kind = Kind::Linux;
+    assert!(plugins::runnable(&context, &machine).is_empty());
+    plugins::disable(&context, &machine, "watcher").unwrap();
 }

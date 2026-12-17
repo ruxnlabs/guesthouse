@@ -64,7 +64,7 @@ fn walk(folder: &Path, inside: &str, depth: usize, found: &mut Vec<File>, bytes:
         if kind.is_dir() {
             walk(&path, &here, depth + 1, found, bytes)?;
         } else if kind.is_file() {
-            *bytes += kind.len();
+            *bytes = bytes.saturating_add(kind.len());
             if found.len() == FOLDER_FILES_MOST || *bytes > FOLDER_BYTES_MOST {
                 return Err(Failure(format!(
                     "The plugin's folder is bigger than a plugin can be: {FOLDER_FILES_MOST} files and {} MiB \
@@ -86,13 +86,17 @@ fn walk(folder: &Path, inside: &str, depth: usize, found: &mut Vec<File>, bytes:
 
 /// The SHA-256 of everything in the folder, in lowercase hex.
 pub fn folder_sha256(folder: &Path) -> Result<String> {
+    hash_files(files(folder)?)
+}
+
+fn hash_files(found: Vec<File>) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0; CHUNK];
-    for file in files(folder)? {
+    for file in found {
         hash.update(file.inside.as_bytes());
         hash.update([0, u8::from(file.runs)]);
         hash.update(file.size.to_le_bytes());
-        let mut opened = fs::File::open(&file.path)?.take(file.size);
+        let mut opened = fs::File::open(&file.path)?.take(file.size + 1);
         let mut read = 0;
         loop {
             let got = match opened.read(&mut buffer) {
@@ -140,4 +144,30 @@ pub fn copy_folder(from: &Path, to: &Path) -> Result<()> {
         fs::copy(&file.path, &target)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_length_after_listing_in_either_direction_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        for new in ["a", "abc"] {
+            fs::write(&path, "ab").unwrap();
+            let listed = files(dir.path()).unwrap();
+            fs::write(&path, new).unwrap();
+            assert!(hash_files(listed).unwrap_err().0.contains("changed"));
+        }
+    }
+
+    #[test]
+    fn a_size_overflow_is_over_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), "ab").unwrap();
+        let mut bytes = u64::MAX - 1;
+        assert!(walk(dir.path(), "", 0, &mut vec![], &mut bytes).is_err());
+        assert_eq!(bytes, u64::MAX);
+    }
 }

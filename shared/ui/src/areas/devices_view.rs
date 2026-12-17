@@ -211,7 +211,14 @@ fn usb_card(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {
 fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
     match each {
         DevicesRow::Switch(vm) => switch_row(cx, vm, explain, |key| act(DevicesAction::Toggle(key))),
-        DevicesRow::Note(vm) => note_row(cx, vm, explain, act),
+        DevicesRow::Note(vm) => {
+            let row = note_row(cx, vm, explain, act);
+            if vm.buttons.iter().any(|b| matches!(b.action, DevicesAction::PluginOn(_)) && !b.enabled) {
+                row.opacity(0.72)
+            } else {
+                row
+            }
+        }
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
         DevicesRow::Choice(vm) => choice_row(cx, vm, explain, |key, n| act(DevicesAction::Choose(key, n))),
         DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => {

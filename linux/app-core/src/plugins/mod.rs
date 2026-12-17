@@ -26,7 +26,6 @@
 //!   the plugin by itself.
 //! - [`pid`] and [`read_state`] to say how each plugin runs.
 //! - [`planned_ports`] for QEMU's words at a start, and [`firewall_rules`] for Windows' firewall.
-//! - [`wants_mirror`] at a start, for the daemon to serve a mirror to a plugin that may watch the screen.
 //! - [`keep_payloads`] once a start's desktop is up, before [`apply`], which installs the plugins'
 //!   Windows payloads and takes out the ones no longer wanted (`payloads`).
 
@@ -46,8 +45,8 @@ pub use events::Look;
 pub use host::Host;
 pub use link::{Connection, Listener};
 pub use machine::{
-    Enabling, OnMachine, Runnable, agreed_as_is, apply, disable, enable, log_file, on_machine, os_word,
-    runnable, set_setting, wants_mirror,
+    Enabling, OnMachine, Runnable, agreed_as_is, apply, compatible, disable, enable, log_file, on_machine,
+    os_word, runnable, set_setting,
 };
 pub use payloads::{
     INSTALLER_SECONDS, PlannedPayload, SCRIPT as PAYLOAD_SCRIPT, keep_payloads, key_file, planned_payloads,

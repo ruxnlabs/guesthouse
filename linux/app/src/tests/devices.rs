@@ -591,3 +591,43 @@ fn zip_install_reviews_first_and_enables_only_the_selected_machine() {
     run_jobs(&mut app);
     assert_eq!(note(&area(&app, 1).plugins.unwrap(), "plugin-watcher").unwrap().buttons[0].label, "Turn On");
 }
+
+#[test]
+fn a_zip_for_another_guest_cannot_replace_the_installed_copy() {
+    use guesthouse_app_core::plugins;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let folder = scratch.path("old");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("plugin.toml"), WATCHER).unwrap();
+    let old = plugins::install(&app.context, &folder).unwrap();
+    let path = scratch.path("upgrade.zip");
+    let mut w = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    w.start_file("plugin.toml", SimpleFileOptions::default()).unwrap();
+    writeln!(w, "{WATCHER}targets=['ubuntu']").unwrap();
+    w.finish().unwrap();
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let open = || guesthouse_plugins_core::archive::open(&path).map(Box::new).map_err(|e| e.0);
+    use crate::actions::devices::plugins::{install_zip, review_zip};
+    review_zip(&mut app, "ubuntu".into(), open());
+    assert!(app.areas.devices.question.is_none());
+    review_zip(&mut app, "w11".into(), open());
+    assert!(app.areas.devices.question.is_none());
+    assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
+    let package = open().unwrap();
+    let digest = package.sha256.clone();
+    let machine = app.current().unwrap().machine.clone();
+    act(&mut app, UiAction::SelectMachine("ubuntu".into()));
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    review_zip(&mut app, "ubuntu".into(), Ok(package));
+    assert!(app.areas.devices.question.take().is_some());
+    // Even an approval delivered against a different guest must leave the shelf alone.
+    install_zip(&mut app, &machine, &digest);
+    run_jobs(&mut app);
+    assert_eq!(std::fs::read_to_string(old.folder.join("plugin.toml")).unwrap(), WATCHER);
+    assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
+}

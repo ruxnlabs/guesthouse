@@ -10,10 +10,11 @@ use crate::manifest::{MANIFEST_FILE, Manifest};
 use crate::shape::{id_problem, shown};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// A manifest bigger than this isn't read to find out it is too big.
-const MANIFEST_BYTES_MOST: u64 = 64 * 1024;
+pub(crate) const MANIFEST_BYTES_MOST: u64 = crate::manifest::FILE_LONGEST as u64;
 const MOST_PLUGINS: usize = 200;
 /// Beside a plugin being added: its copy as it is made, and the copy it replaces as it goes.
 const NEW_PREFIX: &str = ".new-";
@@ -90,16 +91,25 @@ fn read_folder(folder: &Path, source: Source, into: &mut Listing) {
     }
 }
 
-/// The manifest of the plugin in `folder`, which must be named for its id.
-pub fn read_plugin(folder: &Path) -> Result<Manifest> {
+/// A source folder can have any name. Check the file before reading and bound a growing file too.
+pub(crate) fn read_manifest(folder: &Path) -> Result<Manifest> {
     let file = folder.join(MANIFEST_FILE);
     let found = fs::symlink_metadata(&file)
         .map_err(|_| Failure(format!("There is no {MANIFEST_FILE} in the folder.")))?;
     if !found.is_file() || found.len() > MANIFEST_BYTES_MOST {
         return Err(Failure(format!("Its {MANIFEST_FILE} is not a plugin's manifest.")));
     }
-    let text = fs::read_to_string(&file).map_err(|_| Failure(format!("Its {MANIFEST_FILE} is not text.")))?;
-    let manifest = Manifest::parse(&text)?;
+    let mut text = String::new();
+    fs::File::open(file)?
+        .take(MANIFEST_BYTES_MOST + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| Failure(format!("Its {MANIFEST_FILE} is not text.")))?;
+    Manifest::parse(&text)
+}
+
+/// The manifest of the plugin in `folder`, which must be named for its id.
+pub fn read_plugin(folder: &Path) -> Result<Manifest> {
+    let manifest = read_manifest(folder)?;
     let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     if name != manifest.id {
         return Err(Failure(format!(
@@ -119,12 +129,7 @@ pub fn install(from: &Path, yours: &Path) -> Result<Entry> {
     if !fs::symlink_metadata(from).is_ok_and(|found| found.is_dir()) {
         return Err(Failure::new("A plugin is added from its folder, the one with its plugin.toml in it."));
     }
-    let text = fs::read(from.join(MANIFEST_FILE))
-        .ok()
-        .filter(|bytes| bytes.len() as u64 <= MANIFEST_BYTES_MOST)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .ok_or_else(|| Failure(format!("The folder has no {MANIFEST_FILE} that can be read.")))?;
-    let manifest = Manifest::parse(&text)?;
+    let manifest = read_manifest(from)?;
     if let Some(windows) = &manifest.guest.windows {
         windows.check_files(from)?;
     }

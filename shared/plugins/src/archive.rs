@@ -44,11 +44,18 @@ fn safe_name(name: &str, directory: bool) -> Result<&str> {
 /// Read into a private staging folder. Nothing runs or replaces an installed
 /// version until the user agrees. The original download can change or vanish.
 pub fn open(path: &Path) -> Result<Package> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.len() > FOLDER_BYTES_MOST + (8 << 20) {
-        return Err(Failure::new("Choose a regular plugin ZIP file of at most 520 MiB."));
+    // A file picker may hand us a link. Check its target before opening and the actual
+    // handle before parsing. Links inside the package are never accepted.
+    let valid = |meta: fs::Metadata| meta.is_file() && meta.len() <= FOLDER_BYTES_MOST + (8 << 20);
+    let invalid = || Failure::new("Choose a regular plugin ZIP file of at most 520 MiB.");
+    if !valid(fs::metadata(path)?) {
+        return Err(invalid());
     }
-    let mut archive = ZipArchive::new(File::open(path)?).map_err(bad_zip)?;
+    let input = File::open(path)?;
+    if !valid(input.metadata()?) {
+        return Err(invalid());
+    }
+    let mut archive = ZipArchive::new(input).map_err(bad_zip)?;
     if archive.len() > FOLDER_FILES_MOST * 2
         || archive.decompressed_size().is_none_or(|n| n > u128::from(FOLDER_BYTES_MOST))
         || archive.has_overlapping_entries().map_err(bad_zip)?
@@ -90,7 +97,7 @@ pub fn open(path: &Path) -> Result<Package> {
         if dest.file_name().is_some_and(|p| p == MANIFEST_FILE)
             && (name.split('/').count() > 2
                 || manifest.replace(dest.clone()).is_some()
-                || entry.size() > 65536)
+                || entry.size() > crate::shelf::MANIFEST_BYTES_MOST)
         {
             return Err(Failure::new(
                 "Include one plugin.toml at the top of the ZIP or inside a single folder.",
@@ -116,7 +123,7 @@ pub fn open(path: &Path) -> Result<Package> {
     if folder != temp.path() && fs::read_dir(temp.path())?.count() != 1 {
         return Err(Failure::new("Include just one plugin folder per ZIP."));
     }
-    let manifest = Manifest::parse(&fs::read_to_string(file)?)?;
+    let manifest = crate::shelf::read_manifest(&folder)?;
     if let Run::Program(program) = manifest.run() {
         let executable = folder.join(program);
         if !executable.is_file() {

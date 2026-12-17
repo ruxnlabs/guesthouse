@@ -6,6 +6,8 @@ Guesthouse runs plugins on a Linux host for machines it starts itself. Each prog
 
 Put `plugin.toml` and any program it names at the root of a ZIP or together in one enclosing folder. Use Deflate or Store. The limit is 4096 files and 512 MiB of uncompressed content. In a machine’s **Plugins** tab, **Choose ZIP** opens a private snapshot and displays its identity and permissions. **Install and Turn On** installs the reviewed contents and grants consent on that machine. Cancelling discards the snapshot. A changed package requires fresh consent.
 
+You can choose a symbolic link to a regular ZIP. Entries inside the ZIP and files in plugin folders must be ordinary files or directories. The reader rejects links inside packages.
+
 Select a permission to inspect its scope, including any declared guest ports or USB devices. This leaves the review open. One confirmation grants the listed permissions together for the selected machine.
 
 Include a plain text `LICENSE`, `LICENSE.txt` or `COPYING` in the plugin folder. You can also include `NOTICE` or `NOTICE.txt`. **License** opens these files in a separate dialog during review and after installation. Files over 64 KiB each are identified by name for reading in the package. Closing the dialog leaves the decision to install pending.
@@ -59,6 +61,12 @@ is shown to you before you say yes.
 - `version` is the plugin's own, three numbers such as `1.2.0`. `needs_guesthouse` is the oldest
   Guesthouse it works with, when that is newer than the first to speak its API. An older Guesthouse
   lists it, and says why it won't turn it on.
+- `targets = ["windows", "macos"]` limits the plugin to those guests. Use one or more distinct
+  `machine.os` values from `windows`, `ubuntu`, `macos`, `android` and `plain`. Omit the field for any guest.
+  This describes the guest OS independently of the host. The ZIP picker checks the selected machine
+  before review and again before installation. An incompatible plugin stays visible in grey with a
+  reason. You can still turn it off or remove it. Folder and CLI installation add to the shared shelf.
+  Enabling and running the plugin check the guest on each machine.
 - `run` is the program Guesthouse starts on this PC, a path in the folder in forward slashes, at most
   200 characters of letters, digits and `. _ -`. `external` means a program you start yourself, as
   [below](#a-program-you-start-yourself). A plugin with only `guest-install` can omit the host program.
@@ -92,7 +100,6 @@ name.
 | Capability | What you read | What Guesthouse does |
 |---|---|---|
 | `events` | sees when the machine starts, restarts and stops | sends the events it subscribes to |
-| `watch-screen` | sees the guest's screen | hands it a connection to the machine's mirror |
 | `guest-install` | installs components in Windows | verifies, provisions and removes an approved Windows component |
 | `guest-port` | can talk to its own program in the guest | makes its ports at each start and hands them over |
 | `move-vcpus` | moves the machine's virtual CPUs between this PC's cores | changes CPU placement for the current run |
@@ -157,6 +164,9 @@ plugin's socket and waits, and a program you run connects to it and says which p
 slots 1 to 3. The socket is there only while the machine runs, and is made again at each start, so a
 program that outlives a machine connects again when it starts.
 
+Turning off or removing an `external` plugin stops new requests. Its program can keep using a
+serial port descriptor it already received until it closes the connection or the VM stops.
+
 ## The link
 
 Link v1 exchanges one JSON object per message, up to 64 KiB, with `t` naming its type. Both peers send `v = 1` in their hello. The field `fds` counts resources delivered with that answer. The plugin sends no resources. The shared codec accepts complete messages and requires no OS socket type. Its golden fixtures in `shared/plugins/tests/golden` apply to every transport.
@@ -199,7 +209,6 @@ What a plugin sends:
 | `hello` | `v`, `plugin` | first, and once |
 | `status` | `level` (`ok`, `warn` or `error`), `text` | a line for the plugin's row, cut to 200 characters and shown as plain text |
 | `subscribe` | `id`, `kinds` | the events to send from now on, by name. Those that hold now come at once. |
-| `watch-screen` | `id` | the machine's mirror |
 | `guest-port` | `id`, `name` | one of its guest ports |
 | `move-vcpus` | `id`, `to` | `vcache`, `other`, `all` or this PC's CPUs, such as `0-7,16-23` |
 | `usb-list` | `id` | the devices plugged in that its list matches |
@@ -223,10 +232,6 @@ in words.
 
 What each request does:
 
-- `watch-screen` hands the plugin a connection to the machine's `mirror.sock`, which speaks as
-  the Linux frame socket protocol says, starting with the plugin's own hello there. A Windows
-  machine with GPU-PV that runs a plugin granted `watch-screen` serves a mirror from its next start. One plugin holds it at a time, until its link closes; a second is told
-  which plugin has it.
 - `guest-port` hands a serial port over as a connection, `fds` 1, once the process listening on its
   socket is the machine's own QEMU. A TCP port's answer has `port`, the loopback port QEMU forwards to
   it.
@@ -237,7 +242,7 @@ What each request does:
   isn't, is done. What a plugin attached stays attached when the plugin ends, until the machine stops.
 
 Guesthouse does one request at a time, on one thread for all of a machine's plugins.
-`guest-port`, `watch-screen`, `move-vcpus`, `show-screen` and the `usb-` requests count towards at most 30 a minute
+`guest-port`, `move-vcpus`, `show-screen` and the `usb-` requests count towards at most 30 a minute
 for each plugin; past that they are refused until a minute has gone. A plugin that stops reading, so
 that its socket fills, loses its link, as does one that sends a packet longer than 64 KiB.
 
@@ -271,7 +276,7 @@ Select **Windows installation** in the permission details to see the declared fi
 service accounts, firewall rules and installer commands before deciding. There is one
 approval for the package. Opening this list makes no changes inside Windows.
 
-This optional capability requires a Windows guest. Add `guest-install` to the
+This optional capability requires a Windows guest. A package with a Windows payload may omit `targets` or set `targets = ["windows"]`. Add `guest-install` to the
 manifest and declare the files below. Review the service account, executable names
 and arguments before approving a package. Installers run as SYSTEM. The host
 program only receives the optional `key` field of its v1 hello when it has an
