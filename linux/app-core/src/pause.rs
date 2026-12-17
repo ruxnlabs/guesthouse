@@ -6,6 +6,8 @@
 //! wall clock is behind by the length of the hold. The task's side is in `actions::pause`; here is
 //! what every program asks of it.
 //!
+//! - What QEMU, the note and the daemon say are brought back in line by the app's look
+//!   ([`reconcile`]).
 //! - A machine is paused on purpose when its slot's notes hold [`NOTE_FILE`] naming it. The note is
 //!   written before `stop` and taken away when QEMU refuses, so a QEMU held without one was left
 //!   paused by something else, and the app resumes it as it always has ([`left_paused`]).
@@ -127,6 +129,9 @@ pub fn refusal(context: &Context, machine: &Machine) -> Option<String> {
         Err(()) => Some("Pause has not been tested on this machine's card yet.".to_owned()),
     }
 }
+
+mod reconcile;
+pub use reconcile::{Reconciled, reconcile};
 
 #[cfg(test)]
 mod tests;
