@@ -110,6 +110,9 @@ pub struct Context {
     pub recorded_intel_card: Option<PathBuf>,
     /// How this process reaches app windows helpers, which a test points at a pretend one.
     pub app_windows: crate::app_windows::LinkSettings,
+    /// Whether Pause and Continue are offered. Off, unless the process was started with the
+    /// variable [`crate::pause::VARIABLE`] set to 1: see [`crate::pause`]. A test turns it on.
+    pub pause: bool,
 }
 
 impl Context {
@@ -153,6 +156,7 @@ impl Context {
             install_room: None,
             recorded_intel_card: None,
             app_windows: crate::app_windows::LinkSettings::default(),
+            pause: false,
         }
     }
 
@@ -160,7 +164,8 @@ impl Context {
     pub fn from_process() -> crate::Result<Self> {
         let slot = Slot::from_environment().map_err(|error| crate::Failure::new(error.to_string()))?;
         let recorded_intel_card = guesthouse_backend_intel::recording::recorded_card_file();
-        Ok(Self { recorded_intel_card, ..Self::new(Paths::from_process(), slot) })
+        let pause = crate::pause::turned_on(std::env::var_os(crate::pause::VARIABLE).as_deref());
+        Ok(Self { recorded_intel_card, pause, ..Self::new(Paths::from_process(), slot) })
     }
 
     /// Makes what this process writes from here on readable by this user only, and the folders that
