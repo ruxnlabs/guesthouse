@@ -92,7 +92,6 @@ name.
 | Capability | What you read | What Guesthouse does |
 |---|---|---|
 | `events` | sees when the machine starts, restarts and stops | sends the events it subscribes to |
-| `watch-screen` | sees the guest's screen | hands it a connection to the machine's mirror |
 | `guest-port` | can talk to its own program in the guest | makes its ports at each start and hands them over |
 | `move-vcpus` | moves the machine's virtual CPUs between this PC's cores | changes CPU placement for the current run |
 | `usb-devices` | gives the machine USB devices from its list, and takes them back | lists, attaches and detaches the devices its list matches |
@@ -198,7 +197,6 @@ What a plugin sends:
 | `hello` | `v`, `plugin` | first, and once |
 | `status` | `level` (`ok`, `warn` or `error`), `text` | a line for the plugin's row, cut to 200 characters and shown as plain text |
 | `subscribe` | `id`, `kinds` | the events to send from now on, by name. Those that hold now come at once. |
-| `watch-screen` | `id` | the machine's mirror |
 | `guest-port` | `id`, `name` | one of its guest ports |
 | `move-vcpus` | `id`, `to` | `vcache`, `other`, `all` or this PC's CPUs, such as `0-7,16-23` |
 | `usb-list` | `id` | the devices plugged in that its list matches |
@@ -222,10 +220,6 @@ in words.
 
 What each request does:
 
-- `watch-screen` hands the plugin a connection to the machine's `mirror.sock`, which speaks as
-  the Linux frame socket protocol says, starting with the plugin's own hello there. A Windows
-  machine with GPU-PV that runs a plugin granted `watch-screen` serves a mirror from its next start. One plugin holds it at a time, until its link closes; a second is told
-  which plugin has it.
 - `guest-port` hands a serial port over as a connection, `fds` 1, once the process listening on its
   socket is the machine's own QEMU. A TCP port's answer has `port`, the loopback port QEMU forwards to
   it.
@@ -236,7 +230,7 @@ What each request does:
   isn't, is done. What a plugin attached stays attached when the plugin ends, until the machine stops.
 
 Guesthouse does one request at a time, on one thread for all of a machine's plugins.
-`guest-port`, `watch-screen`, `move-vcpus`, `show-screen` and the `usb-` requests count towards at most 30 a minute
+`guest-port`, `move-vcpus`, `show-screen` and the `usb-` requests count towards at most 30 a minute
 for each plugin; past that they are refused until a minute has gone. A plugin that stops reading, so
 that its socket fills, loses its link, as does one that sends a packet longer than 64 KiB.
 
