@@ -14,6 +14,8 @@ pub enum Capability {
     WatchScreen,
     /// The serial and TCP ports the manifest declares, between the plugin and its program in the guest.
     GuestPort,
+    /// The manifest's Windows payload, installed, kept current and removed by Guesthouse.
+    GuestInstall,
     /// The machine's virtual CPUs moved between this PC's cores.
     MoveVcpus,
     /// The USB devices the manifest lists, given to the machine and taken back.
@@ -23,10 +25,11 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Events,
         Self::WatchScreen,
         Self::GuestPort,
+        Self::GuestInstall,
         Self::MoveVcpus,
         Self::UsbDevices,
         Self::ShowScreen,
@@ -38,6 +41,7 @@ impl Capability {
             Self::Events => "events",
             Self::WatchScreen => "watch-screen",
             Self::GuestPort => "guest-port",
+            Self::GuestInstall => "guest-install",
             Self::MoveVcpus => "move-vcpus",
             Self::UsbDevices => "usb-devices",
             Self::ShowScreen => "show-screen",
@@ -49,15 +53,22 @@ impl Capability {
     }
 
     /// What the user lets the plugin do, as the end of a sentence that starts with the plugin's name.
-    /// The manifest's own lists (its ports and devices) are said apart, in `consent`.
+    /// The manifest's own lists (its ports, devices and payload) are said apart, in `consent`.
     pub fn what_it_may_do(self) -> &'static str {
         match self {
             Self::Events => "sees when the machine starts, restarts and stops",
             Self::WatchScreen => "sees the guest's screen",
             Self::GuestPort => "can talk to its own program in the guest",
+            Self::GuestInstall => "installs its own program in Windows",
             Self::MoveVcpus => "moves the machine's virtual CPUs between this PC's cores",
             Self::UsbDevices => "gives the machine USB devices from its list, and takes them back",
             Self::ShowScreen => "opens the machine's screen, and can make it fill a monitor",
         }
+    }
+
+    /// Whether only the plugin's program on this PC can use it. A plugin with no program has only
+    /// what Guesthouse does for it by itself, which is its payload in the guest.
+    pub fn needs_a_program(self) -> bool {
+        self != Self::GuestInstall
     }
 }

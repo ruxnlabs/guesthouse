@@ -201,6 +201,7 @@ fn plugin_licenses_are_bounded_plain_text_and_ignore_links() {
 pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
     manifest.capabilities().into_iter().map(|capability| {
         let (title, note) = match capability {
+            Capability::GuestInstall => ("Windows installation", "Review the programs and accounts before approving. Installers can make system-wide changes inside Windows."),
             Capability::Events => ("Machine events", "The plugin receives notifications for this machine, including restarts."),
             Capability::WatchScreen => ("Screen capture", "Anything visible on the guest display, including private content, can appear in the frames the plugin receives."),
             Capability::GuestPort => ("Guest ports", "Guesthouse connects the plugin to its guest program through the ports listed above."),
@@ -208,13 +209,32 @@ pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
             Capability::UsbDevices => ("USB devices", "While the guest has a device, apps on this PC may lose access to it."),
             Capability::ShowScreen => ("Screen window", "The screen window may cover other windows on the selected monitor."),
         };
-        let scope = guesthouse_plugins_core::permission_sentences(manifest, capability).join("\n");
+        let mut scope = guesthouse_plugins_core::permission_sentences(manifest, capability).join("\n");
+        if capability == Capability::GuestInstall && let Some(windows) = &manifest.guest.windows {
+            scope.push_str(&format!("\n\nWindows files · version {}", windows.version));
+            for file in windows.sha256.keys() {
+                scope.push_str(&format!("\n{file}"));
+            }
+        }
         PluginDetailsVm {
             title,
             name: format!("{} {} · {}", manifest.name, manifest.version, capability.word()),
             text: format!("{scope}\n\n{note}").into(),
         }
     }).collect()
+}
+
+#[test]
+fn windows_permission_details_include_the_accounts_commands_and_files() {
+    let manifest =
+        Manifest::parse(include_str!("../../../../../shared/plugins/tests/golden/payload-only.plugin.toml"))
+            .unwrap();
+    let details = permissions(&manifest);
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].title, "Windows installation");
+    let text = &details[0].text;
+    assert!(text.contains("LOCAL SERVICE") && text.contains("setup.exe /quiet once, as SYSTEM"));
+    assert!(text.contains("Windows files · version 1.0.0\nfonts-service.exe\nsetup.exe"));
 }
 
 pub fn show_permission(app: &mut App, machine: &Machine, index: usize) {
@@ -301,8 +321,11 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         0,
         format!("Plugin ID: {}. Installing replaces any user copy with this ID on this PC.", manifest.id),
     );
-    if !manifest.guest_ports.is_empty() || manifest.capabilities.iter().any(|c| c == "watch-screen") {
-        lines.push("Guest ports and the screen mirror take effect at the next machine start.".to_owned());
+    if manifest.guest.windows.is_some() {
+        lines.push("Guesthouse will install the Windows component automatically at the next machine start. Check Windows for any additional prompts.".to_owned());
+    }
+    if !manifest.guest_ports.is_empty() {
+        lines.push("Guest ports take effect at the next machine start.".to_owned());
     }
     let question = Asked::InstallZip {
         license: license_text(package.folder()),
@@ -331,7 +354,11 @@ pub fn install_zip(app: &mut App, machine: &Machine, agreed: &str) {
         match enable(context, &machine, id, Some(&package.sha256)).map_err(|e| e.0)? {
             Enabling::Done => {
                 let name = &entry.manifest.name;
-                Ok(format!("{name} is on for {}.", machine.name))
+                if entry.manifest.guest.windows.is_some() {
+                    Ok(format!("{name} is on. Windows installation is pending the next machine start."))
+                } else {
+                    Ok(format!("{name} is on for {}.", machine.name))
+                }
             }
             Enabling::Asks { .. } => {
                 Err("The installed plugin changed. Review it before turning it on.".to_owned())
