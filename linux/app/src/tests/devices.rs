@@ -384,7 +384,7 @@ fn plugins_card(app: &App) -> CardVm<DevicesRow> {
 
 fn question(card: &CardVm<DevicesRow>) -> Option<guesthouse_ui::areas::devices::QuestionVm> {
     card.rows.iter().find_map(|row| match row {
-        DevicesRow::Question(vm) => Some(vm.clone()),
+        DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => Some(vm.clone()),
         _ => None,
     })
 }
@@ -508,6 +508,20 @@ fn a_plugin_that_is_on_has_a_row_for_each_setting_which_sets_it() {
     assert_eq!(field(&app).as_deref(), Some("12"));
 }
 
+fn read_license(app: &mut App, action: DevicesAction) {
+    use guesthouse_ui::areas::dialogs::DialogsSheet;
+
+    let card = plugins_card(app);
+    let view = act(app, devices(action));
+    let Some(DialogsSheet::PluginLicense(terms)) = view.areas.dialogs.open else {
+        panic!("expected a separate license dialog");
+    };
+    assert_eq!(terms.name, "Watcher 1.0.0");
+    assert_eq!(&*terms.text, "LICENSE\nTerms for Watcher\n\nNOTICE\nAcknowledgements");
+    assert!(act(app, UiAction::CloseModal).areas.dialogs.open.is_none());
+    assert_eq!(plugins_card(app), card, "closing the license leaves the same controls and consent");
+}
+
 #[test]
 fn zip_install_reviews_first_and_enables_only_the_selected_machine() {
     use std::io::Write;
@@ -522,6 +536,10 @@ fn zip_install_reviews_first_and_enables_only_the_selected_machine() {
         let mut w = ZipWriter::new(std::fs::File::create(&file).unwrap());
         w.start_file("plugin.toml", SimpleFileOptions::default()).unwrap();
         w.write_all(WATCHER.as_bytes()).unwrap();
+        w.start_file("LICENSE", SimpleFileOptions::default()).unwrap();
+        w.write_all(b"Terms for Watcher").unwrap();
+        w.start_file("NOTICE", SimpleFileOptions::default()).unwrap();
+        w.write_all(b"Acknowledgements").unwrap();
         w.finish().unwrap();
         act(&mut app, devices(DevicesAction::AddPluginZip));
         let request = crate::view_model::build(&app).path_request.unwrap();
@@ -532,12 +550,25 @@ fn zip_install_reviews_first_and_enables_only_the_selected_machine() {
         assert!(ask.title.contains("Watcher") && ask.body.contains("runs as you"));
         assert!(guesthouse_app_core::plugins::listing(&app.context).find("watcher").is_none());
         std::fs::remove_file(file).unwrap();
+        assert!(matches!(
+            plugins_card(&app).rows.first(),
+            Some(DevicesRow::PluginReview { has_license: true, .. })
+        ));
+        assert!(ask.block.is_none());
+        if !yes {
+            read_license(&mut app, DevicesAction::PluginZipLicense);
+        }
+        // Installing directly requires no visit to the license or scroll to its end.
         act(&mut app, devices(DevicesAction::Answer(yes)));
         run_jobs(&mut app);
         run_jobs(&mut app);
         assert_eq!(guesthouse_app_core::plugins::listing(&app.context).find("watcher").is_some(), yes);
     }
-    assert_eq!(note(&plugins_card(&app), "plugin-watcher").unwrap().buttons[0].label, "Turn Off");
+    let row = note(&plugins_card(&app), "plugin-watcher").unwrap();
+    assert_eq!(row.buttons[0].label, "Turn Off");
+    assert!(row.block.is_none());
+    let license = row.buttons.iter().find(|b| b.label == "License").unwrap();
+    read_license(&mut app, license.action.clone());
     act(&mut app, UiAction::SelectMachine("ubuntu".into()));
     act(&mut app, UiAction::SelectTab(TabId::Plugins));
     crate::actions::devices::plugins::read(&mut app);

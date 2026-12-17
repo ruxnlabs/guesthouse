@@ -31,6 +31,7 @@ const READ_AGAIN_TICKS: u32 = 3;
 pub struct PluginFact {
     pub on: OnMachine,
     pub run: Option<PluginRun>,
+    pub license: Option<std::sync::Arc<str>>,
 }
 
 /// What was read, for one machine.
@@ -86,7 +87,8 @@ pub fn read_facts(context: &guesthouse_app_core::context::Context, machine: &Mac
         .into_iter()
         .map(|on| {
             let run = state.plugins.get(&on.entry.manifest.id).cloned();
-            PluginFact { on, run }
+            let license = license_text(&on.entry.folder);
+            PluginFact { on, run, license }
         })
         .collect();
     PluginFacts { machine: machine.id.clone(), plugins, problems: listing.problems }
@@ -143,6 +145,79 @@ fn fact<'a>(app: &'a App, machine: &Machine, id: &str) -> Option<&'a PluginFact>
     facts.plugins.iter().find(|fact| fact.on.entry.manifest.id == id)
 }
 
+/// Read only bounded, regular files at the package root. Never follow a link or interpret markup.
+fn license_text(folder: &std::path::Path) -> Option<std::sync::Arc<str>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
+    const LIMIT: u64 = 64 * 1024;
+    let mut notices = Vec::new();
+    let mut licensed = false;
+    for name in ["LICENSE", "LICENSE.txt", "COPYING", "NOTICE", "NOTICE.txt"] {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let Ok(fd) = open(folder.join(name), flags, Mode::empty()) else { continue };
+        let file = std::fs::File::from(fd);
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let text = match file.take(LIMIT + 1).read_to_end(&mut bytes) {
+            Ok(n) if n > 0 && n as u64 <= LIMIT => {
+                let lines = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                guesthouse_basics::text::shown(&lines, true)
+            }
+            _ => format!("Open {name} in the package to read the original text."),
+        };
+        licensed |= !name.starts_with("NOTICE");
+        notices.push(format!("{name}\n{text}"));
+    }
+    if notices.is_empty() {
+        return None;
+    }
+    if !licensed {
+        notices.insert(0, "No plugin license file included.".to_owned());
+    }
+    Some(notices.join("\n\n").into())
+}
+
+#[test]
+fn plugin_licenses_are_bounded_plain_text_and_ignore_links() {
+    let scratch = guesthouse_app_core::testing::Scratch::new();
+    let other = scratch.write("other", "Do not display");
+    std::os::unix::fs::symlink(other, scratch.path("LICENSE")).unwrap();
+    assert!(license_text(scratch.root()).is_none());
+    scratch.write("NOTICE.txt", "First\r\nSecond");
+    let notice = license_text(scratch.root()).unwrap();
+    assert_eq!(&*notice, "No plugin license file included.\n\nNOTICE.txt\nFirst\nSecond");
+    scratch.write("COPYING", vec![b'x'; 65537]);
+    let text = license_text(scratch.root()).unwrap();
+    assert!(text.contains("Open COPYING") && text.contains("First\nSecond"));
+    assert!(!text.contains("xxx"));
+}
+
+/// Show the terms from the same snapshot as the row. Leave any pending consent untouched.
+pub fn show_license(app: &mut App, machine: &Machine, plugin: Option<&str>) {
+    use crate::actions::dialogs::{Open, show};
+    use guesthouse_ui::areas::dialogs::PluginLicenseVm;
+
+    let (name, text) = if let Some(id) = plugin {
+        let Some(fact) = fact(app, machine, id) else { return };
+        let manifest = &fact.on.entry.manifest;
+        (format!("{} {}", manifest.name, manifest.version), &fact.license)
+    } else {
+        let Some((id, Asked::InstallZip { name, license, .. })) = &app.areas.devices.question else {
+            return;
+        };
+        if id != &machine.id {
+            return;
+        }
+        (name.clone(), license)
+    };
+    if let Some(text) = text {
+        show(app, Open::PluginLicense(PluginLicenseVm { name, text: text.clone() }));
+    }
+}
+
 pub fn choose_zip(app: &mut App, machine: &Machine) {
     let kind = PathKind::Open { folders: false, multiple: false, accept: Some("Review".to_owned()) };
     app.choose_paths_as(
@@ -192,6 +267,7 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         lines.push("Guest ports and the screen mirror take effect at the next machine start.".to_owned());
     }
     let question = Asked::InstallZip {
+        license: license_text(package.folder()),
         name: format!("{} {}", manifest.name, manifest.version),
         sentences: lines,
         sha256: package.sha256.clone(),

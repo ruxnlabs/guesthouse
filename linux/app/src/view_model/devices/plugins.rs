@@ -43,6 +43,9 @@ fn row(fact: &PluginFact, free: bool) -> NoteVm<DevicesAction> {
     if manifest.run() != Run::Nothing {
         buttons.push(button("Log", DevicesAction::PluginLog(id.clone()), true, false));
     }
+    if fact.license.is_some() {
+        buttons.push(button("License", DevicesAction::PluginLicense(id.clone()), true, false));
+    }
     if fact.on.entry.source == Source::Yours {
         buttons.push(button("Remove", DevicesAction::RemovePlugin(id.clone()), free, true));
     }
@@ -160,7 +163,7 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
     };
     let free = !state.changing && asked.is_none();
     let mut rows: Vec<DevicesRow> = Vec::new();
-    rows.push(DevicesRow::Note(NoteVm {
+    let add = DevicesRow::Note(NoteVm {
         id: "plugin-add".to_owned(),
         title: "Add a Plugin".to_owned(),
         subtitle: ADD_NOTE.to_owned(),
@@ -170,8 +173,16 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
             button("Choose ZIP", DevicesAction::AddPluginZip, free, false),
             button("Choose Folder", DevicesAction::AddPlugin, free, false),
         ],
-    }));
-    rows.extend(asked.and_then(|asked| question(machine, asked)).map(DevicesRow::Question));
+    });
+    match (asked, asked.and_then(|asked| question(machine, asked))) {
+        (Some(Asked::InstallZip { license, .. }), Some(question)) => {
+            rows.push(DevicesRow::PluginReview { question, has_license: license.is_some() });
+        }
+        (_, question) => {
+            rows.push(add);
+            rows.extend(question.map(DevicesRow::Question));
+        }
+    }
     let mut n: u16 = 0;
     // In the order of `setting_rows`, which finds a row again by its index.
     for fact in &facts.plugins {
@@ -213,7 +224,7 @@ mod tests {
             folder_sha256: Some("0".repeat(64)),
             settings: Default::default(),
         };
-        let row = row(&PluginFact { on, run: None }, true);
+        let row = row(&PluginFact { on, run: None, license: None }, true);
         row.buttons
             .into_iter()
             .filter(|button| button.label.starts_with("Turn"))

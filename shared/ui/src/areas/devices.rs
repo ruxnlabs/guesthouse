@@ -65,6 +65,11 @@ pub enum DevicesRow {
     Note(NoteVm<DevicesAction>),
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
+    /// The ZIP review takes the place of the chooser until the user accepts or cancels.
+    PluginReview {
+        question: QuestionVm,
+        has_license: bool,
+    },
     /// A text field with a button that takes what is typed, such as the machine's name.
     Field(FieldVm),
 }
@@ -258,6 +263,9 @@ pub enum DevicesAction {
     PluginOff(String),
     /// Open the log of the plugin with this id's program on this machine.
     PluginLog(String),
+    /// Review the terms without changing the pending installation or the plugin.
+    PluginLicense(String),
+    PluginZipLicense,
     /// Take one of the user's plugins off every machine and delete it; asks first.
     RemovePlugin(String),
     /// Take what is typed in this field, from its button or Enter.

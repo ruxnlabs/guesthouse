@@ -6,6 +6,8 @@ Guesthouse runs plugins on a Linux host for machines it starts itself. Each prog
 
 Put `plugin.toml` and any program it names at the root of a ZIP or together in one enclosing folder. Use Deflate or Store. The limit is 4096 files and 512 MiB of uncompressed content. In a machine’s **Plugins** tab, **Choose ZIP** opens a private snapshot and displays its identity and permissions. **Install and Turn On** installs the reviewed contents and grants consent on that machine. Cancelling discards the snapshot. A changed package requires fresh consent.
 
+Include a plain text `LICENSE`, `LICENSE.txt` or `COPYING` in the plugin folder. You can also include `NOTICE` or `NOTICE.txt`. **License** opens these files in a separate dialog during review and after installation. Files over 64 KiB each are identified by name for reading in the package. Closing the dialog leaves the decision to install pending.
+
 The [Linux CLI](headless.md#plugins) accepts a ZIP or a folder with `guesthouse-vm plugins install ZIP_OR_FOLDER`. Run `guesthouse-vm plugins enable MACHINE ID` to review its permissions. Repeat with `--yes --sha256 SHA256` using the digest it printed. Use `plugins list MACHINE`, `plugins disable MACHINE ID`, `plugins logs MACHINE ID` or `plugins remove ID` to inspect and manage it.
 
 ## The manifest

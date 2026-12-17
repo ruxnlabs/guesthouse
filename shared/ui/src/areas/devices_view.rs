@@ -214,8 +214,25 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
         DevicesRow::Note(vm) => note_row(cx, vm, explain, act),
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
         DevicesRow::Choice(vm) => choice_row(cx, vm, explain, |key, n| act(DevicesAction::Choose(key, n))),
-        DevicesRow::Question(vm) => {
-            question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)))
+        DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => {
+            let extra = match each {
+                DevicesRow::PluginReview { has_license: true, .. } => Some(
+                    clickable_btn(
+                        "plugin-zip-license",
+                        "License",
+                        BtnKind::Secondary,
+                        true,
+                        cx.p,
+                        cx.on(act(DevicesAction::PluginZipLicense)),
+                    )
+                    .into_any_element(),
+                ),
+                DevicesRow::PluginReview { has_license: false, .. } => {
+                    Some(card_line(cx, "No license included.", false).into_any_element())
+                }
+                _ => None,
+            };
+            question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)), extra)
         }
         DevicesRow::Field(vm) => field_row(vm, cx, explain),
     }

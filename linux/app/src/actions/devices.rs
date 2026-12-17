@@ -66,6 +66,7 @@ pub enum Asked {
     /// Turn on a plugin the machine hasn't agreed to as it is: what it may do, in sentences, and the
     /// SHA-256 of the folder they were made from, which the yes is for.
     InstallZip {
+        license: Option<std::sync::Arc<str>>,
         name: String,
         sentences: Vec<String>,
         sha256: String,
@@ -242,6 +243,8 @@ pub fn act(app: &mut App, action: DevicesAction) {
         DevicesAction::AddPlugin => plugins::choose_folder(app),
         DevicesAction::PluginOn(plugin) => plugins::turn_on(app, &machine, &plugin),
         DevicesAction::PluginOff(plugin) => plugins::switch(app, &machine, &plugin, false, None),
+        DevicesAction::PluginLicense(plugin) => plugins::show_license(app, &machine, Some(&plugin)),
+        DevicesAction::PluginZipLicense => plugins::show_license(app, &machine, None),
         DevicesAction::PluginLog(plugin) => plugins::open_log(app, &machine, &plugin),
         DevicesAction::RemovePlugin(plugin) => plugins::ask_remove(app, &machine, &plugin),
         _ => {}
