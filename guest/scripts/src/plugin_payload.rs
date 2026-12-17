@@ -24,6 +24,11 @@ $global:run = @{}
 $global:codes = @{}
 $global:processes = @()
 $global:ended = [System.Collections.ArrayList]::new()
+function Get-NetFirewallRule { [CmdletBinding()] param($DisplayName)
+    foreach ($rule in $global:rules) { [pscustomobject]@{ DisplayName = $rule } } }
+function Remove-NetFirewallRule { [CmdletBinding()] param($InputObject)
+    if ($global:deny) { throw 'access denied' }
+    Note "removed rule $($InputObject.DisplayName)" }
 function Get-Acl { [CmdletBinding()] param($LiteralPath)
     $root = Split-Path -Leaf (Split-Path -Parent $LiteralPath)
     $owner = 'BA'
@@ -65,7 +70,12 @@ function Start-Process { [CmdletBinding()] param($FilePath, $ArgumentList, [swit
     Note "install with $leaf $ArgumentList"
     $code = if ($global:codes.ContainsKey($leaf)) { $global:codes[$leaf] } else { 0 }
     $done = [pscustomobject]@{ Handle = 1; ExitCode = $code }
-    $done | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Milliseconds) $true }
+    $done | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Milliseconds)
+        if (-not $global:hang) { return $true }
+        if ($null -eq $Milliseconds) { Note 'wait after kill'; return }
+        $false }
+    $done | Add-Member -MemberType ScriptMethod -Name Kill -Value { Note 'kill installer' }
+    $done | Add-Member -MemberType ScriptMethod -Name Dispose -Value { if ($global:hang) { Note 'dispose installer' } }
     $done }
 "##;
 
@@ -175,8 +185,8 @@ fn a_payload_is_installed_once_and_then_kept_with_each_starts_key() {
     assert_eq!(
         did(&applied),
         [
-            "icacls echo /setowner *S-1-5-18 /T /C".to_owned(),
-            "icacls echo /reset /T /C".to_owned(),
+            "icacls echo /setowner *S-1-5-18 /T /C /L".to_owned(),
+            "icacls echo /reset /T /C /L".to_owned(),
             "install with setup.exe /S \"/D=a b\"".to_owned(),
             format!(
                 "new service GuesthousePlugin_echo Automatic \"{}\" as Echo (Guesthouse plugin)",
@@ -252,10 +262,10 @@ fn a_restart_or_a_service_that_wont_start_is_said_and_a_local_service_gets_its_r
     assert_eq!(
         rules,
         [
-            "icacls echo /setowner *S-1-5-18 /T /C",
-            "icacls echo /reset /T /C",
-            "icacls echo /grant:r *S-1-5-19:(OI)(CI)RX",
-            "icacls state /grant:r *S-1-5-19:(OI)(CI)M",
+            "icacls echo /setowner *S-1-5-18 /T /C /L",
+            "icacls echo /reset /T /C /L",
+            "icacls echo /grant:r *S-1-5-19:(OI)(CI)RX /L",
+            "icacls state /grant:r *S-1-5-19:(OI)(CI)M /L",
         ],
         "what an earlier version was given goes first: {applied}"
     );
@@ -269,7 +279,7 @@ fn a_restart_or_a_service_that_wont_start_is_said_and_a_local_service_gets_its_r
     let rules: Vec<&str> = did(&system).into_iter().filter(|line| line.starts_with("icacls")).collect();
     assert_eq!(
         rules,
-        ["icacls echo /setowner *S-1-5-18 /T /C", "icacls echo /reset /T /C"],
+        ["icacls echo /setowner *S-1-5-18 /T /C /L", "icacls echo /reset /T /C /L"],
         "a version that runs as SYSTEM leaves LOCAL SERVICE nothing: {system}"
     );
 }
@@ -366,4 +376,72 @@ fn a_folder_taken_in_the_moment_it_is_made_stops_every_payload() {
         "{filled}"
     );
     assert!(!guest.data("echo").exists(), "{filled}");
+}
+
+#[test]
+fn a_timed_out_installer_is_stopped_waited_for_and_disposed() {
+    let Some(_) = shell() else { return };
+    let guest = Guest::new();
+    guest.send_echo("setup");
+    let answer = guest.run("$global:hang = $true", &asked("apply", &[echo("one", "system", "")], &["echo"]));
+    assert!(said(&answer).iter().any(|line| line.contains("did not end within 300 seconds")), "{answer}");
+    assert!(did(&answer).ends_with(&["kill installer", "wait after kill", "dispose installer"]), "{answer}");
+    assert!(!guest.data("echo/installed.txt").exists());
+}
+
+#[test]
+fn removing_the_last_plugin_checks_both_roots_before_touching_either() {
+    let Some(_) = shell() else { return };
+    for root in ["pf", "pd"] {
+        let guest = Guest::new();
+        guest.put(guest.data("echo/installed.txt"), "kept");
+        let file = guest.scratch.path("pf/Guesthouse Plugins/echo/service.exe");
+        guest.put(file.clone(), "kept");
+        let answer = guest
+            .run(&format!("$global:owners['{root}'] = @('S-1-5-21-1-2-3-1001')"), &asked("apply", &[], &[]));
+        assert_eq!(
+            said(&answer),
+            ["FAILED plugin payloads: untrusted plugin root during removal"],
+            "{answer}"
+        );
+        assert!(did(&answer).is_empty());
+        assert!(file.exists() && guest.data("echo/installed.txt").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_preserved_state_stops_acl_changes() {
+    let Some(_) = shell() else { return };
+    let guest = Guest::new();
+    guest.send_echo("setup");
+    let state = guest.data("echo/state/nested");
+    fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(guest.scratch.path("pd"), state.join("loop")).unwrap();
+    let answer = guest.run("", &asked("apply", &[echo("two", "local-service", "")], &["echo"]));
+    assert!(said(&answer).iter().any(|s| s.contains("unexpected reparse point")), "{answer}");
+    assert!(!did(&answer).iter().any(|s| s.starts_with("icacls")), "{answer}");
+}
+
+#[test]
+fn live_removal_retires_only_obsolete_plugin_rules_and_reports_failures() {
+    let Some(_) = shell() else { return };
+    let guest = Guest::new();
+    let rules =
+        "$global:rules = @('guesthouse-plugin.echo.port','guesthouse-plugin.echo-old.port','other.rule')";
+    let request = asked("apply", &[echo("one", "system", "")], &[]);
+    let answer = guest.run(rules, &request);
+    assert_eq!(did(&answer), ["removed rule guesthouse-plugin.echo-old.port"], "{answer}");
+    let empty = asked("apply", &[], &[]);
+    let answer = guest.run(rules, &empty);
+    assert_eq!(
+        did(&answer),
+        ["removed rule guesthouse-plugin.echo.port", "removed rule guesthouse-plugin.echo-old.port"],
+        "{answer}"
+    );
+    let answer = guest.run(&format!("{rules}\n$global:deny = $true"), &empty);
+    assert!(
+        said(&answer).iter().any(|s| s.starts_with("FAILED plugin payloads: firewall cleanup failed")),
+        "{answer}"
+    );
 }

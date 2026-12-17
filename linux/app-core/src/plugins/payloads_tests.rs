@@ -238,6 +238,11 @@ fn a_windows_package_cannot_be_enabled_on_a_different_guest() {
     let context = scratch_context(&scratch);
     let mut machine = machine(&scratch, &context, true);
     machine.kind = crate::machine::Kind::Plain;
+    assert!(planned_payloads(&context, &machine).is_empty());
+    assert!(
+        keep_payloads(&context, &machine, &context.notes_folder(None), &|_, _| panic!("wrong guest"))
+            .is_empty()
+    );
     let result = crate::plugins::enable(&context, &machine, "echo", None);
     assert_eq!(result.unwrap_err().0, "This plugin requires a Windows machine.");
     assert!(crate::plugins::agreed_as_is(&context, &machine).is_empty());

@@ -299,3 +299,14 @@ fn targets_are_optional_distinct_guest_systems() {
         assert!(Manifest::parse(&format!("{HEAD}{bad}")).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn a_windows_payload_cannot_claim_other_guests() {
+    let payload = common::read("payload-only.plugin.toml");
+    for targets in ["", "targets=['windows']"] {
+        Manifest::parse(&format!("{targets}\n{payload}")).unwrap();
+    }
+    for targets in ["targets=['ubuntu']", "targets=['windows','macos']"] {
+        assert_eq!(said(&format!("{targets}\n{payload}")), "A Windows payload can only target windows.");
+    }
+}

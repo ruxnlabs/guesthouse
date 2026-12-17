@@ -332,7 +332,7 @@ so Guesthouse's updates in the guest leave a plugin's alone.
 
 Turning a plugin off for a machine, or removing it, takes its payload out of the guest at once while
 the machine runs, and at its next start otherwise: the service, the Run value and both folders. Its
-firewall rules go at the next start. What an installer put in Windows stays, for its own uninstaller.
+managed firewall rules are removed with it. Guesthouse retries failed cleanup at the next start. What an installer put in Windows stays, for its own uninstaller.
 A plugin that waits for you to say yes again keeps the payload Windows has until you do.
 
 Guesthouse signs nothing for a plugin, adds no certificate to Windows and never turns on test signing.

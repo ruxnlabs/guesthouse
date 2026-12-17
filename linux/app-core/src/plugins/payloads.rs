@@ -68,6 +68,9 @@ pub struct PlannedPayload {
 
 /// Each plugin the machine has on and was granted `guest-install` for, with a Windows payload.
 pub fn planned_payloads(context: &Context, machine: &Machine) -> Vec<PlannedPayload> {
+    if machine.kind != crate::machine::Kind::Windows {
+        return Vec::new();
+    }
     let record = MachinePlugins::read(&machine.folder(context));
     let listing = listing(context);
     let agreed: BTreeSet<String> = agreed_as_is(context, machine)
@@ -281,7 +284,10 @@ pub fn keep_payloads(
     notes: &Path,
     ask: &dyn Fn(&str, u64) -> String,
 ) -> Vec<String> {
-    if !machine.has_gpu() || !touches_guest(&MachinePlugins::read(&machine.folder(context))) {
+    if machine.kind != crate::machine::Kind::Windows
+        || !machine.has_gpu()
+        || !touches_guest(&MachinePlugins::read(&machine.folder(context)))
+    {
         return Vec::new();
     }
     clear_keys(notes);
@@ -443,7 +449,7 @@ fn failures(payloads: &[PlannedPayload], said: &[Said]) -> Option<Vec<String>> {
 /// of it goes to the log, and a guest that doesn't answer has them taken out at the next start.
 pub fn take_out_now(context: &Context, machine: &Machine, id: &str) {
     let has_payload = listing(context).find(id).is_some_and(|entry| entry.manifest.guest.windows.is_some());
-    if !has_payload || !machine.has_gpu() {
+    if !has_payload || machine.kind != crate::machine::Kind::Windows || !machine.has_gpu() {
         return;
     }
     if let Some((number, _)) = running_machine(context, machine) {

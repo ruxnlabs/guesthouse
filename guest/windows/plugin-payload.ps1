@@ -72,7 +72,7 @@
     # give themselves what they like in it.
     function Test-Root([string]$Root, [string]$Rules) {
         $item = Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue
-        if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
         $sddl = "$((Get-Acl -LiteralPath $Root).Sddl)"
         if ($sddl -cnotmatch '^O:(SY|BA)G:(S-1-[0-9-]+|[A-Z]{2})D:(?<flags>[A-Z]*)(?<rules>(\([^)]*\))*)(S:.*)?$') { return $false }
         # Matching with -match again would replace the rule captures in $Matches.
@@ -173,14 +173,37 @@
             $start = @{ FilePath = (Join-Path $Folder (Get-Inside $once.Program)); PassThru = $true; WindowStyle = 'Hidden' }
             if ($line) { $start.ArgumentList = $line }
             $process = Start-Process @start
-            # Windows PowerShell keeps the exit code only of a process whose handle was taken while it ran.
-            $null = $process.Handle
-            if (-not $process.WaitForExit($installerSeconds * 1000)) {
-                throw "$($once.Program) did not end within $installerSeconds seconds"
+            try {
+                # Keep the handle while it runs so Windows PowerShell can read its exit code.
+                $null = $process.Handle
+                if (-not $process.WaitForExit($installerSeconds * 1000)) {
+                    try { $process.Kill() }
+                    catch [InvalidOperationException] { if (-not $process.HasExited) { throw } }
+                    $process.WaitForExit()
+                    throw "$($once.Program) did not end within $installerSeconds seconds"
+                }
+                $code = $process.ExitCode
+            } finally {
+                $process.Dispose()
             }
-            $code = $process.ExitCode
             if ($code -in 3010, 1641) { "restart $($Payload.Id) $($once.Program)" }
             elseif ($code -ne 0) { throw "$($once.Program) ended with $code" }
+        }
+    }
+
+    # A service can write to state. Check each directory before enumerating it and
+    # each child before descending. Never recurse through a junction.
+    function Assert-PlainTree([string]$Root) {
+        $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+        $pending.Push([IO.DirectoryInfo]::new($Root))
+        while ($pending.Count) {
+            $dir = $pending.Pop()
+            $dir.Refresh()
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'unexpected reparse point in plugin data' }
+            foreach ($child in $dir.EnumerateFileSystemInfos()) {
+                if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'unexpected reparse point in plugin data' }
+                if ($child -is [IO.DirectoryInfo]) { $pending.Push($child) }
+            }
         }
     }
 
@@ -189,17 +212,18 @@
     # account was given, and owns in the state folder, goes first, as the folder outlives a reinstall
     # and the account may be another now, or none.
     function Set-PluginRules($Payload, [string]$Own) {
+        Assert-PlainTree $Own
         $state = Join-Path $Own 'state'
         [void][IO.Directory]::CreateDirectory($state)
-        & icacls.exe $Own /setowner "*$system" /T /C | Out-Null
+        & icacls.exe $Own /setowner "*$system" /T /C /L | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "the owner of its folder was not set ($LASTEXITCODE)" }
-        & icacls.exe $Own /reset /T /C | Out-Null
+        & icacls.exe $Own /reset /T /C /L | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "the rules of its folder were not reset ($LASTEXITCODE)" }
         $sid = $accounts["$($Payload.Account)"][1]
         if (-not $Payload.Service -or $sid -eq $system) { return }
-        & icacls.exe $Own /grant:r "*${sid}:(OI)(CI)RX" | Out-Null
+        & icacls.exe $Own /grant:r "*${sid}:(OI)(CI)RX" /L | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "the rules of its folder were not set ($LASTEXITCODE)" }
-        & icacls.exe $state /grant:r "*${sid}:(OI)(CI)M" | Out-Null
+        & icacls.exe $state /grant:r "*${sid}:(OI)(CI)M" /L | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "the rules of its state folder were not set ($LASTEXITCODE)" }
     }
 
@@ -291,9 +315,20 @@
                 if ($path -notmatch $pathShape -or $path -match '(^|/)\.\.?(/|$)') { throw "$path is not a path in a payload" }
             }
         }
-        if ($wanted.Count) {
-            Set-Root $programRoot 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
-            Set-Root $dataRoot 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+        $roots = @(
+            @{ Path = $programRoot; Rules = 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)' }
+            @{ Path = $dataRoot; Rules = 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' }
+        )
+        foreach ($root in $roots) {
+            if ($wanted.Count) {
+                Set-Root $root.Path $root.Rules
+            } else {
+                # During final removal do not create or repair either root. Check both
+                # before looking for any plugin, and tolerate only absent roots.
+                try { $null = Get-Item -LiteralPath $root.Path -Force -ErrorAction Stop }
+                catch [System.Management.Automation.ItemNotFoundException] { continue }
+                if (-not (Test-Root $root.Path $root.Rules)) { throw 'untrusted plugin root during removal' }
+            }
         }
     } catch {
         "FAILED plugin payloads: $(Get-Why $_)"
@@ -322,6 +357,19 @@
     $sent = @($asked.Sent | Where-Object { $_ })
     $ids = @{}
     foreach ($payload in $wanted) { $ids[$payload.Id] = $true }
+    # A live removal can clear the last pending guest operation. Retire obsolete rules now,
+    # including any left by an interrupted install with no files. Never grant a new port here.
+    try {
+        foreach ($rule in @(Get-NetFirewallRule -DisplayName 'guesthouse-plugin.*' -ErrorAction Stop)) {
+            if ($rule.DisplayName -cmatch '^guesthouse-plugin\.([a-z][a-z0-9-]+)\.[a-z][a-z0-9-]*$' -and
+                -not $ids.ContainsKey($Matches[1])) {
+                Remove-NetFirewallRule -InputObject $rule -ErrorAction Stop
+            }
+        }
+    } catch {
+        # Keep the host's removal pending for the next start, but still stop the programs.
+        "FAILED plugin payloads: firewall cleanup failed: $(Get-Why $_)"
+    }
     foreach ($id in @(Get-InstalledIds)) {
         if ($ids.ContainsKey($id)) { continue }
         try { Remove-Plugin $id } catch { "FAILED ${id}: $(Get-Why $_)" }
