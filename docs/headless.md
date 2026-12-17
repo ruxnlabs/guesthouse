@@ -70,6 +70,7 @@ guesthouse-vm continue NAME
 - `continue` lets it go on. A Windows machine's GPU daemon is told first; if it does not answer, the machine goes on all the same and `continue` says so in a note, and the app, while it is open, tells the daemon again once it answers. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
 - While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app`, `recipe` or a snapshot, says the machine is paused rather than wait.
 - The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is brought back in line by both the app and `guesthouse-vm`.
+- Per-machine pause triggers can be set with `guesthouse-vm set NAME on-close default|keep|pause|shutdown`, `pause-on-sleep on|off` (holds a systemd-logind delay lock while the app is open), `idle-action off|pause|shutdown` (off by default; runs a detached watcher that outlives the app and never forces a shut down), and `idle-minutes 5..1440`.
 
 ## Reading how busy a machine is
 

@@ -780,7 +780,10 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         "start" => {
             // Each start is a look at the library, as the app's is.
             crate::throwaway::delete_finished(task.context);
-            start(task).map(|()| recipe::after_start(task))
+            start(task).map(|()| {
+                recipe::after_start(task);
+                crate::idle::ensure_watcher(task.context, &task.machine, task.context.slot);
+            })
         }
         "stop" => stop(task),
         "restart" => restart(task),

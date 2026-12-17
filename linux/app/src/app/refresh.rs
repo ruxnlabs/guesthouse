@@ -89,6 +89,9 @@ fn reconcile_all(context: &Context, machines: &[Machine], statuses: &BTreeMap<St
         let found = &statuses[&machine.id];
         let up = matches!(found.state, State::Running | State::Paused) && !found.busy;
         let Some(number) = found.slot.filter(|_| up) else { continue };
+        if found.state == State::Running {
+            guesthouse_app_core::idle::ensure_watcher(context, machine, slots::number(number));
+        }
         let line = match reconcile(context, machine, slots::number(number)) {
             Ok(done) => done.line().to_owned(),
             Err(error) => format!("its GPU daemon did not answer: {error}"),
