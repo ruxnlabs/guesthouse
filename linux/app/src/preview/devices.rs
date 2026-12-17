@@ -158,6 +158,7 @@ pub const STAGES: &[Stage] = &[
             license: Some(include_str!("../../../../LICENSE").into()),
             name: "Pad bridge 1.2.0".into(),
             sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
+            permissions: crate::actions::devices::plugins::permissions(&pad_bridge()),
             sha256: "0".repeat(64),
         };
         app.areas.devices.question = Some(("w11".into(), question));
@@ -170,6 +171,7 @@ pub const STAGES: &[Stage] = &[
             id: "pad-bridge".into(),
             name: "Pad bridge".into(),
             sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
+            permissions: crate::actions::devices::plugins::permissions(&pad_bridge()),
             sha256: "0".repeat(64),
         };
         app.areas.devices.question = Some(("w11".into(), question));

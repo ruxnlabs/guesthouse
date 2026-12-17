@@ -46,7 +46,7 @@ pub enum Open {
     About,
     /// `None` while it is read; the read's number.
     Log(Option<String>, u64),
-    PluginLicense(guesthouse_ui::areas::dialogs::PluginLicenseVm),
+    PluginDetails(guesthouse_ui::areas::dialogs::PluginDetailsVm),
     Shortcuts,
     Report(Box<Report>),
 }

@@ -17,8 +17,9 @@ use guesthouse_app_core::plugins::{
 use guesthouse_app_core::processes::running_machine;
 use guesthouse_app_core::slots;
 use guesthouse_plugins_core::archive::{self, Package};
-use guesthouse_plugins_core::{Setting, SettingKind, SettingValue, sentences};
+use guesthouse_plugins_core::{Capability, Manifest, Setting, SettingKind, SettingValue, sentences};
 use guesthouse_ui::PathKind;
+use guesthouse_ui::areas::dialogs::PluginDetailsVm;
 use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::path::PathBuf;
 
@@ -195,10 +196,45 @@ fn plugin_licenses_are_bounded_plain_text_and_ignore_links() {
     assert!(!text.contains("xxx"));
 }
 
+/// Short action labels for the review. Keep details with the decision so a later
+/// refresh of an installed plugin cannot change what a permission button shows.
+pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
+    manifest.capabilities().into_iter().map(|capability| {
+        let (title, note) = match capability {
+            Capability::Events => ("Machine events", "The plugin receives notifications for this machine, including restarts."),
+            Capability::WatchScreen => ("Screen capture", "Anything visible on the guest display, including private content, can appear in the frames the plugin receives."),
+            Capability::GuestPort => ("Guest ports", "Guesthouse connects the plugin to its guest program through the ports listed above."),
+            Capability::MoveVcpus => ("CPU placement", "Changing which host cores run the virtual CPUs can affect performance on this PC."),
+            Capability::UsbDevices => ("USB devices", "While the guest has a device, apps on this PC may lose access to it."),
+            Capability::ShowScreen => ("Screen window", "The screen window may cover other windows on the selected monitor."),
+        };
+        let scope = guesthouse_plugins_core::permission_sentences(manifest, capability).join("\n");
+        PluginDetailsVm {
+            title,
+            name: format!("{} {} · {}", manifest.name, manifest.version, capability.word()),
+            text: format!("{scope}\n\n{note}").into(),
+        }
+    }).collect()
+}
+
+pub fn show_permission(app: &mut App, machine: &Machine, index: usize) {
+    use crate::actions::dialogs::{Open, show};
+    let Some((id, asked)) = &app.areas.devices.question else { return };
+    if id != &machine.id {
+        return;
+    }
+    let permissions = match asked {
+        Asked::InstallZip { permissions, .. } | Asked::PluginConsent { permissions, .. } => permissions,
+        _ => return,
+    };
+    if let Some(details) = permissions.get(index) {
+        show(app, Open::PluginDetails(details.clone()));
+    }
+}
+
 /// Show the terms from the same snapshot as the row. Leave any pending consent untouched.
 pub fn show_license(app: &mut App, machine: &Machine, plugin: Option<&str>) {
     use crate::actions::dialogs::{Open, show};
-    use guesthouse_ui::areas::dialogs::PluginLicenseVm;
 
     let (name, text) = if let Some(id) = plugin {
         let Some(fact) = fact(app, machine, id) else { return };
@@ -214,7 +250,10 @@ pub fn show_license(app: &mut App, machine: &Machine, plugin: Option<&str>) {
         (name.clone(), license)
     };
     if let Some(text) = text {
-        show(app, Open::PluginLicense(PluginLicenseVm { name, text: text.clone() }));
+        show(
+            app,
+            Open::PluginDetails(PluginDetailsVm { title: "License and notices", name, text: text.clone() }),
+        );
     }
 }
 
@@ -270,6 +309,7 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         license: license_text(package.folder()),
         name: format!("{} {}", manifest.name, manifest.version),
         sentences: lines,
+        permissions: permissions(manifest),
         sha256: package.sha256.clone(),
     };
     app.areas.devices.plugins.package = Some(package);
@@ -326,6 +366,7 @@ pub fn turn_on(app: &mut App, machine: &Machine, id: &str) {
         id: id.to_owned(),
         name: manifest.name.clone(),
         sentences: sentences(manifest),
+        permissions: permissions(manifest),
         sha256,
     };
     app.areas.devices.question = Some((machine.id.clone(), asked));

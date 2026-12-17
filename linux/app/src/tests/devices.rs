@@ -417,6 +417,7 @@ fn a_plugin_is_added_from_a_folder_and_turned_on_only_once_the_user_says_yes() {
     act(&mut app, devices(DevicesAction::PluginOn("watcher".into())));
     let asked = question(&plugins_card(&app)).expect("it asks first");
     assert_eq!(asked.title, "Turn On Watcher for Windows 11?");
+    read_permission(&mut app);
     assert!(asked.body.contains("runs as you"), "{}", asked.body);
     assert!(app.jobs.whats().is_empty(), "nothing changes until the user says yes");
     act(&mut app, devices(DevicesAction::Answer(true)));
@@ -508,14 +509,28 @@ fn a_plugin_that_is_on_has_a_row_for_each_setting_which_sets_it() {
     assert_eq!(field(&app).as_deref(), Some("12"));
 }
 
+fn read_permission(app: &mut App) {
+    use guesthouse_ui::areas::dialogs::DialogsSheet;
+    let card = plugins_card(app);
+    let Some(DevicesRow::PluginReview { permissions, .. }) = card.rows.first() else { panic!("review") };
+    assert_eq!(permissions, &["Machine events"]);
+    let view = act(app, devices(DevicesAction::PluginPermission(0)));
+    let Some(DialogsSheet::PluginDetails(info)) = view.areas.dialogs.open else { panic!("details") };
+    assert!(info.text.contains("starts, restarts and stops"));
+    act(app, UiAction::CloseModal);
+    assert_eq!(plugins_card(app), card);
+    assert!(act(app, devices(DevicesAction::PluginPermission(1))).areas.dialogs.open.is_none());
+}
+
 fn read_license(app: &mut App, action: DevicesAction) {
     use guesthouse_ui::areas::dialogs::DialogsSheet;
 
     let card = plugins_card(app);
     let view = act(app, devices(action));
-    let Some(DialogsSheet::PluginLicense(terms)) = view.areas.dialogs.open else {
+    let Some(DialogsSheet::PluginDetails(terms)) = view.areas.dialogs.open else {
         panic!("expected a separate license dialog");
     };
+    assert_eq!(terms.title, "License and notices");
     assert_eq!(terms.name, "Watcher 1.0.0");
     assert_eq!(&*terms.text, "LICENSE\nTerms for Watcher\n\nNOTICE\nAcknowledgements");
     assert!(act(app, UiAction::CloseModal).areas.dialogs.open.is_none());
@@ -552,10 +567,11 @@ fn zip_install_reviews_first_and_enables_only_the_selected_machine() {
         std::fs::remove_file(file).unwrap();
         assert!(matches!(
             plugins_card(&app).rows.first(),
-            Some(DevicesRow::PluginReview { has_license: true, .. })
+            Some(DevicesRow::PluginReview { license: Some(_), .. })
         ));
         assert!(ask.block.is_none());
         if !yes {
+            read_permission(&mut app);
             read_license(&mut app, DevicesAction::PluginZipLicense);
         }
         // Installing directly requires no visit to the license or scroll to its end.

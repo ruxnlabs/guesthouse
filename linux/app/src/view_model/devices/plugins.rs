@@ -175,8 +175,20 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
         ],
     });
     match (asked, asked.and_then(|asked| question(machine, asked))) {
-        (Some(Asked::InstallZip { license, .. }), Some(question)) => {
-            rows.push(DevicesRow::PluginReview { question, has_license: license.is_some() });
+        (Some(Asked::InstallZip { license, permissions, .. }), Some(question)) => {
+            rows.push(DevicesRow::PluginReview {
+                question,
+                license: license.as_ref().map(|_| DevicesAction::PluginZipLicense),
+                permissions: permissions.iter().map(|p| p.title).collect(),
+            });
+        }
+        (Some(Asked::PluginConsent { id, permissions, .. }), Some(question)) => {
+            let licensed = facts.plugins.iter().any(|p| p.on.entry.manifest.id == *id && p.license.is_some());
+            rows.push(DevicesRow::PluginReview {
+                question,
+                license: licensed.then(|| DevicesAction::PluginLicense(id.clone())),
+                permissions: permissions.iter().map(|p| p.title).collect(),
+            });
         }
         (_, question) => {
             rows.push(add);

@@ -57,7 +57,7 @@ pub struct PreferencesVm {
 pub enum DialogsSheet {
     About(AboutVm),
     Log(LogVm),
-    PluginLicense(PluginLicenseVm),
+    PluginDetails(PluginDetailsVm),
     Shortcuts(ShortcutsVm),
     Report(ReportSheetVm),
 }
@@ -70,9 +70,10 @@ pub struct AboutVm {
     pub icon_svg: Option<&'static [u8]>,
 }
 
-/// The package and its plain text terms, kept together while the plugin list refreshes.
+/// Read-only details from the reviewed package, kept together while the plugin list refreshes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginLicenseVm {
+pub struct PluginDetailsVm {
+    pub title: &'static str,
     pub name: String,
     pub text: std::sync::Arc<str>,
 }

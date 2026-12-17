@@ -215,22 +215,38 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
         DevicesRow::Choice(vm) => choice_row(cx, vm, explain, |key, n| act(DevicesAction::Choose(key, n))),
         DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => {
-            let extra = match each {
-                DevicesRow::PluginReview { has_license: true, .. } => Some(
-                    clickable_btn(
-                        "plugin-zip-license",
+            let extra = if let DevicesRow::PluginReview { license, permissions, .. } = each {
+                let license = match license {
+                    Some(action) => clickable_btn(
+                        "plugin-review-license",
                         "License",
                         BtnKind::Secondary,
                         true,
                         cx.p,
-                        cx.on(act(DevicesAction::PluginZipLicense)),
+                        cx.on(act(action.clone())),
                     )
                     .into_any_element(),
-                ),
-                DevicesRow::PluginReview { has_license: false, .. } => {
-                    Some(card_line(cx, "No license included.", false).into_any_element())
+                    None => card_line(cx, "No license included.", false).into_any_element(),
+                };
+                let mut links =
+                    div().w_full().flex().items_center().flex_wrap().gap(px(6.0)).child(card_line(
+                        cx,
+                        "Permission details",
+                        false,
+                    ));
+                for (index, title) in permissions.iter().enumerate() {
+                    links = links.child(clickable_btn(
+                        format!("plugin-permission-{index}"),
+                        &format!("{title}  ›"),
+                        BtnKind::Secondary,
+                        true,
+                        cx.p,
+                        cx.on(act(DevicesAction::PluginPermission(index))),
+                    ));
                 }
-                _ => None,
+                Some((license, (!permissions.is_empty()).then_some(links)))
+            } else {
+                None
             };
             question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)), extra)
         }

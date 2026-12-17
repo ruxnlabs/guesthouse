@@ -15,7 +15,7 @@ mod shape;
 mod shelf;
 
 pub use capability::Capability;
-pub use consent::{and_list, sentences};
+pub use consent::{and_list, permission_sentences, sentences};
 pub use failure::{Failure, Result};
 pub use folder::{FOLDER_BYTES_MOST, FOLDER_FILES_MOST, copy_folder, folder_sha256};
 pub use manifest::{API_VERSION, EXTERNAL, MANIFEST_FILE, Manifest, Run};
