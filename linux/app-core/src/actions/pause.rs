@@ -153,9 +153,8 @@ fn set_clock(task: &mut Task) {
 fn clock_script(host_ms: u128) -> String {
     format!(
         "$behind = {host_ms} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()\n\
-         if ([Math]::Abs($behind) -gt {CLOCK_SLACK_MS}) {{\n\
-         \x20   Set-Date -Adjust ([TimeSpan]::FromMilliseconds($behind)) -ErrorAction Stop | Out-Null\n\
-         }}\n\
+         if ([Math]::Abs($behind) -gt {CLOCK_SLACK_MS}) {{ \
+         Set-Date -Adjust ([TimeSpan]::FromMilliseconds($behind)) -ErrorAction Stop | Out-Null }}\n\
          '{CLOCK_SET}'"
     )
 }
