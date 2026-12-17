@@ -20,7 +20,7 @@
 // while it believes it is full screen) cannot take step 3 as it stands: its
 // PresentCb holds the device while it waits for the kernel context to reach
 // the present, so a signal through that device never runs and both stand
-// still (notes/d3d12/faults/d3d11-async-present-hang.md). So the fence is
+// still (seen with outprobe, 2026-12-12). So the fence is
 // made shared, opened on a second kernel device of this process, and
 // signalled there, which PresentCb does not hold; blt presents then take the
 // same path as flips (RUXNUMD_D3D11_ASYNC_BLT=0 opts out: they wait on the

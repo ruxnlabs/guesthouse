@@ -92,7 +92,7 @@ struct object {
 
 extern CRITICAL_SECTION lock;
 #ifdef WM_LOCK_TIMES
-// A diagnostic build (lab/d3d12/winemetal-try.sh): who held the lock for 2 ms or more (wm_gaps.c).
+// A diagnostic build: who held the lock for 2 ms or more (wm_gaps.c).
 void wm_lock_enter(CRITICAL_SECTION *l);
 void wm_lock_leave(CRITICAL_SECTION *l, const char *who);
 #define EnterCriticalSection(l) wm_lock_enter(l)

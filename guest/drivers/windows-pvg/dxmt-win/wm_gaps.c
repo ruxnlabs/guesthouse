@@ -11,7 +11,7 @@
 //   guest. The thread spins: it takes one of the guest's processors.
 // - how long the calls that carry a completion to the program waited for
 //   winemetal's one lock (wm_gaps_lock).
-// - in a build with -DWM_LOCK_TIMES (lab/d3d12/winemetal-try.sh), the
+// - in a build with -DWM_LOCK_TIMES (no script here passes it), the
 //   functions that held the lock for 2 ms or more.
 //
 // Without the variable nothing here runs but one test of a flag.

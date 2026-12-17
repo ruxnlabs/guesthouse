@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
 index cbb0736..abef8df 100644
 --- a/src/d3d12/d3d12_command_queue.cpp

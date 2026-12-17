@@ -112,7 +112,8 @@ static void say_objects(LONG frame)
 }
 
 // Times by bucket, over the frames one line covers: a mean hides a frame
-// rhythm (BeamNG presented in pairs, 5 ms then 17 ms, at a mean of 11).
+// rhythm (BeamNG presented three at a time: two frames 4 to 8 ms after the
+// one before, the third 16 ms or more).
 static const USHORT gap_edges_100us[] = { 20, 40, 60, 80, 100, 120, 160, 240 };
 #define GAP_BUCKETS (sizeof(gap_edges_100us) / sizeof(gap_edges_100us[0]) + 1)
 static volatile LONG gap_counts[UMD12_GAPS][GAP_BUCKETS];
