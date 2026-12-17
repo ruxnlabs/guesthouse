@@ -58,6 +58,20 @@ NAME is a machine's id, or its name in any case. If a name fits two machines, it
 - A Windows machine with `auto-snapshot` on takes a snapshot first at a start when a change that can leave Windows unable to come up is due, as the app's Start does. See [A snapshot before a risky start](#a-snapshot-before-a-risky-start).
 - `log` says where the log is and shows the end of it. The log is one file for every machine, so the lines aren't sorted by machine.
 
+## Pausing a machine
+
+Pause is not finished: it has not been tried on a real guest yet, so it is off. `guesthouse-vm pause` is no command, and the app offers no Pause, unless they were started with `GUESTHOUSE_PAUSE=1` in their environment.
+
+```
+guesthouse-vm pause NAME
+guesthouse-vm continue NAME
+```
+
+- `pause` holds a running machine where it is: its processors stop, and its memory, QEMU and its GPU's daemon stay as they are, so it takes no time to go on. It is listed as Paused. A second `pause` changes nothing. A machine being installed isn't paused, and nor is one on an NVIDIA or Intel card, as pause has only been tried on AMD's so far. A machine with no GPU and a macOS machine can be paused.
+- `continue` lets it go on. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
+- While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app`, `recipe` or a snapshot, says the machine is paused rather than wait.
+- The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before.
+
 ## Reading how busy a machine is
 
 `idle` reads a running machine and says in plain words whether it would count as idle. It acts on nothing: no machine is paused or stopped, and no setting changes. It is the measuring half of stopping or parking a machine nobody uses, which does not exist yet. A reading takes a few seconds.

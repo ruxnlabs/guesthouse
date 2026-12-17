@@ -18,7 +18,7 @@
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
 use crate::machine::Machine;
-use crate::tasks::is_paused;
+use crate::tasks::{State, is_paused};
 use guesthouse_daemon::slot::Slot;
 use std::ffi::OsStr;
 use std::fs;
@@ -36,6 +36,11 @@ pub const TURNED_OFF: &str = "Pause is not turned on.";
 /// The makers whose cards a GPU machine has been paused and continued on. One is added here once
 /// that has been seen working on a real PC.
 pub const TESTED_ON: [GpuMaker; 1] = [GpuMaker::Amd];
+
+/// Refuses what needs the guest of a machine in this state, if it is paused, rather than wait on it.
+pub fn refuse(state: State) -> crate::Result<()> {
+    if state == State::Paused { Err(crate::Failure::new(PAUSED)) } else { Ok(()) }
+}
 
 /// Whether the variable's value turns pause on.
 pub fn turned_on(value: Option<&OsStr>) -> bool {
