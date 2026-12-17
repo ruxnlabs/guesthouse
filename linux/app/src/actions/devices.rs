@@ -53,34 +53,29 @@ pub struct DevicesState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
     /// Delete the machine with its disk (`owned`), or forget its entry.
-    Remove {
-        owned: bool,
-    },
+    Remove { owned: bool },
     /// A device this user can't open: the commands that give it, run as root.
-    RootStep {
-        body: String,
-        commands: String,
-    },
+    RootStep { body: String, commands: String },
     /// Attach a device this PC is using.
     AttachInUse(guesthouse_app_core::usb::UsbDevice),
     /// Turn on a plugin the machine hasn't agreed to as it is: what it may do, in sentences, and the
     /// SHA-256 of the folder they were made from, which the yes is for.
     InstallZip {
+        license: Option<std::sync::Arc<str>>,
         name: String,
         sentences: Vec<String>,
+        permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
         sha256: String,
     },
     PluginConsent {
         id: String,
         name: String,
         sentences: Vec<String>,
+        permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
         sha256: String,
     },
     /// Take one of the user's plugins off every machine and delete it.
-    RemovePlugin {
-        id: String,
-        name: String,
-    },
+    RemovePlugin { id: String, name: String },
 }
 
 /// Its jobs' answers, as `Message::Devices`.
@@ -242,6 +237,9 @@ pub fn act(app: &mut App, action: DevicesAction) {
         DevicesAction::AddPlugin => plugins::choose_folder(app),
         DevicesAction::PluginOn(plugin) => plugins::turn_on(app, &machine, &plugin),
         DevicesAction::PluginOff(plugin) => plugins::switch(app, &machine, &plugin, false, None),
+        DevicesAction::PluginLicense(plugin) => plugins::show_license(app, &machine, Some(&plugin)),
+        DevicesAction::PluginPermission(index) => plugins::show_permission(app, &machine, index),
+        DevicesAction::PluginZipLicense => plugins::show_license(app, &machine, None),
         DevicesAction::PluginLog(plugin) => plugins::open_log(app, &machine, &plugin),
         DevicesAction::RemovePlugin(plugin) => plugins::ask_remove(app, &machine, &plugin),
         _ => {}

@@ -150,6 +150,19 @@ pub const STAGES: &[Stage] = &[
         app.areas.devices.apps.shown =
             Some(AppsShown { machine: "w11".into(), on: false, state: State::Off, ..AppsShown::default() });
     }),
+    ("devices-plugin-zip", |app| {
+        app.tab = on(CardId::Plugins);
+        made_up(app, "w11");
+        made_up_plugins(app);
+        let question = Asked::InstallZip {
+            license: Some(include_str!("../../../../LICENSE").into()),
+            name: "Pad bridge 1.2.0".into(),
+            sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
+            permissions: crate::actions::devices::plugins::permissions(&pad_bridge()),
+            sha256: "0".repeat(64),
+        };
+        app.areas.devices.question = Some(("w11".into(), question));
+    }),
     ("devices-plugins", |app| {
         app.tab = on(CardId::Plugins);
         made_up(app, "w11");
@@ -158,6 +171,7 @@ pub const STAGES: &[Stage] = &[
             id: "pad-bridge".into(),
             name: "Pad bridge".into(),
             sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
+            permissions: crate::actions::devices::plugins::permissions(&pad_bridge()),
             sha256: "0".repeat(64),
         };
         app.areas.devices.question = Some(("w11".into(), question));
@@ -198,6 +212,7 @@ fn made_up_plugins(app: &mut App) {
     running.said = Some(Said { level: Level::Ok, text: "Watching the screen".into() });
     let plugins = vec![
         PluginFact {
+            license: Some(include_str!("../../../../LICENSE").into()),
             on: OnMachine {
                 entry: entry(pad_bridge()),
                 enabled: false,
@@ -209,6 +224,7 @@ fn made_up_plugins(app: &mut App) {
             run: None,
         },
         PluginFact {
+            license: None,
             on: OnMachine {
                 entry: entry(watcher.clone()),
                 enabled: true,
@@ -221,6 +237,7 @@ fn made_up_plugins(app: &mut App) {
         },
         // On, and changed since the yes: Turn On asks again, and Turn Off stays.
         PluginFact {
+            license: None,
             on: OnMachine {
                 entry: entry(Manifest { id: "changed".into(), name: "Changed".into(), ..plain.clone() }),
                 enabled: true,
@@ -233,6 +250,7 @@ fn made_up_plugins(app: &mut App) {
         },
         // On, and made for a newer Guesthouse: only Turn Off.
         PluginFact {
+            license: None,
             on: OnMachine {
                 entry: entry(Manifest { id: "newer".into(), name: "Newer".into(), ..plain }),
                 enabled: true,

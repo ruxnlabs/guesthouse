@@ -38,22 +38,29 @@ pub fn sentences(manifest: &Manifest) -> Vec<String> {
         );
     }
     for capability in manifest.capabilities() {
-        let what = capability.what_it_may_do();
-        match capability {
-            Capability::GuestPort => {
-                let ports: Vec<String> = manifest.guest_ports.iter().map(|port| port.described()).collect();
-                said.push(format!("It {what}, over {}.", and_list(&ports)));
-            }
-            Capability::UsbDevices => {
-                let devices: Vec<String> = manifest.usb_devices.iter().map(|usb| usb.described()).collect();
-                said.push(format!("It {what}: {}.", and_list(&devices)));
-            }
-            Capability::GuestInstall => {
-                said.push(format!("It {what}."));
-                said.extend(payload_sentences(manifest));
-            }
-            _ => said.push(format!("It {what}.")),
+        said.extend(permission_sentences(manifest, capability));
+    }
+    said
+}
+
+/// The same scope in the full consent and in an individual permission's details.
+pub fn permission_sentences(manifest: &Manifest, capability: Capability) -> Vec<String> {
+    let mut said = Vec::new();
+    let what = capability.what_it_may_do();
+    match capability {
+        Capability::GuestPort => {
+            let ports: Vec<String> = manifest.guest_ports.iter().map(|port| port.described()).collect();
+            said.push(format!("It {what}, over {}.", and_list(&ports)));
         }
+        Capability::UsbDevices => {
+            let devices: Vec<String> = manifest.usb_devices.iter().map(|usb| usb.described()).collect();
+            said.push(format!("It {what}: {}.", and_list(&devices)));
+        }
+        Capability::GuestInstall => {
+            said.push(format!("It {what}."));
+            said.extend(payload_sentences(manifest));
+        }
+        _ => said.push(format!("It {what}.")),
     }
     said
 }

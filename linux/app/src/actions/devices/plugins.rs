@@ -17,8 +17,9 @@ use guesthouse_app_core::plugins::{
 use guesthouse_app_core::processes::running_machine;
 use guesthouse_app_core::slots;
 use guesthouse_plugins_core::archive::{self, Package};
-use guesthouse_plugins_core::{Setting, SettingKind, SettingValue, sentences};
+use guesthouse_plugins_core::{Capability, Manifest, Setting, SettingKind, SettingValue, sentences};
 use guesthouse_ui::PathKind;
+use guesthouse_ui::areas::dialogs::PluginDetailsVm;
 use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::path::PathBuf;
 
@@ -31,6 +32,7 @@ const READ_AGAIN_TICKS: u32 = 3;
 pub struct PluginFact {
     pub on: OnMachine,
     pub run: Option<PluginRun>,
+    pub license: Option<std::sync::Arc<str>>,
 }
 
 /// What was read, for one machine.
@@ -86,7 +88,8 @@ pub fn read_facts(context: &guesthouse_app_core::context::Context, machine: &Mac
         .into_iter()
         .map(|on| {
             let run = state.plugins.get(&on.entry.manifest.id).cloned();
-            PluginFact { on, run }
+            let license = license_text(&on.entry.folder);
+            PluginFact { on, run, license }
         })
         .collect();
     PluginFacts { machine: machine.id.clone(), plugins, problems: listing.problems }
@@ -141,6 +144,137 @@ pub fn changed(app: &mut App, done: Result<String, String>) {
 fn fact<'a>(app: &'a App, machine: &Machine, id: &str) -> Option<&'a PluginFact> {
     let facts = app.areas.devices.plugins.facts.as_ref().filter(|facts| facts.machine == machine.id)?;
     facts.plugins.iter().find(|fact| fact.on.entry.manifest.id == id)
+}
+
+/// Read only bounded, regular files at the package root. Never follow a link or interpret markup.
+fn license_text(folder: &std::path::Path) -> Option<std::sync::Arc<str>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
+    const LIMIT: u64 = 64 * 1024;
+    let mut notices = Vec::new();
+    let mut licensed = false;
+    for name in ["LICENSE", "LICENSE.txt", "COPYING", "NOTICE", "NOTICE.txt"] {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let Ok(fd) = open(folder.join(name), flags, Mode::empty()) else { continue };
+        let file = std::fs::File::from(fd);
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let text = match file.take(LIMIT + 1).read_to_end(&mut bytes) {
+            Ok(n) if n > 0 && n as u64 <= LIMIT => {
+                let lines = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                guesthouse_basics::text::shown(&lines, true)
+            }
+            _ => format!("Open {name} in the package to read the original text."),
+        };
+        licensed |= !name.starts_with("NOTICE");
+        notices.push(format!("{name}\n{text}"));
+    }
+    if notices.is_empty() {
+        return None;
+    }
+    if !licensed {
+        notices.insert(0, "No plugin license file included.".to_owned());
+    }
+    Some(notices.join("\n\n").into())
+}
+
+#[test]
+fn plugin_licenses_are_bounded_plain_text_and_ignore_links() {
+    let scratch = guesthouse_app_core::testing::Scratch::new();
+    let other = scratch.write("other", "Do not display");
+    std::os::unix::fs::symlink(other, scratch.path("LICENSE")).unwrap();
+    assert!(license_text(scratch.root()).is_none());
+    scratch.write("NOTICE.txt", "First\r\nSecond");
+    let notice = license_text(scratch.root()).unwrap();
+    assert_eq!(&*notice, "No plugin license file included.\n\nNOTICE.txt\nFirst\nSecond");
+    scratch.write("COPYING", vec![b'x'; 65537]);
+    let text = license_text(scratch.root()).unwrap();
+    assert!(text.contains("Open COPYING") && text.contains("First\nSecond"));
+    assert!(!text.contains("xxx"));
+}
+
+/// Short action labels for the review. Keep details with the decision so a later
+/// refresh of an installed plugin cannot change what a permission button shows.
+pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
+    manifest.capabilities().into_iter().map(|capability| {
+        let (title, note) = match capability {
+            Capability::GuestInstall => ("Windows installation", "Review the programs and accounts before approving. Installers can make system-wide changes inside Windows."),
+            Capability::Events => ("Machine events", "The plugin receives notifications for this machine, including restarts."),
+            Capability::WatchScreen => ("Screen capture", "Anything visible on the guest display, including private content, can appear in the frames the plugin receives."),
+            Capability::GuestPort => ("Guest ports", "Guesthouse connects the plugin to its guest program through the ports listed above."),
+            Capability::MoveVcpus => ("CPU placement", "Changing which host cores run the virtual CPUs can affect performance on this PC."),
+            Capability::UsbDevices => ("USB devices", "While the guest has a device, apps on this PC may lose access to it."),
+            Capability::ShowScreen => ("Screen window", "The screen window may cover other windows on the selected monitor."),
+        };
+        let mut scope = guesthouse_plugins_core::permission_sentences(manifest, capability).join("\n");
+        if capability == Capability::GuestInstall && let Some(windows) = &manifest.guest.windows {
+            scope.push_str(&format!("\n\nWindows files · version {}", windows.version));
+            for file in windows.sha256.keys() {
+                scope.push_str(&format!("\n{file}"));
+            }
+        }
+        PluginDetailsVm {
+            title,
+            name: format!("{} {} · {}", manifest.name, manifest.version, capability.word()),
+            text: format!("{scope}\n\n{note}").into(),
+        }
+    }).collect()
+}
+
+#[test]
+fn windows_permission_details_include_the_accounts_commands_and_files() {
+    let manifest =
+        Manifest::parse(include_str!("../../../../../shared/plugins/tests/golden/payload-only.plugin.toml"))
+            .unwrap();
+    let details = permissions(&manifest);
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].title, "Windows installation");
+    let text = &details[0].text;
+    assert!(text.contains("LOCAL SERVICE") && text.contains("setup.exe /quiet once, as SYSTEM"));
+    assert!(text.contains("Windows files · version 1.0.0\nfonts-service.exe\nsetup.exe"));
+}
+
+pub fn show_permission(app: &mut App, machine: &Machine, index: usize) {
+    use crate::actions::dialogs::{Open, show};
+    let Some((id, asked)) = &app.areas.devices.question else { return };
+    if id != &machine.id {
+        return;
+    }
+    let permissions = match asked {
+        Asked::InstallZip { permissions, .. } | Asked::PluginConsent { permissions, .. } => permissions,
+        _ => return,
+    };
+    if let Some(details) = permissions.get(index) {
+        show(app, Open::PluginDetails(details.clone()));
+    }
+}
+
+/// Show the terms from the same snapshot as the row. Leave any pending consent untouched.
+pub fn show_license(app: &mut App, machine: &Machine, plugin: Option<&str>) {
+    use crate::actions::dialogs::{Open, show};
+
+    let (name, text) = if let Some(id) = plugin {
+        let Some(fact) = fact(app, machine, id) else { return };
+        let manifest = &fact.on.entry.manifest;
+        (format!("{} {}", manifest.name, manifest.version), &fact.license)
+    } else {
+        let Some((id, Asked::InstallZip { name, license, .. })) = &app.areas.devices.question else {
+            return;
+        };
+        if id != &machine.id {
+            return;
+        }
+        (name.clone(), license)
+    };
+    if let Some(text) = text {
+        show(
+            app,
+            Open::PluginDetails(PluginDetailsVm { title: "License and notices", name, text: text.clone() }),
+        );
+    }
 }
 
 pub fn choose_zip(app: &mut App, machine: &Machine) {
@@ -199,8 +333,10 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         lines.push("Guest ports and the screen mirror take effect at the next machine start.".to_owned());
     }
     let question = Asked::InstallZip {
+        license: license_text(package.folder()),
         name: format!("{} {}", manifest.name, manifest.version),
         sentences: lines,
+        permissions: permissions(manifest),
         sha256: package.sha256.clone(),
     };
     app.areas.devices.plugins.package = Some(package);
@@ -261,6 +397,7 @@ pub fn turn_on(app: &mut App, machine: &Machine, id: &str) {
         id: id.to_owned(),
         name: manifest.name.clone(),
         sentences: sentences(manifest),
+        permissions: permissions(manifest),
         sha256,
     };
     app.areas.devices.question = Some((machine.id.clone(), asked));
