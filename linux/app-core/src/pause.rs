@@ -118,7 +118,12 @@ pub fn refusal(context: &Context, machine: &Machine) -> Option<String> {
 }
 
 mod reconcile;
+pub mod settings;
 pub use reconcile::{Reconciled, reconcile};
+pub use settings::{
+    DEFAULT_IDLE_MINUTES, IdleAction, MAX_IDLE_MINUTES, MIN_IDLE_MINUTES, OnClose, PauseSettings,
+    apply_on_close, continue_after_sleep, pause_for_sleep, read_settings, write_settings,
+};
 
 #[cfg(test)]
 mod tests;
