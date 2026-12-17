@@ -23,6 +23,8 @@ const CPU: &str = "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,
                    +ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check";
 /// The key macOS reads from the system management controller of every Mac.
 const SMC: &str = "isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
+/// Read by the headless display in the macOS part (qemu/reims-headless-refresh.patch).
+const RATE_VARIABLE: &str = "REIMS_VGPU_HEADLESS_HZ";
 const LOG_VARIABLE: &str = "REIMS_VGPU_LOG";
 const LOG_LEVEL: &str = "warn";
 const HOME_VARIABLE: &str = "HOME";
@@ -242,7 +244,10 @@ impl VmPlan {
     /// The device's library says what goes wrong on QEMU's output, where a failed start is read from.
     pub(super) fn macos_environment(&self) -> Vec<(String, String)> {
         let Some(boot) = self.macos_boot() else { return Vec::new() };
-        let mut environment = vec![(LOG_VARIABLE.to_owned(), LOG_LEVEL.to_owned())];
+        let mut environment = vec![
+            (LOG_VARIABLE.to_owned(), LOG_LEVEL.to_owned()),
+            (RATE_VARIABLE.to_owned(), self.refresh_hz.to_string()),
+        ];
         // Outside a jail it has the user's own home, as any program does.
         if self.jail.is_some() {
             environment.push((HOME_VARIABLE.to_owned(), boot.home.display().to_string()));
@@ -363,10 +368,13 @@ mod tests {
             mac.qemu_environment(),
             [
                 set(LOG_VARIABLE, LOG_LEVEL),
+                set(RATE_VARIABLE, "60"),
                 set(MESA_CARD_VARIABLE, "10de:2b85"),
                 set(LOADER_CARD_VARIABLE, "0x10de:0x2b85")
             ]
         );
+        let faster = VmPlan { screen: "1920x1080".into(), refresh_hz: 144, ..mac };
+        assert!(faster.qemu_environment().contains(&set(RATE_VARIABLE, "144")));
         let plain = plan(Boot::Plain { iso: String::new() });
         assert!(plain.macos_arguments().is_none());
         assert!(plain.qemu_environment().is_empty());
