@@ -234,13 +234,18 @@ in words.
 
 What each request does:
 
-- `watch-screen` hands the plugin a connection to the machine's `mirror.sock`, which speaks as
-  the Linux frame socket protocol says, starting with the plugin's own hello there. A Windows
-  machine with GPU-PV that runs a plugin granted `watch-screen` serves a mirror from its next start. One plugin holds it at a time, until its link closes; a second is told
-  which plugin has it. A mirror that sets `wants_memory` can run alone or share a viewer that
-  also requests host memory. If the primary viewer uses GPU buffers, the daemon closes a
-  host-memory-only mirror in either connection order. A mirror accepting DMA-BUFs can reconnect
-  with `wants_memory = false`. The viewer retains control of buffer placement.
+- `watch-screen` returns a connection to `mirror.sock` on a Windows GPU-PV machine that started
+  with an approved screen reader. The reply grants a socket. The plugin must still send its
+  `Hello` on that socket using the [Linux frame protocol](../linux/frame-socket/src/lib.rs).
+  The primary viewer controls buffer placement. A mirror requesting host memory can run alone
+  or with a viewer that also requests it. If a GPU viewer is present, the daemon closes the
+  host-memory mirror, even if the mirror connected first.
+
+  The plugin link and the frame socket have separate lifetimes. If the frame socket closes, a
+  reader that can import DMA-BUFs can request `watch-screen` again on the same link and send
+  `Hello` with `wants_memory = false` on the new socket. A reader that cannot import them should
+  close its plugin link to release its reservation. Until then, a second plugin is told which
+  plugin holds the reservation. Close both connections when finished.
 - `guest-port` hands a serial port over as a connection, `fds` 1, once the process listening on its
   socket is the machine's own QEMU. A TCP port's answer has `port`, the loopback port QEMU forwards to
   it.

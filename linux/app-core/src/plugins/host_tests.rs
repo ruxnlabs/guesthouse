@@ -454,14 +454,26 @@ fn one_plugin_at_a_time_watches_the_screen_on_a_machine_that_serves_it_a_mirror(
     let (_, there) = daemon.accept().unwrap().expect("the host connected to the mirror");
     assert!(matches!(there.receive().unwrap(), Received::Packet(bytes) if bytes == b"GHFR"));
 
+    // The daemon can close a host-memory mirror when a GPU viewer arrives. Only the
+    // current holder can request a new frame socket until it releases its plugin link.
+    drop(there);
+    drop(mirror);
     second.send(&Request::WatchScreen.packet(3), &[]).unwrap();
     let (answer, _) = answered(&mut host, &second);
     assert_eq!(answer.error, "first watches the screen, and one plugin watches it at a time.");
+    first.send(&Request::WatchScreen.packet(4), &[]).unwrap();
+    let (answer, mut fds) = answered(&mut host, &first);
+    assert_eq!((answer.ok, answer.resources, fds.len()), (true, 1, 1));
+    let retry = std::os::unix::net::UnixDatagram::from(fds.remove(0));
+    retry.send(b"retry").unwrap();
+    let (_, replacement) = daemon.accept().unwrap().expect("the holder reconnected");
+    assert!(matches!(replacement.receive().unwrap(), Received::Packet(bytes) if bytes == b"retry"));
+
     drop(first);
     for _ in 0..5 {
         host.turn(Duration::from_millis(10));
     }
-    second.send(&Request::WatchScreen.packet(4), &[]).unwrap();
+    second.send(&Request::WatchScreen.packet(5), &[]).unwrap();
     let (answer, fds) = answered(&mut host, &second);
     assert_eq!((answer.ok, fds.len()), (true, 1), "the first let go with its link");
     host.end();
