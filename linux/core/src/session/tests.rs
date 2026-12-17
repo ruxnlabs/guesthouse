@@ -215,6 +215,7 @@ mod indirect;
 mod map_bounds;
 mod memory_told;
 mod opening;
+mod pause;
 mod range_view;
 mod restart;
 mod ring_owner;

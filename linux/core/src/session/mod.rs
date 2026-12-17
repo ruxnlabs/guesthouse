@@ -12,6 +12,7 @@ mod handle_use;
 mod indirect;
 mod limits;
 mod mapping;
+mod pause;
 mod reserving;
 #[cfg(test)]
 mod reserving_tests;
@@ -231,6 +232,8 @@ pub struct Session<B, M> {
     /// How many queues of each address space have stopped answering since it last came off the GPU.
     pub(crate) failed_queues: HashMap<SpaceId, u32>,
     pub(crate) faults: FaultRate,
+    /// When the VM was paused, while it is. No deadline runs out meanwhile: see [`Session::pause`].
+    pub(crate) paused_at: Option<Instant>,
 
     /// Where a mapping the host placed sits: address to size and alignment.
     pub(crate) mapped_addresses: HashMap<u64, (u64, u64)>,
@@ -340,6 +343,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             ring_spaces: HashSet::new(),
             failed_queues: HashMap::new(),
             faults: FaultRate::new(),
+            paused_at: None,
             mapped_addresses: HashMap::new(),
             placed_mappings: HashMap::new(),
             mapped_so_far: 0,
