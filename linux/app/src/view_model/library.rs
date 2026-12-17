@@ -142,6 +142,7 @@ fn machine_status(machine: &Machine, status: &Status) -> MachineStatus {
         State::Starting => MachineStatus::Starting,
         State::Installing => MachineStatus::Installing { percent: None, label: "Installing".to_owned() },
         State::Running => MachineStatus::Running,
+        State::Paused => MachineStatus::Paused,
         State::Stopping | State::StoppingStalled => MachineStatus::Stopping,
     }
 }
