@@ -9,6 +9,7 @@
 #ifndef PVG_KOSM_H
 #define PVG_KOSM_H
 
+#include <linux/atomic.h>
 #include <linux/bitmap.h>
 #include <linux/dma-fence.h>
 #include <linux/kref.h>
@@ -105,27 +106,27 @@ struct kosm_reap {
 #define KOSM_REAP_CONTEXT	1
 
 struct pvg_kosm_counts {
-	u64 irqs;		/* vector 2 */
-	u64 woken;		/* contexts woken by it */
-	u64 doorbells;		/* the kernel's own, for the kernel ring */
-	u64 waits;		/* BYPASS_WAIT calls */
-	u64 slept;		/* of them, those that slept */
-	u64 timeouts;
-	u64 fences;
-	u64 fences_late;	/* signalled with an error after the limit */
-	u64 regions;
-	u64 region_bytes;	/* now */
-	u64 region_fails;
-	u64 kring_records;
-	u64 kring_room_waits;
-	u64 alloc_retried;	/* allocations CMA refused at first and tried again */
-	u64 alloc_won;		/* of them, those a later try got */
-	u64 alloc_full;		/* refused at once: the last round of tries failed */
-	u64 owner_ends;		/* contexts ended by their address space's end */
-	u64 piece_regions;	/* regions made of pieces (pvg_kosm_pieces.c) */
-	u64 piece_bytes;	/* now */
-	u64 pieces;		/* now */
-	u64 piece_fails;	/* pieces not had: contiguous memory tried instead */
+	atomic64_t irqs;		/* vector 2 */
+	atomic64_t woken;		/* contexts woken by it */
+	atomic64_t doorbells;		/* the kernel's own, for the kernel ring */
+	atomic64_t waits;		/* BYPASS_WAIT calls */
+	atomic64_t slept;		/* of them, those that slept */
+	atomic64_t timeouts;
+	atomic64_t fences;
+	atomic64_t fences_late;		/* signalled with an error after the limit */
+	atomic64_t regions;
+	atomic64_t region_bytes;	/* now */
+	atomic64_t region_fails;
+	atomic64_t kring_records;
+	atomic64_t kring_room_waits;
+	atomic64_t alloc_retried;	/* allocations CMA refused at first and tried again */
+	atomic64_t alloc_won;		/* of them, those a later try got */
+	atomic64_t alloc_full;		/* refused at once: the last round of tries failed */
+	atomic64_t owner_ends;		/* contexts ended by their address space's end */
+	atomic64_t piece_regions;	/* regions made of pieces (pvg_kosm_pieces.c) */
+	atomic64_t piece_bytes;		/* now */
+	atomic64_t pieces;		/* now */
+	atomic64_t piece_fails;		/* pieces not had: contiguous memory tried instead */
 };
 
 struct pvg_kosm {
@@ -171,8 +172,8 @@ struct pvg_kosm {
 	struct list_head reap;		/* regions and contexts the helper holds */
 	struct delayed_work reap_work;
 	struct delayed_work fence_work;
+	struct work_struct doorbell_work;
 
-	spinlock_t counts_lock;
 	struct pvg_kosm_counts counts;
 
 	/*
@@ -232,6 +233,7 @@ struct pvg_kosm {
 	struct list_head surfaces_dying;
 	struct delayed_work surfaces_work;
 	u64 surface_frees;		/* K_SURFACE_FREE records written: free_seq */
+	u64 surface_free_done;		/* last free_done seen by vector 2 */
 	u64 surfaces_made;
 	u64 surfaces_freed;
 	u64 surfaces_now;		/* with those that wait for their answer */
@@ -300,8 +302,14 @@ struct pvg_kosm_ctx {
 	unsigned int reaping;		/* frees and the close the helper still holds */
 
 	wait_queue_head_t wq;
-	spinlock_t wait_lock;		/* waiters, fences, ctx_wait */
+	spinlock_t wait_lock;		/* waiters, fences, ctx_wait, last_* */
 	unsigned int waiters[KOSM_WAIT_KINDS];
+	u64 last_completed[KOSM_MAX_QUEUES];
+	u64 last_events_seq;
+	u64 last_values_seq;
+	u64 last_consumed;
+	u64 last_compl_head;
+	u32 last_state;
 	struct list_head fences;
 	unsigned int fence_count;
 	u64 fence_context;
@@ -319,6 +327,7 @@ struct pvg_kosm_ctx {
 };
 
 struct pvg_kosm_gate {
+	struct kref ref;
 	struct dma_fence_cb cb;
 	struct dma_fence *fence;
 	struct pvg_kosm_ctx *ctx;	/* holds a reference */
@@ -328,13 +337,9 @@ struct pvg_kosm_gate {
 	u64 value;
 };
 
-static inline void kosm_count(struct pvg_kosm *kosm, u64 *field, u64 n)
+static inline void kosm_count(struct pvg_kosm *kosm, atomic64_t *field, s64 n)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&kosm->counts_lock, flags);
-	*field += n;
-	spin_unlock_irqrestore(&kosm->counts_lock, flags);
+	atomic64_add(n, field);
 }
 
 /*
@@ -412,7 +417,7 @@ void *kosm_pieces_vmap(const struct kosm_pieces *pieces, u64 size);
 /* pvg_kosm_wait.c: who waits, fences and gates. */
 void kosm_ctx_wait_bits(struct pvg_kosm_ctx *ctx);
 void kosm_ctx_signal_locked(struct pvg_kosm_ctx *ctx, int error);
-void kosm_ctx_wake(struct pvg_kosm_ctx *ctx, int error);
+bool kosm_ctx_wake(struct pvg_kosm_ctx *ctx, int error, bool force);
 void kosm_ctx_drop_gates(struct pvg_kosm_ctx *ctx);
 
 #endif /* PVG_KOSM_H */

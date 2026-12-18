@@ -223,6 +223,7 @@ struct pvg_device {
 	 * flip ended or is to end. Under drm.event_lock.
 	 */
 	bool flip_vrr;
+	bool flip_async;
 	s64 vrr_period_ns;
 	ktime_t vrr_last_end;
 	/*
@@ -313,7 +314,7 @@ struct pvg_surface {
 	size_t bytes;		/* a whole number of the Mac's pages */
 	unsigned int page_count;	/* of the guest's pages */
 	struct page **pages;
-	void *vaddr;		/* all of it in one piece, for the kernel */
+	void *vaddr;		/* lazy vmap, when the kernel needs a CPU pointer */
 	/*
 	 * The id the helper knows it by, with KOSM_SURFACE_OWN (bit 31) set,
 	 * or 0 while the helper was not told of it.
@@ -338,6 +339,7 @@ struct pvg_surface {
 
 struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 				       u32 height, u32 format);
+void *pvg_surface_vmap(struct pvg_surface *surface);
 void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
 void pvg_surface_release(struct pvg_surface *surface);
 int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);

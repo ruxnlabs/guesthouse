@@ -11,6 +11,7 @@
  */
 
 #include <linux/dma-resv.h>
+#include <linux/iosys-map.h>
 #include <linux/moduleparam.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -169,6 +170,32 @@ static int pvg_plane_prepare_fb(struct drm_plane *plane,
 	return ret;
 }
 
+/*
+ * Direct scanout buffers are read by the Mac's helper from guest physical
+ * pages and never touched by the guest CPU during a flip, so skip the shadow
+ * plane's vmap() for them.
+ */
+static int pvg_plane_begin_fb_access(struct drm_plane *plane,
+				     struct drm_plane_state *plane_state)
+{
+	struct pvg_device *pvg = to_pvg(plane->dev);
+	struct pvg_surface *surface = pvg_plane_surface(pvg, plane_state);
+
+	if (surface && READ_ONCE(surface->id))
+		return 0;
+	return drm_gem_begin_shadow_fb_access(plane, plane_state);
+}
+
+static void pvg_plane_end_fb_access(struct drm_plane *plane,
+				    struct drm_plane_state *plane_state)
+{
+	struct drm_shadow_plane_state *shadow =
+		to_drm_shadow_plane_state(plane_state);
+
+	if (!iosys_map_is_null(&shadow->map[0]))
+		drm_gem_end_shadow_fb_access(plane, plane_state);
+}
+
 static void pvg_plane_atomic_update(struct drm_plane *plane,
 				    struct pvg_atomic_state *state)
 {
@@ -207,7 +234,8 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 
 		pvg->frame_dirty = true;
 		/* Half floats are never copied (atomic_check). */
-		if (surface || !scanout->pixels || fb->format->cpp[0] != 4)
+		if (surface || !scanout->pixels || fb->format->cpp[0] != 4 ||
+		    iosys_map_is_null(&shadow->data[0]))
 			continue;
 		/* Memory that holds nothing of the picture yet takes all of it. */
 		if (scanout->pixels_fresh)
@@ -242,8 +270,9 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 }
 
 static const struct drm_plane_helper_funcs pvg_plane_helper_funcs = {
-	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
 	.prepare_fb = pvg_plane_prepare_fb,
+	.begin_fb_access = pvg_plane_begin_fb_access,
+	.end_fb_access = pvg_plane_end_fb_access,
 	.atomic_check = pvg_plane_atomic_check,
 	.atomic_update = pvg_plane_atomic_update,
 };
@@ -293,20 +322,15 @@ static void pvg_cursor_hide(struct pvg_device *pvg)
 	pvg->cursor_shown = false;
 }
 
-static void pvg_cursor_atomic_update(struct drm_plane *plane,
-				     struct pvg_atomic_state *state)
+static void pvg_cursor_apply(struct drm_plane *plane,
+			     struct drm_plane_state *plane_state, bool changed)
 {
 	struct pvg_device *pvg = to_pvg(plane->dev);
-	struct drm_plane_state *plane_state =
-		drm_atomic_get_new_plane_state(state, plane);
-	struct drm_plane_state *old_plane_state =
-		drm_atomic_get_old_plane_state(state, plane);
 	struct drm_shadow_plane_state *shadow =
 		to_drm_shadow_plane_state(plane_state);
 	struct drm_framebuffer *fb = plane_state->fb;
 	bool all = pvg_kosm_display_all(pvg);
 	const void *pixels;
-	bool changed;
 	int idx, x, y;
 
 	if (!drm_dev_enter(plane->dev, &idx))
@@ -317,20 +341,12 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 		return;
 	}
 
-	/*
-	 * A move alone leaves the picture as it was told. A helper that was
-	 * not told last has an old picture or none, and is not showing the
-	 * cursor.
-	 */
-	changed = fb != old_plane_state->fb ||
-		  drm_plane_get_damage_clips_count(plane_state) ||
-		  plane_state->hotspot_x != old_plane_state->hotspot_x ||
-		  plane_state->hotspot_y != old_plane_state->hotspot_y;
 	if (!pvg->cursor_told || !all) {
 		pvg_cursor_hide(pvg);
 		changed = true;
 	}
-	pixels = shadow->data[0].vaddr + fb->offsets[0];
+	/* drm_gem_fb_vmap() already includes fb->offsets[0] in shadow->data[0].vaddr. */
+	pixels = shadow->data[0].vaddr;
 	/* The cursor's place is where its hot spot is on the screen. */
 	x = max(plane_state->crtc_x + max(plane_state->hotspot_x, 0), 0);
 	y = max(plane_state->crtc_y + max(plane_state->hotspot_y, 0), 0);
@@ -350,6 +366,94 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 	drm_dev_exit(idx);
 }
 
+static void pvg_cursor_atomic_update(struct drm_plane *plane,
+				     struct pvg_atomic_state *state)
+{
+	struct drm_plane_state *plane_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *old_plane_state =
+		drm_atomic_get_old_plane_state(state, plane);
+	bool changed;
+
+	/*
+	 * A move alone leaves the picture as it was told. A helper that was
+	 * not told last has an old picture or none, and is not showing the
+	 * cursor.
+	 */
+	changed = plane_state->fb != old_plane_state->fb ||
+		  drm_plane_get_damage_clips_count(plane_state) ||
+		  plane_state->hotspot_x != old_plane_state->hotspot_x ||
+		  plane_state->hotspot_y != old_plane_state->hotspot_y;
+	pvg_cursor_apply(plane, plane_state, changed);
+}
+
+static int pvg_cursor_atomic_async_check(struct drm_plane *plane,
+					 struct pvg_atomic_state *state
+#ifdef PVG_DRM_ASYNC_CHECK_FLIP
+					 , bool flip
+#endif
+					 )
+{
+	struct drm_plane_state *new_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *old_state =
+		drm_atomic_get_old_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+#ifdef PVG_DRM_ASYNC_CHECK_FLIP
+	if (flip)
+		return -EINVAL;
+#endif
+	if (!new_state->crtc || !new_state->fb || new_state->fb != old_state->fb)
+		return -EINVAL;
+	if (new_state->crtc_w != old_state->crtc_w ||
+	    new_state->crtc_h != old_state->crtc_h ||
+	    new_state->src_x != old_state->src_x ||
+	    new_state->src_y != old_state->src_y ||
+	    new_state->src_w != old_state->src_w ||
+	    new_state->src_h != old_state->src_h)
+		return -EINVAL;
+	if (new_state->fb->width > PVG_CURSOR_MAX_SIDE ||
+	    new_state->fb->height > PVG_CURSOR_MAX_SIDE)
+		return -EINVAL;
+	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+	if (!crtc_state)
+		return -EINVAL;
+	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
+						   DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING,
+						   true, true);
+}
+
+static void pvg_cursor_atomic_async_update(struct drm_plane *plane,
+					   struct pvg_atomic_state *state)
+{
+	struct drm_plane_state *new_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *old_state = plane->state;
+	bool changed;
+
+	changed = drm_plane_get_damage_clips_count(new_state) ||
+		  new_state->hotspot_x != old_state->hotspot_x ||
+		  new_state->hotspot_y != old_state->hotspot_y;
+
+	old_state->src_x = new_state->src_x;
+	old_state->src_y = new_state->src_y;
+	old_state->src_w = new_state->src_w;
+	old_state->src_h = new_state->src_h;
+	old_state->crtc_x = new_state->crtc_x;
+	old_state->crtc_y = new_state->crtc_y;
+	old_state->crtc_w = new_state->crtc_w;
+	old_state->crtc_h = new_state->crtc_h;
+	old_state->src = new_state->src;
+	old_state->dst = new_state->dst;
+	old_state->hotspot_x = new_state->hotspot_x;
+	old_state->hotspot_y = new_state->hotspot_y;
+	old_state->visible = new_state->visible;
+
+	pvg_cursor_apply(plane, new_state, changed);
+}
+
 static void pvg_cursor_atomic_disable(struct drm_plane *plane,
 				      struct pvg_atomic_state *state)
 {
@@ -367,6 +471,8 @@ static const struct drm_plane_helper_funcs pvg_cursor_helper_funcs = {
 	.atomic_check = pvg_cursor_atomic_check,
 	.atomic_update = pvg_cursor_atomic_update,
 	.atomic_disable = pvg_cursor_atomic_disable,
+	.atomic_async_check = pvg_cursor_atomic_async_check,
+	.atomic_async_update = pvg_cursor_atomic_async_update,
 };
 
 static enum drm_mode_status
@@ -433,8 +539,18 @@ static void pvg_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 		drm_dev_exit(idx);
 	}
-	if (crtc->state->event)
-		pvg->flips.by_timer++;
+	if (crtc->state->event) {
+		if (crtc->state->async_flip) {
+			spin_lock_irq(&crtc->dev->event_lock);
+			if (crtc->state->event) {
+				drm_crtc_send_vblank_event(crtc, crtc->state->event);
+				crtc->state->event = NULL;
+			}
+			spin_unlock_irq(&crtc->dev->event_lock);
+		} else {
+			pvg->flips.by_timer++;
+		}
+	}
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }
 
@@ -586,13 +702,18 @@ static void pvg_atomic_commit_tail(struct pvg_atomic_state *state)
 {
 	struct drm_device *drm = state->dev;
 	struct pvg_device *pvg = to_pvg(drm);
+	struct drm_crtc_state *new_crtc = drm_atomic_get_new_crtc_state(state, &pvg->crtc);
+	bool wait_flip;
 
 	drm_atomic_helper_commit_modeset_disables(drm, state);
 	drm_atomic_helper_commit_modeset_enables(drm, state);
 	drm_atomic_helper_commit_planes(drm, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	drm_atomic_helper_fake_vblank(state);
+	/* Read the commit's CRTC state before hw_done() allows a later commit
+	 * to replace and free it. */
+	wait_flip = pvg_flip_commit_waits(pvg, new_crtc ? new_crtc : pvg->crtc.state);
 	drm_atomic_helper_commit_hw_done(state);
-	if (pvg_flip_commit_waits(pvg, pvg->crtc.state))
+	if (wait_flip)
 		drm_atomic_helper_wait_for_flip_done(drm, state);
 	else
 		drm_atomic_helper_wait_for_vblanks(drm, state);
@@ -687,6 +808,7 @@ int pvg_kms_init(struct pvg_device *pvg)
 	drm->mode_config.min_height = 1;
 	drm->mode_config.max_width = PVG_MAX_SIDE;
 	drm->mode_config.max_height = PVG_MAX_SIDE;
+	drm->mode_config.async_page_flip = true;
 
 	ret = drm_universal_plane_init(drm, &pvg->plane, 1, &pvg_plane_funcs,
 				       pvg_plane_formats,
