@@ -463,6 +463,9 @@ impl VmHost for LocalHost<'_> {
         if started.is_ok() && run.is_some() {
             crate::throwaway::note_started(self.context, machine);
         }
+        if started.is_ok() {
+            crate::cpu_scheduling::start(self.context, machine);
+        }
         started
     }
 

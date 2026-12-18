@@ -2,15 +2,21 @@
 
 A compile inside a VM can compete with the Linux desktop for CPU time. A host scheduling control would let the user try background mode for just that machine. Keep its virtual CPU count, allowed cores, cache preference and nice values unchanged.
 
+## What this draft implements
+
+On a Linux host, open **Hardware → Processor and Memory → Host Scheduling**. The [controller](../linux/app-core/src/cpu_scheduling.rs) supports all three choices below. It offers Automatic when Linux exposes CPU pressure. Hardware shows the verified policy and the reason for the current state while the [vCPU worker](../linux/app-core/src/vcpu_control.rs) runs. Existing machines stay on Default.
+
+The worker uses the Linux host's `chrt` command and reads the policy back from each vCPU thread. It runs independently of the viewer. Selecting Default releases its changes. The initial thread set is fixed for the lifetime of the worker. Recovery after a forced worker exit and rediscovery across suspend are still open.
+
 ## Hardware
 
 | Host scheduling | Requested behavior |
 | --- | --- |
 | Default | Preserve the policy the VM started with. |
 | Background | Request SCHED_BATCH for eligible vCPU threads while this setting is active. |
-| Automatic (experimental) | Request background mode during sustained CPU pressure and release it when pressure subsides. |
+| Automatic | Request background mode during sustained CPU pressure and release it when pressure subsides. |
 
-Start with Default and Background. Keep automatic mode experimental until repeatable tests show when it helps. Show the requested mode and the effective policy separately. A machine set to Automatic can still show **Standard · Waiting for sustained CPU pressure**.
+Keep Default selected until repeatable tests show where Automatic helps. Show the requested mode and the effective policy separately. A machine set to Automatic can still show **Standard · Waiting for sustained CPU pressure**.
 
 ## Applying a change
 
@@ -21,7 +27,7 @@ Start with Default and Background. Keep automatic mode experimental until repeat
 
 ## Evaluating automatic mode
 
-One candidate samples the Linux CPU pressure indicator `some avg10` once a second. After three consecutive readings at or above 8%, request background mode. After 15 below 2%, restore the prior policy. On missing or stale data, release the request. Pressure measures time waiting for CPU. The percentage does not scale with the number of physical cores or SMT threads.
+Automatic samples the Linux CPU pressure indicator `some avg10` once a second. After three consecutive readings at or above 8%, request background mode. After 15 below 2%, restore the prior policy. On missing or stale data, release the request. Pressure measures time waiting for CPU. The percentage does not scale with the number of physical cores or SMT threads.
 
 Record each transition and its reason. Compare host wake-up delays and guest throughput in the same interval. Include tail latency, frame times and runs in which the policy never changed. Keep affinity, guest size and cache preference constant within each comparison.
 
