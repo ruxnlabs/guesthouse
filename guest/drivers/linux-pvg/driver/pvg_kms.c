@@ -10,9 +10,11 @@
  * pvg_scanout_ops (pvg_kosm_scanout.c).
  */
 
+#include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
 #include <linux/iosys-map.h>
 #include <linux/moduleparam.h>
+#include <linux/slab.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
@@ -146,17 +148,72 @@ static struct pvg_surface *pvg_plane_surface(struct pvg_device *pvg,
 	return surface;
 }
 
+struct pvg_plane_state {
+	struct drm_shadow_plane_state base;
+	struct pvg_show_wait wait;
+};
+
+static inline struct pvg_plane_state *
+to_pvg_plane_state(struct drm_plane_state *state)
+{
+	return container_of(state, struct pvg_plane_state, base.base);
+}
+
+static void pvg_plane_destroy_state(struct drm_plane *plane,
+				    struct drm_plane_state *state)
+{
+	struct pvg_plane_state *pstate = to_pvg_plane_state(state);
+
+	__drm_gem_destroy_shadow_plane_state(&pstate->base);
+	kfree(pstate);
+}
+
+static void pvg_plane_reset(struct drm_plane *plane)
+{
+	struct pvg_plane_state *pstate;
+
+	if (plane->state) {
+		pvg_plane_destroy_state(plane, plane->state);
+		plane->state = NULL;
+	}
+	pstate = kzalloc(sizeof(*pstate), GFP_KERNEL);
+	if (!pstate)
+		return;
+	__drm_gem_reset_shadow_plane(plane, &pstate->base);
+}
+
+static struct drm_plane_state *
+pvg_plane_duplicate_state(struct drm_plane *plane)
+{
+	struct pvg_plane_state *pstate;
+
+	if (WARN_ON(!plane->state))
+		return NULL;
+	pstate = kzalloc(sizeof(*pstate), GFP_KERNEL);
+	if (!pstate)
+		return NULL;
+	__drm_gem_duplicate_shadow_plane_state(plane, &pstate->base);
+	/* A wait belongs to one commit's fence; the next commit starts clear. */
+	return &pstate->base.base;
+}
+
 /*
  * A buffer's surface is told to the helper when it is first to be shown,
- * and keeps its id until the buffer is freed.
+ * and keeps its id until the buffer is freed. When the helper supports
+ * KOSM_FEATURE_SHOW_WAIT and the direct-scanout plane's in-fence is an
+ * unsignaled Kosmodrom BYPASS_FENCE, hand the dependency to K_SHOW and clear
+ * plane_state->fence so drm_atomic_helper_wait_for_fences() does not stall
+ * the guest CPU on the render completion IRQ.
  */
 static int pvg_plane_prepare_fb(struct drm_plane *plane,
 				struct drm_plane_state *plane_state)
 {
 	struct pvg_device *pvg = to_pvg(plane->dev);
+	struct pvg_plane_state *pstate = to_pvg_plane_state(plane_state);
 	struct pvg_surface *surface;
 	int idx, ret;
 
+	memset(&pstate->wait, 0, sizeof(pstate->wait));
 	ret = drm_gem_plane_helper_prepare_fb(plane, plane_state);
 	if (ret)
 		return ret;
@@ -167,7 +224,14 @@ static int pvg_plane_prepare_fb(struct drm_plane *plane,
 		return -ENODEV;
 	ret = pvg_surface_map(pvg, surface);
 	drm_dev_exit(idx);
-	return ret;
+	if (ret)
+		return ret;
+	if (plane_state->fence &&
+	    pvg_kosm_fence_extract(pvg, plane_state->fence, &pstate->wait)) {
+		dma_fence_put(plane_state->fence);
+		plane_state->fence = NULL;
+	}
+	return 0;
 }
 
 /*
@@ -205,8 +269,8 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 		drm_atomic_get_new_plane_state(state, plane);
 	struct drm_plane_state *old_plane_state =
 		drm_atomic_get_old_plane_state(state, plane);
-	struct drm_shadow_plane_state *shadow =
-		to_drm_shadow_plane_state(plane_state);
+	struct pvg_plane_state *pstate = to_pvg_plane_state(plane_state);
+	struct drm_shadow_plane_state *shadow = &pstate->base;
 	struct drm_framebuffer *fb = plane_state->fb;
 	struct pvg_surface *surface;
 	struct drm_atomic_helper_damage_iter iter;
@@ -260,12 +324,18 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 	}
 	/*
 	 * The commit waited for the fences of the buffer's memory before it
-	 * came here, so a queued draw into it is done. Count what would go out
-	 * undrawn if it had not.
+	 * came here (or pipelined a BYPASS_FENCE wait onto K_SHOW), so a
+	 * queued draw into it is ordered before display scanout. Count what
+	 * would go out undrawn otherwise.
 	 */
-	if (surface && !dma_resv_test_signaled(fb->obj[0]->resv, DMA_RESV_USAGE_WRITE))
+	if (surface && !pstate->wait.commit_no &&
+	    !dma_resv_test_signaled(fb->obj[0]->resv, DMA_RESV_USAGE_WRITE))
 		pvg->frames.undrawn++;
 	pvg->frame_surface = surface;
+	if (surface)
+		pvg->frame_wait = pstate->wait;
+	else
+		memset(&pvg->frame_wait, 0, sizeof(pvg->frame_wait));
 	drm_dev_exit(idx);
 }
 
@@ -278,6 +348,15 @@ static const struct drm_plane_helper_funcs pvg_plane_helper_funcs = {
 };
 
 static const struct drm_plane_funcs pvg_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.reset = pvg_plane_reset,
+	.atomic_duplicate_state = pvg_plane_duplicate_state,
+	.atomic_destroy_state = pvg_plane_destroy_state,
+};
+
+static const struct drm_plane_funcs pvg_cursor_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
 	.destroy = drm_plane_cleanup,
@@ -522,14 +601,16 @@ static void pvg_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct pvg_device *pvg = to_pvg(crtc->dev);
 	struct pvg_scanout *scanout = &pvg->scanout;
 	struct pvg_surface *surface = pvg->frame_surface;
+	struct pvg_show_wait wait = pvg->frame_wait;
 	bool dirty = pvg->frame_dirty && (surface || scanout->pixels);
 	int idx;
 
 	pvg->frame_dirty = false;
 	pvg->frame_surface = NULL;
+	memset(&pvg->frame_wait, 0, sizeof(pvg->frame_wait));
 	if (dirty && drm_dev_enter(crtc->dev, &idx)) {
 		pvg_flip_take(pvg, crtc->state);
-		if (scanout->ops->flush(pvg, surface)) {
+		if (scanout->ops->flush(pvg, surface, wait.commit_no ? &wait : NULL)) {
 			/* No frame went out, so no word will come for it. */
 			pvg_flip_cancel(pvg);
 		} else if (surface) {
@@ -826,7 +907,7 @@ int pvg_kms_init(struct pvg_device *pvg)
 		goto err_scanout;
 	drm_plane_enable_fb_damage_clips(&pvg->plane);
 
-	ret = drm_universal_plane_init(drm, &pvg->cursor, 1, &pvg_plane_funcs,
+	ret = drm_universal_plane_init(drm, &pvg->cursor, 1, &pvg_cursor_funcs,
 				       pvg_cursor_formats,
 				       ARRAY_SIZE(pvg_cursor_formats),
 				       NULL, DRM_PLANE_TYPE_CURSOR, NULL);

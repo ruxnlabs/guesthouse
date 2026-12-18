@@ -58,6 +58,35 @@ static const struct dma_fence_ops kosm_fence_ops = {
 };
 
 /*
+ * If fence is an unsignaled BYPASS_FENCE from the current helper epoch and
+ * the helper advertises KOSM_FEATURE_SHOW_WAIT, extract the producer queue
+ * commit so K_SHOW can order the display read on the Mac GPU instead of
+ * stalling the guest CPU on the completion IRQ.
+ */
+bool pvg_kosm_fence_extract(struct pvg_device *pvg, struct dma_fence *fence,
+			    struct pvg_show_wait *out)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+	struct pvg_kosm_fence *f;
+
+	if (!kosm || !fence || fence->ops != &kosm_fence_ops)
+		return false;
+	if (!READ_ONCE(kosm->show_wait) || kosm_helper_gone(kosm))
+		return false;
+	if (dma_fence_is_signaled(fence))
+		return false;
+	f = container_of(fence, struct pvg_kosm_fence, base);
+	if (f->epoch != READ_ONCE(kosm->helper_epoch) || !f->base.seqno)
+		return false;
+	out->ctx_index = f->ctx_index;
+	out->open_serial = f->open_serial;
+	out->epoch = f->epoch;
+	out->queue = f->queue;
+	out->commit_no = f->base.seqno;
+	return true;
+}
+
+/*
  * Signals the context's fences the helper has completed, or all of them
  * with an error. Called with wait_lock held, which guards the list; each
  * fence is signalled under its own lock inside it. Closing the file calls
@@ -248,6 +277,9 @@ int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *fi
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 	if (!fence)
 		return -ENOMEM;
+	fence->ctx_index = ctx->index;
+	fence->open_serial = ctx->open_serial;
+	fence->epoch = ctx->epoch;
 	fence->queue = args->queue;
 	fence->made = jiffies;
 	INIT_LIST_HEAD(&fence->link);

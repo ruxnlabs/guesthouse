@@ -170,7 +170,8 @@ static int pvg_kosm_scanout_pixels(struct pvg_device *pvg)
 	return 0;
 }
 
-static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *surface)
+static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *surface,
+				  const struct pvg_show_wait *wait)
 {
 	struct pvg_kosm_scanout *backend = pvg->scanout.backend;
 	struct pvg_surface *target;
@@ -182,7 +183,7 @@ static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *su
 		mutex_unlock(&backend->lock);
 		return -ENODEV;
 	}
-	ret = pvg_kosm_display_show(pvg, target);
+	ret = pvg_kosm_display_show(pvg, target, surface ? wait : NULL);
 	if (!ret) {
 		WRITE_ONCE(pvg->kosm_shown, target->id);
 		/* Keep a cached copy surface across alternating frames; reap once idle. */
@@ -208,7 +209,7 @@ static void pvg_kosm_scanout_disable(struct pvg_device *pvg)
 	}
 	memset(pvg->scanout.pixels, 0, backend->copy->bytes);
 	pvg->scanout.pixels_fresh = true;
-	pvg_kosm_scanout_flush(pvg, NULL);
+	pvg_kosm_scanout_flush(pvg, NULL, NULL);
 }
 
 /*

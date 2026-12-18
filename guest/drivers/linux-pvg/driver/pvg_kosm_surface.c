@@ -281,7 +281,7 @@ void pvg_kosm_surface_show_again(struct pvg_device *pvg)
 	mutex_lock(&kosm->surfaces_lock);
 	list_for_each_entry(surface, &kosm->surfaces_live, link) {
 		if (surface->id == id) {
-			pvg_kosm_display_show(pvg, surface);
+			pvg_kosm_display_show(pvg, surface, NULL);
 			break;
 		}
 	}

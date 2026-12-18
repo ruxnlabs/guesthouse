@@ -40,7 +40,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the thread tries again to hand out a picture that found no free slot, while the
 /// guest shows nothing new.
@@ -129,6 +129,9 @@ pub struct Show {
     pub told: ShowTold,
     /// The library's texture over the surface (protocol 1.9); none if it gave none.
     pub texture: Option<Arc<own::Texture>>,
+    /// Optional GPU shared event and value to wait on before reading `texture`
+    /// (`KOSM_FEATURE_SHOW_WAIT`).
+    pub wait: Option<(own::WaitEvent, u64)>,
 }
 
 /// A picture copied out of a slot: width, height, and four bytes a pixel, blue first (BGRA), or
@@ -364,6 +367,9 @@ struct Export {
     own: Option<own::Queue>,
     /// The library's texture over the surface on show, if it is one the library keeps.
     texture: Option<Arc<own::Texture>>,
+    /// Optional GPU wait event for the pending frame, cleared once its export command buffer is
+    /// committed.
+    wait: Option<(own::WaitEvent, u64)>,
     counts: Arc<Counts>,
     in_flight: Arc<AtomicUsize>,
     wake: Sender<Shown>,
@@ -392,6 +398,7 @@ impl Drop for Export {
     fn drop(&mut self) {
         // The thread ends: no texture stays over a guest's surface.
         self.texture = None;
+        self.wait = None;
     }
 }
 
@@ -422,6 +429,14 @@ impl Export {
         let surface = self.surface;
         let format = self.surface_format;
         let copied = Arc::clone(&self.copied);
+        // When GPU-fence pipelining waits on the producer commit, defer `told(seq, completed)`
+        // until Metal finishes the wait+blit so DRM PAGE_FLIP_COMPLETE, VRR pacing, and buffer
+        // reuse never run ahead of the producer's rendering.
+        let deferred_told = if self.wait.is_some() {
+            Arc::new(Mutex::new(self.untold.take()))
+        } else {
+            Arc::new(Mutex::new(None))
+        };
         let drawn = if let Some((event, signal_value)) = self.publisher.next_gpu_event() {
             let host_time = Publisher::now();
             let seq_cell = Arc::new(AtomicU64::new(0));
@@ -436,6 +451,7 @@ impl Export {
             let done_flight = Arc::clone(&self.in_flight);
             let done_wake = self.wake.clone();
             let done_seq = Arc::clone(&seq_cell);
+            let done_told = Arc::clone(&deferred_told);
             let done = Box::new(move |completed: bool| {
                 let seq = done_seq.load(Ordering::Acquire);
                 done_publisher.complete_gpu(index, generation, host_time, seq, completed);
@@ -443,6 +459,14 @@ impl Export {
                     done_counts.failed.fetch_add(1, Ordering::Relaxed);
                 } else if let Some(surface) = surface {
                     note_copied(&done_counts, &copied, index, surface, format);
+                }
+                if let Some((show_seq, told)) =
+                    done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+                {
+                    if completed {
+                        done_counts.shown.fetch_add(1, Ordering::Relaxed);
+                    }
+                    told(show_seq, completed);
                 }
                 done_flight.fetch_sub(1, Ordering::Release);
                 let _ = done_wake.send(Shown::Completed);
@@ -454,6 +478,7 @@ impl Export {
             let publisher = Arc::clone(&self.publisher);
             let counts = Arc::clone(&self.counts);
             let wake = self.wake.clone();
+            let done_told = Arc::clone(&deferred_told);
             let done = Box::new(move |completed: bool| {
                 if completed {
                     publisher.publish_slot(index, generation);
@@ -464,6 +489,14 @@ impl Export {
                     publisher.cancel_slot(index, generation);
                     counts.failed.fetch_add(1, Ordering::Relaxed);
                 }
+                if let Some((show_seq, told)) =
+                    done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+                {
+                    if completed {
+                        counts.shown.fetch_add(1, Ordering::Relaxed);
+                    }
+                    told(show_seq, completed);
+                }
                 in_flight.fetch_sub(1, Ordering::Release);
                 let _ = wake.send(Shown::Completed);
             });
@@ -473,7 +506,11 @@ impl Export {
         };
 
         if drawn == Showing::Committed {
+            self.wait = None;
             return Outcome::Published;
+        }
+        if self.untold.is_none() {
+            self.untold = deferred_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         }
         self.in_flight.fetch_sub(1, Ordering::Release);
         self.publisher.cancel(slot);
@@ -502,7 +539,10 @@ impl Export {
                     if self.own.is_none() {
                         self.own = own::Queue::new();
                     }
-                    self.own.as_ref().map_or(Showing::Failed, |queue| queue.show(&texture, slot, event, done))
+                    let wait = self.wait.as_ref().map(|(ev, val)| (ev, *val));
+                    self.own
+                        .as_ref()
+                        .map_or(Showing::Failed, |queue| queue.show(&texture, slot, wait, event, done))
                 }
                 (Some(_), None) => Showing::Refused,
                 (None, _) => Showing::Failed,
@@ -514,6 +554,7 @@ impl Export {
     /// surface still without an answer gets it, so no flip waits for one.
     fn display_takes_over(&mut self, shown: bool) {
         self.texture = None;
+        self.wait = None;
         self.surface = None;
         *self.copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.counts.by_kosm.store(false, Ordering::Relaxed);
@@ -530,6 +571,7 @@ impl Export {
                 self.surface = Some(show.surface);
                 self.surface_format = show.format;
                 self.texture = show.texture;
+                self.wait = show.wait;
                 self.untold = Some((show.seq, show.told));
                 self.counts.by_kosm.store(true, Ordering::Relaxed);
             }
@@ -561,7 +603,11 @@ impl Export {
         if self.surface.is_some_and(|surface| surface.mapping == mapping) {
             self.surface = None;
             self.texture = None;
+            self.wait = None;
             self.plan.tried(&Outcome::NotDrawn);
+            if let Some((seq, told)) = self.untold.take() {
+                told(seq, false);
+            }
         }
     }
 
@@ -610,6 +656,8 @@ impl Export {
         if outcome == Outcome::Refused {
             // The guest hears of it.
             self.display_takes_over(false);
+        } else if outcome == Outcome::NoSlot && self.wait.is_some() {
+            // A wait-pipelined frame waits for a free slot so `told` stays ordered after GPU work.
         } else if let Some((seq, told)) = self.untold.take() {
             // Its copy is committed, or the readers hold every slot and it is owed to them: the
             // guest's flip waits for neither the GPU nor a reader.
@@ -648,9 +696,17 @@ impl Export {
     }
 
     /// Waits for any committed GPU export command buffers to finish before freeing slot textures
-    /// or ending the thread.
+    /// or ending the thread. Bounded so a wedged Metal queue cannot hang shutdown.
     fn drain_in_flight(&mut self, shown: &Receiver<Shown>) {
+        let deadline = Instant::now() + Duration::from_secs(3);
         while self.in_flight.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "pvg-host: export shutdown timed out with {} copy(s) still in flight",
+                    self.in_flight.load(Ordering::Acquire)
+                );
+                return;
+            }
             match self.next(shown) {
                 Ok(Shown::Completed) => self.count(),
                 Ok(ev @ Shown::Surface(_)) => self.take(ev),
@@ -740,6 +796,7 @@ pub fn start(
         publisher: Arc::new(publisher),
         own: None,
         texture: None,
+        wait: None,
         counts: Arc::clone(&counts),
         in_flight: Arc::new(AtomicUsize::new(0)),
         wake,

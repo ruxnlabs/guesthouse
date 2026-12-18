@@ -184,10 +184,12 @@ struct pvg_kosm {
 	 * show_refused the helper's count as the sender last saw it.
 	 */
 	bool display;
+	bool show_wait;		/* KOSM_FEATURE_SHOW_WAIT: K_SHOW carries GPU wait */
 	u64 show_seq;
 	u64 show_done;
 	u64 show_refused;
 	u64 shows;		/* records sent */
+	u64 shows_wait;		/* of them, pipelined with KOSM_SHOW_WAIT_COMMIT */
 	u64 shown;		/* of them, answered while their flip waited */
 	u64 shows_failed;	/* not sent: no room in the ring, or the helper gone */
 	u64 shows_refused;	/* records the helper showed nothing for */
@@ -276,6 +278,9 @@ struct pvg_kosm_fence {
 	struct dma_fence base;
 	spinlock_t lock;		/* base's */
 	struct list_head link;		/* among ctx->fences, under wait_lock */
+	u32 ctx_index;
+	u32 open_serial;
+	u32 epoch;
 	u32 queue;
 	unsigned long made;		/* jiffies */
 };

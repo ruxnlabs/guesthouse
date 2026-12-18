@@ -521,6 +521,7 @@ static void kosm_restart(struct work_struct *work)
 	ret = pvg_kosm_surfaces_again(kosm);
 	if (!ret) {
 		pvg_kosm_display_reset(kosm);
+		WRITE_ONCE(kosm->show_wait, kosm->display && (features & KOSM_FEATURE_SHOW_WAIT));
 		WRITE_ONCE(kosm->gone, false);
 	}
 	mutex_unlock(&kosm->kring_lock);

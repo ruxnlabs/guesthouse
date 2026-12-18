@@ -50,6 +50,7 @@ type UnmapFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void, u64);
 type IrqFn = unsafe extern "C" fn(*mut c_void);
 type LogFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
 type ShowFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u64);
+type ShowWaitFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u64, *mut c_void, u64);
 type DisplayFn = unsafe extern "C" fn(*mut c_void, *const DisplayEvent);
 
 /// `struct kosm_host_display_event` of kosm_host.h: what the guest's kernel says of the display
@@ -107,6 +108,9 @@ struct Config {
     display: Option<DisplayFn>,
     /// Host exporter formats for owned surfaces. Older dylibs read only their known prefix.
     owned_scanout_flags: u64,
+    /// Optional K_SHOW callback carrying a retained `MTLSharedEvent` to wait on before reading the
+    /// surface (`KOSM_FEATURE_SHOW_WAIT`). Older dylibs ignore fields past `owned_scanout_flags`.
+    show_wait: Option<ShowWaitFn>,
 }
 
 /// `struct kosm_host_stats` of kosm_host.h.
@@ -328,6 +332,38 @@ fn show_format(mtl_format: u32) -> Option<u32> {
     }
 }
 
+fn show_inner(
+    shared: &Shared,
+    mapping: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    format: u32,
+    seq: u64,
+    wait: Option<(own::WaitEvent, u64)>,
+) {
+    let gate = Arc::clone(&shared.gate);
+    let Some(format) = show_format(format) else {
+        gate.tell(seq, false);
+        return;
+    };
+    let surface = ShownSurface { mapping, width, height, pitch };
+    // One the dylib keeps itself comes with the dylib's texture over it; without that texture
+    // there is nothing to show it from.
+    let texture = (mapping & own::OWN != 0).then(|| gate.texture(surface).map(Arc::new));
+    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
+    let sent = !matches!(texture, Some(None))
+        && shared.export.as_ref().is_some_and(|export| {
+            let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let show =
+                Show { surface, format, seq, told: Arc::clone(&told), texture: texture.flatten(), wait };
+            export.send(Shown::Surface(show)).is_ok()
+        });
+    if !sent {
+        told(seq, false);
+    }
+}
+
 /// `kosm_host_show_fn`: the guest's kernel says the display shows this surface from now on. The
 /// words are the guest's; the export's thread checks them against the library's texture before it reads
 /// anything, and answers through the gate. With no export thread left the answer is "not shown".
@@ -342,25 +378,28 @@ unsafe extern "C" fn show(
 ) {
     // SAFETY: as in `map`.
     let shared = unsafe { &*(user as *const Shared) };
-    let gate = Arc::clone(&shared.gate);
-    let Some(format) = show_format(format) else {
-        gate.tell(seq, false);
-        return;
-    };
-    let surface = ShownSurface { mapping, width, height, pitch };
-    // One the dylib keeps itself comes with the dylib's texture over it; without that texture
-    // there is nothing to show it from.
-    let texture = (mapping & own::OWN != 0).then(|| gate.texture(surface).map(Arc::new));
-    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
-    let sent = !matches!(texture, Some(None))
-        && shared.export.as_ref().is_some_and(|export| {
-            let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show = Show { surface, format, seq, told: Arc::clone(&told), texture: texture.flatten() };
-            export.send(Shown::Surface(show)).is_ok()
-        });
-    if !sent {
-        told(seq, false);
-    }
+    show_inner(shared, mapping, width, height, pitch, format, seq, None);
+}
+
+/// `kosm_host_show_wait_fn`: like `show`, plus an optional retained `MTLSharedEvent` and value
+/// that the export queue waits on before reading the surface.
+unsafe extern "C" fn show_wait(
+    user: *mut c_void,
+    mapping: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    format: u32,
+    seq: u64,
+    wait_event: *mut c_void,
+    wait_value: u64,
+) {
+    // SAFETY: as in `map`; `wait_event`, if non-null, is retained once for us by the dylib.
+    let wait = unsafe { own::WaitEvent::from_retained(wait_event) }
+        .filter(|_| wait_value > 0)
+        .map(|event| (event, wait_value));
+    let shared = unsafe { &*(user as *const Shared) };
+    show_inner(shared, mapping, width, height, pitch, format, seq, wait);
 }
 
 /// `kosm_host_display_fn`: the guest's kernel says whose the display is, where its cursor is, or
@@ -593,6 +632,7 @@ pub fn start(
         } else {
             0
         },
+        show_wait: shows.then_some(show_wait as ShowWaitFn),
     };
     // SAFETY: `config` and everything it points to live through the call; the pages stay mapped
     // by `shared.memory`, the doorbell by `Running`, until stop.
@@ -664,8 +704,10 @@ mod tests {
     #[test]
     fn config_is_kosm_host_config() {
         // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
-        // dylib reads (128 bytes), show at 128 is the display's and display at 136 the rest of it.
-        assert_eq!(std::mem::size_of::<Config>(), 152);
+        // dylib reads (128 bytes), show at 128 is the display's, display at 136 the rest of it,
+        // owned_scanout_flags at 144, and show_wait at 152.
+        assert_eq!(std::mem::size_of::<Config>(), 160);
+        assert_eq!(std::mem::offset_of!(Config, show_wait), 152);
         assert_eq!(std::mem::offset_of!(Config, owned_scanout_flags), 144);
         assert_eq!(std::mem::offset_of!(Config, display), 136);
         assert_eq!(std::mem::size_of::<DisplayEvent>(), 48);
