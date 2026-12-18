@@ -114,6 +114,7 @@ struct pvg_kosm_counts {
 	atomic64_t timeouts;
 	atomic64_t fences;
 	atomic64_t fences_late;		/* signalled with an error after the limit */
+	atomic64_t ctx_waits;		/* direct cross-context GPU waits via FENCE_INFO */
 	atomic64_t regions;
 	atomic64_t region_bytes;	/* now */
 	atomic64_t region_fails;
@@ -185,6 +186,7 @@ struct pvg_kosm {
 	 */
 	bool display;
 	bool show_wait;		/* KOSM_FEATURE_SHOW_WAIT: K_SHOW carries GPU wait */
+	bool queue_wait_ctx;	/* KOSM_FEATURE_QUEUE_WAIT_CTX: direct cross-ctx GPU wait */
 	u64 show_seq;
 	u64 show_done;
 	u64 show_refused;

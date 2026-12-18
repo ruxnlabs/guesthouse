@@ -522,6 +522,7 @@ static void kosm_restart(struct work_struct *work)
 	if (!ret) {
 		pvg_kosm_display_reset(kosm);
 		WRITE_ONCE(kosm->show_wait, kosm->display && (features & KOSM_FEATURE_SHOW_WAIT));
+		WRITE_ONCE(kosm->queue_wait_ctx, (features & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0);
 		WRITE_ONCE(kosm->gone, false);
 	}
 	mutex_unlock(&kosm->kring_lock);
@@ -623,6 +624,8 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 			 KOSM_VERSION_MAJOR, KOSM_VERSION_MINOR);
 		goto none;
 	}
+	kosm->queue_wait_ctx =
+		(READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0;
 	pvg_kosm_display_init(kosm);
 	pvg_kosm_surfaces_init(kosm);
 	pvg->kosm = kosm;
@@ -800,14 +803,15 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 		   (u64)atomic64_read(&kosm->counts.slept),
 		   (u64)atomic64_read(&kosm->counts.timeouts),
 		   (u64)atomic64_read(&kosm->counts.doorbells));
-	seq_printf(m, "kosm: regions %llu (%llu bytes now, %llu refused), kring records %llu room waits %llu, fences %llu late %llu\n",
+	seq_printf(m, "kosm: regions %llu (%llu bytes now, %llu refused), kring records %llu room waits %llu, fences %llu late %llu, ctx_waits %llu\n",
 		   (u64)atomic64_read(&kosm->counts.regions),
 		   (u64)atomic64_read(&kosm->counts.region_bytes),
 		   (u64)atomic64_read(&kosm->counts.region_fails),
 		   (u64)atomic64_read(&kosm->counts.kring_records),
 		   (u64)atomic64_read(&kosm->counts.kring_room_waits),
 		   (u64)atomic64_read(&kosm->counts.fences),
-		   (u64)atomic64_read(&kosm->counts.fences_late));
+		   (u64)atomic64_read(&kosm->counts.fences_late),
+		   (u64)atomic64_read(&kosm->counts.ctx_waits));
 	seq_printf(m, "kosm: allocations retried %llu won %llu, refused at once %llu, contexts ended with their owner %llu\n",
 		   (u64)atomic64_read(&kosm->counts.alloc_retried),
 		   (u64)atomic64_read(&kosm->counts.alloc_won),

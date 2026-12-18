@@ -8,10 +8,12 @@
  */
 
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-unwrap.h>
 #include <linux/file.h>
 #include <linux/hrtimer.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/sync_file.h>
 
 #include "pvg_kosm.h"
@@ -57,33 +59,92 @@ static const struct dma_fence_ops kosm_fence_ops = {
 	.get_timeline_name = kosm_fence_timeline,
 };
 
+enum kosm_fence_extract_result {
+	KOSM_FENCE_NONE = 0,	/* foreign, wrong epoch, or multiple producer queues */
+	KOSM_FENCE_SIGNALED,	/* all component fences are already signaled */
+	KOSM_FENCE_CTX_WAIT,	/* single unsignaled (ctx, serial, epoch, queue) + max commit_no */
+};
+
 /*
- * If fence is an unsignaled BYPASS_FENCE from the current helper epoch and
- * the helper advertises KOSM_FEATURE_SHOW_WAIT, extract the producer queue
- * commit so K_SHOW can order the display read on the Mac GPU instead of
- * stalling the guest CPU on the completion IRQ.
+ * Unwrap dma_fence_chain / dma_fence_array containers and extract a single
+ * unsignaled Kosmodrom producer queue commit from the current helper epoch.
+ * Runs the iterator to completion so cursor reference handling stays balanced
+ * across all kernel versions.
+ */
+static enum kosm_fence_extract_result
+kosm_fence_extract_raw(struct pvg_kosm *kosm, struct dma_fence *fence,
+		       struct pvg_show_wait *out)
+{
+	struct dma_fence_unwrap iter;
+	struct dma_fence *cur;
+	struct pvg_show_wait found = {};
+	bool have = false;
+	bool fallback = false;
+	u32 epoch;
+
+	if (!kosm || !fence)
+		return KOSM_FENCE_NONE;
+	if (dma_fence_is_signaled(fence))
+		return KOSM_FENCE_SIGNALED;
+	if (kosm_helper_gone(kosm))
+		return KOSM_FENCE_NONE;
+	epoch = READ_ONCE(kosm->helper_epoch);
+
+	dma_fence_unwrap_for_each(cur, &iter, fence) {
+		struct pvg_kosm_fence *f;
+
+		if (fallback || dma_fence_is_signaled(cur))
+			continue;
+		if (cur->ops != &kosm_fence_ops) {
+			fallback = true;
+			continue;
+		}
+		f = container_of(cur, struct pvg_kosm_fence, base);
+		if (f->epoch != epoch || !f->base.seqno) {
+			fallback = true;
+			continue;
+		}
+		if (!have) {
+			found.ctx_index = f->ctx_index;
+			found.open_serial = f->open_serial;
+			found.epoch = f->epoch;
+			found.queue = f->queue;
+			found.commit_no = f->base.seqno;
+			have = true;
+		} else if (f->ctx_index == found.ctx_index &&
+			   f->open_serial == found.open_serial &&
+			   f->epoch == found.epoch &&
+			   f->queue == found.queue) {
+			if (f->base.seqno > found.commit_no)
+				found.commit_no = f->base.seqno;
+		} else {
+			fallback = true;
+		}
+	}
+
+	if (fallback)
+		return KOSM_FENCE_NONE;
+	if (!have)
+		return KOSM_FENCE_SIGNALED;
+	*out = found;
+	return KOSM_FENCE_CTX_WAIT;
+}
+
+/*
+ * If fence (or its unwrapped components) reduces to a single unsignaled
+ * BYPASS_FENCE producer queue from the current helper epoch and the helper
+ * advertises KOSM_FEATURE_SHOW_WAIT, extract the producer queue commit so
+ * K_SHOW can order the display read on the Mac GPU instead of stalling the
+ * guest CPU on the completion IRQ.
  */
 bool pvg_kosm_fence_extract(struct pvg_device *pvg, struct dma_fence *fence,
 			    struct pvg_show_wait *out)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
-	struct pvg_kosm_fence *f;
 
-	if (!kosm || !fence || fence->ops != &kosm_fence_ops)
+	if (!kosm || !READ_ONCE(kosm->show_wait))
 		return false;
-	if (!READ_ONCE(kosm->show_wait) || kosm_helper_gone(kosm))
-		return false;
-	if (dma_fence_is_signaled(fence))
-		return false;
-	f = container_of(fence, struct pvg_kosm_fence, base);
-	if (f->epoch != READ_ONCE(kosm->helper_epoch) || !f->base.seqno)
-		return false;
-	out->ctx_index = f->ctx_index;
-	out->open_serial = f->open_serial;
-	out->epoch = f->epoch;
-	out->queue = f->queue;
-	out->commit_no = f->base.seqno;
-	return true;
+	return kosm_fence_extract_raw(kosm, fence, out) == KOSM_FENCE_CTX_WAIT;
 }
 
 /*
@@ -503,5 +564,46 @@ int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	}
 	/* Callback registered: release our temporary ref. */
 	kref_put(&gate->ref, kosm_gate_release);
+	return 0;
+}
+
+int pvg_kosm_fence_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_pvg_kosm_fence_info *args = data;
+	struct pvg_kosm_ctx *ctx = kosm_file_ctx(file);
+	struct pvg_kosm *kosm;
+	struct dma_fence *fence;
+	struct pvg_show_wait wait = {};
+	enum kosm_fence_extract_result res;
+	s32 fd = args->fd;
+
+	if (!ctx)
+		return -ENODEV;
+	if (args->flags || args->pad)
+		return -EINVAL;
+	kosm = ctx->kosm;
+	fence = sync_file_get_fence(fd);
+	if (!fence)
+		return -EINVAL;
+
+	memset(args, 0, sizeof(*args));
+	args->fd = fd;
+
+	res = kosm_fence_extract_raw(kosm, fence, &wait);
+	dma_fence_put(fence);
+
+	if (res == KOSM_FENCE_SIGNALED) {
+		args->flags = PVG_KOSM_FENCE_SIGNALED;
+	} else if (res == KOSM_FENCE_CTX_WAIT &&
+		   !kosm_ctx_gone(ctx) &&
+		   wait.epoch == ctx->epoch &&
+		   READ_ONCE(kosm->queue_wait_ctx)) {
+		args->flags = PVG_KOSM_FENCE_CTX_WAIT;
+		args->ctx_index = wait.ctx_index;
+		args->queue = wait.queue;
+		args->open_serial = wait.open_serial;
+		args->commit_no = wait.commit_no;
+		kosm_count(kosm, &kosm->counts.ctx_waits, 1);
+	}
 	return 0;
 }

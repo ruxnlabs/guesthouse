@@ -382,7 +382,7 @@ struct pvg_file {
 #endif
 };
 
-#define PVG_IOCTL_COUNT	(DRM_PVG_BYPASS_GATE + 1)
+#define PVG_IOCTL_COUNT	(DRM_PVG_KOSM_FENCE_INFO + 1)
 extern const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT];
 int pvg_file_open(struct drm_device *drm, struct drm_file *file);
 void pvg_file_postclose(struct drm_device *drm, struct drm_file *file);
@@ -423,6 +423,7 @@ int pvg_kosm_region_free_ioctl(struct drm_device *drm, void *data, struct drm_fi
 int pvg_kosm_wait_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_fence_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 
 /*
  * Notes an event, see pvg_events.h: in the ring, and for a fault in the
