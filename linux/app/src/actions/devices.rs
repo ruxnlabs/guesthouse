@@ -86,6 +86,7 @@ pub enum DevicesMsg {
     Usb(Box<usb::UsbFacts>),
     /// A USB device was attached or detached, or why it wasn't.
     UsbChanged(Result<(), String>),
+    UsbAlias(Box<usb::SavedAlias>),
     Apps(Box<apps::AppsRead>),
     AppsSwitched(Result<(), String>),
     LauncherChanged(Result<(), String>),
@@ -220,6 +221,12 @@ pub fn act(app: &mut App, action: DevicesAction) {
             }
         }
         DevicesAction::LookAtUsb => usb::read(app),
+        DevicesAction::UsbInfo(id) => usb::edit(app, &machine, &id),
+        DevicesAction::UsbGroupMember { id, instance, role } => {
+            usb::choose(app, &machine, &id, instance, &role)
+        }
+        DevicesAction::ClearUsbGroup => app.areas.devices.usb.group.clear(),
+        DevicesAction::Take(DevicesField::UsbAlias(instance)) => usb::save(app, &machine, instance),
         DevicesAction::LookAtApps => apps::try_again(app),
         DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,
         DevicesAction::OpenApp(app_id) => apps::open(app, &machine, &app_id),
@@ -362,6 +369,7 @@ pub fn typed(app: &mut App, field: DevicesField, value: String) {
     match field {
         // The Mac app's Name row; this app shows none.
         DevicesField::Name => {}
+        DevicesField::UsbAlias(instance) => usb::typed(app, instance, value),
         DevicesField::PluginSetting(n) => plugins::typed(app, n, value),
     }
 }
@@ -405,6 +413,7 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
         DevicesMsg::Plugins(facts) => plugins::took(app, *facts),
         DevicesMsg::PluginZip(id, result) => plugins::review_zip(app, id, result),
         DevicesMsg::PluginChanged(done) => plugins::changed(app, done),
+        DevicesMsg::UsbAlias(done) => usb::saved(app, *done),
         DevicesMsg::UsbChanged(done) => {
             if let Err(problem) = done {
                 app.problem(problem);
