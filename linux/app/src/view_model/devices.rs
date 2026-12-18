@@ -439,6 +439,10 @@ fn usb(
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
+        let streaming = state.in_use(&id);
+        if streaming {
+            notes.push("Streaming".to_owned());
+        }
         let shared = facts.is_some_and(|facts| facts.shared(&id));
         if shared {
             notes.push("Sharing info".to_string());
@@ -468,7 +472,11 @@ fn usb(
         } else if let Some(hint) = hint {
             button("Attach", DevicesAction::UseWindowsDriver(hint.key()), true)
         } else {
-            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none() && !shared)
+            button(
+                "Attach",
+                DevicesAction::AttachUsb(id),
+                running && editor.is_none() && !shared && !streaming,
+            )
         });
         rows.push(DevicesRow::Note(row));
         if let Some(edit) = editor
@@ -530,10 +538,26 @@ fn usb(
             "usb-group",
             "Local USB group",
             &facts.summary(&state.group),
-            "Only this selection is kept. Unplugging a member clears the group. No media is captured.",
+            "Selecting a group keeps it local. Stream to VM sends the chosen camera, microphone or gamepad input directly to the VM. Extra gamepad controls use a separate HID report.",
         );
+        if running
+            && state.stream.is_none()
+            && let Some(plan) = crate::actions::devices::usb::stream::plan(facts, &state.group)
+        {
+            group.buttons.push(button("Stream to VM", DevicesAction::StreamUsb(plan), true));
+        }
         group.buttons.push(button("Clear", DevicesAction::ClearUsbGroup, true));
         rows.push(DevicesRow::Note(group));
+    }
+    if let (Some(facts), Some(active)) = (facts, &state.stream) {
+        let mut row = note(
+            "usb-stream",
+            "USB stream",
+            &facts.summary(&active.group),
+            "Linux keeps the hardware. The VM can use these inputs until you stop, disconnect a device or close this window.",
+        );
+        row.buttons.push(button("Stop stream", DevicesAction::StopUsbStream, true));
+        rows.push(DevicesRow::Note(row));
     }
     if let Some(facts) = facts.filter(|f| running && f.running) {
         for (i, (name, choice, stop)) in facts.choices(&state.group).into_iter().enumerate() {

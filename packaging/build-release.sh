@@ -231,6 +231,10 @@ fetch_qemu() {
 # load themselves. That saves rewriting each of them with patchelf.
 configure_qemu() {
     build=$OUT/qemu-build
+    cp "$REPO"/qemu/usb-streams/*.c "$REPO"/qemu/usb-streams/*.h "$QEMU_TREE/hw/usb/"
+    if ! grep -q dev-guesthouse-pad "$QEMU_TREE/hw/usb/meson.build"; then
+        cat "$REPO/qemu/usb-streams/models.meson" >> "$QEMU_TREE/hw/usb/meson.build"
+    fi
     [ ! -f "$build/build.ninja" ] || return 0
     mkdir -p "$build"
     # shellcheck disable=SC2046 # the file holds one flag a line, and none has a space in it
@@ -585,6 +589,8 @@ stage_window() {
     (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen)
     mkdir -p "$OUT/stage"
     cp "$target_folder/release/guesthouse" "$target_folder/release/guesthouse-screen" "$OUT/stage/"
+    mkdir -p "$OUT/stage/usb-streams"
+    cp "$REPO"/linux/app/usb-streams/*.py "$OUT/stage/usb-streams/"
     write_symbol_needs "$OUT/stage/guesthouse-screen"
     say "the app's window and the screen are in $OUT/stage"
 }

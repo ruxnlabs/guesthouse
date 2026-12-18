@@ -3,6 +3,7 @@
 //! when the machine starts or stops, on Look Again, and after an attach or detach.
 
 pub mod driver;
+pub mod stream;
 use super::{Asked, DevicesMsg};
 use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;
@@ -50,6 +51,7 @@ pub struct UsbState {
     pub saving: bool,
     /// Local to the displayed machine. A selection confers no access.
     pub group: Vec<Member>,
+    pub stream: Option<stream::Stream>,
     pub new_device: Option<u64>,
     reading: bool,
     /// The machine, and whether it ran and was busy, at the last read: a change reads again.
@@ -58,6 +60,7 @@ pub struct UsbState {
 
 /// Each second, on the USB card's tab: read again when the machine is another, or it started or stopped.
 pub fn tick(app: &mut App) {
+    stream::tick(app);
     if tab_of(CardId::Usb) != Some(app.tab) || !app.window.open {
         app.areas.devices.usb.asked_for = None;
         return;
@@ -263,7 +266,9 @@ pub fn choose(app: &mut App, machine: &Machine, id: &str, instance: u64, role: &
 /// Attach: a device this user can't open first needs a step as root, and one this PC is using asks.
 pub fn attach(app: &mut App, machine: &Machine, id: &str) {
     let Some(device) = device(app, machine, id) else { return };
-    if app.areas.devices.usb.facts.as_ref().is_some_and(|facts| facts.shared(id)) {
+    if app.areas.devices.usb.in_use(id)
+        || app.areas.devices.usb.facts.as_ref().is_some_and(|facts| facts.shared(id))
+    {
         return;
     }
     if !device.can_open(&app.context) {
@@ -293,6 +298,9 @@ pub fn detach(app: &mut App, machine: &Machine, id: &str) {
 /// Attaches or detaches on a job, then reads again.
 pub fn change(app: &mut App, machine: &Machine, device: UsbDevice, attach: bool) {
     let machine = machine.clone();
+    if attach && app.areas.devices.usb.in_use(&device.qemu_id()) {
+        return;
+    }
     let what = if attach { "attach usb" } else { "detach usb" };
     app.jobs.spawn(format!("{what} {}", machine.id), move |context| {
         let done = if attach {
