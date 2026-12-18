@@ -78,7 +78,7 @@ static void kosm_set_gone(struct pvg_kosm *kosm)
 
 bool kosm_helper_gone(struct pvg_kosm *kosm)
 {
-	if (READ_ONCE(kosm->gone))
+	if (smp_load_acquire(&kosm->gone))
 		return true;
 	if (READ_ONCE(kosm->dev->helper_state) == KOSM_HELPER_GONE ||
 	    READ_ONCE(kosm->dev->helper_epoch) != READ_ONCE(kosm->helper_epoch)) {
@@ -276,6 +276,10 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 		schedule_work(&kosm->restart_work);
 		return IRQ_HANDLED;
 	}
+	if (READ_ONCE(kosm->irq_armed)) {
+		WRITE_ONCE(kosm->kb->irq_state, KOSM_IRQ_ARMED);
+		smp_mb();
+	}
 	pvg_kosm_display_irq(kosm);
 	pvg_kosm_surfaces_irq(kosm);
 	if (kosm_reap_ready(kosm))
@@ -416,6 +420,7 @@ static void kosm_fence_limit(struct work_struct *work)
 
 static void kosm_blocks_init(struct pvg_kosm *kosm)
 {
+	WRITE_ONCE(kosm->irq_armed, false);
 	memset(kosm->dev, 0, KOSM_HOST_PAGE);
 	memset(kosm->kb, 0, KOSM_KBLOCK_BYTES);
 	kosm->kb->magic = KOSM_MAGIC;
@@ -520,10 +525,17 @@ static void kosm_restart(struct work_struct *work)
 	WRITE_ONCE(kosm->helper_epoch, READ_ONCE(kosm->dev->helper_epoch));
 	ret = pvg_kosm_surfaces_again(kosm);
 	if (!ret) {
+		bool irq_armed = !!(features & KOSM_FEATURE_IRQ_ARMED);
+
 		pvg_kosm_display_reset(kosm);
 		WRITE_ONCE(kosm->show_wait, kosm->display && (features & KOSM_FEATURE_SHOW_WAIT));
 		WRITE_ONCE(kosm->queue_wait_ctx, (features & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0);
-		WRITE_ONCE(kosm->gone, false);
+		WRITE_ONCE(kosm->irq_armed, irq_armed);
+		smp_store_release(&kosm->gone, false);
+		if (irq_armed) {
+			smp_store_release(&kosm->kb->irq_state, KOSM_IRQ_ARMED);
+			smp_mb();
+		}
 	}
 	mutex_unlock(&kosm->kring_lock);
 	mutex_unlock(&kosm->surfaces_lock);
@@ -628,12 +640,18 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 		(READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0;
 	pvg_kosm_display_init(kosm);
 	pvg_kosm_surfaces_init(kosm);
+	if (READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_IRQ_ARMED) {
+		WRITE_ONCE(kosm->irq_armed, true);
+		smp_store_release(&kosm->kb->irq_state, KOSM_IRQ_ARMED);
+		smp_mb();
+	}
 	pvg->kosm = kosm;
-	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u%s, answered in %u ms\n",
+	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u%s%s, answered in %u ms\n",
 		 kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
 		 kosm->display_all ? (kosm->surfaces ? ", can be the whole display and keep surfaces" :
 				      ", can be the whole display") :
-		 kosm->display ? ", shows surfaces" : "", ms);
+		 kosm->display ? ", shows surfaces" : "",
+		 kosm->irq_armed ? ", irq_armed" : "", ms);
 	return 0;
 
 none:
@@ -791,9 +809,10 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 	mutex_lock(&kosm->lock);
 	open = bitmap_weight(kosm->used, KOSM_MAX_CONTEXTS);
 	mutex_unlock(&kosm->lock);
-	seq_printf(m, "kosm: helper %u.%u epoch %u%s, contexts %u, kring head %llu tail %llu\n",
+	seq_printf(m, "kosm: helper %u.%u epoch %u%s, irq_armed %s, contexts %u, kring head %llu tail %llu\n",
 		   kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
-		   kosm_helper_gone(kosm) ? " GONE" : "", open,
+		   kosm_helper_gone(kosm) ? " GONE" : "",
+		   READ_ONCE(kosm->irq_armed) ? "on" : "off", open,
 		   kosm->kring_head, READ_ONCE(kosm->kb->kring_tail));
 
 	seq_printf(m, "kosm: irqs %llu woken %llu, waits %llu slept %llu timeouts %llu, kernel doorbells %llu\n",

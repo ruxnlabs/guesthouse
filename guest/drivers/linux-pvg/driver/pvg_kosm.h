@@ -146,6 +146,7 @@ struct pvg_kosm {
 	 */
 	u32 helper_epoch;
 	bool gone;
+	bool irq_armed;			/* helper advertised KOSM_FEATURE_IRQ_ARMED */
 	int irq;
 	/*
 	 * Another helper in the place of one that has gone (kosm_restart in

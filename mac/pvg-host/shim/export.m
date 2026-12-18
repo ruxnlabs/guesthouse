@@ -368,6 +368,13 @@ pvg_export_readers(void *opaque)
    return rmf_pub_readers(export->publisher);
 }
 
+void
+pvg_export_defer(void *opaque)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_defer(export->publisher);
+}
+
 // Copies a slot's picture out, for the control socket's `frame` while Kosmodrom's display shows:
 // the slot's own pixels (four bytes, blue first, or eight for an RGhA slot: four halves, red
 // first), rows from the top with no gap; *bytes_per_pixel says which. Returns false, with nothing
