@@ -53,9 +53,15 @@ pub struct DevicesState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
     /// Delete the machine with its disk (`owned`), or forget its entry.
-    Remove { owned: bool },
+    Remove {
+        owned: bool,
+    },
     /// A device this user can't open: the commands that give it, run as root.
-    RootStep { body: String, commands: String },
+    RootStep {
+        body: String,
+        commands: String,
+    },
+    WindowsDriver(Box<usb::driver::Suggestion>),
     /// Attach a device this PC is using.
     AttachInUse(guesthouse_app_core::usb::UsbDevice),
     /// Turn on a plugin the machine hasn't agreed to as it is: what it may do, in sentences, and the
@@ -75,7 +81,10 @@ pub enum Asked {
         sha256: String,
     },
     /// Take one of the user's plugins off every machine and delete it.
-    RemovePlugin { id: String, name: String },
+    RemovePlugin {
+        id: String,
+        name: String,
+    },
 }
 
 /// Its jobs' answers, as `Message::Devices`.
@@ -86,6 +95,7 @@ pub enum DevicesMsg {
     Usb(Box<usb::UsbFacts>),
     /// A USB device was attached or detached, or why it wasn't.
     UsbChanged(Result<(), String>),
+    UsbAlias(Box<usb::SavedAlias>),
     Apps(Box<apps::AppsRead>),
     AppsSwitched(Result<(), String>),
     LauncherChanged(Result<(), String>),
@@ -219,7 +229,17 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 app.areas.devices.question = Some((id, Asked::Remove { owned }));
             }
         }
+        DevicesAction::UseWindowsDriver(key) if running => usb::driver::ask(app, &key),
         DevicesAction::LookAtUsb => usb::read(app),
+        DevicesAction::UsbInfo(id) => usb::edit(app, &machine, &id),
+        DevicesAction::UsbGroupMember { id, instance, role } => {
+            usb::choose(app, &machine, &id, instance, &role)
+        }
+        DevicesAction::StreamUsb(choice) if running => usb::stream::start(app, &machine, &choice),
+        DevicesAction::StopUsbStream => app.areas.devices.usb.stream = None,
+        DevicesAction::ClearUsbGroup => app.areas.devices.usb.group.clear(),
+        DevicesAction::UsbProvider(choice) if running => usb::share(app, &machine, &choice),
+        DevicesAction::Take(DevicesField::UsbAlias(instance)) => usb::save(app, &machine, instance),
         DevicesAction::LookAtApps => apps::try_again(app),
         DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,
         DevicesAction::OpenApp(app_id) => apps::open(app, &machine, &app_id),
@@ -351,6 +371,7 @@ fn answered(app: &mut App, yes: bool) {
             });
         }
         Asked::RootStep { .. } => {}
+        Asked::WindowsDriver(hint) => usb::driver::confirm(app, &machine, *hint),
         Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
         Asked::InstallZip { sha256, .. } => plugins::install_zip(app, &machine, &sha256),
         Asked::PluginConsent { id, sha256, .. } => plugins::switch(app, &machine, &id, true, Some(sha256)),
@@ -362,6 +383,7 @@ pub fn typed(app: &mut App, field: DevicesField, value: String) {
     match field {
         // The Mac app's Name row; this app shows none.
         DevicesField::Name => {}
+        DevicesField::UsbAlias(instance) => usb::typed(app, instance, value),
         DevicesField::PluginSetting(n) => plugins::typed(app, n, value),
     }
 }
@@ -405,6 +427,7 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
         DevicesMsg::Plugins(facts) => plugins::took(app, *facts),
         DevicesMsg::PluginZip(id, result) => plugins::review_zip(app, id, result),
         DevicesMsg::PluginChanged(done) => plugins::changed(app, done),
+        DevicesMsg::UsbAlias(done) => usb::saved(app, *done),
         DevicesMsg::UsbChanged(done) => {
             if let Err(problem) = done {
                 app.problem(problem);
