@@ -220,6 +220,11 @@ pub enum DevicesAction {
         generation: u64,
         uri: String,
     },
+    #[cfg(target_os = "linux")]
+    RemovePrinter {
+        generation: u64,
+        receipt: String,
+    },
     /// The machine's icon takes this glyph, or this colour, keeping the other.
     IconGlyph(MachineGlyph),
     IconTint(MachineTint),

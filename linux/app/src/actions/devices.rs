@@ -69,6 +69,8 @@ pub enum Asked {
         permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
         sha256: String,
     },
+    /// Confirm removing just this Windows copy from this list.
+    RemovePrinter(u64, String),
     PluginConsent {
         id: String,
         name: String,
@@ -238,6 +240,18 @@ pub fn act(app: &mut App, action: DevicesAction) {
         | DevicesAction::RemovePlugin(_)
             if app.areas.devices.plugins.changing => {}
         DevicesAction::AddPluginZip => plugins::choose_zip(app, &machine),
+        DevicesAction::RemovePrinter { generation, receipt } if running => {
+            if app.areas.devices.printers.panel.as_ref().is_some_and(|p| {
+                !p.busy
+                    && p.generation == generation
+                    && p.machine == id
+                    && Some(p.process) == status.qemu
+                    && p.installed.iter().any(|i| i.receipt == receipt)
+            }) {
+                app.areas.devices.question = Some((id, Asked::RemovePrinter(generation, receipt)));
+                app.page_to_end += 1;
+            }
+        }
         DevicesAction::Printers if running => printers::open(app),
         DevicesAction::AddPrinter { generation, uri } if running => printers::add(app, generation, uri),
         DevicesAction::AddPlugin => plugins::choose_folder(app),
@@ -348,6 +362,7 @@ fn answered(app: &mut App, yes: bool) {
     }
     let Some(machine) = app.entry(&id).map(|entry| entry.machine.clone()) else { return };
     match asked {
+        Asked::RemovePrinter(generation, receipt) => printers::remove(app, generation, &receipt),
         Asked::Remove { owned } => {
             app.areas.devices.removing = Some(id.clone());
             let what = if owned { "delete" } else { "remove" };

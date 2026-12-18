@@ -1,18 +1,27 @@
-# Add an existing CUPS printer to Windows
+# Share a Linux printer with Windows
 
-Start a Windows machine on Linux and open **Hardware → Printers → Add printer**. The list stays closed until requested. Pick a queue by name and address, then choose **Add to Windows**. Only this last action contacts the guest. Review its result in **Settings → Bluetooth & devices → Printers & scanners**. Remove the Windows queue there if you no longer need it.
+**Linux keeps the printer.** Windows gets its own network queue for an existing CUPS share. Both systems can submit jobs. CUPS schedules the work on the physical printer.
 
-The list includes a printer when the local CUPS server reports the queue and this host advertises it over secure IPP. The first version accepts simple queue names and DNS addresses on the standard IPPS port. It needs the CUPS client tools, local DNS-SD and a running Windows guest agent. Windows must be able to resolve the host, reach the queue and trust its certificate. Access is controlled by the existing print server. Adding a printer does not grant access to other functions of a multifunction device.
+Start a Windows VM on Linux and open **Hardware → Printers → Manage**. Opening the list checks local CUPS shares and asks the guest agent for just the queues created by this feature. A Windows queue persists after shutdown.
 
-## If the list is empty
+1. Choose **Add to Windows** beside the IPPS address you want. Check **Settings → Bluetooth & devices → Printers & scanners** in Windows. The queue name includes a short Guesthouse ID.
+2. To undo this, choose **Remove from Windows** on the same row. Check the VM and address. **Cancel** changes nothing. Confirm **Remove** to delete only the Windows queue, even if the Linux server is offline.
+3. Linux keeps its queue, sharing settings and jobs. Other VMs keep their queues. Removing a Windows queue does not revoke access at the print server or cancel jobs already submitted there.
 
-1. Check local destinations with `lpstat -r -v` and local advertisements with `ippfind -T 2 _ipps._tcp --local --print`. Close and reopen the list after a change.
-2. Keep private queues private. Ask the print administrator for an authorized path if a share is missing. This feature does not publish queues, open the firewall, change TLS trust, forward the CUPS service or require SSH.
-3. If only a Windows driver is available, use **Hardware → USB Devices → Attach** for the physical device. Linux loses access until the VM releases it. Do not take a printer away from active CUPS jobs.
-4. For a timeout, check Windows before retrying. An existing queue can remain installed after the UI closes. Server-side permissions govern access independently of the UI.
+## How the app recognizes its queues
+
+The app gives each new Windows queue a random receipt and records it with the address and Windows port in that queue's comment. Before removal it rechecks the VM, receipt, name, port and address. It skips unrelated printers and refuses to remove a queue with pending jobs or one shared or published by Windows.
+
+If you renamed the Windows queue, edited its comment, changed its port or installed it before this feature, manage it directly in **Printers & scanners**. Do the same after an uncertain result. Inspect Windows before adding another copy.
+
+## If the printer is missing
+
+- Open **Manage** again after a change. Check local queues with `lpstat -r -v` and advertisements with `ippfind -T 2 _ipps._tcp --local --print`. New queues require a matching local CUPS destination, a simple queue name and a DNS address on the standard IPPS port. Windows must be able to reach and trust the server.
+- Check the Windows print service and Guesthouse agent. Removing a Windows copy requires a running guest. Discovery never publishes a queue, changes trust, starts a forward or opens a firewall port.
+- If you need a manufacturer USB driver, finish pending jobs first. **USB Devices → Attach** hands the entire physical device to the VM. Linux temporarily loses access. Use **Detach** or stop the VM to give it back. A shared IPPS queue covers printing only.
 
 ## Test plan
 
-Use a disposable Windows guest and an authorized test server. Check that discovery cannot add a queue and that a stale selection fails if the queue disappears or the VM restarts. Test a certificate error and a private queue. Confirm the existing Windows default and print preferences. Print only with the printer owner's approval.
+In a disposable Windows VM, note the existing printers and default. Add one test queue, try a duplicate, cancel removal, then reopen the list after restarting the VM. Confirm that other printers remain untouched. Check an unavailable CUPS server, pending jobs, a stale confirmation and a changed port. Verify that removing the test queue leaves the host queue available. Print only with the owner's approval.
 
-See [CUPS sharing](https://openprinting.github.io/cups/doc/sharing.html), [local discovery with ippfind](https://openprinting.github.io/cups/doc/man-ippfind.html) and [Windows Add-Printer](https://learn.microsoft.com/en-us/powershell/module/printmanagement/add-printer?view=windowsserver2025-ps#-ippurl).
+See [CUPS sharing](https://openprinting.github.io/cups/doc/sharing.html), [local discovery](https://openprinting.github.io/cups/doc/man-ippfind.html), [Add-Printer](https://learn.microsoft.com/en-us/powershell/module/printmanagement/add-printer?view=windowsserver2025-ps) and [Remove-Printer](https://learn.microsoft.com/en-us/powershell/module/printmanagement/remove-printer?view=windowsserver2025-ps).

@@ -1,8 +1,9 @@
-//! Enrol one existing local CUPS share through the selected Windows VM's agent.
+//! Manage Windows copies of existing local CUPS shares through the selected Windows VM's agent.
 //! The host never creates a share, starts a listener or forwards its CUPS socket.
 use super::{App, DevicesMsg, Message};
 use guesthouse_app_core::machine::Kind;
 use guesthouse_app_core::process_stat::Seen;
+use guesthouse_app_core::random::random_hex;
 use guesthouse_app_core::tasks::{State, slot_of, status};
 use std::process::Command;
 
@@ -15,17 +16,25 @@ pub struct Printers {
 #[derive(Debug)]
 pub struct Panel {
     pub machine: String,
-    process: Seen,
+    pub(super) process: Seen,
     pub generation: u64,
     pub queues: Vec<String>,
+    pub installed: Vec<Installed>,
     pub busy: bool,
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub uri: String,
+    pub receipt: String,
+}
+
 #[derive(Debug)]
 pub enum Reply {
-    List(Vec<String>),
-    Added,
+    List { local: Result<Vec<String>, String>, installed: Vec<Installed> },
+    Added(Installed),
+    Removed(String),
 }
 
 fn label(part: &str) -> bool {
@@ -93,16 +102,43 @@ fn find() -> Result<Vec<String>, String> {
     Ok(selected(&String::from_utf8_lossy(&found.stdout), &local))
 }
 
-fn script(uri: &str) -> Option<String> {
-    queue(uri)?;
-    Some(format!(
-        r#"$ErrorActionPreference = 'Stop'
-try {{
-    if (-not (Get-Command Add-Printer).Parameters.ContainsKey('IppURL')) {{ 'unsupported'; return }}
-    Add-Printer -IppURL '{uri}' -ErrorAction Stop
-    'added'
-}} catch {{ 'failed' }}"#
-    ))
+const CHECK_WINDOWS: &str = "Windows did not confirm. Check Printers & scanners before retrying.";
+
+fn valid_receipt(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// The agent only returns receipts and IPPS addresses. Never interpolate guest names into PowerShell.
+fn installed(answer: &str) -> Option<Vec<Installed>> {
+    let mut lines = answer.trim().lines();
+    if lines.next()? != "queues" {
+        return None;
+    }
+    let mut result = Vec::new();
+    for line in lines {
+        let (id, uri) = line.split_once(' ')?;
+        queue(uri)?;
+        if !valid_receipt(id) || result.iter().any(|p: &Installed| p.receipt == id || p.uri == uri) {
+            return None;
+        }
+        result.push(Installed { uri: uri.into(), receipt: id.into() });
+    }
+    Some(result)
+}
+
+fn script(change: Option<(&Installed, bool)>) -> Option<String> {
+    let (operation, uri, id) = match change {
+        None => ("list", "", ""),
+        Some((item, add)) => {
+            queue(&item.uri)?;
+            if !valid_receipt(&item.receipt) {
+                return None;
+            }
+            (if add { "add" } else { "remove" }, item.uri.as_str(), item.receipt.as_str())
+        }
+    };
+    let code = include_str!("printers.ps1");
+    Some(format!("& {{\n{code}\n}} '{operation}' '{uri}' '{id}'"))
 }
 
 pub fn tick(app: &mut App) {
@@ -126,7 +162,7 @@ pub fn open(app: &mut App) {
         return;
     };
     let Some(process) = entry.status.qemu else { return };
-    let machine = entry.machine.id.clone();
+    let machine = entry.machine.clone();
     let state = &mut app.areas.devices.printers;
     if state.panel.take().is_some() {
         return;
@@ -134,19 +170,41 @@ pub fn open(app: &mut App) {
     state.next = state.next.wrapping_add(1);
     let generation = state.next;
     state.panel = Some(Panel {
-        machine,
+        machine: machine.id.clone(),
         process,
         generation,
         queues: vec![],
+        installed: vec![],
         busy: true,
         message: "Looking for shared printers…".into(),
     });
-    app.jobs.spawn("local CUPS printers", move |_| {
-        Message::Devices(DevicesMsg::Printers(generation, find().map(Reply::List)))
+    app.jobs.spawn("list shared printers", move |context| {
+        let local = find();
+        let run = status(context, &machine);
+        let result = if run.qemu != Some(process) || run.state != State::Running || run.busy {
+            Err("The VM changed. Open the list again.".into())
+        } else {
+            let command = script(None).expect("fixed list command");
+            let answer = context.ask_guest(&machine, &command, 15, slot_of(context, &machine));
+            installed(&answer).map(|installed| Reply::List { local, installed }).ok_or_else(|| {
+                "Could not check Windows printers. Check the guest agent and print service.".into()
+            })
+        };
+        Message::Devices(DevicesMsg::Printers(generation, result))
     });
 }
 
 pub fn add(app: &mut App, generation: u64, uri: String) {
+    change(app, generation, Installed { uri, receipt: random_hex::<16>() }, true);
+}
+
+pub fn remove(app: &mut App, generation: u64, receipt: &str) {
+    let Some(panel) = &app.areas.devices.printers.panel else { return };
+    let Some(item) = panel.installed.iter().find(|p| p.receipt == receipt) else { return };
+    change(app, generation, item.clone(), false);
+}
+
+fn change(app: &mut App, generation: u64, item: Installed, add: bool) {
     let Some(entry) = app
         .current()
         .filter(|e| e.machine.kind == Kind::Windows && e.status.state == State::Running && !e.status.busy)
@@ -160,16 +218,21 @@ pub fn add(app: &mut App, generation: u64, uri: String) {
             && p.generation == generation
             && Some(p.process) == qemu
             && !p.busy
-            && p.queues.contains(&uri)
+            && if add {
+                p.queues.contains(&item.uri) && !p.installed.iter().any(|q| q.uri == item.uri)
+            } else {
+                p.installed.contains(&item)
+            }
     }) else {
         return;
     };
-    let Some(command) = script(&uri) else { return };
+    let Some(command) = script(Some((&item, add))) else { return };
     panel.busy = true;
-    panel.message = "Adding the selected printer in Windows…".into();
-    app.jobs.spawn("add shared printer", move |context| {
+    panel.message = if add { "Adding printer to Windows…" } else { "Removing printer from Windows…" }.into();
+    let job = if add { "add shared printer" } else { "remove shared printer" };
+    app.jobs.spawn(job, move |context| {
         let result = (|| {
-            if !find()?.contains(&uri) {
+            if add && !find()?.contains(&item.uri) {
                 return Err("The printer changed. Open the list again.".into());
             }
             let run = status(context, &machine);
@@ -178,15 +241,15 @@ pub fn add(app: &mut App, generation: u64, uri: String) {
             }
             let result = context.ask_guest(&machine, &command, 35, slot_of(context, &machine));
             match result.trim() {
-                "added" => Ok(Reply::Added),
+                "added" if add => Ok(Reply::Added(item)),
+                "removed" if !add => Ok(Reply::Removed(item.receipt)),
+                "changed" => Err("The Windows queue changed. Close and reopen the list.".into()),
+                "busy" => Err("Finish pending jobs and stop sharing the printer from Windows before removing it.".into()),
                 "unsupported" => {
                     Err("This Windows installation does not support adding IPP printers.".into())
                 }
-                "failed" => {
-                    Err("Windows could not add the queue. Check reachability, trust and printer permissions."
-                        .into())
-                }
-                _ => Err("Windows did not confirm. Check Printers & scanners before retrying.".into()),
+                "failed" if add => Err("Check Printers & scanners before retrying. Verify the server, certificate and permissions.".into()),
+                _ => Err(CHECK_WINDOWS.into()),
             }
         })();
         Message::Devices(DevicesMsg::Printers(generation, result))
@@ -199,14 +262,28 @@ pub fn received(app: &mut App, generation: u64, result: Result<Reply, String>) {
         return;
     };
     panel.busy = false;
-    panel.queues.clear();
     panel.message = match result {
-        Ok(Reply::List(list)) if list.is_empty() => "No secure CUPS shares found on this PC.".into(),
-        Ok(Reply::List(list)) => {
-            panel.queues = list;
-            "Select one queue to add in Windows.".into()
+        Ok(Reply::List { local, installed }) => {
+            panel.installed = installed;
+            match local {
+                Err(message) => message,
+                Ok(local) if local.is_empty() && panel.installed.is_empty() => {
+                    "No secure CUPS shares found on this PC.".into()
+                }
+                Ok(local) => {
+                    panel.queues = local;
+                    "Linux keeps the printer. Manage the Windows copy here.".into()
+                }
+            }
         }
-        Ok(Reply::Added) => "Printer added. Manage it in Windows under Printers & scanners.".into(),
+        Ok(Reply::Added(item)) => {
+            panel.installed.push(item);
+            "Printer added to Windows. Linux can still print.".into()
+        }
+        Ok(Reply::Removed(id)) => {
+            panel.installed.retain(|p| p.receipt != id);
+            "Removed from Windows. The Linux queue is unchanged.".into()
+        }
         Err(message) => message,
     };
 }
@@ -219,7 +296,18 @@ mod tests {
         let local = "device for Office_1: usb://Hidden\ndevice for Desk: ipp://internal";
         let uri = "ipps://host.local:631/printers/Office_1";
         assert_eq!(selected(&format!("{uri}\n{uri}\nipps://host.local/printers/Elsewhere"), local), [uri]);
-        assert!(script(uri).unwrap().contains(&format!("-IppURL '{uri}'")));
+        let sample = |s: &str| Installed { uri: s.into(), receipt: "a".repeat(32) };
+        let printer = sample(uri);
+        let response = format!("queues\r\n{} {uri}", printer.receipt);
+        assert_eq!(installed(&response), Some(vec![printer.clone()]));
+        assert_eq!(installed("queues"), Some(vec![]));
+        assert!(installed("failed").is_none());
+        assert!(installed(&format!("{response}\n{} {uri}", printer.receipt)).is_none());
+        assert!(installed(&format!("queues\nbad {uri}")).is_none());
+        for (add, operation) in [(true, "add"), (false, "remove")] {
+            let command = script(Some((&printer, add))).unwrap();
+            assert!(command.ends_with(&format!("'{operation}' '{uri}' '{}'", printer.receipt)));
+        }
         for bad in [
             "ipp://host.local/printers/Desk",
             "ipps://host.local:22/printers/Desk",
@@ -232,7 +320,7 @@ mod tests {
             "ipps://host.local/printers/A\nB",
             "ipps://host.local/admin/Desk",
         ] {
-            assert!(script(bad).is_none(), "{bad}");
+            assert!(script(Some((&sample(bad), false))).is_none(), "{bad}");
         }
     }
 }
