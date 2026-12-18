@@ -213,6 +213,13 @@ pub enum DevicesStepper {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevicesAction {
     Toggle(DevicesSwitch),
+    #[cfg(target_os = "linux")]
+    Printers,
+    #[cfg(target_os = "linux")]
+    AddPrinter {
+        generation: u64,
+        uri: String,
+    },
     /// The machine's icon takes this glyph, or this colour, keeping the other.
     IconGlyph(MachineGlyph),
     IconTint(MachineTint),
@@ -238,13 +245,6 @@ pub enum DevicesAction {
     Remove,
     /// Look at the USB devices again.
     LookAtUsb,
-    #[cfg(target_os = "linux")]
-    Printers,
-    #[cfg(target_os = "linux")]
-    AddPrinter {
-        generation: u64,
-        uri: String,
-    },
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),

@@ -223,8 +223,6 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 app.areas.devices.question = Some((id, Asked::Remove { owned }));
             }
         }
-        DevicesAction::Printers if running => printers::open(app),
-        DevicesAction::AddPrinter { generation, uri } if running => printers::add(app, generation, uri),
         DevicesAction::LookAtUsb => usb::read(app),
         DevicesAction::LookAtApps => apps::try_again(app),
         DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,
@@ -240,6 +238,8 @@ pub fn act(app: &mut App, action: DevicesAction) {
         | DevicesAction::RemovePlugin(_)
             if app.areas.devices.plugins.changing => {}
         DevicesAction::AddPluginZip => plugins::choose_zip(app, &machine),
+        DevicesAction::Printers if running => printers::open(app),
+        DevicesAction::AddPrinter { generation, uri } if running => printers::add(app, generation, uri),
         DevicesAction::AddPlugin => plugins::choose_folder(app),
         DevicesAction::PluginOn(plugin) => plugins::turn_on(app, &machine, &plugin),
         DevicesAction::PluginOff(plugin) => plugins::switch(app, &machine, &plugin, false, None),

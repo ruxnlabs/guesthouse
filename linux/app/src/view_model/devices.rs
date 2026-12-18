@@ -61,11 +61,6 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.processor = Some(processor(machine, status, facts));
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
-    area.startup = Some(startup(machine, facts));
-    area.icon = Some(icon_picker(machine));
-    area.guest = guest(app, machine, status, facts);
-    area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
-    area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
     if machine.kind == Kind::Windows && status.state == State::Running {
         let panel = state.printers.panel.as_ref().filter(|p| p.machine == machine.id);
         let mut row = note(
@@ -94,6 +89,11 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
         }
         area.printers = Some(CardVm { title: "Printers".into(), note: String::new(), rows });
     }
+    area.startup = Some(startup(machine, facts));
+    area.icon = Some(icon_picker(machine));
+    area.guest = guest(app, machine, status, facts);
+    area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
+    area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
     area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
     area.plugins = plugins::card(machine, &state.plugins, asked);
     area.security = Some(CardVm {
