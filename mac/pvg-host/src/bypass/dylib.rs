@@ -142,6 +142,7 @@ type GpuBusyFn = unsafe extern "C" fn(*const c_void) -> f64;
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
 type OwnTextureFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
+type SetClockFn = unsafe extern "C" fn(*mut c_void, i64);
 
 /// The way an answer to a shown surface takes to the dylib (`kosm_host_shown`), open while the
 /// dylib runs. The export's thread answers through it, and may still hold it when the dylib has
@@ -196,6 +197,8 @@ pub struct Running {
     gpu_busy: Option<GpuBusyFn>,
     /// `kosm_host_modes`, if the dylib has it and the display is offered whole.
     modes: Option<ModesFn>,
+    /// `kosm_host_set_clock`, optional for live clock updates after SETUP.
+    set_clock: Option<SetClockFn>,
     _shared: Box<Shared>,
     _doorbell: Option<OwnedFd>,
     _archive: Option<CString>,
@@ -277,6 +280,39 @@ impl Running {
         // and this is the one thread that calls it (the device's own).
         unsafe { modes(self.host, words.as_ptr(), words.len() as u32) };
         true
+    }
+
+    /// Updates the running dylib's clock calibration when a CLOCK message arrives after SETUP.
+    /// Returns `true` if the dylib exports `kosm_host_set_clock` and was updated.
+    pub fn set_clock(&self, counter_offset: u64) -> bool {
+        let Some(set_clock) = self.set_clock else { return false };
+        // SAFETY: the host is live until `self` drops; `kosm_host_set_clock` is thread-safe.
+        unsafe { set_clock(self.host, counter_offset as i64) };
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_clock_test(memory: GuestMemory, stop: StopFn, set_clock: Option<SetClockFn>) -> Self {
+        let gate = Arc::new(Gate::default());
+        let shared = Box::new(Shared {
+            memory,
+            raise: Arc::new(|| {}),
+            export: None,
+            gate: Arc::clone(&gate),
+            taken: Arc::new(Taken::new()),
+        });
+        Self {
+            host: ptr::dangling_mut(),
+            stop,
+            gpu_busy: None,
+            modes: None,
+            set_clock,
+            _shared: shared,
+            _doorbell: None,
+            _archive: None,
+            reporter: None,
+            gate,
+        }
     }
 }
 
@@ -531,6 +567,8 @@ struct Symbols {
     /// `kosm_host_own_surface_texture`, which a dylib has since protocol 1.9: without it a surface
     /// the dylib keeps itself cannot be shown.
     own_texture: Option<OwnTextureFn>,
+    /// `kosm_host_set_clock`, optional for live clock updates on a running dylib.
+    set_clock: Option<SetClockFn>,
 }
 
 /// Loads the dylib at `path` (again: the loader hands back the same one) and checks its interface.
@@ -558,6 +596,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
         own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
+        set_clock: symbol(handle, c"kosm_host_set_clock").ok(),
     })
 }
 
@@ -590,7 +629,7 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture } = load(path)?;
+    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture, set_clock } = load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
@@ -659,6 +698,7 @@ pub fn start(
         stop,
         gpu_busy,
         modes,
+        set_clock,
         _shared: shared,
         _doorbell: doorbell,
         _archive: archive,
@@ -717,5 +757,56 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Config, show), 128);
         assert_eq!(std::mem::offset_of!(Config, user), 48);
         assert_eq!(std::mem::size_of::<Stats>(), 15 * 8);
+    }
+
+    #[test]
+    fn running_set_clock_calls_optional_symbol_and_handles_absence() {
+        use std::sync::atomic::{AtomicI64, AtomicUsize};
+
+        static STOPPED: AtomicUsize = AtomicUsize::new(0);
+        static LAST_OFFSET: AtomicI64 = AtomicI64::new(0);
+
+        unsafe extern "C" fn fake_stop(_host: *mut c_void) {
+            STOPPED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn fake_set_clock(_host: *mut c_void, offset: i64) {
+            LAST_OFFSET.store(offset, Ordering::SeqCst);
+        }
+
+        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 32768);
+        let make_running = |set_clock: Option<SetClockFn>| {
+            let gate = Arc::new(Gate::default());
+            let shared = Box::new(Shared {
+                memory: memory.clone(),
+                raise: Arc::new(|| {}),
+                export: None,
+                gate: Arc::clone(&gate),
+                taken: Arc::new(Taken::new()),
+            });
+            Running {
+                host: ptr::dangling_mut(),
+                stop: fake_stop,
+                gpu_busy: None,
+                modes: None,
+                set_clock,
+                _shared: shared,
+                _doorbell: None,
+                _archive: None,
+                reporter: None,
+                gate,
+            }
+        };
+
+        let with_sym = make_running(Some(fake_set_clock));
+        assert!(with_sym.set_clock(0x55aa_1234_5678_9abc));
+        assert_eq!(LAST_OFFSET.load(Ordering::SeqCst), 0x55aa_1234_5678_9abcu64 as i64);
+        drop(with_sym);
+
+        let without_sym = make_running(None);
+        assert!(!without_sym.set_clock(0x1111_2222_3333_4444));
+        assert_eq!(LAST_OFFSET.load(Ordering::SeqCst), 0x55aa_1234_5678_9abcu64 as i64);
+        drop(without_sym);
+
+        assert_eq!(STOPPED.load(Ordering::SeqCst), 2);
     }
 }
