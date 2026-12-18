@@ -2,9 +2,10 @@
 //
 // An opt-in frame cap. A program with vertical sync off presents as fast as
 // it can draw, and the display shows at most its refresh rate: the rest is
-// processor and GPU time spent on frames nobody sees. On an M5 Pro the
-// CS:Source menu at its fps_max of 400 held QEMU at 122 % of one core, and
-// at 120 at 50 %, with the same frames shown on the Mac.
+// processor and GPU time spent on frames nobody sees. On an M5 Pro,
+// CS:Source at its fps_max of 400 held QEMU at 122 % of one core in the menu
+// and 246 % in a map; with FrameCap 1, at 31 % and 66 %, with the same
+// frames shown on the Mac.
 //
 // FrameCap, a DWORD under the service's Parameters key, read once a
 // process: 0 or absent, off; 1, the display's refresh rate; 2 to 1000,
@@ -105,14 +106,14 @@ static UINT display_rate(LONGLONG now)
 
 	if (!checked || (ULONGLONG)(now - checked) > ticks_a_second / 1000 * REFRESH_RECHECK_MS) {
 		DEVMODEW mode;
+		LONG reported;
 
 		umd_zero(&mode, sizeof(mode));
 		mode.dmSize = sizeof(mode);
-		hz = EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &mode) ? (LONG)mode.dmDisplayFrequency : 0;
-		if (hz <= 1)
-			hz = REFRESH_UNKNOWN;
+		reported = EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &mode) ? (LONG)mode.dmDisplayFrequency : 0;
+		hz = reported <= 1 ? REFRESH_UNKNOWN : reported;
 		if (hz != __atomic_load_n(&refresh, __ATOMIC_RELAXED))
-			umd_log("frame cap: display rate", (ULONG64)hz);
+			umd_log("frame cap: display rate, Windows' value", (ULONG64)hz << 32 | (ULONG)reported);
 		__atomic_store_n(&refresh, hz, __ATOMIC_RELAXED);
 		__atomic_store_n(&refresh_checked, now, __ATOMIC_RELAXED);
 	}
