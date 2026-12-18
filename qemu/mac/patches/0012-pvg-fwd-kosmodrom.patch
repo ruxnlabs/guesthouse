@@ -357,10 +357,11 @@ index eb4e1e5..9b8a0f7 100644
          return;
      }
  
-@@ -414,6 +668,9 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
+@@ -422,7 +676,10 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
          trace_pvg_fwd_reset();
          pvg_fwd_call(s, msg);
      }
+     qatomic_set(&s->irq_pending, 0);
 +    /* The guest's kernel sets it up again; the process drops what it had. */
 +    memset(s->kosm_reg, 0, sizeof(s->kosm_reg));
 +    s->kosm_status &= PVG_FWD_KOSM_STATUS_READY;
