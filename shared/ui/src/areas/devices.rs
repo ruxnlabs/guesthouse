@@ -34,6 +34,8 @@ pub struct DevicesArea {
     pub startup: Option<CardVm<DevicesRow>>,
     /// The Machine card: deleting the machine or removing it from the library.
     pub machine: Option<CardVm<DevicesRow>>,
+    /// Existing IPPS queues on a Linux host.
+    pub printers: Option<CardVm<DevicesRow>>,
     /// USB Devices.
     pub usb: Option<CardVm<DevicesRow>>,
     /// Plugins: the plugins on this PC, and which the machine runs.
@@ -236,6 +238,13 @@ pub enum DevicesAction {
     Remove,
     /// Look at the USB devices again.
     LookAtUsb,
+    #[cfg(target_os = "linux")]
+    Printers,
+    #[cfg(target_os = "linux")]
+    AddPrinter {
+        generation: u64,
+        uri: String,
+    },
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),

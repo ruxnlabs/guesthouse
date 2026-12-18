@@ -66,6 +66,34 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
+    if machine.kind == Kind::Windows && status.state == State::Running {
+        let panel = state.printers.panel.as_ref().filter(|p| p.machine == machine.id);
+        let mut row = note(
+            "local-printers",
+            "Shared printers",
+            panel.map_or("Add a secure CUPS queue to Windows.", |p| p.message.as_str()),
+            "Only queues already shared by this PC over IPPS appear. Windows must reach and trust the server. Linux keeps the printer. Remove the queue in Windows.",
+        );
+        row.buttons.push(button(
+            if panel.is_some() { "Close" } else { "Add printer" },
+            DevicesAction::Printers,
+            !status.busy && !panel.is_some_and(|p| p.busy),
+        ));
+        let mut rows = vec![DevicesRow::Note(row)];
+        if let Some(panel) = panel {
+            for (i, uri) in panel.queues.iter().enumerate() {
+                let mut row =
+                    note(&format!("local-printer-{i}"), uri.rsplit('/').next().unwrap_or(uri), uri, "");
+                row.buttons.push(button(
+                    "Add to Windows",
+                    DevicesAction::AddPrinter { generation: panel.generation, uri: uri.clone() },
+                    !status.busy && !panel.busy,
+                ));
+                rows.push(DevicesRow::Note(row));
+            }
+        }
+        area.printers = Some(CardVm { title: "Printers".into(), note: String::new(), rows });
+    }
     area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
     area.plugins = plugins::card(machine, &state.plugins, asked);
     area.security = Some(CardVm {

@@ -9,6 +9,7 @@
 pub mod apps;
 pub mod facts;
 pub mod plugins;
+pub mod printers;
 pub mod usb;
 
 use crate::app::{App, Message};
@@ -44,6 +45,7 @@ pub struct DevicesState {
     pub removing: Option<String>,
     /// The ··· menu's Delete for this machine, asked in the Machine card once its facts are read.
     remove_asked: Option<String>,
+    pub printers: printers::Printers,
     pub usb: usb::UsbState,
     pub apps: apps::AppsState,
     pub plugins: plugins::PluginsState,
@@ -83,6 +85,7 @@ pub enum DevicesMsg {
     Facts(Box<DevicesFacts>),
     /// A machine was deleted or removed, or why it wasn't.
     Removed(String, Result<(), String>),
+    Printers(u64, Result<printers::Reply, String>),
     Usb(Box<usb::UsbFacts>),
     /// A USB device was attached or detached, or why it wasn't.
     UsbChanged(Result<(), String>),
@@ -113,6 +116,7 @@ const NEED_FACTS: [CardId; 4] = [CardId::Processor, CardId::VideoMemory, CardId:
 /// Each second: the facts of the machine shown are read when a tab that needs them shows and they
 /// are old, or the machine or tab is another.
 pub fn tick(app: &mut App) {
+    printers::tick(app);
     usb::tick(app);
     apps::tick(app);
     plugins::tick(app);
@@ -219,6 +223,8 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 app.areas.devices.question = Some((id, Asked::Remove { owned }));
             }
         }
+        DevicesAction::Printers if running => printers::open(app),
+        DevicesAction::AddPrinter { generation, uri } if running => printers::add(app, generation, uri),
         DevicesAction::LookAtUsb => usb::read(app),
         DevicesAction::LookAtApps => apps::try_again(app),
         DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,
@@ -396,6 +402,7 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
                 Err(problem) => app.problem(problem),
             }
         }
+        DevicesMsg::Printers(generation, result) => printers::received(app, generation, result),
         DevicesMsg::Usb(facts) => usb::took(app, *facts),
         DevicesMsg::Apps(read) => apps::took(app, *read),
         DevicesMsg::AppsSwitched(done) => apps::switched(app, done),
