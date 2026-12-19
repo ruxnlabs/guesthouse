@@ -670,3 +670,29 @@ EOF
     not_called "apt-get install"
     grep -qx 'Suites: testing' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite stayed switched after the refusal"
 }
+
+# A failed install names dpkg's own recovery, as qemu does, and a suite switched for it goes back.
+test_update_apply_names_dpkg_recovery_when_the_install_fails() {
+    make_update_apply_host
+    echo 0.20.0-1 >"$S/candidate"
+    cat >"$S/apt-plan" <<'EOF'
+1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst guesthouse [0.19.2-1] (0.20.0-1 pkg.ruxn.com:testing [amd64])
+Conf guesthouse (0.20.0-1 pkg.ruxn.com:testing [amd64])
+EOF
+    touch "$S/install-fails"
+    run_update_apply --yes
+    exit_was 1
+    called "apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse=0.20.0-1"
+    said "apt-get install failed (exit 100), and apt says why above."
+    said "dpkg --configure -a finishes what dpkg left half done, and dpkg --audit says what's left."
+    said "Then run guesthouse-pve update again, or check. /var/log/guesthouse-pve.log says what was done."
+    grep -q 'update: upgrade: failed (exit 100)' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the failure"
+
+    printf 'Package: guesthouse\nVersion: 0.20.0-1\n\nPackage: guesthouse-pve\nVersion: 0.20.0-1\n' >"$S/repo-stable"
+    run_update_apply --suite stable --yes
+    exit_was 1
+    said "dpkg --configure -a finishes what dpkg left half done"
+    said "Rolled back suite."
+    grep -qx 'Suites: testing' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite stayed switched after the failure"
+}

@@ -761,7 +761,12 @@ def run_apply(core, proxmox_sources, opts):
             after_qemu = core.package("pve-qemu-kvm", quiet=True)
             if rollbacks and after_qemu.version == qemu_pkg.version and after_qemu.complete:
                 rollback_steps(core, rollbacks, source_touched)
-            return err(f"apt-get install failed (exit {res.returncode}).")
+            elif rollbacks:
+                print(f"\npve-qemu-kvm changed in apt's run before it failed (dpkg has it as {after_qemu.abbrev or '?'} "
+                      f"{after_qemu.version or 'none'}), so the steps above stay with it.")
+            return err(f"apt-get install failed (exit {res.returncode}), and apt says why above. "
+                       "dpkg --configure -a finishes what dpkg left half done, and dpkg --audit says what's left. "
+                       f"Then run guesthouse-pve update again, or check. {HOST_LOG} says what was done.")
         log_line(core, f"update: upgrade: done. To undo: {upgrade_undo_text}")
         if "pve-qemu-kvm" in changes and gpupv_vms:
             missing = post_check_qemu(core)
