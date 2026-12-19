@@ -9,6 +9,13 @@ use crate::processes::running_vms;
 use guesthouse_start_checks_core::startup_ram::{Budget, choose_gib};
 use std::fs;
 use std::path::{Component, Path};
+use std::time::Duration;
+
+/// How long an automatic start waits for another one to finish launching: past the 20 seconds a
+/// launch waits for QEMU's monitor, with time to claim the RAM before it.
+const LAUNCH_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// How often a waiting start looks again.
+const LAUNCH_LOCK_POLL: Duration = Duration::from_millis(250);
 
 impl Machine {
     pub fn offers_startup_ram(&self) -> bool {
@@ -139,15 +146,26 @@ pub(crate) fn for_start(context: &Context, machine: &Machine) -> Result<u32> {
 }
 
 /// Keep two automatic starts from spending the same free memory between the last check and the
-/// allocation. Hold just through launch, never through the guest's sign-in or an in-guest reboot.
+/// allocation. Hold just through launch, never through the guest's sign-in or an in-guest reboot. A
+/// second start waits for the first to launch, up to [`LAUNCH_LOCK_WAIT`].
 pub(crate) fn check_launch(context: &Context, machine: &Machine) -> Result<Option<fs::File>> {
     if !machine.uses_startup_ram() {
         return Ok(None);
     }
     let guard = fs::File::open(&context.paths.machines)?;
-    guard
-        .try_lock()
-        .map_err(|_| Failure::new("Another VM is choosing its RAM. Try again after it starts."))?;
+    let end = context.clock.now() + LAUNCH_LOCK_WAIT;
+    loop {
+        match guard.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if context.clock.now() < end => {
+                context.clock.sleep(LAUNCH_LOCK_POLL);
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Failure::new("Another VM is choosing its RAM. Try again after it starts."));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     if for_start(context, machine)? < machine.ram_gib {
         return Err(Failure::new("Less RAM is available now. Start the VM again to choose a new size."));
     }
@@ -332,16 +350,36 @@ mod tests {
     #[test]
     fn an_automatic_launch_rechecks_its_budget_and_serializes_with_other_automatic_starts() {
         let scratch = Scratch::new();
-        let context = scratch_context(&scratch);
+        let mut context = scratch_context(&scratch);
+        context.clock = std::sync::Arc::new(crate::clock::stand_in::Ticking::default());
         fs::create_dir_all(&context.paths.machines).unwrap();
         pc(&context, 16, 14);
         let vm = windows();
         let guard = check_launch(&context, &vm).unwrap().unwrap();
+        let before = context.clock.now();
         assert!(check_launch(&context, &vm).is_err());
+        assert!(context.clock.now() - before >= LAUNCH_LOCK_WAIT, "it waits before it gives up");
         drop(guard);
         pc(&context, 16, 13);
         assert!(check_launch(&context, &vm).is_err());
         let manual = Machine { automatic_ram: false, ..vm };
         assert!(check_launch(&context, &manual).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_second_automatic_start_goes_once_the_first_has_launched() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        fs::create_dir_all(&context.paths.machines).unwrap();
+        pc(&context, 32, 30);
+        let vm = windows();
+        let first = check_launch(&context, &vm).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(LAUNCH_LOCK_POLL * 2);
+                drop(first);
+            });
+            assert!(check_launch(&context, &vm).unwrap().is_some());
+        });
     }
 }
