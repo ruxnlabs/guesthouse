@@ -446,36 +446,35 @@ def plan_suite_switch(core, opts, notes, steps):
     return matched, None
 
 
-def plan_own_sources(core, opts, notes, steps):
+def plan_own_sources(core, opts, steps):
+    """Returns the path the desktop repository's file is moved to, and why update refuses, if it does.
+
+    While pkg.ruxn.com/guesthouse/apt is enabled, apt can take guesthouse from it, so update goes on only
+    once --migrate-sources moves that file aside, and refuses when it can't.
+    """
     own_files = enabled_files(core, OWN_REPO_RE)
     if not own_files:
-        return None
-    notes.append(
-        f"Warning: Guesthouse's own apt repository (pkg.ruxn.com/guesthouse/apt) is enabled in "
-        f"{', '.join(own_files)}. APT may pull releases before pkg.ruxn.com/proxmox tests them with pve-qemu-kvm."
-    )
+        return None, None
+    why = (f"Refusing update: Guesthouse's desktop repository, pkg.ruxn.com/guesthouse/apt, is enabled in "
+           f"{', '.join(own_files)}, and apt could take guesthouse from it, a release not yet tested with "
+           "pve-qemu-kvm. pkg.ruxn.com/proxmox has each release once it is.")
     if not enabled_files(core, PROXMOX_REPO_RE):
-        notes.append(
-            f"Warning: no enabled pkg.ruxn.com/proxmox source was found; refusing to move {OWN_SOURCES} aside. "
-            "Run 'guesthouse-pve host' first to configure pkg.ruxn.com/proxmox."
-        )
-        return None
+        return None, (f"{why} No enabled source names pkg.ruxn.com/proxmox, so {OWN_SOURCES} is not moved aside. "
+                      "Run 'guesthouse-pve host' first to configure pkg.ruxn.com/proxmox. Nothing was changed.")
     can_move = OWN_SOURCES in own_files and only_own_sources(core, core.host(OWN_SOURCES))
     manual = [name for name in own_files if not (name == OWN_SOURCES and can_move)]
-    own_kept = None
-    if opts.migrate_sources:
-        if can_move:
-            own_kept = backup_path(core, OWN_SOURCES)
-            steps.append(Step("migrate_sources", f"Move {OWN_SOURCES} aside to {own_kept}.",
-                              f"mv {own_kept} {OWN_SOURCES}, then apt-get update"))
-        if manual:
-            notes.append(f"Cannot auto-migrate {', '.join(manual)} (non-standard or shared file). "
-                         "Disable pkg.ruxn.com/guesthouse/apt there by hand.")
-    elif can_move:
-        notes.append(f"Run with --migrate-sources to move {OWN_SOURCES} aside cleanly.")
-    elif manual:
-        notes.append(f"Disable pkg.ruxn.com/guesthouse/apt in {', '.join(manual)} by hand.")
-    return own_kept
+    if manual:
+        then = "then run 'guesthouse-pve update --migrate-sources'" if can_move else "then run update again"
+        return None, (f"{why} --migrate-sources moves only a {OWN_SOURCES} that names nothing else, so turn "
+                      f"pkg.ruxn.com/guesthouse/apt off in {', '.join(manual)} by hand, {then}. Nothing was changed.")
+    if not opts.migrate_sources:
+        return None, (f"{why} Run 'guesthouse-pve update --migrate-sources' to move {OWN_SOURCES} aside first. "
+                      "Nothing was changed.")
+    own_kept = backup_path(core, OWN_SOURCES)
+    steps.append(Step("migrate_sources",
+                      f"Move {OWN_SOURCES} aside to {own_kept}, so apt takes guesthouse from pkg.ruxn.com/proxmox alone.",
+                      f"mv {own_kept} {OWN_SOURCES}, then apt-get update"))
+    return own_kept, None
 
 
 def has_proxmox_pin_out(core):
@@ -549,7 +548,9 @@ def run_apply(core, proxmox_sources, opts):
         return 1
 
     notes, steps = [], []
-    own_kept = plan_own_sources(core, opts, notes, steps)
+    own_kept, own_err = plan_own_sources(core, opts, steps)
+    if own_err:
+        return err(own_err)
     old_suite, suite_err = plan_suite_switch(core, opts, notes, steps)
     if suite_err:
         return err(suite_err)

@@ -597,11 +597,27 @@ test_update_apply_migrates_legacy_guesthouse_sources_only_when_pure() {
     printf 'Types: deb\nURIs: https://pkg.ruxn.com/guesthouse/apt\nSuites: stable\nComponents: main\n' \
         >"$R/etc/apt/sources.list.d/guesthouse.sources"
 
+    # While the desktop repository is enabled, apt could take guesthouse from it, so update refuses.
     run_update_apply --yes
-    exit_was 0
-    said "pkg.ruxn.com/guesthouse/apt"
-    said "--migrate-sources"
+    exit_was 1
+    said "Refusing update: Guesthouse's desktop repository, pkg.ruxn.com/guesthouse/apt, is enabled in /etc/apt/sources.list.d/guesthouse.sources"
+    said "a release not yet tested with pve-qemu-kvm"
+    said "Run 'guesthouse-pve update --migrate-sources' to move /etc/apt/sources.list.d/guesthouse.sources aside first."
+    [ ! -s "$T/calls" ] || fail "ran commands with the desktop repository enabled: $(cat "$T/calls")"
+    [ ! -s "$R/var/log/guesthouse-pve.log" ] || fail "refused run wrote to the log"
     [ -f "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "moved guesthouse.sources without --migrate-sources"
+    run_update_apply --suite stable --dry-run
+    exit_was 1
+    said "Refusing update: Guesthouse's desktop repository"
+
+    # Another file that names it too is left for the owner, also with --migrate-sources.
+    printf 'deb https://pkg.ruxn.com/guesthouse/apt stable main\n' >"$R/etc/apt/sources.list.d/desktop.list"
+    run_update_apply --migrate-sources --yes
+    exit_was 1
+    said "turn pkg.ruxn.com/guesthouse/apt off in /etc/apt/sources.list.d/desktop.list by hand, then run 'guesthouse-pve update --migrate-sources'"
+    [ ! -s "$T/calls" ] || fail "ran commands with desktop.list enabled: $(cat "$T/calls")"
+    [ -f "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "moved guesthouse.sources while desktop.list stays"
+    rm "$R/etc/apt/sources.list.d/desktop.list"
 
     run_update_apply --migrate-sources --dry-run
     exit_was 2
@@ -618,8 +634,9 @@ test_update_apply_migrates_legacy_guesthouse_sources_only_when_pure() {
     printf 'Types: deb\nURIs: https://pkg.ruxn.com/guesthouse/apt\nSuites: stable\nComponents: main\n\nTypes: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie\nComponents: main\n' \
         >"$R/etc/apt/sources.list.d/guesthouse.sources"
     run_update_apply --migrate-sources --yes
-    exit_was 0
-    said "Cannot auto-migrate /etc/apt/sources.list.d/guesthouse.sources"
+    exit_was 1
+    said "turn pkg.ruxn.com/guesthouse/apt off in /etc/apt/sources.list.d/guesthouse.sources by hand, then run update again"
+    not_called "apt-get install"
     [ -f "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "moved mixed guesthouse.sources"
 }
 
@@ -833,8 +850,10 @@ test_update_apply_migrate_sources_refuses_without_proxmox_repo() {
     echo '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.' >"$S/apt-plan"
 
     run_update_apply --migrate-sources --yes
-    exit_was 0
-    said "guesthouse-pve host"
+    exit_was 1
+    said "Refusing update: Guesthouse's desktop repository"
+    said "Run 'guesthouse-pve host' first to configure pkg.ruxn.com/proxmox."
+    [ ! -s "$T/calls" ] || fail "ran commands without pkg.ruxn.com/proxmox: $(cat "$T/calls")"
     [ -f "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "moved guesthouse.sources without pkg.ruxn.com/proxmox"
     [ ! -e "$R/etc/apt/sources.list.d/guesthouse.sources.guesthouse-pve.save" ] || fail "created backup without proxmox repo"
 }
