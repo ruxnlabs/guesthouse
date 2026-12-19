@@ -404,17 +404,21 @@ def safe_log(core, message):
 
 
 def rollback_steps(core, rollbacks, refresh_needed):
+    """Puts back the steps that ran, last first. True when each went back."""
     print("\nRolling back earlier steps in reverse order:")
+    all_back = True
     for name, undo_fn in reversed(rollbacks):
         try:
             undo_fn()
             safe_log(core, f"update: {name}: rolled back")
             print(f"  Rolled back {name}.")
         except OSError as error:
+            all_back = False
             safe_log(core, f"update: {name}: rollback failed ({type(error).__name__})")
             err(f"  Rollback of {name} failed; undo manually from {HOST_LOG}.")
     if refresh_needed:
         refresh_proxmox_index(core, explicit=False)
+    return all_back
 
 
 def upgrade_after_changes(core, changes, packages, downgraded, targets, qemu_left_out, refresh):
@@ -735,8 +739,10 @@ def run_apply(core, proxmox_sources, opts):
         upgrade_undo_text = upgrade_undo(changes, packages, core)
         if changes and not confirm_after_changes(core, opts, changes, packages, downgraded, upgrade_undo_text):
             safe_log(core, "update: the plan after the changes was declined, putting them back")
-            rollback_steps(core, rollbacks, source_touched)
-            print("Stopped. Nothing was installed, and what this run changed was put back.")
+            if rollback_steps(core, rollbacks, source_touched):
+                print("Stopped. Nothing was installed, and what this run changed was put back.")
+            else:
+                print("Stopped. Nothing was installed. Putting back what this run changed failed in part, as said above.")
             return 2
 
     if changes:

@@ -696,3 +696,39 @@ EOF
     said "Rolled back suite."
     grep -qx 'Suites: testing' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite stayed switched after the failure"
 }
+
+# A no to the plan after the hold is lifted puts the hold and the pin back, and says so when that fails.
+test_update_apply_puts_the_hold_back_after_a_no_and_says_when_it_cannot() {
+    make_update_apply_host
+    printf '%s\n' "$HOST_PIN" >"$R/etc/apt/preferences.d/guesthouse-gpupv"
+    echo 0.19.2-1 >"$S/candidate"
+    echo '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.' >"$S/apt-plan"
+    cat >"$S/apt-plan-after" <<'EOF'
+1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst pve-qemu-kvm [11.1.3-4+virgl1+gpupv4] (11.1.3-5+gpupv1 pkg.ruxn.com:testing [amd64])
+Conf pve-qemu-kvm (11.1.3-5+gpupv1 pkg.ruxn.com:testing [amd64])
+EOF
+    run_update_tty "yes no" --unhold-qemu
+    exit_was 2
+    said "APT's plan now, after the changes above: pve-qemu-kvm 11.1.3-4+virgl1+gpupv4 -> 11.1.3-5+gpupv1."
+    said "Stopped. Nothing was installed, and what this run changed was put back."
+    called "apt-mark hold pve-qemu-kvm"
+    not_called "apt-get install"
+    grep -q '^pve-qemu-kvm hi ' "$S/packages" || fail "the hold wasn't put back"
+    ! grep -q 'Pin-Priority: 1001' "$R/etc/apt/preferences.d/guesthouse-gpupv" || fail "the pin wasn't put back"
+
+    rm -f "$S/post-migration"
+    cat >"$T/bin/apt-mark" <<EOF
+#!/bin/sh
+case \$1 in
+    showhold) awk '\$2 == "hi" { print \$1 }' "$S/packages" ;;
+    unhold) sed -i "s/^\$2 hi /\$2 ii /" "$S/packages"; touch "$S/post-migration" ;;
+    *) echo "apt-mark \$*" >>"$T/calls"; exit 1 ;;
+esac
+EOF
+    run_update_tty "yes no" --unhold-qemu
+    exit_was 2
+    said "Rollback of unhold_qemu failed"
+    said "Stopped. Nothing was installed. Putting back what this run changed failed in part, as said above."
+    not_said "what this run changed was put back"
+}
