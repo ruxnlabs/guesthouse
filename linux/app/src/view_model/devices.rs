@@ -66,7 +66,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
-    area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
+    area.usb = Some(usb(machine, status, &state.usb, asked));
     area.plugins = plugins::card(machine, &state.plugins, asked);
     area.security = Some(CardVm {
         title: "Security".to_owned(),
@@ -142,14 +142,18 @@ fn stepper(
 /// Processor and Memory: cores, RAM, then V-Cache pinning.
 fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
     let off = is_off(status);
+    let manual = off && !machine.entire_cpu();
     let mut cores = stepper(
         DevicesStepper::Cores,
         "Cores",
         machine.cores.to_string(),
         facts.map(|facts| (machine.cores, facts.least_cores, facts.most_cores)),
-        off,
+        manual,
     );
     cores.subtitle = facts.map(|facts| format!("This PC has {}", facts.host_cores)).unwrap_or_default();
+    if machine.entire_cpu() {
+        cores.subtitle = "Saved count · Restored when full CPU use is off".to_owned();
+    }
     let mut ram = stepper(
         DevicesStepper::Ram,
         "RAM",
@@ -171,14 +175,18 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         }
     }
     let vcache = facts.map(|facts| facts.vcache.clone()).unwrap_or_default();
-    let said = vcache_said(&vcache, facts.and_then(|facts| facts.one_l3_mib));
+    let said = if machine.entire_cpu() {
+        "Saved setting · Pinning is suspended".to_owned()
+    } else {
+        vcache_said(&vcache, facts.and_then(|facts| facts.one_l3_mib))
+    };
     let pin = switch(
         DevicesSwitch::VcachePin,
         "Core Pinning",
         &said,
         PIN_NOTE,
         machine.vcache_pin,
-        off && !vcache.is_empty(),
+        manual && !vcache.is_empty(),
     );
     let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram)];
     if machine.offers_startup_ram() {
@@ -209,12 +217,70 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         ));
     }
     rows.push(pin);
+        if !machine.android() {
+        let full = machine.entire_cpu();
+        let host = facts.map(|f| &f.cpu_placement);
+        let label = if full {
+            host.filter(|f| f.threads > 0)
+                .map(|f| {
+                    let shared = format!("{} cores · {} threads · Shared with Linux", f.cores, f.threads);
+                    match &f.cap {
+                        Some(cap) => format!("{shared} · {cap}"),
+                        None => shared,
+                    }
+                })
+                .unwrap_or_else(|| "Shared with Linux · Count threads at startup".to_owned())
+        } else {
+            "Shared with Linux. The VM has no exclusive cores.".to_owned()
+        };
+        rows.push(switch(
+            DevicesSwitch::EntireCpu,
+            "Use the entire CPU",
+            &label,
+            concat!(
+                "Guesthouse counts available threads at startup. Linux can use the same cores. ",
+                "Heavy VM workloads can slow the host. Turn off to restore the saved count and pinning."
+            ),
+            full,
+            off,
+        ));
+        if full {
+            let automatic = machine.cpu_placement.automatic;
+            let subtitle = if !off {
+                host.and_then(|f| f.effective.clone())
+                    .unwrap_or_else(|| "Placement unverified · Check the machine log".to_owned())
+            } else if automatic && host.is_some_and(|f| f.cache == 0) {
+                "No larger cache group detected. Uses standard placement.".to_owned()
+            } else if automatic {
+                "Prefer 3D V-Cache when the workload fits".to_owned()
+            } else {
+                "Linux can use every available thread".to_owned()
+            };
+            rows.push(DevicesRow::Choice(ChoiceVm {
+                key: DevicesChoice::CpuPlacement,
+                title: "CPU mode".to_owned(),
+                subtitle,
+                info: concat!(
+                    "Automatic prefers 3D V-Cache under light load. ",
+                    "High demand or missing samples restore all available threads."
+                )
+                .to_owned(),
+                labels: vec!["Standard".to_owned(), "Automatic".to_owned()],
+                chosen: usize::from(automatic),
+                can_edit: off || (status.state == State::Running && !status.busy),
+            }));
+        }
+    }
     if let Some(facts) = facts {
-        rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, off)));
+        rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, manual)));
     }
     CardVm {
         title: "Processor and Memory".to_owned(),
-        note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
+        note: if off {
+            String::new()
+        } else {
+            "Power off to change the CPU size, RAM or pinning.".to_owned()
+        },
         rows,
     }
 }
@@ -226,7 +292,8 @@ fn profiles(machine: &Machine, pc: &profile::Pc, off: bool) -> ChoiceVm<DevicesC
     let each = |which: profile::Profile| format!("{}: {}", which.name(), profile::sizes(which, pc).said());
     ChoiceVm {
         key: DevicesChoice::Profile,
-        title: "Performance Profile".to_owned(),
+        title: if machine.entire_cpu() { "Saved Performance Profile" } else { "Performance Profile" }
+            .to_owned(),
         subtitle: match has {
             Some(which) => profile::sizes(which, pc).said(),
             None if machine.uses_startup_ram() => "Automatic RAM".to_owned(),
@@ -457,26 +524,160 @@ fn remove(
 fn usb(
     machine: &Machine,
     status: &Status,
-    facts: Option<&crate::actions::devices::usb::UsbFacts>,
+    state: &crate::actions::devices::usb::UsbState,
     asked: Option<&Asked>,
 ) -> CardVm<DevicesRow> {
     let running = status.state == State::Running;
-    let facts = facts.filter(|facts| facts.machine == machine.id);
+    let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let mut rows: Vec<DevicesRow> = Vec::new();
+    let driver = crate::actions::devices::usb::driver::for_editor(machine, status, state);
     for device in facts.map(|facts| facts.devices.as_slice()).unwrap_or_default() {
         let mut notes = vec![format!("{}:{}", device.vendor, device.product)];
-        if !device.roles.is_empty() {
-            notes.push(format!("This PC is using it: {}", device.roles.join(", ")));
+        notes.extend(device.functions.iter().map(|f| f.label().to_owned()));
+        // The functions say more than the sound role does, so it is left out beside them.
+        let functions = !device.functions.is_empty();
+        let roles: Vec<&str> =
+            device.roles.iter().map(String::as_str).filter(|role| !(functions && *role == "sound")).collect();
+        if !roles.is_empty() {
+            notes.push(format!("This PC is using it: {}", roles.join(", ")));
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
-        let mut row = note(&format!("usb-{id}"), &device.name, &notes.join(". "), "");
+        let shared = facts.is_some_and(|facts| facts.shared(&id));
+        if shared {
+            notes.push("Sharing info".to_string());
+        }
+        if device.instance.is_some() && state.new_device == device.instance {
+            notes.push("Just connected".into());
+        }
+        let separator = if device.functions.is_empty() { ". " } else { " · " };
+        let alias =
+            facts.and_then(|f| f.labels.get(&id)).map(|a| a.text.as_str()).filter(|name| !name.is_empty());
+        if alias.is_some() {
+            notes.push(device.name.clone());
+        }
+        let editor =
+            state.editing.as_ref().filter(|edit| edit.machine == machine.id && &edit.device == device);
+        let hint = driver.as_ref().filter(|hint| &hint.device == device);
+        let mut help = Vec::new();
+        if let Some(hint) = hint {
+            notes.push(format!("{} · Attach to use a Windows driver", hint.model));
+            if let Some(text) = &hint.setup_instructions {
+                notes.push("Setup instructions".into());
+                help.push(format!("Setup instructions from {} — {text}", hint.provider));
+            }
+            if let Some(program) = &hint.driver_installer {
+                notes.push("Driver installer included".into());
+                help.push(format!(
+                    "{} lists {program} in its Windows installation. Review it in Plugins. \
+                     It runs during approved setup, even without the device. \
+                     Attach does not run it. Check Device Manager for driver status.",
+                    hint.provider
+                ));
+            }
+        }
+        let mut row = note(
+            &format!("usb-{id}"),
+            alias.unwrap_or(&device.name),
+            &notes.join(separator),
+            &help.join("\n"),
+        );
+        if !inside && device.instance.is_some() {
+            let label = if editor.is_some() { "Close" } else { "Read only" };
+            row.buttons.push(button(label, DevicesAction::UsbInfo(id.clone()), !state.saving));
+        }
         row.buttons.push(if inside {
             button("Detach", DevicesAction::DetachUsb(id), running)
+        } else if let Some(hint) = hint {
+            button("Attach", DevicesAction::UseWindowsDriver(hint.key()), true)
         } else {
-            button("Attach", DevicesAction::AttachUsb(id), running)
+            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none() && !shared)
         });
         rows.push(DevicesRow::Note(row));
+        if let Some(edit) = editor
+            && let Some(instance) = device.instance
+        {
+            use guesthouse_app_core::usb::alias::checked_alias;
+            use guesthouse_ui::areas::devices::{DevicesField, FieldVm};
+            let field = DevicesField::UsbAlias(instance);
+            let value = checked_alias(&edit.text);
+            let changed = value.as_deref().is_ok_and(|name| name != alias.unwrap_or_default());
+            let button_label = if edit.text.trim().is_empty() && alias.is_some() { "Reset" } else { "Save" };
+            let scope = if edit.persistent { "Local to this VM" } else { "This connection only" };
+            let classes =
+                device.interface_classes.iter().map(|n| format!("{n:02x}")).collect::<Vec<_>>().join(", ");
+            let classes = if classes.is_empty() { "Unknown" } else { classes.as_str() };
+            rows.push(DevicesRow::Field(FieldVm {
+                field,
+                title: "Alias".into(),
+                subtitle: scope.into(),
+                info: format!(
+                    "USB interface classes {classes}. Clear the alias to restore the device name. \
+                     Editing the alias keeps the device on this PC and sends nothing to the VM."
+                ),
+                value: edit.text.clone(),
+                placeholder: "Device name".into(),
+                button: button(button_label, DevicesAction::Take(field), changed && !state.saving),
+                error: value.err().map(|err| err.0),
+            }));
+            if facts.is_some_and(|facts| facts.available(device)) {
+                use crate::actions::devices::usb::MAX_GROUP;
+                for function in device.functions.iter().copied().map(Some).chain([None]) {
+                    let label = function.map_or("Device info", |f| f.label());
+                    let selected = state.group.iter().find(|m| m.function == function);
+                    let here = selected.is_some_and(|m| m.device == *device);
+                    let mut choice = note(
+                        &format!("usb-role-{instance}-{label}"),
+                        label,
+                        if here {
+                            "In this group"
+                        } else if selected.is_some() {
+                            "Already chosen on another device"
+                        } else {
+                            "Local group"
+                        },
+                        "Group functions from one or more devices. This only selects their details on this PC.",
+                    );
+                    choice.buttons.push(button(
+                        if here { "Remove" } else { "Add" },
+                        DevicesAction::UsbGroupMember { id: device.qemu_id(), instance, role: label.into() },
+                        here || (selected.is_none() && state.group.len() < MAX_GROUP),
+                    ));
+                    rows.push(DevicesRow::Note(choice));
+                }
+            }
+        }
+    }
+    if let Some(facts) = facts.filter(|_| !state.group.is_empty()) {
+        let mut group = note(
+            "usb-group",
+            "Local USB group",
+            &facts.summary(&state.group),
+            "Only this selection is kept. Unplugging a member clears the group. No media is captured.",
+        );
+        group.buttons.push(button("Clear", DevicesAction::ClearUsbGroup, true));
+        rows.push(DevicesRow::Note(group));
+    }
+    if let Some(facts) = facts.filter(|f| running && f.running) {
+        for (i, (name, choice, stop)) in facts.choices(&state.group).into_iter().enumerate() {
+            let detail = if stop {
+                "Sharing USB details. Stop before attaching."
+            } else {
+                "Share model IDs, classes and roles with this plugin."
+            };
+            let mut row = note(
+                &format!("usb-provider-{i}"),
+                &name,
+                detail,
+                "Includes a stable key for this VM, plugin and profile. No names, serial numbers, audio or video. Stopping cannot erase information already sent.",
+            );
+            row.buttons.push(button(
+                if stop { "Stop sharing" } else { "Share info" },
+                DevicesAction::UsbProvider(choice),
+                true,
+            ));
+            rows.push(DevicesRow::Note(row));
+        }
     }
     if facts.is_some() && rows.is_empty() {
         rows.push(DevicesRow::Note(note("usb-none", "Nothing is plugged in", "", "")));
@@ -489,6 +690,24 @@ fn usb(
             block: Some(commands.clone()),
             confirm: None,
         }),
+        Some(Asked::WindowsDriver(hint)) if driver.as_ref() == Some(hint.as_ref()) => {
+            let dev = &hint.device;
+            let use_now = if dev.roles.is_empty() {
+                String::new()
+            } else {
+                format!(" This PC uses it for {}. Unmount any volumes first.", dev.roles.join(", "))
+            };
+            Some(QuestionVm {
+                id: "usb-windows-driver".into(),
+                title: format!("Attach {} to Windows?", dev.name),
+                body: format!(
+                    "{} suggests {} for {}:{}. Windows gets the entire USB device until you detach it. Linux loses access during that time.{} Windows chooses the driver.",
+                    hint.provider, hint.model, dev.vendor, dev.product, use_now
+                ),
+                block: None,
+                confirm: Some(("Attach".into(), false)),
+            })
+        }
         Some(Asked::AttachInUse(device)) => Some(QuestionVm {
             id: "usb-in-use".to_owned(),
             title: format!("Attach {}?", device.name),

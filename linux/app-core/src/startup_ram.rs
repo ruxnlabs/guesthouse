@@ -164,9 +164,8 @@ pub(crate) fn budget(context: &Context, machine: &Machine) -> Result<Budget> {
     let (total, available) = host_room(context)?;
     let minimum = MIN_RAM_GIB;
     let others = other_slots(context, machine)?;
-    let capacity =
-        host::RamOffer::new(total, others.committed).limit_gib().min(host::ram_limit_for(context, machine)?)
-            * GIB;
+    let offer = host::RamOffer::new(total, others.committed, host::host_use(context));
+    let capacity = offer.limit_gib().min(host::ram_limit_for(context, machine)?) * GIB;
     let margin = free_margin(total).saturating_add(others.pending);
     let plan = choose_gib(total, capacity, available, margin, minimum).ok_or_else(|| {
         Failure(format!(
