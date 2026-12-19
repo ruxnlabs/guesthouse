@@ -15,6 +15,25 @@ import relay
 
 
 class Controller(unittest.TestCase):
+    def test_hid_controls_and_dpad(self):
+        for hat, flags in enumerate((1, 9, 8, 10, 2, 6, 4, 5, 0)):
+            frame = pad.XUSB.pack(0, 20, 0x1410 | flags, 71, 194, -5, -32768, 17, 2)
+            packet = pad.hid_report(frame)
+            self.assertEqual(len(packet), 13)
+            self.assertEqual(pad.HID.unpack(packet), (0x481, hat, -5, 32767, 17, -2, 71, 194))
+
+    def test_hid_releases_all_controls_on_stop(self):
+        stop = threading.Event()
+        stop.set()
+        a, b = socket.socketpair()
+        c, d = socket.socketpair()
+        with a, b, c, d:
+            b.settimeout(1)
+            d.settimeout(1)
+            relay.forward(None, a, c, stop, hid=True)
+            self.assertEqual(b.recv(64), bytes([0, 0, 8]) + bytes(10))
+            self.assertEqual(d.recv(512), bytes(pad.FULL.size))
+
     def test_generic_axes_hat_and_extra_controls(self):
         keys = {304, 311, 704, 743}
         axes = {0: (1023, 0, 1023), 1: (0, 0, 1023), 2: (15, 0, 15),

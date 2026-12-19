@@ -51,6 +51,7 @@ pub fn plan(facts: &UsbFacts, group: &[Member]) -> Option<String> {
     if !facts.running || !facts.checked || group.is_empty() {
         return None;
     }
+    let models = facts.models?;
     let mut items = Vec::new();
     for member in group {
         let device = &member.device;
@@ -58,18 +59,13 @@ pub fn plan(facts: &UsbFacts, group: &[Member]) -> Option<String> {
         if !device.functions.contains(&function) || !facts.available(device) {
             return None;
         }
-        let kind = match function {
-            UsbFunction::Camera => "camera",
-            UsbFunction::Microphone => "mic",
-            UsbFunction::Gamepad => "pad",
-            _ => return None,
-        };
+        let kind = models.model(function)?;
         let model = format!("{}:{}", device.vendor, device.product);
-        let profile = if kind == "pad" { layout(facts, &model) } else { None };
+        let profile = if function == UsbFunction::Gamepad { layout(facts, &model) } else { None };
         items.push(json!({"kind":kind,"model":model,"instance":device.instance?,
              "bus":device.bus,"address":device.address,"layout":profile}));
     }
-    Some(json!({"machine":facts.machine,"items":items}).to_string())
+    Some(json!({"machine":facts.machine,"pid":models.process.pid,"items":items}).to_string())
 }
 
 pub fn start(app: &mut App, machine: &Machine, choice: &str) {
@@ -81,11 +77,13 @@ pub fn start(app: &mut App, machine: &Machine, choice: &str) {
     let (Some(qemu), Some(slot)) = (entry.status.qemu, entry.status.slot) else { return };
     let usb = &app.areas.devices.usb;
     let Some(facts) = usb.facts.as_ref().filter(|f| f.machine == machine.id) else { return };
+    if facts.models.is_none_or(|models| models.process != qemu) || entry.status.busy {
+        return;
+    }
     if usb.stream.is_some() || plan(facts, &usb.group).as_deref() != Some(choice) {
         return;
     }
     let mut config: serde_json::Value = serde_json::from_str(choice).expect("validated USB plan");
-    config["pid"] = json!(qemu.pid);
     config["socket"] = json!(app.context.run_folder(Some(slots::number(slot))).join(MAIN_SOCKET));
     let program = app.context.paths.binary("usb-streams/relay.py");
     let Ok(mut worker) = Command::new("/usr/bin/python3")

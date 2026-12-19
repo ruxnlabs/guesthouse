@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Input-only XUSB compatibility interface and optional full-state HID.
+ * Input-only XUSB or generic HID gamepad and optional full-state HID.
  * The host never forwards guest output reports to a physical controller.
  */
 #include "qemu/osdep.h"
@@ -14,6 +14,7 @@
 #define TYPE_GH_PAD "guesthouse-usb-pad"
 #define XUSB_BYTES 20
 #define HID_BYTES 352
+#define GAMEPAD_BYTES 13
 OBJECT_DECLARE_SIMPLE_TYPE(GhPad, GH_PAD)
 
 struct GhPad {
@@ -21,7 +22,7 @@ struct GhPad {
     CharFrontend ch;
     uint8_t current[HID_BYTES], pending[HID_BYTES];
     size_t fill, size;
-    bool dirty, extended;
+    bool dirty, extended, gamepad;
 };
 
 static const USBDescStrings pad_strings = {
@@ -121,6 +122,49 @@ static const USBDesc raw_desc = {.id = {.idVendor = 0x46f4,
                                  .high = &raw_dev,
                                  .str = pad_strings};
 
+/* Generic Desktop / Game Pad. Two button bytes, a hat with null state,
+ * two pairs of signed sticks and two unsigned analog triggers. */
+static const uint8_t gamepad_report[] = {
+    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x35, 0x00,
+    0x46, 0x3b, 0x01, 0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+    0x65, 0x00, 0x45, 0x00, 0x81, 0x03,
+    0x09, 0x30, 0x09, 0x31, 0x09, 0x33, 0x09, 0x34,
+    0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x04, 0x81, 0x02,
+    0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x26, 0xff, 0x00,
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0xc0,
+};
+static const USBDescDevice gamepad_dev = {
+    .bcdUSB = 0x0200,
+    .bMaxPacketSize0 = 64,
+    .bNumConfigurations = 1,
+    .confs = (USBDescConfig[]){
+        {.bConfigurationValue = 1,
+         .bNumInterfaces = 1,
+         .bmAttributes = 0x80,
+         .bMaxPower = 50,
+         .nif = 1,
+         .ifs = (USBDescIface[]){
+             {.bInterfaceClass = 3,
+              .ndesc = 1,
+              .descs = (USBDescOther[]){{.data = (uint8_t[]){9, 0x21, 0x11, 1, 0, 1, 0x22,
+                                                             sizeof(gamepad_report), 0}}},
+              .bNumEndpoints = 1,
+              .eps = (USBDescEndpoint[]){{.bEndpointAddress = 0x81,
+                                          .bmAttributes = 3,
+                                          .wMaxPacketSize = 16,
+                                          .bInterval = 4}}}}}}};
+static const USBDesc gamepad_desc = {.id = {.idVendor = 0x46f4,
+                                        .idProduct = 0x4751,
+                                        .bcdDevice = 0x0100,
+                                        .iManufacturer = 1,
+                                        .iProduct = 2,
+                                        .iSerialNumber = 3},
+                                 .full = &gamepad_dev,
+                                 .str = pad_strings};
+
 static void pad_ready(GhPad *s)
 {
     s->dirty = true;
@@ -131,7 +175,9 @@ static void pad_ready(GhPad *s)
 static void pad_neutral(GhPad *s)
 {
     memset(s->current, 0, sizeof(s->current));
-    if (!s->extended) {
+    if (s->gamepad) {
+        s->current[2] = 8; /* D-pad released */
+    } else if (!s->extended) {
         s->current[1] = XUSB_BYTES;
     }
     pad_ready(s);
@@ -153,7 +199,7 @@ static void pad_read(void *opaque, const uint8_t *buf, int n)
         return;
     }
     s->fill = 0;
-    if (!s->extended && (s->pending[0] != 0 || s->pending[1] != XUSB_BYTES)) {
+    if (!s->gamepad && !s->extended && (s->pending[0] != 0 || s->pending[1] != XUSB_BYTES)) {
         pad_neutral(s);
         return;
     }
@@ -186,13 +232,13 @@ static void pad_control(USBDevice *dev, USBPacket *p, int request, int value, in
     if (usb_desc_handle_control(dev, p, request, value, index, len, data) >= 0) {
         return;
     }
-    if (s->extended) {
+    if (s->extended || s->gamepad) {
         if (request == 0x8106 && value == 0x2200) {
-            reply = raw_report;
-            size = sizeof(raw_report);
+            reply = s->gamepad ? gamepad_report : raw_report;
+            size = s->gamepad ? sizeof(gamepad_report) : sizeof(raw_report);
         } else if (request == 0xa101 && value == 0x100) {
             reply = s->current;
-            size = HID_BYTES;
+            size = s->size;
         } else if (request == 0x210a) {
             return;
         }
@@ -225,7 +271,7 @@ static void pad_data(USBDevice *dev, USBPacket *p)
         s->dirty = false;
         return;
     }
-    if (!s->extended && p->ep->nr == 1 && p->pid == USB_TOKEN_OUT && p->iov.size <= 32) {
+    if (!s->gamepad && !s->extended && p->ep->nr == 1 && p->pid == USB_TOKEN_OUT && p->iov.size <= 32) {
         uint8_t discard[32];
         usb_packet_copy(p, discard, p->iov.size);
         return;
@@ -239,8 +285,17 @@ static void pad_realize(USBDevice *dev, Error **errp)
         error_setg(errp, "A controller requires a chardev");
         return;
     }
-    s->size = s->extended ? HID_BYTES : XUSB_BYTES;
-    dev->usb_desc = s->extended ? &raw_desc : &pad_desc;
+    if (s->gamepad && s->extended) {
+        error_setg(errp, "Extended reports require a separate controller");
+        return;
+    }
+    if (s->gamepad) {
+        s->size = GAMEPAD_BYTES;
+        dev->usb_desc = &gamepad_desc;
+    } else {
+        s->size = s->extended ? HID_BYTES : XUSB_BYTES;
+        dev->usb_desc = s->extended ? &raw_desc : &pad_desc;
+    }
     usb_desc_create_serial(dev);
     usb_desc_init(dev);
     pad_neutral(s);
@@ -274,8 +329,20 @@ static const TypeInfo pad_type = {.name = TYPE_GH_PAD,
                                   .parent = TYPE_USB_DEVICE,
                                   .instance_size = sizeof(GhPad),
                                   .class_init = pad_class};
+static void gamepad_init(Object *obj)
+{
+    GH_PAD(obj)->gamepad = true;
+}
+
+static const TypeInfo gamepad_type = {
+    .name = "guesthouse-usb-hid-pad",
+    .parent = TYPE_GH_PAD,
+    .instance_init = gamepad_init,
+};
+
 static void pad_register(void)
 {
     type_register_static(&pad_type);
+    type_register_static(&gamepad_type);
 }
 type_init(pad_register)

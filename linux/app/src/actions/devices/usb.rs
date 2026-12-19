@@ -10,6 +10,7 @@ use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::plugins::provider::{self, Decision, Offer, Pick};
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::alias::{Alias, aliases, save_alias};
+use guesthouse_app_core::usb::models::{self, Capabilities};
 use guesthouse_app_core::usb::{
     ReadOnlySelection, UsbDevice, UsbFunction, attach_usb, checked_attached_usb, detach_usb, usb_devices,
 };
@@ -35,6 +36,8 @@ pub struct UsbFacts {
     pub machine: String,
     /// Whether it ran when they were read: a machine that is off has nothing attached.
     pub running: bool,
+    /// Models actually offered by this VM. A missing answer leaves local editing available.
+    pub models: Option<Capabilities>,
     pub devices: Vec<UsbDevice>,
     pub labels: BTreeMap<String, Alias>,
     /// The QEMU ids of what is attached.
@@ -95,6 +98,7 @@ pub fn read(app: &mut App) {
         Message::Devices(DevicesMsg::Usb(Box::new(UsbFacts {
             machine: machine.id.clone(),
             running,
+            models: if running { models::capabilities(context, &machine) } else { None },
             devices,
             labels,
             providers: if running { provider::offers(context, &machine) } else { BTreeMap::new() },
@@ -167,6 +171,10 @@ impl Member {
 }
 
 impl UsbFacts {
+    pub fn can_attach(&self) -> bool {
+        self.models.is_none_or(|caps| caps.attach)
+    }
+
     pub fn shared(&self, id: &str) -> bool {
         self.providers.values().any(|offer| offer.busy.iter().any(|item| item == id))
     }
@@ -267,7 +275,7 @@ pub fn choose(app: &mut App, machine: &Machine, id: &str, instance: u64, role: &
 pub fn attach(app: &mut App, machine: &Machine, id: &str) {
     let Some(device) = device(app, machine, id) else { return };
     if app.areas.devices.usb.in_use(id)
-        || app.areas.devices.usb.facts.as_ref().is_some_and(|facts| facts.shared(id))
+        || app.areas.devices.usb.facts.as_ref().is_some_and(|facts| !facts.can_attach() || facts.shared(id))
     {
         return;
     }

@@ -41,6 +41,7 @@ fn suggested(machine: &Machine, run: &Status, facts: &UsbFacts, device: &UsbDevi
     if machine.kind != Kind::Windows
         || facts.machine != machine.id
         || !facts.running
+        || !facts.can_attach()
         || run.state != State::Running
         || run.busy
         || !device.functions.is_empty()

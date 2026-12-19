@@ -14,6 +14,7 @@ FACE = {304: 0x1000, 305: 0x2000, 307: 0x4000, 308: 0x8000}
 STANDARD = {**FACE, 310: 0x100, 311: 0x200, 314: 32, 315: 16,
             316: 1024, 317: 64, 318: 128, 544: 1, 545: 2, 546: 4, 547: 8}
 XUSB = struct.Struct("<BBHBBhhhh6x")
+HID = struct.Struct("<HBhhhhBB")
 FULL = struct.Struct("<96s64i")
 
 
@@ -86,6 +87,16 @@ def encode(keys, axes, mapping, layout=None):
     raw = FULL.pack(sum(1 << k for k in keys).to_bytes(96, "little"),
                     *(axes.get(i, (0,))[0] for i in range(64)))
     return main, raw
+
+
+def hid_report(frame):
+    """Convert the same mapped controls into a generic USB HID gamepad."""
+    _, _, flags, lt, rt, x, y, rx, ry = XUSB.unpack(frame)
+    # Face, shoulders, select/start, stick clicks, guide. Neutral or opposing D-pad = 8.
+    masks = (4096, 8192, 16384, 32768, 256, 512, 32, 16, 64, 128, 1024)
+    buttons = sum(1 << i for i, mask in enumerate(masks) if flags & mask)
+    hat = {1: 0, 9: 1, 8: 2, 10: 3, 2: 4, 6: 5, 4: 6, 5: 7}.get(flags & 15, 8)
+    return HID.pack(buttons, hat, x, min(32767, -y), rx, min(32767, -ry), lt, rt)
 
 
 def compatible(layout, keys, axes):

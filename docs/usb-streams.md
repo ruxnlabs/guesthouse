@@ -1,6 +1,19 @@
 # Stream USB inputs from Linux
 
-This is a review build. It needs the Linux app, the relay under `usb-streams/` beside the app and QEMU built with the three models in `qemu/usb-streams/`. It uses Python 3, Linux evdev, PipeWire and GStreamer with PyGObject, GstApp, PipeWire, JPEG, audio conversion and video scaling elements. A controller alone needs neither PipeWire nor GStreamer. The usual user permissions for the selected input still apply.
+This is a review build. It needs the Linux app, the relay under `usb-streams/` beside the app and QEMU built with the models in `qemu/usb-streams/`. It uses Python 3, Linux evdev, PipeWire and GStreamer with PyGObject, GstApp, PipeWire, JPEG, audio conversion and video scaling elements. A controller alone needs neither PipeWire nor GStreamer. The usual user permissions for the selected input still apply.
+
+## Manage USB devices on Windows and macOS
+
+The Linux host uses the same **Hardware → USB Devices** card for both guests. The hardware ID stays below the alias. The host checks the running VM before offering **Stream to VM**. If the check fails, use **Look Again**. A missing model leaves the entire selection local.
+
+| Task | Controls on either guest |
+| --- | --- |
+| Name a device | Open **Read only**, edit **Alias** and choose **Save**. |
+| Select individual inputs | Use **Add** or **Remove** for each function. **Clear** clears the local group. |
+| Send the selected inputs | Choose **Stream to VM** and later **Stop stream**. Linux keeps the device. |
+| Hand over the whole device | Choose **Attach**, then **Detach** to return it to Linux. Stop streaming first. |
+
+The gamepad format is selected automatically. Only Windows can offer extra Windows driver instructions when a matching plugin supplies them. The standard buttons stay in place.
 
 ## Choose inputs
 
@@ -10,6 +23,20 @@ This is a review build. It needs the Linux app, the relay under `usb-streams/` b
 4. Click **Stream to VM**. Select the virtual camera or microphone in the guest application. The relay starts media capture when the guest opens its endpoint. The gamepad starts sending state when streaming begins.
 5. Use **Stop stream** before switching to physical **Attach**. Selecting another VM or closing the window also ends the session. If one source disappears, reselect the group after reconnecting it.
 
+## macOS component
+
+The macOS gamepad uses a standard HID Game Pad collection. Its 13-byte input report contains two little-endian button bytes, an eight-way hat with 8 for neutral, four signed 16-bit stick coordinates and two unsigned 8-bit triggers. Y increases downwards. Button order is south, east, west, north, left and right shoulders, select, start, left and right stick clicks and guide. The separate extended collection preserves unmapped controls. A game's support for a generic controller can vary.
+
+For a preview build, use a fresh output directory and run
+`packaging/build-macos-part.sh --usb-streams --out /var/tmp/guesthouse-usb-preview`.
+This builds a separate preview archive and checks all four models. It leaves normal release builds and the installed download pin unchanged. Use a disposable test setup. A regular component with only physical passthrough cannot stream.
+
+1. Check **System Information → USB** before adding the group and after stopping it. Look for one camera, one microphone and two controller interfaces when the whole group is active.
+2. Check the camera in a video app and the microphone in **Sound → Input**. Confirm actual frames and audio with permissions granted. USB enumeration alone cannot establish either.
+3. Check standard gamepad input and the extended collection independently. Stop, reconnect, and make sure fresh consent is required.
+
+The complete group uses four ports on the virtual xHCI controller. The camera and microphone use one each. The gamepad needs two. The relay requests direct ports so QEMU cannot route high-speed inputs through an automatically inserted full-speed hub. If space runs out, it rolls back this group. Detach an unused device or select fewer inputs before trying again.
+
 ## How the relay selects sources
 
 The host verifies the USB enumeration and the QEMU process before inserting devices. It checks that the physical device has not already been handed to this VM. Plugging a device into the same port does not authorize a replacement. The relay looks up the exact PipeWire source using the physical USB parent, checks the endpoint and object serial during the session, and disables default routing. A missing or ambiguous source stops the operation. Configure a unique input on Linux before trying again.
@@ -18,7 +45,7 @@ The host verifies the USB enumeration and the QEMU process before inserting devi
 | --- | --- | --- |
 | Camera | UVC, MJPEG at 1280 × 720, nominally 30 fps | Direct JPEG first, then conversion from raw or other JPEG modes. No exposure changes or generated frames. Actual cadence depends on the source. |
 | Microphone | USB Audio Class 1, mono PCM at 48 kHz, signed 16-bit | Conversion and resampling happen on Linux. No playback or output control. |
-| Gamepad | XUSB-compatible input and a separate vendor-defined HID collection | Standard controls are mapped to the common layout. Extra controls need a compatible reader. No output reports are forwarded. |
+| Gamepad | Standard HID gamepad on macOS, XUSB on Windows. Both include a separate vendor-defined HID collection. | Standard controls are mapped to the common layout. Extra controls need a compatible reader. No output reports are forwarded. |
 
 ## Generic gamepad behavior
 
@@ -44,6 +71,6 @@ Run the Python tests from the repository root.
 python3 -B -m unittest discover -s linux/app/usb-streams/tests -v
 ```
 
-Set `USB_TEST_QEMU` to an absolute path to the test QEMU executable and `USB_TEST_BIOS` to its BIOS folder to include the two-cycle QMP test. That test uses the qtest accelerator, no disk and no network. The GStreamer test uses generated media. Neither test opens a physical camera or microphone.
+Set `USB_TEST_QEMU` to an absolute path to the test QEMU executable and `USB_TEST_BIOS` to its BIOS folder to include two QMP cycles per controller model with three ports already occupied. That test uses the qtest accelerator, no disk and no network. The GStreamer test uses generated media. Neither test opens a physical camera or microphone.
 
 The [Linux gamepad specification](https://docs.kernel.org/input/gamepad.html) explains physical button positions and axis conventions.

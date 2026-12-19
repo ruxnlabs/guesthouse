@@ -2,6 +2,7 @@
 """One app-owned group. All device and PipeWire identities are local and ephemeral."""
 import array
 import contextlib
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pad import Pad, FULL, XUSB
+from pad import Pad, FULL, XUSB, hid_report
 
 USB = Path("/sys/bus/usb/devices")
 MAX_JPEG = 600 * 1024
@@ -70,6 +71,10 @@ def source(nodes, root, kind, sysfs=Path("/sys/class")):
     return match
 
 
+class PortUnavailable(ValueError):
+    pass
+
+
 class Monitor:
     def __init__(self, config):
         self.path = config["socket"]
@@ -96,6 +101,10 @@ class Monitor:
                     while "event" in (answer := read()):
                         pass
                     if "return" not in answer:
+                        desc = answer.get("error", {}).get("desc", "")
+                        if op == "device_add" and desc.startswith(
+                                f"usb port {args.get('port')} (bus xhci.0) not found"):
+                            raise PortUnavailable("USB port already in use")
                         raise ValueError("VM declined the virtual device")
                 return answer["return"]
 
@@ -124,8 +133,18 @@ class Monitor:
             with remote:
                 self.call([("getfd", {"fdname": ch}, remote.fileno()),
                            ("chardev-add", {"id": ch, "backend": {"type": "socket", "data": data}}, None)])
-            self.ask("device_add", driver="guesthouse-usb-" + model, id=dev, bus="xhci.0",
-                     chardev=ch, serial="GH-" + kind, **options)
+            # Both launchers configure seven xHCI ports. Without an explicit
+            # port QEMU can put a full-speed hub on the last free one. It
+            # cannot carry the camera or the extended controller reports.
+            for port in range(7, 0, -1):
+                try:
+                    self.ask("device_add", driver="guesthouse-usb-" + model, id=dev,
+                             bus="xhci.0", port=str(port), chardev=ch, serial="GH-" + kind, **options)
+                    break
+                except PortUnavailable:
+                    continue
+            else:
+                raise ValueError("No free xHCI port for the selected input")
             yield host
         finally:
             host.close()
@@ -224,21 +243,24 @@ def demand(stream):
     return event == b"1"
 
 
-def forward(pad, main, extra, stop):
+def forward(pad, main, extra, stop, *, hid=False):
+    def send(frame):
+        main.sendall(hid_report(frame) if hid else frame)
+
     try:
         last = None
         deadline = 0
         while not stop.is_set():
             state = pad.sample()
             if state != last or time.monotonic() >= deadline:
-                main.sendall(state[0])
+                send(state[0])
                 extra.sendall(state[1])
                 last = state
                 deadline = time.monotonic() + .2
             stop.wait(.004)
     finally:
         with contextlib.suppress(OSError):
-            main.sendall(XUSB.pack(0, 20, 0, 0, 0, 0, 0, 0, 0))
+            send(XUSB.pack(0, 20, 0, 0, 0, 0, 0, 0, 0))
         with contextlib.suppress(OSError):
             extra.sendall(bytes(FULL.size))
 
@@ -262,10 +284,10 @@ def run(config, control):
         for item in items:
             root = endpoint(item)
             kind = item["kind"]
-            if kind == "pad":
+            if kind in ("pad", "hid-pad"):
                 pad = Pad(root, item["model"], item.get("layout"))
                 stack.callback(pad.close)
-                start(forward, pad, plug("pad"), plug("extended"))
+                start(partial(forward, hid=kind == "hid-pad"), pad, plug(kind), plug("extended"))
             elif kind in ("mic", "camera"):
                 target = source(graph(), root, kind)
                 media.append((item, root, target))
