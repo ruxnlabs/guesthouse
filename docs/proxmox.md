@@ -36,7 +36,9 @@ To update an existing Proxmox VE 9 host from the signed repository, run the same
 curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh -s -- --update
 ```
 
-It refreshes `guesthouse-gpupv.sources`, updates `guesthouse-pve`, and starts `guesthouse-pve update` at the terminal when the installed package supports it. Pass `--dry-run` (or run without a terminal) for a strictly read-only preview (`setup.sh --update --dry-run` modifies no host files and does not upgrade `guesthouse-pve`), or pass `--suite testing` (`setup.sh --update --suite testing`) to switch `guesthouse-gpupv.sources` to the testing suite. Once a current `guesthouse-pve` is installed, run `guesthouse-pve update` directly; see [updating](#updating) for `--dry-run`, `--refresh`, `--migrate-sources`, `--unhold-qemu`, and `--suite testing`.
+At a terminal, it puts in the key, the pin and `guesthouse-gpupv.sources` where they aren't there already, as the one line does, runs `apt-get update` of that file alone, upgrades `guesthouse-pve` from it, and starts `guesthouse-pve update` when the installed package has it, which shows its plan and asks before it changes anything. With `--suite testing` on a host where `guesthouse-pve` is installed and the file names `stable`, it leaves the package as it is and passes `--suite testing` to `guesthouse-pve update`, which switches the file once you say yes.
+
+Without a terminal, or with `--dry-run`, it changes nothing: it writes no file and runs no `apt-get`. It says what a run at a terminal would do, then shows the installed `guesthouse-pve`'s own update preview, or its `check` for a release without `update`. That preview is the installed release's, which a run at a terminal upgrades first. Once a current `guesthouse-pve` is installed, run `guesthouse-pve update` directly; see [updating](#updating) for `--dry-run`, `--refresh`, `--migrate-sources`, `--unhold-qemu`, and `--suite testing`.
 
 ### Choosing a guest
 
@@ -245,15 +247,35 @@ standalone Proxmox VE 9 host on amd64 with no cluster, no HA, and a clean `dpkg 
 refreshes `guesthouse-gpupv.sources` alone, checks for legacy pitfalls (an enabled desktop
 `guesthouse.sources`, a held `pve-qemu-kvm`, a user-home install under `~/.local/lib/guesthouse/`,
 and copied hookscripts), and simulates a `--no-remove --only-upgrade --no-install-recommends`
-upgrade. Pass `--migrate-sources` to move an old `guesthouse.sources` aside when
-`pkg.ruxn.com/proxmox` is configured, `--unhold-qemu` to lift a hold on `pve-qemu-kvm` when no VM
-needs AMD native context (or when a compatible AMD-enabled repository build replaces it with
-`o=Proxmox` pinned out), and `--suite stable|testing` to switch suites. It refuses any package
-removal, `qemu-utils`, replacing GPU-PV QEMU with Proxmox's stock `pve-qemu-kvm` while GPU-PV VMs
-exist, or dropping AMD virgl support while native-context VMs exist. It prints the plan, undo
-steps, and VM impact, asks for `yes` at `/dev/tty` (or takes `--yes`), logs to
-`/var/log/guesthouse-pve.log`, checks QEMU's GPU-PV devices and `owner=` afterward, and prints the
-follow-up VM checklist. Running or paused VMs are never stopped automatically.
+upgrade. Pass `--unhold-qemu` to lift a hold on `pve-qemu-kvm` when no VM needs AMD native context
+(or when a compatible AMD-enabled repository build replaces it with `o=Proxmox` pinned out), and
+`--suite stable|testing` to switch suites. It refuses any package removal, `qemu-utils`, replacing
+GPU-PV QEMU with Proxmox's stock `pve-qemu-kvm` while GPU-PV VMs exist, or dropping AMD virgl
+support while native-context VMs exist. It prints the plan, undo steps, and VM impact, asks for
+`yes` at `/dev/tty` (or takes `--yes`), logs to `/var/log/guesthouse-pve.log`, checks QEMU's GPU-PV
+devices and `owner=` afterward, and prints the follow-up VM checklist. Running or paused VMs are
+never stopped automatically.
+
+While Guesthouse's desktop repository, `pkg.ruxn.com/guesthouse/apt`, is enabled, apt could take
+`guesthouse` from it, a release not yet tested with `pve-qemu-kvm`, so `update` refuses before it
+changes anything. `--migrate-sources` moves `/etc/apt/sources.list.d/guesthouse.sources` aside when
+that file names the desktop repository alone and `pkg.ruxn.com/proxmox` is configured. Another file
+that names it, or no `pkg.ruxn.com/proxmox` source, is refused too, and the message says what to do.
+
+With `--suite`, `--migrate-sources` or `--unhold-qemu`, the first plan comes from the index as it is
+before those changes, and says so. Once the sources, the pin or the hold have changed, `update`
+refreshes `pkg.ruxn.com/proxmox`'s index if the sources changed, simulates again, shows APT's new
+plan with each version and any downgrade marked, and its effect on each VM, and asks again before it
+installs (`--yes` answers that too). A no puts back what the run changed. It installs exactly the
+versions of the plan it showed, as `name=version`, and simulates that first: when the index changed
+meanwhile, as Proxmox's daily `pveupdate` can change it, it refuses and installs nothing. When
+`apt-get install` fails, it says that `dpkg --configure -a` finishes what dpkg left half done and
+`dpkg --audit` says what's left, as `qemu` does.
+
+The apply path has not run on a Proxmox VE host yet. It ran in a Debian 13 container with local
+repositories before the second question, the exact versions and the refusal of the desktop
+repository were added. Those, and `setup.sh --update` changing nothing without a terminal, have run
+on made-up hosts in `tests/proxmox/run.sh` alone.
 
 Use `qm config VMID --current` to find the VM's `hookscript:` volume, then `pvesm path VOLUME` to
 find the file. The packaged setup puts a small `guesthouse-pve.sh` wrapper there that executes
@@ -583,7 +605,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
-- `setup.sh --update` and `guesthouse-pve update` (applying upgrades) on a live Proxmox host. They have run in offline host tests and Debian 13 containers so far.
+- `setup.sh --update` and `guesthouse-pve update` (applying upgrades) on a live Proxmox host. They have run on made-up hosts in `tests/proxmox/run.sh`, and the apply path in a Debian 13 container, before it asked again after a source, pin or hold change and installed exact versions.
 - The guard refusing a `pve-qemu-kvm` on a live host. On the nested host above it refused Proxmox's over Proxmox's own, which it lets through now.
 - `guesthouse-pve vm refresh --all` on a live host, and what `vm refresh` and `vm cleanup` gained after the runs in [refreshing and cleaning up VMs](#refreshing-and-cleaning-up-vms): leaving a reused VM ID alone, refusing an empty `/etc/pve/qemu-server`, and moving words from `daemon_env=` to `extra_daemon_env=`.
 - Sealed memfds with a `vzdump` backup or a restart of the daemon, and their RAM claimed on huge pages on a Proxmox host.
