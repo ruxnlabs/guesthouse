@@ -153,11 +153,11 @@ pub fn script(change: Option<(&Installed, bool)>) -> Option<String> {
 mod tests {
     use super::*;
 
-    const HOST: &str = "ipps://host.local:631/printers/";
-
-    /// An address of exactly this many characters.
+    /// An address of exactly this many characters: the longest queue name, and a host that fills the rest.
     fn long(length: usize) -> String {
-        format!("{HOST}{}", "q".repeat(length - HOST.len()))
+        let name = "q".repeat(QUEUE_NAME_MAX);
+        let fixed = SCHEME.len() + ".local".len() + IPPS_PORT_SUFFIX.len() + QUEUE_PATH.len() + name.len();
+        format!("{SCHEME}{}.local{IPPS_PORT_SUFFIX}{QUEUE_PATH}{name}", "h".repeat(length - fixed))
     }
 
     #[test]
