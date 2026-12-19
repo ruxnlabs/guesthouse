@@ -3,7 +3,7 @@
 
 const GIB: u64 = 1 << 30;
 /// Only the automatic starting grant is capped. A live backend sets its own address limit.
-const MAX_START_GIB: u32 = 32;
+const MAX_START_GIB: u32 = 16;
 
 /// No figure reserves pages. A later grant needs fresh host and guest checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,15 +38,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_hosts_do_not_preallocate_more_than_32_gib_at_startup() {
-        for (host, start) in [(48, 24), (63, 31), (64, 32), (66, 32), (96, 32), (1024, 32)] {
+    fn larger_hosts_keep_the_16_gib_start_target_even_just_above_32_gib() {
+        for (host, start) in
+            [(31, 15), (32, 16), (33, 16), (34, 16), (48, 16), (63, 16), (64, 16), (96, 16), (1024, 16)]
+        {
             let plan = choose_gib(host * GIB, host * GIB, host * GIB, 4 * GIB, 4).unwrap();
             assert_eq!(plan.initial_gib, start);
-            assert_eq!(plan.capacity_gib, 32);
+            assert_eq!(plan.capacity_gib, 16);
         }
         let pc = 1024 * GIB;
         assert_eq!(choose_gib(pc, pc, 24 * GIB, 18 * GIB, 4).unwrap().initial_gib, 6);
-        assert!(choose_gib(pc, pc, pc, 0, 33).is_none());
+        assert!(choose_gib(pc, pc, pc, 0, 17).is_none());
     }
 
     #[test]
@@ -56,8 +58,8 @@ mod tests {
             |initial_gib, ceiling_gib| Some(Budget { initial_gib, capacity_gib: ceiling_gib, ceiling_gib });
         assert_eq!(choose(16 * GIB, 8 * GIB, 12 * GIB), plan(8, 8));
         assert_eq!(choose(24 * GIB, 16 * GIB, 21 * GIB), plan(12, 16));
-        assert_eq!(choose(32 * GIB, 22 * GIB, 28 * GIB), plan(16, 22));
-        assert_eq!(choose(32 * GIB, 22 * GIB, 9 * GIB - 1), plan(6, 22));
+        assert_eq!(choose(32 * GIB, 22 * GIB, 28 * GIB), plan(16, 16));
+        assert_eq!(choose(32 * GIB, 22 * GIB, 9 * GIB - 1), plan(6, 16));
         assert_eq!(choose(32 * GIB, 5 * GIB, 26 * GIB), plan(5, 5));
         assert_eq!(choose(16 * GIB, 4 * GIB - 1, 16 * GIB), None);
         assert_eq!(choose(16 * GIB, 8 * GIB, 0), None);

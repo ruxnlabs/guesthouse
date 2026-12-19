@@ -105,12 +105,12 @@ mod tests {
 
     #[test]
     fn a_tebibyte_host_keeps_high_ram_below_the_q35_relocation_boundary() {
-        let layout = Layout::for_window(32, 1024, 1024 * GIB).unwrap();
-        let mut args = vec!["-m".to_owned(), "32G".to_owned()];
+        let layout = Layout::for_window(16, 1024, 1024 * GIB).unwrap();
+        let mut args = vec!["-m".to_owned(), "16G".to_owned()];
         layout.add_device(&mut args, Path::new("/proc/self/fd/42"));
-        assert_eq!(args[1], "32G,slots=30,maxmem=948G");
-        assert!(args.iter().any(|arg| arg.contains("id=more,size=916G,")));
-        assert_eq!(Layout::for_window(32, 1024, 256 * GIB).unwrap().ceiling, 224);
+        assert_eq!(args[1], "16G,slots=14,maxmem=964G");
+        assert!(args.iter().any(|arg| arg.contains("id=more,size=948G,")));
+        assert_eq!(Layout::for_window(16, 1024, 256 * GIB).unwrap().ceiling, 240);
         for start in 4..=32 {
             let layout = Layout::for_window(start, 1024, 1024 * GIB).unwrap();
             let end = u64::from(layout.ceiling) + PCI_HOLE_GIB + layout.slots;

@@ -613,7 +613,7 @@ fn the_automatic_preview_counts_another_vm_in_slot_zero_and_reports_the_actual_b
     assert_eq!(said(&context, "set win ram auto").1, Ok(()));
     let preview = said(&context, "show win").0;
     assert!(
-        preview.contains("ram-start-now 16 GiB") && preview.contains("ram-start-limit 22 GiB"),
+        preview.contains("ram-start-now 16 GiB") && preview.contains("ram-start-limit 16 GiB"),
         "{preview}"
     );
     let qemu = context.paths.qemu.display().to_string();

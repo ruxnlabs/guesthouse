@@ -255,7 +255,7 @@ mod tests {
             ceiling_gib: if win.offers_live_ram() { total } else { capacity_gib },
         };
         pc(&context, 32, 29);
-        assert_eq!(budget(&context, &win).unwrap(), sizes(16, 22, 32));
+        assert_eq!(budget(&context, &win).unwrap(), sizes(16, 16, 32));
         pc(&context, 24, 20);
         assert_eq!(budget(&context, &win).unwrap(), sizes(12, 16, 24));
         pc(&context, 16, 12);
@@ -280,15 +280,15 @@ mod tests {
         let mut context = scratch_context(&scratch);
         context.ram_limit = None;
         let vm = windows();
-        for n in [16, 24, 32, 48, 64, 96, 128, 1024] {
+        for n in [16, 24, 32, 33, 34, 48, 64, 96, 128, 1024] {
             pc(&context, n, n - 1);
             let size = budget(&context, &vm).unwrap();
-            assert_eq!(size.initial_gib, (n as u32 / 2).min(32));
-            assert!(size.capacity_gib <= 32);
+            assert_eq!(size.initial_gib, (n as u32 / 2).min(16));
+            assert!(size.capacity_gib <= 16);
             let layout = crate::live_ram::Layout::new(size.initial_gib, n as u32).unwrap();
             assert_eq!(size.ceiling_gib, layout.ceiling);
             if n == 1024 && guesthouse_daemon::guest_memory::window_base() == 1024 * GIB {
-                assert_eq!(size.ceiling_gib, 948);
+                assert_eq!(size.ceiling_gib, 964);
             }
         }
         pc(&context, 16, 7);
