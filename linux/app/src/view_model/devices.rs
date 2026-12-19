@@ -185,7 +185,7 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         let (subtitle, help) = if machine.offers_live_ram() {
             (
                 "Adjusts to demand. Restarting Windows stops this VM.",
-                "This preview starts near half the PC's RAM. Windows can borrow more when Linux has room \
+                "Start with half the PC's RAM, up to 32 GiB. Windows can borrow more when Linux has room \
                  and drop below its starting size when idle or when Linux needs space. Start the VM \
                  again after a Windows restart. Expansion disables \
                  hibernation for this run. Turn this off to restore the saved amount.",
@@ -193,7 +193,7 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         } else {
             (
                 "Leave room for Linux and other VMs.",
-                "At startup, Guesthouse aims for half this PC's RAM, less when space is tight. \
+                "Start with half the PC's RAM, up to 32 GiB or less when space is tight. \
                  The amount stays fixed until shutdown. Turn this off to use the saved manual amount. \
                  Choosing a performance profile sets a new fixed amount.",
             )

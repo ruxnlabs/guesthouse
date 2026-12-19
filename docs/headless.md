@@ -247,12 +247,14 @@ Nothing is kept of the choice. `show NAME` says `profile` with the one whose thr
 
 With the VM off, `guesthouse-vm set NAME ram auto` turns on **Set RAM automatically** under
 **Hardware → Processor and Memory**. Each fresh start aims for half the PC's effective memory
-capacity, rounded down to whole GiB. Guesthouse checks the Linux reserve, other VMs, visible
+capacity, rounded down to whole GiB, with a 32 GiB maximum at startup. Even on a 1 TiB host
+the automatic start requests at most 32 GiB. This limit leaves manual settings and live growth
+unchanged. Guesthouse checks the Linux reserve, other VMs, visible
 cgroup v2 limits and current free space. If even 4 GiB for Windows will not fit,
 free some memory and try again. Regular builds keep the chosen amount until shutdown.
 
 `show NAME` includes `ram-manual`. While off, `ram-start-now` estimates the initial grant and
-`ram-start-limit` shows the ordinary capacity after reserves. In the Windows live preview,
+`ram-start-limit` shows the automatic startup limit after reserves. In the Windows live preview,
 `ram-ceiling` is the requested address limit, up to the effective host size. In other builds
 it reports the startup capacity. These estimates appear only if a start fits. They reserve
 no pages. The actual grant depends on headroom and the memory device.

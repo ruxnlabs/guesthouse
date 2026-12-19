@@ -2,6 +2,8 @@
 //! Work in bytes until rounding down to the whole GiB accepted by the launcher.
 
 const GIB: u64 = 1 << 30;
+/// Only the automatic starting grant is capped. A live backend sets its own address limit.
+const MAX_START_GIB: u32 = 32;
 
 /// No figure reserves pages. A later grant needs fresh host and guest checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +26,7 @@ pub fn choose_gib(
     if available > total || minimum_gib == 0 {
         return None;
     }
-    let ceiling_gib = u32::try_from(capacity.min(total) / GIB).ok()?;
+    let ceiling_gib = u32::try_from(capacity.min(total) / GIB).ok()?.min(MAX_START_GIB);
     let free = available.saturating_sub(keep_free) / GIB;
     let wanted = (total / 2 / GIB).max(u64::from(minimum_gib));
     let initial_gib = wanted.min(free).min(u64::from(ceiling_gib)) as u32;
@@ -34,6 +36,18 @@ pub fn choose_gib(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_hosts_do_not_preallocate_more_than_32_gib_at_startup() {
+        for (host, start) in [(48, 24), (63, 31), (64, 32), (66, 32), (96, 32), (1024, 32)] {
+            let plan = choose_gib(host * GIB, host * GIB, host * GIB, 4 * GIB, 4).unwrap();
+            assert_eq!(plan.initial_gib, start);
+            assert_eq!(plan.capacity_gib, 32);
+        }
+        let pc = 1024 * GIB;
+        assert_eq!(choose_gib(pc, pc, 24 * GIB, 18 * GIB, 4).unwrap().initial_gib, 6);
+        assert!(choose_gib(pc, pc, pc, 0, 33).is_none());
+    }
 
     #[test]
     fn half_is_an_initial_target_and_the_ceiling_is_independent_of_current_pressure() {

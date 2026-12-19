@@ -275,10 +275,11 @@ mod tests {
         let mut context = scratch_context(&scratch);
         context.ram_limit = None;
         let vm = windows();
-        for n in [16, 24, 32, 64, 96, 128] {
+        for n in [16, 24, 32, 48, 64, 96, 128, 1024] {
             pc(&context, n, n - 1);
             let size = budget(&context, &vm).unwrap();
-            assert_eq!(size.initial_gib, n as u32 / 2);
+            assert_eq!(size.initial_gib, (n as u32 / 2).min(32));
+            assert!(size.capacity_gib <= 32);
             assert_eq!(size.ceiling_gib, n as u32);
         }
         pc(&context, 16, 7);
