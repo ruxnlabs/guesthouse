@@ -8,8 +8,11 @@ use crate::machine::{MIN_RAM_GIB, Machine};
 use crate::processes::running_vms;
 use guesthouse_start_checks_core::startup_ram::{Budget, choose_gib};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+/// The file system type of the cgroup v2 tree in the mount table.
+const CGROUP2: &str = "cgroup2";
 
 /// How long an automatic start waits for another one to finish launching: past the 20 seconds a
 /// launch waits for QEMU's monitor, with time to claim the RAM before it.
@@ -108,15 +111,23 @@ fn host_margin(offer: &RamOffer) -> u64 {
     if offer.tight(u64::from(MIN_RAM_GIB)) { HOST_KEEPS_FLOOR_GIB * GIB } else { offer.keeps }
 }
 
+/// Where the cgroup v2 tree is mounted: at /sys/fs/cgroup on most hosts, beside the v1 controllers on
+/// a hybrid one, and nowhere on a host with only v1, where no v2 limit applies.
+fn cgroup2_mount(context: &Context) -> Option<PathBuf> {
+    let table = fs::read_to_string(&context.mount_table).ok()?;
+    table.lines().find_map(|line| {
+        let (mount, filesystem) = line.split_once(" - ")?;
+        let point = mount.split(' ').nth(4)?;
+        (filesystem.split(' ').next()? == CGROUP2).then(|| PathBuf::from(point))
+    })
+}
+
 fn host_room(context: &Context) -> Result<(u64, u64)> {
+    let (total, available) = (host::total_ram(context), host::available_ram(context));
+    let Some(root) = cgroup2_mount(context) else { return Ok((total, available)) };
     let groups = context.processes.join("self/cgroup");
     let membership = if groups.try_exists()? { fs::read_to_string(groups)? } else { String::new() };
-    constrained(
-        Path::new("/sys/fs/cgroup"),
-        &membership,
-        host::total_ram(context),
-        host::available_ram(context),
-    )
+    constrained(&root, &membership, total, available)
 }
 
 pub(crate) fn budget(context: &Context, machine: &Machine) -> Result<Budget> {
@@ -306,6 +317,24 @@ mod tests {
         scratch.write("groups/parent/memory.max", "unknown");
         assert!(limits().is_err());
         assert!(constrained(&root, "0::/../outside", 1, 1).is_err());
+    }
+
+    #[test]
+    fn the_v2_tree_is_read_where_the_mount_table_has_it() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        pc(&context, 32, 30);
+        scratch.write("proc/self/cgroup", "4:memory:/user.slice\n0::/user.slice\n");
+        scratch.write("unified/user.slice/memory.max", (8 * GIB).to_string());
+        scratch.write("unified/user.slice/memory.current", (2 * GIB).to_string());
+        assert_eq!(host_room(&context).unwrap(), (32 * GIB, 30 * GIB), "only v1: no v2 limit");
+        let unified = scratch.path("unified");
+        let hybrid = format!(
+            "25 1 0:22 / /sys/fs/cgroup ro - tmpfs tmpfs ro\n26 25 0:23 / {} rw - {CGROUP2} cgroup2 rw\n",
+            unified.display()
+        );
+        scratch.write("mountinfo", hybrid);
+        assert_eq!(host_room(&context).unwrap(), (8 * GIB, 6 * GIB), "hybrid: the v2 tree beside v1");
     }
 
     #[test]
