@@ -17,6 +17,9 @@ EOF
 case " \$* " in
     *" -s "* | *" --simulate "*)
         echo "apt-get \$*" >>"$T/dry-runs"
+        for word; do
+            case \$word in [a-z]*=[0-9]*) [ ! -f "$S/apt-plan-exact" ] || { cat "$S/apt-plan-exact"; exit 0; } ;; esac
+        done
         if [ -e "$S/post-migration" ] && [ -f "$S/apt-plan-after" ]; then
             cat "$S/apt-plan-after"
             exit \$(cat "$S/apt-sim-after-status" 2>/dev/null || echo 0)
@@ -79,14 +82,14 @@ run_update_apply() {
 }
 
 run_update_tty() {
-    local answer=$1
+    local answers=$1
     shift
     : >"$T/dry-runs"
     : >"$T/calls"
     status=0
     PATH="$T/bin:$PATH" GUESTHOUSE_PVE_ROOT="$R" python3 -c '
 import fcntl, os, pty, select, subprocess, sys, termios
-ans = sys.argv[1].encode()
+answers = sys.argv[1].split()
 master, slave = pty.openpty()
 def setup():
     os.setsid()
@@ -94,7 +97,7 @@ def setup():
 proc = subprocess.Popen(sys.argv[2:], stdin=slave, stdout=slave, stderr=slave,
                         preexec_fn=setup, close_fds=True)
 os.close(slave)
-sent, out = False, bytearray()
+sent, out = 0, bytearray()
 while True:
     r, _, _ = select.select([master], [], [], 0.2)
     if r:
@@ -105,15 +108,15 @@ while True:
         if not chunk:
             break
         out.extend(chunk)
-        if not sent and b"Go ahead? Type yes:" in out:
-            os.write(master, ans + b"\n")
-            sent = True
+        while out.count(b"Type yes:") > sent:
+            os.write(master, (answers.pop(0) if answers else "").encode() + b"\n")
+            sent += 1
     elif proc.poll() is not None:
         break
 os.close(master)
 sys.stdout.buffer.write(out)
 sys.exit(proc.wait())
-' "$answer" "$SHELL_UNDER_TEST" "$SCRIPT" update "$@" >"$T/said" 2>&1 || status=$?
+' "$answers" "$SHELL_UNDER_TEST" "$SCRIPT" update "$@" >"$T/said" 2>&1 || status=$?
 }
 
 test_update_dry_run_refresh_updates_only_proxmox_source() {
@@ -210,7 +213,11 @@ EOF
     exit_was 0
     grep -q -- '--no-install-recommends' "$T/dry-runs" || fail "simulation lacked --no-install-recommends"
     called "apt-get update -o Dir::Etc::SourceList=$R/etc/apt/sources.list.d/guesthouse-gpupv.sources -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0"
-    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse guesthouse-pve"
+    grep -qx "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse=0.20.0-1 guesthouse-pve=0.20.0-1" "$T/calls" ||
+        fail "the install wasn't of exactly the simulated versions: $(grep 'apt-get install' "$T/calls")"
+    grep -q -- ' install guesthouse=0.20.0-1 guesthouse-pve=0.20.0-1$' "$T/dry-runs" || fail "the exact versions weren't simulated first"
+    said "exactly these versions: guesthouse 0.19.2-1 -> 0.20.0-1, guesthouse-pve 0.19.2-1 -> 0.20.0-1."
+    not_said "Install these versions? Type yes:"
     not_called "--allow-downgrades"
     not_called "pve-qemu-kvm"
     not_called "qm shutdown"
@@ -246,7 +253,9 @@ EOF
     run_update_tty yes
     exit_was 0
     said "Go ahead? Type yes:"
-    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse guesthouse-pve"
+    not_said "Install these versions? Type yes:"
+    grep -qx "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse=0.20.0-1" "$T/calls" ||
+        fail "the install wasn't of exactly the simulated version: $(grep 'apt-get install' "$T/calls")"
     grep -q 'update: done' "$R/var/log/guesthouse-pve.log" || fail "confirmed run didn't log completion"
 }
 
@@ -361,7 +370,9 @@ EOF
     run_update_apply --unhold-qemu --yes
     exit_was 0
     called "apt-mark unhold pve-qemu-kvm"
-    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse guesthouse-pve pve-qemu-kvm"
+    said "pve-qemu-kvm is left out of that, as it stays held until the step above."
+    said "APT's plan now, after the changes above: pve-qemu-kvm 11.1.3-4+virgl1+gpupv4 -> 11.1.3-5+gpupv1."
+    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends pve-qemu-kvm=11.1.3-5+gpupv1"
     grep -q 'Pin-Priority: 1001' "$R/etc/apt/preferences.d/guesthouse-gpupv" || fail "didn't write 1001 pin"
     [ -f "$R/etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save" ] || fail "didn't save old pin"
     said "Post-check passed:"
@@ -452,7 +463,7 @@ EOF
     run_update_apply --unhold-qemu --yes
     exit_was 0
     called "apt-mark unhold pve-qemu-kvm"
-    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse guesthouse-pve pve-qemu-kvm"
+    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends pve-qemu-kvm=11.1.3-5+gpupv2+virgl130"
     # Native context host must NOT have its pin overwritten with pkg.ruxn.com/proxmox 1001 pin.
     grep -q 'Pin-Priority: 600' "$R/etc/apt/preferences.d/guesthouse-gpupv" || fail "overwrote native context host pin"
     said "Post-check passed:"
@@ -516,10 +527,17 @@ test_update_apply_downgrade_passes_allow_downgrades_only_when_needed() {
 Inst pve-qemu-kvm [11.1.3-5+gpupv1] (11.1.3-4+gpupv2 pkg.ruxn.com:stable [amd64])
 Conf pve-qemu-kvm (11.1.3-4+gpupv2 pkg.ruxn.com:stable [amd64])
 EOF
+    run_update_apply --yes
+    exit_was 0
+    said "--allow-downgrades, includes downgrade), exactly these versions: pve-qemu-kvm 11.1.3-5+gpupv1 -> 11.1.3-4+gpupv2 (downgrade)."
+    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends --allow-downgrades pve-qemu-kvm=11.1.3-4+gpupv2"
+    sed -i 's/^pve-qemu-kvm .*/pve-qemu-kvm ii 11.1.3-5+gpupv1/' "$S/packages"
+    : >"$R/var/log/guesthouse-pve.log"
+
     run_update_apply --dry-run --suite stable
     exit_was 2
     said "(downgrade)"
-    said "--allow-downgrades"
+    said "and ask again before installing exactly those versions."
 
     # Switching to stable whose post-migration simulation downgrades pve-qemu-kvm passes --allow-downgrades.
     echo '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.' >"$S/apt-plan"
@@ -532,7 +550,8 @@ EOF
     sed -i "s|update)|update)\n        touch \"$S/post-migration\"|" "$T/bin/apt-get"
     run_update_apply --suite stable --yes
     exit_was 0
-    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends --allow-downgrades guesthouse guesthouse-pve pve-qemu-kvm"
+    said "APT's plan now, after the changes above: pve-qemu-kvm 11.1.3-5+gpupv1 -> 11.1.3-4+gpupv2 (downgrade)."
+    called "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends --allow-downgrades pve-qemu-kvm=11.1.3-4+gpupv2"
 }
 
 test_update_apply_migrate_sources_refuses_without_proxmox_repo() {
@@ -587,4 +606,67 @@ EOF
     ! grep -Eq 'setup-vm\.sh.* 144 ' "$T/said" || fail "printed setup-vm.sh hint for native-context VM 144"
     ! grep -Eq 'setup-vm\.sh.* 105 ' "$T/said" || fail "printed setup-vm.sh hint for custom-hook VM 105"
     said "VM 102 (running): uses a home installation; APT did not update"
+}
+
+# After the sources change, APT's new plan is shown with its versions and asked for again, and a no puts back
+# what the run changed.
+test_update_apply_asks_again_after_the_sources_change() {
+    make_update_apply_host
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg\n' \
+        >"$R/etc/apt/sources.list.d/guesthouse-gpupv.sources"
+    printf 'Package: guesthouse\nVersion: 0.20.0-1\n\nPackage: guesthouse-pve\nVersion: 0.20.0-1\n' >"$S/repo-testing"
+    echo 0.19.2-1 >"$S/candidate"
+    echo '0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.' >"$S/apt-plan"
+    cat >"$S/apt-plan-after" <<'EOF'
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst guesthouse [0.19.2-1] (0.20.0-1 pkg.ruxn.com:testing [amd64])
+Inst guesthouse-pve [0.19.2-1] (0.20.0-1 pkg.ruxn.com:testing [amd64])
+Conf guesthouse (0.20.0-1 pkg.ruxn.com:testing [amd64])
+Conf guesthouse-pve (0.20.0-1 pkg.ruxn.com:testing [amd64])
+EOF
+    # apt-get update reads the new suite, so the next simulation answers from apt-plan-after.
+    sed -i "s|update)|update)\n        touch \"$S/post-migration\"|" "$T/bin/apt-get"
+
+    run_update_tty "yes no" --suite testing
+    exit_was 2
+    said "From the index as it is now, before those changes, APT changes none of them."
+    said "APT's plan now, after the changes above: guesthouse 0.19.2-1 -> 0.20.0-1, guesthouse-pve 0.19.2-1 -> 0.20.0-1."
+    said "Install these versions? Type yes:"
+    said "Stopped. Nothing was installed, and what this run changed was put back."
+    not_called "apt-get install"
+    grep -qx 'Suites: stable' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite stayed switched after a no"
+    grep -q 'update: suite: rolled back' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the suite put back"
+
+    rm -f "$S/post-migration"
+    run_update_tty "yes yes" --suite testing
+    exit_was 0
+    said "Install these versions? Type yes:"
+    grep -qx "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --only-upgrade --no-install-recommends guesthouse=0.20.0-1 guesthouse-pve=0.20.0-1" "$T/calls" ||
+        fail "the install wasn't of exactly the versions asked for: $(grep 'apt-get install' "$T/calls")"
+    grep -qx 'Suites: testing' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "didn't switch to testing"
+}
+
+# The index can move on while the question is on screen. Then apt can't install exactly what was shown, and
+# nothing is installed: no apt-get install runs, and a suite switched for it goes back.
+test_update_apply_refuses_when_the_index_moves_before_the_install() {
+    make_update_apply_host
+    echo 0.20.0-1 >"$S/candidate"
+    cat >"$S/apt-plan" <<'EOF'
+1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst guesthouse [0.19.2-1] (0.20.0-1 pkg.ruxn.com:testing [amd64])
+Conf guesthouse (0.20.0-1 pkg.ruxn.com:testing [amd64])
+EOF
+    echo "E: Version '0.20.0-1' for 'guesthouse' was not found" >"$S/apt-plan-exact"
+    run_update_apply --yes
+    exit_was 1
+    said "Refusing update: APT would no longer install exactly the versions shown above"
+    not_called "apt-get install"
+    grep -q "update: APT's plan changed before the install, stopping" "$R/var/log/guesthouse-pve.log" || fail "the log lacks the stop"
+
+    printf 'Package: guesthouse\nVersion: 0.20.0-1\n\nPackage: guesthouse-pve\nVersion: 0.20.0-1\n' >"$S/repo-stable"
+    run_update_apply --suite stable --yes
+    exit_was 1
+    said "Refusing update: APT would no longer install exactly the versions shown above"
+    not_called "apt-get install"
+    grep -qx 'Suites: testing' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite stayed switched after the refusal"
 }

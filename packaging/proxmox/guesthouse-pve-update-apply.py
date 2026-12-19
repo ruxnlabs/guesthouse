@@ -337,8 +337,8 @@ def upgrade_undo(changes, packages, core):
     return "; ".join(parts) or "reinstall the previous package versions"
 
 
-def confirm_tty():
-    sys.stdout.write("Go ahead? Type yes: ")
+def confirm_tty(prompt="Go ahead? Type yes: "):
+    sys.stdout.write(prompt)
     sys.stdout.flush()
     try:
         with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty:
@@ -415,6 +415,40 @@ def rollback_steps(core, rollbacks, refresh_needed):
             err(f"  Rollback of {name} failed; undo manually from {HOST_LOG}.")
     if refresh_needed:
         refresh_proxmox_index(core, explicit=False)
+
+
+def upgrade_after_changes(core, changes, packages, downgraded, targets, qemu_left_out, refresh):
+    """The upgrade step when the sources, the pin or a hold change first. The index before them can't say
+    what apt takes after them, so the plan is simulated, shown and asked for again once they've changed."""
+    if changes:
+        now = ("From the index as it is now, before those changes, APT's plan is: "
+               f"{format_changes(core, changes, packages, downgraded)}.")
+    else:
+        now = "From the index as it is now, before those changes, APT changes none of them."
+    if qemu_left_out:
+        now += " pve-qemu-kvm is left out of that, as it stays held until the step above."
+    again = "apt-get update of pkg.ruxn.com/proxmox's source alone, then " if refresh else ""
+    return (f"Then {again}simulate the upgrade of {', '.join(targets)} again, show APT's new plan with each "
+            f"version and any downgrade, and ask again before installing exactly those versions. {now}")
+
+
+def confirm_after_changes(core, opts, changes, packages, downgraded, undo):
+    """APT's plan once the sources, the pin or a hold have changed, and the question again before it runs."""
+    print(f"\nAPT's plan now, after the changes above: {format_changes(core, changes, packages, downgraded)}.")
+    print(f"It installs exactly these versions. To undo: {undo}.")
+    print("")
+    core.report_vms(changes, packages)
+    return opts.yes or confirm_tty("Install these versions? Type yes: ")
+
+
+def plan_moved(core, packages, changes, exact, extra):
+    """Why installing exactly these versions would not be the plan that was shown, or None. The index can be
+    refreshed while the question is on screen, as by pveupdate's daily run."""
+    final, removed, _ = core.simulate_detailed(packages, targets=exact, extra_args=tuple(extra), quiet=True)
+    if final == changes and not removed:
+        return None
+    return ("Refusing update: APT would no longer install exactly the versions shown above, as its index changed "
+            "after the plan was made. Nothing was installed. Run guesthouse-pve update again to see the new plan.")
 
 
 def plan_suite_switch(core, opts, notes, steps):
@@ -595,22 +629,22 @@ def run_apply(core, proxmox_sources, opts):
         return err(safety_err)
 
     upgrade_undo_text = upgrade_undo(changes, packages, core)
-    if changes:
-        desc = format_changes(core, changes, packages, downgraded)
-        suffix = (f"; then re-simulate eligible upgrades for {', '.join(targets)} after the APT changes above"
-                  if apt_config_changes or unholding_qemu else "")
-        if downgraded:
-            what = (f"Apply package changes (--no-remove --only-upgrade --no-install-recommends "
-                    f"--allow-downgrades, includes downgrade): {desc}{suffix}.")
-        else:
-            what = f"Upgrade packages (--no-remove --only-upgrade --no-install-recommends): {desc}{suffix}."
-        steps.append(Step("upgrade", what, upgrade_undo_text))
-    elif (apt_config_changes or unholding_qemu) and targets:
+    if (apt_config_changes or unholding_qemu) and targets:
+        source_change = any(step.name in ("migrate_sources", "suite") for step in steps)
         steps.append(Step(
-            "upgrade_after_config",
-            f"Refresh APT index if needed, re-run safety simulation, and apply eligible upgrades for {', '.join(targets)}.",
+            "upgrade",
+            upgrade_after_changes(core, changes, packages, downgraded, targets, sim_targets != targets, source_change),
+            upgrade_undo_text if changes else
             "reverse the steps above and downgrade changed packages with apt-get install --allow-downgrades",
         ))
+    elif changes:
+        desc = format_changes(core, changes, packages, downgraded)
+        if downgraded:
+            what = (f"Apply package changes (--no-remove --only-upgrade --no-install-recommends "
+                    f"--allow-downgrades, includes downgrade), exactly these versions: {desc}.")
+        else:
+            what = f"Upgrade packages (--no-remove --only-upgrade --no-install-recommends), exactly these versions: {desc}."
+        steps.append(Step("upgrade", what, upgrade_undo_text))
 
     if not steps:
         for note in notes:
@@ -649,7 +683,7 @@ def run_apply(core, proxmox_sources, opts):
     rollbacks, source_touched = [], False
     try:
         for step in steps:
-            if step.name in ("upgrade", "upgrade_after_config"):
+            if step.name == "upgrade":
                 continue
             print(f"\n{step.what}")
             if step.name == "migrate_sources":
@@ -691,6 +725,7 @@ def run_apply(core, proxmox_sources, opts):
             return 1
         packages = {name: core.package(name, quiet=True) for name in (*core.SET, core.VIRGL)}
         targets = [name for name in core.SET if packages[name].version and not packages[name].held]
+        print("")
         changes, removed, downgraded = core.simulate_detailed(packages, targets=targets)
         safety_err = check_simulation_safety(changes, removed, vms, core)
         if safety_err:
@@ -698,15 +733,24 @@ def run_apply(core, proxmox_sources, opts):
             rollback_steps(core, rollbacks, source_touched)
             return err(safety_err)
         upgrade_undo_text = upgrade_undo(changes, packages, core)
-        if downgraded and changes:
-            print(f"Post-migration simulation confirmed package downgrade: "
-                  f"{format_changes(core, changes, packages, downgraded)}.")
+        if changes and not confirm_after_changes(core, opts, changes, packages, downgraded, upgrade_undo_text):
+            safe_log(core, "update: the plan after the changes was declined, putting them back")
+            rollback_steps(core, rollbacks, source_touched)
+            print("Stopped. Nothing was installed, and what this run changed was put back.")
+            return 2
 
     if changes:
-        install_cmd = ["apt-get", "install", "-y", "--no-remove", "--only-upgrade", "--no-install-recommends"]
-        if downgraded:
-            install_cmd.append("--allow-downgrades")
-        install_cmd.extend(targets)
+        # Exactly the versions that were shown, so a refresh of the index meanwhile can't change them.
+        exact = [f"{pkg}={ver}" for pkg, ver in changes.items()]
+        extra = ["--allow-downgrades"] if downgraded else []
+        moved = plan_moved(core, packages, changes, exact, extra)
+        if moved:
+            safe_log(core, "update: APT's plan changed before the install, stopping")
+            if rollbacks:
+                rollback_steps(core, rollbacks, source_touched)
+            return err(moved)
+        install_cmd = ["apt-get", "install", "-y", "--no-remove", "--only-upgrade", "--no-install-recommends",
+                       *extra, *exact]
         print(f"\n# {' '.join(install_cmd)}")
         log_line(core, "update: run: " + " ".join(install_cmd))
         sys.stdout.flush()

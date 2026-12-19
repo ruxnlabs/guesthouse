@@ -239,9 +239,10 @@ def simulate_detailed(packages, targets=None, extra_args=(), allow_held=frozense
     if result.returncode or refused or summary is None or summary[4] or sum(summary[:4]) != len(changes):
         out(f"APT simulation failed or incomplete (exit {result.returncode}); no safe transaction confirmed.")
         return None, removed, False
-    for name in targets:
-        p = packages[name]
-        if p.candidate != p.version and name not in {pkg.split(":")[0] for pkg in changes}:
+    # A target may name its version, as name=version.
+    for name in (target.split("=", 1)[0] for target in targets):
+        p = packages.get(name)
+        if p and p.candidate != p.version and name not in {pkg.split(":")[0] for pkg in changes}:
             out(f"  APT kept {name} at {p.version}; the simulation did not select candidate {p.candidate}.")
     return {pkg.split(":")[0]: version for pkg, version in changes.items()}, removed, bool(summary[3] > 0)
 
