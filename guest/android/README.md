@@ -32,10 +32,10 @@ The build needs about 300 GB of disk, 64 GB of RAM for its container, and an hou
 first time. Later builds only build what changed.
 
 ```sh
-docker build -f guest/android/Containerfile -t guesthouse-android-build android
+docker build -f guest/android/Containerfile -t guesthouse-android-build guest/android
 mkdir -p ~/lineage24
 docker run --rm --user="$(id -u):$(id -g)" -e HOME=/src/.home -e JOBS=12 --memory=64g \
-    -v ~/lineage24:/src -v "$PWD/android:/guesthouse:ro" -v ~/android-keys:/keys:ro guesthouse-android-build \
+    -v ~/lineage24:/src -v "$PWD/guest/android:/guesthouse:ro" -v ~/android-keys:/keys:ro guesthouse-android-build \
     bash /guesthouse/build.sh sync
 ```
 
@@ -47,7 +47,7 @@ built from is pinned in `pinned-manifest.xml` at the top of the tree.
 
 The app and `guesthouse-vm new --kind android` download the published image from files.ruxn.com, a
 compressed qcow2 of `disk-vda.img`, and keep it only if its SHA-256 is the one in
-`linux/app-core/src/downloads.rs`. A new build is published under a new name, with its checksum there.
+`shared/catalog/src/android.rs`. A new build is published under a new name, with its checksum there.
 Each published image has its pinned manifest beside it, `…-manifest.xml`.
 
 A machine's system disk holds `/metadata`, where Android keeps the key to its data disk. A machine
