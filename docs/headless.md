@@ -169,7 +169,8 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 
 | Setting | Value | Machines |
 |---|---|---|
-| `cores`, `ram` | a whole number, within what this PC allows | all |
+| `cores` | a whole number, within what this PC allows | all |
+| `ram` | whole GiB within what this PC allows, or `auto` for installed Windows and macOS VMs | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
 | `sound` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
@@ -241,6 +242,47 @@ If that start then fails, `start` says so and tells you the snapshot, and `go-ba
 `set NAME profile light`, `balanced` or `gaming` sets the machine's cores, its RAM and Core Pinning in one go, sized for this PC, and says what they came to. The machine must be off. Light is a quarter of the cores (2 to 4) and an eighth of the memory (4 to 8 GiB), for a machine that runs beside your work. Balanced is half the cores (up to 8) and a quarter of the memory (8 to 16 GiB). Gaming pins the machine to the cores Core Pinning uses on this CPU, one core each, which on a CPU whose cores are all alike is every core but the two this PC keeps; it has half the memory (8 to 32 GiB). Each is held within what the machine may have on this PC. The app has it as Performance Profile in the machine's Hardware settings.
 
 Nothing is kept of the choice. `show NAME` says `profile` with the one whose three settings the machine has, and `custom` once `cores` or `ram` was set to something else.
+
+## Set RAM automatically
+
+With the VM off, `guesthouse-vm set NAME ram auto` turns on **Set RAM automatically** under
+**Hardware → Processor and Memory**. Each fresh start aims for half the PC's effective memory
+capacity, rounded down to whole GiB. Guesthouse checks the Linux reserve, other VMs, visible
+cgroup v2 limits and current free space. If even 4 GiB for Windows or 6 GiB for macOS will not fit,
+free some memory and try again. Regular builds and macOS guests keep the chosen amount until shutdown.
+
+`show NAME` includes `ram-manual`. While off, `ram-start-now` estimates the initial grant and
+`ram-start-limit` shows the ordinary capacity after reserves. In the Windows live preview,
+`ram-ceiling` is the requested address limit, up to the effective host size. In other builds
+it reports the startup capacity. These estimates appear only if a start fits. They reserve
+no pages. The actual grant depends on headroom and the memory device.
+While running, `ram-this-run` gives the detected boot size. In a live session `ram-current`
+shows the driver's acknowledged grant when available. Linux may back fewer pages.
+
+Turn the switch off to restore the saved amount. Setting a number or choosing a performance
+profile replaces it and turns off automatic sizing. Standalone QEMU commands require a fixed size.
+
+### Windows live memory preview
+
+The optional `guesthouse-app-core/live-ram-preview` Cargo feature is for disposable Windows
+disk images on Linux. Build the app and task together. Leave it off for normal use. It only
+applies to a direct start with automatic RAM enabled. A Windows restart shuts down the VM.
+Start it again to recheck memory. Avoid Windows updates that require automatic reboots.
+Extra address space disables hibernation for that run. Machines using a physical system
+drive stay on startup sizing.
+
+On a 16 GiB PC with enough free RAM, Windows starts at 8 GiB. A busy application can
+take it above 8 GiB. If Linux needs memory or the desktop stays idle, Windows can give
+back enough to fall below 8 GiB. The same policy scales with the PC. The task checks
+Linux about once a second between requests. A rapid drop near the reserve or a shortfall
+brings the next Windows check forward. This cannot guarantee a deadline for freeing RAM.
+
+The Windows Dynamic Memory driver and OS must agree. Page output or high commit use
+blocks cuts. Idle returns slow down below the initial grant and keep at least 4 GiB.
+A device without an extension can only return a quarter of its initial amount. Each
+increase needs fresh Linux headroom after the reserve, other VMs and unbacked grants.
+A missing counter or an unconfirmed change stops adjustments. To leave the preview,
+shut down fully and turn the switch off.
 
 ## A snapshot before every start
 

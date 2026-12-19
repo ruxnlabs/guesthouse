@@ -138,6 +138,8 @@ pub struct Machine {
     pub cores: u32,
     #[serde(default = "default_ram")]
     pub ram_gib: u32,
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub automatic_ram: bool,
     #[serde(default = "default_screen")]
     pub screen: String,
     #[serde(default = "default_refresh")]
@@ -375,6 +377,7 @@ impl Machine {
             vars: vars.to_owned(),
             cores: default_cores(),
             ram_gib: default_ram(),
+            automatic_ram: false,
             screen: default_screen(),
             refresh_hz: default_refresh(),
             macos_refresh_hz: None,
@@ -650,19 +653,19 @@ impl Machine {
 
     /// The summary, with what's known of the screen.
     pub fn summary_showing(&self, screen: &str) -> String {
-        let (kind, cores, ram) = (self.kind.name(), self.cores, self.ram_gib);
+        let (kind, cores, ram) = (self.kind.name(), self.cores, self.ram_label());
         let summary = match self.kind {
             Kind::Plain if self.macos() => {
-                format!("macOS, {cores} cores, {ram} GiB, {}, GPU preview", self.screen)
+                format!("macOS, {cores} cores, {ram}, {}, GPU preview", self.screen)
             }
             Kind::Plain if self.android() => {
-                format!("Android, {cores} cores, {ram} GiB, {}, GPU preview", self.screen)
+                format!("Android, {cores} cores, {ram}, {}, GPU preview", self.screen)
             }
-            Kind::Plain if self.linux_gpu => format!("{kind}, {cores} cores, {ram} GiB, Linux GPU preview"),
-            Kind::Plain => format!("{kind}, {cores} cores, {ram} GiB, no GPU acceleration"),
-            Kind::Linux if self.gpu_preview => format!("{kind}, {cores} cores, {ram} GiB, GPU preview"),
-            Kind::Linux => format!("{kind}, {cores} cores, {ram} GiB, no GPU"),
-            Kind::Windows => format!("{kind}, {cores} cores, {ram} GiB, {screen}"),
+            Kind::Plain if self.linux_gpu => format!("{kind}, {cores} cores, {ram}, Linux GPU preview"),
+            Kind::Plain => format!("{kind}, {cores} cores, {ram}, no GPU acceleration"),
+            Kind::Linux if self.gpu_preview => format!("{kind}, {cores} cores, {ram}, GPU preview"),
+            Kind::Linux => format!("{kind}, {cores} cores, {ram}, no GPU"),
+            Kind::Windows => format!("{kind}, {cores} cores, {ram}, {screen}"),
         };
         self.with_throwaway(summary)
     }

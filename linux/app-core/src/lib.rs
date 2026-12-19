@@ -65,6 +65,8 @@ pub mod library;
 mod library_tests;
 pub mod limits;
 pub mod linux;
+#[cfg(feature = "live-ram-preview")]
+mod live_ram;
 pub mod log;
 pub mod machine;
 pub mod machine_save;
@@ -104,6 +106,7 @@ pub mod snapshot_state;
 pub mod snapshots;
 pub mod start_checks;
 pub mod started_on;
+mod startup_ram;
 pub mod stopped;
 pub mod system_drive;
 pub mod tasks;
