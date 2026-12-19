@@ -27,6 +27,7 @@ pub mod card_share;
 pub mod carry;
 pub mod clock;
 pub mod context;
+pub mod cpu_placement;
 pub mod daemon;
 pub mod defaults;
 pub mod disk_image;

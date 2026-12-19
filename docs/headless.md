@@ -22,6 +22,7 @@ guesthouse-vm launcher NAME list
 guesthouse-vm launcher NAME add PROGRAM
 guesthouse-vm launcher NAME remove PROGRAM
 guesthouse-vm share
+guesthouse-vm host-ram [desktop|server]
 
 guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--disk-folder PATH]
                        [--cores N] [--ram GIB] [--user NAME] [--amd-card PCI]
@@ -133,6 +134,23 @@ The entries are `guesthouse-ID-PROGRAM.desktop` in `$XDG_DATA_HOME/applications`
 
 The file's name is also the app id that the program's windows carry in the viewer, so the desktop's task bar puts the windows of one program under one entry, with that entry's name and icon. A program that has no entry of the user's gets a hidden one (`NoDisplay=true`) written by the viewer, which has the same effect and does not show in the menu. A program that has no Start menu shortcut has no icon yet.
 
+## A PC that only runs machines
+
+```
+guesthouse-vm host-ram server
+```
+
+A GPU machine's RAM is claimed whole when it starts, and what the GPU uses of it can't be swapped out, so Guesthouse keeps some of the PC's RAM from the machines. How much is right depends on what else the PC does, and it can't tell that by itself:
+
+| | Keeps | 32 GB PC | 64 GB PC |
+|---|---|---|---|
+| `desktop`, until you say otherwise | a quarter, at least 6 GiB and at most 16 | about 8 GiB | about 16 GiB |
+| `server` | a tenth, at least 3 GiB and at most 16 | about 3 GiB | about 6 GiB |
+
+`server` is for a Linux that only runs machines, with no desktop, browser or viewer of its own. It makes no difference whether that Linux is a PC or itself a VM: what counts is the RAM it sees. `host-ram` with no word says which it is and what that comes to.
+
+It's one setting for the whole PC, the app goes by it too, and it counts from the next start of a machine. A start still checks what is free at that moment, and refuses a machine that doesn't fit. On Proxmox VE, where Proxmox starts the VMs, it changes nothing: the hookscript there only asks that 2 GiB stay free.
+
 ## Making a machine
 
 The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. A disc that would be Windows or Ubuntu on a PC with the GPU part is a plain VM on a PC without it, and `new` says so.
@@ -169,7 +187,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 
 | Setting | Value | Machines |
 |---|---|---|
-| `cores`, `ram` | a whole number, within what this PC allows | all |
+| `cores`, `ram` | a whole number, within what this PC allows. While [Use the entire CPU](guest-cpu-placement.md) is on, the cores follow this PC and `set` refuses `cores`, and `show` says so with the count kept for when it's off | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
 | `sound` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
@@ -196,7 +214,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `backing-files` | the files a disk built by hand on another file is built on, nearest first, with a colon between them, or `none`. See [A disk built on another file](#a-disk-built-on-another-file) | all |
 | `system-drive` | a whole drive of this PC for Windows to start from in place of the disk image, by its name under `/dev/disk/by-id` or a path to the drive's device, or `none`. See [Starting from a drive of this PC](#starting-from-a-drive-of-this-pc) | Windows |
 
-These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, the clipboard, USB devices and snapshots.
+These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, Use the entire CPU, the clipboard, USB devices and snapshots.
 
 `auto-snapshot` can be changed at any time, and it counts from the next start. A machine that was never told is off, and `show` says which. A throwaway takes none, whatever it says, and `show` says so.
 
@@ -238,7 +256,7 @@ If that start then fails, `start` says so and tells you the snapshot, and `go-ba
 
 ## A performance profile
 
-`set NAME profile light`, `balanced` or `gaming` sets the machine's cores, its RAM and Core Pinning in one go, sized for this PC, and says what they came to. The machine must be off. Light is a quarter of the cores (2 to 4) and an eighth of the memory (4 to 8 GiB), for a machine that runs beside your work. Balanced is half the cores (up to 8) and a quarter of the memory (8 to 16 GiB). Gaming pins the machine to the cores Core Pinning uses on this CPU, one core each, which on a CPU whose cores are all alike is every core but the two this PC keeps; it has half the memory (8 to 32 GiB). Each is held within what the machine may have on this PC. The app has it as Performance Profile in the machine's Hardware settings.
+`set NAME profile light`, `balanced` or `gaming` sets the machine's cores, its RAM and Core Pinning in one go, sized for this PC, and says what they came to. The machine must be off. Light is a quarter of the cores (2 to 4) and an eighth of the memory (4 to 8 GiB), for a machine that runs beside your work. Balanced is half the cores (up to 8) and a quarter of the memory (8 to 16 GiB). Gaming pins the machine to the cores Core Pinning uses on this CPU, one core each, which on a CPU whose cores are all alike is every core but the two this PC keeps; it has half the memory (8 to 32 GiB). Each is held within what the machine may have on this PC. The app has it as Performance Profile in the machine's Hardware settings. While Use the entire CPU is on, the cores follow this PC, so `profile` is refused until it is turned off in the app.
 
 Nothing is kept of the choice. `show NAME` says `profile` with the one whose three settings the machine has, and `custom` once `cores` or `ram` was set to something else.
 
