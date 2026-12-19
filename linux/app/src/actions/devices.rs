@@ -53,14 +53,11 @@ pub struct DevicesState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
     /// Delete the machine with its disk (`owned`), or forget its entry.
-    Remove {
-        owned: bool,
-    },
+    Remove { owned: bool },
     /// A device this user can't open: the commands that give it, run as root.
-    RootStep {
-        body: String,
-        commands: String,
-    },
+    RootStep { body: String, commands: String },
+    /// Attach a device to Windows for the driver a plugin's profile suggests: the suggestion, which
+    /// the yes is for while it still holds.
     WindowsDriver(Box<usb::driver::Suggestion>),
     /// Attach a device this PC is using.
     AttachInUse(guesthouse_app_core::usb::UsbDevice),
@@ -81,10 +78,7 @@ pub enum Asked {
         sha256: String,
     },
     /// Take one of the user's plugins off every machine and delete it.
-    RemovePlugin {
-        id: String,
-        name: String,
-    },
+    RemovePlugin { id: String, name: String },
 }
 
 /// Its jobs' answers, as `Message::Devices`.
@@ -191,10 +185,22 @@ pub fn act(app: &mut App, action: DevicesAction) {
         }
         DevicesAction::Take(DevicesField::PluginSetting(n)) => plugins::take_setting(app, &machine, n),
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
-        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin)
+        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin | DevicesSwitch::EntireCpu)
         | DevicesAction::Step(..)
         | DevicesAction::Choose(DevicesChoice::Profile, _)
             if !off => {}
+        DevicesAction::Choose(DevicesChoice::CpuPlacement, index)
+            if (off || running) && machine.entire_cpu() && index < 2 =>
+        {
+            let automatic = index == 1;
+            if automatic != machine.cpu_placement.automatic {
+                save(app, &id, "CPU mode", move |m| m.cpu_placement.automatic = automatic);
+            }
+        }
+        DevicesAction::Choose(DevicesChoice::Profile, _)
+        | DevicesAction::Step(DevicesStepper::Cores, _)
+        | DevicesAction::Toggle(DevicesSwitch::VcachePin)
+            if machine.entire_cpu() => {}
         DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
         DevicesAction::IconGlyph(glyph) => {
             let word = glyph.id().to_owned();
@@ -294,6 +300,14 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
             let mut next = current;
             next.pause_on_sleep = !current.pause_on_sleep;
             save_pause_settings(app, machine, next);
+        }
+        DevicesSwitch::EntireCpu => {
+            if !machine.android() {
+                let enable = !machine.entire_cpu();
+                save(app, id, "use the entire CPU", move |m| {
+                    m.cpu_placement.entire_cpu = enable;
+                });
+            }
         }
         DevicesSwitch::VcachePin => {
             let on = !machine.vcache_pin;

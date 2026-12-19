@@ -12,7 +12,8 @@ use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::alias::{Alias, aliases, save_alias};
 use guesthouse_app_core::usb::models::{self, Capabilities};
 use guesthouse_app_core::usb::{
-    ReadOnlySelection, UsbDevice, UsbFunction, attach_usb, checked_attached_usb, detach_usb, usb_devices,
+    Ended, Found, ReadOnlySelection, UsbDevice, UsbFunction, attach_usb, checked_attached_usb, detach_usb,
+    usb_devices,
 };
 use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,29 +125,50 @@ pub fn took(app: &mut App, mut facts: UsbFacts) {
         let one = added.next()?.instance?;
         added.next().is_none().then_some(one)
     });
-    // A replacement at the same address, a missing member or an unknown
-    // attachment state invalidates the whole group. Never pick a fallback.
-    if old.is_none() || usb.group.iter().any(|member| !facts.available(&member.device)) {
+    // A replacement at the same address, a missing member or one the VM has now ends the whole group,
+    // and says why. A monitor that didn't answer keeps it for the next read. Never pick a fallback.
+    let mut told = None;
+    if old.is_none() {
         usb.group.clear();
+    } else if let Some(why) = usb.group.iter().find_map(|member| facts.ended(&member.device)) {
+        usb.group.clear();
+        told = Some(format!("The local USB group was cleared. {}", why.reason()));
+    }
+    // A share the plugin host ended by itself says why.
+    for (plugin, offer) in &facts.providers {
+        let was = old.and_then(|old| old.providers.get(plugin)).is_some_and(|o| o.active.is_some());
+        if let Some(why) = offer.ended.as_ref().filter(|_| was && offer.active.is_none()) {
+            told = Some(format!("Stopped sharing USB details with {plugin}. {why}"));
+        }
     }
     // Keep a temporary name only while the same enumeration is visible for this VM.
     if let Some(old) = usb.facts.as_ref().filter(|old| old.machine == facts.machine) {
         for device in &facts.devices {
             let key = device.qemu_id();
-            if old.devices.contains(device)
+            if old.devices.iter().any(|seen| seen.same_connection(device))
                 && let Some(label) = old.labels.get(&key).filter(|a| !a.persistent)
             {
                 facts.labels.entry(key).or_insert_with(|| label.clone());
             }
         }
     }
+    let fresh = |e: &Editing| facts.devices.iter().find(|device| device.same_connection(&e.device)).cloned();
     usb.editing.take_if(|e| {
         e.machine != facts.machine
-            || !facts.devices.contains(&e.device)
+            || fresh(e).is_none()
             || facts.attached.contains(&e.device.qemu_id())
             || e.persistent != facts.labels.get(&e.device.qemu_id()).is_some_and(|a| a.persistent)
     });
+    // The editor shows the device as it is now, as a driver may have bound since.
+    if let Some(edit) = usb.editing.as_mut()
+        && let Some(device) = fresh(edit)
+    {
+        edit.device = device;
+    }
     usb.facts = Some(facts);
+    if let Some(text) = told {
+        app.problem(text);
+    }
     // The machine started or stopped while they were read, or it is another.
     if again {
         read(app);
@@ -212,9 +234,20 @@ impl UsbFacts {
     }
 
     pub fn available(&self, device: &UsbDevice) -> bool {
-        ReadOnlySelection::select(device)
-            .refresh(&self.devices, self.checked.then_some(&self.attached))
-            .is_some()
+        matches!(self.look(device), Found::Here(_))
+    }
+
+    /// Why a device can't stay in a group, when this read knows. A monitor that didn't answer leaves
+    /// only whether it is still plugged in known.
+    pub fn ended(&self, device: &UsbDevice) -> Option<Ended> {
+        match self.look(device) {
+            Found::Ended(why) => Some(why),
+            Found::Here(_) | Found::Unknown => None,
+        }
+    }
+
+    fn look(&self, device: &UsbDevice) -> Found {
+        ReadOnlySelection::select(device).look(&self.devices, self.checked.then_some(&self.attached))
     }
 
     pub fn summary(&self, members: &[Member]) -> String {
@@ -375,11 +408,11 @@ pub fn saved(app: &mut App, done: SavedAlias) {
         Ok(label) => {
             if let Some(facts) = state.facts.as_mut()
                 && facts.machine == edit.machine
-                && facts.devices.contains(&edit.device)
+                && facts.devices.iter().any(|device| device.same_connection(&edit.device))
             {
                 facts.labels.insert(edit.device.qemu_id(), label);
             }
-            state.editing.take_if(|e| e.machine == edit.machine && e.device == edit.device);
+            state.editing.take_if(|e| e.machine == edit.machine && e.device.same_connection(&edit.device));
         }
         Err(message) => app.problem(message),
     }

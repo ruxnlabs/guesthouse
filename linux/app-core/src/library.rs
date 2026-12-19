@@ -271,7 +271,7 @@ fn planned(context: &Context, new: &NewMachine) -> Machine {
 
 /// The cores of the machines pinned to the V-Cache cores.
 fn pinned_cores(context: &Context) -> u32 {
-    load_all(context).0.iter().filter(|machine| machine.vcache_pin).map(|machine| machine.cores).sum()
+    load_all(context).0.iter().filter(|machine| machine.fixed_pin()).map(|machine| machine.cores).sum()
 }
 
 /// Makes a machine's folder, disk and firmware file. Installing Windows is a task of its own.
@@ -422,6 +422,7 @@ pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
     remove_disk_folder(machine)?;
     fs::remove_dir_all(folder)?;
     kept_logs::forget(context, &machine.id);
+    crate::usb::alias::forget(context, &machine.id);
     crate::app_windows::launcher::remove_all(context, machine);
     Ok(())
 }
@@ -441,6 +442,7 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
     crate::auto_snapshot::delete_all(context, machine)?;
     let _ = fs::remove_dir_all(snapshots_folder(context, machine));
     kept_logs::forget(context, &machine.id);
+    crate::usb::alias::forget(context, &machine.id);
     let thumbnail = machine.thumbnail(context);
     for path in [with_suffix(&thumbnail, ".new"), thumbnail] {
         if path.exists() {

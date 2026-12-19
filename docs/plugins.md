@@ -316,7 +316,8 @@ Windows selects a compatible driver from the actual device descriptors.
 
 Both fields require `windows_driver = true`. See the
 [plugin example](../plugins/usb-profile-example/README.md#windows-driver-suggestion)
-for a guidance-only profile and how to reference a packaged installer.
+for a guidance-only profile and how to reference a packaged installer, and
+[Use a Windows driver for a USB device](usb-windows-driver.md) for what the user sees.
 
 A single gamepad slot with an exact match can suggest a static `layout`. The four
 `face` entries are Linux button codes for south, east, west and north. The six `axes`
@@ -339,8 +340,9 @@ group, even if the user later changes devices. Never use it as a permission or h
 Match members by role. Numeric IDs are unsigned 16-bit values. Interface classes are sorted,
 distinct bytes. This packet excludes local aliases, serial numbers, paths and live data.
 
-**Stop sharing**, a missing member, physical attachment, an unavailable attachment list
-or a guest restart ends the entire selection. The host normally checks once per second.
+**Stop sharing**, a missing or replaced member, physical attachment or a guest restart ends the
+entire selection, and the app says why. When QEMU's monitor doesn't answer, the selection stays until
+a later check can tell. The host normally checks once per second.
 An empty `members` list means forget the selection. Discard it on link closure or revocation
 as well. Reconnecting always needs another click. Prior data cannot be recalled.
 The grant governs what Guesthouse sends. An installed program still runs as your user.
