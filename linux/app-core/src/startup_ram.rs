@@ -3,7 +3,7 @@
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::held_memory::memory_used;
-use crate::host::{self, GIB, IO_SPACE_GIB};
+use crate::host::{self, GIB, HOST_KEEPS_FLOOR_GIB, HostUse, IO_SPACE_GIB, RamOffer};
 use crate::machine::{MIN_RAM_GIB, Machine};
 use crate::processes::running_vms;
 use guesthouse_start_checks_core::startup_ram::{Budget, choose_gib};
@@ -94,12 +94,11 @@ fn other_slots(context: &Context, machine: &Machine) -> Result<OtherVms> {
     Ok(others)
 }
 
-/// On Windows keep room for GPU I/O plus a desktop even on a small PC. The
-/// regular host capacity limit is enforced separately from this live margin.
-fn free_margin(total: u64) -> u64 {
-    let io = IO_SPACE_GIB * GIB;
-    let desktop = (total / 4).saturating_sub(io).clamp(2 * GIB, host::HOST_KEEPS_MOST_GIB * GIB);
-    io + desktop
+/// What Linux keeps free beside an automatic start: its share of the PC's RAM, as the RAM limit keeps
+/// it for what the PC is for (a quarter on a desktop, a tenth on a server), or only the floor on a PC
+/// where keeping the share would leave no room for the least machine.
+fn host_margin(offer: &RamOffer) -> u64 {
+    if offer.tight(u64::from(MIN_RAM_GIB)) { HOST_KEEPS_FLOOR_GIB * GIB } else { offer.keeps }
 }
 
 fn host_room(context: &Context) -> Result<(u64, u64)> {
@@ -115,11 +114,18 @@ fn host_room(context: &Context) -> Result<(u64, u64)> {
 
 pub(crate) fn budget(context: &Context, machine: &Machine) -> Result<Budget> {
     let (total, available) = host_room(context)?;
-    let minimum = MIN_RAM_GIB;
     let others = other_slots(context, machine)?;
-    let offer = host::RamOffer::new(total, others.committed, host::host_use(context));
-    let capacity = offer.limit_gib().min(host::ram_limit_for(context, machine)?) * GIB;
-    let margin = free_margin(total).saturating_add(others.pending);
+    let manual_gib = host::ram_limit_for(context, machine)?;
+    choose(total, available, &others, host::host_use(context), manual_gib)
+}
+
+/// The start's size from the PC's RAM, what of it is free now, the other VMs, what the PC is for,
+/// and the most a manual start may have, in GiB.
+fn choose(total: u64, available: u64, others: &OtherVms, host: HostUse, manual_gib: u64) -> Result<Budget> {
+    let minimum = MIN_RAM_GIB;
+    let offer = RamOffer::new(total, others.committed, host);
+    let capacity = offer.limit_gib().min(manual_gib) * GIB;
+    let margin = host_margin(&offer).saturating_add(others.pending);
     choose_gib(total, capacity, available, margin, minimum).ok_or_else(|| {
         Failure(format!(
             "Automatic RAM needs at least {minimum} GiB for this VM with room left for Linux. \
@@ -198,19 +204,55 @@ mod tests {
         assert_eq!(budget(&context, &win).unwrap(), sizes(16, 16));
         pc(&context, 24, 20);
         assert_eq!(budget(&context, &win).unwrap(), sizes(12, 16));
-        pc(&context, 16, 12);
+        // A desktop keeps 6 GiB of a 16 GiB PC free.
+        pc(&context, 16, 14);
         assert_eq!(budget(&context, &win).unwrap(), sizes(8, 8));
-        pc(&context, 16, 9);
+        pc(&context, 16, 11);
         assert_eq!(budget(&context, &win).unwrap(), sizes(5, 8));
-        pc(&context, 16, 8);
+        pc(&context, 16, 10);
         assert_eq!(for_start(&context, &win).unwrap(), 4);
-        pc(&context, 16, 7);
+        pc(&context, 16, 9);
         assert!(for_start(&context, &win).is_err());
         pc(&context, 10, 9);
         assert_eq!(for_start(&context, &win).unwrap(), 4, "honor the existing small PC exception");
         pc(&context, 8, 8);
         assert!(for_start(&context, &win).is_err());
-        assert_eq!(free_margin(96 * GIB), 18 * GIB);
+    }
+
+    #[test]
+    fn a_server_keeps_a_tenth_free_and_a_desktop_a_quarter() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        for (total, desktop, server) in [(16, 6, 3), (40, 10, 4), (96, 16, 9)] {
+            let keeps = |host| host_margin(&RamOffer::new(total * GIB, 0, host)) / GIB;
+            assert_eq!((keeps(HostUse::Desktop), keeps(HostUse::Server)), (desktop, server), "{total} GiB");
+        }
+        pc(&context, 16, 9);
+        assert!(for_start(&context, &windows()).is_err(), "a desktop keeps 6 GiB free");
+        host::set_host_use(&context, HostUse::Server).unwrap();
+        assert_eq!(for_start(&context, &windows()).unwrap(), 6, "a server keeps 3");
+    }
+
+    #[test]
+    fn the_server_of_1175_starts_automatically_beside_a_16_gib_machine() {
+        // #1175's PC: 32 GB, set to server, with a 16 GiB GPU machine running whose RAM is all in and
+        // two thirds of a GiB of its IO space filled, and 12.5 GiB free. Automatic sizing kept a
+        // quarter free here and refused, while a manual 8 GiB start fit.
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.ram_limit = None;
+        let (total, available) = (30 * GIB + GIB / 3, 12 * GIB + GIB / 2);
+        let meminfo = format!("MemTotal: {} kB\nMemAvailable: {} kB\n", total >> 10, available >> 10);
+        fs::write(&context.meminfo, meminfo).unwrap();
+        let held = 16 * GIB + GIB * 2 / 3;
+        let manual = RamOffer::new(total, held, HostUse::Server).limit_gib();
+        assert_eq!(manual, 8);
+        assert_eq!(host::fits_now(&context, manual * GIB), None, "a manual 8 GiB start fits");
+        let claim = (16 + IO_SPACE_GIB) * GIB;
+        let others = OtherVms { committed: claim, pending: claim - held };
+        let plan = choose(total, available, &others, HostUse::Server, manual).unwrap();
+        // A GiB under the manual limit, as the running machine's IO space counts whole until it's filled.
+        assert_eq!(plan.initial_gib, 7);
     }
 
     #[test]
@@ -292,12 +334,12 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         fs::create_dir_all(&context.paths.machines).unwrap();
-        pc(&context, 16, 12);
+        pc(&context, 16, 14);
         let vm = windows();
         let guard = check_launch(&context, &vm).unwrap().unwrap();
         assert!(check_launch(&context, &vm).is_err());
         drop(guard);
-        pc(&context, 16, 9);
+        pc(&context, 16, 13);
         assert!(check_launch(&context, &vm).is_err());
         let manual = Machine { automatic_ram: false, ..vm };
         assert!(check_launch(&context, &manual).unwrap().is_none());

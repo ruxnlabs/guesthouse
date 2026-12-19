@@ -266,9 +266,10 @@ Nothing is kept of the choice. `show NAME` says `profile` with the one whose thr
 With the VM off, `guesthouse-vm set NAME ram auto` turns on **Set RAM automatically** under
 **Hardware → Processor and Memory**. On PCs with up to 32 GiB of effective RAM,
 start with half, rounded down to whole GiB. Above 32 GiB, start with 16 GiB. Both targets
-can be lower when Linux needs room. Guesthouse checks the Linux reserve, other VMs, visible
-cgroup v2 limits and current free space. If even 4 GiB for Windows will not fit,
-free some memory and try again. The chosen amount stays until shutdown.
+can be lower when Linux needs room. Of what is free, Linux keeps what
+[`host-ram`](#a-pc-that-only-runs-machines) has it keep: a quarter of a desktop's RAM, a tenth of a
+server's. Guesthouse also checks other VMs, visible cgroup v2 limits and current free space. If even
+4 GiB for Windows will not fit, free some memory and try again. The chosen amount stays until shutdown.
 
 `show NAME` includes `ram-manual`. While off, `ram-start-now` estimates the initial grant and
 `ram-start-limit` shows the automatic startup limit after reserves. These estimates appear only

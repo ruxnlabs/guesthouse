@@ -326,7 +326,7 @@ fn automatic_windows_ram_is_per_start_and_reaches_the_gpu_plan() {
     let vm = Machine { automatic_ram: true, ram_gib: 12, ..tests::machine(&context) };
     let host = crate::vm_host::stand_in::RecordingHost::default();
     let mut task = Task::new(&context, &host, "start", vm);
-    for (available, expected) in [(12, "8G"), (9, "5G")] {
+    for (available, expected) in [(14, "8G"), (11, "5G")] {
         std::fs::write(
             &context.meminfo,
             format!("MemTotal: 16777216 kB\nMemAvailable: {} kB\n", available << 20),
