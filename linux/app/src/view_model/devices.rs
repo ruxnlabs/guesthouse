@@ -61,7 +61,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.processor = Some(processor(machine, status, facts));
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
-    if machine.kind == Kind::Windows && status.state == State::Running {
+    if crate::actions::devices::printers::offered(entry) {
         let panel = state.printers.panel.as_ref().filter(|p| p.machine == machine.id);
         let mut row = note(
             "local-printers",

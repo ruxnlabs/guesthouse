@@ -19,6 +19,7 @@ function Get-ManagedQueue($Printers) {
     }
 }
 
+$attempted = $false
 try {
     $printers = @(Get-Printer -ErrorAction Stop)
     $managed = @(Get-ManagedQueue $printers)
@@ -34,6 +35,8 @@ try {
         if (-not (Get-Command Add-Printer).Parameters.ContainsKey('IppURL')) { 'unsupported'; return }
         if (($printers | Where-Object Name -eq $name) -or
             ($managed | Where-Object Uri -ceq $TargetUri)) { 'changed'; return }
+        # From here the name is ours: nothing had it a moment ago, and it carries the new receipt.
+        $attempted = $true
         Add-Printer -IppURL $TargetUri -Name $name -ErrorAction Stop
         # An IPP driver may supply its own comment during installation. Tag only the new named queue.
         $created = @(Get-Printer | Where-Object Name -ceq $name)
@@ -54,4 +57,15 @@ try {
     Remove-Printer -InputObject $queue -Confirm:$false -ErrorAction Stop
     if (Get-Printer | Where-Object Name -eq $name) { 'unconfirmed' }
     else { 'removed' }
-} catch { 'failed' }
+} catch {
+    # A half-made queue has no tag, so the app could neither list nor remove it. Remove the one
+    # this call made, by its exact name, and nothing else.
+    if ($attempted) {
+        try {
+            @(Get-Printer | Where-Object Name -eq $name) | ForEach-Object {
+                Remove-Printer -InputObject $_ -Confirm:$false -ErrorAction Stop
+            }
+        } catch { }
+    }
+    'failed'
+}

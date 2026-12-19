@@ -2,10 +2,13 @@
 //! The host never creates a share, starts a listener or forwards its CUPS socket.
 use super::{App, DevicesMsg, Message};
 use guesthouse_app_core::machine::Kind;
+use guesthouse_app_core::network::Mode;
+use guesthouse_app_core::printers::{CHANGE_SECONDS, Installed, LIST_SECONDS, find, installed, script};
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::random::random_hex;
 use guesthouse_app_core::tasks::{State, slot_of, status};
-use std::process::Command;
+
+const CHECK_WINDOWS: &str = "Windows did not confirm. Check Printers & scanners before retrying.";
 
 #[derive(Debug, Default)]
 pub struct Printers {
@@ -24,12 +27,6 @@ pub struct Panel {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Installed {
-    pub uri: String,
-    pub receipt: String,
-}
-
 #[derive(Debug)]
 pub enum Reply {
     List { local: Result<Vec<String>, String>, installed: Vec<Installed> },
@@ -37,108 +34,11 @@ pub enum Reply {
     Removed(String),
 }
 
-fn label(part: &str) -> bool {
-    (1..=63).contains(&part.len())
-        && !part.starts_with('-')
-        && !part.ends_with('-')
-        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Only a DNS name and one literal CUPS queue. No credentials, query, script, path escape or IP.
-fn queue(uri: &str) -> Option<&str> {
-    let (server, name) = uri.strip_prefix("ipps://")?.split_once("/printers/")?;
-    let host = server.strip_suffix(":631").unwrap_or(server);
-    let host = host.strip_suffix('.').unwrap_or(host);
-    if host.len() > 253
-        || !host.contains('.')
-        || !host.split('.').all(label)
-        || !host.rsplit('.').next()?.bytes().any(|c| c.is_ascii_alphabetic())
-        || host.to_ascii_lowercase().ends_with(".localhost")
-        || !(1..=127).contains(&name.len())
-        || !name.as_bytes()[0].is_ascii_alphanumeric()
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    {
-        return None;
-    }
-    Some(name)
-}
-
-fn selected(services: &str, destinations: &str) -> Vec<String> {
-    let names: std::collections::BTreeSet<_> = destinations
-        .lines()
-        .filter_map(|l| l.strip_prefix("device for ")?.split_once(':').map(|(name, _)| name))
-        .collect();
-    let mut result: Vec<String> = services
-        .lines()
-        .filter(|uri| queue(uri).is_some_and(|q| names.contains(q)))
-        .map(str::to_owned)
-        .collect();
-    result.sort();
-    result.dedup();
-    result
-}
-
-fn find() -> Result<Vec<String>, String> {
-    // DNS-SD advertisements alone do not establish that the queue belongs to this PC.
-    let destinations = Command::new("lpstat")
-        .env("LC_ALL", "C")
-        .args(["-h", "/run/cups/cups.sock", "-r", "-v"])
-        .output()
-        .map_err(|_| "Install the CUPS client tools to list local printers.")?;
-    let local = String::from_utf8_lossy(&destinations.stdout);
-    if !local.lines().any(|l| l == "scheduler is running") {
-        return Err("The local CUPS service is unavailable.".into());
-    }
-    if !local.lines().any(|l| l.starts_with("device for ")) {
-        return Ok(Vec::new());
-    }
-    let found = Command::new("ippfind")
-        .args(["-T", "2", "_ipps._tcp", "--local", "--print"])
-        .output()
-        .map_err(|_| "Install ippfind to discover secure CUPS shares.")?;
-    if !matches!(found.status.code(), Some(0 | 1)) {
-        return Err("Secure printer discovery failed. Check the local DNS-SD service.".into());
-    }
-    Ok(selected(&String::from_utf8_lossy(&found.stdout), &local))
-}
-
-const CHECK_WINDOWS: &str = "Windows did not confirm. Check Printers & scanners before retrying.";
-
-fn valid_receipt(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
-// The agent only returns receipts and IPPS addresses. Never interpolate guest names into PowerShell.
-fn installed(answer: &str) -> Option<Vec<Installed>> {
-    let mut lines = answer.trim().lines();
-    if lines.next()? != "queues" {
-        return None;
-    }
-    let mut result = Vec::new();
-    for line in lines {
-        let (id, uri) = line.split_once(' ')?;
-        queue(uri)?;
-        if !valid_receipt(id) || result.iter().any(|p: &Installed| p.receipt == id || p.uri == uri) {
-            return None;
-        }
-        result.push(Installed { uri: uri.into(), receipt: id.into() });
-    }
-    Some(result)
-}
-
-fn script(change: Option<(&Installed, bool)>) -> Option<String> {
-    let (operation, uri, id) = match change {
-        None => ("list", "", ""),
-        Some((item, add)) => {
-            queue(&item.uri)?;
-            if !valid_receipt(&item.receipt) {
-                return None;
-            }
-            (if add { "add" } else { "remove" }, item.uri.as_str(), item.receipt.as_str())
-        }
-    };
-    let code = include_str!("printers.ps1");
-    Some(format!("& {{\n{code}\n}} '{operation}' '{uri}' '{id}'"))
+/// A running Windows VM with a network: the guest reaches CUPS over it, so none without.
+pub fn offered(entry: &crate::app::Entry) -> bool {
+    entry.machine.kind == Kind::Windows
+        && entry.status.state == State::Running
+        && entry.machine.network_mode != Mode::None
 }
 
 pub fn tick(app: &mut App) {
@@ -157,7 +57,7 @@ pub fn tick(app: &mut App) {
 pub fn open(app: &mut App) {
     let Some(entry) = app
         .current()
-        .filter(|e| e.machine.kind == Kind::Windows && e.status.state == State::Running && !e.status.busy)
+        .filter(|e| offered(e) && !e.status.busy)
     else {
         return;
     };
@@ -185,7 +85,7 @@ pub fn open(app: &mut App) {
             Err("The VM changed. Open the list again.".into())
         } else {
             let command = script(None).expect("fixed list command");
-            let answer = context.ask_guest(&machine, &command, 15, slot_of(context, &machine));
+            let answer = context.ask_guest(&machine, &command, LIST_SECONDS, slot_of(context, &machine));
             installed(&answer).map(|installed| Reply::List { local, installed }).ok_or_else(|| {
                 "Could not check Windows printers. Check the guest agent and print service.".into()
             })
@@ -207,7 +107,7 @@ pub fn remove(app: &mut App, generation: u64, receipt: &str) {
 fn change(app: &mut App, generation: u64, item: Installed, add: bool) {
     let Some(entry) = app
         .current()
-        .filter(|e| e.machine.kind == Kind::Windows && e.status.state == State::Running && !e.status.busy)
+        .filter(|e| offered(e) && !e.status.busy)
     else {
         return;
     };
@@ -239,7 +139,7 @@ fn change(app: &mut App, generation: u64, item: Installed, add: bool) {
             if run.qemu != qemu || run.state != State::Running || run.busy {
                 return Err("The VM changed. Open the list again.".into());
             }
-            let result = context.ask_guest(&machine, &command, 35, slot_of(context, &machine));
+            let result = context.ask_guest(&machine, &command, CHANGE_SECONDS, slot_of(context, &machine));
             match result.trim() {
                 "added" if add => Ok(Reply::Added(item)),
                 "removed" if !add => Ok(Reply::Removed(item.receipt)),

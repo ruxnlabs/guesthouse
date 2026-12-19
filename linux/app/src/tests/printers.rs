@@ -1,6 +1,8 @@
 //! No discovery process, guest or physical printer needed for these model checks.
 use super::{act, app_with, machines};
-use crate::actions::devices::printers::{self, Installed, Reply};
+use crate::actions::devices::printers::{self, Reply};
+use guesthouse_app_core::network::Mode;
+use guesthouse_app_core::printers::Installed;
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::testing::Scratch;
@@ -21,6 +23,16 @@ fn printer_selection_is_bound_to_one_list_and_one_windows_boot() {
     app.entry_mut("w11").unwrap().status.qemu = Some(qemu);
     app.entry_mut("w11").unwrap().status.state = State::Running;
     let open = UiAction::Devices(DevicesAction::Printers);
+    // Without a network the guest can't reach CUPS: no card, and the action does nothing.
+    app.entry_mut("w11").unwrap().machine.network_mode = Mode::None;
+    assert!(card(&app).is_none());
+    act(&mut app, open.clone());
+    assert!(app.areas.devices.printers.panel.is_none());
+    for mode in [Mode::Nat, Mode::Bridged] {
+        app.entry_mut("w11").unwrap().machine.network_mode = mode;
+        assert!(card(&app).is_some(), "{mode:?}");
+    }
+    app.entry_mut("w11").unwrap().machine.network_mode = Mode::Nat;
     assert_eq!(card(&app).unwrap().rows.len(), 1);
     act(&mut app, open.clone());
     let uri = "ipps://host.local:631/printers/Desk";
