@@ -372,8 +372,15 @@ impl LocalHost<'_> {
         self.clear_run_folder(machine)?;
         self.remove_old_shared_files();
         // The app's own copies close when this returns, and the memory goes back once both have gone.
-        let memory =
-            (self.context.reserve_memory)(self.context, plan.slot, u64::from(machine.ram_gib) * GIB)?;
+        let ram_bytes = u64::from(machine.ram_gib) * GIB;
+        let reserve = || (self.context.reserve_memory)(self.context, plan.slot, ram_bytes);
+        #[cfg(feature = "live-ram-preview")]
+        let memory = match plan.live_ram {
+            Some(layout) => GuestMemory::claim_in(self.context, plan.slot, ram_bytes, layout.file_bytes())?,
+            None => reserve()?,
+        };
+        #[cfg(not(feature = "live-ram-preview"))]
+        let memory = reserve()?;
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
         plan.note_remote_view_forward()?;
         let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref());
@@ -453,6 +460,7 @@ impl VmHost for LocalHost<'_> {
             plan.checked_backing_files()?;
         }
         let handed = Handed { drives: &drives, throwaway: run };
+        let _ram_guard = crate::startup_ram::check_launch(self.context, machine)?;
         let started = if !plan.is_gpu() {
             self.start_plain(&plan, machine, &handed)
         } else if self.context.second_instance() {

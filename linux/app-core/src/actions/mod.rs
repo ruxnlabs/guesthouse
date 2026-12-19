@@ -27,6 +27,8 @@ mod intel_device;
 mod intel_files;
 mod late_watch;
 mod lean;
+#[cfg(feature = "live-ram-preview")]
+mod live_ram;
 mod macos;
 mod macos_install;
 mod nv_store;
@@ -139,8 +141,7 @@ pub struct Task<'a> {
     pub action: String,
     pub machine: Machine,
     pub error: String,
-    /// The RAM a GPU machine starts with this time, when less than its own is free. The machine keeps
-    /// its own, so the next start asks for all of it again.
+    /// A size chosen just for this start, either automatically or because less RAM is free.
     pub ram_this_run: Option<u32>,
     /// The desktop on the card is still to be watched once the start is reported done.
     watch_after_start: bool,
@@ -273,6 +274,9 @@ pub fn start(task: &mut Task) -> Result<()> {
     if task.machine.own_linux_gpu() {
         return own_linux::start(task);
     }
+    if task.machine.uses_startup_ram() {
+        task.ram_this_run = Some(crate::startup_ram::for_start(task.context, &task.machine)?);
+    }
     if task.machine.macos() {
         return macos::start(task);
     }
@@ -282,10 +286,10 @@ pub fn start(task: &mut Task) -> Result<()> {
     if task.machine.throwaway {
         clean_state::put_back_cut_short(task)?;
     }
-    let machine = task.machine.clone();
-    if machine.has_gpu() {
+    if task.machine.has_gpu() {
         wait_for_memory(task);
     }
+    let machine = task.machine_this_run();
     if let Some(problem) = start_problems(task.context, &machine)?.into_iter().next() {
         return Err(Failure(problem));
     }
@@ -307,11 +311,35 @@ pub fn start(task: &mut Task) -> Result<()> {
     if !task.auto.note.is_empty() {
         task.error = [task.auto.note.as_str(), &task.error].join(" ").trim().to_owned();
     }
-    if let Some(gib) = task.ram_this_run {
+    if !machine.uses_startup_ram()
+        && let Some(gib) = task.ram_this_run
+    {
         let note = smaller_start_note(gib, machine.ram_gib);
         task.error = [note.as_str(), &task.error].join(" ").trim().to_owned();
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_windows_ram_is_per_start_and_reaches_the_gpu_plan() {
+    let scratch = crate::testing::Scratch::new();
+    let context = tests::plain_task_context(&scratch);
+    let vm = Machine { automatic_ram: true, ram_gib: 12, ..tests::machine(&context) };
+    let host = crate::vm_host::stand_in::RecordingHost::default();
+    let mut task = Task::new(&context, &host, "start", vm);
+    for (available, expected) in [(12, "8G"), (9, "5G")] {
+        std::fs::write(
+            &context.meminfo,
+            format!("MemTotal: 16777216 kB\nMemAvailable: {} kB\n", available << 20),
+        )
+        .unwrap();
+        // The fixture has no GPU setup. The size is chosen before those checks.
+        assert!(start(&mut task).is_err());
+        let plan = plan_for(&context, &task.machine_this_run(), Boot::Gpu);
+        assert_eq!(plan.ram, expected);
+        assert_eq!(task.machine.ram_gib, 12);
+    }
 }
 
 /// What a machine that started with less RAM than its own is told.
@@ -396,6 +424,11 @@ fn start_gpu_vm_once(task: &mut Task) -> Result<PciIdentity> {
     let _ = std::fs::remove_file(task.run_file(desktop::BOOTS_FILE));
     let machine = task.machine_this_run();
     let mut plan = plan_for(task.context, &machine, Boot::Gpu);
+    #[cfg(feature = "live-ram-preview")]
+    if machine.uses_startup_ram() && machine.offers_live_ram() && task.action == "start" {
+        let budget = crate::startup_ram::budget(task.context, &machine)?;
+        plan.live_ram = crate::live_ram::Layout::new(machine.ram_gib, budget.ceiling_gib);
+    }
     plan.driver_disc = nv_store::driver_disc_for_start(task);
     let started = task.host.start(&plan, &machine);
     if started.is_err() && task.pid().is_none() {
@@ -655,11 +688,11 @@ fn turn_off_after_failed_start(task: &mut Task) {
 /// Starts what has just been installed, if it fits. An install that worked is good news, and a full
 /// PC doesn't change that: the machine stays Off with Start ready.
 pub(super) fn start_if_there_is_room(task: &mut Task, what: &str) -> Result<()> {
-    let wanted = u64::from(task.machine.ram_gib);
-    let limit = ram_limit_for(task.context, &task.machine)?;
-    let started = if wanted > limit { Err(Failure::new("")) } else { start(task) };
+    let too_large = !task.machine.uses_startup_ram()
+        && u64::from(task.machine.ram_gib) > ram_limit_for(task.context, &task.machine)?;
+    let started = if too_large { Err(Failure::new("")) } else { start(task) };
     match started {
-        Err(failure) if wanted > limit || is_no_room(&failure) => {
+        Err(failure) if too_large || is_no_room(&failure) => {
             task.error = format!("{what} is installed. There isn't room to start it right now.");
             Ok(())
         }
@@ -710,6 +743,10 @@ fn restart(task: &mut Task) -> Result<()> {
 
 /// Immediate hard reset via QMP `system_reset`, without waiting on guest ACPI (#1003).
 fn force_restart(task: &mut Task) -> Result<()> {
+    #[cfg(feature = "live-ram-preview")]
+    if live_ram::started(task).is_some() {
+        return Err(Failure::new("Shut this VM down and start it again so its memory can be checked."));
+    }
     task.step("Force restarting the VM");
     let _ = write_log(task.context, "force_restart: sending QMP system_reset");
     if task.context.ask_monitor(None, &Qmp::bare("system_reset")).is_none() {
@@ -897,6 +934,13 @@ pub fn run_task(
     if let Err(error) = &result {
         task.error = error.0.clone();
     }
+    #[cfg(feature = "live-ram-preview")]
+    let watched =
+        if result.is_ok() && action == "start" && task.machine.uses_startup_ram() && task.machine.has_gpu() {
+            live_ram::started(&task)
+        } else {
+            None
+        };
     task.finish();
     keep_ended_run(context, action);
     let _ = writeln!(std::io::stdout(), "{} {action} finished", clock_text());
@@ -912,6 +956,17 @@ pub fn run_task(
         sign_in::set_up_desktop_after_sign_in(&mut task);
     }
     if result.is_ok() && action == "start" {
+        // A lean install has a second check fifteen minutes later. Memory
+        // pressure cannot wait on that check. Both observers end with this boot.
+        #[cfg(feature = "live-ram-preview")]
+        if let Some(boot) = watched {
+            let observer = Task::new(context, host, action, task.machine.clone());
+            std::thread::scope(|scope| {
+                scope.spawn(|| live_ram::watch(&observer, boot));
+                lean::after_start(&mut task);
+            });
+            return result;
+        }
         lean::after_start(&mut task);
     }
     result

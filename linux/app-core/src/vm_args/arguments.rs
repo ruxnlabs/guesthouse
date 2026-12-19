@@ -274,6 +274,10 @@ impl VmPlan {
                 self.render_identity.qemu_properties()
             ),
         ]));
+        #[cfg(feature = "live-ram-preview")]
+        if let Some(layout) = self.live_ram {
+            layout.add_device(&mut arguments, &self.memory_path(Part::Ram));
+        }
         arguments
     }
 

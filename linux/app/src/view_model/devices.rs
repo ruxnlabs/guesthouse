@@ -153,12 +153,18 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
     let mut ram = stepper(
         DevicesStepper::Ram,
         "RAM",
-        format!("{} GiB", machine.ram_gib),
+        if machine.uses_startup_ram() { "Auto".to_owned() } else { machine.ram_label() },
         facts.map(|facts| (machine.ram_gib, facts.least_ram, facts.most_ram)),
-        off,
+        off && !machine.uses_startup_ram(),
     );
-    // The first sentence is the figure, and the reasons behind it go behind the info button.
-    if let Some(said) = facts.map(|facts| facts.ram_said.as_str()) {
+    if machine.uses_startup_ram() {
+        ram.subtitle = if off {
+            format!("Manual setting saved at {} GiB", machine.ram_gib)
+        } else {
+            facts.and_then(|facts| facts.ram_this_run.clone()).unwrap_or_default()
+        };
+    } else if let Some(said) = facts.map(|facts| facts.ram_said.as_str()) {
+        // The first sentence is the figure, and the reasons behind it go behind the info button.
         match said.split_once(". ") {
             Some((figure, reasons)) => (ram.subtitle, ram.info) = (figure.to_owned(), reasons.to_owned()),
             None => ram.subtitle = said.trim_end_matches('.').to_owned(),
@@ -174,7 +180,34 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         machine.vcache_pin,
         off && !vcache.is_empty(),
     );
-    let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin];
+    let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram)];
+    if machine.offers_startup_ram() {
+        let (subtitle, help) = if machine.offers_live_ram() {
+            (
+                "Adjusts to demand. Restarting Windows stops this VM.",
+                "This preview starts near half the PC's RAM. Windows can borrow more when Linux has room \
+                 and drop below its starting size when idle or when Linux needs space. Start the VM \
+                 again after a Windows restart. Expansion disables \
+                 hibernation for this run. Turn this off to restore the saved amount.",
+            )
+        } else {
+            (
+                "Leave room for Linux and other VMs.",
+                "At startup, Guesthouse aims for half this PC's RAM, less when space is tight. \
+                 The amount stays fixed until shutdown. Turn this off to use the saved manual amount. \
+                 Choosing a performance profile sets a new fixed amount.",
+            )
+        };
+        rows.push(switch(
+            DevicesSwitch::AutomaticRam,
+            "Set RAM automatically",
+            subtitle,
+            help,
+            machine.automatic_ram,
+            off,
+        ));
+    }
+    rows.push(pin);
     if let Some(facts) = facts {
         rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, off)));
     }
@@ -195,6 +228,7 @@ fn profiles(machine: &Machine, pc: &profile::Pc, off: bool) -> ChoiceVm<DevicesC
         title: "Performance Profile".to_owned(),
         subtitle: match has {
             Some(which) => profile::sizes(which, pc).said(),
+            None if machine.uses_startup_ram() => "Automatic RAM".to_owned(),
             None => format!("Custom: {}", profile::of(machine).said()),
         },
         info: format!("{PROFILE_NOTE} On this PC: {}.", profile::ALL.map(each).join(". ")),
