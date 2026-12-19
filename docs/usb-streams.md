@@ -1,6 +1,16 @@
 # Stream USB inputs from Linux
 
-This is a review build. It needs the Linux app, the relay under `usb-streams/` beside the app and QEMU built with the models in `qemu/usb-streams/`. It uses Python 3, Linux evdev, PipeWire and GStreamer with PyGObject, GstApp, PipeWire, JPEG, audio conversion and video scaling elements. A controller alone needs neither PipeWire nor GStreamer. The usual user permissions for the selected input still apply.
+This is a review build, and a normal release leaves it out: the release QEMU has none of the models and the release has no relay, so the app never offers **Stream to VM**. It needs the Linux app, the relay under `usb-streams/` beside the app and QEMU built with the models in `qemu/usb-streams/`. It uses Python 3, Linux evdev, PipeWire and GStreamer with PyGObject, GstApp, PipeWire, JPEG, audio conversion and video scaling elements. A controller alone needs neither PipeWire nor GStreamer. The usual user permissions for the selected input still apply.
+
+## Build it in
+
+A Linux build with the streams is made on purpose, with a flag that a normal release does not use:
+
+```sh
+packaging/build-release.sh --usb-streams --out /var/tmp/guesthouse-usb-preview
+```
+
+The flag adds the models in `qemu/usb-streams/` to the QEMU that stage builds, and puts the relay in `usb-streams/` beside the app. Without it neither is in the build. A package that repackages a release, such as the Nix one, therefore has the feature only if the release it repackages was built with the flag. This build has not been run end to end yet, and the models have not been compiled against the pinned QEMU in CI.
 
 ## Manage USB devices on Windows and macOS
 

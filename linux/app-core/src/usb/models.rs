@@ -157,6 +157,19 @@ mod tests {
     }
 
     #[test]
+    fn a_normal_build_without_the_stream_models_offers_nothing_to_stream() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = running_mac(&context);
+        let reply = json!({"return":[{"name":"usb-host"},{"name":"usb-audio"},{"name":"usb-kbd"}]});
+        let caps = probe(&context, &machine, |_, _| Some((PID, reply.clone()))).unwrap();
+        assert!(caps.attach);
+        for function in [UsbFunction::Camera, UsbFunction::Microphone, UsbFunction::Gamepad] {
+            assert!(caps.model(function).is_none(), "{function:?}");
+        }
+    }
+
+    #[test]
     fn both_gamepad_models_are_needed_and_attach_is_independent() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
