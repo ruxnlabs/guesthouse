@@ -31,7 +31,7 @@ The gamepad format is selected automatically. Only Windows can offer extra Windo
 2. Choose **Add** beside **Camera**, **Microphone** or **Gamepad**. Repeat for another device if needed. A webcam does not automatically contribute its microphone.
 3. Review the local group. For example, use video from a webcam and sound from a headset. **Stream to VM** appears for a supported group on a running VM. Remove unrelated roles to stream. **Share info** only sends the selected metadata to an approved plugin.
 4. Click **Stream to VM**. Select the virtual camera or microphone in the guest application. The relay starts media capture when the guest opens its endpoint. The gamepad starts sending state when streaming begins.
-5. Use **Stop stream** before switching to physical **Attach**. Selecting another VM or closing the window also ends the session. If one source disappears, reselect the group after reconnecting it.
+5. Use **Stop stream** before switching to physical **Attach**. Selecting another VM or closing the window also ends the session. So does the app's **Pause**: it stops the stream, and after **Continue** the group has to be selected again. If one source disappears, reselect the group after reconnecting it.
 
 ## macOS component
 
@@ -46,6 +46,17 @@ This builds a separate preview archive and checks all four models. It leaves nor
 3. Check standard gamepad input and the extended collection independently. Stop, reconnect, and make sure fresh consent is required.
 
 The complete group uses four ports on the virtual xHCI controller. The camera and microphone use one each. The gamepad needs two. The relay requests direct ports so QEMU cannot route high-speed inputs through an automatically inserted full-speed hub. If space runs out, it rolls back this group. Detach an unused device or select fewer inputs before trying again.
+
+## What the relay needs on Linux
+
+The app starts the relay with the first `python3` on `PATH`, in isolated mode. It needs these on the host, and none of them is installed or declared by the app or by any package:
+
+- Python 3 with PyGObject (`gi`), for the camera and microphone.
+- GStreamer with the GstApp and PipeWire plugins, the JPEG decode and encode elements, `audioconvert`, `audioresample` and `videoscale`, for the camera and microphone.
+- `pw-dump`, from PipeWire's tools, to find the exact source.
+- Read access to the controller's evdev node, for the gamepad. A controller alone needs none of the above.
+
+Everything the relay prints goes to `usb-stream.log` in the machine's folder of plugin logs under the app's state folder (`plugin-logs/MACHINE/usb-stream.log`). It is replaced at each start. When streaming ends by itself, the message names this file. A missing PyGObject or GStreamer plugin shows there.
 
 ## How the relay selects sources
 
