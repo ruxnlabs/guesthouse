@@ -55,10 +55,7 @@ pub fn tick(app: &mut App) {
 }
 
 pub fn open(app: &mut App) {
-    let Some(entry) = app
-        .current()
-        .filter(|e| offered(e) && !e.status.busy)
-    else {
+    let Some(entry) = app.current().filter(|e| offered(e) && !e.status.busy) else {
         return;
     };
     let Some(process) = entry.status.qemu else { return };
@@ -105,10 +102,7 @@ pub fn remove(app: &mut App, generation: u64, receipt: &str) {
 }
 
 fn change(app: &mut App, generation: u64, item: Installed, add: bool) {
-    let Some(entry) = app
-        .current()
-        .filter(|e| offered(e) && !e.status.busy)
-    else {
+    let Some(entry) = app.current().filter(|e| offered(e) && !e.status.busy) else {
         return;
     };
     let machine = entry.machine.clone();
