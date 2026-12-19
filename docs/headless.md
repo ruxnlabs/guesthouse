@@ -255,7 +255,9 @@ free some memory and try again. Regular builds keep the chosen amount until shut
 
 `show NAME` includes `ram-manual`. While off, `ram-start-now` estimates the initial grant and
 `ram-start-limit` shows the automatic startup limit after reserves. In the Windows live preview,
-`ram-ceiling` is the requested address limit, up to the effective host size. In other builds
+`ram-ceiling` shows the address limit after allowing for the GPU window and the Q35
+PCI address range. With a 1 TiB host, a 32 GiB start and a GPU window at 1 TiB,
+the preview can address up to 948 GiB. Only the initial 32 GiB is claimed at launch. In other builds
 it reports the startup capacity. These estimates appear only if a start fits. They reserve
 no pages. The actual grant depends on headroom and the memory device.
 While running, `ram-this-run` gives the detected boot size. In a live session `ram-current`

@@ -135,6 +135,7 @@ fn host_room(context: &Context) -> Result<(u64, u64)> {
 
 // The ordinary offer limits the initial allocation. For Windows the optional
 // hot-add range is sparse and can extend to the effective host limit.
+#[cfg(feature = "live-ram-preview")]
 fn address_limit(context: &Context, total: u64) -> u64 {
     total.min(context.ram_limit.unwrap_or(u64::MAX).saturating_mul(GIB))
 }
@@ -167,14 +168,18 @@ pub(crate) fn budget(context: &Context, machine: &Machine) -> Result<Budget> {
         host::RamOffer::new(total, others.committed).limit_gib().min(host::ram_limit_for(context, machine)?)
             * GIB;
     let margin = free_margin(total).saturating_add(others.pending);
-    let mut plan = choose_gib(total, capacity, available, margin, minimum).ok_or_else(|| {
+    let plan = choose_gib(total, capacity, available, margin, minimum).ok_or_else(|| {
         Failure(format!(
             "Automatic RAM needs at least {minimum} GiB for this VM with room left for Linux. \
              Close some programs or stop another VM and try again."
         ))
     })?;
+    #[cfg(feature = "live-ram-preview")]
     if machine.offers_live_ram() {
-        plan.ceiling_gib = (address_limit(context, total) / GIB).min(u64::from(u32::MAX)) as u32;
+        let requested = (address_limit(context, total) / GIB).min(u64::from(u32::MAX)) as u32;
+        let ceiling_gib = crate::live_ram::Layout::new(plan.initial_gib, requested)
+            .map_or(plan.initial_gib, |layout| layout.ceiling);
+        return Ok(Budget { ceiling_gib, ..plan });
     }
     Ok(plan)
 }
@@ -280,7 +285,11 @@ mod tests {
             let size = budget(&context, &vm).unwrap();
             assert_eq!(size.initial_gib, (n as u32 / 2).min(32));
             assert!(size.capacity_gib <= 32);
-            assert_eq!(size.ceiling_gib, n as u32);
+            let layout = crate::live_ram::Layout::new(size.initial_gib, n as u32).unwrap();
+            assert_eq!(size.ceiling_gib, layout.ceiling);
+            if n == 1024 && guesthouse_daemon::guest_memory::window_base() == 1024 * GIB {
+                assert_eq!(size.ceiling_gib, 948);
+            }
         }
         pc(&context, 16, 7);
         let room = |actual, backed| growth_room(&context, &vm, actual * GIB, backed * GIB).unwrap();
