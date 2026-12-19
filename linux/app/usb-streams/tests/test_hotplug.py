@@ -31,7 +31,7 @@ class Hotplug(unittest.TestCase):
                         if path.exists():
                             break
                         time.sleep(.02)
-                    monitor = relay.Monitor(dict(pid=process.pid, socket=str(path)))
+                    monitor = relay.Monitor(dict(pid=process.pid, socket=str(path), ports=7))
                     monitor.check([])
                     models = monitor.ask("qom-list-types", implements="usb-device", abstract=False)
                     self.assertIn("guesthouse-usb-hid-pad", {m["name"] for m in models})

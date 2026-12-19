@@ -6,10 +6,15 @@ use guesthouse_app_core::monitor::MAIN_SOCKET;
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::slots;
 use guesthouse_app_core::tasks::State;
+use guesthouse_app_core::vm_args::XHCI_PORTS;
 use guesthouse_plugins_core::usb::{Layout, Role};
 use serde_json::json;
+use std::fs::{self, File};
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
+
+/// Found on PATH, as a distro may keep it anywhere (NixOS has no /usr/bin).
+const PYTHON: &str = "python3";
 
 #[derive(Debug)]
 pub struct Stream {
@@ -84,14 +89,24 @@ pub fn start(app: &mut App, machine: &Machine, choice: &str) {
         return;
     }
     let mut config: serde_json::Value = serde_json::from_str(choice).expect("validated USB plan");
+    config["ports"] = json!(XHCI_PORTS);
     config["socket"] = json!(app.context.run_folder(Some(slots::number(slot))).join(MAIN_SOCKET));
     let program = app.context.paths.binary("usb-streams/relay.py");
-    let Ok(mut worker) = Command::new("/usr/bin/python3")
+    let log = app.context.paths.usb_stream_log(&machine.id);
+    let output = log
+        .parent()
+        .map(fs::create_dir_all)
+        .transpose()
+        .ok()
+        .and_then(|_| File::create(&log).ok())
+        .and_then(|file| file.try_clone().ok().map(|copy| (file, copy)));
+    let (out, err) = output.map_or((Stdio::null(), Stdio::null()), |(a, b)| (a.into(), b.into()));
+    let Ok(mut worker) = Command::new(PYTHON)
         .args(["-I", "-B"])
         .arg(program)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(out)
+        .stderr(err)
         .spawn()
     else {
         app.problem("Could not start USB streaming. Check the Linux Python installation.");
@@ -114,6 +129,7 @@ pub fn start(app: &mut App, machine: &Machine, choice: &str) {
 
 pub fn tick(app: &mut App) {
     let Some(active) = app.areas.devices.usb.stream.as_ref() else { return };
+    let machine = active.machine.clone();
     let live = app.window.open
         && app.current().is_some_and(|entry| {
             entry.machine.id == active.machine
@@ -129,7 +145,11 @@ pub fn tick(app: &mut App) {
         && !matches!(session.worker.as_mut().expect("live relay").try_wait(), Ok(None))
     {
         state.stream = None;
-        app.problem("USB streaming ended. Check the selected devices and the QEMU build, then choose the group again.");
+        let log = app.context.paths.usb_stream_log(&machine);
+        app.problem(format!(
+            "USB streaming ended. Check the selected devices and the QEMU build, then choose the group again. The relay's log is {}.",
+            log.display()
+        ));
         super::read(app);
     }
 }

@@ -79,6 +79,10 @@ class Monitor:
     def __init__(self, config):
         self.path = config["socket"]
         self.pid = config["pid"]
+        # The app sends the controller's port count: XHCI_PORTS in linux/app-core/src/vm_args/arguments.rs.
+        self.ports = int(config["ports"])
+        if not 1 <= self.ports <= 15:
+            raise ValueError("Unusable xHCI port count")
 
     def call(self, commands):
         with socket.socket(socket.AF_UNIX) as s:
@@ -133,10 +137,10 @@ class Monitor:
             with remote:
                 self.call([("getfd", {"fdname": ch}, remote.fileno()),
                            ("chardev-add", {"id": ch, "backend": {"type": "socket", "data": data}}, None)])
-            # Both launchers configure seven xHCI ports. Without an explicit
+            # Both launchers configure the same xHCI port count. Without an explicit
             # port QEMU can put a full-speed hub on the last free one. It
             # cannot carry the camera or the extended controller reports.
-            for port in range(7, 0, -1):
+            for port in range(self.ports, 0, -1):
                 try:
                     self.ask("device_add", driver="guesthouse-usb-" + model, id=dev,
                              bus="xhci.0", port=str(port), chardev=ch, serial="GH-" + kind, **options)
