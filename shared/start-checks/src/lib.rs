@@ -7,6 +7,5 @@
 //! Reading the facts stays with each host, as they come from the PC: its memory, cores and cards, the
 //! files a machine names, and what else runs.
 
-pub mod dynamic_ram;
 pub mod linux_host;
 pub mod startup_ram;

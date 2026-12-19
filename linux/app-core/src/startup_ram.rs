@@ -15,11 +15,6 @@ impl Machine {
         self.has_gpu()
     }
 
-    /// Only a preview task can change a Windows guest's memory while it runs.
-    pub fn offers_live_ram(&self) -> bool {
-        cfg!(feature = "live-ram-preview") && self.has_gpu() && self.system_drive.is_none()
-    }
-
     pub fn uses_startup_ram(&self) -> bool {
         self.automatic_ram && self.offers_startup_ram()
     }
@@ -82,29 +77,14 @@ fn other_slots(context: &Context, machine: &Machine) -> Result<OtherVms> {
             continue;
         }
         let unknown = || Failure::new("Could not check how much RAM another running VM needs.");
-        let maximum = u64::from(qemu.max_ram_gib().ok_or_else(unknown)?) * GIB;
         let initial = u64::from(qemu.boot_ram_gib().ok_or_else(unknown)?) * GIB;
-        if initial == 0 || maximum < initial {
+        if initial == 0 {
             return Err(unknown());
         }
         // The daemon and QEMU can both map a GPU VM's RAM and I/O files.
-        // A plain VM has no such files. Charge its boot size once, plus any
-        // extension that could still become resident.
+        // A plain VM has no such files. Charge its boot size once.
         let gpu = backed.is_some() || qemu.words.iter().any(|word| word.starts_with(b"gpupv-render,"));
-        // For a supervised boot the driver can advance only one burst between
-        // acknowledgements. The directory lock excludes a second request while
-        // we check and launch. Unknown devices keep their entire address range.
-        let limit = if maximum > initial && qemu.words.iter().any(|word| word == b"-no-reboot") {
-            qemu.ram_grant_mib(context, slot)
-                .and_then(|grant| {
-                    grant.checked_add(u64::from(guesthouse_start_checks_core::dynamic_ram::BURST))
-                })
-                .and_then(|mib| mib.checked_mul(1 << 20))
-                .map_or(maximum, |amount| amount.clamp(initial, maximum))
-        } else {
-            maximum
-        };
-        let claim = limit + if gpu { IO_SPACE_GIB * GIB } else { 0 };
+        let claim = initial + if gpu { IO_SPACE_GIB * GIB } else { 0 };
         let resident = backed.unwrap_or(if gpu { 0 } else { initial });
         others.committed = others.committed.saturating_add(claim.max(resident));
         others.pending = others.pending.saturating_add(claim.saturating_sub(resident));
@@ -133,33 +113,6 @@ fn host_room(context: &Context) -> Result<(u64, u64)> {
     )
 }
 
-// The ordinary offer limits the initial allocation. For Windows the optional
-// hot-add range is sparse and can extend to the effective host limit.
-#[cfg(feature = "live-ram-preview")]
-fn address_limit(context: &Context, total: u64) -> u64 {
-    total.min(context.ram_limit.unwrap_or(u64::MAX).saturating_mul(GIB))
-}
-
-#[cfg(feature = "live-ram-preview")]
-pub(crate) fn pressure(context: &Context) -> Result<(u64, u64)> {
-    let (total, available) = host_room(context)?;
-    Ok((available, free_margin(total)))
-}
-
-#[cfg(feature = "live-ram-preview")]
-pub(crate) fn growth_room(context: &Context, machine: &Machine, actual: u64, backed: u64) -> Result<u64> {
-    let (total, available) = host_room(context)?;
-    let others = other_slots(context, machine)?;
-    let margin = free_margin(total);
-    let capacity =
-        total.saturating_sub(margin).saturating_sub(others.committed).min(address_limit(context, total));
-    let free = available
-        .saturating_sub(margin)
-        .saturating_sub(others.pending)
-        .saturating_sub(actual.saturating_sub(backed));
-    Ok(free.min(capacity.saturating_sub(actual)))
-}
-
 pub(crate) fn budget(context: &Context, machine: &Machine) -> Result<Budget> {
     let (total, available) = host_room(context)?;
     let minimum = MIN_RAM_GIB;
@@ -167,20 +120,12 @@ pub(crate) fn budget(context: &Context, machine: &Machine) -> Result<Budget> {
     let offer = host::RamOffer::new(total, others.committed, host::host_use(context));
     let capacity = offer.limit_gib().min(host::ram_limit_for(context, machine)?) * GIB;
     let margin = free_margin(total).saturating_add(others.pending);
-    let plan = choose_gib(total, capacity, available, margin, minimum).ok_or_else(|| {
+    choose_gib(total, capacity, available, margin, minimum).ok_or_else(|| {
         Failure(format!(
             "Automatic RAM needs at least {minimum} GiB for this VM with room left for Linux. \
              Close some programs or stop another VM and try again."
         ))
-    })?;
-    #[cfg(feature = "live-ram-preview")]
-    if machine.offers_live_ram() {
-        let requested = (address_limit(context, total) / GIB).min(u64::from(u32::MAX)) as u32;
-        let ceiling_gib = crate::live_ram::Layout::new(plan.initial_gib, requested)
-            .map_or(plan.initial_gib, |layout| layout.ceiling);
-        return Ok(Budget { ceiling_gib, ..plan });
-    }
-    Ok(plan)
+    })
 }
 
 pub(crate) fn for_start(context: &Context, machine: &Machine) -> Result<u32> {
@@ -248,19 +193,15 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let win = windows();
-        let sizes = |initial_gib, capacity_gib, total| Budget {
-            initial_gib,
-            capacity_gib,
-            ceiling_gib: if win.offers_live_ram() { total } else { capacity_gib },
-        };
+        let sizes = |initial_gib, capacity_gib| Budget { initial_gib, capacity_gib };
         pc(&context, 32, 29);
-        assert_eq!(budget(&context, &win).unwrap(), sizes(16, 16, 32));
+        assert_eq!(budget(&context, &win).unwrap(), sizes(16, 16));
         pc(&context, 24, 20);
-        assert_eq!(budget(&context, &win).unwrap(), sizes(12, 16, 24));
+        assert_eq!(budget(&context, &win).unwrap(), sizes(12, 16));
         pc(&context, 16, 12);
-        assert_eq!(budget(&context, &win).unwrap(), sizes(8, 8, 16));
+        assert_eq!(budget(&context, &win).unwrap(), sizes(8, 8));
         pc(&context, 16, 9);
-        assert_eq!(budget(&context, &win).unwrap(), sizes(5, 8, 16));
+        assert_eq!(budget(&context, &win).unwrap(), sizes(5, 8));
         pc(&context, 16, 8);
         assert_eq!(for_start(&context, &win).unwrap(), 4);
         pc(&context, 16, 7);
@@ -272,41 +213,14 @@ mod tests {
         assert_eq!(free_margin(96 * GIB), 18 * GIB);
     }
 
-    #[cfg(feature = "live-ram-preview")]
     #[test]
-    fn lending_is_not_limited_to_the_start_offer_or_to_a_fixed_pc_size() {
-        let scratch = Scratch::new();
-        let mut context = scratch_context(&scratch);
-        context.ram_limit = None;
-        let vm = windows();
-        for n in [16, 24, 32, 33, 34, 48, 64, 96, 128, 1024] {
-            pc(&context, n, n - 1);
-            let size = budget(&context, &vm).unwrap();
-            assert_eq!(size.initial_gib, (n as u32 / 2).min(16));
-            assert!(size.capacity_gib <= 16);
-            let layout = crate::live_ram::Layout::new(size.initial_gib, n as u32).unwrap();
-            assert_eq!(size.ceiling_gib, layout.ceiling);
-            if n == 1024 && guesthouse_daemon::guest_memory::window_base() == 1024 * GIB {
-                assert_eq!(size.ceiling_gib, 964);
-            }
-        }
-        pc(&context, 16, 7);
-        let room = |actual, backed| growth_room(&context, &vm, actual * GIB, backed * GIB).unwrap();
-        assert_eq!(room(8u64, 8u64), 3 * GIB);
-        assert_eq!(room(10u64, 8u64), GIB);
-        assert_eq!(room(12u64, 11u64), 0);
-        pc(&context, 16, 3);
-        assert_eq!(room(8u64, 8u64), 0);
-    }
-
-    #[test]
-    fn a_lower_host_limit_applies_to_the_initial_amount_and_to_growth() {
+    fn a_lower_host_limit_applies_to_the_initial_amount_and_the_capacity() {
         let scratch = Scratch::new();
         let mut context = scratch_context(&scratch);
         pc(&context, 32, 30);
         context.ram_limit = Some(10);
         let plan = budget(&context, &windows()).unwrap();
-        assert_eq!((plan.initial_gib, plan.ceiling_gib), (10, 10));
+        assert_eq!((plan.initial_gib, plan.capacity_gib), (10, 10));
         context.ram_limit = Some(3);
         assert!(budget(&context, &windows()).is_err());
     }
@@ -362,15 +276,13 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_in_slot_zero_can_grow_beyond_its_boot_amount() {
+    fn a_peer_whose_size_cannot_be_read_stops_an_automatic_start() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let endpoint = format!("unix:{}/qmp.sock,server=on", context.run_folder(None).display());
         let qemu = context.paths.qemu.display().to_string();
-        fake_process(&context, 40, &[&qemu, "-qmp", &endpoint, "-m", "4G,slots=32,maxmem=8G"], &[], "");
-        let others = other_slots(&context, &windows()).unwrap();
-        assert_eq!(others.committed, 8 * GIB);
-        assert_eq!(others.pending, 4 * GIB);
+        fake_process(&context, 40, &[&qemu, "-qmp", &endpoint, "-m", "4G"], &[], "");
+        assert_eq!(other_slots(&context, &windows()).unwrap().committed, 4 * GIB);
         fake_process(&context, 40, &[&qemu, "-qmp", &endpoint], &[], "");
         assert!(budget(&context, &windows()).is_err());
     }
