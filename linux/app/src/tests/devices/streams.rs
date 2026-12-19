@@ -48,7 +48,7 @@ fn usb_streams_choose_only_supported_roles_and_unique_plugin_layouts() {
             .usb_profiles;
     let slot = profiles.iter_mut().flat_map(|p| &mut p.slots).find(|s| s.layout.is_some()).unwrap();
     slot.model = Some("abcd:0001".into());
-    let offer = Offer { generation: "one".into(), profiles, active: None, busy: vec![] };
+    let offer = Offer { generation: "one".into(), profiles, active: None, busy: vec![], ended: None };
     facts.providers.insert("one".into(), offer.clone());
     assert_eq!(plan(&facts)["items"][0]["layout"]["face"][0], 304);
     assert_eq!(generic["items"][0]["kind"], "pad");
