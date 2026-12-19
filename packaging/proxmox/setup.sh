@@ -43,6 +43,7 @@ Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm
 Pin-Priority: 100'
 HOST_LOG=/var/log/guesthouse-pve.log
 DOCS=https://github.com/ruxnlabs/guesthouse/blob/main/docs/proxmox.md
+ONE_LINE='curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh'
 
 say() {
     printf '%s\n' "$*"
@@ -185,23 +186,22 @@ setup_index() {
     if [ -n "$suite_file" ]; then
         how="$GPUPV_SOURCES names $suite, and guesthouse-pve host --suite $other changes it."
     else
-        how="--suite $other takes that one."
+        how="--suite $other takes that one: $ONE_LINE -s -- --suite $other"
     fi
+    case $suite in
+        stable) why="It gets one once a release has run on a card with its pve-qemu-kvm, and testing has each release the day it's out." ;;
+        *) why="Try again later." ;;
+    esac
     index=$(curl -fsSL --proto '=https' --max-time 30 "$PROXMOX_REPO/dists/$suite/main/binary-amd64/Packages" 2>/dev/null)
     case $? in
         0) ;;
-        22)
-            case $suite in
-                stable) die "$repo has no stable yet. It gets one once a release has run on a card with its pve-qemu-kvm, and testing has each release the day it's out. $how Nothing was changed." ;;
-                *) die "$repo has no $suite yet. Nothing was changed." ;;
-            esac ;;
+        22) die "$repo has no $suite yet. $why $how
+Nothing was changed." ;;
         *) die "$repo couldn't be reached, to see what $suite has. Is the host online? Nothing was changed." ;;
     esac
     printf '%s\n' "$index" | grep -qx 'Package: guesthouse-pve' && return 0
-    case $suite in
-        stable) die "$repo's stable has no guesthouse-pve yet. It gets one once a release has run on a card with its pve-qemu-kvm, and testing has each release the day it's out. $how Nothing was changed." ;;
-        *) die "$repo's $suite has no guesthouse-pve yet. Try again later. $how Nothing was changed." ;;
-    esac
+    die "$repo's $suite has no guesthouse-pve yet. $why $how
+Nothing was changed."
 }
 
 # Proxmox's enterprise repository without a subscription, and no other source with Proxmox VE's updates, as
@@ -339,7 +339,7 @@ setup_main() {
             --update) update_mode=1 && shift ;;
             --dry-run) dry_run=1 && shift ;;
             -h | --help)
-                say "Usage, as root on a Proxmox VE 9 host: curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh"
+                say "Usage, as root on a Proxmox VE 9 host: $ONE_LINE"
                 say "Options after sh -s --: --suite stable|testing, --check-only, --update, --dry-run."
                 say "It adds pkg.ruxn.com/proxmox, installs guesthouse-pve from there and opens its setup at the terminal if available. --update upgrades guesthouse-pve and runs guesthouse-pve update (or --dry-run without a terminal or with --dry-run). --check-only stops after check. $DOCS"
                 return 0 ;;

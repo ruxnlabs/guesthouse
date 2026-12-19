@@ -12,6 +12,13 @@ use std::fs::{self, OpenOptions};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
+pub mod alias;
+mod functions;
+mod read_only;
+pub use functions::UsbFunction;
+pub use read_only::{Ended, Found, ReadOnlyInfo, ReadOnlySelection};
+use std::os::unix::fs::MetadataExt;
+
 const HUB_CLASS: &str = "09";
 const QEMU_USB_TYPE: &str = "child<usb-host>";
 const QEMU_USB_BUS: &str = "xhci.0";
@@ -30,6 +37,11 @@ pub struct UsbDevice {
     pub name: String,
     /// What the host may be using it for, as words to show the user.
     pub roles: Vec<String>,
+    /// Detected functions, independent of attachment and access policy.
+    pub functions: Vec<UsbFunction>,
+    /// Host-side enumeration identity. Never sent to the guest.
+    pub instance: Option<u64>,
+    pub interface_classes: Vec<u8>,
 }
 
 impl UsbDevice {
@@ -39,6 +51,14 @@ impl UsbDevice {
 
     pub fn qemu_id(&self) -> String {
         format!("usb-{}-{}", self.bus, self.address)
+    }
+
+    /// Whether both are the same device on the same connection, unplugged and replaced by nothing
+    /// since. Its functions, roles and interface classes can change while it stays plugged in, as a
+    /// driver binds or a node appears.
+    pub fn same_connection(&self, other: &UsbDevice) -> bool {
+        (self.instance, self.bus, self.address, &self.vendor, &self.product)
+            == (other.instance, other.bus, other.address, &other.vendor, &other.product)
     }
 
     fn file_set(&self) -> u32 {
@@ -89,17 +109,23 @@ fn role_of(class: &str, protocol: &str) -> Option<&'static str> {
     }
 }
 
-fn usb_roles(root: &Path, name: &str) -> Vec<String> {
+fn usb_roles(root: &Path, name: &str) -> (Vec<String>, Vec<UsbFunction>, Vec<u8>) {
+    let mut classes = BTreeSet::new();
+    let mut ports = functions::Ports::default();
     let mut roles = Vec::new();
     let prefix = format!("{name}:");
     for entry in sorted_names(root).iter().filter(|entry| entry.starts_with(&prefix)) {
         let class = sysfs_text(&root.join(entry).join("bInterfaceClass"));
+        if let Ok(value) = u8::from_str_radix(&class, 16) {
+            classes.insert(value);
+        }
+        ports.add(&root.join(entry), &class);
         let protocol = sysfs_text(&root.join(entry).join("bInterfaceProtocol"));
         if let Some(role) = role_of(&class, &protocol).filter(|role| !roles.iter().any(|old| old == role)) {
             roles.push(role.to_owned());
         }
     }
-    roles
+    (roles, ports.functions(&root.join(name)), classes.into_iter().collect())
 }
 
 /// Everything plugged in but hubs, which QEMU can't pass on.
@@ -112,14 +138,24 @@ pub fn usb_devices(context: &Context) -> Vec<UsbDevice> {
         if name.contains(':') || text("bDeviceClass") == HUB_CLASS {
             continue;
         }
+        let instance = fs::metadata(&folder).ok().map(|m| m.ino());
         let (vendor, product) = (text("idVendor"), text("idProduct"));
         let words = [text("manufacturer"), text("product")];
         let title = words.iter().filter(|word| !word.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+        let (roles, functions, interface_classes) = usb_roles(root, &name);
+        let bus = text("busnum").parse().unwrap_or(0);
+        let address = text("devnum").parse().unwrap_or(0);
+        if instance.is_none() || instance != fs::metadata(&folder).ok().map(|m| m.ino()) {
+            continue;
+        }
         found.push(UsbDevice {
-            bus: text("busnum").parse().unwrap_or(0),
-            address: text("devnum").parse().unwrap_or(0),
+            bus,
+            address,
             name: if title.is_empty() { format!("USB device {vendor}:{product}") } else { title },
-            roles: usb_roles(root, &name),
+            roles,
+            functions,
+            instance,
+            interface_classes,
             vendor,
             product,
         });
@@ -129,11 +165,20 @@ pub fn usb_devices(context: &Context) -> Vec<UsbDevice> {
 
 /// The ids of what is attached to the running VM. They're gone when it stops.
 pub fn attached_usb(context: &Context, machine: &Machine) -> BTreeSet<String> {
+    checked_attached_usb(context, machine).unwrap_or_default()
+}
+
+/// Distinguish an empty list from an unavailable monitor when checking a selection.
+pub fn checked_attached_usb(context: &Context, machine: &Machine) -> Option<BTreeSet<String>> {
     let command = Command::new("qom-list", json!({"path": "/machine/peripheral"}));
-    let answer = context.ask_monitor(slot_of(context, machine), &command);
-    let children = answer.as_ref().and_then(|found| found["return"].as_array().cloned()).unwrap_or_default();
-    let wanted = children.iter().filter(|child| child["type"] == QEMU_USB_TYPE);
-    wanted.filter_map(|child| Some(child["name"].as_str()?.to_owned())).collect()
+    let answer = context.ask_monitor(slot_of(context, machine), &command)?;
+    let mut ids = BTreeSet::new();
+    for child in answer.get("return")?.as_array()? {
+        if child.get("type")?.as_str()? == QEMU_USB_TYPE {
+            ids.insert(child.get("name")?.as_str()?.to_owned());
+        }
+    }
+    Some(ids)
 }
 
 /// The app opens the device and hands it to QEMU, as a jailed QEMU can't open one itself. The bus and
@@ -150,6 +195,11 @@ pub fn attach_usb(context: &Context, machine: &Machine, device: &UsbDevice) -> R
     let Some(Ok(node)) = opened else {
         return Err(Failure(format!("This user cannot open {}.", device.name)));
     };
+    // Verify the physical connection again after opening its node. A replacement at
+    // the same bus and address must never inherit the previous confirmation.
+    if device.instance.is_some() && !usb_devices(context).iter().any(|found| found.same_connection(device)) {
+        return Err(Failure::new("The USB device changed. Look again before attaching it."));
+    }
     let set = device.file_set();
     let commands = [
         Command::new("add-fd", json!({"fdset-id": set})),
@@ -259,6 +309,9 @@ mod tests {
             product: "0001".into(),
             name: "Gadget".into(),
             roles: Vec::new(),
+            functions: Vec::new(),
+            instance: None,
+            interface_classes: Vec::new(),
         }
     }
 
@@ -271,6 +324,60 @@ mod tests {
         assert!(command.contains(&owner), "{command}");
         assert!(!command.contains("uaccess"), "not whoever is at the seat");
         assert!(command.contains("70-guesthouse-abcd-0001.rules"));
+    }
+
+    #[test]
+    fn only_the_confirmed_printer_is_handed_to_qemu() {
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        let monitor = Arc::new(RecordingMonitor::answering(Some(json!({"return": {}}))));
+        context.monitor = monitor.clone();
+        context.usb_nodes = scratch.path("nodes");
+        context.usb_devices = scratch.path("usb");
+        let machine = Machine::new("vm", "VM", "/d", "/v");
+        let qemu = context.paths.qemu.display().to_string();
+        let socket =
+            format!("unix:{}/qmp.sock,server=on", context.paths.run_folder(slots::first()).display());
+        fake_process(&context, 70, &[&qemu, "-qmp", &socket, "-drive", "file=/d,format=qcow2"], &[], "");
+        scratch.write("nodes/002/009", "");
+        let plug =
+            || fake_usb(&scratch, "2-1", (2, 9), ("abcd", "0001"), "Label printer", "00", &[("07", "02")]);
+        plug();
+        let first = usb_devices(&context).pop().unwrap();
+        assert!(first.functions.is_empty());
+        assert_eq!(first.interface_classes, [7]);
+        fs::rename(scratch.path("usb/2-1"), scratch.path("detached")).unwrap();
+        plug();
+        let second = usb_devices(&context).pop().unwrap();
+        assert_ne!(first.instance, second.instance);
+        assert!(attach_usb(&context, &machine, &first).unwrap_err().0.contains("device changed"));
+        assert!(monitor.asked().is_empty());
+        // A driver that bound since the read changes what the device shows, not which one it is.
+        let rebound =
+            UsbDevice { functions: vec![UsbFunction::SerialPort], roles: vec!["disk".into()], ..second };
+        attach_usb(&context, &machine, &rebound).unwrap();
+        assert_eq!(monitor.asked()[1].name, "device_add");
+    }
+
+    #[test]
+    fn a_device_is_the_same_connection_until_it_is_unplugged_or_replaced() {
+        let device = UsbDevice { instance: Some(7), ..gadget() };
+        let rebound = UsbDevice {
+            functions: vec![UsbFunction::Camera],
+            roles: vec!["sound".into()],
+            interface_classes: vec![1, 14],
+            ..device.clone()
+        };
+        assert!(device.same_connection(&rebound));
+        for other in [
+            UsbDevice { instance: Some(8), ..device.clone() },
+            UsbDevice { bus: 3, ..device.clone() },
+            UsbDevice { address: 10, ..device.clone() },
+            UsbDevice { vendor: "abce".into(), ..device.clone() },
+            UsbDevice { product: "0002".into(), ..device.clone() },
+        ] {
+            assert!(!device.same_connection(&other), "{other:?}");
+        }
     }
 
     #[test]
