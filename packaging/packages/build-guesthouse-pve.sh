@@ -73,6 +73,13 @@ inside() {
             python=', python3'
         fi
     done
+    if [ -f "$STAGE$SHARE/guesthouse-pve-update.py" ] &&
+        grep -Fq 'guesthouse-pve-update-apply.py' "$STAGE$SHARE/guesthouse-pve-update.py"; then
+        [ -f "$SRC/packaging/proxmox/guesthouse-pve-update-apply.py" ] ||
+            die "the source has no packaging/proxmox/guesthouse-pve-update-apply.py."
+        install -m 0644 "$SRC/packaging/proxmox/guesthouse-pve-update-apply.py" "$STAGE$SHARE/"
+        python=', python3'
+    fi
     DEPENDS="$DEPENDS$python"
     for script in "$SRC"/packaging/proxmox/*.sh; do
         name=${script##*/}

@@ -28,9 +28,19 @@ curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh
 
 The bootstrap adds [the signed repository](#the-repository), checks its key and installs `guesthouse-pve`. When the installed package provides `guesthouse-pve setup` and the command has a terminal, it starts the assistant. Each step shows its changes and asks before applying them. With an older package, without a terminal, or with `sh -s -- --check-only`, the bootstrap runs `check` and prints the manual steps.
 
+### Updating an existing Proxmox host
+
+To update an existing Proxmox VE 9 host from the signed repository, run the same bootstrap with `--update` as root at a terminal:
+
+```sh
+curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh -s -- --update
+```
+
+It refreshes `guesthouse-gpupv.sources`, updates `guesthouse-pve`, and starts `guesthouse-pve update` at the terminal when the installed package supports it. Pass `--dry-run` (or run without a terminal) for a strictly read-only preview (`setup.sh --update --dry-run` modifies no host files and does not upgrade `guesthouse-pve`), or pass `--suite testing` (`setup.sh --update --suite testing`) to switch `guesthouse-gpupv.sources` to the testing suite. Once a current `guesthouse-pve` is installed, run `guesthouse-pve update` directly; see [updating](#updating) for `--dry-run`, `--refresh`, `--migrate-sources`, `--unhold-qemu`, and `--suite testing`.
+
 ### Choosing a guest
 
-With a package that includes the guest menu, run `guesthouse-pve setup` at a terminal. An unfinished Windows plan takes priority. A completed plan shows the connection details again. Windows 11 and Server use separate plan directories. Use `guesthouse-pve setup --menu` to choose another task without discarding it. **Windows → Windows 11** continues the automated GPU-PV flow below. Host preparation, the Windows-oriented compatibility report and the update preview are separate menu entries.
+With a package that includes the guest menu, run `guesthouse-pve setup` at a terminal. An unfinished Windows plan takes priority. A completed plan shows the connection details again. Windows 11 and Server use separate plan directories. Use `guesthouse-pve setup --menu` to choose another task without discarding it. **Windows → Windows 11** continues the automated GPU-PV flow below. Host preparation, the Windows-oriented compatibility report, package updates and the update preview are separate menu entries.
 
 For manual ISO creation and Linux, the menu previews the change and asks for `yes` on a standalone Proxmox VE 9 host. The commands `create` and `linux` default to a preview. Add `--apply` after reviewing the plan. They never start or stop a guest. Use trusted guests and installation media. A shared card can reset under load and interrupt all its users.
 
@@ -216,14 +226,34 @@ It shows its plan, each step with its undo, and goes on as `host` does. What's d
 
 An earlier form of it made one VM on the host here, from a Windows 11 machine of Guesthouse 0.16.2's package: Windows booted from `sata0`, with the GPU working.
 
-## Previewing updates
+## Updating
 
-Run `guesthouse-pve update --dry-run` as root on the Proxmox host. It shows installed and candidate
-package versions, APT's simulated plan, and how the plan affects each GPU-PV VM. The preview uses the
-local APT index. Refresh it separately in your normal maintenance workflow if you need newer
-candidates. A candidate version can appear even when a hold keeps the installed package in place.
-Read the plan for actual changes, including dependencies and removals. A failed simulation leaves
-the plan incomplete. The command only previews updates and requires `--dry-run`.
+```
+guesthouse-pve update [--suite stable|testing] [--refresh] [--migrate-sources] [--unhold-qemu] [--yes] [--dry-run]
+```
+
+Run `guesthouse-pve update --dry-run` as root on the Proxmox host for a strictly read-only preview.
+It reads the local APT index and shows installed and candidate package versions, APT's simulated
+plan, and how the plan affects each GPU-PV VM. Add `--refresh` to update only
+`guesthouse-gpupv.sources` before previewing, leaving all other APT sources and host files alone. A
+candidate version can appear even when a hold keeps the installed package in place. Read the plan
+for actual changes, including dependencies and removals. A failed simulation leaves the plan
+incomplete.
+
+Without `--dry-run`, `guesthouse-pve update` applies Guesthouse package updates safely on a
+standalone Proxmox VE 9 host on amd64 with no cluster, no HA, and a clean `dpkg --audit`. It
+refreshes `guesthouse-gpupv.sources` alone, checks for legacy pitfalls (an enabled desktop
+`guesthouse.sources`, a held `pve-qemu-kvm`, a user-home install under `~/.local/lib/guesthouse/`,
+and copied hookscripts), and simulates a `--no-remove --only-upgrade --no-install-recommends`
+upgrade. Pass `--migrate-sources` to move an old `guesthouse.sources` aside when
+`pkg.ruxn.com/proxmox` is configured, `--unhold-qemu` to lift a hold on `pve-qemu-kvm` when no VM
+needs AMD native context (or when a compatible AMD-enabled repository build replaces it with
+`o=Proxmox` pinned out), and `--suite stable|testing` to switch suites. It refuses any package
+removal, `qemu-utils`, replacing GPU-PV QEMU with Proxmox's stock `pve-qemu-kvm` while GPU-PV VMs
+exist, or dropping AMD virgl support while native-context VMs exist. It prints the plan, undo
+steps, and VM impact, asks for `yes` at `/dev/tty` (or takes `--yes`), logs to
+`/var/log/guesthouse-pve.log`, checks QEMU's GPU-PV devices and `owner=` afterward, and prints the
+follow-up VM checklist. Running or paused VMs are never stopped automatically.
 
 Use `qm config VMID --current` to find the VM's `hookscript:` volume, then `pvesm path VOLUME` to
 find the file. The packaged setup puts a small `guesthouse-pve.sh` wrapper there that executes
@@ -457,4 +487,5 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
+- `setup.sh --update` and `guesthouse-pve update` (applying upgrades) on a live Proxmox host. They have run in offline host tests and Debian 13 containers so far.
 - More than a few days' running.
