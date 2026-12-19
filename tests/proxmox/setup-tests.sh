@@ -458,14 +458,38 @@ EOF
     said "$SOURCES_FILE"
     said "guesthouse-pve"
 
+    # Without a terminal, --update is the same preview: no file changes and no apt-get, on a fresh host too.
+    before=$(apt_files)
+    : >"$T/calls"
     : >"$T/actions"
     run_setup --update --suite testing
+    exit_was 2
+    [ "$(apt_files)" = "$before" ] || fail "--update without a terminal changed host files: $(apt_files)"
+    ! grep -q '^apt-get' "$T/calls" || fail "--update without a terminal ran apt-get: $(grep '^apt-get' "$T/calls")"
+    [ ! -s "$T/actions" ] || fail "--update without a terminal ran guesthouse-pve: $(cat "$T/actions")"
+    [ ! -e "$R$SOURCES_FILE" ] || fail "--update without a terminal wrote $SOURCES_FILE"
+    said "There is no terminal to ask at, and guesthouse-pve isn't installed yet. At a terminal, setup.sh --update would:"
+    said "Nothing was changed."
+
+    # The one line without --update installs it, on testing.
+    run_setup --suite testing
     exit_was 0
-    [ "$(cat "$T/actions")" = $'help\nupdate --dry-run' ] || fail "noninteractive --update got: $(cat "$T/actions")"
-    said "ran update: update --dry-run"
     grep -qx 'Suites: testing' "$R$SOURCES_FILE" || fail "didn't write testing suite"
 
-    # Installed host --update --dry-run must also change ZERO files and invoke update --dry-run directly.
+    # Installed, without a terminal: the installed package's own preview, and still no change.
+    before=$(apt_files)
+    : >"$T/calls"
+    : >"$T/actions"
+    run_setup --update
+    exit_was 0
+    [ "$(apt_files)" = "$before" ] || fail "installed --update without a terminal changed host files: $(apt_files)"
+    [ ! -s "$T/calls" ] || fail "installed --update without a terminal ran mutating commands: $(cat "$T/calls")"
+    [ "$(cat "$T/actions")" = $'help\nupdate --dry-run' ] || fail "noninteractive --update got: $(cat "$T/actions")"
+    said "There is no terminal to ask at, so nothing was changed: no file, and no apt-get."
+    said "run apt-get update for $SOURCES_FILE alone and upgrade guesthouse-pve 0.20.0-1 from it"
+    said "ran update: update --dry-run"
+
+    # Installed host --update --dry-run at a terminal must also change ZERO files.
     before=$(apt_files)
     : >"$T/calls"
     : >"$T/actions"
@@ -473,7 +497,8 @@ EOF
     exit_was 0
     [ "$(apt_files)" = "$before" ] || fail "installed --update --dry-run changed host files: $(apt_files)"
     [ ! -s "$T/calls" ] || fail "installed --update --dry-run ran mutating commands: $(cat "$T/calls")"
-    [ "$(cat "$T/actions")" = "update --dry-run" ] || fail "tty --update --dry-run got: $(cat "$T/actions")"
+    [ "$(cat "$T/actions")" = $'help\nupdate --dry-run' ] || fail "tty --update --dry-run got: $(cat "$T/actions")"
+    said "This is a dry run, so nothing was changed"
 }
 
 test_setup_update_forwards_requested_suite_when_sources_has_stable() {
@@ -504,11 +529,17 @@ EOF
     grep -qx 'Suites: stable' "$R$SOURCES_FILE" || fail "setup.sh overwrote stable before guesthouse-pve update"
     ! grep -q '^apt-get' "$T/calls" || fail "setup.sh ran apt-get against 404 stable: $(cat "$T/calls")"
 
+    before=$(apt_files)
     : >"$T/calls"
     : >"$T/actions"
     run_setup --update --suite testing
     exit_was 0
     [ "$(cat "$T/actions")" = $'help\nupdate --suite testing --dry-run' ] || fail "noninteractive --update --suite testing got: $(cat "$T/actions")"
+    [ "$(apt_files)" = "$before" ] || fail "--update --suite testing without a terminal changed host files: $(apt_files)"
+    [ ! -s "$T/calls" ] || fail "--update --suite testing without a terminal ran mutating commands: $(cat "$T/calls")"
+    grep -qx 'Suites: stable' "$R$SOURCES_FILE" || fail "--update --suite testing without a terminal changed the suite"
+    said "leave guesthouse-pve 0.20.0-1 as it is, as $SOURCES_FILE has stable"
+    said "run guesthouse-pve update --suite testing, which shows its plan and asks"
 
     before=$(apt_files)
     : >"$T/calls"
