@@ -318,28 +318,6 @@ pub fn start(task: &mut Task) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn automatic_windows_ram_is_per_start_and_reaches_the_gpu_plan() {
-    let scratch = crate::testing::Scratch::new();
-    let context = tests::plain_task_context(&scratch);
-    let vm = Machine { automatic_ram: true, ram_gib: 12, ..tests::machine(&context) };
-    let host = crate::vm_host::stand_in::RecordingHost::default();
-    let mut task = Task::new(&context, &host, "start", vm);
-    for (available, expected) in [(14, "8G"), (11, "5G")] {
-        std::fs::write(
-            &context.meminfo,
-            format!("MemTotal: 16777216 kB\nMemAvailable: {} kB\n", available << 20),
-        )
-        .unwrap();
-        // The fixture has no GPU setup. The size is chosen before those checks.
-        assert!(start(&mut task).is_err());
-        let plan = plan_for(&context, &task.machine_this_run(), Boot::Gpu);
-        assert_eq!(plan.ram, expected);
-        assert_eq!(task.machine.ram_gib, 12);
-    }
-}
-
 /// What a machine that started with less RAM than its own is told.
 pub fn smaller_start_note(gib: u32, own: u32) -> String {
     format!(
@@ -955,6 +933,8 @@ fn keep_ended_run(context: &Context, action: &str) {
     }
 }
 
+#[cfg(test)]
+mod automatic_ram_tests;
 #[cfg(test)]
 mod nvapi_wrapper_tests;
 #[cfg(test)]
