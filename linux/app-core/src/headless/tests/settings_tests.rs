@@ -590,7 +590,7 @@ fn automatic_ram_is_opt_in_and_explicit_sizes_and_profiles_take_priority() {
     let context = scratch_context(&scratch);
     let vm = make(&context, "win", "Windows", Kind::Windows);
     make(&context, "plain", "Plain", Kind::Plain);
-    assert!(refused(&context, "set plain ram auto").contains("Windows and macOS"));
+    assert!(refused(&context, "set plain ram auto").contains("Windows"));
     assert_eq!(said(&context, "set win ram auto").1, Ok(()));
     assert_eq!(load(&context, "win").unwrap().ram_gib, vm.ram_gib);
     let text = said(&context, "show win").0;

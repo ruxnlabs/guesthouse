@@ -170,7 +170,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | Setting | Value | Machines |
 |---|---|---|
 | `cores` | a whole number, within what this PC allows | all |
-| `ram` | whole GiB within what this PC allows, or `auto` for installed Windows and macOS VMs | all |
+| `ram` | whole GiB within what this PC allows, or `auto` for installed Windows VMs | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
 | `sound` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
@@ -248,8 +248,8 @@ Nothing is kept of the choice. `show NAME` says `profile` with the one whose thr
 With the VM off, `guesthouse-vm set NAME ram auto` turns on **Set RAM automatically** under
 **Hardware → Processor and Memory**. Each fresh start aims for half the PC's effective memory
 capacity, rounded down to whole GiB. Guesthouse checks the Linux reserve, other VMs, visible
-cgroup v2 limits and current free space. If even 4 GiB for Windows or 6 GiB for macOS will not fit,
-free some memory and try again. Regular builds and macOS guests keep the chosen amount until shutdown.
+cgroup v2 limits and current free space. If even 4 GiB for Windows will not fit,
+free some memory and try again. Regular builds keep the chosen amount until shutdown.
 
 `show NAME` includes `ram-manual`. While off, `ram-start-now` estimates the initial grant and
 `ram-start-limit` shows the ordinary capacity after reserves. In the Windows live preview,

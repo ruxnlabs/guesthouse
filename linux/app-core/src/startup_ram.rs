@@ -3,19 +3,16 @@
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::held_memory::memory_used;
-use crate::host::{self, FREE_AT_START_GIB, GIB, IO_AT_START_GIB, IO_SPACE_GIB};
+use crate::host::{self, GIB, IO_SPACE_GIB};
 use crate::machine::{MIN_RAM_GIB, Machine};
 use crate::processes::running_vms;
 use guesthouse_start_checks_core::startup_ram::{Budget, choose_gib};
 use std::fs;
 use std::path::{Component, Path};
 
-// A floor for this optional mode only. The manual macOS setting remains available below it.
-const MAC_MIN_GIB: u32 = 6;
-
 impl Machine {
     pub fn offers_startup_ram(&self) -> bool {
-        self.has_gpu() || self.macos() && !self.installing
+        self.has_gpu()
     }
 
     /// Only a preview task can change a Windows guest's memory while it runs.
@@ -119,10 +116,7 @@ fn other_slots(context: &Context, machine: &Machine) -> Result<OtherVms> {
 
 /// On Windows keep room for GPU I/O plus a desktop even on a small PC. The
 /// regular host capacity limit is enforced separately from this live margin.
-fn free_margin(total: u64, gpu: bool) -> u64 {
-    if !gpu {
-        return (IO_AT_START_GIB + FREE_AT_START_GIB) * GIB;
-    }
+fn free_margin(total: u64) -> u64 {
     let io = IO_SPACE_GIB * GIB;
     let desktop = (total / 4).saturating_sub(io).clamp(2 * GIB, host::HOST_KEEPS_MOST_GIB * GIB);
     io + desktop
@@ -148,14 +142,14 @@ fn address_limit(context: &Context, total: u64) -> u64 {
 #[cfg(feature = "live-ram-preview")]
 pub(crate) fn pressure(context: &Context) -> Result<(u64, u64)> {
     let (total, available) = host_room(context)?;
-    Ok((available, free_margin(total, true)))
+    Ok((available, free_margin(total)))
 }
 
 #[cfg(feature = "live-ram-preview")]
 pub(crate) fn growth_room(context: &Context, machine: &Machine, actual: u64, backed: u64) -> Result<u64> {
     let (total, available) = host_room(context)?;
     let others = other_slots(context, machine)?;
-    let margin = free_margin(total, true);
+    let margin = free_margin(total);
     let capacity =
         total.saturating_sub(margin).saturating_sub(others.committed).min(address_limit(context, total));
     let free = available
@@ -167,15 +161,12 @@ pub(crate) fn growth_room(context: &Context, machine: &Machine, actual: u64, bac
 
 pub(crate) fn budget(context: &Context, machine: &Machine) -> Result<Budget> {
     let (total, available) = host_room(context)?;
-    let minimum = if machine.macos() { MAC_MIN_GIB } else { MIN_RAM_GIB };
+    let minimum = MIN_RAM_GIB;
     let others = other_slots(context, machine)?;
-    let capacity = if machine.has_gpu() {
-        host::RamOffer::new(total, others.committed).limit_gib() * GIB
-    } else {
-        total.saturating_sub(host::host_keeps(total)).saturating_sub(others.committed)
-    }
-    .min(host::ram_limit_for(context, machine)?.saturating_mul(GIB));
-    let margin = free_margin(total, machine.has_gpu()).saturating_add(others.pending);
+    let capacity =
+        host::RamOffer::new(total, others.committed).limit_gib().min(host::ram_limit_for(context, machine)?)
+            * GIB;
+    let margin = free_margin(total).saturating_add(others.pending);
     let mut plan = choose_gib(total, capacity, available, margin, minimum).ok_or_else(|| {
         Failure(format!(
             "Automatic RAM needs at least {minimum} GiB for this VM with room left for Linux. \
@@ -242,8 +233,8 @@ mod tests {
         vm.installing = false;
         vm.kind = Kind::Plain;
         assert!(!vm.uses_startup_ram());
-        vm.opencore = "/OpenCore".to_owned();
-        assert!(vm.uses_startup_ram());
+        assert!(!vm.summary_showing("").contains("Automatic RAM"));
+        vm.kind = Kind::Windows;
         assert!(vm.summary_showing("").contains("Automatic RAM"));
         assert_eq!(vm.ram_gib, 8);
     }
@@ -253,7 +244,6 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let win = windows();
-        let mac = Machine { kind: Kind::Plain, opencore: "OpenCore".to_owned(), ..windows() };
         let sizes = |initial_gib, capacity_gib, total| Budget {
             initial_gib,
             capacity_gib,
@@ -261,7 +251,6 @@ mod tests {
         };
         pc(&context, 32, 29);
         assert_eq!(budget(&context, &win).unwrap(), sizes(16, 22, 32));
-        assert_eq!(budget(&context, &mac).unwrap(), sizes(16, 24, 24));
         pc(&context, 24, 20);
         assert_eq!(budget(&context, &win).unwrap(), sizes(12, 16, 24));
         pc(&context, 16, 12);
@@ -270,15 +259,13 @@ mod tests {
         assert_eq!(budget(&context, &win).unwrap(), sizes(5, 8, 16));
         pc(&context, 16, 8);
         assert_eq!(for_start(&context, &win).unwrap(), 4);
-        assert_eq!(for_start(&context, &mac).unwrap(), 6);
         pc(&context, 16, 7);
         assert!(for_start(&context, &win).is_err());
-        assert!(for_start(&context, &mac).is_err());
         pc(&context, 10, 9);
         assert_eq!(for_start(&context, &win).unwrap(), 4, "honor the existing small PC exception");
         pc(&context, 8, 8);
         assert!(for_start(&context, &win).is_err());
-        assert_eq!(free_margin(96 * GIB, true), 18 * GIB);
+        assert_eq!(free_margin(96 * GIB), 18 * GIB);
     }
 
     #[cfg(feature = "live-ram-preview")]

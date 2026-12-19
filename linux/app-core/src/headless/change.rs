@@ -205,7 +205,7 @@ pub(super) fn set(
         "ram" if value == "auto" => {
             must_be_off(context, &machine)?;
             if !machine.offers_startup_ram() {
-                return Err(Failure::new("Automatic RAM is available for installed Windows and macOS VMs."));
+                return Err(Failure::new("Automatic RAM is available for installed Windows VMs."));
             }
             machine.automatic_ram = true;
         }

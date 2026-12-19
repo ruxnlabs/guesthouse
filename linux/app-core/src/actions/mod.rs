@@ -274,9 +274,6 @@ pub fn start(task: &mut Task) -> Result<()> {
     if task.machine.own_linux_gpu() {
         return own_linux::start(task);
     }
-    if task.machine.uses_startup_ram() {
-        task.ram_this_run = Some(crate::startup_ram::for_start(task.context, &task.machine)?);
-    }
     if task.machine.macos() {
         return macos::start(task);
     }
@@ -287,6 +284,9 @@ pub fn start(task: &mut Task) -> Result<()> {
         clean_state::put_back_cut_short(task)?;
     }
     if task.machine.has_gpu() {
+        if task.machine.uses_startup_ram() {
+            task.ram_this_run = Some(crate::startup_ram::for_start(task.context, &task.machine)?);
+        }
         wait_for_memory(task);
     }
     let machine = task.machine_this_run();
@@ -935,12 +935,11 @@ pub fn run_task(
         task.error = error.0.clone();
     }
     #[cfg(feature = "live-ram-preview")]
-    let watched =
-        if result.is_ok() && action == "start" && task.machine.uses_startup_ram() && task.machine.has_gpu() {
-            live_ram::started(&task)
-        } else {
-            None
-        };
+    let watched = if result.is_ok() && action == "start" && task.machine.uses_startup_ram() {
+        live_ram::started(&task)
+    } else {
+        None
+    };
     task.finish();
     keep_ended_run(context, action);
     let _ = writeln!(std::io::stdout(), "{} {action} finished", clock_text());

@@ -96,8 +96,7 @@ pub fn start_refusal(context: &Context, machine: &Machine) -> Vec<String> {
 }
 
 pub fn start(task: &mut Task) -> Result<()> {
-    let machine = task.machine_this_run();
-    if let Some(problem) = start_problems(task.context, &machine)?.into_iter().next() {
+    if let Some(problem) = start_problems(task.context, &task.machine)?.into_iter().next() {
         return Err(Failure(problem));
     }
     let card = card_of(task.context, &task.machine)?;
@@ -107,7 +106,7 @@ pub fn start(task: &mut Task) -> Result<()> {
     if !can_open(UDMABUF) {
         return Err(Failure::new(NO_UDMABUF));
     }
-    let mut plan = plan_for(task.context, &machine, Boot::Macos(boot));
+    let mut plan = plan_for(task.context, &task.machine, Boot::Macos(boot));
     plan.qemu = macos_part::file(&task.context.paths, MACOS_QEMU);
     // Its QEMU finds its own files beside itself.
     plan.qemu_files = None;
@@ -117,7 +116,7 @@ pub fn start(task: &mut Task) -> Result<()> {
     plan.jail = choice.qemu.map(|jail| plan.with_backing_files(jail)).transpose()?;
     plan.jail_note = choice.note;
     task.step("Starting the VM");
-    task.host.start(&plan, &machine)?;
+    task.host.start(&plan, &task.machine)?;
     // A note beside a start that happened, as a start without the GPU is.
     if let Some(note) = clock_note(task.machine.cores, fallen_back_clock(&task.context.cpus)) {
         task.error = note;
@@ -159,25 +158,6 @@ mod tests {
         assert!(note.contains("keeps time by hpet") && note.contains("1 core"), "{note}");
         assert_eq!(clock_note(1, Some("hpet".to_owned())), None, "one core has one clock");
         assert_eq!(clock_note(8, None), None, "the PC keeps time by its TSC");
-    }
-
-    #[test]
-    fn the_automatic_mac_plan_uses_the_chosen_amount_in_both_memory_arguments() {
-        let scratch = Scratch::new();
-        let context = scratch_context(&scratch);
-        with_macos_part(&context);
-        fs::write(&context.meminfo, "MemTotal: 16777216 kB\nMemAvailable: 9437184 kB\n").unwrap();
-        let machine = Machine { automatic_ram: true, ram_gib: 12, ..mac(&context) };
-        let host = crate::vm_host::stand_in::RecordingHost::default();
-        let mut task = Task::new(&context, &host, "start", machine);
-        // No real GPU in this fixture. Sizing has to precede the card and file checks.
-        assert!(crate::actions::start(&mut task).is_err());
-        let chosen = task.machine_this_run();
-        let boot = boot_of(&context, &chosen, MacosCard::default()).unwrap();
-        let args = plan_for(&context, &chosen, Boot::Macos(boot)).qemu_arguments();
-        assert!(args.windows(2).any(|pair| pair == ["-m", "7G"]));
-        assert!(args.iter().any(|arg| arg.contains("id=ram,size=7G,")));
-        assert_eq!(task.machine.ram_gib, 12);
     }
 
     #[test]
