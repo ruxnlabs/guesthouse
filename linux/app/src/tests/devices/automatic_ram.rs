@@ -1,7 +1,7 @@
 //! The automatic RAM switch: the stepper it greys out and the manual amount it keeps.
 
 use super::{DevicesAction, DevicesFacts, DevicesStepper, DevicesSwitch};
-use super::{State, act, app_with, area, devices, load, machines, run_jobs, stepper, switch, Scratch};
+use super::{Scratch, State, act, app_with, area, devices, load, machines, run_jobs, stepper, switch};
 
 #[test]
 fn automatic_ram_disables_the_stepper_and_restores_the_saved_amount() {

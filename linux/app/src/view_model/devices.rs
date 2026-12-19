@@ -217,7 +217,7 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         ));
     }
     rows.push(pin);
-        if !machine.android() {
+    if !machine.android() {
         let full = machine.entire_cpu();
         let host = facts.map(|f| &f.cpu_placement);
         let label = if full {

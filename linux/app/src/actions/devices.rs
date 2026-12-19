@@ -187,9 +187,9 @@ pub fn act(app: &mut App, action: DevicesAction) {
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
         DevicesAction::Toggle(
             DevicesSwitch::Sound
-                | DevicesSwitch::VcachePin
-                | DevicesSwitch::AutomaticRam
-                | DevicesSwitch::EntireCpu,
+            | DevicesSwitch::VcachePin
+            | DevicesSwitch::AutomaticRam
+            | DevicesSwitch::EntireCpu,
         )
         | DevicesAction::Step(..)
         | DevicesAction::Choose(DevicesChoice::Profile, _)
