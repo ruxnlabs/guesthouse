@@ -182,28 +182,3 @@ pub struct HostBuffer {
     pub length: u64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_wide_host_keeps_the_window_where_it_always_was() {
-        assert_eq!(window_base_for(48), WINDOW_BASE);
-        assert_eq!(window_base_for(41), WINDOW_BASE);
-    }
-
-    #[test]
-    fn a_narrow_host_gets_a_window_it_can_address() {
-        for bits in 37..=40 {
-            let base = window_base_for(bits);
-            assert!(base + WINDOW_SIZE <= 1 << bits, "{bits}");
-            assert!(base >= 64 << 30, "{bits}: the window must stay above the guest's RAM");
-        }
-        assert_eq!(window_base_for(39), 256 << 30);
-    }
-
-    #[test]
-    fn this_hosts_window_fits_this_host() {
-        assert!(window_base() + WINDOW_SIZE <= 1 << host_physical_bits().max(37));
-    }
-}

@@ -172,62 +172,8 @@ pub const HOST_615: HostBranch = HostBranch {
     ],
 };
 
-/// `NV2080_CTRL_GPU_GET_INFO_V2_PARAMS` holds 73 entries on 620, one more than the guest's 72.
-const GPU_INFO_620: HostLayout = HostLayout { size: 588, moves: &[(0, 0, 580)] };
-/// `NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS` holds 45 units of 40 bytes on 620, not 41, which moves
-/// the flags and route that follow them.
-const ECC_STATUS_620: HostLayout = HostLayout { size: 1824, moves: &[(0, 0, 1640), (1640, 1800, 24)] };
-
-/// Branch 620. Against 615's headers, the channel group's and context share's parameters each gained
-/// a reserved handle, and two controls grew. Everything else this backend uses has the same layout.
-pub const HOST_620: HostBranch = HostBranch {
-    name: "620",
-    tested_from: "620",
-    channel_group_params: 0x20,
-    context_share_params: 0x10,
-    guest_controls: &[
-        control(0x0000_0102, 108),
-        control(0x0000_0201, 128),
-        control(0x0000_0203, 8),
-        control(0x0000_0204, 4),
-        control(0x0000_0205, 32),
-        control(0x0000_021B, 12),
-        control(0x0000_0275, 268),
-        control(0x0000_0279, 12),
-        control(0x0000_0289, 4),
-        control(0x0000_0290, 4),
-        control(0x0000_0301, 16),
-        control(0x0080_0280, 4),
-        control(0x0080_0289, 8),
-        control(0x0080_0292, 804),
-        control(0x0080_1806, 192),
-        control(0x0080_180D, 12),
-        control(0x0080_1C02, 12),
-        grown(0x2080_0102, 580, &GPU_INFO_620),
-        control(0x2080_0110, 68),
-        control(0x2080_0111, 64),
-        control(0x2080_0119, 4),
-        grown(0x2080_012F, 1664, &ECC_STATUS_620),
-        control(0x2080_0142, 4),
-        control(0x2080_014A, 268),
-        control(0x2080_0170, 340),
-        control(0x2080_0406, 264),
-        control(0x2080_1206, 40),
-        control(0x2080_121B, 10264),
-        control(0x2080_1228, 528),
-        control(0x2080_1303, 1028),
-        control(0x2080_1315, 16),
-        control(0x2080_1352, 32),
-        control(0x2080_1701, 16),
-        control(0x2080_1801, 16),
-        control(0x2080_1823, 420),
-        control(0x2080_2A03, 8),
-    ],
-    ..HOST_615
-};
-
 /// Every branch this build has a profile for. The app's setup check reads this too.
-pub const BRANCHES: [&HostBranch; 2] = [&HOST_615, &HOST_620];
+pub const BRANCHES: [&HostBranch; 1] = [&HOST_615];
 
 /// The profile for a branch this build knows.
 pub fn host_branch(name: &str) -> Option<&'static HostBranch> {
@@ -283,16 +229,14 @@ mod tests {
     fn a_branch_is_tested_from_its_first_run_version_on() {
         assert!(HOST_615.tested("615.78.08") && HOST_615.tested("615.90.01") && HOST_615.tested("615.100.2"));
         assert!(!HOST_615.tested("615.71.10") && !HOST_615.tested("615") && !HOST_615.tested("620.70.06"));
-        assert!(HOST_620.tested("620.70.06") && HOST_620.tested("620.1") && HOST_620.tested("620"));
-        assert!(!HOST_620.tested("615.78.08") && !HOST_620.tested("620.x") && !HOST_620.tested(""));
-        assert!(host_version_tested("620.99.01") && !host_version_tested("999.10.00"));
-        assert_eq!(tested_hosts(), "615.78.08 or a later 615 driver, any 620 driver");
+        assert!(host_version_tested("615.99.01") && !host_version_tested("999.10.00"));
+        assert_eq!(tested_hosts(), "615.78.08 or a later 615 driver");
     }
 
     #[test]
     fn only_known_branches_have_a_profile() {
         assert!(host_branch("615").is_some());
-        assert!(host_branch("620").is_some());
+        assert!(host_branch("620").is_none());
         assert!(host_branch("999").is_none());
     }
 
@@ -320,17 +264,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_ecc_flags_move_past_the_units_620_added() {
-        let mut guest: Vec<u8> = (0..1664).map(|at| (at % 251) as u8).collect();
-        let host = ECC_STATUS_620.to_host(&guest);
-        assert_eq!(host.len(), 1824);
-        assert_eq!(host[..1640], guest[..1640]);
-        assert!(host[1640..1800].iter().all(|&byte| byte == 0));
-        assert_eq!(host[1800..], guest[1640..]);
-        let answer = guest.clone();
-        guest.fill(0);
-        ECC_STATUS_620.to_guest(&host, &mut guest);
-        assert_eq!(guest, answer);
-    }
 }
