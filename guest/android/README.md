@@ -27,6 +27,19 @@ and their private halves go in a secret store and nowhere in a repository. `buil
 stops if one is missing. A machine made from an image signed with other keys can't take this one's apps over its
 data disk, so a new key set goes with a new image.
 
+These are the certificates of the published images, as `apksigner verify --print-certs` gives their SHA-256:
+
+| Key | Certificate SHA-256 |
+|---|---|
+| release key (OTA, default) | `6627e1658d83ccd87586ce03a7ba93576e5d4a73f9bca8e9e234bc9816ec0ad8` |
+| platform | `2ce56563fce96125c66315386826e2b5811763027a7d8ad82f03f9628952e56e` |
+| shared | `643bf0e15f8beebd77c53b6da1d0331a2b494bfde544cc3eb1f49f0333aaa132` |
+| media | `1b2f4e2a7011a56761391989afddf3a98cdde956d0cb232c853ec023edb73315` |
+| network stack | `65975fcd371d4fc22e105292276f970b01d406ff06d980ad569416bd0205efbc` |
+
+microG keeps its own signature. The APEX modules keep the certificates their own sources name, which are
+AOSP's and public; signing them too would take LineageOS's `lineage-priv-template`, a key for each.
+
 ## Building it
 
 The build needs about 300 GB of disk, 64 GB of RAM for its container, and an hour and a half on 16 cores the
