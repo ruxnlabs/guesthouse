@@ -5,7 +5,6 @@
 
 use super::CardWork;
 use super::queues::Queue;
-use crate::xe::batch::{self, Ending};
 use std::io;
 
 /// The most xe exec queues the guest holds at once.
