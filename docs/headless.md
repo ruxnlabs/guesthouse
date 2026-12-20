@@ -106,7 +106,7 @@ A machine counts as idle only when every one of those was read and every one was
 
 For an Ubuntu machine, a plain VM or a macOS machine, only the CPU time can be read, as nothing in them answers Guesthouse. That is not enough to call one idle, so it says it cannot tell, and says busy if the CPU time is.
 
-The reading sends `guest/windows/idle.ps1` through the agent. The only thing it does in Windows is to have Guesthouse's helper in the user's session run a script there for a moment, as only a program there can see that session's input. The script, in `C:\Program Files\Guesthouse`, is removed when it is done.
+Idle checks execute `guest/windows/idle.ps1` via the agent, running a temporary probe through the user-session helper inside `C:\Program Files\Guesthouse` to observe session input before removing the script.
 
 `windows` lists the app windows a running Windows machine has, one line each: the guest's handle for it, program, title, size and position of the window itself, and in brackets whether it has the focus, is minimized or hidden under an overflow cell, which popup it is of which window, and where its picture is on the guest's screen when that is not where the window is. `--json` prints the helper's last layout as it sent it, which also has each window's process id, class, the title bar's height and the width of its buttons, and whether it can be resized. It is the first step towards showing one program of a guest as a window of its own.
 

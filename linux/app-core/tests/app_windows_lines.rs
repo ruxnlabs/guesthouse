@@ -12,7 +12,7 @@ use guesthouse_app_core::app_windows::{
     Launch, Layout, LineProblem, MOST_APPS_LINE_BYTES, MOST_LINE_BYTES, Model, PROTOCOL_VERSION, Point, Rect,
     Request, SIDE_WORD, Size, State, Surface, WINDOWS_STEPS, answer_line, crop, describe, desktop_line,
     display_line, drag_strip, guest_point, hello_line, layout_line, logical_length, nearest_step,
-    on_drag_strip, parse_guest_line, popup_place, shown_ratio,
+    on_drag_strip, parse_guest_line, popup_place, shown_ratio, // window geometry helpers
 };
 use std::fs;
 use std::path::Path;

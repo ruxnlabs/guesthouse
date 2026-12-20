@@ -48,7 +48,7 @@ pub mod guest_memory;
 pub mod guest_shell;
 pub mod headless;
 pub mod held_memory;
-pub mod helper_key;
+pub mod helper_key; // mutual helper HMAC handshake
 pub mod host;
 pub mod host_drives;
 pub mod host_sensors;

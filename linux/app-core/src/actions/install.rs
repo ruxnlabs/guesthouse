@@ -72,9 +72,8 @@ const RIGHTS_SAID_MOST: usize = 400;
 
 /// Puts the guest's folder back to SYSTEM and administrators alone, at every start, before anything
 /// else is sent: setup does it in a guest made since, and this does it in one made before. A sign-in
-/// password Windows left in the registry moves to the LSA secret in the same go, and the tasks the
-/// guest runs at a sign-in come to run for whoever signs in. What the guest says goes to the log, and
-/// the start goes on whatever it says.
+/// migrates any registry auto-logon password to an LSA secret and updates sign-in task ACLs.
+/// Output is logged without aborting startup on errors.
 pub(super) fn keep_guest_folder(task: &Task) {
     let script = guest_script(task.context, LOGON_SECRET_SCRIPT)
         .and_then(|secret| Ok(format!("{secret}\n{}", guest_script(task.context, RIGHTS_SCRIPT)?)));

@@ -385,7 +385,7 @@ fn a_guest_with_nobody_logged_in_yet_is_waited_for_until_the_patience_is_up() {
     let (_, result) = open_counting(&rig, "x", false, &started);
     assert_eq!(
         result.unwrap_err().0,
-        "Nobody is logged in to Office PC, so there is no session for the app windows helper."
+        "Nobody is signed in to Office PC; app windows helper cannot start."
     );
     assert!(rig.agent.requests.lock().unwrap().len() >= 2, "it asked again while it waited");
     assert_eq!(*started.borrow(), 0);

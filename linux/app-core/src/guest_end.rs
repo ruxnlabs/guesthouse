@@ -93,9 +93,9 @@ impl GuestEnd {
         Ok(forwarded_port(answer["return"].as_str().unwrap_or_default(), self.guest_port))
     }
 
-    /// The slot's run folder, which has QEMU's sockets.
+    /// Directory containing QEMU's monitor and helper sockets for this slot.
     pub fn run_folder(&self) -> &Path {
-        self.monitor.parent().unwrap_or(Path::new("/"))
+        self.monitor.parent().unwrap_or_else(|| Path::new("/"))
     }
 
     /// The pid of the slot's QEMU, if it runs this machine, and the port on this PC it forwards to the

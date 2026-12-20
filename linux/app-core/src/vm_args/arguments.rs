@@ -39,7 +39,7 @@ pub(super) const XHCI: &str = "qemu-xhci,id=xhci,p2=7,p3=7";
 /// The `p2` and `p3` in `XHCI` and in macos.rs, which a test holds equal. The USB stream relay is told it.
 pub const XHCI_PORTS: u8 = 7;
 pub(super) const MONITOR_SOCKETS: [&str; 4] = ["qmp.sock", "watch.sock", "input.sock", DISPLAY_SOCKET];
-/// The disk's node, which the devices below name.
+/// Blockdev node name attached to the primary guest disk device.
 pub(super) const SYSTEM_NODE: &str = "hd0";
 /// The disk where it was before NVMe, the first port of the SATA controller, which still has the CDs.
 const SATA_DISK: &str = "ide-hd,bus=ahci.0,drive=hd0,bootindex=1";

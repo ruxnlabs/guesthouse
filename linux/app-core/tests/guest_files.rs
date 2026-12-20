@@ -53,10 +53,7 @@ fn viewer_file(name: &str) -> String {
     fs::read_to_string(guest_file("app/src/viewer").join(name)).unwrap()
 }
 
-/// The token is for SYSTEM and administrators alone, and nothing in a user's session reads it: each
-/// helper there is started by the session's helper and reads the key its start writes it, which the
-/// guest makes anew for each start, so no script has it written in. Callers and helpers show each
-/// other they have it, and never send it (helper-link.ps1).
+/// Verifies session helpers authenticate with per-start keys and never touch the agent token.
 #[test]
 fn no_helper_in_the_users_session_is_given_the_token() {
     let start = fs::read_to_string(guest_file("helper-start.ps1")).unwrap();
@@ -206,7 +203,7 @@ fn a_stopped_helper_leaves_nothing_and_one_that_cannot_listen_leaves() {
     assert!(link.contains("let Ok((client, from)) = listener.accept() else { std::process::exit(1) };"));
 }
 
-/// A finished install runs the agent from its service, or from the task setup falls back to.
+/// Verifies the install check recognizes the agent service or fallback scheduled task.
 #[test]
 fn the_install_check_looks_for_the_agents_service() {
     let check = fs::read_to_string(guest_file("check.ps1")).unwrap();
@@ -236,11 +233,7 @@ fn the_account_is_named_by_the_host_everywhere_the_scripts_need_it() {
     }
 }
 
-/// The tasks the guest runs at each sign-in run for whoever signs in, as the users' group: the
-/// install's account may be gone, or never be the one used. guest-rights.ps1 moves older guests' too.
-/// The console's work runs from the helper Windows starts in every session, not from tasks for one
-/// account or group, and writes nothing a user may change: what it says goes back to the helper, and
-/// the agent's service keeps it.
+/// Verifies console display work runs via the session helper without per-account logon tasks.
 #[test]
 fn the_consoles_work_is_the_session_helpers() {
     let take_over = guest_file("../drivers/windows-display/setup/install-take-over.ps1");
@@ -261,7 +254,7 @@ fn the_consoles_work_is_the_session_helpers() {
         fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
     assert!(!shown.contains("$Log") && !shown.contains("Out-File"), "the take-over writes no file");
     let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
-    assert!(report.contains("'console.log' = 'C:\\ProgramData\\Guesthouse\\cap\\console.log'"));
+    assert!(report.contains("'console.log'") && report.contains(r"$dataDir\cap\console.log"));
 }
 
 /// Windows names its groups in its own language, so a script that asks for one by its English
@@ -315,9 +308,7 @@ fn no_token_is_kept_in_the_folder() {
 /// A task in the user's session that starts PowerShell by itself gets a window from the default
 /// terminal, which is Windows Terminal on Windows 11, and Windows Terminal doesn't hide it for
 /// -WindowStyle Hidden: an empty PowerShell window stays open as long as the helper runs. Each one
-/// starts PowerShell in a console with no window instead. The agent and the hand-over to its service
-/// run as SYSTEM, with no desktop, and the task that starts a session's helper late runs the helper,
-/// a Windows program with no window.
+/// launches PowerShell hidden, while SYSTEM agent/handover and session helpers run windowless.
 #[test]
 fn no_task_in_the_user_s_session_opens_a_window() {
     for name in SENT_TO_THE_GUEST.iter().filter(|name| name.ends_with(".ps1")) {

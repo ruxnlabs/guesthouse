@@ -30,7 +30,6 @@ pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use arguments::XHCI_PORTS;
 pub use clipboard_port::{CLIPBOARD_CHARDEV, CLIPBOARD_PORT_NAME, CLIPBOARD_SOCKET};
 pub use disk_node::names_disk_file;
-pub use drives::names_system_drive;
 pub use macos::{MacosBoot, MacosCard, UDMABUF};
 pub use nic::{
     PASST_PID_FILE, only_through_probe_words, passt_probe_words, picked_port_forward, picked_udp_port_forward,
@@ -177,12 +176,9 @@ pub struct VmPlan {
     pub screen: String,
     /// Reims needs the rate before the guest starts.
     pub refresh_hz: u32,
-    /// The disk image. Empty for a machine that starts from `system_drive`.
+    /// Path to the VM disk image.
     pub disk: String,
-    /// The drive of this PC the guest starts from in place of a disk image, which the app opens and
-    /// hands to QEMU as it does `drives`.
-    /// The disk is on an NVMe controller, not the SATA one. A system drive is on the one its kind of
-    /// drive has on the PC, as the Windows on it knows only that: see [`crate::system_drive::Shape`].
+    /// Attaches the disk via NVMe instead of SATA.
     pub nvme: bool,
     /// The disk is on virtio, which a Windows machine moves to once Windows has the driver. Never a
     /// system drive's.
@@ -190,7 +186,7 @@ pub struct VmPlan {
     /// A small scratch disk on virtio for one boot, which Windows puts virtio-win's disk driver on
     /// before the machine's own disk moves there: see `actions::virtio_disk`.
     pub scratch_disk: Option<String>,
-    /// What the disk's device adds for a system drive's sectors, if they aren't the plain ones.
+    /// Extra sector parameters appended to the disk device option string.
     pub disk_sectors: String,
     pub vars: String,
     /// The folder of the machine's virtual TPM.

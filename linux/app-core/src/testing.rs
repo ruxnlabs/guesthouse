@@ -159,7 +159,7 @@ pub struct ActingQemu {
 }
 
 impl ActingQemu {
-    /// From now on its monitor says the guest has the agent's port open, or that it hasn't.
+    /// Updates whether QMP `query-chardev` reports the agent port as connected.
 
     /// From now on its monitor's list of character devices has this one too.
     pub fn add_chardev(&self, label: &str) {

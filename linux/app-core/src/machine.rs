@@ -714,7 +714,7 @@ impl Machine {
         for (at, drive) in self.drives.iter().enumerate() {
             found.extend(drive.partition_problems());
             if !drive.has_valid_id() {
-                found.push(NOT_A_DRIVE_NAME.to_owned());
+                found.push(String::from(NOT_A_DRIVE_NAME));
             } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
                 // Some of a drive and some more of it would be two disks with one GUID.
                 found.push(format!("{} is given twice.", drive.id));
