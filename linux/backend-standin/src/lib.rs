@@ -57,8 +57,6 @@ pub struct StandIn {
     spaces: HashMap<SpaceId, Space>,
     /// Set to make the next video memory allocation fail.
     pub fail_next_allocation: bool,
-    /// For each video memory allocation, in order, the space the core said would use it alone.
-    pub allocated_for: Vec<Option<SpaceId>>,
     /// Memory made in system memory for allocations the card had no room for, when it may be.
     pub spill_allowed: bool,
     pub spilled: Vec<MemoryId>,
@@ -222,7 +220,6 @@ impl StandIn {
             live_memory: HashSet::new(),
             spaces: HashMap::new(),
             fail_next_allocation: false,
-            allocated_for: Vec::new(),
             spill_allowed: false,
             spilled: Vec::new(),
             card_free: None,
@@ -430,18 +427,10 @@ impl Backend for StandIn {
         size: u64,
         _kind: MemoryKind,
     ) -> Result<(MemoryId, u64), BackendError> {
-        self.allocated_for.push(None);
-        self.video_memory(size)
-    }
-
-    fn allocate_video_memory_in(
-        &mut self,
-        size: u64,
-        _kind: MemoryKind,
-        space: SpaceId,
-    ) -> Result<(MemoryId, u64), BackendError> {
-        self.allocated_for.push(Some(space));
-        self.video_memory(size)
+        if std::mem::take(&mut self.fail_next_allocation) {
+            return Err(BackendError::new("the stand-in was told to fail"));
+        }
+        Ok((self.new_memory(), size))
     }
 
     fn allocate_spill_memory(
