@@ -647,7 +647,6 @@ impl<'a> Run<'a> {
         result.into()
     }
 
-
     /// Sets each register the guest's driver sets from its render batches, as it does, reading
     /// it just before and just after, and says what became of each write. It fails only when the
     /// batch doesn't run: what the registers do is for a person to read.

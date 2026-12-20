@@ -498,7 +498,6 @@ mod tests {
         assert!(copier.has_timed_out(Instant::now() + COPY_TIMEOUT + Duration::from_secs(1)));
     }
 
-
     #[test]
     fn batches_waiting_together_each_run_their_own_words() {
         let (mut device, mut copier) = copier();

@@ -484,10 +484,6 @@ mod tests {
         assert_eq!(read_iso(&esd).unwrap().kind, Kind::Windows, "an ESD counts too");
     }
 
-
-
-
-
     #[test]
     fn anything_else_is_a_plain_vm_whatever_its_name_says() {
         let scratch = Scratch::new();

@@ -7,7 +7,7 @@ use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::held_memory::used_by_others;
 use crate::host::{GIB, physical_cores, ram_limit_for};
-use crate::host_drives::{drive_problems, OtherMachines};
+use crate::host_drives::{OtherMachines, drive_problems};
 use crate::machine::{Kind, Machine, load_all};
 use crate::network_settings::{network_start_problems, other_machines};
 use crate::pin_cores::preferred_cpus;

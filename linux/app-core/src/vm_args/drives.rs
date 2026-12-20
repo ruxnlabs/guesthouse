@@ -65,7 +65,6 @@ impl VmPlan {
         words(&["-add-fd", &format!("fd={fd},set={fd}{note}"), "-blockdev", &host_device_node(name, &file)])
     }
 
-
     /// Each drive as [`VmPlan::drive_node`] makes it. Extra virtual disks follow on the remaining ports.
     /// Last in the line, so every device a guest was installed with keeps its place.
     pub(super) fn drive_arguments(&self) -> Vec<String> {

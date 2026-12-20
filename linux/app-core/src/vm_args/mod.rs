@@ -325,9 +325,7 @@ impl VmPlan {
             },
             disk: machine.disk.clone(),
             nvme: machine.nvme,
-            virtio_disk: machine.kind == Kind::Windows
-                && machine.virtio_disk
-,
+            virtio_disk: machine.kind == Kind::Windows && machine.virtio_disk,
             scratch_disk: crate::actions::virtio_scratch_disk(context, machine),
             disk_sectors: String::new(),
             vars: machine.vars.clone(),

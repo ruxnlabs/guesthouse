@@ -1001,7 +1001,6 @@ impl Backend for AmdBackend {
         Ok((id, size))
     }
 
-
     fn adopt_host_pages(&mut self, host_address: u64, size: u64) -> Result<MemoryId, BackendError> {
         let handle = memory::adopt_userptr(&self.device, host_address, size, false)
             .map_err(|error| BackendError::new(format!("GEM_USERPTR: {error}")))?;
@@ -1154,8 +1153,10 @@ impl Backend for AmdBackend {
         {
             self.closing_vms.push(gone.vm);
         }
-        if let Some(ib) = &mut self.copy_ib {
-            if ib.mapped_in == Some(space) { ib.mapped_in = None; }
+        if let Some(ib) = &mut self.copy_ib
+            && ib.mapped_in == Some(space)
+        {
+            ib.mapped_in = None;
         }
         self.prepared.retain(|_, run| run.space != space);
         self.prepared_video.retain(|_, run| run.space != space);

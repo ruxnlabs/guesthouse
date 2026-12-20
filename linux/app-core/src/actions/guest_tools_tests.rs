@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 fn prepare_files(scratch: &Scratch) {
     for name in FILES {
-        scratch.write(&format!("program/guest/{name}"), &format!("body:{name}"));
+        scratch.write(&format!("program/guest/{name}"), format!("body:{name}"));
     }
     scratch.write(&format!("program/guest/{INSTALL_SCRIPT}"), "Write-Output 'ok'");
 }
@@ -47,11 +47,7 @@ fn waits_for_new_pid_after_agent_update_and_leaves_newer_tools() {
     let vm = machine(&context);
     prepare_files(&scratch);
     crate::agent::make_token(&context, &vm).unwrap();
-    context.agent = Arc::new(ScriptedAgent::answering(&[
-        "agent updated (agent 100)",
-        "100",
-        "200",
-    ]));
+    context.agent = Arc::new(ScriptedAgent::answering(&["agent updated (agent 100)", "100", "200"]));
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "start", vm.clone());
     assert!(keep_guest_tools(&mut task));

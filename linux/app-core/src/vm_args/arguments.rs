@@ -150,10 +150,9 @@ impl VmPlan {
         }
         arguments.extend(self.serial_arguments("serial.log"));
         arguments.extend(words(&["-D", &self.in_run_folder("qemu.log")]));
-        arguments.extend(None::<Vec<String>>.unwrap_or_else(|| {
-            let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
-            words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)])
-        }));
+        let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
+        arguments
+            .extend(words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)]));
         let device = if self.virtio_disk {
             VIRTIO_DISK
         } else if self.nvme {

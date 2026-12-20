@@ -196,7 +196,8 @@ mod tests {
         let short_hex: String = short.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(short_hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
 
-        let long = compute_hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First");
+        let long =
+            compute_hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First");
         let long_hex: String = long.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(long_hex, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
     }

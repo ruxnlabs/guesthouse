@@ -63,7 +63,9 @@ impl SpaceVm {
         let number = next_run();
         // The guest doesn't say which buffers the work uses, so it may use any mapped here.
         let mut buffers = self.books.handles();
-        if let Some(ib) = self.video_ib.as_ref() { buffers.push(ib.handle()); }
+        if let Some(ib) = self.video_ib.as_ref() {
+            buffers.push(ib.handle());
+        }
         let submitted = self.contexts.submit(&self.file, HW_IP_VCN_ENC, Some(queue), |context| {
             submit::submit_all(&self.file, context, HW_IP_VCN_ENC, runs, &buffers, &retired).map(|_| ())
         });

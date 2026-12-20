@@ -398,8 +398,7 @@ impl SpaceVm {
             // As in `submit_and_wait`: any buffer mapped here may be used.
             let buffers = self.books.handles();
             let submitted = self.contexts.submit(&self.file, ip_type, None, |context| {
-                submit::submit_after(&self.file, context, ip_type, ibs, &buffers, &waits, &signal)
-                    .map(|_| ())
+                submit::submit_after(&self.file, context, ip_type, ibs, &buffers, &waits, &signal).map(|_| ())
             });
             match submitted {
                 Ok(()) => {
@@ -537,12 +536,13 @@ impl SpaceVm {
         // The guest doesn't say which buffers the work uses, so it may use any mapped here, and the
         // fence writers, which are this file's own.
         let mut buffers = self.books.handles();
-        if let Some(ib) = self.fence_ibs.as_ref() { buffers.push(ib.handle()); }
+        if let Some(ib) = self.fence_ibs.as_ref() {
+            buffers.push(ib.handle());
+        }
         let stamped = with_clock_notes(ibs, slot);
         let submitted = self.contexts.submit(&self.file, ip_type, Some(fence.queue), |context| {
             if compute.is_empty() {
-                submit::submit_all(&self.file, context, ip_type, &stamped, &buffers, &retired)
-                    .map(|_| ())
+                submit::submit_all(&self.file, context, ip_type, &stamped, &buffers, &retired).map(|_| ())
             } else {
                 submit::submit_with_compute(
                     &self.file, context, compute, ip_type, &stamped, &buffers, &retired,

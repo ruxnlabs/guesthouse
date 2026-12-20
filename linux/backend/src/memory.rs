@@ -21,11 +21,7 @@ pub fn window_base() -> u64 {
 
 /// Places the window at [`WINDOW_BASE`] when `bits > 40`, otherwise at the midpoint of the GPA space.
 pub fn window_base_for(bits: u32) -> u64 {
-    if bits > 40 {
-        WINDOW_BASE
-    } else {
-        1u64 << (bits.clamp(37, 40) - 1)
-    }
+    if bits > 40 { WINDOW_BASE } else { 1u64 << (bits.clamp(37, 40) - 1) }
 }
 
 fn cpu_phys_bits() -> u32 {
@@ -182,4 +178,3 @@ pub struct HostBuffer {
     /// can take the file's pages themselves.
     pub length: u64,
 }
-

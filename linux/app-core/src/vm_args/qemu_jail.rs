@@ -257,7 +257,7 @@ impl VmPlan {
             plan.grant(Grant::Device, device);
         }
         // A throwaway run's disk is the overlay QEMU is handed open, and its own disk is a backing file.
-        if self.throwaway.is_none()  {
+        if self.throwaway.is_none() {
             plan.grant(Grant::Write, &self.disk);
         }
         for disk in &self.extra_disks {

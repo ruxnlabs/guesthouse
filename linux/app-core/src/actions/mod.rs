@@ -54,8 +54,8 @@ pub use desktop::{apply_share, boots, rebooted, waits_for_sign_in};
 pub use diagnose::{API_FILE, GATHERED_FOLDER, PROBE_FILE, REPORT_FILE};
 use gpu_check::{Gpu, confirm_gpu};
 use guest_files::{
-     name_display, place_amd_runtime, place_driver_files, place_nvapi_wrapper,
-    place_profile_store, place_system_files, register_media_transforms, write_device_key,
+    name_display, place_amd_runtime, place_driver_files, place_nvapi_wrapper, place_profile_store,
+    place_system_files, register_media_transforms, write_device_key,
 };
 use identity::set_up_identity;
 pub(crate) use identity::will_stage;
@@ -330,8 +330,7 @@ fn boot(task: &mut Task) -> Result<()> {
     let shown = start_gpu_vm(task)?;
     let agent = crate::guest_end::GuestEnd::agent(task.context, &task.machine, None);
     crate::token_change::finish_token_change(task.context, &task.machine, &agent);
-    let ready = keep_guest_current(task)
-        .and_then(|()| get_ready(task, shown));
+    let ready = keep_guest_current(task).and_then(|()| get_ready(task, shown));
     if ready.is_err() {
         turn_off_after_failed_start(task);
     }
@@ -560,7 +559,6 @@ fn place_files_for_maker(task: &mut Task) -> Result<()> {
         None => Ok(()),
     }
 }
-
 
 /// Up to the point where it's known which identity the VM should show, before any work on a desktop
 /// that might be about to go.

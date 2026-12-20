@@ -460,9 +460,6 @@ impl Rm for LinuxRm {
         unsafe { ptr::write_volatile(self.doorbell.add(DOORBELL_REGISTER).cast::<u32>(), token) };
     }
 
-
-
-
     fn read_gpu_timer(&self) -> Option<u64> {
         if self.doorbell.is_null() {
             return None;

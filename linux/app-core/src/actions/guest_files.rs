@@ -230,8 +230,8 @@ pub(super) fn place_driver_files(task: &mut Task) -> Result<()> {
 
 /// Drops NVIDIA's NVAPI entries when the guest wrapper DLL is enabled and bundled.
 fn list_for_nvapi(task: &Task, list: String) -> String {
-    let use_wrapper = task.machine.nvapi_wrapper()
-        && task.context.paths.guest_files().join(NVAPI_WRAPPER).is_file();
+    let use_wrapper =
+        task.machine.nvapi_wrapper() && task.context.paths.guest_files().join(NVAPI_WRAPPER).is_file();
     if use_wrapper { without_nvapi(&list) } else { list }
 }
 

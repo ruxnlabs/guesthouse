@@ -73,7 +73,6 @@ mod trailer {
 const MARKER: [u8; 4] = *b"LCTS";
 const TRAILER_VERSION: u32 = 1;
 
-
 /// Flags.Gpu bits.
 pub mod gpu_flag {
     pub const CCS: u64 = 1 << 1;
@@ -448,5 +447,4 @@ pub(crate) mod tests {
             assert!(Resource::parse(&data).unwrap().compressed(), "{flag:#x}");
         }
     }
-
 }

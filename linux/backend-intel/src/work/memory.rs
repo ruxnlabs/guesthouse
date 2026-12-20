@@ -98,7 +98,6 @@ impl CardWork {
         Ok(block.map.as_mut().expect("just made"))
     }
 
-
     /// Copies what the card may have written from one block to another, by the CPU, which reads
     /// the card's memory uncached: see [`super::moves`].
     pub(super) fn move_by_cpu(

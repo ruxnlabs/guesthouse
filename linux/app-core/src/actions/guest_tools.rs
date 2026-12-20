@@ -66,7 +66,8 @@ pub fn newer_tools_note(has: &str) -> String {
 }
 
 fn log_line(task: &Task, msg: &str) {
-    let compact: String = msg.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_LOG_CHARS).collect();
+    let compact: String =
+        msg.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_LOG_CHARS).collect();
     let _ = write_log(task.context, &format!("{}: guest tools: {compact}", task.machine.id));
 }
 

@@ -64,7 +64,8 @@ fn running_the_steps_again_ends_the_earlier_runs_own_process_tree_first() {
     assert!(wrote < run.find("Say 'begin'").unwrap(), "written before any step starts");
     let start = guest_script("recipe-start.ps1");
     let read = start.find("Get-Content -LiteralPath (Join-Path $earlierWork 'run.pid')").unwrap();
-    let only_the_runner = start.find("CommandLine -like \"*-File `\"$runnerFile`\"*\"").expect("runner filter");
+    let only_the_runner =
+        start.find("CommandLine -like \"*-File `\"$runnerFile`\"*\"").expect("runner filter");
     let ended = start.find("taskkill.exe /PID $earlier /T /F").unwrap();
     let cleared = start.find("Remove-Item \"$folder\\*\"").unwrap();
     assert!(read < only_the_runner && only_the_runner < ended && ended < cleared, "{start}");

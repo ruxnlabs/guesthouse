@@ -179,7 +179,6 @@ const FIVE_LEVEL_ADDRESS_BITS: u64 = 57;
 /// GTTYPE_GT1, which Intel's kernel driver gives every card it knows.
 const KNOWN_CARD_GT_TYPE: u32 = 0;
 
-
 /// Feature bits the driver's table sets that this record keeps clear on every card.
 const KEPT_CLEAR: [Feature; 9] = [
     // The guest's tiled resources: xe never turns on the hardware's translation table for them,

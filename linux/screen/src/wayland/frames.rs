@@ -116,11 +116,7 @@ impl WaylandScreen {
         // Pull newest GPU / forwarded / QEMU frame, unless the last one isn't on screen yet.
         let t0 = Instant::now();
         let paced = self.holding_for_frame_callback(t0);
-        let slot = if paced {
-            None
-        } else {
-            self.session.newest_own_slot()
-        };
+        let slot = if paced { None } else { self.session.newest_own_slot() };
 
         if let Some(slot) = slot {
             let d = slot.descriptor;

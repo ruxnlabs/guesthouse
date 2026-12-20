@@ -492,5 +492,4 @@ fn taking_or_deleting_another_snapshot_after_going_back_leaves_the_disk_the_one_
     assert_eq!(names(&context, &machine).iter().filter(|(_, automatic)| *automatic).count(), 1);
 }
 
-
 mod each_start;

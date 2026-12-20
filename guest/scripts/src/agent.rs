@@ -180,7 +180,9 @@ fn without_restart_on_change_agent_stays_running() {
 fn helper_scripts_clear_quit_file_and_bound_start_waits() {
     let stop = std::fs::read_to_string(guest_script("helper-stop.ps1")).unwrap();
     let stopped = stop.find("Stop-ViewerHelper $helperName 2000").expect("helper stop call");
-    let cleared = stop.rfind("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'").expect("quit cleanup");
+    let cleared = stop
+        .rfind("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'")
+        .expect("quit cleanup");
     assert!(cleared > stopped, "quit marker must be removed after stopping helper");
 
     let start = std::fs::read_to_string(guest_script("helper-start.ps1")).unwrap();

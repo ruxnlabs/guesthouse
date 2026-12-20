@@ -131,9 +131,8 @@ impl<R: Rm> NvidiaBackend<R> {
         };
         let generation = self.generation;
         let sizes = self.host_branch;
-        let channel =
-            Channel::new(&mut self.device, generation, sizes, address_space, place, Engine::Copy)
-                .map(CopyChannel::new)?;
+        let channel = Channel::new(&mut self.device, generation, sizes, address_space, place, Engine::Copy)
+            .map(CopyChannel::new)?;
         Ok(channel)
     }
 
@@ -147,14 +146,8 @@ impl<R: Rm> NvidiaBackend<R> {
             let size = AREA_SIZE as u64 + COPY_AREA_EXTRA;
             let area = host.take_gpu_addresses(size, CHANNEL_ADDRESS_ALIGN)?;
             let channel = self.make_copy_channel(area, space, host).map_err(memory_error)?;
-            self.copier = Some(Copier {
-                channel,
-                space,
-                area,
-                running: false,
-                retried: false,
-                kinds_said: Vec::new(),
-            });
+            self.copier =
+                Some(Copier { channel, space, area, running: false, retried: false, kinds_said: Vec::new() });
         }
         Ok(self.copier.as_mut().expect("made just above"))
     }
@@ -716,6 +709,4 @@ pub(crate) mod tests {
         );
         assert_eq!(backend.take_fault(), None);
     }
-
-
 }

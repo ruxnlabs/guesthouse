@@ -99,7 +99,6 @@ mod tests {
         assert!(matches!(decision, StartDecision::Refuse(_)));
     }
 
-
     #[test]
     fn a_guest_branch_with_no_profile_is_refused() {
         let decision = decide_start(&survey_versions("615.78.08", &setup("32.0.16.2042")));

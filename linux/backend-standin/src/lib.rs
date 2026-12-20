@@ -306,7 +306,6 @@ impl StandIn {
         rows.left + rows.width <= pitch && end <= i128::from(mapped)
     }
 
-
     /// What a space has in the zero state, as (start, end).
     pub fn zero_pieces(&self, space: SpaceId) -> Vec<(u64, u64)> {
         self.spaces.get(&space).map_or_else(Vec::new, |space| space.zero.pieces().collect())

@@ -733,7 +733,6 @@ impl Machine {
         found
     }
 
-
     pub fn network_problems(&self) -> Vec<String> {
         let mut found = network::forward_list_problems(&self.forwards);
         if let Some(problem) = network::bridge_name_problem(&self.bridge) {

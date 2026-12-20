@@ -591,9 +591,7 @@ pub fn check_pc(context: &Context) -> Vec<Check> {
 fn check_driver_branch(context: &Context) -> Option<Check> {
     const TITLE: &str = "Host driver branch";
     let version = sysfs_text(&context.driver_version_file);
-    let refusal = Some(version)
-        .filter(|text| !text.is_empty())
-        .and_then(|text| branch_refusal(&text))?;
+    let refusal = Some(version).filter(|text| !text.is_empty()).and_then(|text| branch_refusal(&text))?;
     Some(Check::new(TITLE, CheckState::Failed, refusal, BRANCH_FIX).about(Part::Nvidia))
 }
 
@@ -845,7 +843,10 @@ mod tests {
                 && found.fix.contains(TESTED_DRIVERS[0])
         );
         let warning = driver_warning(&context).unwrap();
-        assert!(warning.contains("600.1") && warning.contains("615.78.08 or a later 615 driver"), "{warning}");
+        assert!(
+            warning.contains("600.1") && warning.contains("615.78.08 or a later 615 driver"),
+            "{warning}"
+        );
     }
 
     #[test]

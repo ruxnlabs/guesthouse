@@ -68,7 +68,11 @@ pub fn why_partition_not_offered(
     current: &Machine,
     others: &OtherMachines,
 ) -> Option<String> {
-    if current.drives.iter().any(|d| d.id == host.id && (d.partitions.is_empty() || d.partitions.iter().any(|p| p == &part.uuid))) {
+    if current
+        .drives
+        .iter()
+        .any(|d| d.id == host.id && (d.partitions.is_empty() || d.partitions.iter().any(|p| p == &part.uuid)))
+    {
         return Some("This machine has it already.".to_owned());
     }
     if let Some(busy) = &part.in_use {
@@ -76,7 +80,9 @@ pub fn why_partition_not_offered(
     }
     for other in &others.running {
         for attached in &other.drives {
-            if attached.id == host.id && (attached.partitions.is_empty() || attached.partitions.iter().any(|p| p == &part.uuid)) {
+            if attached.id == host.id
+                && (attached.partitions.is_empty() || attached.partitions.iter().any(|p| p == &part.uuid))
+            {
                 return Some(format!("In use by {}, which is running.", other.name));
             }
         }
@@ -116,7 +122,10 @@ pub fn drive_problems(context: &Context, machine: &Machine, others: &OtherMachin
                 if let Some(p) = host.partitions.iter().find(|p| &p.uuid == uuid)
                     && let Some(reason) = p.in_use.as_deref()
                 {
-                    problems.push(format!("The partition {uuid} of the drive {} is {reason}. Unmount it first.", drive.id));
+                    problems.push(format!(
+                        "The partition {uuid} of the drive {} is {reason}. Unmount it first.",
+                        drive.id
+                    ));
                 }
             }
         } else if let Some(reason) = host.in_use.as_deref() {

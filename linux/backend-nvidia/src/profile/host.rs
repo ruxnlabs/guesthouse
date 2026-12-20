@@ -215,5 +215,4 @@ mod tests {
             assert_eq!(shape(branch), shape(&HOST_615), "{}", branch.name);
         }
     }
-
 }

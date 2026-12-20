@@ -134,12 +134,8 @@ impl IntelBackend {
         }
         let shared = card.system_memory() / SHARED_MEMORY_PART;
         // No queue exists yet, so the render cache is keyed as xe keys it until work starts.
-        let (record, telling) = record::build_telling(&record_facts(
-            &card,
-            generation,
-            shared,
-            Keying::BindingIndex,
-        ));
+        let (record, telling) =
+            record::build_telling(&record_facts(&card, generation, shared, Keying::BindingIndex));
         // A card with memory of its own offers that; one without offers its share of the system's.
         let own = card.card_memory();
         let video_memory = if own > 0 { own } else { shared };
@@ -231,13 +227,11 @@ impl IntelBackend {
         self.work.as_ref().map_or(Keying::BindingIndex, CardWork::render_keying)
     }
 
-
     /// Builds the record again for the render keying and compression support work now has, so the
     /// two can't disagree.
     fn follow_render_keying(&mut self) {
         let shared = self.card.system_memory() / SHARED_MEMORY_PART;
-        let facts =
-            record_facts(&self.card, self.generation, shared, self.render_keying());
+        let facts = record_facts(&self.card, self.generation, shared, self.render_keying());
         (self.record, self.telling) = record::build_telling(&facts);
     }
 

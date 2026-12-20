@@ -430,9 +430,7 @@ mod tests {
     #[test]
     fn every_buffer_is_bound_with_an_entry_xe_takes_for_its_caching() {
         for placements in [battlemage(), lunar_lake()] {
-            for usage in
-                [BufferUse::Card, BufferUse::Scanout, BufferUse::HostFilled]
-            {
+            for usage in [BufferUse::Card, BufferUse::Scanout, BufferUse::HostFilled] {
                 let made = placements.buffer(0x1000, usage);
                 let index = pat::for_buffer(made.cpu_caching, usage);
                 let write_back = made.cpu_caching == abi::CPU_CACHING_WRITE_BACK;

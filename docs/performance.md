@@ -57,7 +57,7 @@ A program that asks Media Foundation for a hardware encoder finds NVIDIA's too. 
 
 ### Windows on AMD
 
-These numbers are from the integrated RDNA2 Radeon in the same Ryzen, with AMD's driver 32.0.21045.20006 in Windows. The same pixel tests pass there: the Direct3D 11 triangle matches WARP exactly, and Vulkan and OpenGL windows come out with 0 wrong pixels. Hardware video is on by default, decode and encode on the card's own video engine, and [card support](card-support.md#hardware-decodingencoding-amd) says what has run. On a tester's RX 9070 XT, Superposition at 720p Low went from 21,920 to 36,903 with the speed work in 0.5.2, and 4K Optimized reaches 72% of the same card on the host.
+These numbers are from the integrated RDNA2 Radeon in the same Ryzen, with AMD's driver 32.0.21045.20006 in Windows. The same pixel tests pass there: the Direct3D 11 triangle matches WARP exactly, and Vulkan and OpenGL windows come out with 0 wrong pixels. Hardware video is on by default, decode and encode on the card's own video engine, and [card support](card-support.md#hardware-video-decode--encode) says what has run. On a tester's RX 9070 XT, Superposition at 720p Low went from 21,920 to 36,903 with the speed work in 0.5.2, and 4K Optimized reaches 72% of the same card on the host.
 
 ### Linux guests
 

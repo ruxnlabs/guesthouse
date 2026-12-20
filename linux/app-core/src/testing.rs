@@ -159,8 +159,6 @@ pub struct ActingQemu {
 }
 
 impl ActingQemu {
-    /// Updates whether QMP `query-chardev` reports the agent port as connected.
-
     /// From now on its monitor's list of character devices has this one too.
     pub fn add_chardev(&self, label: &str) {
         self.chardevs.lock().unwrap().push(label.to_owned());
@@ -201,9 +199,8 @@ fn serve_monitor(stream: UnixStream, table: &str, chardevs: &Mutex<Vec<String>>)
         {
             serde_json::json!({"return": table})
         } else if request["execute"] == "query-chardev" {
-            let mut devices = vec![
-                serde_json::json!({"label": "monitor0", "filename": "unix:", "frontend-open": true}),
-            ];
+            let mut devices =
+                vec![serde_json::json!({"label": "monitor0", "filename": "unix:", "frontend-open": true})];
             for label in chardevs.lock().unwrap().iter() {
                 devices
                     .push(serde_json::json!({"label": label, "filename": "unix:", "frontend-open": false}));

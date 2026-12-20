@@ -713,4 +713,3 @@ fn a_card_the_hosts_desktop_has_filled_leaves_the_guest_listening() {
     assert_eq!(backend.video_memory_cap(), None);
     assert_eq!(xe.live(), 0);
 }
-

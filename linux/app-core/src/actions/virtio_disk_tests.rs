@@ -155,7 +155,6 @@ fn a_windows_that_did_not_put_the_driver_on_the_scratch_disk_stays_on_nvme() {
     assert!(!refused_file(&rig.context, &saved).exists(), "and the next start tries again");
 }
 
-
 #[test]
 fn the_scratch_disk_is_read_only_on_virtio_and_the_moved_disk_boots_from_virtio() {
     let rig = rig(NEEDS, STAGED_NOW, READY_NOW);

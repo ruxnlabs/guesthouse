@@ -520,7 +520,9 @@ impl Channel {
         self.engine
     }
 
-    pub fn handle(&self) -> Handle { self.channel }
+    pub fn handle(&self) -> Handle {
+        self.channel
+    }
 
     pub fn area(&self) -> &Area {
         &self.area

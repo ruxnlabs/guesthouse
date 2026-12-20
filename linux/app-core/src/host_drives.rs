@@ -22,7 +22,6 @@ pub mod partitions;
 
 pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered, why_partition_not_offered};
 
-
 /// Where QEMU finds the first drive open. The memory is at 12 and 13, the network at 10 and 11 and the
 /// unix sockets a jail's launcher opens from 20, so a drive's numbers are clear of all three.
 pub const FIRST_DRIVE_FD: RawFd = 40;
@@ -396,7 +395,9 @@ pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Resu
         return Err(Failure::new("Android has no driver for the controller a drive goes on."));
     }
     let (others, _) = crate::machine::load_all(context);
-    if let Some(other) = others.iter().find(|other| other.id != machine.id && other.drives.iter().any(|d| d.id == drive.id)) {
+    if let Some(other) =
+        others.iter().find(|other| other.id != machine.id && other.drives.iter().any(|d| d.id == drive.id))
+    {
         return Err(Failure::new(format!("{} is already attached to {}.", drive.title(), other.name)));
     }
     let before = machine.drives.clone();
@@ -727,7 +728,8 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         scratch.write("mountinfo", "22 1 8:1 / /boot rw - ext4 /dev/sda1 rw\n");
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
+        let found =
+            drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
         assert!(says(&found, "is in use, as sda1 is mounted at /boot. Unmount it first"), "{found:?}");
     }
     #[test]
@@ -735,7 +737,11 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         let other = Machine { name: "Games".into(), ..machine_with(&["ata-Samsung_SSD_860_S3Z"]) };
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::from_running(&[other]));
+        let found = drive_problems(
+            &context,
+            &machine_with(&["ata-Samsung_SSD_860_S3Z"]),
+            &OtherMachines::from_running(&[other]),
+        );
         assert!(says(&found, "in use by Games, which is running"), "{found:?}");
     }
 
@@ -754,7 +760,8 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         fs::set_permissions(scratch.path("dev/sda"), fs::Permissions::from_mode(0o000)).unwrap();
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
+        let found =
+            drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
         // Root opens anything, so only a user that isn't root can see this.
         let is_root = rustix::process::getuid().is_root();
         assert_eq!(
@@ -822,7 +829,8 @@ mod tests {
             let error = OpenDrives::open(&context, &[Drive::new(id)]).unwrap_err();
             assert_eq!(error.0, found[0]);
         }
-        let disk = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
+        let disk =
+            drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
         assert!(!says(&disk, "partition"), "{disk:?}");
     }
 
@@ -831,7 +839,11 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         let games = Machine { name: "Games".into(), ..machine_with(&["ata-Samsung_SSD_860_S3Z"]) };
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::from_running(&[games]));
+        let found = drive_problems(
+            &context,
+            &machine_with(&["ata-Samsung_SSD_860_S3Z"]),
+            &OtherMachines::from_running(&[games]),
+        );
         assert!(says(&found, "in use by Games, which is running"), "{found:?}");
     }
     #[test]
@@ -886,9 +898,13 @@ mod tests {
         let free = HostDrive { in_use: None, ..disk.clone() };
         assert_eq!(why_not_offered(&free, &nobody, &OtherMachines::default()), None);
         let games = Machine { name: "Games".into(), ..machine_with(&[&disk.id]) };
-        let reason = why_not_offered(&free, &nobody, &OtherMachines::from_running(std::slice::from_ref(&games)));
+        let reason =
+            why_not_offered(&free, &nobody, &OtherMachines::from_running(std::slice::from_ref(&games)));
         assert_eq!(reason.as_deref(), Some("In use by Games, which is running."));
-        assert_eq!(why_not_offered(&free, &games, &OtherMachines::default()).as_deref(), Some("This machine has it already."));
+        assert_eq!(
+            why_not_offered(&free, &games, &OtherMachines::default()).as_deref(),
+            Some("This machine has it already.")
+        );
     }
     #[test]
     fn drives_are_added_and_removed_in_the_saved_file() {
