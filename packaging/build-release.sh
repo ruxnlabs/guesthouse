@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds what a release publishes: the payload that install.sh downloads, and the source of everything
-# in it, QEMU included, which the GPL asks for. It needs no root, and publishes nothing.
+# in it, including bundled open-source components such as QEMU. Needs no root and publishes nothing.
 #
 # Usage: packaging/build-release.sh [--out FOLDER] [--display-driver FOLDER] [--usb-streams] [STAGE...]
 #
@@ -898,8 +898,7 @@ stage_appimage() {
     say "the AppImage is $OUT/$name"
 }
 
-# Everything the GPL asks for in one file: this repo with the patch and these scripts, QEMU's whole tree
-# with its subprojects, and the Rust crates, so that nothing depends on anywhere else staying as it is.
+# Complete source bundle: this repository, QEMU with subprojects, virglrenderer, and vendored Rust crates.
 stage_source() {
     [ -f "$OUT/stage/$DRIVER_FOLDER/GuesthouseDisplay.dll" ] ||
         die "a release can't go out without the display driver. Name the build with --display-driver."

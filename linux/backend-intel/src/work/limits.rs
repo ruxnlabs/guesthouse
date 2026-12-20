@@ -6,7 +6,6 @@
 use super::CardWork;
 use super::queues::Queue;
 use crate::xe::batch::{self, Ending};
-use guesthouse_backend::{HostServices, SpaceId};
 use std::io;
 
 /// The most xe exec queues the guest holds at once.

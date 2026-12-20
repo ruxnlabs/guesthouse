@@ -660,8 +660,7 @@ pub(crate) mod tests {
 
     pub(crate) const AREA: u64 = 0x800_0000;
 
-    /// Places for the copy channel and whatever it needs, handed out one after another as the host
-    /// does, as a copy asks for no more of the host.
+    /// Minimal bump allocator serving copy-channel GPU address ranges in tests.
     pub(crate) struct AreaOnly(pub(crate) u64);
 
     impl HostServices for AreaOnly {

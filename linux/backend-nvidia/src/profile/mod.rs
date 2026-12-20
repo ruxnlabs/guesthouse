@@ -13,7 +13,7 @@ pub use generation::{
 };
 pub use guest::{AllocationLayout, ChannelObject, GUEST_617, GuestBranch, RecordLayout, guest_branch};
 pub use host::{
-    BRANCHES, GuestControl, HOST_615, HostBranch, HostLayout, at_or_after, host_branch,
+    BRANCHES, GuestControl, HOST_615, HostBranch, at_or_after, host_branch,
     host_branch_of_version, host_version_tested, tested_hosts,
 };
 

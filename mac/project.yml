@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Guesthouse for macOS: GPUI desktop app (`app/`, crate `guesthouse-app-mac`, copied from
 # `build/Guesthouse`), Rust screen viewer (`screen/`, crate `guesthouse-screen-mac`), and the Swift
 # agent (`guesthouse-agent`) on the Rust core (`build/GuesthouseCore.xcframework`, made by

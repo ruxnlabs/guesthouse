@@ -339,13 +339,6 @@ impl SpaceVm {
         self.faults.found()
     }
 
-    /// The buffers a submission may touch, made into a list once and named by its handle after that.
-    /// The guest doesn't say which it uses, so every buffer mapped here is in it.
-
-    /// The buffers a submission here may name: every one mapped here, and this space's own for fence
-    /// writers and video commands once they are made. Every way of sending names this same set, so
-    /// they share one list and a guest that mixes them doesn't remake it at each switch.
-
     /// Runs command buffers already mapped here on the engine family `ip_type`, in order, and waits
     /// for the last to retire, as long as `patience` allows. Nothing is run once work here has
     /// faulted. amdgpu can record a fault a moment after its run retires, so there is a look before

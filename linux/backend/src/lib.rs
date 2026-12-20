@@ -446,8 +446,7 @@ pub trait Backend: Sized {
     /// Looks at a copy that [`StagingStart::Running`] said was under way. `None` means not yet.
     fn poll_staging_copy(&mut self, host: &mut dyn HostServices, now: Instant) -> Option<Status>;
 
-    /// Waits until a copy that [`StagingStart::Running`] said was under way ends. The default spins
-    /// on [`Backend::poll_staging_copy`]; a backend whose copies can raise an interrupt sleeps on it.
+    /// Blocks until an in-flight staging copy finishes; defaults to polling [`Backend::poll_staging_copy`].
     fn wait_staging_copy(&mut self, host: &mut dyn HostServices) -> Status {
         loop {
             if let Some(status) = self.poll_staging_copy(host, Instant::now()) {

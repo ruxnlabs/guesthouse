@@ -1,49 +1,19 @@
 //! What changes with the host driver's branch: the sizes of its structures.
 
-/// A control a guest may run on the host's card, and the size of its parameters.
+/// RM control command allowed from a guest, paired with its parameter struct size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestControl {
     pub command: u32,
-    /// The size the guest's driver sends.
     pub params_size: usize,
-    /// This branch's own layout, where it grew past the guest's.
-    pub host: Option<&'static HostLayout>,
 }
 
 const fn control(command: u32, params_size: usize) -> GuestControl {
-    GuestControl { command, params_size, host: None }
+    GuestControl { command, params_size }
 }
 
 impl GuestControl {
-    /// The size this branch's driver takes.
     pub fn host_size(&self) -> usize {
-        self.host.map_or(self.params_size, |layout| layout.size)
-    }
-}
-
-/// A control's parameters on a branch where they grew: the size, and where each run of the guest's
-/// bytes sits in it, as (guest offset, host offset, length). What no run covers stays zero.
-#[derive(Debug, PartialEq, Eq)]
-pub struct HostLayout {
-    pub size: usize,
-    pub moves: &'static [(usize, usize, usize)],
-}
-
-impl HostLayout {
-    /// The guest's parameters in this branch's layout.
-    pub fn to_host(&self, guest: &[u8]) -> Vec<u8> {
-        let mut host = vec![0; self.size];
-        for &(from, to, length) in self.moves {
-            host[to..to + length].copy_from_slice(&guest[from..from + length]);
-        }
-        host
-    }
-
-    /// The driver's answer, put back where the guest's driver reads it.
-    pub fn to_guest(&self, host: &[u8], guest: &mut [u8]) {
-        for &(from, to, length) in self.moves {
-            guest[from..from + length].copy_from_slice(&host[to..to + length]);
-        }
+        self.params_size
     }
 }
 
@@ -243,20 +213,6 @@ mod tests {
         };
         for branch in BRANCHES {
             assert_eq!(shape(branch), shape(&HOST_615), "{}", branch.name);
-        }
-    }
-
-    #[test]
-    fn a_grown_layout_carries_every_guest_byte_and_fits() {
-        for branch in BRANCHES {
-            for control in branch.guest_controls {
-                let Some(layout) = control.host else { continue };
-                let carried: usize = layout.moves.iter().map(|run| run.2).sum();
-                assert_eq!(carried, control.params_size, "{:#x}", control.command);
-                for &(from, to, length) in layout.moves {
-                    assert!(from + length <= control.params_size && to + length <= layout.size);
-                }
-            }
         }
     }
 

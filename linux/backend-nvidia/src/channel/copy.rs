@@ -361,8 +361,7 @@ impl CopyChannel {
         words[SEQUENCE_WORD - 1] = done as u32;
     }
 
-    /// Waits until the copy ends: a spin for what is nearly done, then a sleep on the interrupt,
-    /// with the poll's timeout as the backstop. Only for what can't go on without it.
+    /// Polls until the copy completes or times out.
     pub fn wait(&self) -> bool {
         while !self.is_finished() {
             if self.has_timed_out(Instant::now()) {
@@ -373,9 +372,6 @@ impl CopyChannel {
         true
     }
 }
-
-/// One step of a wait for a copy that began at `started`: a spin while it may be nearly done, then
-/// a sleep of up to a millisecond on the interrupt descriptor, if there is one.
 
 #[cfg(test)]
 mod tests {
