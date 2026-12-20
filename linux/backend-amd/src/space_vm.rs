@@ -97,12 +97,6 @@ impl Books {
         self.taken_in.values().map(|&(handle, _)| handle).collect()
     }
 
-    /// Every mapping of `buffer` here, with its place in the buffer and its length.
-    pub fn placed_of(&self, buffer: GemHandle) -> Vec<(u64, u64, u64)> {
-        let of_buffer = self.mappings.iter().filter(|(_, placed)| placed.buffer == buffer);
-        of_buffer.map(|(&address, placed)| (address, placed.offset, placed.length)).collect()
-    }
-
     /// Every mapping of `buffer` here.
     pub fn addresses_of(&self, buffer: GemHandle) -> Vec<u64> {
         let of_buffer = self.mappings.iter().filter(|(_, placed)| placed.buffer == buffer);

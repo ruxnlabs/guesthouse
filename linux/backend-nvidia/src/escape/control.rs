@@ -288,9 +288,6 @@ mod tests {
         })
     }
 
-    const ECC_STATUS: u32 = 0x2080_012F;
-
-
     /// What the RM was handed for a control, with every parameter byte set to 0xFF first.
     fn sent_with_every_byte_set(command: u32) -> Vec<u8> {
         let mut device = device();

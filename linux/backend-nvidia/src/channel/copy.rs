@@ -69,12 +69,6 @@ const LAUNCH_BLOCK_TO_BLOCK_LINES: u32 = 0x20E;
 const LAUNCH_PITCH_ONE_LINE: u32 = 0x18E;
 /// Flushed, with nothing to transfer, ending in a one-word semaphore.
 pub(crate) const LAUNCH_SEMAPHORE_ONLY: u32 = 0xC;
-/// The same, as a four-word semaphore with a timestamp and a non-blocking interrupt: the release
-/// that wakes a surface's waiters. Only this kind raises the interrupt.
-pub(crate) const LAUNCH_SIGNAL_INTR: u32 = 0x14 | 0x40;
-/// How long to go on spinning before the wait sleeps on the interrupt, matching the daemon's own
-/// fence window.
-const SPIN_LIMIT: Duration = Duration::from_micros(200);
 const BLOCK_HEIGHT_SHIFT: u32 = 4;
 const ORIGIN_Y_SHIFT: u32 = 16;
 /// Blocks are one GOB wide and deep, and GOBs have eight rows.

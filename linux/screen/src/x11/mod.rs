@@ -370,12 +370,9 @@ impl X11Screen {
                 }
             }
             XEvent::Expose(_) => self.overlay_dirty = true,
-            // X hands a client FocusOut/FocusIn for its own XGrabKeyboard/XUngrabKeyboard,
-            // tagged NotifyGrab or NotifyUngrab. Taking those for real focus changes makes the
-            // grab chase itself: ungrab -> FocusOut -> grab -> FocusOut -> ... at the speed of
-            // the event loop, which floods whatever owns the focus (an ibus client leaks its
-            // panel traffic per focus change and can take the session's input to GBs).
-            XEvent::FocusIn(fi) if fi.mode == NotifyMode::NORMAL => {
+            // Ignore synthetic grab/ungrab focus transitions so XGrabKeyboard does not self-trigger
+            // a focus feedback loop with IMEs like ibus.
+            XEvent::FocusIn(ev) if ev.mode == NotifyMode::NORMAL => {
                 self.session.focused = true;
                 self.input.set_keyboard_grab(
                     &self.conn,
@@ -384,7 +381,7 @@ impl X11Screen {
                 );
                 self.clip.request_host_clipboard(&self.conn, self.window, &self.atoms);
             }
-            XEvent::FocusOut(fo) if fo.mode == NotifyMode::NORMAL => {
+            XEvent::FocusOut(ev) if ev.mode == NotifyMode::NORMAL => {
                 self.session.focused = false;
                 self.session.release_all_input();
                 let (next, step) = self.session.capture.dropped();

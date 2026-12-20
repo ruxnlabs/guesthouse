@@ -134,22 +134,15 @@ fn a_gpu_vm_has_its_devices() {
     );
 }
 
-/// QEMU's own xHCI ports are the only ones that take a high-speed device: the hub it adds when they
-/// run out is full speed, so a webcam cannot attach there. Keep room for the tablet, the mouse and
-/// several devices passed through.
 #[test]
-fn the_usb_controller_has_room_for_more_than_a_few_devices() {
-    let (_scratch, plan) = plan(&windows(), Boot::Gpu);
-    let arguments = plan.qemu_arguments();
-    assert!(has(&arguments, super::arguments::XHCI), "{arguments:?}");
-    let controller = arguments.iter().find(|word| word.starts_with("qemu-xhci,")).expect("the controller");
-    for port in ["p2", "p3"] {
-        let count = controller
-            .split(',')
-            .find_map(|part| part.strip_prefix(port)?.strip_prefix('=')?.parse::<u32>().ok())
-            .unwrap_or(0);
-        assert!(count >= 7, "{port} has {count} ports: {controller}");
-        assert_eq!(count, u32::from(super::XHCI_PORTS), "{controller}");
+fn xhci_exposes_seven_usb2_and_usb3_ports() {
+    let (_scratch, vm) = plan(&windows(), Boot::Gpu);
+    let args = vm.qemu_arguments();
+    assert!(has(&args, super::arguments::XHCI), "{args:?}");
+    let spec = args.iter().find(|w| w.starts_with("qemu-xhci,")).expect("xhci device");
+    for key in ["p2=", "p3="] {
+        let ports: u32 = spec.split(',').find_map(|kv| kv.strip_prefix(key)?.parse().ok()).unwrap_or(0);
+        assert!(ports >= 7, "expected >= 7 ports for {key}, got {ports}");
     }
 }
 

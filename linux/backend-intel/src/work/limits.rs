@@ -18,10 +18,6 @@ pub const QUEUE_BYTES: u64 = 512 << 10;
 /// What an address space's page tables and scratch page are counted as, against the cap.
 pub const VM_BYTES: u64 = 1 << 20;
 
-/// The most of a batch's end that is read again to find how it ends, where its last few
-/// kilobytes don't say. The CPU reads the card's memory slowly.
-pub(super) const MOST_RESCAN_BYTES: u64 = 32 * 1024;
-
 impl Queue {
     /// How many xe queues it holds.
     pub fn xe_queues(&self) -> usize {
@@ -30,22 +26,6 @@ impl Queue {
 }
 
 impl CardWork {
-    /// How the first `length` bytes at `address` end, from the last `most` of them at most, which
-    /// are read through the CPU's view. `None` if they can't be read.
-    pub(super) fn scan_end(
-        &mut self,
-        host: &mut dyn HostServices,
-        space: SpaceId,
-        address: u64,
-        length: u64,
-        most: u64,
-    ) -> Option<Ending> {
-        let scanned = length.min(most) & !3;
-        let from = address + (length - scanned);
-        let bytes = self.read_gpu(host, space, from, scanned).ok()?;
-        Some(batch::ending_at(&bytes, from))
-    }
-
     /// The xe queues the guest's queues hold now.
     pub(super) fn xe_queues(&self) -> usize {
         self.queues.values().map(|queue| queue.xe_queues()).sum()

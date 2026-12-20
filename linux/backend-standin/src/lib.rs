@@ -306,14 +306,6 @@ impl StandIn {
         rows.left + rows.width <= pitch && end <= i128::from(mapped)
     }
 
-    /// What's mapped at an address, for a test to compare a copy with.
-    /// Video memory of `size` bytes, unless a test said to fail the next one.
-    fn video_memory(&mut self, size: u64) -> Result<(MemoryId, u64), BackendError> {
-        if std::mem::take(&mut self.fail_next_allocation) {
-            return Err(BackendError::new("the stand-in was told to fail"));
-        }
-        Ok((self.new_memory(), size))
-    }
 
     /// What a space has in the zero state, as (start, end).
     pub fn zero_pieces(&self, space: SpaceId) -> Vec<(u64, u64)> {

@@ -205,11 +205,9 @@ impl ScreenSession {
             let path = sensors_file(&context, &machine);
             Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL)
         });
-        let window_size = if machine.sizes_to_window() {
+        let window_size = machine.sizes_to_window().then(|| {
             WindowSize::new(context.clone(), machine.clone(), slot)
-        } else {
-            None
-        };
+        }).flatten();
         let clipboard = start_clipboard(&context, &machine, slot, &run_folder, clipboard_tx.clone());
         let files = if machine.kind == Kind::Windows {
             Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx))

@@ -31,10 +31,8 @@ const MIB: u64 = 1 << 20;
 const BYTES_PER_PIXEL: u64 = 4;
 /// The relative mouse beside the tablet, which capturing the mouse moves.
 pub(super) const RELATIVE_MOUSE: &str = "usb-mouse,bus=xhci.0";
-/// QEMU's USB controller, with room for the tablet, the relative mouse and several devices passed
-/// through. Only its own ports take a high-speed device: the hub QEMU adds when they run out is full
-/// speed, so a webcam or another high-speed device cannot attach there. QEMU's default four leave
-/// one free after the tablet and mice, which is exactly when it adds that hub.
+/// xHCI controller with 7 USB2 and 7 USB3 root ports so high-speed passthrough devices
+/// attach directly without overflowing onto a full-speed hub.
 pub(super) const XHCI: &str = "qemu-xhci,id=xhci,p2=7,p3=7";
 /// The `p2` and `p3` in `XHCI` and in macos.rs, which a test holds equal. The USB stream relay is told it.
 pub const XHCI_PORTS: u8 = 7;

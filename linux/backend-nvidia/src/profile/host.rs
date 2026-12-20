@@ -14,10 +14,6 @@ const fn control(command: u32, params_size: usize) -> GuestControl {
     GuestControl { command, params_size, host: None }
 }
 
-const fn grown(command: u32, params_size: usize, host: &'static HostLayout) -> GuestControl {
-    GuestControl { command, params_size, host: Some(host) }
-}
-
 impl GuestControl {
     /// The size this branch's driver takes.
     pub fn host_size(&self) -> usize {
