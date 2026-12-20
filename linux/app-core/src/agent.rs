@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 const CONNECT_SECONDS: u64 = 5;
 /// Far more than any script of ours prints.
-pub(crate) const MOST_ANSWER: usize = 4 << 20;
+const MOST_ANSWER: usize = 4 << 20;
 const ANSWER_CHUNK: usize = 64 << 10;
 const TOKEN_BYTES: usize = 16;
 /// The most text the clipboard passes either way.

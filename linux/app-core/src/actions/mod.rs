@@ -18,7 +18,6 @@ mod guest_files;
 mod guest_tools;
 pub(crate) mod guest_upload;
 mod hardware_desktop;
-mod hibernation;
 mod identity;
 mod identity_restart;
 mod identity_switch;
@@ -38,7 +37,6 @@ mod recipe;
 mod remote_access;
 pub mod running_tools;
 mod scan_exclusions;
-mod serial_driver;
 mod sign_in;
 mod ubuntu;
 mod virtio_disk;
@@ -56,7 +54,7 @@ pub use desktop::{apply_share, boots, rebooted, waits_for_sign_in};
 pub use diagnose::{API_FILE, GATHERED_FOLDER, PROBE_FILE, REPORT_FILE};
 use gpu_check::{Gpu, confirm_gpu};
 use guest_files::{
-    compare_driver_files, name_display, place_amd_runtime, place_driver_files, place_nvapi_wrapper,
+     name_display, place_amd_runtime, place_driver_files, place_nvapi_wrapper,
     place_profile_store, place_system_files, register_media_transforms, write_device_key,
 };
 use identity::set_up_identity;
@@ -332,8 +330,7 @@ fn boot(task: &mut Task) -> Result<()> {
     let shown = start_gpu_vm(task)?;
     let agent = crate::guest_end::GuestEnd::agent(task.context, &task.machine, None);
     crate::token_change::finish_token_change(task.context, &task.machine, &agent);
-    let ready = hibernation::refuse_if_on(task)
-        .and_then(|()| keep_guest_current(task))
+    let ready = keep_guest_current(task)
         .and_then(|()| get_ready(task, shown));
     if ready.is_err() {
         turn_off_after_failed_start(task);
@@ -358,7 +355,6 @@ fn boot(task: &mut Task) -> Result<()> {
 /// service takes the port at once.
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
-    serial_driver::keep_serial_driver(task);
     // A guest left with its tools is noted on the task, which the start says.
     let _ = guest_tools::keep_guest_tools(task);
     // Before anything here uses the GPU, as it may restart Windows.
@@ -542,9 +538,6 @@ fn apply_plugins(task: &mut Task) {
 /// What the guest is given for its card, by the card's maker. Each maker's files and settings are for
 /// its own driver only.
 fn place_files_for_maker(task: &mut Task) -> Result<()> {
-    if task.machine.system_drive.is_some() {
-        return place_files_on_drive(task);
-    }
     match task.machine.windows_maker() {
         Some(GpuMaker::Nvidia) => {
             place_driver_files(task)?;
@@ -584,7 +577,7 @@ fn place_files_on_drive(task: &mut Task) -> Result<()> {
             }
             name_display(task)?;
             // Last, as its note is added to what the others said.
-            compare_driver_files(task)
+            guest_files::compare_driver_files(task)
         }
         Some(GpuMaker::Amd) => bring_amd_driver_up_to_date(task),
         Some(GpuMaker::Intel) => write_device_key(task),
@@ -776,7 +769,6 @@ fn resume(task: &mut Task) -> Result<()> {
 }
 
 pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
-    task.machine.needs_disk_image("have its disk grown")?;
     if task.machine.android() {
         return Err(Failure::new(
             "Android sizes its data when it formats it, so an Android machine's disk can't grow.",
@@ -938,6 +930,5 @@ mod automatic_ram_tests;
 #[cfg(test)]
 mod nvapi_wrapper_tests;
 #[cfg(test)]
-mod system_drive_tests;
 #[cfg(test)]
 pub(crate) mod tests;

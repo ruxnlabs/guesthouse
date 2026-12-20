@@ -152,7 +152,7 @@ impl VmPlan {
         }
         arguments.extend(self.serial_arguments("serial.log"));
         arguments.extend(words(&["-D", &self.in_run_folder("qemu.log")]));
-        arguments.extend(self.system_drive_arguments().unwrap_or_else(|| {
+        arguments.extend(None::<Vec<String>>.unwrap_or_else(|| {
             let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
             words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)])
         }));
@@ -337,7 +337,6 @@ impl VmPlan {
                 "tpm-crb,tpmdev=tpm0",
             ]));
         }
-        arguments.extend(self.agent_port_arguments());
         arguments.extend(self.clipboard_port_arguments());
         arguments.extend(self.second_nic());
         arguments.extend(self.qemu_sandbox_arguments());

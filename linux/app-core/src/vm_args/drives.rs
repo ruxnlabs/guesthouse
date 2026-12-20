@@ -1,7 +1,6 @@
-//! The host's drives a guest has: the one it may start from in place of a disk image, and those beside
-//! its disk, on the controller's free ports.
+//! The host's drives a guest has beside its disk, on the controller's free ports.
 
-use super::arguments::{SYSTEM_NODE, words};
+use super::arguments::words;
 use super::disk_node::{Cache, DiskOptions, disk_node};
 use super::{Boot, VmPlan};
 use crate::host_drives::FIRST_DRIVE_FD;
@@ -60,13 +59,13 @@ pub fn names_system_drive(word: &[u8], machine_id: &str, id: &str) -> bool {
     let exported = system_partitions_note(machine_id, id);
     let id = qemu_value(id);
     let by_path = format!("/{id},");
-    let has_path = word
+    let _has_path = word
         .windows(by_path.len())
         .enumerate()
         .any(|(at, part)| part == by_path.as_bytes() && word.get(at + by_path.len()) != Some(&b','));
     word.ends_with(marked.as_bytes())
         || word.ends_with(exported.as_bytes())
-        || (word.starts_with(node_start(SYSTEM_NODE).as_bytes()) && has_path)
+        
 }
 
 fn supports_extra_drives(machine: &Machine, boot: &Boot) -> bool {
@@ -90,33 +89,28 @@ impl VmPlan {
     /// The drives the app opens for QEMU, in the order of their numbers from [`FIRST_DRIVE_FD`]: the
     /// one it starts from, then those beside its disk.
     pub fn opened_drives(&self) -> Vec<Drive> {
-        self.system_drive.iter().chain(&self.drives).cloned().collect()
+        self.drives.iter().cloned().collect()
     }
 
     /// The node named `name` for `drive`, which is at `at` in [`VmPlan::opened_drives`], as QEMU's
     /// words. A whole drive is a file the app handed over, which QEMU finds in a set of its own by
     /// number, or for a QEMU the app didn't start, a path. Some of its partitions are a socket.
     /// `system` marks it as the machine's system drive.
-    fn drive_node(&self, name: &str, drive: &Drive, at: usize, system: bool) -> Vec<String> {
+    fn drive_node(&self, name: &str, drive: &Drive, at: usize, _system: bool) -> Vec<String> {
         let fd = FIRST_DRIVE_FD + at as i32;
         if !drive.partitions.is_empty() {
-            let note = if system { system_partitions_note(&self.name, &drive.id) } else { String::new() };
+            let note = String::new();
             return words(&["-blockdev", &partitions_node(name, fd, &note)]);
         }
         if let Some(folder) = &self.drives_by_path {
             let file = qemu_value(&folder.join(&drive.id).to_string_lossy());
             return words(&["-blockdev", &host_device_node(name, &file)]);
         }
-        let note = if system { system_drive_note(&self.name, &drive.id) } else { String::new() };
+        let note = String::new();
         let file = format!("/dev/fdset/{fd}");
         words(&["-add-fd", &format!("fd={fd},set={fd}{note}"), "-blockdev", &host_device_node(name, &file)])
     }
 
-    /// The system disk's node for a machine that starts from a drive, as QEMU's words.
-    pub(super) fn system_drive_arguments(&self) -> Option<Vec<String>> {
-        let drive = self.system_drive.as_ref()?;
-        Some(self.drive_node(SYSTEM_NODE, drive, 0, true))
-    }
 
     /// Each drive as [`VmPlan::drive_node`] makes it. Extra virtual disks follow on the remaining ports.
     /// Last in the line, so every device a guest was installed with keeps its place.
@@ -126,11 +120,10 @@ impl VmPlan {
             Boot::Macos(_) => (MACOS_CONTROLLER, MACOS_FIRST_FREE_PORT),
             _ => (CONTROLLER, FIRST_FREE_PORT),
         };
-        let before = usize::from(self.system_drive.is_some());
         for (at, drive) in self.drives.iter().enumerate() {
             let number = at + 1;
             let device = format!("ide-hd,bus={controller}.{},drive=drive{number}", first_port + at);
-            arguments.extend(self.drive_node(&format!("drive{number}"), drive, before + at, false));
+            arguments.extend(self.drive_node(&format!("drive{number}"), drive, at, false));
             arguments.extend(words(&["-device", &device]));
         }
         let options = DiskOptions { cache: Some(Cache::Writeback), discard: true };

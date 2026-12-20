@@ -3,7 +3,6 @@
 //! The machine's settings and the state of the PC go in, and [`VmPlan::qemu_command`] gives the words
 //! to run. The order of devices is what the guest has already seen, so it must not change.
 
-mod agent_port;
 mod amd;
 mod android;
 mod arguments;
@@ -26,7 +25,6 @@ mod throwaway;
 mod tpm_jail;
 mod ubuntu;
 
-pub use agent_port::{AGENT_CHARDEV, AGENT_PORT_NAME, AGENT_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use arguments::XHCI_PORTS;
@@ -183,7 +181,6 @@ pub struct VmPlan {
     pub disk: String,
     /// The drive of this PC the guest starts from in place of a disk image, which the app opens and
     /// hands to QEMU as it does `drives`.
-    pub system_drive: Option<Drive>,
     /// The disk is on an NVMe controller, not the SATA one. A system drive is on the one its kind of
     /// drive has on the PC, as the Windows on it knows only that: see [`crate::system_drive::Shape`].
     pub nvme: bool,
@@ -307,7 +304,6 @@ impl VmPlan {
             None => None,
         };
         let mac = card_address(context, machine, &boot);
-        let shape = machine.system_drive.as_ref().map(|drive| crate::system_drive::Shape::of(context, drive));
         let plugin_ports = plugin_ports::plugin_ports_for(context, machine, &boot);
         Self {
             boot,
@@ -331,14 +327,13 @@ impl VmPlan {
             } else {
                 machine.basic_screen().to_owned()
             },
-            disk: if machine.system_drive.is_some() { String::new() } else { machine.disk.clone() },
-            system_drive: machine.system_drive.clone(),
-            nvme: shape.map_or(machine.nvme, |shape| shape.nvme),
+            disk: machine.disk.clone(),
+            nvme: machine.nvme,
             virtio_disk: machine.kind == Kind::Windows
                 && machine.virtio_disk
-                && machine.system_drive.is_none(),
+,
             scratch_disk: crate::actions::virtio_scratch_disk(context, machine),
-            disk_sectors: shape.map(|shape| shape.sector_words()).unwrap_or_default(),
+            disk_sectors: String::new(),
             vars: machine.vars.clone(),
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
@@ -457,6 +452,5 @@ mod extra_disk_tests;
 #[cfg(test)]
 mod passt_run_tests;
 #[cfg(test)]
-mod system_drive_tests;
 #[cfg(test)]
 mod tests;
