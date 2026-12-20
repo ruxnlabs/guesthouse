@@ -11,8 +11,9 @@ What Guesthouse adds to LineageOS:
 - **Its setup app** (`vendor-guesthouse/setup`), which runs at each boot. It reads the machine's choices,
   turns Play services on or off, and makes a long press of power shut down, which is how the app stops it.
 - **microG** (Apache-2.0), as Play services. It's in every image and off unless the machine has Play services.
-  LineageOS fakes Google's signature for microG's real key on debuggable builds, which is why the build is
-  userdebug. Root over adb is possible in the guest as a result.
+  LineageOS fakes Google's signature for microG's real key only in a build made debuggable, which is why the
+  build is userdebug. LineageOS still runs it as a non-debuggable system (`ro.debuggable=0`), so there's no
+  root over adb.
 - **Digitalis** (Apache-2.0), an open ARM64 backend for AOSP's Berberis, so ARM64-only apps run.
 - **GRUB reading the machine's choices.** The app passes them as words in the SMBIOS SKU, `-smbios
   type=1,sku=guesthouse microg`. GRUB puts them on the kernel's line as `androidboot.guesthouse.*`, and
