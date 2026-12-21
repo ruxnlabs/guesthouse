@@ -3,9 +3,9 @@
 //! reads them.
 
 use crate::context::Context;
+use crate::daemon::DAEMON_PROGRAM;
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_sample::{CardReader, Sample};
-use crate::daemon::DAEMON_PROGRAM;
 use crate::machine::{Kind, Machine};
 use crate::settings::read_setup;
 use crate::setup::cards::normal_address;
@@ -97,7 +97,10 @@ pub fn sensors_file(context: &Context, machine: &Machine) -> PathBuf {
     } else {
         None
     };
-    let card = given.filter(|pci| !pci.trim().is_empty()).map(normal_address).or_else(|| setup_card_address(context));
+    let card = given
+        .filter(|pci| !pci.trim().is_empty())
+        .map(normal_address)
+        .or_else(|| setup_card_address(context));
     snapshot_path_for(card.as_deref())
 }
 
@@ -123,13 +126,16 @@ impl SensorsPublisher {
             }
             Maker::Intel => vec![snapshot],
         };
-        publisher::make_ready(&files).ok()?;
-        let program = context.paths.binary(DAEMON_PROGRAM);
+        Self::start_with_files(&context.paths.binary(DAEMON_PROGRAM), maker, card.as_deref(), &files)
+    }
+
+    fn start_with_files(program: &Path, maker: Maker, card: Option<&str>, files: &[PathBuf]) -> Option<Self> {
+        publisher::make_ready(files).ok()?;
         let mut command = Command::new(program);
         command
             .arg(publisher::WORD)
             .arg(maker.word())
-            .args(card.as_deref())
+            .args(card)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -407,10 +413,7 @@ drm-engine-capacity-vcs:\t2
 
         scratch.write("pci/0000:04:00.0/vendor", "0x8086\n");
         let linux_intel = Machine { kind: Kind::Linux, amd_gpu: "0000:04:00.0".into(), ..win_nv.clone() };
-        assert_eq!(
-            sensors_target(&context, &linux_intel),
-            Some((Maker::Intel, Some("0000:04:00.0".into())))
-        );
+        assert_eq!(sensors_target(&context, &linux_intel), Some((Maker::Intel, Some("0000:04:00.0".into()))));
         assert_eq!(sensors_file(&context, &linux_intel), snapshot_path_for(Some("0000:04:00.0")));
 
         let plain = Machine { kind: Kind::Plain, ..win_nv };
@@ -420,29 +423,24 @@ drm-engine-capacity-vcs:\t2
     #[test]
     fn sensors_publisher_prepares_files_passes_args_and_reaps_on_drop() {
         use crate::testing::{Scratch, scratch_context};
-        use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let pci = format!("0000:fe:{:02x}.0", std::process::id() % 32);
-        let setup = serde_json::json!({"card": {"pci": pci}});
-        crate::settings::write_setup(&context, setup.as_object().cloned().unwrap()).unwrap();
         let args_log = scratch.path("publisher-args.txt");
-        let fake = scratch.write(
+        let fake = scratch.program(
             &format!("program/{DAEMON_PROGRAM}"),
-            format!("#!/bin/sh\nprintf '%s\n' \"$@\" > '{}'\ncat >/dev/null\n", args_log.display()),
+            &format!("#!/bin/sh\nprintf '%s\n' \"$@\" > '{}'\ncat >/dev/null\n", args_log.display()),
         );
-        let mut perms = fs::metadata(&fake).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake, perms).unwrap();
 
         let win = Machine::new("w", "W", "/d", "/v");
         assert!(SensorsPublisher::start(&context, &win).is_none(), "Windows daemon owns its publisher");
 
-        let linux = Machine { kind: Kind::Linux, ..win };
-        let snapshot = snapshot_path_for(Some(&pci));
-        let _ = fs::remove_file(&snapshot);
-        let publisher = SensorsPublisher::start(&context, &linux).expect("publisher started");
-        assert!(snapshot.exists(), "snapshot file ready before start returns");
+        let snapshot = scratch.path("sensors/snapshot");
+        let processes = scratch.path("sensors/processes");
+        let files = [snapshot.clone(), processes.clone()];
+        let publisher = SensorsPublisher::start_with_files(&fake, Maker::Nvidia, Some(&pci), &files)
+            .expect("publisher started");
+        assert!(snapshot.exists() && processes.exists(), "sensor files ready before start returns");
         let pid = publisher.child.id();
         drop(publisher);
         // Wait up to a moment for the args file to be flushed before checking.
@@ -457,7 +455,5 @@ drm-engine-capacity-vcs:\t2
         assert!(wrote, "fake publisher ran (pid {pid})");
         let recorded = fs::read_to_string(&args_log).unwrap();
         assert_eq!(recorded.lines().collect::<Vec<_>>(), [publisher::WORD, "nvidia", pci.as_str()]);
-        let _ = fs::remove_file(&snapshot);
-        let _ = fs::remove_file(guesthouse_sensors::card_processes::table_path_for(Some(&pci)));
     }
 }
