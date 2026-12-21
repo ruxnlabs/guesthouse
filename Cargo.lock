@@ -2344,6 +2344,7 @@ dependencies = [
  "guesthouse-start-checks-core",
  "guesthouse-state-core",
  "guesthouse-update-check",
+ "guesthouse-vm-control-core",
  "guesthouse-window-cells-core",
  "jiff 1.1.0",
  "libc",
