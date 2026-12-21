@@ -2628,6 +2628,7 @@ dependencies = [
 name = "guesthouse-hcs"
 version = "0.22.0"
 dependencies = [
+ "guesthouse-vm-control-core",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
