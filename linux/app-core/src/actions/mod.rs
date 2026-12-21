@@ -931,6 +931,8 @@ fn keep_ended_run(context: &Context, action: &str) {
 #[cfg(test)]
 mod automatic_ram_tests;
 #[cfg(test)]
+mod control_pins;
+#[cfg(test)]
 mod nvapi_wrapper_tests;
 #[cfg(test)]
 #[cfg(test)]
