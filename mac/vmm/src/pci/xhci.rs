@@ -72,7 +72,7 @@ impl PortState {
         let portsc = if speed == SPEED_SUPER {
             PORTSC_PP | PORTSC_CCS | PORTSC_PED | PORTSC_CSC | PORTSC_PLS_U0 | (speed << PORTSC_SPEED_SHIFT)
         } else {
-            PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_RXDETECT | (speed << PORTSC_SPEED_SHIFT)
+            PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_POLLING | (speed << PORTSC_SPEED_SHIFT)
         };
         Self { portsc, portpmsc: 0, portli: 0, connected_speed: Some(speed) }
     }
@@ -87,7 +87,7 @@ impl PortState {
                     | PORTSC_PLS_U0
                     | (speed << PORTSC_SPEED_SHIFT)
             } else {
-                PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_RXDETECT | (speed << PORTSC_SPEED_SHIFT)
+                PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_POLLING | (speed << PORTSC_SPEED_SHIFT)
             };
         } else {
             self.portsc = PORTSC_PP | PORTSC_PLS_RXDETECT;
@@ -847,18 +847,22 @@ impl PciDevice for XhciPci {
                         }
                         if ((w & PORTSC_PR) != 0 || (w & PORTSC_WPR) != 0) && p.connected_speed.is_some() {
                             let speed = p.connected_speed.unwrap_or(SPEED_HIGH);
+                            let keep_w1c = p.portsc & PORTSC_W1C_MASK;
                             let change =
                                 if (w & PORTSC_WPR) != 0 { PORTSC_WRC | PORTSC_PRC } else { PORTSC_PRC };
                             p.portsc = PORTSC_PP
                                 | PORTSC_CCS
                                 | PORTSC_PED
                                 | PORTSC_PLS_U0
+                                | keep_w1c
                                 | change
                                 | (speed << PORTSC_SPEED_SHIFT);
                             if let Some(dev) = st.device_mut((idx + 1) as u8) {
                                 dev.reset();
                             }
-                            psc_port = Some((idx + 1) as u8);
+                            if (st.usbsts & USBSTS_HCH) == 0 {
+                                psc_port = Some((idx + 1) as u8);
+                            }
                         }
                     } else if off == PORT_OFF_PORTPMSC {
                         st.ports[idx].portpmsc = val as u32;

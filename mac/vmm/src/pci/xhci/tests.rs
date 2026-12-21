@@ -645,3 +645,150 @@ fn passthrough_usb_attaches_proxies_control_and_bulk_and_detaches() {
     srv.shutdown();
     assert_eq!(*backend.0.lock().unwrap(), vec![42]);
 }
+
+#[test]
+fn cdrom_and_answer_disc_report_distinct_usb_serials_and_check_bot_requests() {
+    let mem = Arc::new(GuestMemory::new(0x100000).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let mut cd = tempfile::NamedTempFile::new().unwrap();
+    cd.write_all(&vec![0u8; 2048]).unwrap();
+    cd.flush().unwrap();
+    let mut ad = tempfile::NamedTempFile::new().unwrap();
+    ad.write_all(&vec![0u8; 2048]).unwrap();
+    ad.flush().unwrap();
+
+    let cfg = XhciConfig {
+        bdf: PciBdf::new(0, 6, 0),
+        intx_intid: 35,
+        cdrom: Some(cd.path().to_path_buf()),
+        answer_disc: Some(ad.path().to_path_buf()),
+    };
+    let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq).unwrap();
+
+    let mut erst_ent = [0u8; 16];
+    erst_ent[0..8].copy_from_slice(&EVT_RING.to_le_bytes());
+    erst_ent[8..12].copy_from_slice(&64u32.to_le_bytes());
+    mem.write_bytes(ERST, &erst_ent).unwrap();
+    xhci.bar_write(0, OP_DCBAAP_LO, 8, DCBAA);
+    xhci.bar_write(0, OP_CRCR_LO, 8, CMD_RING | CRCR_RCS);
+    xhci.bar_write(0, RT_IR0_BASE + IR_ERSTSZ, 4, 1);
+    xhci.bar_write(0, RT_IR0_BASE + IR_ERSTBA_LO, 8, ERST);
+    xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IE));
+    xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS | USBCMD_INTE));
+
+    let mut h = Harness { xhci, mem, irq: Arc::new(FakeIrqSink::new()), cmd_off: 0, evt_off: 0 };
+    // Connected USB 2.0 ports start in Polling state with CSC=1, PED=0.
+    let p1 = h.xhci.bar_read(0, PORT_REGS_BASE, 4) as u32;
+    assert_eq!(p1 & PORTSC_PLS_MASK, PORTSC_PLS_POLLING);
+    assert_ne!(p1 & PORTSC_CSC, 0);
+    assert_eq!(p1 & PORTSC_PED, 0);
+
+    let decode_utf16_str = |desc: &[u8]| -> String {
+        assert_eq!(desc[1], 0x03);
+        let units: Vec<u16> =
+            desc[2..desc[0] as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16(&units).unwrap()
+    };
+
+    // Port 5 (--cdrom) and Port 6 (--answer-disc) must have distinct USB serial strings.
+    let slot_cd = h.setup_slot(PORT_CDROM as u8);
+    let ser_cd_desc = h.send_ep0_in(slot_cd, [0x80, 0x06, 0x03, 0x03, 0x09, 0x04, 64, 0x00], 64);
+    assert_eq!(decode_utf16_str(&ser_cd_desc), "GH-USBCD-1");
+
+    // Reset port 6 directly via Harness helpers with slot 2.
+    h.drain_evts();
+    let p6_off = PORT_REGS_BASE + u64::from(PORT_ANSWER_DISC as u32 - 1) * PORT_REGS_STRIDE;
+    h.xhci.bar_write(0, p6_off, 4, u64::from(PORTSC_PP | PORTSC_WPR));
+    let p6 = h.xhci.bar_read(0, p6_off, 4) as u32;
+    // WPR preserves un-cleared CSC and asserts both WRC and PRC.
+    assert_ne!(p6 & PORTSC_CSC, 0);
+    assert_ne!(p6 & PORTSC_WRC, 0);
+    assert_ne!(p6 & PORTSC_PRC, 0);
+    h.drain_evts();
+
+    h.push_cmd(Trb { control: TRB_ENABLE_SLOT << 10, ..Default::default() });
+    let ev = h.next_evt().expect("enable slot 2 evt");
+    let slot_ad = ev.slot_id();
+    assert_eq!(slot_ad, 2);
+
+    let dev_ctx_2 = DEV_CTX_1 + 0x800;
+    let ep0_ring_2 = EP0_RING + 0x800;
+    h.mem.write_bytes(DCBAA + u64::from(slot_ad) * 8, &dev_ctx_2.to_le_bytes()).unwrap();
+    h.mem.write_bytes(IN_CTX_1, &[0u8; 0x400]).unwrap();
+    h.mem.write_bytes(IN_CTX_1 + 0x04, &0x03u32.to_le_bytes()).unwrap();
+    h.mem.write_bytes(IN_CTX_1 + 0x24, &(u32::from(PORT_ANSWER_DISC as u8) << 16).to_le_bytes()).unwrap();
+    h.mem.write_bytes(IN_CTX_1 + 0x44, &(512u32 << 16).to_le_bytes()).unwrap();
+    h.mem.write_bytes(IN_CTX_1 + 0x48, &(ep0_ring_2 | 1).to_le_bytes()).unwrap();
+    // Address Device with BSR=1 keeps USB Device Address == 0 and Slot State == Default.
+    h.push_cmd(Trb {
+        param: IN_CTX_1,
+        control: (TRB_ADDRESS_DEVICE << 10) | (1 << 9) | (u32::from(slot_ad) << 24),
+        ..Default::default()
+    });
+    let ev_bsr = h.next_evt().expect("bsr address device evt");
+    assert_eq!((ev_bsr.status >> 24) & 0xff, CC_SUCCESS);
+    let mut dw3_buf = [0u8; 4];
+    h.mem.read_bytes(dev_ctx_2 + 0x0c, &mut dw3_buf).unwrap();
+    let dw3_bsr = u32::from_le_bytes(dw3_buf);
+    assert_eq!(dw3_bsr >> 27, SLOT_STATE_DEFAULT);
+    assert_eq!(dw3_bsr & 0xff, 0);
+
+    // Address Device with BSR=0 sets Slot State == Addressed and USB Device Address == slot_id.
+    h.push_cmd(Trb {
+        param: IN_CTX_1,
+        control: (TRB_ADDRESS_DEVICE << 10) | (u32::from(slot_ad) << 24),
+        ..Default::default()
+    });
+    let ev_addr = h.next_evt().expect("address device evt");
+    assert_eq!((ev_addr.status >> 24) & 0xff, CC_SUCCESS);
+    h.mem.read_bytes(dev_ctx_2 + 0x0c, &mut dw3_buf).unwrap();
+    let dw3_addr = u32::from_le_bytes(dw3_buf);
+    assert_eq!(dw3_addr >> 27, SLOT_STATE_ADDRESSED);
+    assert_eq!(dw3_addr & 0xff, u32::from(slot_ad));
+
+    // Read iSerialNumber (index 3) from Port 6 (--answer-disc).
+    let setup = [0x80u8, 0x06, 0x03, 0x03, 0x09, 0x04, 64, 0x00];
+    h.mem.write_bytes(DATA_BUF, &[0u8; 64]).unwrap();
+    Trb { param: u64::from_le_bytes(setup), status: 8, control: (TRB_SETUP_STAGE << 10) | (1 << 6) | 1 }
+        .write(&h.mem, ep0_ring_2);
+    Trb { param: DATA_BUF, status: 64, control: (TRB_DATA_STAGE << 10) | (1 << 16) | 1 }
+        .write(&h.mem, ep0_ring_2 + 16);
+    Trb { control: (TRB_STATUS_STAGE << 10) | (1 << 5) | 1, ..Default::default() }
+        .write(&h.mem, ep0_ring_2 + 32);
+    h.xhci.bar_write(0, DBOFF + u64::from(slot_ad) * 4, 4, 1);
+    let ser_ev = h.next_evt().expect("answer disc serial evt");
+    assert_eq!((ser_ev.status >> 24) & 0xff, CC_SUCCESS);
+    let mut ser_ad_desc = [0u8; 64];
+    h.mem.read_bytes(DATA_BUF, &mut ser_ad_desc).unwrap();
+    assert_eq!(decode_utf16_str(&ser_ad_desc), "GH-USBCD-2");
+
+    // Reset Device updates Output Device Context Slot State to Default and clears address.
+    h.push_cmd(Trb { control: (TRB_RESET_DEVICE << 10) | (u32::from(slot_ad) << 24), ..Default::default() });
+    let rst_ev = h.next_evt().expect("reset device evt");
+    assert_eq!((rst_ev.status >> 24) & 0xff, CC_SUCCESS);
+    h.mem.read_bytes(dev_ctx_2 + 0x0c, &mut dw3_buf).unwrap();
+    assert_eq!(u32::from_le_bytes(dw3_buf), SLOT_STATE_DEFAULT << 27);
+    let mut dw0_buf = [0u8; 4];
+    h.mem.read_bytes(dev_ctx_2, &mut dw0_buf).unwrap();
+    assert_eq!(u32::from_le_bytes(dw0_buf) >> 27, 1);
+
+    // BOT class requests validate bmRequestType and wIndex/wValue/wLength.
+    use super::device::{ControlResult, SetupPacket, UsbDevice};
+    let mut dev = super::storage::UsbMassStorageCdrom::new(1, None, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    assert_eq!(
+        dev.handle_control(SetupPacket::from_bytes([0xa1, 0xfe, 0, 0, 0, 0, 1, 0]), &[]),
+        ControlResult::DataIn(vec![0])
+    );
+    assert_eq!(
+        dev.handle_control(SetupPacket::from_bytes([0x21, 0xfe, 0, 0, 0, 0, 1, 0]), &[]),
+        ControlResult::Stall
+    );
+    assert_eq!(
+        dev.handle_control(SetupPacket::from_bytes([0x21, 0xff, 0, 0, 0, 0, 0, 0]), &[]),
+        ControlResult::Ack
+    );
+    assert_eq!(
+        dev.handle_control(SetupPacket::from_bytes([0x21, 0xff, 0, 0, 1, 0, 0, 0]), &[]),
+        ControlResult::Stall
+    );
+}

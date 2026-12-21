@@ -3,7 +3,6 @@
 //! [`crate::pci::ahci::atapi::AtapiState`] and [`crate::pci::ahci::media::CdromMedia`] so EDK2
 //! `ArmVirtQemu`, Linux `usb-storage`, and Windows 11 ARM64 WinPE boot ISOs natively.
 
-use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -27,7 +26,8 @@ const BOT_GET_MAX_LUN: u8 = 0xfe;
 const BOT_MASS_STORAGE_RESET: u8 = 0xff;
 const MAX_BOT_READ_BYTES: usize = MAX_ATAPI_TRANSFER_BYTES;
 
-const STRINGS: &[&str] = &["Guesthouse", "USB CD-ROM Drive", "GH-USBCD-1"];
+const USB_VENDOR_NAME: &str = "Guesthouse";
+const USB_PRODUCT_NAME: &str = "USB CD-ROM Drive";
 
 fn build_device_desc() -> Vec<u8> {
     vec![
@@ -110,26 +110,26 @@ fn build_config_desc() -> Vec<u8> {
 /// USB 3.0 BOT Mass Storage CD-ROM logical unit (`EP 0x81` Bulk IN, `EP 0x02` Bulk OUT).
 pub(super) struct UsbMassStorageCdrom {
     config_value: u8,
+    serial: String,
     atapi: AtapiState,
     rd_bytes: Arc<AtomicU64>,
     in_buf: Vec<u8>,
     in_pos: usize,
     pending_zlp: bool,
     pending_csw: Option<[u8; 13]>,
-    extra_in: VecDeque<Vec<u8>>,
 }
 
 impl UsbMassStorageCdrom {
     pub(super) fn new(port_idx: usize, media: Option<CdromMedia>, rd_bytes: Arc<AtomicU64>) -> Self {
         Self {
             config_value: 0,
+            serial: format!("GH-USBCD-{}", port_idx + 1),
             atapi: AtapiState::new(port_idx, media),
             rd_bytes,
             in_buf: Vec::new(),
             in_pos: 0,
             pending_zlp: false,
             pending_csw: None,
-            extra_in: VecDeque::new(),
         }
     }
 
@@ -159,7 +159,6 @@ impl UsbMassStorageCdrom {
         self.in_pos = 0;
         self.pending_zlp = false;
         self.pending_csw = None;
-        self.extra_in.clear();
     }
 
     fn handle_cbw(&mut self, data: &[u8]) -> TransferResult {
@@ -175,7 +174,11 @@ impl UsbMassStorageCdrom {
         let flags = data[12];
         let lun = data[13] & 0x0f;
         let cb_len = (data[14] & 0x1f) as usize;
+        let dir_in = (flags & 0x80) != 0;
         if lun != 0 || cb_len == 0 || cb_len > 16 {
+            self.in_buf.clear();
+            self.in_pos = 0;
+            self.pending_zlp = dir_in && data_len > 0;
             self.pending_csw = Some(build_csw(tag, data_len as u32, 0x02));
             return TransferResult::Complete(Vec::new());
         }
@@ -184,7 +187,6 @@ impl UsbMassStorageCdrom {
         cdb[..copy_len].copy_from_slice(&data[15..15 + copy_len]);
 
         let cap = data_len.min(MAX_BOT_READ_BYTES);
-        let dir_in = (flags & 0x80) != 0;
         let mut writer = PrdtWriter::buffer(if dir_in { cap } else { 0 });
 
         let exec = self.atapi.execute(&cdb, &mut writer);
@@ -257,14 +259,31 @@ impl UsbDevice for UsbMassStorageCdrom {
                 DESC_DEVICE => ControlResult::DataIn(build_device_desc()),
                 DESC_CONFIG => ControlResult::DataIn(build_config_desc()),
                 DESC_BOS => ControlResult::DataIn(build_usb3_bos_descriptor()),
-                DESC_STRING => string_descriptor(setup.desc_index(), STRINGS)
-                    .map_or(ControlResult::Stall, ControlResult::DataIn),
+                DESC_STRING => {
+                    let strings = [USB_VENDOR_NAME, USB_PRODUCT_NAME, self.serial.as_str()];
+                    string_descriptor(setup.desc_index(), &strings)
+                        .map_or(ControlResult::Stall, ControlResult::DataIn)
+                }
                 _ => ControlResult::Stall,
             },
-            (0x20, BOT_GET_MAX_LUN) => ControlResult::DataIn(vec![0]),
+            (0x20, BOT_GET_MAX_LUN) => {
+                if setup.bm_request_type == 0xa1 && setup.w_value == 0 && setup.w_index == 0 {
+                    ControlResult::DataIn(vec![0])
+                } else {
+                    ControlResult::Stall
+                }
+            }
             (0x20, BOT_MASS_STORAGE_RESET) => {
-                self.reset_bot();
-                ControlResult::Ack
+                if setup.bm_request_type == 0x21
+                    && setup.w_value == 0
+                    && setup.w_index == 0
+                    && setup.w_length == 0
+                {
+                    self.reset_bot();
+                    ControlResult::Ack
+                } else {
+                    ControlResult::Stall
+                }
             }
             _ => ControlResult::Stall,
         }

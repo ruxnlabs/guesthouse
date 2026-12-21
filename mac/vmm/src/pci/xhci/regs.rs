@@ -139,6 +139,7 @@ pub(super) const PORTSC_PLS_SHIFT: u32 = 5;
 pub(super) const PORTSC_PLS_MASK: u32 = 0xf << PORTSC_PLS_SHIFT;
 pub(super) const PORTSC_PLS_U0: u32 = 0 << PORTSC_PLS_SHIFT;
 pub(super) const PORTSC_PLS_RXDETECT: u32 = 5 << PORTSC_PLS_SHIFT;
+pub(super) const PORTSC_PLS_POLLING: u32 = 7 << PORTSC_PLS_SHIFT;
 pub(super) const PORTSC_PP: u32 = 1 << 9;
 pub(super) const PORTSC_SPEED_SHIFT: u32 = 10;
 pub(super) const PORTSC_LWS: u32 = 1 << 16;
