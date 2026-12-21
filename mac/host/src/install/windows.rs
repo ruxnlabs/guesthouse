@@ -191,8 +191,8 @@ pub fn autounattend(answers: &Answers) -> String {
 }
 
 /// Windows Setup collects the edition (when omitted), product key, licence consent and account.
-/// The installed OS needs NetKVM before OOBE (since the inbox image has no driver for our network
-/// device) and `BypassNRO` so OOBE can offer a local account.
+/// `specialize` sets `BypassNRO` while leaving `netkvm.inf` for first logon so OOBE starts offline
+/// and offers a local account.
 pub fn express_answers(answers: &Answers) -> String {
     answer_file(answers, true)
 }
@@ -201,20 +201,8 @@ const BYPASS_NRO: &str =
     r"reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f";
 
 fn answer_file(answers: &Answers, express: bool) -> String {
-    let (user_data, sign_in, network, ram, bypass_nro_step) = if express {
-        (
-            "<UserData><AcceptEula>false</AcceptEula></UserData>".into(),
-            String::new(),
-            r#"<Path>powershell -NoProfile -Command "for ($i=0; $i -lt 15; $i++) { $d = (Get-Volume -FileSystemLabel RUXN -ErrorAction SilentlyContinue).DriveLetter; if ($d) { pnputil /add-driver ('{0}:\netkvm.inf' -f $d) /install; break }; Start-Sleep -Seconds 2 }"</Path>"#.into(),
-            "",
-            format!(
-                r#"
-        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-          <Order>3</Order>
-          <Path>{BYPASS_NRO}</Path>
-        </RunSynchronousCommand>"#
-            ),
-        )
+    let (user_data, sign_in, ram) = if express {
+        ("<UserData><AcceptEula>false</AcceptEula></UserData>".into(), String::new(), "")
     } else {
         let account = escape(answers.account);
         let password = escape(answers.password);
@@ -250,13 +238,11 @@ fn answer_file(answers: &Answers, express: bool) -> String {
       </AutoLogon>
 "#
             ),
-            format!("<Path>{BYPASS_NRO}</Path>"),
             r#"        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>3</Order>
           <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
 "#,
-            String::new(),
         )
     };
     let script = escape(&scripts::first_logon_command());
@@ -270,17 +256,14 @@ fn answer_file(answers: &Answers, express: bool) -> String {
             escape(answers.edition)
         )
     };
-    let lean_order = if express { 4 } else { 3 };
     let lean_step = if answers.lean {
-        format!(
-            r#"
+        r#"
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-          <Order>{lean_order}</Order>
+          <Order>3</Order>
           <Path>cmd /c for %i in (D E F G H) do if exist %i:\lean.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %i:\lean.ps1 -Data %i:\lean.json</Path>
         </RunSynchronousCommand>"#
-        )
     } else {
-        String::new()
+        ""
     };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -329,12 +312,12 @@ fn answer_file(answers: &Answers, express: bool) -> String {
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>1</Order>
-          {network}
+          <Path>{BYPASS_NRO}</Path>
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>2</Order>
           <Path>bcdedit /set testsigning on</Path>
-        </RunSynchronousCommand>{bypass_nro_step}{lean_step}
+        </RunSynchronousCommand>{lean_step}
       </RunSynchronous>
     </component>
   </settings>

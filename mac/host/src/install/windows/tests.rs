@@ -388,21 +388,22 @@ fn express_leaves_the_licence_and_credentials_to_windows_and_stages_network_and_
         assert!(!xml.contains(forbidden), "{forbidden}");
     }
     let specialize = xml.split("pass=\"specialize\"").nth(1).unwrap().split("</settings>").next().unwrap();
-    assert!(specialize.contains("netkvm.inf"));
+    assert!(!specialize.contains("netkvm.inf"));
     assert!(specialize.contains("BypassNRO /t REG_DWORD /d 1 /f"));
-    assert_eq!(specialize_orders(&xml), ["1", "2", "3"]);
+    assert_eq!(specialize_orders(&xml), ["1", "2"]);
 
     let mut lean = sample("", Some("de-DE"), None);
     lean.lean = true;
     let lean_xml = express_answers(&lean);
     assert!(!lean_xml.contains("<InstallFrom>"));
     assert!(lean_xml.contains("<InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>"));
-    assert_eq!(specialize_orders(&lean_xml), ["1", "2", "3", "4"]);
-    assert!(lean_xml.contains("<Order>3</Order>\n          <Path>reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>"));
-    assert!(lean_xml.contains("<Order>4</Order>") && lean_xml.contains("lean.ps1"));
+    assert_eq!(specialize_orders(&lean_xml), ["1", "2", "3"]);
+    assert!(lean_xml.contains("<Order>1</Order>\n          <Path>reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>"));
+    assert!(lean_xml.contains("<Order>3</Order>") && lean_xml.contains("lean.ps1"));
 
     let logon = logon_script(Default::default(), true, false);
     assert!(!logon.contains("AutoLogonCount"));
+    assert!(logon.contains("netkvm.inf") && logon.contains("pnputil /add-driver"));
     assert!(logon.contains("Get-ScheduledTask -TaskName GuesthouseStart"));
     assert!(first_start_script().contains("guesthouse: network ready"));
 }

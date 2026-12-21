@@ -436,7 +436,7 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Running if info.windows_express => match info.current {
             Some(Step::InstallSystem) => match info.quiet_minutes {
                 Some(minutes) => format!("No disk writes for {minutes} min. Open the screen to check for Windows prompts."),
-                None => "Choose Watch It Install to review the licence, enter your key and set up a local or Microsoft account.".into(),
+                None => "Choose Watch It Install to review the licence, enter your key and set up a local account.".into(),
             },
             Some(Step::InstallDriver) => "Keep Windows running. It will restart automatically.".into(),
             Some(Step::FirstStart) => "Sign in again on the Windows screen to finish checking the display and Tools.".into(),
