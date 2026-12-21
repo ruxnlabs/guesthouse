@@ -458,10 +458,7 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         Ok(VmmKind::GuesthouseVmm)
     );
     let missing_ctx = VmmRoutingContext::from_launch(&base_linux, false, false);
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &missing_ctx),
-        Ok(VmmKind::Qemu)
-    );
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &missing_ctx), Ok(VmmKind::Qemu));
 }
 
 #[test]
