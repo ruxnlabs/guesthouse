@@ -68,6 +68,7 @@ pub enum Asked {
         name: String,
         sentences: Vec<String>,
         permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
+        trust: bool,
         sha256: String,
     },
     PluginConsent {
@@ -75,6 +76,7 @@ pub enum Asked {
         name: String,
         sentences: Vec<String>,
         permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
+        trust: bool,
         sha256: String,
     },
     /// Take one of the user's plugins off every machine and delete it.
@@ -228,16 +230,22 @@ pub fn act(app: &mut App, action: DevicesAction) {
             let state = &mut app.areas.devices;
             state.explained = if state.explained.as_deref() == Some(&row) { None } else { Some(row) };
         }
-        DevicesAction::AlwaysApprovePlugin
-            if !app.areas.devices.plugins.changing
-                && app.areas.devices.question.as_ref().is_some_and(|(vm, q)| {
-                    vm == &machine.id && matches!(q, Asked::PluginConsent { .. } | Asked::InstallZip { .. })
-                }) =>
-        {
-            answered(app, true, true)
+        DevicesAction::ToggleReviewTrust => {
+            let state = &mut app.areas.devices;
+            if !state.plugins.changing
+                && let Some((vm, Asked::PluginConsent { trust, .. } | Asked::InstallZip { trust, .. })) =
+                    &mut state.question
+                && vm == &machine.id
+            {
+                *trust = !*trust;
+            }
         }
-        DevicesAction::ForgetPluginApproval(plugin) => plugins::forget(app, &machine, &plugin),
-        DevicesAction::Answer(yes) => answered(app, yes, false),
+        DevicesAction::SetPluginTrust { id, trust }
+            if !app.areas.devices.plugins.changing && app.areas.devices.question.is_none() =>
+        {
+            plugins::set_trust(app, &machine, &id, trust)
+        }
+        DevicesAction::Answer(yes) => answered(app, yes),
         // The steps run in the guest, so only in a machine that runs.
         DevicesAction::RunRecipeAgain if running => app.launch_task(&machine, RECIPE_TASK, None),
         DevicesAction::RunLeanAgain if running => app.launch_task(&machine, LEAN_TASK, None),
@@ -398,7 +406,7 @@ fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
     }
 }
 
-fn answered(app: &mut App, yes: bool, remember: bool) {
+fn answered(app: &mut App, yes: bool) {
     let Some((id, asked)) = app.areas.devices.question.take() else { return };
     if !yes {
         app.areas.devices.plugins.package = None;
@@ -417,9 +425,9 @@ fn answered(app: &mut App, yes: bool, remember: bool) {
         Asked::RootStep { .. } => {}
         Asked::WindowsDriver(hint) => usb::driver::confirm(app, &machine, *hint),
         Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
-        Asked::InstallZip { sha256, .. } => plugins::install_zip(app, &machine, &sha256, remember),
-        Asked::PluginConsent { id, sha256, .. } => {
-            plugins::switch_inner(app, &machine, &id, true, Some(sha256), remember)
+        Asked::InstallZip { sha256, trust, .. } => plugins::install_zip(app, &machine, &sha256, trust),
+        Asked::PluginConsent { id, sha256, trust, .. } => {
+            plugins::switch_inner(app, &machine, &id, true, Some(sha256), trust)
         }
         Asked::RemovePlugin { id, .. } => plugins::remove(app, id),
     }

@@ -28,26 +28,43 @@ fn always_approve_is_optional_scoped_and_revocable() {
     };
     choose(&mut app, b"v1");
     assert!(question(&plugins_card(&app)).is_some());
-    act(&mut app, devices(DevicesAction::AlwaysApprovePlugin));
+    let pending = |app: &App, expected| {
+        matches!(plugins_card(app).rows.first(),
+        Some(DevicesRow::PluginReview { trust, .. }) if *trust == expected)
+    };
+    assert!(pending(&app, false));
+    act(&mut app, devices(DevicesAction::ToggleReviewTrust));
+    assert!(pending(&app, true));
+    act(&mut app, devices(DevicesAction::Answer(false)));
+    assert!(note(&plugins_card(&app), "plugin-watcher").is_none());
+    choose(&mut app, b"v1");
+    assert!(pending(&app, false));
+    act(&mut app, devices(DevicesAction::ToggleReviewTrust));
+    act(&mut app, devices(DevicesAction::Answer(true)));
     for _ in 0..3 {
         run_jobs(&mut app);
     }
     choose(&mut app, b"v1");
     assert!(question(&plugins_card(&app)).is_none());
-    assert!(
-        note(&plugins_card(&app), "plugin-watcher")
-            .unwrap()
-            .buttons
+    let trusted = |app: &App| {
+        plugins_card(app)
+            .rows
             .iter()
-            .any(|b| b.label == "Forget approval")
-    );
+            .any(|r| matches!(r, DevicesRow::PluginTrust { id, trusted: true, .. } if id == "watcher"))
+    };
+    assert!(trusted(&app));
     choose(&mut app, b"changed");
     assert!(question(&plugins_card(&app)).is_some());
     act(&mut app, devices(DevicesAction::Answer(false)));
-    act(&mut app, devices(DevicesAction::ForgetPluginApproval("watcher".to_owned())));
+    act(&mut app, devices(DevicesAction::SetPluginTrust { id: "watcher".to_owned(), trust: false }));
     for _ in 0..3 {
         run_jobs(&mut app);
     }
+    assert!(!trusted(&app));
+    act(&mut app, devices(DevicesAction::SetPluginTrust { id: "watcher".to_owned(), trust: true }));
+    assert!(pending(&app, true));
+    act(&mut app, devices(DevicesAction::Answer(false)));
+    assert!(!trusted(&app));
     choose(&mut app, b"v1");
     assert!(question(&plugins_card(&app)).is_some());
 }

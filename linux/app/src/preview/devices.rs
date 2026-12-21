@@ -176,6 +176,7 @@ pub const STAGES: &[Stage] = &[
         made_up(app, "w11");
         made_up_plugins(app);
         let question = Asked::InstallZip {
+            trust: false,
             license: Some(include_str!("../../../../LICENSE").into()),
             name: "Pad bridge 1.2.0".into(),
             sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
@@ -189,6 +190,7 @@ pub const STAGES: &[Stage] = &[
         made_up(app, "w11");
         made_up_plugins(app);
         let question = Asked::PluginConsent {
+            trust: false,
             id: "pad-bridge".into(),
             name: "Pad bridge".into(),
             sentences: guesthouse_plugins_core::sentences(&pad_bridge()),

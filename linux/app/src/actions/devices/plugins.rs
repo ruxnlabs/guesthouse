@@ -25,7 +25,7 @@ use guesthouse_ui::areas::dialogs::PluginDetailsVm;
 use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::path::PathBuf;
 
-const TRUST_NOTE: &str = "Always approve turns this plugin on for this machine and remembers the same permissions for signed updates from the same publisher. Unsigned plugins require the exact same files. You can forget this approval at any time.";
+const TRUST_NOTE: &str = "Trust lets this extension use the reviewed permissions automatically on this machine. Signed updates must use the same key and permissions. Unsigned plugins must match exactly. Turn trust off at any time.";
 
 /// How many ticks what was read is kept before it is read again while the card shows, as how a
 /// plugin runs changes by itself.
@@ -361,6 +361,7 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         lines.push("Guest ports take effect at the next machine start.".to_owned());
     }
     let question = Asked::InstallZip {
+        trust: false,
         license: license_text(package.folder()),
         name: format!("{} {}", manifest.name, manifest.version),
         sentences: lines,
@@ -419,20 +420,25 @@ pub fn add(app: &mut App, folder: PathBuf) {
 /// Turn On: at once when the machine agreed to the plugin as it is, else asked first, with what it asks
 /// as it was read, and the SHA-256 of the folder that was so, which the yes is for.
 pub fn turn_on(app: &mut App, machine: &Machine, id: &str) {
+    review_installed(app, machine, id, false);
+}
+
+fn review_installed(app: &mut App, machine: &Machine, id: &str, trust: bool) {
     let Some(fact) = fact(app, machine, id) else { return };
     if let Some(reason) = &fact.on.unfit {
         app.problem(reason.clone());
         return;
     }
-    if fact.on.waits.is_none() {
+    if !trust && fact.on.waits.is_none() {
         return switch(app, machine, id, true, None);
     }
     let Some(sha256) = fact.on.folder_sha256.clone() else { return };
     let manifest = &fact.on.entry.manifest;
-    if remember::approved(&app.context, machine, manifest, &fact.on.entry.folder, &sha256) {
+    if !trust && remember::approved(&app.context, machine, manifest, &fact.on.entry.folder, &sha256) {
         return switch(app, machine, id, true, Some(sha256));
     }
     let asked = Asked::PluginConsent {
+        trust,
         id: id.to_owned(),
         name: manifest.name.clone(),
         sentences: {
@@ -452,8 +458,15 @@ pub fn switch(app: &mut App, machine: &Machine, id: &str, on: bool, agreed: Opti
     switch_inner(app, machine, id, on, agreed, false)
 }
 
-pub fn forget(app: &mut App, machine: &Machine, id: &str) {
-    if fact(app, machine, id).is_none() {
+pub fn set_trust(app: &mut App, machine: &Machine, id: &str, trust: bool) {
+    let Some(current) = fact(app, machine, id) else { return };
+    if current.remembered == trust {
+        return;
+    }
+    if trust {
+        if current.on.enabled {
+            review_installed(app, machine, id, true);
+        }
         return;
     }
     let path = remember::file(&app.context, machine, id);

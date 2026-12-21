@@ -43,9 +43,6 @@ fn row(fact: &PluginFact, free: bool) -> NoteVm<DevicesAction> {
     if manifest.run() != Run::Nothing {
         buttons.push(button("Log", DevicesAction::PluginLog(id.clone()), true, false));
     }
-    if fact.remembered {
-        buttons.push(button("Forget approval", DevicesAction::ForgetPluginApproval(id.clone()), free, false));
-    }
     if fact.license.is_some() {
         buttons.push(button("License", DevicesAction::PluginLicense(id.clone()), true, false));
     }
@@ -178,16 +175,18 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
         ],
     });
     match (asked, asked.and_then(|asked| question(machine, asked))) {
-        (Some(Asked::InstallZip { license, permissions, .. }), Some(question)) => {
+        (Some(Asked::InstallZip { license, permissions, trust, .. }), Some(question)) => {
             rows.push(DevicesRow::PluginReview {
+                trust: *trust,
                 question,
                 license: license.as_ref().map(|_| DevicesAction::PluginZipLicense),
                 permissions: permissions.iter().map(|p| p.title).collect(),
             });
         }
-        (Some(Asked::PluginConsent { id, permissions, .. }), Some(question)) => {
+        (Some(Asked::PluginConsent { id, permissions, trust, .. }), Some(question)) => {
             let licensed = facts.plugins.iter().any(|p| p.on.entry.manifest.id == *id && p.license.is_some());
             rows.push(DevicesRow::PluginReview {
+                trust: *trust,
                 question,
                 license: licensed.then(|| DevicesAction::PluginLicense(id.clone())),
                 permissions: permissions.iter().map(|p| p.title).collect(),
@@ -202,6 +201,13 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
     // In the order of `setting_rows`, which finds a row again by its index.
     for fact in &facts.plugins {
         rows.push(DevicesRow::Note(row(fact, free)));
+        if fact.remembered || (fact.on.enabled && fact.on.unfit.is_none()) {
+            rows.push(DevicesRow::PluginTrust {
+                id: fact.on.entry.manifest.id.clone(),
+                trusted: fact.remembered,
+                editable: free,
+            });
+        }
         for setting in
             fact.on.entry.manifest.settings.iter().filter(|_| fact.on.enabled && fact.on.unfit.is_none())
         {
