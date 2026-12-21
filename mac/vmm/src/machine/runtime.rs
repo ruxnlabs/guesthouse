@@ -25,7 +25,9 @@ use kosm_bus_host::{
 
 use crate::acpi::{self, AcpiConfig};
 use crate::control::ControlServer;
-use crate::devices::fw_cfg::{ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_virtio_blk_path};
+use crate::devices::fw_cfg::{
+    ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
+};
 use crate::devices::{
     AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb,
 };
@@ -44,7 +46,7 @@ use crate::mem::{GuestMemory, HvfStage2Mapper};
 use crate::mmio::MmioRouter;
 use crate::pci::{
     AhciConfig, AhciPci, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0,
-    PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
+    PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig, XhciPci, parse_kosm_bus_services,
 };
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, SandboxReport, SandboxStatus};
@@ -80,6 +82,7 @@ struct MachineControlTarget {
     nvme_extras: Vec<Arc<NvmePci>>,
     blk_devices: Vec<Arc<VirtioBlkDevice>>,
     ahci: Option<Arc<AhciPci>>,
+    xhci: Option<Arc<XhciPci>>,
     pvg_fwd: Option<Arc<PvgFwdPci>>,
     kosm_bus: Option<Arc<KosmBusPci>>,
     input: MachineInputRouter,
@@ -164,11 +167,22 @@ impl VmControlTarget for MachineControlTarget {
             wr = primary.wr_bytes();
             rd = primary.rd_bytes();
         }
-        let cd_rd = self.ahci.as_ref().map_or(0, |a| a.cd_rd_bytes());
+        let cd_rd = self
+            .xhci
+            .as_ref()
+            .filter(|x| x.has_cdrom())
+            .map(|x| x.cd_rd_bytes())
+            .or_else(|| self.ahci.as_ref().map(|a| a.cd_rd_bytes()))
+            .unwrap_or(0);
         BlockStats { hd_wr_bytes: wr, hd_rd_bytes: rd, cd_rd_bytes: cd_rd }
     }
 
     fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
+        if let Some(ref xhci) = self.xhci
+            && xhci.has_cdrom()
+        {
+            return xhci.change_disc(path.map(Path::new), force).map_err(|e| e.to_string());
+        }
         let Some(ref ahci) = self.ahci else {
             return Err("disc drive is not attached".to_string());
         };
@@ -176,6 +190,11 @@ impl VmControlTarget for MachineControlTarget {
     }
 
     fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+        if let Some(ref xhci) = self.xhci
+            && xhci.has_cdrom()
+        {
+            return xhci.change_disc_fd(fd, force);
+        }
         let Some(ref ahci) = self.ahci else {
             return Err(DiscError::Unsupported("disc drive is not attached".to_string()));
         };
@@ -183,6 +202,11 @@ impl VmControlTarget for MachineControlTarget {
     }
 
     fn eject_disc(&self) -> Result<(), String> {
+        if let Some(ref xhci) = self.xhci
+            && xhci.has_cdrom()
+        {
+            return xhci.eject_disc(false).map_err(|e| e.to_string());
+        }
         let Some(ref ahci) = self.ahci else {
             return Err("disc drive is not attached".to_string());
         };
@@ -509,8 +533,28 @@ impl Machine {
             )))?;
         }
 
-        // Optional AHCI 1.3.1 ATAPI CD-ROM controller (Port 0 = `--cdrom`, Port 1 = `--answer-disc`)
-        // attached strictly after permanent devices & extra disks so PCI topology never shifts.
+        // Optional xHCI 1.1 controller (USB HID Keyboard/Tablet + USB 3.0 BOT CD-ROM)
+        // or fallback AHCI 1.3.1 ATAPI CD-ROM controller (when `--xhci 0`).
+        let xhci = if let Some(xhci_bdf) = slot_plan.xhci_bdf {
+            let intx_intid = INTID_PCIE_INTA + (u32::from(xhci_bdf.dev) % 4);
+            let ctrl = Arc::new(
+                XhciPci::new(
+                    XhciConfig {
+                        bdf: xhci_bdf,
+                        intx_intid,
+                        cdrom: cfg.cdrom.clone(),
+                        answer_disc: cfg.answer_disc.clone(),
+                    },
+                    Arc::clone(&mem),
+                    Arc::clone(&gic),
+                )
+                .map_err(|e| format!("create xHCI controller: {e}"))?,
+            );
+            pci_bus.add_device(ctrl.clone())?;
+            Some(ctrl)
+        } else {
+            None
+        };
         let ahci = if let Some(ahci_bdf) = slot_plan.ahci_bdf {
             let mut ports = vec![cfg.cdrom.clone()];
             if cfg.answer_disc.is_some() {
@@ -532,7 +576,14 @@ impl Machine {
         };
 
         if let Some(order) = cfg.boot_order {
-            let cd_ofw = slot_plan.ahci_bdf.map(|bdf| ofw_pci_sata_path(bdf, 0));
+            let cd_ofw = if cfg.cdrom.is_some() {
+                slot_plan
+                    .xhci_bdf
+                    .map(|bdf| ofw_pci_usb_storage_path(bdf, 5))
+                    .or_else(|| slot_plan.ahci_bdf.map(|bdf| ofw_pci_sata_path(bdf, 0)))
+            } else {
+                None
+            };
             let hd_ofw = slot_plan.primary_disk_bdf.map(|bdf| {
                 let ctrl = cfg
                     .disks
@@ -751,9 +802,10 @@ impl Machine {
             nvme_extras: nvme_extras.clone(),
             blk_devices: blk_devices.clone(),
             ahci: ahci.clone(),
+            xhci: xhci.clone(),
             pvg_fwd: pvg_fwd.clone(),
             kosm_bus: kosm_bus.clone(),
-            input: MachineInputRouter::new(kosm_bus.clone(), Arc::clone(&pl011)),
+            input: MachineInputRouter::with_xhci(kosm_bus.clone(), xhci.clone(), Arc::clone(&pl011)),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             sandbox_report: Arc::clone(&sandbox_report),
         });
@@ -829,6 +881,7 @@ impl Machine {
 
         // Drop PCIe & platform devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
         drop(ahci);
+        drop(xhci);
         drop(nvme_extras);
         drop(nvme_primary);
         drop(pvg_fwd);
