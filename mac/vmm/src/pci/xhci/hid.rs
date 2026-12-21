@@ -184,6 +184,16 @@ impl UsbHidKeyboard {
         }
     }
 
+    pub(super) fn release_all(&mut self) -> bool {
+        if self.modifiers == 0 && self.pressed.is_empty() {
+            return false;
+        }
+        self.modifiers = 0;
+        self.pressed.clear();
+        self.enqueue_report();
+        true
+    }
+
     fn current_report(&self) -> [u8; 8] {
         let mut r = [0u8; 8];
         r[0] = self.modifiers;
@@ -309,6 +319,15 @@ impl UsbHidTablet {
 
     pub(super) fn sync(&mut self) {
         self.enqueue_report(0);
+    }
+
+    pub(super) fn release_all(&mut self) -> bool {
+        if self.buttons == 0 {
+            return false;
+        }
+        self.buttons = 0;
+        self.sync();
+        true
     }
 
     fn current_report(&self, wheel: i8) -> [u8; 6] {

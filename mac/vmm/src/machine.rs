@@ -345,10 +345,13 @@ impl MachineConfig {
         {
             return Err("--answer-disc path must not be empty".to_string());
         }
-        if let Some(ref p) = self.usb_stick
-            && p.as_os_str().is_empty()
-        {
-            return Err("--usb-stick path must not be empty".to_string());
+        if let Some(ref p) = self.usb_stick {
+            if p.as_os_str().is_empty() {
+                return Err("--usb-stick path must not be empty".to_string());
+            }
+            if self.xhci == Some(false) {
+                return Err("--usb-stick requires xHCI (incompatible with --xhci 0)".to_string());
+            }
         }
         if let Some(ref p) = self.kernel
             && p.as_os_str().is_empty()

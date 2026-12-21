@@ -891,4 +891,17 @@ fn cli_parser_parses_usb_stick_and_activates_xhci() {
         MachineConfig::parse_args(["--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--usb-stick", ""])
             .unwrap_err();
     assert!(err.contains("--usb-stick"), "unexpected error: {err}");
+
+    let err = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--usb-stick",
+        "/vm/stick.img",
+        "--xhci",
+        "0",
+    ])
+    .unwrap_err();
+    assert!(err.contains("--xhci 0"), "unexpected error: {err}");
 }

@@ -9,14 +9,15 @@
 //! attaches the ring, refreshes liveness, and flushes coalesced fallback batches without ever
 //! blocking the window.
 
+mod fallback;
+
 use crate::input::{Button, Pointer};
 use crate::input_ring::{
     self, InputRingWriter, KOSM_INPUT_WHEEL_HORIZONTAL, KOSM_INPUT_WHEEL_VERTICAL, RingEvent,
 };
 use crate::scroll::Notches;
-use std::collections::VecDeque;
-use std::fmt::Write as _;
-use std::io::{self, BufRead, BufReader, Write};
+use fallback::{ControlClient, FallbackEvent, SharedFallback, control_socket_for, flush_fallback};
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -25,242 +26,20 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long to wait between tries to attach the shared-memory ring or re-check guest readiness.
+/// How long to wait between tries to attach the shared-memory ring when unattached.
 const ATTACH_RETRY: Duration = Duration::from_millis(100);
-/// How often to check ring liveness while attached and guest-ready.
+/// How often to check ring liveness while attached (guest readiness is probed directly on sends).
 const ALIVE_CHECK: Duration = Duration::from_secs(1);
 /// How long control sockets have to greet us and answer a handshake.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long one control command may take to write before the socket is given up on.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
-/// Maximum events allowed per `vmm.sock` `send_input` JSON-RPC request.
-const MAX_INPUT_EVENTS_PER_RPC: usize = 128;
-/// Hard cap on queued fallback events while `vmm.sock` is unreachable or slow.
-const MAX_QUEUED_FALLBACK: usize = 512;
-/// Backoff before retrying a failed `vmm.sock` connection.
-const CONTROL_RETRY: Duration = Duration::from_millis(100);
-/// Short timeouts on the persistent fallback `vmm.sock` stream.
-const CONTROL_READ_TIMEOUT: Duration = Duration::from_millis(500);
-const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Cap on a single reply line read from `vmm.sock`.
-const MAX_CONTROL_REPLY_BYTES: usize = 16 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FallbackEvent {
-    Abs { x: i32, y: i32 },
-    Rel { dx: i32, dy: i32 },
-    Button { code: u32, down: bool },
-    Wheel { axis: u32, value: i32 },
-    Key { code: u16, down: bool },
-    Sync,
-}
-
-#[derive(Default)]
-struct FallbackQueue {
-    events: VecDeque<FallbackEvent>,
-    flush_pending: bool,
-}
-
-impl FallbackQueue {
-    fn push(&mut self, ev: FallbackEvent) -> bool {
-        if matches!(ev, FallbackEvent::Abs { .. }) {
-            if let Some(last @ FallbackEvent::Abs { .. }) = self.events.back_mut() {
-                *last = ev;
-            } else if self.events.len() < MAX_QUEUED_FALLBACK {
-                self.events.push_back(ev);
-            } else {
-                return false;
-            }
-        } else if self.events.len() >= MAX_QUEUED_FALLBACK
-            && matches!(ev, FallbackEvent::Wheel { .. } | FallbackEvent::Rel { .. })
-        {
-            return false;
-        } else {
-            self.events.push_back(ev);
-        }
-        if self.flush_pending {
-            false
-        } else {
-            self.flush_pending = true;
-            true
-        }
-    }
-}
-
-struct SharedFallback {
-    queue: Mutex<FallbackQueue>,
-}
-
-impl SharedFallback {
-    fn new() -> Self {
-        Self { queue: Mutex::new(FallbackQueue::default()) }
-    }
-
-    fn clear(&self) {
-        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        guard.events.clear();
-        guard.flush_pending = false;
-    }
-
-    fn drain_batch(&self, out: &mut Vec<FallbackEvent>) {
-        out.clear();
-        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let limit = MAX_INPUT_EVENTS_PER_RPC - 1;
-        while out.len() < limit {
-            let Some(ev) = guard.events.pop_front() else {
-                break;
-            };
-            out.push(ev);
-        }
-        if out.len() == limit && matches!(guard.events.front(), Some(FallbackEvent::Sync)) {
-            out.push(guard.events.pop_front().unwrap());
-        }
-        if guard.events.is_empty() {
-            guard.flush_pending = false;
-        }
-        drop(guard);
-        if !out.is_empty() && !matches!(out.last(), Some(FallbackEvent::Sync)) {
-            out.push(FallbackEvent::Sync);
-        }
-    }
-}
-
-struct ControlClient {
-    path: PathBuf,
-    stream: Option<UnixStream>,
-    reader: Option<BufReader<UnixStream>>,
-    next_connect: Option<Instant>,
-}
-
-impl ControlClient {
-    fn new(path: PathBuf) -> Self {
-        Self { path, stream: None, reader: None, next_connect: None }
-    }
-
-    fn disconnect(&mut self, backoff: bool) {
-        self.reader = None;
-        self.stream = None;
-        self.next_connect = backoff.then(|| Instant::now() + CONTROL_RETRY);
-    }
-
-    fn ensure_connected(&mut self) -> bool {
-        if self.stream.is_some() {
-            return true;
-        }
-        if let Some(until) = self.next_connect
-            && Instant::now() < until
-        {
-            return false;
-        }
-        let Ok(stream) = connect_long(&self.path) else {
-            self.disconnect(true);
-            return false;
-        };
-        if stream.set_read_timeout(Some(CONTROL_READ_TIMEOUT)).is_err()
-            || stream.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT)).is_err()
-        {
-            self.disconnect(true);
-            return false;
-        }
-        let Ok(read_clone) = stream.try_clone() else {
-            self.disconnect(true);
-            return false;
-        };
-        self.stream = Some(stream);
-        self.reader = Some(BufReader::new(read_clone));
-        self.next_connect = None;
-        true
-    }
-
-    fn send_batch(&mut self, batch: &[FallbackEvent]) -> bool {
-        if batch.is_empty() {
-            return true;
-        }
-        if !self.ensure_connected() {
-            return false;
-        }
-        let line = encode_send_input_line(batch);
-        let (Some(stream), Some(reader)) = (self.stream.as_mut(), self.reader.as_mut()) else {
-            return false;
-        };
-        if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-            self.disconnect(true);
-            return false;
-        }
-        if !drain_reply_line(reader) {
-            self.disconnect(true);
-            return false;
-        }
-        true
-    }
-}
-
-fn drain_reply_line(reader: &mut BufReader<UnixStream>) -> bool {
-    let mut read = 0usize;
-    loop {
-        let buf = match reader.fill_buf() {
-            Ok(b) if !b.is_empty() => b,
-            Ok(_) => return false,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
-        };
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            reader.consume(pos + 1);
-            return true;
-        }
-        let len = buf.len();
-        read = read.saturating_add(len);
-        reader.consume(len);
-        if read > MAX_CONTROL_REPLY_BYTES {
-            return false;
-        }
-    }
-}
-
-fn encode_send_input_line(batch: &[FallbackEvent]) -> String {
-    let mut out = String::with_capacity(32 + batch.len() * 36);
-    out.push_str("{\"op\":\"send_input\",\"events\":[");
-    for (i, ev) in batch.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        match *ev {
-            FallbackEvent::Abs { x, y } => {
-                let _ = write!(out, "{{\"kind\":\"abs\",\"x\":{x},\"y\":{y}}}");
-            }
-            FallbackEvent::Rel { dx, dy } => {
-                let _ = write!(out, "{{\"kind\":\"rel\",\"dx\":{dx},\"dy\":{dy}}}");
-            }
-            FallbackEvent::Button { code, down } => {
-                let _ = write!(out, "{{\"kind\":\"btn\",\"code\":{code},\"down\":{down}}}");
-            }
-            FallbackEvent::Wheel { axis, value } => {
-                let _ = write!(out, "{{\"kind\":\"wheel\",\"code\":{axis},\"value\":{value}}}");
-            }
-            FallbackEvent::Key { code, down } => {
-                let _ = write!(out, "{{\"kind\":\"key\",\"code\":{code},\"down\":{down}}}");
-            }
-            FallbackEvent::Sync => out.push_str("{\"kind\":\"sync\"}"),
-        }
-    }
-    out.push_str("]}\n");
-    out
-}
-
-fn control_socket_for(path: &Path) -> Option<PathBuf> {
-    match path.file_name().and_then(|n| n.to_str()) {
-        Some(name) if name == crate::launch::INPUT_SOCKET_FILE => {
-            Some(path.with_file_name(crate::vmm::NATIVE_CONTROL_SOCKET))
-        }
-        Some(name) if name == crate::vmm::NATIVE_CONTROL_SOCKET => Some(path.to_path_buf()),
-        _ => None,
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Message {
     PointWith(Pointer),
     Flush,
+    DisconnectFallback,
     Close,
 }
 
@@ -357,31 +136,32 @@ impl SharedRing {
     }
 
     /// Writes `events` directly to the shared-memory ring if attached, healthy, and guest-ready.
-    fn try_push(&self, events: &[RingEvent]) -> bool {
+    /// Returns `(pushed, became_ready)`.
+    fn try_push(&self, events: &[RingEvent]) -> (bool, bool) {
         if !self.active.load(Ordering::Acquire) {
-            return false;
+            return (false, false);
         }
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let Some(writer) = guard.as_mut() else {
             self.active.store(false, Ordering::Release);
             self.guest_ready.store(false, Ordering::Release);
-            return false;
+            return (false, false);
         };
         match writer.try_push_batch_if_ready(events) {
             Ok(Some(_)) => {
-                self.guest_ready.store(true, Ordering::Release);
-                true
+                let was_ready = self.guest_ready.swap(true, Ordering::AcqRel);
+                (true, !was_ready)
             }
             Ok(None) => {
                 self.guest_ready.store(false, Ordering::Release);
-                false
+                (false, false)
             }
             Err(_) => {
                 *guard = None;
                 self.active.store(false, Ordering::Release);
                 self.guest_ready.store(false, Ordering::Release);
                 self.has_mouse.store(false, Ordering::Release);
-                false
+                (false, false)
             }
         }
     }
@@ -449,6 +229,18 @@ impl Link {
         }
     }
 
+    fn try_push_ring(&self, events: &[RingEvent]) -> bool {
+        let (pushed, became_ready) = self.ring.try_push(events);
+        if became_ready {
+            let wanted = self.ring.wanted();
+            if wanted != Pointer::default() {
+                let _ = self.ring.try_push(&[RingEvent::pointer_target(wanted == Pointer::Mouse)]);
+            }
+            let _ = self.sender.send(Message::DisconnectFallback);
+        }
+        pushed
+    }
+
     /// True while input is travelling over the binary shared-memory ring (attached and guest-ready).
     pub fn using_ring(&self) -> bool {
         self.ring.active.load(Ordering::Acquire) && self.ring.guest_ready.load(Ordering::Acquire)
@@ -457,7 +249,7 @@ impl Link {
     /// Sends an absolute tablet position `(x, y)` in `[0..32767]` via the binary ring, or
     /// queues a coalesced fallback update for `vmm.sock` `send_input`.
     pub fn send_abs(&self, x: u32, y: u32) {
-        if self.ring.try_push(&[RingEvent::abs_xy(x, y)]) {
+        if self.try_push_ring(&[RingEvent::abs_xy(x, y)]) {
             return;
         }
         self.enqueue_fallback(FallbackEvent::Abs { x: x.min(32767) as i32, y: y.min(32767) as i32 });
@@ -470,7 +262,7 @@ impl Link {
         }
         let dx32 = dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let dy32 = dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        if self.ring.try_push(&[RingEvent::rel_xy(dx32, dy32)]) {
+        if self.try_push_ring(&[RingEvent::rel_xy(dx32, dy32)]) {
             return;
         }
         self.enqueue_fallback(FallbackEvent::Rel { dx: dx32, dy: dy32 });
@@ -479,7 +271,7 @@ impl Link {
     /// Sends a single button press/release via the binary ring or `vmm.sock` fallback.
     pub fn send_button(&self, button: Button, down: bool) {
         let code = button.ring_code();
-        if self.ring.try_push(&[RingEvent::button(code, down, true)]) {
+        if self.try_push_ring(&[RingEvent::button(code, down, true)]) {
             return;
         }
         self.enqueue_fallback_slice(&[FallbackEvent::Button { code, down }, FallbackEvent::Sync]);
@@ -501,7 +293,7 @@ impl Link {
             batch[n] = RingEvent::wheel(KOSM_INPUT_WHEEL_HORIZONTAL, notches.left.saturating_neg());
             n += 1;
         }
-        if self.ring.try_push(&batch[..n]) {
+        if self.try_push_ring(&batch[..n]) {
             return;
         }
         let mut fb = [FallbackEvent::Sync; 2];
@@ -522,7 +314,7 @@ impl Link {
 
     /// Sends a single key press/release via the binary ring or `vmm.sock` fallback.
     pub fn send_key(&self, _qcode: &'static str, linux_code: u16, down: bool) {
-        if self.ring.try_push(&[RingEvent::key(linux_code, down, true)]) {
+        if self.try_push_ring(&[RingEvent::key(linux_code, down, true)]) {
             return;
         }
         if linux_code != 0 {
@@ -533,8 +325,7 @@ impl Link {
     /// Sends a press+release tap (e.g. Caps Lock) via the binary ring or `vmm.sock` fallback.
     pub fn send_key_tap(&self, _qcode: &'static str, linux_code: u16) {
         if self
-            .ring
-            .try_push(&[RingEvent::key(linux_code, true, true), RingEvent::key(linux_code, false, true)])
+            .try_push_ring(&[RingEvent::key(linux_code, true, true), RingEvent::key(linux_code, false, true)])
         {
             return;
         }
@@ -563,7 +354,7 @@ impl Link {
             if let Some(last) = batch.last_mut() {
                 last.flags |= input_ring::KOSM_INPUT_FLAG_SYNC;
             }
-            if self.ring.try_push(&batch) {
+            if self.try_push_ring(&batch) {
                 return;
             }
         }
@@ -598,7 +389,7 @@ impl Link {
     /// Which pointer buttons and the wheel go to from here on.
     pub fn point_with(&self, pointer: Pointer) {
         self.ring.wanted_pointer.store(SharedRing::pointer_to_u8(pointer), Ordering::Release);
-        if self.ring.try_push(&[RingEvent::pointer_target(pointer == Pointer::Mouse)]) {
+        if self.try_push_ring(&[RingEvent::pointer_target(pointer == Pointer::Mouse)]) {
             return;
         }
         let _ = self.sender.send(Message::PointWith(pointer));
@@ -614,21 +405,12 @@ impl Drop for Link {
     }
 }
 
-fn flush_fallback(ring: &SharedRing, fallback: &SharedFallback, control: &mut ControlClient) {
-    let mut batch = Vec::new();
-    loop {
-        if ring.is_active_and_ready() {
-            fallback.clear();
-            return;
-        }
-        fallback.drain_batch(&mut batch);
-        if batch.is_empty() {
-            return;
-        }
-        if !control.send_batch(&batch) {
-            fallback.clear();
-            return;
-        }
+fn disconnect_fallback(fallback: Option<&SharedFallback>, control: Option<&mut ControlClient>) {
+    if let Some(fb) = fallback {
+        fb.clear();
+    }
+    if let Some(ctrl) = control {
+        ctrl.disconnect(false);
     }
 }
 
@@ -646,7 +428,7 @@ fn run(
     loop {
         let interval = if ring_path.is_none() {
             None
-        } else if attached && ready {
+        } else if attached {
             Some(ALIVE_CHECK)
         } else {
             Some(ATTACH_RETRY)
@@ -665,6 +447,9 @@ fn run(
         };
         match msg {
             Some(Message::Close) => return,
+            Some(Message::DisconnectFallback) => {
+                disconnect_fallback(fallback.as_deref(), control.as_mut());
+            }
             Some(Message::PointWith(wanted)) => {
                 if ring.is_active_and_ready() {
                     let _ = ring.try_push(&[RingEvent::pointer_target(wanted == Pointer::Mouse)]);
@@ -676,9 +461,15 @@ fn run(
                 }
                 if let Some(rp) = ring_path
                     && last_check.elapsed() >= ATTACH_RETRY
-                    && !ring.active.load(Ordering::Acquire)
                 {
-                    (attached, ready) = ring.try_attach(rp);
+                    (attached, ready) = if ring.active.load(Ordering::Acquire) {
+                        ring.refresh_or_detach()
+                    } else {
+                        ring.try_attach(rp)
+                    };
+                    if ready {
+                        disconnect_fallback(fallback.as_deref(), control.as_mut());
+                    }
                     last_check = Instant::now();
                 }
             }
@@ -689,13 +480,14 @@ fn run(
                     } else {
                         ring.try_attach(rp)
                     };
-                    if ready && let Some(fb) = fallback.as_deref() {
-                        fb.clear();
+                    if ready {
+                        disconnect_fallback(fallback.as_deref(), control.as_mut());
                     }
                     last_check = Instant::now();
                 }
             }
         }
+        let _ = ready;
     }
 }
 
@@ -764,17 +556,37 @@ mod tests {
             }
         }
         fb.drain_batch(&mut batch);
-        assert_eq!(batch.len(), MAX_INPUT_EVENTS_PER_RPC);
+        assert_eq!(batch.len(), fallback::MAX_INPUT_EVENTS_PER_RPC);
         assert_eq!(batch.last(), Some(&FallbackEvent::Sync));
         fb.drain_batch(&mut batch);
         assert_eq!(batch.len(), 14);
         assert_eq!(batch.last(), Some(&FallbackEvent::Sync));
+
+        // Discrete events shed older motion/wheel events past soft cap and obey hard ceiling.
+        {
+            let mut q = fb.queue.lock().unwrap();
+            for i in 0..fallback::MAX_QUEUED_FALLBACK {
+                q.push(FallbackEvent::Wheel { axis: 0, value: i as i32 });
+            }
+            assert_eq!(q.len(), fallback::MAX_QUEUED_FALLBACK);
+            // Extra wheel events are dropped at soft cap.
+            assert!(!q.push(FallbackEvent::Wheel { axis: 0, value: 999 }));
+            // Key pushes shed a wheel event instead of growing immediately past soft cap.
+            q.push(FallbackEvent::Key { code: 30, down: true });
+            assert_eq!(q.len(), fallback::MAX_QUEUED_FALLBACK);
+            // Even pure key floods stop at HARD_QUEUED_FALLBACK.
+            for _ in 0..fallback::HARD_QUEUED_FALLBACK + 50 {
+                q.push(FallbackEvent::Key { code: 30, down: false });
+            }
+            assert_eq!(q.len(), fallback::HARD_QUEUED_FALLBACK);
+        }
     }
 
     #[test]
     fn kosm_bus_unarmed_routes_to_vmm_sock_then_switches_to_shm_when_armed() {
         use crate::input_ring::test_support::FakeKosmInputServer;
         use crate::input_ring::{KOSM_BUS_INPUT_SHM_FILE, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED};
+        use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
         let dir = tempfile::tempdir().unwrap();
@@ -792,6 +604,7 @@ mod tests {
 
         let listener = UnixListener::bind(&vmm_path).unwrap();
         let (tx_reqs, rx_reqs) = mpsc::channel::<serde_json::Value>();
+        let (tx_eof, rx_eof) = mpsc::channel::<()>();
         let server_thread = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
@@ -804,6 +617,7 @@ mod tests {
                 writer.flush().unwrap();
                 line.clear();
             }
+            let _ = tx_eof.send(());
         });
 
         let link = Link::open(sock_path);
@@ -828,7 +642,7 @@ mod tests {
             if let Ok(req) = rx_reqs.recv_timeout(Duration::from_millis(50)) {
                 assert_eq!(req["op"], "send_input");
                 let arr = req["events"].as_array().unwrap();
-                assert!(arr.len() <= MAX_INPUT_EVENTS_PER_RPC);
+                assert!(arr.len() <= fallback::MAX_INPUT_EVENTS_PER_RPC);
                 received.extend(arr.iter().cloned());
             }
         }
@@ -843,7 +657,7 @@ mod tests {
         assert_eq!(server.header().head.load(Ordering::Acquire), 0);
 
         // Once the guest driver arms irq_state, events immediately go to kosm-input.shm with no
-        // further vmm.sock traffic.
+        // further vmm.sock traffic, and the fallback vmm.sock connection closes promptly.
         server.header().irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
         link.send_abs(1000, 2000);
         link.send_key("b", 48, true);
@@ -857,7 +671,11 @@ mod tests {
         assert_eq!((shm_evs[0].code, shm_evs[0].value), (1000, 2000));
         assert_eq!((shm_evs[1].code, shm_evs[1].value), (48, 1));
         assert_eq!((shm_evs[2].code, shm_evs[2].value), (input_ring::BTN_RIGHT, 1));
-        assert!(rx_reqs.recv_timeout(Duration::from_millis(150)).is_err());
+        assert!(
+            rx_eof.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "fallback vmm.sock must disconnect promptly after kosm-input.shm handoff"
+        );
+        assert!(rx_reqs.recv_timeout(Duration::from_millis(100)).is_err());
 
         drop(link);
         server_thread.join().unwrap();

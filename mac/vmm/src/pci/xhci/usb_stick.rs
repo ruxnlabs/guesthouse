@@ -37,6 +37,7 @@ const CSW_STATUS_PHASE_ERROR: u8 = 0x02;
 struct WriteTarget {
     byte_offset: u64,
     expected_bytes: usize,
+    fua: bool,
     buf: Vec<u8>,
 }
 
@@ -76,7 +77,7 @@ impl UsbMassStorageStick {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -586,6 +587,7 @@ impl UsbMassStorageStick {
         }
 
         let expected_bytes = byte_len as usize;
+        let fua = (cdb[1] & 0x08) != 0;
         self.in_buf.clear();
         self.in_pos = 0;
         self.pending_zlp = false;
@@ -597,6 +599,7 @@ impl UsbMassStorageStick {
             write_target: Some(WriteTarget {
                 byte_offset,
                 expected_bytes,
+                fua,
                 buf: Vec::with_capacity(expected_bytes),
             }),
             fail_status: CSW_STATUS_GOOD,
@@ -618,7 +621,8 @@ impl UsbMassStorageStick {
             let err_len = *cbw_data_len;
             self.out_state = OutState::ExpectCbw;
             self.sense = Some((SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0x00));
-            self.pending_csw = Some(build_csw(err_tag, err_len as u32, CSW_STATUS_FAILED));
+            // USB BOT 6.7.3 cases 11/13: host sent more data than dCBWDataTransferLength.
+            self.pending_csw = Some(build_csw(err_tag, err_len as u32, CSW_STATUS_PHASE_ERROR));
             return TransferResult::Complete(Vec::new());
         }
 
@@ -637,7 +641,11 @@ impl UsbMassStorageStick {
             self.out_state = OutState::ExpectCbw;
 
             if let Some(t) = target {
-                match self.file.write_all_at(&t.buf, t.byte_offset) {
+                let res = self
+                    .file
+                    .write_all_at(&t.buf, t.byte_offset)
+                    .and_then(|()| if t.fua { self.file.sync_data() } else { Ok(()) });
+                match res {
                     Ok(()) => {
                         self.sense = None;
                         let residue = done_len.saturating_sub(t.expected_bytes) as u32;

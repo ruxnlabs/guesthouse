@@ -14,6 +14,8 @@ mod passthrough;
 mod regs;
 mod ring_exec;
 mod storage;
+#[cfg(test)]
+mod storage_tests;
 mod trb;
 mod usb_stick;
 
@@ -406,6 +408,26 @@ impl XhciPci {
             self.signal_irq();
         }
         handled
+    }
+
+    /// Release any held keys, modifiers, and tablet buttons on xHCI HID devices.
+    /// Called when input routing hands off to `kosm-input.shm` so keys pressed on xHCI
+    /// before the guest driver probed do not remain stuck.
+    pub fn release_all_input(&self) {
+        let notify = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut irq = false;
+            if st.keyboard.release_all() {
+                irq |= wake_ep(&mut st, &self.mem, PORT_HID_KEYBOARD as u8, 3);
+            }
+            if st.tablet.release_all() {
+                irq |= wake_ep(&mut st, &self.mem, PORT_HID_TABLET as u8, 3);
+            }
+            irq
+        };
+        if notify {
+            self.signal_irq();
+        }
     }
 
     pub fn change_disc(&self, path: Option<&Path>, force: bool) -> Result<(), DiscError> {
