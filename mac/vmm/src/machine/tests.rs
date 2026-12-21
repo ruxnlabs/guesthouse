@@ -870,3 +870,32 @@ fn t_rundir_1_refuses_0755_run_dir_enforces_0600_sock_and_shm_cloexec() {
     let fd_flags = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_GETFD) };
     assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0, "SHM FD must have FD_CLOEXEC set");
 }
+
+#[test]
+fn cli_parser_validates_ipa_bits_override_and_ram_ceiling() {
+    let base = ["--code", "/fw/code.fd", "--vars", "/fw/vars.fd"];
+    let CliParseOutcome::Run(c36) =
+        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "36"])).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(c36.ipa_bits, Some(36));
+
+    let CliParseOutcome::Run(c40) =
+        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "40"])).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(c40.ipa_bits, Some(40));
+
+    assert!(
+        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "32"]))
+            .unwrap_err()
+            .contains("must be 36 or 40")
+    );
+    assert!(
+        MachineConfig::parse_args(base.into_iter().chain(["--ipa-bits", "36", "--memory-mb", "60000"]))
+            .unwrap_err()
+            .contains("36-bit IPA RAM ceiling")
+    );
+}
