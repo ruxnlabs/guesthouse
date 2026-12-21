@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Runtime control trait shared across VMM backends (QEMU QMP and native `guesthouse-vmm`).
 
-use crate::control::Stop;
-use crate::playback::Output;
 use std::io;
+
+#[derive(Debug)]
+pub enum Stop {
+    Held,
+    /// The command reached the socket but we could not establish whether the VMM stopped.
+    Unconfirmed(io::Error),
+}
+
+/// A distinct refusal the app can offer to override on a second click.
+pub const DISC_LOCKED: &str = "The guest has locked the disc. Unmount it in the guest or choose Force Eject.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Mixer { level: u8, muted: bool },
+    LegacyCoreAudio,
+}
 
 /// Runtime control plane for a running VM, independent of the underlying VMM wire protocol.
 pub trait VmmControl: Send + Sync {

@@ -2671,6 +2671,7 @@ dependencies = [
  "guesthouse-snapshot-core",
  "guesthouse-state-core",
  "guesthouse-update-check",
+ "guesthouse-vm-control-core",
  "libc",
  "serde",
  "serde_json",
@@ -3069,6 +3070,10 @@ dependencies = [
  "guesthouse-helper-mac",
  "libc",
 ]
+
+[[package]]
+name = "guesthouse-vm-control-core"
+version = "0.22.0"
 
 [[package]]
 name = "guesthouse-vmm"
