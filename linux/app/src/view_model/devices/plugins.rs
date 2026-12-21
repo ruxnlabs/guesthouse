@@ -201,18 +201,18 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
     // In the order of `setting_rows`, which finds a row again by its index.
     for fact in &facts.plugins {
         rows.push(DevicesRow::Note(row(fact, free)));
+        for setting in
+            fact.on.entry.manifest.settings.iter().filter(|_| fact.on.enabled && fact.on.unfit.is_none())
+        {
+            rows.push(setting_row(machine, fact, setting, n, state, free));
+            n += 1;
+        }
         if fact.remembered || (fact.on.enabled && fact.on.unfit.is_none()) {
             rows.push(DevicesRow::PluginTrust {
                 id: fact.on.entry.manifest.id.clone(),
                 trusted: fact.remembered,
                 editable: free,
             });
-        }
-        for setting in
-            fact.on.entry.manifest.settings.iter().filter(|_| fact.on.enabled && fact.on.unfit.is_none())
-        {
-            rows.push(setting_row(machine, fact, setting, n, state, free));
-            n += 1;
         }
     }
     for (n, problem) in facts.problems.iter().enumerate() {
