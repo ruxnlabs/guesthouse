@@ -962,8 +962,8 @@ fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
 }
 
 mod automatic_ram;
-mod microphone;
 mod driver_setup;
+mod microphone;
 mod streams;
 mod usb_editor;
 mod usb_sharing;

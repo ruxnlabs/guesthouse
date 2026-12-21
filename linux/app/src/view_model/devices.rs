@@ -343,7 +343,8 @@ fn sound(machine: &Machine, status: &Status) -> Option<CardVm<DevicesRow>> {
         return None;
     }
     let off = is_off(status);
-    let mut rows = vec![switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off)];
+    let mut rows =
+        vec![switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off)];
     if machine.kind == Kind::Windows {
         rows.push(switch(
             DevicesSwitch::Microphone,
