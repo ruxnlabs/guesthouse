@@ -185,7 +185,12 @@ pub fn act(app: &mut App, action: DevicesAction) {
         }
         DevicesAction::Take(DevicesField::PluginSetting(n)) => plugins::take_setting(app, &machine, n),
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
-        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin | DevicesSwitch::EntireCpu)
+        DevicesAction::Toggle(
+            DevicesSwitch::Sound
+            | DevicesSwitch::VcachePin
+            | DevicesSwitch::AutomaticRam
+            | DevicesSwitch::EntireCpu,
+        )
         | DevicesAction::Step(..)
         | DevicesAction::Choose(DevicesChoice::Profile, _)
             if !off => {}
@@ -249,6 +254,8 @@ pub fn act(app: &mut App, action: DevicesAction) {
         DevicesAction::UsbGroupMember { id, instance, role } => {
             usb::choose(app, &machine, &id, instance, &role)
         }
+        DevicesAction::StreamUsb(choice) if running => usb::stream::start(app, &machine, &choice),
+        DevicesAction::StopUsbStream => app.areas.devices.usb.stream = None,
         DevicesAction::ClearUsbGroup => app.areas.devices.usb.group.clear(),
         DevicesAction::UsbProvider(choice) if running => usb::share(app, &machine, &choice),
         DevicesAction::Take(DevicesField::UsbAlias(instance)) => usb::save(app, &machine, instance),
@@ -307,6 +314,12 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
             next.pause_on_sleep = !current.pause_on_sleep;
             save_pause_settings(app, machine, next);
         }
+        DevicesSwitch::AutomaticRam => {
+            if machine.offers_startup_ram() {
+                let on = !machine.automatic_ram;
+                save(app, id, "automatic RAM sizing", move |machine| machine.automatic_ram = on);
+            }
+        }
         DevicesSwitch::EntireCpu => {
             if !machine.android() {
                 let enable = !machine.entire_cpu();
@@ -340,7 +353,7 @@ fn choose_profile(app: &mut App, machine: &Machine, n: usize) {
     };
     let Some(which) = profile::ALL.get(n) else { return };
     let sizes = profile::sizes(*which, &facts.pc);
-    if sizes != profile::of(machine) {
+    if machine.uses_startup_ram() || sizes != profile::of(machine) {
         save(app, &machine.id, "performance profile", move |machine| profile::apply(machine, sizes));
     }
 }
@@ -360,6 +373,9 @@ fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
             }
         }
         DevicesStepper::Ram => {
+            if machine.uses_startup_ram() {
+                return;
+            }
             let ram = within(machine.ram_gib, facts.least_ram, facts.most_ram);
             if ram != machine.ram_gib {
                 save(app, id, "ram", move |machine| machine.ram_gib = ram);
