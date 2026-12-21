@@ -2,6 +2,7 @@
 //! xHCI 1.1 (`qemu-xhci`, `1b36:000d`, class `0C:03:30`) PCIe controller with:
 //! - Ports 1–2: USB 2.0 HID Boot Keyboard and Absolute Tablet (pre-OS, WinPE, pre-`0.4.0` Windows)
 //! - Ports 5–6: USB 3.0 BOT Mass Storage CD-ROM (`--cdrom` and `--answer-disc`)
+//! - Port 9: Removable USB 3.0 BOT read-write disk (`--usb-stick`)
 //!
 //! Enables stock EDK2 `edk2-aarch64-code.fd` and Windows 11 ARM64 WinPE to boot ISOs directly
 //! over `guesthouse-vmm` with zero QEMU and working USB keyboard/tablet input.
@@ -14,6 +15,7 @@ mod regs;
 mod ring_exec;
 mod storage;
 mod trb;
+mod usb_stick;
 
 pub use camera::CameraSocketServer;
 pub use passthrough::AttachedUsbInfo;
@@ -32,6 +34,7 @@ use regs::*;
 use ring_exec::{complete_transfer_td, process_command, wake_ep};
 use storage::UsbMassStorageCdrom;
 use trb::{EventRing, RingCursor, Trb};
+use usb_stick::UsbMassStorageStick;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
@@ -47,12 +50,19 @@ pub struct XhciConfig {
     pub intx_intid: u32,
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
+    pub usb_stick: Option<PathBuf>,
 }
 
 impl Default for XhciConfig {
     fn default() -> Self {
         let bdf = PciBdf::new(0, 6, 0);
-        Self { bdf, intx_intid: INTID_PCIE_INTA + (u32::from(bdf.dev) % 4), cdrom: None, answer_disc: None }
+        Self {
+            bdf,
+            intx_intid: INTID_PCIE_INTA + (u32::from(bdf.dev) % 4),
+            cdrom: None,
+            answer_disc: None,
+            usb_stick: None,
+        }
     }
 }
 
@@ -141,11 +151,16 @@ struct XhciState {
     camera: UsbUvcCamera,
     cdrom: Option<UsbMassStorageCdrom>,
     answer_disc: Option<UsbMassStorageCdrom>,
+    usb_stick: Option<UsbMassStorageStick>,
     passthrough: [Option<UsbPassthroughDevice>; 3], // Ports 4 (USB2), 7 (USB3), 8 (USB3)
 }
 
 impl XhciState {
-    fn new(cdrom: Option<UsbMassStorageCdrom>, answer_disc: Option<UsbMassStorageCdrom>) -> Self {
+    fn new(
+        cdrom: Option<UsbMassStorageCdrom>,
+        answer_disc: Option<UsbMassStorageCdrom>,
+        usb_stick: Option<UsbMassStorageStick>,
+    ) -> Self {
         let mut ports = std::array::from_fn(|_| PortState::disconnected());
         ports[PORT_HID_KEYBOARD - 1] = PortState::connected(SPEED_HIGH);
         ports[PORT_HID_TABLET - 1] = PortState::connected(SPEED_HIGH);
@@ -154,6 +169,9 @@ impl XhciState {
         }
         if answer_disc.is_some() {
             ports[PORT_ANSWER_DISC - 1] = PortState::connected(SPEED_SUPER);
+        }
+        if usb_stick.is_some() {
+            ports[PORT_USB_STICK - 1] = PortState::connected(SPEED_SUPER);
         }
         Self {
             usbcmd: 0,
@@ -171,6 +189,7 @@ impl XhciState {
             camera: UsbUvcCamera::new(),
             cdrom,
             answer_disc,
+            usb_stick,
             passthrough: [None, None, None],
         }
     }
@@ -199,6 +218,9 @@ impl XhciState {
         if let Some(ref mut ad) = self.answer_disc {
             ad.reset();
         }
+        if let Some(ref mut stick) = self.usb_stick {
+            stick.reset();
+        }
         for dev in self.passthrough.iter_mut().flatten() {
             dev.reset();
         }
@@ -214,6 +236,7 @@ impl XhciState {
             PORT_ANSWER_DISC => self.answer_disc.as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_PASSTHROUGH_USB3_A => self.passthrough[1].as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_PASSTHROUGH_USB3_B => self.passthrough[2].as_mut().map(|d| d as &mut dyn UsbDevice),
+            PORT_USB_STICK => self.usb_stick.as_mut().map(|d| d as &mut dyn UsbDevice),
             _ => None,
         }
     }
@@ -261,6 +284,10 @@ impl XhciPci {
             }
             None => None,
         };
+        let usb_stick = match cfg.usb_stick {
+            Some(ref path) => Some(UsbMassStorageStick::open(path)?),
+            None => None,
+        };
         let msix = Arc::new(MsixState::new(MSIX_VECTORS, 0, MSIX_TABLE_OFF, 0, MSIX_PBA_OFF));
         let bars = [BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem64 { prefetchable: false } }];
         Ok(Self {
@@ -274,7 +301,7 @@ impl XhciPci {
             pci_intx_pending: AtomicBool::new(false),
             cd_rd_bytes,
             pci_cfg: Mutex::new(PciConfigRegs::default()),
-            state: Mutex::new(XhciState::new(cdrom, answer_disc)),
+            state: Mutex::new(XhciState::new(cdrom, answer_disc, usb_stick)),
         })
     }
 
