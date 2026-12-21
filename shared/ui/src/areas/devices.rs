@@ -296,6 +296,8 @@ pub enum DevicesAction {
     PluginLicense(String),
     PluginZipLicense,
     PluginPermission(usize),
+    AlwaysApprovePlugin,
+    ForgetPluginApproval(String),
     /// Take one of the user's plugins off every machine and delete it; asks first.
     RemovePlugin(String),
     /// Take what is typed in this field, from its button or Enter.

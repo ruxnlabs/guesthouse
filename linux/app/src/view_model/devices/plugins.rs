@@ -43,6 +43,9 @@ fn row(fact: &PluginFact, free: bool) -> NoteVm<DevicesAction> {
     if manifest.run() != Run::Nothing {
         buttons.push(button("Log", DevicesAction::PluginLog(id.clone()), true, false));
     }
+    if fact.remembered {
+        buttons.push(button("Forget approval", DevicesAction::ForgetPluginApproval(id.clone()), free, false));
+    }
     if fact.license.is_some() {
         buttons.push(button("License", DevicesAction::PluginLicense(id.clone()), true, false));
     }
@@ -238,7 +241,7 @@ mod tests {
             folder_sha256: Some("0".repeat(64)),
             settings: Default::default(),
         };
-        let row = row(&PluginFact { on, run: None, license: None }, true);
+        let row = row(&PluginFact { remembered: false, on, run: None, license: None }, true);
         row.buttons
             .into_iter()
             .filter(|button| button.label.starts_with("Turn"))

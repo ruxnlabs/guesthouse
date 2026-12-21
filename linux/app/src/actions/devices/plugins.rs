@@ -5,6 +5,8 @@
 //! A plugin that is on has a row for each of its settings, found again by its index among the card's
 //! setting rows, which a running machine's plugin is told at once.
 
+mod remember;
+
 use super::{Asked, DevicesMsg};
 use crate::actions::PathFor;
 use crate::app::{App, Message};
@@ -23,6 +25,8 @@ use guesthouse_ui::areas::dialogs::PluginDetailsVm;
 use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::path::PathBuf;
 
+const TRUST_NOTE: &str = "Always approve turns this plugin on for this machine and remembers the same permissions for signed updates from the same publisher. Unsigned plugins require the exact same files. You can forget this approval at any time.";
+
 /// How many ticks what was read is kept before it is read again while the card shows, as how a
 /// plugin runs changes by itself.
 const READ_AGAIN_TICKS: u32 = 3;
@@ -30,6 +34,7 @@ const READ_AGAIN_TICKS: u32 = 3;
 /// One plugin as it stands on a machine, and how it runs while the machine does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginFact {
+    pub remembered: bool,
     pub on: OnMachine,
     pub run: Option<PluginRun>,
     pub license: Option<std::sync::Arc<str>>,
@@ -89,7 +94,12 @@ pub fn read_facts(context: &guesthouse_app_core::context::Context, machine: &Mac
         .map(|on| {
             let run = state.plugins.get(&on.entry.manifest.id).cloned();
             let license = license_text(&on.entry.folder);
-            PluginFact { on, run, license }
+            PluginFact {
+                remembered: remember::file(context, machine, &on.entry.manifest.id).is_file(),
+                on,
+                run,
+                license,
+            }
         })
         .collect();
     PluginFacts { machine: machine.id.clone(), plugins, problems: listing.problems }
@@ -332,7 +342,14 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
         app.problem(problem.0);
         return;
     }
+    if remember::approved(&app.context, machine, manifest, package.folder(), &package.sha256) {
+        let machine = machine.clone();
+        let hash = package.sha256.clone();
+        app.areas.devices.plugins.package = Some(package);
+        return install_zip(app, &machine, &hash, false);
+    }
     let mut lines = sentences(manifest);
+    lines.push(TRUST_NOTE.to_owned());
     lines.insert(
         0,
         format!("Plugin ID: {}. Installing replaces any user copy with this ID on this PC.", manifest.id),
@@ -354,7 +371,7 @@ pub fn review_zip(app: &mut App, id: String, result: Result<Box<Package>, String
     app.areas.devices.question = Some((id, question));
 }
 
-pub fn install_zip(app: &mut App, machine: &Machine, agreed: &str) {
+pub fn install_zip(app: &mut App, machine: &Machine, agreed: &str, remember: bool) {
     let Some(package) = app.areas.devices.plugins.package.take() else { return };
     if package.sha256 != agreed {
         return;
@@ -369,6 +386,9 @@ pub fn install_zip(app: &mut App, machine: &Machine, agreed: &str) {
         let id = &entry.manifest.id;
         match enable(context, &machine, id, Some(&package.sha256)).map_err(|e| e.0)? {
             Enabling::Done => {
+                if remember {
+                    remember::save(context, &machine, id, &package.sha256)?;
+                }
                 let name = &entry.manifest.name;
                 if entry.manifest.guest.windows.is_some() {
                     Ok(format!("{name} is on. Windows installation is pending the next machine start."))
@@ -409,10 +429,17 @@ pub fn turn_on(app: &mut App, machine: &Machine, id: &str) {
     }
     let Some(sha256) = fact.on.folder_sha256.clone() else { return };
     let manifest = &fact.on.entry.manifest;
+    if remember::approved(&app.context, machine, manifest, &fact.on.entry.folder, &sha256) {
+        return switch(app, machine, id, true, Some(sha256));
+    }
     let asked = Asked::PluginConsent {
         id: id.to_owned(),
         name: manifest.name.clone(),
-        sentences: sentences(manifest),
+        sentences: {
+            let mut v = sentences(manifest);
+            v.push(TRUST_NOTE.to_owned());
+            v
+        },
         permissions: permissions(manifest),
         sha256,
     };
@@ -422,6 +449,29 @@ pub fn turn_on(app: &mut App, machine: &Machine, id: &str) {
 /// Turns it on, once the user said yes to the folder with the SHA-256 `agreed` when that was asked, or
 /// off. One whose folder changed while they were asked isn't turned on, and Turn On asks again.
 pub fn switch(app: &mut App, machine: &Machine, id: &str, on: bool, agreed: Option<String>) {
+    switch_inner(app, machine, id, on, agreed, false)
+}
+
+pub fn forget(app: &mut App, machine: &Machine, id: &str) {
+    if fact(app, machine, id).is_none() {
+        return;
+    }
+    let path = remember::file(&app.context, machine, id);
+    run(app, "forget plugin approval", move |_| match std::fs::remove_file(path) {
+        Ok(()) => Ok(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    });
+}
+
+pub fn switch_inner(
+    app: &mut App,
+    machine: &Machine,
+    id: &str,
+    on: bool,
+    agreed: Option<String>,
+    remember: bool,
+) {
     let (machine, id) = (machine.clone(), id.to_owned());
     run(app, "plugin on or off", move |context| {
         if !on {
@@ -429,7 +479,12 @@ pub fn switch(app: &mut App, machine: &Machine, id: &str, on: bool, agreed: Opti
             return Ok(String::new());
         }
         match enable(context, &machine, &id, agreed.as_deref()).map_err(|failure| failure.0)? {
-            Enabling::Done => Ok(String::new()),
+            Enabling::Done => {
+                if remember {
+                    remember::save(context, &machine, &id, agreed.as_deref().ok_or("No reviewed folder")?)?;
+                }
+                Ok(String::new())
+            }
             Enabling::Asks { .. } if agreed.is_some() => {
                 Err(format!("{id} changed while you were asked, so it isn't on. Turn On asks again."))
             }

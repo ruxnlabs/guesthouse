@@ -228,7 +228,16 @@ pub fn act(app: &mut App, action: DevicesAction) {
             let state = &mut app.areas.devices;
             state.explained = if state.explained.as_deref() == Some(&row) { None } else { Some(row) };
         }
-        DevicesAction::Answer(yes) => answered(app, yes),
+        DevicesAction::AlwaysApprovePlugin
+            if !app.areas.devices.plugins.changing
+                && app.areas.devices.question.as_ref().is_some_and(|(vm, q)| {
+                    vm == &machine.id && matches!(q, Asked::PluginConsent { .. } | Asked::InstallZip { .. })
+                }) =>
+        {
+            answered(app, true, true)
+        }
+        DevicesAction::ForgetPluginApproval(plugin) => plugins::forget(app, &machine, &plugin),
+        DevicesAction::Answer(yes) => answered(app, yes, false),
         // The steps run in the guest, so only in a machine that runs.
         DevicesAction::RunRecipeAgain if running => app.launch_task(&machine, RECIPE_TASK, None),
         DevicesAction::RunLeanAgain if running => app.launch_task(&machine, LEAN_TASK, None),
@@ -389,7 +398,7 @@ fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
     }
 }
 
-fn answered(app: &mut App, yes: bool) {
+fn answered(app: &mut App, yes: bool, remember: bool) {
     let Some((id, asked)) = app.areas.devices.question.take() else { return };
     if !yes {
         app.areas.devices.plugins.package = None;
@@ -408,8 +417,10 @@ fn answered(app: &mut App, yes: bool) {
         Asked::RootStep { .. } => {}
         Asked::WindowsDriver(hint) => usb::driver::confirm(app, &machine, *hint),
         Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
-        Asked::InstallZip { sha256, .. } => plugins::install_zip(app, &machine, &sha256),
-        Asked::PluginConsent { id, sha256, .. } => plugins::switch(app, &machine, &id, true, Some(sha256)),
+        Asked::InstallZip { sha256, .. } => plugins::install_zip(app, &machine, &sha256, remember),
+        Asked::PluginConsent { id, sha256, .. } => {
+            plugins::switch_inner(app, &machine, &id, true, Some(sha256), remember)
+        }
         Asked::RemovePlugin { id, .. } => plugins::remove(app, id),
     }
 }

@@ -251,7 +251,15 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
                         cx.on(act(DevicesAction::PluginPermission(index))),
                     ));
                 }
-                Some((license, (!permissions.is_empty()).then_some(links)))
+                links = links.child(clickable_btn(
+                    "plugin-always-approve",
+                    "Always approve",
+                    BtnKind::Secondary,
+                    true,
+                    cx.p,
+                    cx.on(act(DevicesAction::AlwaysApprovePlugin)),
+                ));
+                Some((license, Some(links)))
             } else {
                 None
             };
