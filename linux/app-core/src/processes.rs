@@ -44,6 +44,18 @@ impl Qemu {
         names_slot(context, &self.words, slot)
     }
 
+    /// The grant is the driver's logical size. No resident page count follows from it.
+    pub fn ram_grant_mib(&self, context: &Context, slot: u8) -> Option<u64> {
+        if !self.words.iter().any(|word| word.starts_with(b"hv-balloon,id=ghram,")) {
+            return None;
+        }
+        let socket = context.run_folder(Some(slots::number(slot))).join(MAIN_SOCKET);
+        let request = crate::monitor::Command::bare("query-balloon");
+        let (pid, reply) = crate::monitor::ask_with_listener(&socket, &request)?;
+        let bytes = reply["return"]["actual"].as_u64()?;
+        (pid == self.seen.pid && self.seen.is_alive(context) && bytes > 0).then_some(bytes >> 20)
+    }
+
     /// Read the current arguments of a previously identified VM without scanning all of /proc again.
     pub(crate) fn in_slot(context: &Context, seen: Seen, machine: &Machine) -> Option<Self> {
         let qemu = Self { seen, words: process_words(context, seen.pid)? };
@@ -60,6 +72,16 @@ impl Qemu {
     pub fn boot_ram_gib(&self) -> Option<u32> {
         let amount = self.ram_option()?.split(',').next()?;
         amount.strip_prefix("size=").unwrap_or(amount).strip_suffix('G')?.parse().ok()
+    }
+
+    /// Guest memory can grow beyond the boot allocation on a VM with a hot-add range.
+    pub(crate) fn max_ram_gib(&self) -> Option<u32> {
+        let boot = self.boot_ram_gib()?;
+        let max = self.ram_option()?.split(',').find_map(|field| field.strip_prefix("maxmem="));
+        match max {
+            Some(value) => Some(boot.max(value.strip_suffix('G')?.parse().ok()?)),
+            None => Some(boot),
+        }
     }
 
     /// Whether this is the VM of `machine`.
