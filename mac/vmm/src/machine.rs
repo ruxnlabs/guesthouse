@@ -4,6 +4,8 @@
 //! control server, `SIGTERM`/`SIGINT` handling, and clean shutdown teardown.
 
 mod cli;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod control_target;
 mod input;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
