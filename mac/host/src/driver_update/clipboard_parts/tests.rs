@@ -126,8 +126,14 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
     }
-    assert_eq!(parse("guesthouse: clipboard-helper ok ready-v7").helper, Some(Said::HelperIn { sign_in: false, version: 7 }));
-    assert_eq!(parse("guesthouse: clipboard-helper ok sign-in-v7").helper, Some(Said::HelperIn { sign_in: true, version: 7 }));
+    assert_eq!(
+        parse("guesthouse: clipboard-helper ok ready-v7").helper,
+        Some(Said::HelperIn { sign_in: false, version: 7 })
+    );
+    assert_eq!(
+        parse("guesthouse: clipboard-helper ok sign-in-v7").helper,
+        Some(Said::HelperIn { sign_in: true, version: 7 })
+    );
 }
 
 #[test]
