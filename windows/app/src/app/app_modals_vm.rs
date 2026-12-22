@@ -15,8 +15,9 @@ pub(super) fn palette_vm(main: &Main) -> PaletteVm {
     let entries = found
         .into_iter()
         .map(|e| PaletteEntryVm {
-            key: e.key.clone(),
             group: e.group.heading(),
+            shows: e.shows(),
+            key: e.key,
             title: e.name,
             subtitle: e.hint,
             shortcut: String::new(),
@@ -58,7 +59,7 @@ pub(super) fn settings_vm(main: &Main) -> SettingsVm {
 
     let look_env_disabled = super::looking_turned_off();
     SettingsVm {
-        open: main.page == Page::AppSettings,
+        open: main.settings_open(),
         installed: main.installed,
         autostart: main.opens_at_sign_in,
         look_by_itself: main.preferences.look_by_itself && !look_env_disabled,

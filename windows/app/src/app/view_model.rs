@@ -40,21 +40,18 @@ pub fn build(main: &Main) -> AppModel {
     sorted.sort_by_key(|m| state_sort_rank(m.state));
     let machines: Vec<MachineVm> = sorted.iter().map(|m| machine_vm(main, m)).collect();
 
-    let (title_version, news) = (
-        main.status()
-            .map(|s| format!("v{}", s.version))
-            .unwrap_or_else(|| format!("v{}", guesthouse_control::WINDOWS_VERSION)),
-        main.news.as_ref().map(|n| n.text.clone()),
-    );
+    let title_version = main
+        .status()
+        .map(|s| format!("v{}", s.version))
+        .unwrap_or_else(|| format!("v{}", guesthouse_control::WINDOWS_VERSION));
 
     AppModel {
         title_version,
-        machine_bar: main.machine_bar,
+        machine_bar: main.preferences.machine_bar,
         active_tab: tab_for_section(main.section),
         selected_machine: main.selected.clone().or_else(|| machines.first().map(|m| m.name.clone())),
         service,
         machines,
-        news,
         more_menu_open: main.more_menu_open,
         theme: main.theme,
         accent: main.accent,
@@ -72,11 +69,18 @@ pub fn build(main: &Main) -> AppModel {
     }
 }
 
+/// What stands in for the page. The window draws Settings and All Machines only for a service that's
+/// ready, so while one of them shows it is told so: Settings is where an update is, which puts a
+/// service of another version right.
 fn service_view(main: &Main) -> ServiceView {
+    if main.settings_open() {
+        return ServiceView::Ready;
+    }
     match &main.seen {
         Ok(_) => {
             if let Some(m) = main.machine()
                 && m.needs_owner
+                && !main.all_machines
             {
                 ServiceView::NeedsOwner {
                     note: format!(
@@ -220,6 +224,10 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         console: Some(console),
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
+        specs: crate::specs::of(m),
+        // The service doesn't say how much memory this PC has or how much a machine holds, and the
+        // app reads neither, so there is no card for it.
+        memory: None,
         preview_image,
         preview_age,
         compute_summary: format!("{} · {} vCPU", say_memory(m.memory_mb), m.processors),
@@ -232,8 +240,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         access_summary: if m.remote_view { "Remote View On".into() } else { "Remote View Off".into() },
         access_detail: if m.allow_mcp { "MCP Allowed".into() } else { "MCP Off".into() },
         needs_restart_banner: m.problem.clone().or_else(|| {
-            (!main.restart_line_closed && matches!(main.hyper_v(), HyperV::RestartPending))
-                .then(|| crate::hyper_v::HOME_LINE.to_owned())
+            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,

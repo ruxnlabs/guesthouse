@@ -134,7 +134,7 @@ fn a_second_look_while_one_goes_on_starts_nothing_and_an_old_answer_changes_noth
 }
 
 #[test]
-fn put_aside_hides_the_dot_until_the_app_next_starts() {
+fn put_aside_is_said_in_settings_only_until_the_app_next_starts() {
     let (mut updates, _) = found("0.14.0", false);
     updates.step(Input::PutAside, NOW);
     assert!(!updates.dot());

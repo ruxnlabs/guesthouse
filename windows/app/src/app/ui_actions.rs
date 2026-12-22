@@ -15,11 +15,13 @@ use crate::update;
 impl Main {
     /// Handles a user action emitted from the shared GPUI view.
     pub(super) fn handle_ui_action(&mut self, action: UiAction) {
+        let closed_palette = self.closed_palette.take();
         match action {
             UiAction::CloseWindow | UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
-            UiAction::ToggleMachineBar => self.machine_bar = !self.machine_bar,
+            UiAction::ToggleMachineBar => self.toggle_machine_bar(),
             UiAction::SelectMachine(name) => {
                 self.more_menu_open = false;
+                self.leave_for_a_machine();
                 self.enter(name, self.section);
             }
             UiAction::SelectTab(guesthouse_ui::TabId::Plugins) => {}
@@ -30,13 +32,13 @@ impl Main {
                     && let Some(first) =
                         self.status().and_then(|s| view_model::preferred_machine_name(&s.machines))
                 {
-                    self.page = Page::Machine;
                     self.select(Some(first));
                 }
+                self.leave_for_a_machine();
             }
-            UiAction::StartMachine(_) => self.ask(Job::Start),
-            UiAction::StopMachine(_) => self.ask(Job::Stop),
-            UiAction::OpenScreen(_) => self.update(Message::Screen),
+            UiAction::StartMachine(name) => self.ask_of(name, Job::Start),
+            UiAction::StopMachine(name) => self.ask_of(name, Job::Stop),
+            UiAction::OpenScreen(name) => self.open_screen(name),
             UiAction::ToggleMoreMenu => self.more_menu_open = !self.more_menu_open,
             UiAction::CloseMoreMenu => self.more_menu_open = false,
             UiAction::OpenNewMachine => {
@@ -61,11 +63,9 @@ impl Main {
                 self.more_menu_open = false;
                 self.update(Message::OpenPalette);
             }
-            UiAction::CloseModal => self.close_active_modal(),
-            UiAction::DismissToast | UiAction::DismissNews => {
-                self.news = None;
-                self.restart_line_closed = true;
-            }
+            UiAction::CloseModal => self.close_the_open_one(),
+            // The line that Windows has to restart isn't a message, and stays until it has.
+            UiAction::DismissToast | UiAction::DismissNews => self.news = None,
             UiAction::CopyText(text) => self.update(Message::Copy(text)),
             UiAction::BrowseInstallerIso => self.browse(),
             UiAction::BrowseSharedFolder => self.browse_folder(FolderFor::Form),
@@ -78,7 +78,7 @@ impl Main {
                 } else {
                     guesthouse_ui::CustomThemeColors::dark_preset()
                 };
-                self.prefer(|p| p.custom_theme = next);
+                self.set_colors(|colors| *colors = next);
             }
             UiAction::ToggleAppAutostart => self.set_sign_in(!self.opens_at_sign_in),
             UiAction::ToggleAutoUpdate => {
@@ -115,7 +115,7 @@ impl Main {
                 self.more_menu_open = false;
                 self.deleting = Some(name);
             }
-            UiAction::CancelInstall(_) => self.ask(Job::Stop),
+            UiAction::CancelInstall(name) => self.ask_of(name, Job::Stop),
             UiAction::ToggleRemoteView(_) => self.toggle_remote_view(),
             UiAction::RequestRemotePin(_) => self.ask_remote_view(Ask::OpenPairing),
             UiAction::StopRemotePairing => self.ask_remote_view(Ask::StopPairing),
@@ -264,7 +264,10 @@ impl Main {
                 self.palette_key(if delta < 0 { Key::Up } else { Key::Down });
             }
             UiAction::PaletteRunKey(key) => self.run_palette(&key),
-            UiAction::PaletteRunSelected => self.palette_key(Key::Run),
+            UiAction::PaletteRunSelected => match closed_palette {
+                Some(closed) if self.palette.is_none() => self.run_closed_palette(closed),
+                _ => self.palette_key(Key::Run),
+            },
             UiAction::SelectReportMachine(idx) => self.update(Message::ReportMachine(Some(idx))),
             UiAction::SelectReportKind(idx) => self.update(Message::ReportKind(Some(idx))),
             UiAction::PrepareReport => self.prepare_report(),
@@ -290,11 +293,15 @@ impl Main {
         self.follow_remote_view();
     }
 
-    fn close_active_modal(&mut self) {
-        self.palette = None;
+    /// Closes what's on top, and only that: a question is answered with no, then the palette, then
+    /// the sheet, then Settings, which is the page under them.
+    fn close_the_open_one(&mut self) {
         self.more_menu_open = false;
-        self.answer_active_dialog(false);
-        if matches!(self.page, Page::New | Page::Report | Page::AppSettings) {
+        if self.asking() {
+            self.answer_active_dialog(false);
+        } else if let Some(palette) = self.palette.take() {
+            self.closed_palette = self.settings_open().then_some(palette);
+        } else {
             self.back();
         }
     }
@@ -429,10 +436,10 @@ impl Main {
             TextFieldId::PortForwardGuest => self.pending_fwd_guest = value,
             TextFieldId::ReportNote => self.report.what = value,
             TextFieldId::ReportContact => self.report.contact = value,
-            TextFieldId::CustomBgColor => self.prefer(|p| p.custom_theme.bg = value),
-            TextFieldId::CustomSurfaceColor => self.prefer(|p| p.custom_theme.surface = value),
-            TextFieldId::CustomTextColor => self.prefer(|p| p.custom_theme.text = value),
-            TextFieldId::CustomAccentColor => self.prefer(|p| p.custom_theme.accent = value),
+            TextFieldId::CustomBgColor => self.set_colors(|colors| colors.bg = value),
+            TextFieldId::CustomSurfaceColor => self.set_colors(|colors| colors.surface = value),
+            TextFieldId::CustomTextColor => self.set_colors(|colors| colors.text = value),
+            TextFieldId::CustomAccentColor => self.set_colors(|colors| colors.accent = value),
             // The areas' fields: this app shows none of the areas.
             TextFieldId::Display(_)
             | TextFieldId::Storage(_)
