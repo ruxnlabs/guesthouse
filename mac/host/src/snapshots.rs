@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 
 /// How long a start or a snapshot waits for the machine's folder lock. Clearing up after a run takes
 /// a few seconds when one of its processes has to be killed.
-const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Said of a snapshot the index no longer has, as the Linux host says it.
