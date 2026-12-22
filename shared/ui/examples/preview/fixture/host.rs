@@ -1,5 +1,6 @@
 //! Whose app the preview is: each host's words, its tabs, and what only it shows.
 
+use super::{devices, display, network, storage};
 use guesthouse_ui::{
     AppModel, ConsoleVm, HostText, UseRowVm,
     areas::{
@@ -18,7 +19,7 @@ pub fn dress(model: &mut AppModel, host: &str) {
 }
 
 fn mac(model: &mut AppModel) {
-    areas(model);
+    areas(model, true);
     model.host = HostText::macos();
     model.areas.dialogs.hide_run_setup = true;
     model.areas.dialogs.mac_settings = Some(MacSettingsVm {
@@ -33,7 +34,7 @@ fn mac(model: &mut AppModel) {
 }
 
 fn linux(model: &mut AppModel) {
-    areas(model);
+    areas(model, false);
     model.host = HostText::linux();
     model.areas.dialogs.preferences =
         Some(PreferencesVm { tray: true, notifications: true, shortcuts_to_guest: true });
@@ -63,9 +64,15 @@ fn windows(model: &mut AppModel) {
 }
 
 /// The tabs and the main menu of the hosts whose pages are the areas'.
-fn areas(model: &mut AppModel) {
+fn areas(model: &mut AppModel, mac: bool) {
     model.tabs = Some(placement::tabs());
     model.areas_only = true;
     model.areas.dialogs.menu = true;
     model.areas.dialogs.keys = true;
+    for m in &mut model.machines {
+        display::dress(m, mac);
+        devices::dress(m, mac);
+        network::dress(m, mac);
+        storage::dress(m, mac);
+    }
 }

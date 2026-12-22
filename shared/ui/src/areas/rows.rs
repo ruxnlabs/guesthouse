@@ -1,15 +1,17 @@
-//! The rows the Display and Devices areas draw their cards with: a switch, a row of chips, a row that
-//! says something with buttons at its end. Each row can have a longer explanation behind a small
-//! button after its title, as the GTK app's info buttons, which opens under the row; a host keeps
-//! which one is open.
+//! The rows the areas make their sections of: a switch, a choice, a row that says something with
+//! buttons at its end, and a question. Each row can have a longer explanation behind a small button
+//! after its title, which opens under the row; a host keeps which one is open.
 
 use crate::areas::PageCx;
 use crate::areas::display::{ButtonVm, ChoiceVm, NoteVm, SwitchVm};
-use crate::components::{BtnKind, card, clickable_btn, toggle_switch};
+use crate::components::{
+    BtnKind, DivWhenExt, Section, WORDS_LEAST, clickable_btn, row_words, section, section_block,
+    toggle_switch,
+};
 use crate::model::UiAction;
 use gpui::{
-    AnyElement, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 use std::fmt::Debug;
 
@@ -28,41 +30,65 @@ pub(crate) struct RowText<'a> {
 }
 
 /// Labels this long in all go under a row's title rather than at its end.
-const CHIPS_AT_END_MOST: usize = 36;
+const CHOICES_AT_END_MOST: usize = 44;
 
-/// A card with its title and, under it, a line such as why nothing on it can change now.
-pub(crate) fn titled_card(cx: &PageCx, title: &str, note: &str) -> Div {
-    let p = cx.p;
-    let mut out = card(p).child(
-        div()
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text)
-            .child(title.to_owned()),
-    );
-    if !note.is_empty() {
-        out = out.child(div().text_size(px(12.0)).text_color(p.amber).child(note.to_owned()));
-    }
-    out
+/// A section with its title and, under it, a line such as why nothing in it can change now.
+pub(crate) fn titled(cx: &PageCx, title: &str, note: &str) -> Section {
+    section(title, cx.p).note(note)
 }
 
-/// The first row of a card with no title: a row draws a divider above itself, which only parts
-/// it from a title or another row, so here it goes.
-pub(crate) fn first_row(row: Div) -> Div {
-    row.border_t_0().pt(px(0.0))
+/// A line under a section's rows: a note, or a problem in the section's own words.
+pub(crate) fn section_line(cx: &PageCx, text: &str, is_error: bool) -> Div {
+    let p = cx.p;
+    div()
+        .w_full()
+        .py(px(9.0))
+        .text_size(px(12.5))
+        .text_color(if is_error { p.red } else { p.muted })
+        .child(text.to_owned())
 }
 
-/// A line under a card's rows: a note, or a problem in the card's own words.
-pub(crate) fn card_line(cx: &PageCx, text: &str, is_error: bool) -> Div {
+/// The small button that opens or closes a longer explanation.
+pub(crate) fn info_button(cx: &PageCx, id: &str, open: bool, action: UiAction) -> Stateful<Div> {
     let p = cx.p;
-    div().text_size(px(12.0)).text_color(if is_error { p.red } else { p.subtext }).child(text.to_owned())
+    let hover = p.surface1;
+    div()
+        .id(SharedString::from(format!("{id}-info")))
+        .role(Role::Button)
+        .aria_label("What this does")
+        .aria_expanded(open)
+        .size(px(18.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(if open { p.surface1 } else { p.surface0 })
+        .hover(move |s| s.bg(hover))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if open { p.text } else { p.subtext })
+        .cursor(CursorStyle::PointingHand)
+        .on_click(cx.on(action))
+        .child("?")
+}
+
+/// The explanation itself.
+pub(crate) fn explanation(cx: &PageCx, text: &str) -> Div {
+    let p = cx.p;
+    div()
+        .w_full()
+        .rounded(px(14.0))
+        .bg(p.surface0)
+        .px(px(14.0))
+        .py(px(10.0))
+        .text_size(px(12.5))
+        .text_color(p.subtext)
+        .child(text.to_owned())
 }
 
 /// A row: the title with its info button, the subtitle, the control at its end, and under it what
 /// `below` holds and the explanation while it's open.
-/// The least width a row's words keep before its controls go under them.
-const WORDS_LEAST: f32 = 240.0;
-
 pub(crate) fn row(
     cx: &PageCx,
     text: RowText,
@@ -72,75 +98,29 @@ pub(crate) fn row(
 ) -> Div {
     let RowText { id, title, subtitle, info } = text;
     let p = cx.p;
-    let open = explain.open == Some(id);
-    let mut heading = div().flex().items_center().gap(px(6.0)).child(
-        div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(title.to_owned()),
-    );
-    if !info.is_empty() {
-        heading = heading.child(
-            div()
-                .id(SharedString::from(format!("{id}-info")))
-                .w(px(17.0))
-                .h(px(17.0))
-                .rounded_full()
-                .border_1()
-                .border_color(if open { p.accent } else { p.border_strong })
-                .bg(if open { p.accent_bg } else { p.surface0 })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if open { p.text } else { p.subtext })
-                .cursor(CursorStyle::PointingHand)
-                .on_click(cx.on((explain.action)(id.to_owned())))
-                .child("i"),
-        );
-    }
+    let open = explain.open == Some(id) && !info.is_empty();
+    let info_dot = (!info.is_empty()).then(|| info_button(cx, id, open, (explain.action)(id.to_owned())));
     // The words keep a width of their own; where the controls don't fit beside them, the controls
     // go under them, at the row's end, instead of reaching past the card's edge.
-    let mut words = div().flex_1().min_w(px(WORDS_LEAST)).flex().flex_col().gap(px(2.0)).child(heading);
-    if !subtitle.is_empty() {
-        words = words.child(div().text_size(px(11.5)).text_color(p.subtext).child(subtitle.to_owned()));
-    }
-    let mut top = div()
+    let words = div()
+        .flex_1()
+        .min_w(px(WORDS_LEAST))
+        .child(div().flex().items_center().gap(px(7.0)).child(row_words(title, "", p)).children(info_dot))
+        .when(!subtitle.is_empty(), |d| {
+            d.child(div().mt(px(1.0)).text_size(px(12.5)).text_color(p.muted).child(subtitle.to_owned()))
+        });
+    let top = div()
         .w_full()
+        .min_h(px(32.0))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_x(px(16.0))
+        .gap_x(px(12.0))
         .gap_y(px(8.0))
-        .child(words);
-    if let Some(end) = end {
-        top = top.child(div().ml_auto().max_w_full().child(end));
-    }
-    let mut out = div()
-        .w_full()
-        .py(px(8.0))
-        .border_t_1()
-        .border_color(p.border)
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(top);
-    if let Some(below) = below {
-        out = out.child(below);
-    }
-    if open && !info.is_empty() {
-        out = out.child(
-            div()
-                .w_full()
-                .rounded(px(8.0))
-                .bg(p.surface0)
-                .px(px(10.0))
-                .py(px(8.0))
-                .text_size(px(12.0))
-                .text_color(p.subtext)
-                .child(info.to_owned()),
-        );
-    }
-    out
+        .child(words)
+        .children(end.map(|end| div().ml_auto().max_w_full().child(end)));
+    section_block(p).child(top).children(below).children(open.then(|| explanation(cx, info)))
 }
 
 /// A switch on a row; flipping it sends `toggle(its key)`.
@@ -162,7 +142,7 @@ pub(crate) fn switch_row<K: Debug + Clone>(
     row(cx, text, explain, Some(switch.into_any_element()), None)
 }
 
-/// A row of chips; choosing one sends `choose(its key, its index)`. Long labels go under the title.
+/// A choice; picking another sends `choose(its key, its index)`. Long labels go under the title.
 pub(crate) fn choice_row<K: Debug + Clone>(
     cx: &PageCx,
     vm: &ChoiceVm<K>,
@@ -171,11 +151,14 @@ pub(crate) fn choice_row<K: Debug + Clone>(
 ) -> Div {
     let id = format!("{:?}", vm.key);
     let key = vm.key.clone();
-    let chips =
-        cx.choices(&format!("{id}-chip"), &vm.labels, vm.chosen, vm.can_edit, |n| choose(key.clone(), n));
-    let long = vm.labels.iter().map(String::len).sum::<usize>() > CHIPS_AT_END_MOST;
-    let (end, below) =
-        if long { (None, Some(chips.into_any_element())) } else { (Some(chips.into_any_element()), None) };
+    let choices =
+        cx.choices(&format!("{id}-choice"), &vm.labels, vm.chosen, vm.can_edit, |n| choose(key.clone(), n));
+    let long = vm.labels.iter().map(String::len).sum::<usize>() > CHOICES_AT_END_MOST;
+    let (end, below) = if long {
+        (None, Some(choices.into_any_element()))
+    } else {
+        (Some(choices.into_any_element()), None)
+    };
     let text = RowText { id: &id, title: &vm.title, subtitle: &vm.subtitle, info: &vm.info };
     row(cx, text, explain, end, below)
 }
@@ -203,7 +186,7 @@ pub(crate) fn buttons<A: Clone>(
     all: &[ButtonVm<A>],
     press: impl Fn(A) -> UiAction,
 ) -> Div {
-    let mut out = div().flex().items_center().gap(px(8.0));
+    let mut out = div().flex().flex_wrap().items_center().justify_end().gap(px(6.0));
     for (n, button) in all.iter().enumerate() {
         let kind = if button.destructive { BtnKind::Danger } else { BtnKind::Secondary };
         out = out.child(clickable_btn(
@@ -237,11 +220,11 @@ pub(crate) fn block(cx: &PageCx, id: &str, text: &str) -> Div {
     }
     div()
         .w_full()
-        .rounded(px(8.0))
+        .rounded(px(14.0))
         .bg(p.surface0)
-        .border_1()
-        .border_color(p.border)
-        .p(px(10.0))
+        .py(px(10.0))
+        .pl(px(14.0))
+        .pr(px(10.0))
         .flex()
         .items_start()
         .gap(px(10.0))
@@ -256,7 +239,7 @@ pub(crate) fn block(cx: &PageCx, id: &str, text: &str) -> Div {
         ))
 }
 
-/// A question asked in the card, where the person is looking: its words, commands to copy if it has
+/// A question asked in the section, where the person is looking: its words, commands to copy if it has
 /// them, and its buttons. With no confirm button it only tells, and its one button closes it.
 pub(crate) fn question(
     cx: &PageCx,
@@ -269,22 +252,22 @@ pub(crate) fn question(
     let destructive = vm.confirm.as_ref().is_some_and(|(_, destructive)| *destructive);
     let mut out = div()
         .w_full()
-        .rounded(px(9.0))
+        .my(px(8.0))
+        .rounded(px(14.0))
         .bg(if destructive { p.red_bg } else { p.amber_bg })
-        .border_1()
-        .border_color(if destructive { p.red } else { p.amber })
-        .p(px(12.0))
+        .px(px(14.0))
+        .py(px(12.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
                 .child(vm.title.clone()),
         );
-    let body = div().text_size(px(12.5)).text_color(p.text).child(vm.body.clone());
+    let body = div().text_size(px(13.0)).text_color(p.subtext).child(vm.body.clone());
     let mut answers = div().flex().items_center().justify_end().gap(px(8.0));
     if let Some((license, permissions)) = extra {
         // Keep both the optional details and the single decision in the same review.
@@ -296,7 +279,7 @@ pub(crate) fn question(
         out = out.child(list.child(body));
         let mut review = div().mr_auto().flex().items_center().gap(px(12.0)).child(license);
         if vm.body.lines().count() > 5 {
-            review = review.child(card_line(cx, "Scroll to review all permissions.", false));
+            review = review.child(section_line(cx, "Scroll to review all permissions.", false));
         }
         answers = answers.child(review);
     } else {

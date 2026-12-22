@@ -12,13 +12,21 @@
 //! - `staged`: changes not saved yet (the Windows app's Hardware).
 //! - `choose-folder`: the host asks for a folder; the desktop's chooser opens over the window.
 //!
+//! `dialogs.rs` and `new_machine.rs` list the states of theirs.
+//!
 //! `GUESTHOUSE_APP_HOST` is whose app it is, `mac`, `linux` or `windows`: its words, its tabs and what
 //! its areas show. Left out, it is this computer's. `GUESTHOUSE_APP_MACHINES` is `one`, `several` or
 //! `many`, and `GUESTHOUSE_APP_BAR` `off` hides the machine bar.
 
+mod devices;
+mod dialogs;
+mod display;
 mod host;
 mod machines;
+mod network;
+mod new_machine;
 mod sheets;
+mod storage;
 mod windows;
 
 use guesthouse_ui::{
@@ -66,6 +74,8 @@ pub fn model_from_env() -> AppModel {
     stage(&mut model, &state);
     let host = read("HOST");
     host::dress(&mut model, if host.is_empty() { std::env::consts::OS } else { &host });
+    dialogs::stage(&mut model, &state);
+    new_machine::stage(&mut model, &state);
     model
 }
 

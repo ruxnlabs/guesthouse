@@ -4,10 +4,10 @@
 
 use super::{bar, button, buttons, dim, group, heading, on_monitor_button, sheet};
 use crate::areas::PageCx;
-use crate::areas::display_view::rows::{Explain, RowText, row};
 use crate::areas::new_machine::{
     AccountVm, ChoiceVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
 };
+use crate::areas::rows::{Explain, RowText, row};
 use crate::components::{BtnKind, setting_row, stepper, toggle_switch};
 use crate::text_input::TextFieldId;
 use gpui::{Div, IntoElement, ParentElement, Styled, div, px};

@@ -14,6 +14,7 @@ pub mod network_view;
 pub mod new_machine;
 pub mod new_machine_view;
 pub mod placement;
+pub(crate) mod rows;
 pub mod storage;
 pub mod storage_view;
 

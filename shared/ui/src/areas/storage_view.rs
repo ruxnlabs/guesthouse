@@ -3,8 +3,8 @@
 
 mod ask;
 
-use super::display_view::rows::{Explain, RowText, row};
 use super::placement::CardId;
+use super::rows::{Explain, RowText, row};
 use super::storage::{DiskControllerVm, StorageAction, StorageArea, StorageAsk};
 use super::{Cards, PageCx};
 use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};

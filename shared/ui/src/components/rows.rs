@@ -7,7 +7,7 @@ use gpui::{
 };
 
 /// The least width a row's words keep before its control goes under them.
-const WORDS_LEAST: f32 = 230.0;
+pub(crate) const WORDS_LEAST: f32 = 230.0;
 
 /// A shadow straight down, black at `alpha`.
 fn shadow(down: f32, blur: f32, alpha: f32) -> BoxShadow {

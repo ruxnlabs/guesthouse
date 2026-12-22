@@ -3,13 +3,14 @@
 use super::devices::{
     AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, FieldVm, IconPickerVm, ProgramVm, StepperVm,
 };
-use super::display_view::rows::{
-    Explain, RowText, buttons, card_line, choice_row, first_row, note_row, question, row, switch_row,
-    titled_card,
-};
 use super::placement::CardId;
+use super::rows::{
+    Explain, RowText, buttons, choice_row, note_row, question, row, section_line, switch_row, titled,
+};
 use super::{Cards, PageCx, SharedEmit};
-use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, stepper, toggle_switch};
+use crate::components::{
+    BtnKind, DivWhenExt, Section, clickable_btn, row_words, section_block, stepper, toggle_switch,
+};
 use crate::icon_tiles;
 use crate::model::{MachineGlyph, MachineIcon, MachineTint, TabId, UiAction};
 use crate::text_input::TextFieldId;
@@ -101,14 +102,11 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ca
     });
 }
 
-/// The Icon card: the tile as the sidebar shows it, then the glyphs and the colours to pick from. A
-/// pick shows at once, in the sidebar too.
-fn icon_card(vm: &IconPickerVm, cx: &PageCx) -> Div {
+/// The Icon section: the tile as All Machines shows it, then the glyphs and the colours to pick from. A
+/// pick shows at once, in the machine bar too.
+fn icon_card(vm: &IconPickerVm, cx: &PageCx) -> Section {
     let p = cx.p;
     let current = vm.current;
-    let label = |text: &str| {
-        div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(text.to_owned())
-    };
     let glyphs = div().flex().flex_wrap().gap(px(6.0)).children(MachineGlyph::ALL.into_iter().map(|glyph| {
         let chosen = glyph == current.glyph;
         let picture = if chosen {
@@ -120,8 +118,8 @@ fn icon_card(vm: &IconPickerVm, cx: &PageCx) -> Div {
         div()
             .id(SharedString::from(format!("icon-glyph-{}", glyph.id())))
             .size(px(ICON_BUTTON))
-            .rounded(px(9.0))
-            .when(!chosen, |d| d.bg(p.surface0).border_1().border_color(p.border).hover(|s| s.bg(p.hover_bg)))
+            .rounded(px(10.0))
+            .when(!chosen, |d| d.bg(p.surface0).hover(|s| s.bg(p.surface1)))
             .flex()
             .items_center()
             .justify_center()
@@ -144,65 +142,47 @@ fn icon_card(vm: &IconPickerVm, cx: &PageCx) -> Div {
             .on_click(cx.on(act(DevicesAction::IconTint(tint))))
             .child(div().size(px(TINT_DOT)).rounded_full().bg(rgb(tint.rgb())))
     }));
-    titled_card(cx, "Icon", "")
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child(img(icon_tiles::tile(current, ICON_PREVIEW)).size(px(ICON_PREVIEW)))
-                .child(card_line(cx, "Shown beside the machine's name in the sidebar.", false)),
-        )
-        .child(label("GLYPH"))
-        .child(glyphs)
-        .child(label("COLOUR"))
-        .child(tints)
-        .child(div().flex().child(clickable_btn(
+    let head = div()
+        .w_full()
+        .py(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(14.0))
+        .child(img(icon_tiles::tile(current, ICON_PREVIEW)).size(px(ICON_PREVIEW)).flex_shrink_0())
+        .child(row_words("Icon", "Shown in the machine bar and on All Machines.", p).flex_1().min_w_0())
+        .child(clickable_btn(
             "icon-reset",
             &vm.reset_label,
             BtnKind::Secondary,
             current != vm.default,
             p,
             cx.on(act(DevicesAction::ResetIcon)),
-        )))
+        ));
+    titled(cx, "Look", "")
+        .child(head)
+        .child(section_block(p).child(row_words("Picture", "", p)).child(glyphs))
+        .child(section_block(p).child(row_words("Color", "", p)).child(tints))
 }
 
-fn card_of(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {
-    let mut out = titled_card(cx, &vm.title, &vm.note);
+fn card_of(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Section {
+    let mut out = titled(cx, &vm.title, &vm.note);
     for each in &vm.rows {
         out = out.child(devices_row(each, cx, explain));
     }
     out
 }
 
-/// The USB Devices card: its title with Look Again beside it, as the GTK group's header had, then
-/// what it says in plain words, then the devices.
-fn usb_card(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {
-    let p = cx.p;
-    let mut out = card(p)
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .child(vm.title.clone()),
-                )
-                .child(clickable_btn(
-                    "usb-look-again",
-                    "Look Again",
-                    BtnKind::Secondary,
-                    true,
-                    p,
-                    cx.on(act(DevicesAction::LookAtUsb)),
-                )),
-        )
-        .child(card_line(cx, &vm.note, false));
+/// The USB Devices section, with Look Again beside its title.
+fn usb_card(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Section {
+    let again = clickable_btn(
+        "usb-look-again",
+        "Look Again",
+        BtnKind::Secondary,
+        true,
+        cx.p,
+        cx.on(act(DevicesAction::LookAtUsb)),
+    );
+    let mut out = titled(cx, &vm.title, &vm.note).right(again);
     for each in &vm.rows {
         out = out.child(devices_row(each, cx, explain));
     }
@@ -234,10 +214,10 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
                         cx.on(act(action.clone())),
                     )
                     .into_any_element(),
-                    None => card_line(cx, "No license included.", false).into_any_element(),
+                    None => section_line(cx, "No license included.", false).into_any_element(),
                 };
                 let mut links =
-                    div().w_full().flex().items_center().flex_wrap().gap(px(6.0)).child(card_line(
+                    div().w_full().flex().items_center().flex_wrap().gap(px(6.0)).child(section_line(
                         cx,
                         "Permission details",
                         false,
@@ -245,7 +225,7 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
                 for (index, title) in permissions.iter().enumerate() {
                     links = links.child(clickable_btn(
                         format!("plugin-permission-{index}"),
-                        &format!("{title}  ›"),
+                        title,
                         BtnKind::Secondary,
                         true,
                         cx.p,
@@ -273,7 +253,7 @@ fn field_row(vm: &FieldVm, cx: &PageCx, explain: &Explain) -> Div {
         .gap(px(6.0))
         .child(div().w(px(FIELD_WIDTH)).child(input))
         .child(buttons(cx, &id, std::slice::from_ref(&vm.button), act));
-    let below = vm.error.as_deref().map(|error| card_line(cx, error, true).into_any_element());
+    let below = vm.error.as_deref().map(|error| section_line(cx, error, true).into_any_element());
     let text = RowText { id: &id, title: &vm.title, subtitle: &vm.subtitle, info: &vm.info };
     row(cx, text, explain, Some(end.into_any_element()), below)
 }
@@ -293,65 +273,39 @@ fn stepper_row(vm: &StepperVm, cx: &PageCx, explain: &Explain) -> Div {
     row(cx, text, explain, Some(control.into_any_element()), None)
 }
 
-/// The Apps tab: the switch, then the programs, then the footnote, as the GTK page has them.
+/// The Apps tab: the switch, then the programs, then the footnote.
 fn apps_page(vm: &AppsVm, cx: &PageCx, explain: &Explain, out: &mut Vec<AnyElement>) {
     let p = cx.p;
     let switch = switch_row(cx, &vm.switch, explain, |key| act(DevicesAction::Toggle(key)));
-    let mut top = card(p).child(first_row(switch));
+    let mut top = titled(cx, "", "").child(switch);
     if let Some(note) = &vm.note {
-        top = top.child(card_line(cx, note, false));
+        top = top.child(section_line(cx, note, false));
     }
     if let Some(advice) = &vm.graphics_advice {
-        top = top.child(card_line(cx, advice, false)).child(div().flex().child(clickable_btn(
+        let open = clickable_btn(
             "apps-display",
             "Open Display Settings",
             BtnKind::Secondary,
             true,
             p,
             cx.on(UiAction::SelectTab(TabId::Display)),
-        )));
+        );
+        top = top.child(said(advice, Some(open.into_any_element()), cx));
     }
     if let Some(setup) = &vm.setup {
-        top = top.child(buttons(cx, "apps-setup", std::slice::from_ref(setup), act));
+        let button = buttons(cx, "apps-setup", std::slice::from_ref(setup), act);
+        top = top.child(section_block(p).child(button));
     }
     out.push(top.into_any_element());
-    let mut list = card(p).child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(vm.heading.clone()),
-            )
-            .child(div().text_size(px(11.5)).text_color(p.muted).child(vm.count.clone().unwrap_or_default())),
-    );
+    let count = vm.count.clone().unwrap_or_default();
+    let mut list = titled(cx, &vm.heading, "")
+        .right(div().pr(px(6.0)).text_size(px(12.5)).text_color(p.muted).child(count));
     if let Some(message) = &vm.message {
-        let mut line = div()
-            .w_full()
-            .py(px(8.0))
-            .border_t_1()
-            .border_color(p.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(p.subtext).child(message.clone()));
-        if vm.try_again {
-            line = line.child(clickable_btn(
-                "apps-try-again",
-                "Try Again",
-                BtnKind::Secondary,
-                true,
-                p,
-                cx.on(act(DevicesAction::LookAtApps)),
-            ));
-        }
-        list = list.child(line);
+        let again = vm.try_again.then(|| {
+            let look = cx.on(act(DevicesAction::LookAtApps));
+            clickable_btn("apps-try-again", "Try Again", BtnKind::Secondary, true, p, look).into_any_element()
+        });
+        list = list.child(said(message, again, cx));
     }
     if vm.programs.len() > VIRTUAL_APPS_THRESHOLD {
         let (programs, list_state) = cached_programs(&vm.programs);
@@ -390,12 +344,28 @@ fn apps_page(vm: &AppsVm, cx: &PageCx, explain: &Explain, out: &mut Vec<AnyEleme
     out.push(list.into_any_element());
     out.push(
         div()
-            .px(px(4.0))
-            .text_size(px(12.0))
-            .text_color(p.subtext)
+            .px(px(6.0))
+            .text_size(px(12.5))
+            .text_color(p.muted)
             .child(vm.footnote.clone())
             .into_any_element(),
     );
+}
+
+/// A row that only says something, with a button at its end.
+fn said(words: &str, end: Option<AnyElement>, cx: &PageCx) -> Div {
+    let p = cx.p;
+    div()
+        .w_full()
+        .min_h(px(48.0))
+        .py(px(10.0))
+        .border_t_1()
+        .border_color(p.rule)
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(div().flex_1().min_w_0().text_color(p.subtext).child(words.to_owned()))
+        .children(end)
 }
 
 const ICON_SIZE: f32 = 32.0;
@@ -408,7 +378,7 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
         }
         None => div()
             .size(px(ICON_SIZE))
-            .rounded(px(7.0))
+            .rounded(px(9.0))
             .bg(p.surface1)
             .flex()
             .items_center()
@@ -422,7 +392,7 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
     let open_id = vm.id.clone();
     let open = clickable_btn(
         SharedString::from(format!("app-open-{}", vm.id)),
-        if vm.opening { "Opening..." } else { "Open" },
+        if vm.opening { "Opening…" } else { "Open" },
         BtnKind::Secondary,
         vm.can_open && !vm.opening,
         p,
@@ -442,29 +412,14 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
     );
     let row = div()
         .w_full()
-        .py(px(8.0))
+        .py(px(9.0))
         .border_t_1()
-        .border_color(p.border)
+        .border_color(p.rule)
         .flex()
         .items_center()
         .gap(px(12.0))
         .child(div().flex_shrink_0().child(icon))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .child(vm.name.clone()),
-                )
-                .child(div().text_size(px(11.5)).text_color(p.subtext).child(vm.subtitle.clone())),
-        )
+        .child(row_words(&vm.name, &vm.subtitle, p).flex_1().min_w_0())
         .child(open);
     #[cfg(target_os = "macos")]
     let row = if let Some((machine, installed)) = vm.mac_shortcut.clone() {
@@ -483,7 +438,7 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
     } else {
         row
     };
-    row.child(div().text_size(px(11.5)).text_color(p.subtext).child(if cfg!(target_os = "macos") {
+    row.child(div().text_size(px(12.5)).text_color(p.muted).child(if cfg!(target_os = "macos") {
         "In Dock Menu"
     } else {
         "In Launcher"
