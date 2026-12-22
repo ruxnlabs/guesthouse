@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! VMM process spawning, startup readiness polling, and child exit watching.
 
-use super::{Agent, PID_FILE, POLL, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
+use super::{Agent, PID_FILE, POLL, StartAsk, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::state::{Event, Status};
@@ -24,7 +24,7 @@ impl Agent {
         launch: &mut Launch,
         qemu: Option<&str>,
         pvg_host: Option<&str>,
-        share_program: Option<&str>,
+        ask: StartAsk,
     ) -> Result<(), String> {
         let id = machine.id.as_str();
         if let Some(problem) = launch.problem() {
@@ -52,8 +52,13 @@ impl Agent {
         if launch.tpm_socket.is_some() && !tpm_builtin {
             super::tpm::preflight(Some(&vmm_bin), self.shared.config.signed)?;
         }
-        let resolved_fsd =
-            self.resolve_shared_folder_native(machine, &vmm_bin, qemu_opt.as_deref(), share_program, launch)?;
+        let resolved_fsd = self.resolve_shared_folder_native(
+            machine,
+            &vmm_bin,
+            qemu_opt.as_deref(),
+            ask.share_program,
+            launch,
+        )?;
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
@@ -160,6 +165,8 @@ impl Agent {
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
         webdav::stop_leftover(&run_dir);
+        // The last run's agent may not have come to it yet.
+        kosm_helpers::stop_leftovers(&run_dir);
         for stale in [
             &launch.control_socket,
             &run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
@@ -191,7 +198,12 @@ impl Agent {
         ] {
             let _ = fs::remove_file(stale);
         }
-        crate::throwaway::prepare_run(machine, &mut launch)?;
+        if !ask.again {
+            // A guest that restarts adds to what it said: an install and a driver update read there
+            // what it said just before.
+            let _ = fs::remove_file(run_dir.join("serial.log"));
+        }
+        crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
         let agent = self.clone();
         let id = id.to_string();
         let machine_folder = PathBuf::from(&machine.folder);
@@ -314,12 +326,11 @@ impl Agent {
         kosm_helpers: kosm_helpers::KosmHelperGuard,
     ) {
         let status = child.wait();
-        let event = Event::Exited(ending::of_child(run_dir, status));
-        self.clear_up(id, run, run_dir, || {
+        let ending = ending::of_child(run_dir, status);
+        self.run_ended(id, run, run_dir, ending, || {
             drop(kosm_helpers);
             drop(webdav);
         });
-        self.apply(id, Some(run), event);
     }
 
     /// Calls the machine running once QEMU answers on its control socket.

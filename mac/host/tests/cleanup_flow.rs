@@ -295,6 +295,36 @@ fn slow_helpers_of_an_adopted_run_leave_the_next_runs_sockets() {
 }
 
 #[test]
+fn a_copy_that_deletes_itself_goes_though_another_has_the_lock_as_it_stops() {
+    let support = Support::new();
+    fs::write(support.machine().join("delete-when-stopped"), b"").unwrap();
+    let app = support.agent();
+    start(&app);
+    // As a snapshot or a `guesthouse-vm start` that looks for leftovers has it for a moment.
+    let other = start_elsewhere(&support.machine());
+    process::terminate(&support.named("machine.pid"));
+    thread::sleep(Duration::from_secs(1));
+    assert!(support.machine().exists());
+    drop(other);
+    wait_for("the copy to go", || !support.machine().exists());
+}
+
+#[test]
+fn a_start_that_waited_while_its_machine_was_deleted_is_refused() {
+    let support = Support::new();
+    let clearing_up = start_elsewhere(&support.machine());
+    let agent = support.agent();
+    let reply = thread::scope(|scope| {
+        let start = scope.spawn(|| op(&agent, "start"));
+        thread::sleep(Duration::from_millis(500));
+        fs::remove_dir_all(support.machine()).unwrap();
+        drop(clearing_up);
+        start.join().unwrap()
+    });
+    assert_eq!(reply.error.as_deref(), Some("vm was deleted when it stopped."));
+}
+
+#[test]
 fn an_agent_leaves_a_machine_that_is_being_started_alone() {
     let support = Support::new();
     let mut started = BESIDE.map(|file| support.sleeper(file));

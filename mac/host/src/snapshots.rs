@@ -310,6 +310,10 @@ pub(crate) fn lock_stopped(machines: &Path, machine: &Machine) -> Result<File, S
         }
     }
     refuse_running(machines, machine)?;
+    // The lock outlives the folder: a copy that is deleted when it stops went while this waited.
+    if !Path::new(&machine.folder).exists() {
+        return Err(format!("{} was deleted when it stopped.", machine.name));
+    }
     Ok(dir)
 }
 
@@ -321,6 +325,23 @@ pub(crate) fn lock_ended(machines: &Path, id: &str) -> Option<File> {
     let dir = File::open(machines.join(id)).or_else(|_| File::open(&run_dir)).ok()?;
     dir.try_lock().ok()?;
     crate::vmm::live_pid(&run_dir).is_none().then_some(dir)
+}
+
+/// `lock_ended`, waiting for a snapshot or another that clears up. A start is not waited for once
+/// its VMM runs.
+pub(crate) fn wait_ended(machines: &Path, id: &str) -> Option<File> {
+    let run_dir = store::run_folder(machines, id);
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        if let Some(held) = lock_ended(machines, id) {
+            return Some(held);
+        }
+        let over = crate::vmm::live_pid(&run_dir).is_some() || !machines.join(id).exists();
+        if over || Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(LOCK_POLL);
+    }
 }
 
 /// Takes a snapshot of the stopped machine `id` called `name`, at `now` in seconds since 1970, and

@@ -7,23 +7,54 @@
 //! have are ended, and no file is touched.
 
 use super::{Agent, PID_FILE, kosm_helpers, lock, webdav};
-use crate::{guest_files, input_ring, launch, snapshots};
+use crate::state::{Ending, Event, Status};
+use crate::{guest_files, input_ring, launch, snapshots, store, throwaway};
 use std::fs;
 use std::path::Path;
 
 impl Agent {
-    /// Ends what `run` of machine `id` still has and clears its run folder. `end_own` ends the
-    /// processes no slot keeps. The lock is let go on return, so the machine can start again.
-    pub(super) fn clear_up(&self, id: &str, run: u64, run_dir: &Path, end_own: impl FnOnce()) {
+    /// Clears up after `run` and says how it ended. What a throwaway machine wrote goes with the
+    /// run, but a guest that restarts still needs it.
+    pub(super) fn run_ended(
+        &self,
+        id: &str,
+        run: u64,
+        run_dir: &Path,
+        ending: Ending,
+        end_own: impl FnOnce(),
+    ) {
+        let going = lock(&self.shared.slots)
+            .get(id)
+            .is_some_and(|slot| matches!(slot.status(), Status::ShuttingDown { .. }));
+        let goes_on = ending.restarts && !going;
+        self.clear_up(id, run, run_dir, goes_on, end_own);
+        let status = self.apply(id, Some(run), Event::Exited(ending));
+        if goes_on && matches!(status, Status::Stopped | Status::Failed { .. }) {
+            self.clear_throwaway(id);
+        }
+    }
+
+    /// Clears what a throwaway machine kept for a start after a restart that did not come.
+    pub(super) fn clear_throwaway(&self, id: &str) {
         let machines = &self.shared.config.machines;
-        let held = snapshots::lock_ended(machines, id);
+        if let Some(_held) = snapshots::wait_ended(machines, id) {
+            throwaway::cleanup_after_stop(machines, id, &store::run_folder(machines, id), true);
+        }
+    }
+
+    /// Ends what `run` of machine `id` still has and clears its run folder, but for a throwaway's
+    /// copies when it `goes_on`. `end_own` ends the processes no slot keeps. The lock is let go on
+    /// return, so the machine can start again.
+    pub(super) fn clear_up(&self, id: &str, run: u64, run_dir: &Path, goes_on: bool, end_own: impl FnOnce()) {
+        let machines = &self.shared.config.machines;
+        // With the lock first: a helper takes its socket along as it ends, and it must not be the one
+        // of a start that comes in between.
+        let held = snapshots::wait_ended(machines, id);
         end_own();
-        let held = held.or_else(|| {
+        let Some(_held) = held else {
             self.end_tracked(id, run, run_dir);
-            // It may have been a snapshot or another that clears up, and over by now.
-            snapshots::lock_ended(machines, id)
-        });
-        let Some(_held) = held else { return };
+            return;
+        };
         for file in [
             PID_FILE,
             launch::INPUT_RING_FILE,
@@ -42,7 +73,9 @@ impl Agent {
         webdav::stop_leftover(run_dir);
         self.stop_host(id);
         self.stop_tpm(run_dir);
-        crate::throwaway::cleanup_after_stop(machines, id, run_dir, true);
+        if !goes_on {
+            throwaway::cleanup_after_stop(machines, id, run_dir, true);
+        }
     }
 
     /// Ends the processes the slot has of `run`, unless a newer run has the slot.

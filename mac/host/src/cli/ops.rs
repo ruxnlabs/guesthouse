@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lifecycle, snapshot, cloning, guest-channel, and USB operations for `guesthouse-vm`.
 
-use crate::agent::{Agent, Config, InstallConfig};
+use crate::agent::{Agent, Config, InstallConfig, ending::Found};
 use crate::cli::Problem;
 use crate::cli::args::UsbAction;
 use crate::protocol::{MachineState, Response};
@@ -23,6 +23,8 @@ const START_WAIT: Duration = Duration::from_secs(40);
 const STOP_WAIT: Duration = Duration::from_secs(60);
 /// How long another process may be at clearing up after the run `stop` ended.
 const CLEAR_UP_WAIT: Duration = Duration::from_secs(10);
+/// How long an agent has to start a machine again whose guest restarted instead of shutting down.
+const START_AGAIN_WAIT: Duration = Duration::from_secs(20);
 
 fn fail(msg: impl Into<String>) -> Problem {
     Problem::Failed(msg.into())
@@ -157,7 +159,7 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
         return Ok(());
     }
 
-    let agent = Agent::new(cli_agent_config(machines));
+    let agent = Agent::for_one_start(cli_agent_config(machines));
     let (tx, rx) = mpsc::channel();
     let _sub = agent.subscribe(tx);
     let reply_line = agent.handle(&req.to_string());
@@ -222,6 +224,7 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
         return Err(fail(format!("{} is not running.", machine.name)));
     };
     let ctrl = vmm::control_for_run_dir(&run_dir);
+    let found = Found::now(&run_dir);
     if force {
         let _ = ctrl.quit();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -237,8 +240,9 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
         if !process::is_running(&pid) {
-            if !finish_stopped_cleanup(machines, id, &run_dir, &pid_file, CLEAR_UP_WAIT) {
-                return Err(fail(format!("{} stopped, but something started it again.", machine.name)));
+            let again = found.ending(&run_dir).restarts && runs_again(&run_dir, START_AGAIN_WAIT);
+            if again || !finish_stopped_cleanup(machines, id, &run_dir, &pid_file, CLEAR_UP_WAIT) {
+                return Err(fail(format!("{} stopped, but was started again.", machine.name)));
             }
             writeln!(out, "{} stopped.", machine.name)?;
             return Ok(());
@@ -246,6 +250,20 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
         std::thread::sleep(WAIT_POLL);
     }
     Err(fail(format!("Timed out waiting for {} to stop.", machine.name)))
+}
+
+/// Whether an agent starts the machine again within `limit`.
+fn runs_again(run_dir: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if vmm::live_pid(run_dir).is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Clears up after a run that ended, or waits up to `limit` for the agent that is at it. False when

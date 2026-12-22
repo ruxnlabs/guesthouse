@@ -4,7 +4,7 @@
 use super::{Agent, PID_FILE, ending, id_of, kosm_helpers, lock, pause, webdav};
 use crate::process::{self, Pid};
 use crate::snapshots;
-use crate::state::{Event, Status};
+use crate::state::Status;
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -81,12 +81,19 @@ impl Agent {
         helpers: &[Pid],
     ) {
         process::wait_for_exit(pid);
-        let ending = found.ending(run_dir);
-        self.clear_up(id, run, run_dir, || {
+        let mut ending = found.ending(run_dir);
+        let end_helpers = || {
             for helper in helpers {
                 process::terminate(helper);
             }
-        });
-        self.apply(id, Some(run), Event::Exited(ending));
+        };
+        if ending.restarts && self.shared.for_one_start {
+            // The app's agent starts it again, with a throwaway's disk as it is.
+            self.clear_up(id, run, run_dir, true, end_helpers);
+            ending.restarts = false;
+            self.apply(id, Some(run), crate::state::Event::Exited(ending));
+            return;
+        }
+        self.run_ended(id, run, run_dir, ending, end_helpers);
     }
 }
