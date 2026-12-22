@@ -257,6 +257,8 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
     use guesthouse_app_core::process_stat::Seen;
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    // A page that reads nothing of its own at a look, so only the tools' jobs are seen.
+    app.tab = TabId::Network;
     let context = app.context.clone();
     let seen = |pid: u32, started: u64| {
         let folder = context.processes.join(pid.to_string());

@@ -64,6 +64,21 @@ fn the_disk_is_read_on_its_tab_and_its_size_shown() {
 }
 
 #[test]
+fn overview_has_the_disk_read_for_its_card() {
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    app.tab = TabId::Overview;
+    keep_up(&mut app);
+    assert_eq!(app.jobs.whats(), ["read storage w11"]);
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    assert_eq!(model.machines[0].specs.disk, "1 GB");
+    // Once, until something it depends on changes.
+    keep_up(&mut app);
+    assert!(app.jobs.whats().is_empty());
+}
+
+#[test]
 fn growing_the_disk_asks_its_size_then_launches_the_task() {
     let scratch = Scratch::new();
     let mut app = with_disk(&scratch);
