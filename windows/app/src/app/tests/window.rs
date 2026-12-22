@@ -235,6 +235,13 @@ fn remote_desktop_says_what_it_waits_for() {
 }
 
 #[test]
+fn the_palette_calls_a_section_what_its_tab_says() {
+    for section in Section::ALL {
+        assert_eq!(section.label(), ui_actions::tab_for_section(section).label());
+    }
+}
+
+#[test]
 fn a_preset_and_a_picked_color_take_effect_and_are_kept() {
     let mut main = test_main(two());
     for (id, preset) in

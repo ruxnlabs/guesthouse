@@ -71,9 +71,8 @@ impl Main {
             Message::Open(name) => self.enter(name, Section::Overview),
             Message::Back => self.back(),
             Message::Section(label) => {
-                let system = self.machine().map(|machine| machine.system);
-                if let (Some(section), Some(system)) = (label.as_deref().and_then(Section::of_label), system)
-                    && section.offered(system)
+                if let Some(section) = label.as_deref().and_then(Section::of_label)
+                    && self.machine().is_some()
                 {
                     self.section = section;
                     self.leave_for(false);

@@ -23,7 +23,7 @@ pub fn can_start(machine: &Machine) -> bool {
     matches!(machine.state, State::Off | State::Failed) && machine.working.is_none() && !machine.needs_owner
 }
 
-/// Whether a machine can be asked to shut down now: Stop, and not Force Stop, which its button
+/// Whether a machine can be asked to shut down now: Shut Down, and not Force Stop, which its button
 /// turns into once it's stopping, and which the palette doesn't offer.
 pub fn can_ask_to_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
@@ -59,7 +59,7 @@ pub enum Step {
     Open(String),
     /// Show a section of the machine's page that's shown.
     Section(Section),
-    /// The shown machine's Start, Stop and Open Screen.
+    /// The shown machine's Start, Shut Down and Open Screen.
     Start,
     Stop,
     Screen,
@@ -182,13 +182,10 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             add("start", "Start", "boots it", vec![Step::Start]);
         }
         if can_ask_to_stop(machine) {
-            add("stop", "Stop", "asks its guest to shut down", vec![Step::Stop]);
+            add("stop", "Shut Down", "asks its guest", vec![Step::Stop]);
         }
         // One that needs an owner has no sections until it has one.
-        for other in Section::ALL
-            .into_iter()
-            .filter(|other| other.offered(machine.system) && *other != section && !machine.needs_owner)
-        {
+        for other in Section::ALL.into_iter().filter(|other| *other != section && !machine.needs_owner) {
             add(&format!("section {}", other.label()), other.label(), "section", vec![Step::Section(other)]);
         }
     }
@@ -215,7 +212,7 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             add("start", format!("Start {name}"), "boots it", vec![open.clone(), Step::Start]);
         }
         if can_ask_to_stop(machine) {
-            add("stop", format!("Stop {name}"), "asks its guest to shut down", vec![open, Step::Stop]);
+            add("stop", format!("Shut Down {name}"), "asks its guest", vec![open, Step::Stop]);
         }
     }
     let mut app = |key: &str, name: &str, hint: &str, steps: Vec<Step>| {
