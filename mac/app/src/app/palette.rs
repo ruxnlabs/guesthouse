@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Command Palette items (`Cmd+K`) mirroring `shared/ui` `PaletteVm` entries.
 
+use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::{MachineStatus, MachineVm, PaletteEntryVm, PaletteVm, TabId};
 
 /// The commands that are about the window itself, by the keys `actions::run_palette_command` takes.
@@ -29,9 +30,11 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
     if let Some(m) = input.active_machine {
         let id = m.key();
         let name = &m.name;
+        // An install that runs in the machine has a status of its own, and is stopped the same way.
+        let shuts_down = m.power_menu.iter().any(|entry| entry.ask == PowerAsk::ShutDown && entry.enabled);
         let power = match m.status {
             MachineStatus::Paused => Some(("continue", "Continue", "")),
-            MachineStatus::Running => Some(("toggle", "Shut Down", "")),
+            _ if shuts_down => Some(("toggle", "Shut Down", "")),
             _ if m.can_start => Some(("toggle", "Start", "Cmd+Return")),
             _ => None,
         };

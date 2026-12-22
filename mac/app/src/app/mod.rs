@@ -39,6 +39,7 @@ use crate::agent::{AgentClient, AgentEvent, AgentPacket};
 use crate::args::LaunchOptions;
 use crate::shell::prefs::{Prefs, QuitBehavior};
 use crate::shell::{MenuBarItem, MetalGpuInfo, QuitChoice, Shell};
+use crate::view_model::library::SLOW_BOOT;
 
 #[derive(Debug, Clone)]
 pub struct MachineEntry {
@@ -860,9 +861,11 @@ impl App {
         if self.window_visible {
             self.refresh_visible(false);
         }
-        if self.machines.iter().any(|m| {
-            m.state == "starting" && m.starting_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
-        }) {
+        if self
+            .machines
+            .iter()
+            .any(|m| m.state == "starting" && m.starting_since.is_some_and(|t| t.elapsed() >= SLOW_BOOT))
+        {
             changed = true;
         }
         changed
