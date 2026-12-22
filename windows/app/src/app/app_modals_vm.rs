@@ -193,6 +193,9 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
             kind: DialogKind::DeleteMachine(name.clone()),
         });
     }
+    if let Some(run) = &main.force_ask {
+        return Some(force_stop_dialog(&run.machine));
+    }
     if let Some(ask) = &main.snapshot_ask {
         return Some(DialogVm {
             title: if ask.revert {
@@ -313,4 +316,16 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
         });
     }
     None
+}
+
+fn force_stop_dialog(name: &str) -> DialogVm {
+    DialogVm {
+        title: format!("Force Stop {name}?"),
+        body: "This cuts the power. The guest gets no chance to save anything.".into(),
+        confirm_label: "Force Stop".into(),
+        cancel_label: "Cancel".into(),
+        destructive: true,
+        confirm_enabled: true,
+        kind: DialogKind::ForceStop(name.to_owned()),
+    }
 }

@@ -146,8 +146,17 @@ impl Main {
             }
             Message::ReportIssue => self.open_issue(),
             Message::ReportStartOver => self.start_over(),
-            Message::Start => self.ask(Job::Start),
-            Message::Stop => self.ask(Job::Stop),
+            Message::Start => {
+                if let Some(name) = self.selected.clone() {
+                    self.start_machine(name);
+                }
+            }
+            Message::Stop => {
+                if let Some(name) = self.selected.clone() {
+                    self.stop_machine(&name);
+                }
+            }
+            Message::ForceStopAnswered(confirmed) => self.force_stop_answered(confirmed),
             Message::More(key) => match key.as_deref() {
                 Some(DELETE_KEY) => self.deleting = self.selected.clone(),
                 Some(REPORT_TAG) => self.open_report(),
@@ -476,6 +485,7 @@ impl Main {
                 }
             }
         }
+        self.follow_force_ask();
         self.follow_remote_view();
     }
 }

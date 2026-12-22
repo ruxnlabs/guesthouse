@@ -336,6 +336,7 @@ impl Main {
         if !was_away && self.seen.is_err() {
             self.updates_step(update::Input::ServiceGone);
         }
+        self.follow_stops();
         let Ok(status) = &self.seen else { return };
         let names: Vec<String> = status.machines.iter().map(|machine| machine.name.clone()).collect();
         let preferred = view_model::preferred_machine_name(&status.machines);
@@ -384,6 +385,11 @@ impl Main {
                 draft.refused = Some(reason.clone());
                 return;
             }
+        }
+        if let Job::Stop(name) = &job
+            && !matches!(answer, Ok(Answer::Ok))
+        {
+            self.forget_stop(name);
         }
         match (job, answer) {
             (Job::View(_), Ok(Answer::Ok)) => {}

@@ -3,6 +3,7 @@ use guesthouse_control::{Forward, Share, SnapshotInfo};
 
 mod news;
 mod pages;
+mod stopping;
 mod window;
 
 fn machine() -> Machine {
@@ -422,6 +423,8 @@ fn test_main(machines: Vec<Machine>) -> Main {
         news: None,
         news_id: 0,
         deleting: None,
+        force_ask: None,
+        stops_sent: Vec::new(),
         drive_ask: None,
         updates: Updates::new(false, guesthouse_control::WINDOWS_VERSION),
         updater: Arc::new(crate::system::Network::new(None)),

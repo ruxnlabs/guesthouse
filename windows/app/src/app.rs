@@ -43,6 +43,7 @@ mod preview_cache;
 mod remote_view_asks;
 mod report_steps;
 mod service_ops;
+mod stopping;
 mod ui_actions;
 pub mod view_model;
 
@@ -229,6 +230,10 @@ pub struct Main {
     /// Which news is the last, so that the end of an earlier one doesn't take it away.
     news_id: u64,
     pub deleting: Option<String>,
+    /// The run of a machine that Force Stop would end, while that's asked about.
+    pub force_ask: Option<stopping::Run>,
+    /// The runs of machines that were sent a Stop, which would end at once by another.
+    stops_sent: Vec<stopping::Run>,
     pub drive_ask: Option<drive_setup::SetupAsk>,
     pub updates: Updates,
     updater: Arc<dyn Updater>,
@@ -315,6 +320,8 @@ impl Main {
             news: None,
             news_id: 0,
             deleting: None,
+            force_ask: None,
+            stops_sent: Vec::new(),
             drive_ask: None,
             bridge_ask: false,
             hyper_v_ask: false,

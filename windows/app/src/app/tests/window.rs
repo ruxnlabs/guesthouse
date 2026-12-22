@@ -324,8 +324,8 @@ fn putting_a_message_away_leaves_the_restart_line() {
 fn a_machines_own_button_is_about_that_machine() {
     // All Machines has a button on each card, whichever machine is selected. Neither machine is a
     // Windows one, whose devices the app would start asking the service about.
-    let machines =
-        ["one", "two"].map(|name| Machine { name: name.into(), system: System::Linux, ..machine() });
+    let running = Machine { system: System::Linux, state: State::Running, ..machine() };
+    let machines = ["one", "two"].map(|name| Machine { name: name.into(), ..running.clone() });
     let mut main = test_main(machines.into());
     let (jobs, asked) = std::sync::mpsc::channel();
     main.jobs = jobs;
@@ -334,15 +334,10 @@ fn a_machines_own_button_is_about_that_machine() {
     let two = || "two".to_owned();
     after(
         &mut main,
-        [
-            UiAction::StartMachine(two()),
-            UiAction::OpenScreen(two()),
-            UiAction::StopMachine(two()),
-            UiAction::CancelInstall(two()),
-        ],
+        [UiAction::StartMachine(two()), UiAction::OpenScreen(two()), UiAction::StopMachine(two())],
     );
     let asked: Vec<Job> = asked.try_iter().collect();
-    assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two()), Job::Stop(two())]);
+    assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two())]);
     assert_eq!(main.selected.as_deref(), Some("one"), "it stays where it is");
 }
 

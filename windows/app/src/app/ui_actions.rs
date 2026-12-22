@@ -39,8 +39,8 @@ impl Main {
                 }
                 self.leave_for(false);
             }
-            UiAction::StartMachine(name) => self.ask_of(name, Job::Start),
-            UiAction::StopMachine(name) => self.ask_of(name, Job::Stop),
+            UiAction::StartMachine(name) => self.start_machine(name),
+            UiAction::StopMachine(name) | UiAction::CancelInstall(name) => self.stop_machine(&name),
             UiAction::OpenScreen(name) => self.open_screen(name),
             UiAction::ToggleMoreMenu => self.more_menu_open = !self.more_menu_open,
             UiAction::CloseMoreMenu => self.more_menu_open = false,
@@ -122,7 +122,6 @@ impl Main {
                 self.more_menu_open = false;
                 self.deleting = Some(name);
             }
-            UiAction::CancelInstall(name) => self.ask_of(name, Job::Stop),
             UiAction::ToggleRemoteView(_) => self.toggle_remote_view(),
             UiAction::RequestRemotePin(_) => self.ask_remote_view(Ask::OpenPairing),
             UiAction::StopRemotePairing => self.ask_remote_view(Ask::StopPairing),
@@ -313,6 +312,8 @@ impl Main {
     fn answer_active_dialog(&mut self, confirmed: bool) {
         if self.deleting.is_some() {
             self.update(Message::DeleteAnswered(confirmed));
+        } else if self.force_ask.is_some() {
+            self.update(Message::ForceStopAnswered(confirmed));
         } else if self.drive_ask.is_some() {
             self.drive_message(drive_setup::DriveMessage::Answered(confirmed));
         } else if self.snapshot_ask.is_some() {
