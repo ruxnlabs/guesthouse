@@ -14,6 +14,7 @@ fn main() {
     for file in [
         "build.rs",
         "guesthouse_vdec.m",
+        "vdec_av1.h",
         "vdec_decode.h",
         "vdec_mach.h",
         "vdec_mach_proto.h",

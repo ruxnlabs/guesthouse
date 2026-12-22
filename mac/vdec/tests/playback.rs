@@ -85,6 +85,19 @@ impl Decoder {
         h[2]
     }
 
+    /// Whether this Mac decodes AV1 (from M3 on). One that does not says so, as an older vdec does.
+    fn has_av1(&mut self) -> bool {
+        self.send(OPEN, 0, 0, 4, &[]);
+        let h = self.reply();
+        if h[1] == 0x81 {
+            assert!(self.command(h[2], CLOSE).is_empty());
+            return true;
+        }
+        assert_eq!((h[1], h[2], h[3], h[8]), (0x84, 0, 0, 1));
+        println!("no AV1 on this Mac: its test is left out");
+        false
+    }
+
     fn frames(&mut self, session: u32) -> Vec<(i64, u32, u32)> {
         let mut out = vec![];
         loop {
@@ -169,7 +182,12 @@ fn full_range_and_main10_are_delivered_as_video_range_nv12() {
     let main10: &[u8] = include_bytes!("main10.hevc");
     // VP9 is limited range in both of its profiles here (16/235 and 64/940).
     let profile2: &[u8] = include_bytes!("profile2.vp9");
-    for (codec, clip) in [(1, full), (2, main10), (3, profile2)] {
+    let av1: &[u8] = include_bytes!("main10.av1");
+    let with_av1 = decoder.has_av1();
+    for (codec, clip) in [(1, full), (2, main10), (3, profile2), (4, av1)] {
+        if codec == 4 && !with_av1 {
+            continue;
+        }
         let id = decoder.open(codec);
         decoder.send(DECODE, id, 0, 0, clip);
         let h = decoder.reply();
@@ -191,8 +209,15 @@ fn full_range_and_main10_are_delivered_as_video_range_nv12() {
 const VP9: &[u8] = include_bytes!("hidden.vp9");
 const VP9_AT: [usize; 5] = [0, 54, 103, 119, 177];
 
+// libaom, and then through the guest's VA driver, which writes the headers. The same grey 128x96 frames
+// with the square: a key frame, the fifth frame and the third (both hidden), the second, the fourth,
+// the fifth again. Then a key frame of 193x129. Each unit starts with its sequence header.
+const AV1: &[u8] = include_bytes!("hidden.av1");
+const AV1_AT: [usize; 8] = [0, 57, 92, 126, 158, 190, 223, 265];
+const AV1_SEQUENCE: usize = 12;
+
 /// One DECODE: the command of its last answer and the frames before it.
-fn vp9(decoder: &mut Decoder, id: u32, pts: i64, unit: &[u8]) -> (u32, Vec<(u32, u32, Vec<u8>)>) {
+fn one(decoder: &mut Decoder, id: u32, pts: i64, unit: &[u8]) -> (u32, Vec<(u32, u32, Vec<u8>)>) {
     decoder.send(DECODE, id, pts, 0, unit);
     let mut frames = vec![];
     loop {
@@ -227,7 +252,7 @@ fn vp9_gives_a_picture_for_every_unit_and_takes_a_new_size_at_a_key_frame() {
     // As a demuxer hands it over: the superframe is one picture, the shown one.
     let mut whole = vec![];
     for n in 0..4 {
-        let (end, mut frames) = vp9(&mut decoder, id, n as i64, unit(n));
+        let (end, mut frames) = one(&mut decoder, id, n as i64, unit(n));
         assert_eq!((end, frames.len()), (0x83, 1), "unit {n}");
         whole.push(frames.remove(0));
     }
@@ -240,7 +265,7 @@ fn vp9_gives_a_picture_for_every_unit_and_takes_a_new_size_at_a_key_frame() {
     let mut split = vec![];
     // show_existing_frame of slot 2, as a frame of its own.
     for (n, frame) in [unit(0), hidden, shown, unit(2), &[0x8a]].into_iter().enumerate() {
-        let (end, mut frames) = vp9(&mut decoder, id, n as i64 - 9, frame);
+        let (end, mut frames) = one(&mut decoder, id, n as i64 - 9, frame);
         assert_eq!((end, frames.len()), (0x83, 1), "frame {n}");
         split.push(frames.remove(0));
     }
@@ -258,10 +283,10 @@ fn vp9_says_error_until_a_whole_frame_when_a_reference_is_missing() {
     let at = VP9_AT;
     let unit = |n: usize| &VP9[at[n]..at[n + 1]];
     let is_error = |decoder: &mut Decoder, what: &str, unit: &[u8]| {
-        assert_eq!(vp9(decoder, id, 0, unit), (0x84, vec![]), "{what}");
+        assert_eq!(one(decoder, id, 0, unit), (0x84, vec![]), "{what}");
     };
     let is_picture = |decoder: &mut Decoder, what: &str, unit: &[u8]| {
-        let (end, frames) = vp9(decoder, id, 0, unit);
+        let (end, frames) = one(decoder, id, 0, unit);
         assert_eq!((end, frames.len()), (0x83, 1), "{what}");
     };
     is_error(&mut decoder, "a session that starts in the middle", unit(1));
@@ -278,6 +303,68 @@ fn vp9_says_error_until_a_whole_frame_when_a_reference_is_missing() {
     is_picture(&mut decoder, "back to the first size", unit(0));
     is_error(&mut decoder, "a key frame without its data", &unit(0)[..12]);
     is_error(&mut decoder, "and what builds on it", unit(1));
+    is_picture(&mut decoder, "a key frame again", unit(0));
+    is_picture(&mut decoder, "and what builds on that", unit(1));
+    assert!(decoder.command(id, CLOSE).is_empty());
+}
+
+#[test]
+fn av1_gives_the_picture_of_a_units_last_frame() {
+    let mut decoder = Decoder::start("av1");
+    if !decoder.has_av1() {
+        return;
+    }
+    let id = decoder.open(4);
+    let unit = |n: usize| &AV1[AV1_AT[n]..AV1_AT[n + 1]];
+    let mut each = vec![];
+    for n in 0..7 {
+        let (end, mut frames) = one(&mut decoder, id, n as i64, unit(n));
+        assert_eq!((end, frames.len()), (0x83, 1), "unit {n}");
+        each.push(frames.remove(0));
+    }
+    assert!(each[..6].iter().all(|f| (f.0, f.1) == (128, 96)));
+    assert_eq!((each[6].0, each[6].1), (193, 129));
+    let squares: Vec<_> = each[..6].iter().map(square).collect();
+    assert_eq!(squares, [12, 28, 20, 16, 24, 28].map(Some));
+    // Two frames in one DECODE, as a guest sends one again that now goes to a slot: one picture.
+    let both = [unit(1), &unit(2)[AV1_SEQUENCE..]].concat();
+    for (n, unit) in [(0, unit(0)), (2, &both), (3, unit(3)), (4, unit(4)), (5, unit(5))] {
+        let (end, frames) = one(&mut decoder, id, n as i64 - 9, unit);
+        assert_eq!((end, frames.len()), (0x83, 1), "unit {n} again");
+        assert!(frames[0] == each[n], "unit {n} again");
+    }
+    assert!(decoder.command(id, DRAIN).is_empty());
+    assert!(decoder.command(id, CLOSE).is_empty());
+}
+
+#[test]
+fn av1_says_error_until_a_whole_frame_when_a_reference_is_missing() {
+    let mut decoder = Decoder::start("av1-lost");
+    if !decoder.has_av1() {
+        return;
+    }
+    let id = decoder.open(4);
+    let unit = |n: usize| &AV1[AV1_AT[n]..AV1_AT[n + 1]];
+    let is_error = |decoder: &mut Decoder, what: &str, unit: &[u8]| {
+        assert_eq!(one(decoder, id, 0, unit), (0x84, vec![]), "{what}");
+    };
+    let is_picture = |decoder: &mut Decoder, what: &str, unit: &[u8]| {
+        let (end, frames) = one(decoder, id, 0, unit);
+        assert_eq!((end, frames.len()), (0x83, 1), "{what}");
+    };
+    is_error(&mut decoder, "a session that starts in the middle", unit(1));
+    is_picture(&mut decoder, "a key frame", unit(0));
+    is_picture(&mut decoder, "and what builds on it", unit(1));
+    is_error(&mut decoder, "a frame without a sequence header", &unit(2)[AV1_SEQUENCE..]);
+    is_error(&mut decoder, "a frame after one that was not decoded", unit(2));
+    is_picture(&mut decoder, "the next key frame", unit(6));
+    is_error(&mut decoder, "a frame of the sequence before", unit(1));
+    is_picture(&mut decoder, "back to the first sequence", unit(0));
+    is_error(
+        &mut decoder,
+        "a frame of another sequence",
+        &[&unit(6)[..AV1_SEQUENCE], &unit(1)[AV1_SEQUENCE..]].concat(),
+    );
     is_picture(&mut decoder, "a key frame again", unit(0));
     is_picture(&mut decoder, "and what builds on that", unit(1));
     assert!(decoder.command(id, CLOSE).is_empty());

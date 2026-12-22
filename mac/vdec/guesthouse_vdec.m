@@ -35,6 +35,7 @@ struct vdec_timing {
 };
 #endif
 
+#include "vdec_av1.h"
 #include "vdec_mach_proto.h"
 #include "vdec_parameters.h"
 #include "vdec_proto.h"
@@ -119,18 +120,22 @@ struct vdec_session {
 	struct vdec_transport *io;
 	int send_err;
 	int dec_err; /* VideoToolbox had no picture for the unit */
+	bool unseen; /* the frame being decoded is not its unit's last: its picture is dropped */
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
 	 * won't precede the next queued picture. Use the SPS reorder depth. */
 	bool display_order;
 	bool lz4, prefer_raw;
 	bool iosurface;  /* zero-copy IOSurface Mach handoff to pvg-host */
-	bool ten_bit;    /* request P010 ('x420') output for HEVC Main10 and VP9 profile 2 */
+	bool ten_bit;    /* request P010 ('x420') output for a stream of 10 bits (not H.264) */
 	uint64_t frame_count, nv12_bytes, payload_bytes;
 	uint32_t reorder;
 	struct h264_order order;
 	struct vp9_format vp9; /* what `dec` was made for */
 	uint8_t vp9_have;      /* the reference slots that hold a picture */
+	uint8_t av1_sequence[AV1_MAX_SEQUENCE]; /* the header `dec` was made for */
+	size_t av1_sequence_len;
+	uint8_t av1_have;      /* as vp9_have */
 	struct vdec_held held[MAX_HELD];
 	size_t nheld;
 	struct vdec_exported exported[VDEC_MACH_MAX_SLOTS];

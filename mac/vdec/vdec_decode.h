@@ -102,7 +102,7 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 	(void)infoFlags;
 	(void)dur;
 	if (status != noErr || !imageBuffer) s->send_err = s->dec_err = 1;
-	if (s->send_err) return;
+	if (s->send_err || s->unseen) return;
 #ifdef VDEC_TIMING
 	struct vdec_timing *tm = s->timing && s->ntiming < VDEC_TIMING_MAX ? &s->timing[s->ntiming] : NULL;
 	if (tm) tm->callback = mach_absolute_time();
@@ -494,9 +494,65 @@ static bool decode_vp9(struct vdec_session *s, const uint8_t *buf, size_t len, u
 	return true;
 }
 
+/* An AV1 format description: an av1C atom, which has the sequence header in it. */
+static CMVideoFormatDescriptionRef av1_format_description(const struct av1_sequence *q, const struct av1_obu *obu) {
+	NSMutableData *atom = [NSMutableData dataWithBytes:(const uint8_t[4]){
+		0x81,                                      /* version 1 */
+		(uint8_t)q->level,                         /* profile 0 */
+		(uint8_t)(q->tier << 7 | (q->bits == 10 ? 0x40u : 0u) | 0x0cu), /* 4:2:0 */
+		0,
+	} length:4];
+	[atom appendBytes:obu->whole length:obu->whole_len];
+	NSDictionary *extensions = @{
+		(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms : @{@"av1C" : atom},
+	};
+	CMVideoFormatDescriptionRef fmt = NULL;
+	OSStatus st = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_AV1, (int32_t)q->max_w,
+						     (int32_t)q->max_h, (__bridge CFDictionaryRef)extensions, &fmt);
+	return st == noErr ? fmt : NULL;
+}
+
+/* AV1: a sequence header and one frame or more. As with VP9 the picture of the last one comes out,
+ * hidden or not, and after a frame that was not decoded only one that needs no other helps.
+ *
+ * VideoToolbox makes pictures of the size the stream says, whatever the format description does, so
+ * the sizes in the stream are the ones to look at. */
+static bool decode_av1(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts) {
+	struct av1_obu sequence, frames[AV1_MAX_FRAMES];
+	struct av1_sequence q;
+	uint8_t have = s->av1_have;
+	s->av1_have = 0;
+	s->too_large = false;
+	const size_t n = av1_unit_read(buf, len, &sequence, frames);
+	if (!n || !av1_sequence_read(sequence.payload, sequence.payload_len, &q)) return false;
+	const bool same = s->dec && s->av1_sequence_len == sequence.whole_len &&
+			  memcmp(s->av1_sequence, sequence.whole, sequence.whole_len) == 0;
+	if (!same) have = 0;
+	for (size_t i = 0; i < n; i++)
+		if (!av1_frame_read(frames[i].payload, frames[i].payload_len, &q, &have)) return false;
+	if (!same) {
+		s->av1_sequence_len = 0;
+		CMVideoFormatDescriptionRef desc = av1_format_description(&q, &sequence);
+		if (!desc || !decoder_for(s, desc)) return false;
+		memcpy(s->av1_sequence, sequence.whole, sequence.whole_len);
+		s->av1_sequence_len = sequence.whole_len;
+	}
+	s->cur_idr = true; /* as with VP9: pictures come in the order they are shown in */
+	s->dec_err = 0;
+	for (size_t i = 0; i < n; i++) {
+		s->unseen = i + 1 < n;
+		const bool ok = submit_unit(s, frames[i].whole, frames[i].whole_len, pts);
+		s->unseen = false;
+		if (!ok || s->dec_err) return false;
+	}
+	s->av1_have = have;
+	if (s->display_order) held_emit(s, 0);
+	return true;
+}
+
 /* Whether this Mac decodes the codec. Its answer to an OPEN is how a guest learns that. */
 static bool codec_known(uint32_t codec) {
-	static int vp9 = -1;
+	static int vp9 = -1, av1 = -1;
 	switch (codec) {
 	case VDEC_CODEC_H264:
 	case VDEC_CODEC_HEVC:
@@ -507,6 +563,9 @@ static bool codec_known(uint32_t codec) {
 			vp9 = VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9);
 		}
 		return vp9 > 0;
+	case VDEC_CODEC_AV1: /* from M3 on */
+		if (av1 < 0) av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+		return av1 > 0;
 	default:
 		return false;
 	}
@@ -518,5 +577,12 @@ static bool codec_has_parameter_sets(uint32_t codec) {
 
 /* What a DECODE brings. */
 static bool decode_unit(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts) {
-	return s->codec == VDEC_CODEC_VP9 ? decode_vp9(s, buf, len, pts) : parse_and_decode(s, buf, len, pts, true);
+	switch (s->codec) {
+	case VDEC_CODEC_VP9:
+		return decode_vp9(s, buf, len, pts);
+	case VDEC_CODEC_AV1:
+		return decode_av1(s, buf, len, pts);
+	default:
+		return parse_and_decode(s, buf, len, pts, true);
+	}
 }
