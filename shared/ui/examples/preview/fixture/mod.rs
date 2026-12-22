@@ -3,7 +3,8 @@
 //! - `running` (also the default): a running Windows machine's page.
 //! - `home`: a machine that is off. `linux`: a running Linux machine. `paused`, `stopping`,
 //!   `tight` (off, with too little memory left for it), `long` (a name that doesn't fit).
-//! - `installing`: a machine being set up. `empty`: no machines yet.
+//! - `installing`: a machine being set up. `empty`: no machines yet. `notices`: two lines over a
+//!   machine's page, one of them too long for it.
 //! - `away`: the service not answering. `connecting`: not yet. `owner`: a machine that needs an owner.
 //! - `new`: New Machine. `new-linux`: New Machine on a Linux system.
 //! - `settings`: the app's settings. `report`: the problem report.
@@ -36,7 +37,7 @@ mod windows;
 
 use guesthouse_ui::{
     AppModel, BackdropMode, CustomThemeColors, DialogKind, DialogVm, MachineStatus, PathKind, PathRequest,
-    ServiceView, TabId, ThemeFlavor, ToastVm,
+    ServiceView, TabId, ThemeFlavor, ToastVm, model::OverviewBannerVm,
 };
 use machines::{linux, windows_machine};
 
@@ -128,6 +129,30 @@ fn stage(model: &mut AppModel, state: &str) {
             m.install_detail = Some("Its first boot sets it up without the card.".to_owned());
             m.can_cancel_install = true;
             m.can_screen = true;
+            show(model, m);
+        }
+        "notices" => {
+            let notice = |title: &str, detail: &str, button: &str| OverviewBannerVm {
+                title: title.to_owned(),
+                detail: detail.to_owned(),
+                action_label: button.to_owned(),
+                is_error: button.is_empty(),
+                ..OverviewBannerVm::default()
+            };
+            let mut m = windows_machine("Studio", MachineStatus::Running);
+            m.overview_banners = vec![
+                notice(
+                    "Windows was updated",
+                    "Guesthouse Tools in it are older than this app's.",
+                    "Update Tools",
+                ),
+                notice(
+                    "The guest refused its new token",
+                    "It keeps the old one until Guesthouse Tools are installed again in it, and until then \
+                     what asks for the new one is turned away. Its screen and its network work as before.",
+                    "",
+                ),
+            ];
             show(model, m);
         }
         "empty" => {

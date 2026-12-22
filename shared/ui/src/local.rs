@@ -146,8 +146,17 @@ impl Room {
         let left = self.left(above);
         let wide = self.width - 48.0 - 16.0 - self.side();
         let tallest = wide / if self.narrow() { 1.08 } else { 1.36 };
-        let least = if self.short() { 340.0 } else { 400.0 };
-        left.min(tallest).max(least).round()
+        left.min(tallest).max(self.stage_least()).round()
+    }
+
+    /// The stage is no lower than this, which the cards beside it need: the page scrolls instead.
+    fn stage_least(self) -> f32 {
+        if self.short() { 297.0 } else { 332.0 }
+    }
+
+    /// Whether Overview fits the window without scrolling with `above` over it.
+    pub fn fits(self, above: f32) -> bool {
+        self.left(above) >= self.stage_least()
     }
 
     /// The space under the stage, before what follows it. What follows starts where the window ends,
