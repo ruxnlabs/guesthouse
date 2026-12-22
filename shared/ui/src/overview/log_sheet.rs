@@ -11,6 +11,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, list, px,
 };
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -33,15 +34,40 @@ thread_local! {
     });
 }
 
+/// The log opens at its end, wherever it was left the last time.
+pub(crate) fn log_opened() {
+    SHOWN.with_borrow_mut(|shown| shown.list.reset(shown.lines.len()));
+}
+
 fn kept(m: &MachineVm) -> (Arc<Vec<String>>, ListState) {
     SHOWN.with_borrow_mut(|shown| {
-        if shown.machine != m.key() || *shown.lines != m.activity_lines {
+        let same = shown.machine == m.key();
+        if !same || *shown.lines != m.activity_lines {
+            let new = m.activity_lines.len();
+            match gone(&shown.lines, &m.activity_lines).filter(|_| same) {
+                // The lines still there keep their place, so that a new one doesn't take the reader
+                // away from them.
+                Some(gone) => {
+                    let left = shown.lines.len() - gone.len();
+                    shown.list.splice(gone, 0);
+                    shown.list.splice(left..left, new - left);
+                }
+                None => shown.list.reset(new),
+            }
             m.key().clone_into(&mut shown.machine);
             shown.lines = Arc::new(m.activity_lines.clone());
-            shown.list.reset(shown.lines.len());
         }
         (Arc::clone(&shown.lines), shown.list.clone())
     })
+}
+
+/// Which of the lines `before` are gone from `now`, where the others are still its first ones. A host
+/// sends the end of a long log, so a new line drops an old one, but not those it puts over the log
+/// itself. `None` where nothing is left of them.
+fn gone(before: &[String], now: &[String]) -> Option<Range<usize>> {
+    let start = before.iter().zip(now).take_while(|(a, b)| a == b).count();
+    let end = (start..=before.len()).find(|&end| now[start..].starts_with(&before[end..]))?;
+    (end - start < before.len()).then_some(start..end)
 }
 
 pub(crate) fn render_log(m: &MachineVm, cx: &PageCx) -> Stateful<Div> {
@@ -104,4 +130,25 @@ fn line(n: usize, text: &str, emit: &SharedEmit, p: &crate::theme::Palette) -> A
         emit(UiAction::CopyText(copied.clone()), window, cx);
     })
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(words: &str) -> Vec<String> {
+        words.split(' ').filter(|word| !word.is_empty()).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_new_line_leaves_the_others_where_they_are() {
+        let gone = |before: &str, now: &str| gone(&lines(before), &lines(now));
+        assert_eq!(gone("a b c", "a b c d"), Some(3..3));
+        assert_eq!(gone("a b c", "b c d"), Some(0..1), "the log's first line fell away");
+        assert_eq!(gone("top a b c", "top b c d e"), Some(1..2), "and not the host's own over it");
+        assert_eq!(gone("top a b", "top x y"), Some(1..3));
+        assert_eq!(gone("a b", "x y"), None);
+        assert_eq!(gone("", "a"), None);
+        assert_eq!(gone("a b", ""), None);
+    }
 }

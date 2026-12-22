@@ -8,7 +8,7 @@ mod more;
 mod side;
 mod stage;
 
-pub(crate) use log_sheet::render_log;
+pub(crate) use log_sheet::{log_opened, render_log};
 pub(crate) use masthead::stop_button;
 pub(crate) use side::gigabytes;
 

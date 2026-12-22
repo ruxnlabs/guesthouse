@@ -12,6 +12,7 @@ use crate::fields;
 use crate::line_edit::LineEdit;
 use crate::local::{Act, Filter, Local, MenuKind};
 use crate::model::{AppModel, PathRequest, UiAction};
+use crate::overview::log_opened;
 use crate::preview_release::{self, DrawnPreviews};
 use crate::text_field::FieldLayout;
 use crate::text_input::TextFieldId;
@@ -409,7 +410,10 @@ impl GuesthouseView {
                 }
             }
             Local::CloseMenu => self.close_menu(),
-            Local::Log(open) => self.log_open = open,
+            Local::Log(open) => {
+                self.log_open = open;
+                log_opened();
+            }
             Local::Filter(filter) => self.filter = filter,
             Local::Picker(picker) => {
                 self.close_menu();
