@@ -378,12 +378,14 @@ impl BetweenModes {
         self.same = Some((size, first, at));
     }
 
+    /// Whether the newest frame can be one of the black ones a mode begins with.
+    pub fn may_be_black(&self) -> bool {
+        self.same.is_none_or(|(_, first, last)| last.duration_since(first) < FIRST_FRAMES)
+    }
+
     /// How long a frame that was left out has to be the newest before it is shown.
     pub fn still_for(&self) -> Duration {
-        match self.same {
-            Some((_, first, last)) if last.duration_since(first) < FIRST_FRAMES => BLACK_STILL,
-            _ => LEFT_OUT_STILL,
-        }
+        if self.may_be_black() { BLACK_STILL } else { LEFT_OUT_STILL }
     }
 
     /// Whether a frame of this size, with the helper's screen as it is, is left out.
@@ -405,6 +407,15 @@ impl BetweenModes {
         }
         true
     }
+}
+
+/// How long a window that opened waits for a frame from after it was there, while Windows draws. One
+/// that is drawn once and then stands still is in the frame before, and no other comes for it.
+pub const OWN_PICTURE: Duration = Duration::from_millis(300);
+
+/// Whether a window that has been open this long waits on for a frame of its own.
+pub fn waits_for_picture(open_for: Duration, has_newer: bool, may_be_black: bool) -> bool {
+    !has_newer && (may_be_black || open_for < OWN_PICTURE)
 }
 
 /// How long the screen the guest needs must stay the same before a larger one is set: a window being

@@ -126,6 +126,16 @@ fn a_mode_that_begins_with_two_frames_and_no_more_is_taken_for_black_longer() {
 }
 
 #[test]
+fn a_window_that_stands_still_is_not_waited_for_as_long_as_a_black_one() {
+    let ms = Duration::from_millis;
+    assert!(!waits_for_picture(ms(0), true, true), "its picture has come");
+    assert!(waits_for_picture(ms(299), false, false));
+    assert!(!waits_for_picture(ms(300), false, false), "Character Map is drawn once");
+    assert!(waits_for_picture(ms(1700), false, true), "the frame there is may be black");
+    assert!(BetweenModes::default().may_be_black(), "no frame has come at all");
+}
+
+#[test]
 fn frames_are_left_out_from_a_new_scale_until_its_layout() {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);

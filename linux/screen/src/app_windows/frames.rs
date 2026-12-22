@@ -2,7 +2,7 @@
 
 use super::dispatch::apply_hover_cursor;
 use super::hub::AppWindowsHub;
-use super::plan::Presence;
+use super::plan::{Presence, waits_for_picture};
 use super::view::ViewRole;
 use crate::frames::dmabuf_feedback;
 use crate::frames::slot_hold::HeldFrame;
@@ -262,7 +262,12 @@ impl AppWindowsHub {
             && !view.cell.popup
             && !view.waited_too_long()
             && (self.size_follow.is_growing(screen, Instant::now())
-                || view.is_new && self.latest_frame_at <= view.opened_at)
+                || view.is_new
+                    && waits_for_picture(
+                        view.opened_at.elapsed(),
+                        self.latest_frame_at > view.opened_at,
+                        self.between.may_be_black(),
+                    ))
         {
             return;
         }
