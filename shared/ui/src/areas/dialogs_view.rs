@@ -1,4 +1,9 @@
-//! The Dialogs area, drawn: its modal (`dialogs_sheets.rs`, `dialogs_report.rs`).
+//! The Dialogs area, drawn: the sheets the Mac and Linux apps open, one at a time. About, the log, a
+//! plugin's details and the keyboard shortcuts are in `dialogs_sheets.rs`, and Send Report is in
+//! `dialogs_report.rs`. What they share is here.
+//!
+//! The area's preferences are rows of the Settings page (`settings_page.rs`), and its menu is the
+//! title bar's (`menu.rs`).
 
 #[path = "dialogs_report.rs"]
 mod report;
@@ -7,15 +12,16 @@ mod sheets;
 
 use super::PageCx;
 use super::dialogs::{DialogsArea, DialogsSheet};
-use crate::components::{BtnKind, clickable_btn};
-use crate::model::UiAction;
-use crate::theme::Palette;
-use gpui::{
-    Div, FontWeight, InteractiveElement, MouseButton, ParentElement, Stateful, StatefulInteractiveElement,
-    Styled, div, px,
-};
+use crate::theme::{Palette, monospace_family};
+use gpui::{AnyElement, Div, InteractiveElement, IntoElement, ParentElement, Stateful, Styled, div, px};
 
-/// The area's modal, when one of its sections is open.
+/// How far the line under a sheet's title is drawn up to it, out of the gap between a sheet's parts.
+const UP_TO_TITLE: f32 = -9.0;
+
+/// A report's sheet: wide enough for the kinds of problem to stay on one line.
+pub(crate) const REPORT_WIDTH: f32 = 680.0;
+
+/// The area's sheet, when one is open.
 pub(crate) fn modal(area: &DialogsArea, cx: &PageCx) -> Option<Div> {
     let sheet = match area.open.as_ref()? {
         DialogsSheet::About(about) => sheets::about(about, cx),
@@ -27,60 +33,45 @@ pub(crate) fn modal(area: &DialogsArea, cx: &PageCx) -> Option<Div> {
     Some(div().child(sheet))
 }
 
-/// A sheet as the window's others are: `title` and a close button over what the caller adds.
-pub(super) fn sheet(id: &'static str, title: &str, width: f32, cx: &PageCx) -> Stateful<Div> {
-    let p = cx.p;
+/// What this computer is called: the sheets' words are the same on Mac and Linux but for this.
+fn computer(cx: &PageCx) -> &'static str {
+    if on_mac(cx) { "Mac" } else { "PC" }
+}
+
+/// Only the Mac app fills these in.
+fn on_mac(cx: &PageCx) -> bool {
+    cx.model.areas.dialogs.mac_settings.is_some()
+}
+
+/// Small words right under a sheet's title: the file it shows, or whose details they are.
+pub(crate) fn under_title(words: &str, p: &Palette) -> Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .mt(px(UP_TO_TITLE))
+        .text_size(px(12.5))
+        .text_color(p.muted)
+        .child(words.to_owned())
+}
+
+/// Choices under a row's title, no wider than they are: they would else be drawn across the row.
+pub(crate) fn choices_below(choices: Div) -> AnyElement {
+    div().w_full().flex().child(choices).into_any_element()
+}
+
+/// A box of text in a fixed-width font, to read and to copy: a log, a license, what a report holds.
+pub(crate) fn well(id: &'static str, p: &Palette) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(width))
-        .max_h(px(640.0))
+        .w_full()
+        .min_h_0()
+        .overflow_hidden()
         .rounded(px(14.0))
-        .bg(p.modal_bg)
-        .shadow_xl()
-        .border_1()
-        .border_color(p.border_strong)
-        .p(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .child(title.to_owned()),
-                )
-                .child(clickable_btn(
-                    format!("{id}-close"),
-                    "×",
-                    BtnKind::Ghost,
-                    true,
-                    p,
-                    cx.on(UiAction::CloseModal),
-                )),
-        )
-}
-
-/// A group's title over its rows, as the GTK app's preference groups have.
-pub(super) fn group_title(title: &str, p: &Palette) -> Div {
-    div()
-        .pt(px(6.0))
+        .bg(p.surface0)
+        .px(px(15.0))
+        .py(px(12.0))
+        .font_family(monospace_family())
         .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .line_height(px(20.0))
         .text_color(p.subtext)
-        .child(title.to_owned())
-}
-
-/// Words under a row that say more about it.
-pub(super) fn note(text: &str, p: &Palette) -> Div {
-    div().pb(px(8.0)).text_size(px(11.5)).text_color(p.muted).child(text.to_owned())
 }
