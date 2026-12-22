@@ -1,6 +1,6 @@
 use super::*;
 use crate::host_drives::OtherMachines;
-use crate::host_drives::tests::{fake_disk, fake_partition, name_it};
+use crate::host_drives::tests::{fake_disk, fake_partitions, name_it};
 use crate::host_drives::{add_drive, drive_note, drive_problems, why_not_offered};
 use crate::machine::Kind;
 use crate::testing::{Scratch, scratch_context};
@@ -19,8 +19,7 @@ fn sectors_of(scratch: &Scratch, disk: &str, logical: &str, physical: &str) {
 pub(crate) fn pc_with_windows(scratch: &Scratch) -> Context {
     fake_disk(scratch, DISK, "259:70", 2_000_000, "Lab SSD");
     sectors_of(scratch, DISK, "512\n", "4096\n");
-    fake_partition(scratch, DISK, "nvme7n1p1", "259:71", 1_000);
-    fake_partition(scratch, DISK, "nvme7n1p2", "259:72", 1_900_000);
+    fake_partitions(scratch, DISK, &[("259:71", 1_000), ("259:72", 1_900_000)]);
     name_it(scratch, DRIVE, DISK);
     name_it(scratch, "nvme-eui.0025385b21404f1a", DISK);
     name_it(scratch, &format!("{DRIVE}-part2"), "nvme7n1p2");

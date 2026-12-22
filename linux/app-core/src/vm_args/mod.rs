@@ -387,7 +387,7 @@ impl VmPlan {
             plugin_ports,
             run_folder,
         };
-        plan.from_drive(context, machine)
+        plan.on_its_drive(context, machine)
     }
 
     pub fn is_gpu(&self) -> bool {

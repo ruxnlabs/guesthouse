@@ -50,11 +50,14 @@ impl VmPlan {
 
     /// The node of the disk the guest starts from: the machine's image, or the drive in its place.
     pub(super) fn system_node(&self) -> Vec<String> {
-        if let Some(system) = &self.system_drive {
-            return self.drive_node(SYSTEM_NODE, &system.start.drive, 0, &self.system_drive_note());
+        match &self.system_drive {
+            Some(system) => self.drive_node(SYSTEM_NODE, &system.start.drive, 0, &self.system_drive_note()),
+            None => {
+                let how = DiskOptions { discard: true, cache: Some(self.disk_cache()) };
+                let image = disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), how);
+                vec!["-blockdev".to_owned(), image]
+            }
         }
-        let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
-        words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)])
     }
 
     /// The node named `name` for `drive`, which is at `at` in [`VmPlan::opened_drives`], as QEMU's
@@ -82,12 +85,12 @@ impl VmPlan {
             Boot::Macos(_) => (MACOS_CONTROLLER, MACOS_FIRST_FREE_PORT),
             _ => (CONTROLLER, FIRST_FREE_PORT),
         };
-        // The drive the machine starts from is opened before these.
-        let before = usize::from(self.system_drive.is_some());
+        // These are the last of the opened drives, after the one the machine starts from.
+        let first_opened = self.opened_drives().len() - self.drives.len();
         for (at, drive) in self.drives.iter().enumerate() {
             let number = at + 1;
             let device = format!("ide-hd,bus={controller}.{},drive=drive{number}", first_port + at);
-            arguments.extend(self.drive_node(&format!("drive{number}"), drive, before + at, ""));
+            arguments.extend(self.drive_node(&format!("drive{number}"), drive, first_opened + at, ""));
             arguments.extend(words(&["-device", &device]));
         }
         let options = DiskOptions { cache: Some(Cache::Writeback), discard: true };

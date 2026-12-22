@@ -67,6 +67,9 @@ const BOOTS_FILE: &str = "guesthouse-boots";
 /// How long a Windows on a drive of this PC has to shut down before its power is cut, whatever the caller
 /// would give it: it also starts the PC, and may be in the middle of an update.
 const DRIVE_STOP_SECONDS: u64 = 600;
+/// How much of that a shutdown the agent took has before the power button asks for it once more. A
+/// Windows that took it can still be held up, and the button is a second way in.
+const BUTTON_AFTER_SECONDS: u64 = 120;
 /// A whole shutdown, and not the hibernation of Fast Startup. It says so, so that silence means the agent
 /// didn't take it.
 const WHOLE_SHUTDOWN: &str = "shutdown.exe /s /f /t 0; if ($LASTEXITCODE -eq 0) { 'shutting down' }";
@@ -136,13 +139,16 @@ impl LocalHost<'_> {
     }
 
     /// Asks a Windows that runs from a drive of this PC to shut down whole, through its agent or else with
-    /// the power button, and gives it [`DRIVE_STOP_SECONDS`].
+    /// the power button, and gives it [`DRIVE_STOP_SECONDS`]. A Windows still there well after its agent
+    /// took it gets the power button too, and what is left of the same time.
     fn shut_down_from_drive(&self, machine: &Machine) -> bool {
         let said = self.context.ask_guest(machine, WHOLE_SHUTDOWN, crate::agent::QUICK_SECONDS, None);
-        if !said.contains(SHUTTING_DOWN) {
-            let _ = QmpControl::new(self.context, None).powerdown();
+        let alone = if said.contains(SHUTTING_DOWN) { BUTTON_AFTER_SECONDS } else { 0 };
+        if self.wait_gone(alone) {
+            return true;
         }
-        self.wait_gone(DRIVE_STOP_SECONDS)
+        let _ = QmpControl::new(self.context, None).powerdown();
+        self.wait_gone(DRIVE_STOP_SECONDS - alone)
     }
 
     /// passt quits once QEMU has gone, as QEMU was its one client. This is for one that hasn't yet,

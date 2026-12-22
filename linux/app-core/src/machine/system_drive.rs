@@ -1,8 +1,8 @@
 //! The drive of this PC a Windows machine starts from in place of its disk image, as its settings have
 //! it. The image and all that goes with it stay as they are, for when the machine is set back to it.
 
-use super::drive::is_plain_name;
-use super::{Drive, Kind, Machine, NOT_A_DRIVE_NAME};
+use super::drive::drive_name_problem;
+use super::{Drive, Kind, Machine};
 use crate::context::Context;
 use crate::host_drives::partitions::guid_bytes;
 use serde::{Deserialize, Serialize};
@@ -89,8 +89,8 @@ impl Machine {
         if self.throwaway {
             found.push(NOT_THROWAWAY.to_owned());
         }
-        if !is_plain_name(&system.id) {
-            found.push(NOT_A_DRIVE_NAME.to_owned());
+        if let Some(problem) = drive_name_problem(&system.id) {
+            found.push(problem);
         } else if self.drives.iter().any(|drive| drive.id == system.id) {
             found.push(format!(
                 "This machine starts from the drive {}, so it can't have it beside its disk too.",
@@ -186,7 +186,8 @@ mod tests {
     fn a_name_or_a_table_that_leads_elsewhere_is_refused() {
         for id in ["", "..", "../../sda", "/dev/sda"] {
             let system_drive = Some(SystemDrive::new(id, TABLE));
-            assert_eq!(first_problem(&Machine { system_drive, ..on_a_drive() }), NOT_A_DRIVE_NAME);
+            let said = first_problem(&Machine { system_drive, ..on_a_drive() });
+            assert!(said.contains("names under /dev/disk/by-id"), "{id}: {said}");
         }
         for table in ["..", "1a2b3c4d", "../../../../../../../../x"] {
             let system_drive = Some(SystemDrive::new(DRIVE, table));

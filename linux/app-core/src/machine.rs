@@ -15,7 +15,7 @@ mod drive;
 mod system_drive;
 
 pub use drive::Drive;
-use drive::NOT_A_DRIVE_NAME;
+use drive::drive_name_problem;
 pub use system_drive::{DRIVES_FOLDER, SystemDrive};
 
 /// The sizes offered, which the display driver has.
@@ -730,8 +730,8 @@ impl Machine {
         }
         for (at, drive) in self.drives.iter().enumerate() {
             found.extend(drive.partition_problems());
-            if !drive.has_valid_id() {
-                found.push(String::from(NOT_A_DRIVE_NAME));
+            if let Some(problem) = drive_name_problem(&drive.id) {
+                found.push(problem);
             } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
                 // Some of a drive and some more of it would be two disks with one GUID.
                 found.push(format!("{} is given twice.", drive.id));

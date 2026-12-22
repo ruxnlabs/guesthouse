@@ -544,11 +544,23 @@ pub(crate) mod tests {
         scratch.write(&format!("block/{name}/device/model"), format!("{model}  \n"));
     }
 
-    pub(crate) fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
-        scratch.write(&format!("block/{disk}/{name}/partition"), "1\n");
-        scratch.write(&format!("block/{name}/partition"), "1\n");
-        scratch.write(&format!("block/{disk}/{name}/dev"), format!("{dev}\n"));
-        scratch.write(&format!("block/{disk}/{name}/size"), format!("{sectors}\n"));
+    /// Partitions for a drive [`fake_disk`] made, each by its device number and its sectors. They are
+    /// numbered from 1 and named as the kernel names them, with a `p` after a drive that ends in a digit.
+    pub(crate) fn fake_partitions(scratch: &Scratch, disk: &str, partitions: &[(&str, u64)]) {
+        let between = if disk.ends_with(|last: char| last.is_ascii_digit()) { "p" } else { "" };
+        for (number, (device, sectors)) in (1..).zip(partitions) {
+            let name = format!("{disk}{between}{number}");
+            let facts = [
+                ("partition", number.to_string()),
+                ("dev", device.to_string()),
+                ("size", sectors.to_string()),
+            ];
+            for (fact, value) in facts {
+                scratch.write(&format!("block/{disk}/{name}/{fact}"), format!("{value}\n"));
+            }
+            // What says of a name alone that it's a partition, as its own folder does in /sys/class/block.
+            scratch.write(&format!("block/{name}/partition"), format!("{number}\n"));
+        }
     }
 
     /// A name for a drive, as a link to a file that stands in for its node in `/dev`.
@@ -564,8 +576,7 @@ pub(crate) mod tests {
     /// A PC with one disk and two partitions, each with a name under by-id.
     pub(crate) fn pc_with_a_disk(scratch: &Scratch) -> Context {
         fake_disk(scratch, "sda", "8:0", SDA_SECTORS, "Samsung SSD 860");
-        fake_partition(scratch, "sda", "sda1", "8:1", 1_000);
-        fake_partition(scratch, "sda", "sda2", "8:2", 1_999_000);
+        fake_partitions(scratch, "sda", &[("8:1", 1_000), ("8:2", 1_999_000)]);
         name_it(scratch, "ata-Samsung_SSD_860_S3Z", "sda");
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part1", "sda1");
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part2", "sda2");

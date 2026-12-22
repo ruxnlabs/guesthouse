@@ -32,7 +32,7 @@ impl VmPlan {
     /// nothing is installed in this Windows. The card shows Microsoft's number, which Windows has a
     /// driver for, and there is no TPM: the PC's own has the keys of this Windows, and one of the
     /// machine's would only be another it doesn't know.
-    pub(super) fn from_drive(self, context: &Context, machine: &Machine) -> Self {
+    pub(super) fn on_its_drive(self, context: &Context, machine: &Machine) -> Self {
         let Some(system) = machine.system_drive.as_ref().filter(|_| self.is_gpu()) else { return self };
         let start = StartDrive::read(context, system);
         let sectors = start.sectors.map(|sectors| {
@@ -53,6 +53,15 @@ impl VmPlan {
             system_drive: Some(SystemDisk { start, image: machine.disk.clone() }),
             network,
             ..self
+        }
+    }
+
+    /// The machine's disk image, where the line has it. A machine on a drive has it in no part of its
+    /// line, so QEMU is given neither the image nor what it is built on.
+    pub(super) fn image_in_line(&self) -> Option<&str> {
+        match self.system_drive {
+            Some(_) => None,
+            None => Some(&self.disk),
         }
     }
 
