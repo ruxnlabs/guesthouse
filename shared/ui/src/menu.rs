@@ -122,9 +122,11 @@ pub(crate) fn take_snapshot(m: &MachineVm) -> Option<(Vec<Act>, bool)> {
         let ask = Act::Send(UiAction::Storage(StorageAction::TakeSnapshot));
         return Some((vec![tab, ask], snapshots.can_take));
     }
-    // A host without the Storage area has the name's field there, so only the tab opens.
-    let own = m.storage.can_snapshot || !m.storage.snapshots.is_empty();
-    own.then(|| (vec![tab], m.storage.can_snapshot))
+    // A host without the Storage area has the name's field there, so only the tab opens: whether a
+    // name is typed yet (`can_snapshot`) says nothing here. A machine on a drive has no snapshots.
+    let st = &m.storage;
+    let can = st.can_rollback && !st.snapshot_busy;
+    (!m.is_drive && (can || !st.snapshots.is_empty())).then(|| (vec![tab], can))
 }
 
 fn machine_entries(m: &MachineVm) -> Vec<Entry> {
@@ -336,7 +338,7 @@ fn ink(entry: &Entry, p: &Palette) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{MachineStatus, PowerEntryVm};
+    use crate::model::{MachineStatus, PowerEntryVm, SnapshotVm};
 
     fn model() -> AppModel {
         let machine = |name: &str| MachineVm { name: name.into(), ..MachineVm::default() };
@@ -390,6 +392,20 @@ mod tests {
             ways.map(|ask| PowerEntryVm { label: format!("{ask:?}"), ask, enabled: true }).to_vec();
         let lines: Vec<bool> = entries(MenuKind::Power, &model, false).iter().map(|e| e.line).collect();
         assert_eq!(lines, [false, false, true, false]);
+    }
+
+    #[test]
+    fn a_host_without_the_storage_area_can_go_to_take_a_snapshot_while_the_machine_is_off() {
+        let mut m = MachineVm::default();
+        m.storage.can_rollback = true;
+        let can = |m: &MachineVm| take_snapshot(m).map(|(_, can)| can);
+        assert_eq!(can(&m), Some(true), "no name is typed yet, and none is taken");
+        m.storage.snapshot_busy = true;
+        assert_eq!(can(&m), None);
+        m.storage.snapshots.push(SnapshotVm::default());
+        assert_eq!(can(&m), Some(false));
+        m.is_drive = true;
+        assert_eq!(can(&m), None);
     }
 
     #[test]
