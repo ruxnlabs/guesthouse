@@ -105,12 +105,15 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
         UiAction::OpenNewMachine => new_machine::open(app),
+        // A page, which a sheet over it would hide.
         UiAction::OpenSettings => {
             app.more_menu_open = false;
-            app.settings_open = true;
+            app.settings_open |= !dialogs::sheet_open(app);
         }
         UiAction::OpenReport => dialogs::open_report(app),
         UiAction::AskDeleteMachine(_) => devices::ask_remove(app),
+        // A question lies over the palette too, so it is answered first.
+        UiAction::OpenPalette if app.question.is_some() => app.more_menu_open = false,
         UiAction::OpenPalette => {
             app.more_menu_open = false;
             app.palette = Some(Default::default());

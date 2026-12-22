@@ -103,10 +103,11 @@ fn driver_maker(app: &App) -> &'static str {
     maker.map_or("the Card", |maker| maker.name())
 }
 
-/// New Machine, from the window's button, the menu or the palette.
+/// New Machine, from the window's button, the menu or the palette. One that is open stays as it is, and
+/// under a question it would come unseen.
 pub fn open(app: &mut App) {
     app.more_menu_open = false;
-    if app.areas.new_machine.dialog.is_some() {
+    if app.areas.new_machine.dialog.is_some() || app.question.is_some() {
         return;
     }
     app.areas.new_machine.dialog = Some(Dialog::new());

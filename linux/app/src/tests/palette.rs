@@ -103,6 +103,36 @@ fn the_machine_bar_is_turned_over_from_the_palette() {
     assert!(model.machine_bar && model.toast.is_none(), "back, and no longer said to be hidden");
 }
 
+/// Unseen under the question, its first command would run with Enter.
+#[test]
+fn it_does_not_open_under_a_question() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let question = Some(Question::ForceOff("w11".into()));
+    app.question = question.clone();
+    let model = act(&mut app, UiAction::OpenPalette);
+    act(&mut app, UiAction::PaletteRunSelected);
+    assert!(!model.palette.open && app.question == question && app.jobs.whats().is_empty());
+    act(&mut app, UiAction::CancelDialog);
+    assert!(act(&mut app, UiAction::OpenPalette).palette.open);
+}
+
+#[test]
+fn settings_waits_while_a_sheet_would_hide_it() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenNewMachine);
+    let model = act(&mut app, UiAction::OpenPalette);
+    let off: Vec<&PaletteEntryVm> = model.palette.entries.iter().filter(|entry| !entry.enabled).collect();
+    assert!(off.iter().any(|entry| entry.title == "Settings"), "{off:?}");
+    mark(&mut app, "Settings");
+    let model = act(&mut app, UiAction::PaletteRunSelected);
+    assert!(!model.settings.open && model.areas.new_machine.is_open());
+    act(&mut app, UiAction::CloseModal);
+    act(&mut app, UiAction::CloseModal);
+    assert!(run(&mut app, "Settings", false).settings.open);
+}
+
 /// Each lies over the next, as the window draws them: Escape on the palette keeps a half filled-in New
 /// Machine.
 #[test]

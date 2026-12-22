@@ -102,6 +102,8 @@ fn a_kind_chosen_before_the_pc_answers_takes_the_disc_that_is_here() {
 fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    // Asked for over Settings, which waits under the sheet.
+    act(&mut app, UiAction::OpenSettings);
     act(&mut app, UiAction::OpenNewMachine);
     run(&mut app, "new machine facts");
     act(&mut app, nm(NewMachineAction::Pick(4)));
@@ -146,8 +148,6 @@ fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
     assert!(dialog(&model).note.as_ref().unwrap().ends_with("Shut one down first."));
     app.vm_running = false;
 
-    // Asked for over Settings, which waits under the sheet.
-    act(&mut app, UiAction::OpenSettings);
     act(&mut app, nm(NewMachineAction::Create));
     assert_eq!(app.jobs.whats(), ["create Lab"]);
     // It can't be closed while it makes the machine, and closing what is under it isn't meant.

@@ -127,6 +127,10 @@ fn notices(machine: &Machine, status: &Status) -> Vec<(&'static str, String)> {
     ];
     notices
         .extend(notes.into_iter().filter(|(_, note)| !note.is_empty()).map(|(on, note)| (on, note.clone())));
+    if let Some(point) = &status.restore_point {
+        let detail = format!("{}. Go back to it in Snapshots, on the Storage page.", point.name);
+        notices.push(("Snapshot from before the last start", detail));
+    }
     notices
 }
 
@@ -138,9 +142,8 @@ fn not_jailed(status: &Status) -> Option<&str> {
     status.jail_note.strip_prefix(NOT_JAILED)?.strip_prefix(": ")
 }
 
-/// What the Activity Log says over the lines of QEMU and the daemon: which card the machine runs on, what
-/// its jail lacks, and the snapshot to go back to. When no runtime logs exist yet, the summary line
-/// stands in.
+/// What the Activity Log says over the lines of QEMU and the daemon: which card the machine runs on and
+/// what its jail lacks. When no runtime logs exist yet, the summary line stands in.
 pub fn lines(machine: &Machine, status: &Status, has_runtime_logs: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if !has_runtime_logs {
@@ -158,14 +161,6 @@ pub fn lines(machine: &Machine, status: &Status, has_runtime_logs: bool) -> Vec<
         notes.push(&status.jail_note);
     }
     lines.extend(notes.into_iter().filter(|note| !note.is_empty()).cloned());
-    if let Some(point) = &status.restore_point {
-        let before = if point.automatic {
-            "A snapshot was taken before the last start"
-        } else {
-            "The last start began from the snapshot it had gone back to"
-        };
-        lines.push(format!("{before}: {}. Snapshots, on the Storage page, goes back to it.", point.name));
-    }
     lines
 }
 

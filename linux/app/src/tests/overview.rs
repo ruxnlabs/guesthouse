@@ -4,6 +4,7 @@ use super::{app_with, machines};
 use crate::actions::storage::Read;
 use crate::app::refresh::{self, Asked};
 use crate::app::{App, Message};
+use guesthouse_app_core::auto_snapshot::RestorePoint;
 use guesthouse_app_core::machine_use::Use;
 use guesthouse_app_core::network::Mode;
 use guesthouse_app_core::tasks::{State, no_slot_text};
@@ -218,6 +219,22 @@ fn what_is_wrong_with_a_machine_is_over_its_overview_and_what_is_only_so_is_in_i
     app.entry_mut("w11").unwrap().status.jail_note = "Not jailed: this kernel has no Landlock.".into();
     assert_eq!(notices(&app)[0], ("Not jailed".to_owned(), "this kernel has no Landlock.".to_owned()));
     assert_eq!(windows(&app).activity_lines[1..], [card]);
+}
+
+/// Its log opens at the end, so what is over the first line there isn't read.
+#[test]
+fn the_snapshot_from_before_a_failed_start_is_over_overview_and_not_in_the_log() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let point = |name: &str, automatic| RestorePoint { tag: "3".into(), name: name.into(), automatic };
+    for point in [point("Automatic: before changes", true), point("Fresh install", false)] {
+        let status = &mut app.entry_mut("w11").unwrap().status;
+        status.error = "The VM stopped: the card is in use.".into();
+        status.restore_point = Some(point.clone());
+        let detail = format!("{}. Go back to it in Snapshots, on the Storage page.", point.name);
+        assert_eq!(notices(&app), [("Snapshot from before the last start".to_owned(), detail)]);
+        assert!(!windows(&app).activity_lines.iter().any(|line| line.contains(&point.name)));
+    }
 }
 
 #[test]

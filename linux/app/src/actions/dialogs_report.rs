@@ -86,8 +86,15 @@ fn report_mut(app: &mut App) -> Option<&mut Report> {
     }
 }
 
-/// Opens Send Report on the machine that ran last, the kind of problem left at "Something else".
+/// Opens Send Report on the machine that ran last, the kind of problem left at "Something else". It
+/// takes the place of the log, whose own button asks for it. While another sheet or a question is open
+/// it doesn't open, so a report half written stays.
 pub fn open_report(app: &mut App) {
+    app.more_menu_open = false;
+    let another = !matches!(app.areas.dialogs.open, None | Some(Open::Log(..)));
+    if another || app.palette.is_some() || app.question.is_some() || app.areas.new_machine.is_open() {
+        return;
+    }
     let report = Report {
         machines: app.machines.iter().map(|entry| entry.machine.clone()).collect(),
         machine: app.machines.len(),
