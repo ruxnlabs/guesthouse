@@ -336,6 +336,25 @@ fn a_bad_message_stays_until_it_is_clicked_whatever_good_one_comes() {
 }
 
 #[test]
+fn what_went_wrong_is_old_news_once_the_same_goes_well() {
+    let refused = || Ok(Answer::Refused { reason: "It can't grow. Delete the snapshots first.".into() });
+    let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
+    let grow = |name: &str| Job::Grow(name.into(), 256);
+    let mut main = test_main(two());
+    main.update(Message::Answered(grow("win11"), refused()));
+    // Another machine's, or another job on this one, says nothing about it.
+    for other in [grow("ubuntu"), Job::Snapshot("win11".into(), "Before".into())] {
+        main.update(Message::Answered(other, Ok(Answer::Ok)));
+        main.update(Message::NewsDone(main.news_id));
+        assert!(now(&main).is_some_and(|words| words.starts_with("It can't grow")));
+    }
+    main.tell("Copied.", false);
+    main.update(Message::Answered(grow("win11"), Ok(Answer::Ok)));
+    main.update(Message::NewsDone(main.news_id));
+    assert_eq!(now(&main), None);
+}
+
+#[test]
 fn putting_a_message_away_leaves_the_restart_line() {
     let mut main = test_main(two());
     if let Ok(status) = &mut main.seen {

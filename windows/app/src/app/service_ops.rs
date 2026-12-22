@@ -256,7 +256,7 @@ impl Main {
     /// Says something over whatever page shows: that it went well, for a moment, or that it went wrong,
     /// until that's clicked away. A good one over a bad one gives its place back.
     pub(super) fn tell(&mut self, text: impl Into<String>, bad: bool) {
-        let before = self.news.replace(News { text: text.into(), bad });
+        let before = self.news.replace(News { text: text.into(), bad, about: None });
         self.held_news = before.filter(|before| before.bad).or(self.held_news.take()).filter(|_| !bad);
         self.news_id += 1;
         if bad || !self.live {
@@ -267,6 +267,21 @@ impl Main {
             std::thread::sleep(NEWS_LASTS);
             let _ = window.tell(Message::NewsDone(id));
         });
+    }
+
+    /// Says that `about` went wrong. The message goes when the same goes well (`went_well`), or is clicked.
+    pub(super) fn tell_failed(&mut self, about: About, text: impl Into<String>) {
+        self.tell(text, true);
+        if let Some(news) = &mut self.news {
+            news.about = Some(about);
+        }
+    }
+
+    /// Drops the message that `about` went wrong before, shown or waiting under a good one.
+    pub(super) fn went_well(&mut self, about: &About) {
+        for news in [&mut self.news, &mut self.held_news] {
+            news.take_if(|news| news.about.as_ref() == Some(about));
+        }
     }
 
     /// Takes the message away, and shows again the bad one a good one was shown in place of.
@@ -417,9 +432,13 @@ impl Main {
         {
             self.forget_stop(name);
         }
+        let about = About::Job(std::mem::discriminant(&job), job.machine().to_owned());
+        if matches!(answer, Ok(Answer::Ok | Answer::Account { .. })) {
+            self.went_well(&about);
+        }
         match (job, answer) {
             (Job::View(_), Ok(Answer::Ok)) => {}
-            (Job::View(_), Ok(Answer::Refused { reason })) => self.tell(reason, true),
+            (Job::View(_), Ok(Answer::Refused { reason })) => self.tell_failed(about, reason),
             (Job::Change(name, _), Ok(Answer::Ok)) => {
                 self.tell(format!("{name}'s settings are saved, for when it next starts."), false)
             }
@@ -479,9 +498,9 @@ impl Main {
                 self.tell(format!("MCP control for {name} is {word}."), false);
             }
             (_, Ok(Answer::Ok)) => {}
-            (_, Ok(Answer::Refused { reason })) => self.tell(reason, true),
-            (_, Ok(_)) => self.tell(Unreached::Garbled.words(), true),
-            (_, Err(unreached)) => self.tell(unreached.words(), true),
+            (_, Ok(Answer::Refused { reason })) => self.tell_failed(about, reason),
+            (_, Ok(_)) => self.tell_failed(about, Unreached::Garbled.words()),
+            (_, Err(unreached)) => self.tell_failed(about, unreached.words()),
         }
     }
 

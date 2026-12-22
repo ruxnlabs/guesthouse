@@ -182,9 +182,10 @@ impl Main {
             Message::RemoteDesktop => self.remote_desktop(),
             Message::Copy(text) => {
                 if crate::system::copy(self.hwnd(), &text) {
+                    self.went_well(&About::Copy);
                     self.tell("Copied.", false);
                 } else {
-                    self.tell("The clipboard couldn't be reached. Try again.", true);
+                    self.tell_failed(About::Copy, "The clipboard couldn't be reached. Try again.");
                 }
             }
             Message::WatchAgain => self.select(self.selected.clone()),
@@ -432,9 +433,10 @@ impl Main {
                         {
                             machine.needs_owner = false;
                         }
+                        self.went_well(&About::Owner(name.clone()));
                         self.tell(format!("{name} is yours now."), false)
                     }
-                    Err(words) => self.tell(words, true),
+                    Err(words) => self.tell_failed(About::Owner(name), words),
                 }
             }
             Message::RestartWindows => self.restart_ask = true,

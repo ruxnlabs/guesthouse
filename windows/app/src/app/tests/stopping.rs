@@ -189,3 +189,21 @@ fn a_machine_that_is_off_is_sent_no_stop() {
         assert_eq!((stops(&sent), model.dialog), (0, None), "{state:?}");
     }
 }
+
+#[test]
+fn a_restart_of_its_own_while_it_starts_is_the_same_run() {
+    // A new Windows machine restarts once to get its card. Until that boot has a pipe of its own, the
+    // service goes on saying the first one's.
+    let (mut main, sent) = live(&["one"]);
+    says(&mut main, "one", State::Stopping, "a");
+    says(&mut main, "one", State::Starting, "a");
+    after(&mut main, [press("one"), press("one")]);
+    says(&mut main, "one", State::Running, "b");
+    after(&mut main, [press("one")]);
+    assert_eq!(stops(&sent), 1);
+    // The next run is another one.
+    says(&mut main, "one", State::Off, "");
+    says(&mut main, "one", State::Running, "c");
+    after(&mut main, [press("one")]);
+    assert_eq!(stops(&sent), 1);
+}

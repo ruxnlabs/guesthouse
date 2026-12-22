@@ -12,20 +12,27 @@ pub struct Run {
     pipe: Option<String>,
 }
 
+/// The pipe of the run a machine is in. While it starts, the service can still say the pipe of the boot
+/// before: a new Windows machine restarts by itself once, to get its card.
+fn pipe_of(machine: &Machine) -> Option<String> {
+    machine.console_pipe.clone().filter(|_| machine.state != State::Starting)
+}
+
 impl Run {
     fn of(machine: &Machine) -> Run {
-        Run { machine: machine.name.clone(), pipe: machine.console_pipe.clone() }
+        Run { machine: machine.name.clone(), pipe: pipe_of(machine) }
     }
 
     /// The machine, if this run of it still goes on: it may have ended and been started again between
     /// two looks at it.
     fn going_on<'a>(&mut self, machines: &'a [Machine]) -> Option<&'a Machine> {
         let machine = machines.iter().find(|machine| machine.name == self.machine)?;
+        let pipe = pipe_of(machine);
         if self.pipe.is_none() {
-            self.pipe.clone_from(&machine.console_pipe);
+            self.pipe.clone_from(&pipe);
         }
         let on = palette::can_ask_to_stop(machine) || palette::can_force_stop(machine);
-        (on && self.pipe == machine.console_pipe).then_some(machine)
+        (on && self.pipe == pipe).then_some(machine)
     }
 }
 

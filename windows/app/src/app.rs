@@ -168,6 +168,19 @@ pub struct Account {
 pub struct News {
     pub text: String,
     pub bad: bool,
+    /// What went wrong, if doing it again can put it right.
+    about: Option<About>,
+}
+
+/// What a message that something went wrong is about. It is old news once the same goes well.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum About {
+    Copy,
+    /// Making the machine the user's own.
+    Owner(String),
+    /// Setting up the system of a machine that starts from a drive.
+    Drive(String),
+    Job(std::mem::Discriminant<Job>, String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
