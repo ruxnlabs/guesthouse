@@ -87,7 +87,8 @@ fn put_to_rest(context: &Context, machine: &Machine, slot: Slot, empty: &AtomicB
         let _ = write_log(context, &format!("app windows: {}: {text}", machine.name));
     };
     if verdict != Verdict::Idle {
-        let why = describe(&reading, &limits, &machine.name).join("; ");
+        let said = describe(&reading, &limits, &machine.name);
+        let why = on_one_line(&said);
         note(&format!("no window is open, and it is not quiet yet. {why}"));
         return;
     }
@@ -176,6 +177,12 @@ impl AppWindowsHub {
     }
 }
 
+/// What `guesthouse-vm idle` prints as a table, for the log.
+fn on_one_line(lines: &[String]) -> String {
+    let words = |line: &String| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    lines.iter().map(words).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("; ")
+}
+
 /// A window's title on the host.
 pub fn title(cell: &str, paused: bool) -> String {
     if paused { format!("{cell}{PAUSED_TITLE}") } else { cell.to_owned() }
@@ -209,6 +216,13 @@ mod tests {
         assert!(!rest.due(0, Some(Duration::from_secs(900)), at(0)));
         assert!(!rest.due(0, Some(Duration::from_secs(10)), at(70)), "one is being opened");
         assert!(rest.due(0, Some(Duration::from_secs(60)), at(120)));
+    }
+
+    #[test]
+    fn a_table_is_one_line_in_the_log() {
+        let lines = ["Last input       2 minutes ago", "", "Busy: the guest is using 117% of a core."];
+        let line = on_one_line(&lines.map(str::to_owned));
+        assert_eq!(line, "Last input 2 minutes ago; Busy: the guest is using 117% of a core.");
     }
 
     #[test]

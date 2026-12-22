@@ -92,7 +92,14 @@ impl Drop for Held {
     /// The end of an opening counts too: a program's window comes a moment after it.
     fn drop(&mut self) {
         self.stamp();
+        let_go(&self.0);
     }
+}
+
+/// Closing the file is not enough: a program that another thread starts at that moment has a copy of it
+/// until it has begun, and would hold the lock that long.
+fn let_go(file: &File) {
+    let _ = flock(file, FlockOperation::Unlock);
 }
 
 fn open_lock(context: &Context, slot: Slot) -> io::Result<File> {
@@ -125,7 +132,13 @@ pub fn since_opening(context: &Context, slot: Slot) -> Option<Duration> {
 
 /// Held while a machine is put to rest, so that no opening finds it half way there.
 #[derive(Debug)]
-pub struct Resting(#[allow(dead_code)] File);
+pub struct Resting(File);
+
+impl Drop for Resting {
+    fn drop(&mut self) {
+        let_go(&self.0);
+    }
+}
 
 /// Taken before a machine is put to rest: `None` while a program is being opened.
 pub fn hold_for_rest(context: &Context, slot: Slot) -> Option<Resting> {
