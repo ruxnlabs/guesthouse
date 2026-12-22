@@ -255,19 +255,23 @@ fn a_shutdown_of_a_running_machine_sends_qemu_nothing_more() {
 
 #[test]
 fn a_gpu_machine_on_a_card_pause_was_not_tried_on_is_refused_in_a_sentence() {
-    for maker in [GpuMaker::Nvidia, GpuMaker::Intel] {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Intel), "running", "");
+    let host = RecordingHost::default();
+    let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err();
+    assert_eq!(refused.0, "Pause has not been tested on Intel cards yet.");
+    assert!(qemu.heard().is_empty());
+}
+
+#[test]
+fn a_gpu_machine_on_a_card_pause_was_tried_on_is_held_and_its_daemon_parked() {
+    for maker in [GpuMaker::Amd, GpuMaker::Nvidia] {
         let scratch = Scratch::new();
         let (context, vm, qemu) = running(&scratch, windows_on(maker), "running", "");
         let host = RecordingHost::default();
-        let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err();
-        assert_eq!(refused.0, format!("Pause has not been tested on {} cards yet.", maker.name()));
-        assert!(qemu.heard().is_empty());
+        pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap();
+        assert_eq!(qemu.names(), ["stop", "query-status", "park"], "{}", maker.name());
     }
-    let scratch = Scratch::new();
-    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "");
-    let host = RecordingHost::default();
-    pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap();
-    assert_eq!(qemu.names(), ["stop", "query-status", "park"]);
 }
 
 #[test]
