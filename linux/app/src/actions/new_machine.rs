@@ -407,6 +407,12 @@ pub fn took(app: &mut App, msg: NewMachineMsg) {
                 dialog.ssh = false;
             }
             dialog.facts = Some(*facts);
+            // A kind chosen before they came, as the first run's buttons do, takes the disc that is here.
+            let waits = dialog.source.is_none() && dialog.downloading.is_none();
+            let chosen = dialog.pick.filter(|_| waits);
+            if let Some(n) = Pick::ALL.iter().position(|kind| Some(*kind) == chosen) {
+                pick(app, n);
+            }
         }
         NewMachineMsg::Planned(asked, planned) if asked == dialog.asked => {
             dialog.reading = false;
