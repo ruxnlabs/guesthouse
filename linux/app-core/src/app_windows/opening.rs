@@ -10,6 +10,8 @@ use crate::machine::Machine;
 /// How far an opening has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
+    /// The machine is paused, and is let go on.
+    Continuing,
     /// The machine is off or coming up, and is waited for.
     Starting,
     /// The machine runs, and the helper in its guest is waited for.
@@ -102,9 +104,9 @@ pub struct Step {
     pub state: StepState,
 }
 
-/// The lines for an opening that has come as far as `stage`. A machine that was already running has
-/// no line about starting, as nothing was started.
-pub fn steps(machine: &str, program: &str, stage: Stage, was_off: bool) -> Vec<Step> {
+/// The lines for an opening that began with `first` and has come as far as `stage`. A machine that was
+/// already running has no line about starting, as nothing was started.
+pub fn steps(machine: &str, program: &str, stage: Stage, first: Stage) -> Vec<Step> {
     let line = |at: Stage, now: String, done: String, later: String| {
         let (state, text) = match stage.cmp(&at) {
             std::cmp::Ordering::Greater => (StepState::Done, done),
@@ -114,9 +116,10 @@ pub fn steps(machine: &str, program: &str, stage: Stage, was_off: bool) -> Vec<S
         Step { text, state }
     };
     let mut steps = Vec::new();
-    if was_off {
-        let starting = format!("Starting {machine}");
-        steps.push(line(Stage::Starting, starting.clone(), format!("{machine} is running"), starting));
+    if matches!(first, Stage::Continuing | Stage::Starting) {
+        let verb = if first == Stage::Continuing { "Continuing" } else { "Starting" };
+        let coming = format!("{verb} {machine}");
+        steps.push(line(first, coming.clone(), format!("{machine} is running"), coming));
     }
     let waiting = "Waiting for Windows".to_owned();
     steps.push(line(Stage::Reaching, waiting.clone(), "Windows is ready".to_owned(), waiting));
