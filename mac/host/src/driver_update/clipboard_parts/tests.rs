@@ -372,3 +372,30 @@ fn the_entry_says_the_versions_this_app_asks_for_and_only_known_ones_are_read() 
         assert_eq!(version(word), None, "{word}");
     }
 }
+
+#[test]
+fn a_port_that_opens_later_keeps_the_version_the_guest_said_and_never_this_apps() {
+    let dir = scratch("port-open", "windows");
+    let clipboard = |dir: &Path| wanted(dir, Some(Guest::Windows)).contains(&Part::ClipboardHelper);
+
+    // Nothing recorded: there is no closed port to take back, and nothing is made up.
+    keep_port_open(&dir);
+    assert_eq!(record(&dir), Record::default());
+    assert!(clipboard(&dir));
+
+    // One that did not say its version is in once its port opens, and still to be replaced.
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed"));
+    keep_port_open(&dir);
+    let kept = record(&dir);
+    assert!(kept.helper && kept.helper_failed.is_none());
+    assert_eq!(kept.helper_version, 0, "not known");
+    assert!(clipboard(&dir));
+
+    // One that says it is the newest is not sent again.
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v8"));
+    assert!(clipboard(&dir), "not while the port is shut");
+    keep_port_open(&dir);
+    assert_eq!(record(&dir).helper_version, 8);
+    assert!(!clipboard(&dir));
+    let _ = fs::remove_dir_all(&dir);
+}

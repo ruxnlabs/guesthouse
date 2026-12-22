@@ -47,7 +47,8 @@ const OK: &str = "ok";
 const LATER: &str = "later";
 const READY: &str = "ready";
 const SIGN_IN: &str = "sign-in";
-/// The code of a helper that is in, with its port shut to a person's rights as it went in.
+/// The code of a helper that is in, with its port shut to a person's rights as it went in. The
+/// guest's agent opens the port again at every start, so this need not hold after one.
 const PORT_CLOSED: &str = "0xportclosed";
 
 /// The helper's versions, which come in pairs: without the optional Osmose executable (development
@@ -300,6 +301,23 @@ fn has_port(machine: &Path) -> bool {
     kind.is_some_and(|kind| crate::launch::has_clipboard_port(&kind))
 }
 
+/// Whether the helper is in, though its port was shut then.
+pub fn is_in_with_port_closed(heard: &Heard) -> bool {
+    matches!(&heard.helper, Some(Said::PortClosed { .. }))
+}
+
+/// Keeps that a helper whose port was shut has been heard over it since. Its version stays what the
+/// guest said of it: an answer on the port does not tell an old helper from a new one, and one
+/// taken for new here would never be replaced.
+pub fn keep_port_open(machine: &Path) {
+    let mut now = record(machine);
+    if now.helper_failed.as_deref() == Some(PORT_CLOSED) {
+        now.helper_failed = None;
+        now.helper = true;
+        save(machine, &now);
+    }
+}
+
 /// The version of the helper this app puts in.
 fn newest_helper() -> u8 {
     if osmose_helper().is_some() { HELPER_WITH_OSMOSE } else { HELPER_WITHOUT_OSMOSE }
@@ -510,7 +528,12 @@ pub mod words {
         }
     }
 
+    pub const PORT_CLOSED: &str = "The clipboard helper is in, but Windows keeps its port closed to the person signed in, so nothing is copied to or from the Mac. Restart Windows. If that does not help, update the Windows tools.";
+
     pub fn failed(part: Part, code: &str) -> String {
+        if part == Part::ClipboardHelper && code == super::PORT_CLOSED {
+            return PORT_CLOSED.into();
+        }
         format!("The {} did not go in ({code}).", part.title().to_lowercase())
     }
 }
