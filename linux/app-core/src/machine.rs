@@ -12,9 +12,11 @@ use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 mod drive;
+mod system_drive;
 
 pub use drive::Drive;
 use drive::NOT_A_DRIVE_NAME;
+pub use system_drive::SystemDrive;
 
 /// The sizes offered, which the display driver has.
 pub const SCREENS: [&str; 3] = ["1920x1080", "2560x1440", "3840x2160"];
@@ -282,6 +284,10 @@ pub struct Machine {
     /// an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<Drive>,
+    /// The drive of this PC it starts from in place of `disk`. Left out of the file when none, and an
+    /// app from before this setting refuses a file with it, so it can't start the image by mistake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_drive: Option<SystemDrive>,
     /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`. Left out of
     /// the file when empty, so an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -421,6 +427,7 @@ impl Machine {
             gpu_maker: None,
             user: String::new(),
             drives: Vec::new(),
+            system_drive: None,
             extra_disks: Vec::new(),
             backing_files: Vec::new(),
             window_speed_off: false,
@@ -701,6 +708,7 @@ impl Machine {
         }
         found.extend(self.network_problems());
         found.extend(self.drive_problems());
+        found.extend(self.system_drive_problems());
         if self.vram_gib > max_vram_gib {
             found.push(format!("The video memory cap must be a whole number up to {max_vram_gib} GiB."));
         }

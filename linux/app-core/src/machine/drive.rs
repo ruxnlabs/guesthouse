@@ -64,6 +64,6 @@ impl Drive {
 }
 
 /// A name that can be joined to a folder without leading out of it.
-fn is_plain_name(name: &str) -> bool {
+pub(super) fn is_plain_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains('/')
 }

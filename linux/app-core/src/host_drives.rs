@@ -19,6 +19,8 @@ use std::process::Command;
 mod busy;
 mod claims;
 pub mod partitions;
+pub mod system_drive;
+mod system_open;
 
 pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered, why_partition_not_offered};
 
@@ -400,6 +402,10 @@ pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Resu
     {
         return Err(Failure::new(format!("{} is already attached to {}.", drive.title(), other.name)));
     }
+    if let Some(other) = system_drive::started_by(context, &drive.id, &others) {
+        let who = if other.id == machine.id { "This machine" } else { &other.name };
+        return Err(Failure(format!("{who} starts from the drive {}, so it can't be given.", drive.id)));
+    }
     let before = machine.drives.clone();
     // A drive is one disk in the guest, whatever of it is given, as two disks made from it would have the
     // same GUID: more partitions of it join those it has.
@@ -457,6 +463,18 @@ impl OpenDrives {
         Ok(Self(opened))
     }
 
+    /// The drives of a machine that starts from `system`, which comes first, as its line has them.
+    pub fn with_system(
+        context: &Context,
+        machine: &Machine,
+        system: &system_drive::StartDrive,
+        beside: &[Drive],
+    ) -> Result<Self> {
+        let mut opened = vec![system_open::open(context, machine, system)?];
+        opened.extend(Self::open(context, beside)?.0);
+        Ok(Self(opened))
+    }
+
     /// Leaves each open in what this command starts, at the numbers [`FIRST_DRIVE_FD`] and on. The
     /// app's own copies close on exec as before.
     pub fn hand_to(&self, command: &mut Command) {
@@ -503,7 +521,7 @@ fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testing::{Scratch, scratch_context};
     use std::io::Read;
@@ -520,7 +538,7 @@ mod tests {
         scratch.write(&format!("block/{name}/device/model"), format!("{model}  \n"));
     }
 
-    fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
+    pub(crate) fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
         scratch.write(&format!("block/{disk}/{name}/partition"), "1\n");
         scratch.write(&format!("block/{name}/partition"), "1\n");
         scratch.write(&format!("block/{disk}/{name}/dev"), format!("{dev}\n"));
