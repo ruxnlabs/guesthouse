@@ -98,7 +98,7 @@ For a Windows machine it reads four things:
 - the last keyboard or mouse input in the user's session, or that nobody is logged in
 - the Remote Desktop sessions that are connected (one that was left disconnected doesn't count)
 - what programs have asked Windows to stay awake, from `powercfg /requests`, for the display, the system, away mode and execution
-- the guest's CPU time on this PC, as a share of one core over the few seconds the reading takes, which the host reads from QEMU's own process and needs nothing from the guest
+- the guest's CPU time on this PC, as a share of one core over two seconds before the guest is asked anything, which the host reads from QEMU's own process and needs nothing from the guest
 
 Windows words its own output in the PC's language, so none of it is read by a word. The guest says its sessions by Windows' numbers and station names, and `powercfg`'s text is read by its layout. If that layout isn't what was expected, the reading says it could not be read.
 
