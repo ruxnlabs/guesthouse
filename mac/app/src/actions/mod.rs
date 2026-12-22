@@ -54,6 +54,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::ToggleMachineBar => look::toggle_machine_bar(app),
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
+            app.settings_open = false;
             if app.entry(&id).is_some() {
                 app.selected = Some(id.clone());
                 crate::view_model::keep_to_offered_tabs(app);
@@ -69,6 +70,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::SelectTab(TabId::Plugins) => {}
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
+            app.settings_open = false;
             app.tab = tab;
             // The ready page of a finished install stands in place of every tab until it is left.
             // Choosing a tab leaves it, as "Show the Machine" does; otherwise the tabs do nothing.
@@ -145,6 +147,8 @@ pub fn act(app: &mut App, action: UiAction) {
             }
         }
         UiAction::AskDeleteMachine(_) => {
+            // The question is on that page.
+            app.settings_open = false;
             app.tab = TabId::Advanced;
             devices::act(app, DevicesAction::Remove);
         }
@@ -171,17 +175,11 @@ pub fn act(app: &mut App, action: UiAction) {
             run_palette_command(app, &key);
         }
         UiAction::CloseModal => {
-            app.palette_open = false;
-            app.settings_open = false;
-            app.dialog = None;
-            if app.areas.start.asked.is_some() {
-                start::answered(app, false);
+            // Settings is a page: it stays under the sheet that closes.
+            if !sheet_open(app) {
+                app.settings_open = false;
             }
-            app.more_menu_open = false;
-            app.areas.dialogs.open = None;
-            if !app.areas.new_machine.creating {
-                app.areas.new_machine.close();
-            }
+            close_sheets(app);
         }
         UiAction::SetTheme(flavor) => look::set_theme(app, flavor),
         UiAction::SetAccent(accent) => look::set_accent(app, accent),
@@ -256,6 +254,34 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::DismissToast => app.toast = None,
         UiAction::DismissNews => app.updates.news_banner = None,
         _ => {}
+    }
+}
+
+/// Whether a sheet or a question is over the page.
+fn sheet_open(app: &App) -> bool {
+    app.palette_open || app.dialog.is_some() || app.areas.dialogs.open.is_some() || app.areas.new_machine.open
+}
+
+/// Closes what is over the page. New Machine stays while it makes one, to say how that went.
+fn close_sheets(app: &mut App) {
+    app.palette_open = false;
+    app.dialog = None;
+    if app.areas.start.asked.is_some() {
+        start::answered(app, false);
+    }
+    app.more_menu_open = false;
+    app.areas.dialogs.open = None;
+    if !app.areas.new_machine.creating {
+        app.areas.new_machine.close();
+    }
+}
+
+impl App {
+    /// Shows a machine's page because of something other than a click on it: a machine just made, a
+    /// second launch, a shortcut. Settings, a page too, makes way.
+    pub(crate) fn show_machine(&mut self, id: &str) {
+        self.selected = Some(id.to_owned());
+        self.settings_open = false;
     }
 }
 

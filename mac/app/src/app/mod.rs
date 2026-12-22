@@ -796,7 +796,7 @@ impl App {
                             installs.iter().cloned().map(|i| (i.machine.clone(), i)).collect();
                     }
                     if let Some(new_id) = &resp.machine {
-                        self.selected = Some(new_id.clone());
+                        self.show_machine(new_id);
                     }
                     self.reload_machines();
                     self.run_pending_launch_actions();

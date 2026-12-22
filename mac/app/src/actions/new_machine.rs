@@ -459,7 +459,7 @@ fn submit_create(app: &mut App) {
                     match res {
                         Ok(id) => {
                             app.areas.new_machine.close();
-                            app.selected = Some(id.clone());
+                            app.show_machine(&id);
                             app.reload_machines();
                             if kind == MacNewKind::LinuxIso {
                                 app.start_machine(&id);

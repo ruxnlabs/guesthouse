@@ -93,7 +93,6 @@ fn turning_the_bar_over_says_only_what_the_window_cannot_show() {
 
     // Nor has the page shown while the agent is away.
     send(&mut app, UiAction::SelectTab(TabId::Overview));
-    app.settings_open = false;
     app.agent_connected = false;
     send(&mut app, UiAction::ToggleMachineBar);
     send(&mut app, UiAction::ToggleMachineBar);
@@ -236,4 +235,106 @@ fn a_half_typed_color_from_an_older_app_becomes_the_theme_s_own_and_the_rest_sta
     assert_eq!(model.theme, ThemeFlavor::Custom);
     let colors = CustomThemeColors { surface: "#223344".into(), accent: "#ff8800".into(), ..own };
     assert_eq!(model.custom_theme, colors);
+}
+
+#[test]
+fn choosing_a_machine_or_a_tab_leaves_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    for (choice, id, tab) in [
+        (UiAction::SelectMachine("work".into()), "work", TabId::Overview),
+        (UiAction::SelectTab(TabId::Storage), "work", TabId::Storage),
+        (UiAction::PaletteRunKey("machine:win".into()), "win", TabId::Storage),
+        (UiAction::PaletteRunKey("tab:Network".into()), "win", TabId::Network),
+        (UiAction::AskDeleteMachine("win".into()), "win", TabId::Advanced),
+    ] {
+        send(&mut app, UiAction::OpenSettings);
+        assert!(app.build_model().settings.open);
+        send(&mut app, choice);
+        let model = app.build_model();
+        assert!(!model.settings.open);
+        assert_eq!((model.selected_machine.as_deref(), model.active_tab), (Some(id), tab));
+    }
+}
+
+#[test]
+fn a_sheet_opens_over_settings_and_closes_before_it() {
+    use guesthouse_ui::areas::dialogs::DialogsAction;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    let run = |key: &str| UiAction::PaletteRunKey(key.into());
+    for open in [
+        UiAction::OpenPalette,
+        UiAction::OpenNewMachine,
+        UiAction::OpenReport,
+        UiAction::Dialogs(DialogsAction::OpenAbout),
+        UiAction::Dialogs(DialogsAction::OpenLog),
+        UiAction::Dialogs(DialogsAction::OpenShortcuts),
+        run("cmd:new"),
+        run("cmd:about"),
+    ] {
+        send(&mut app, UiAction::OpenSettings);
+        send(&mut app, open.clone());
+        let over = |app: &App| {
+            let model = app.build_model();
+            model.palette.open
+                || model.areas.new_machine.dialog.is_some()
+                || model.areas.dialogs.open.is_some()
+        };
+        assert!(over(&app) && app.build_model().settings.open, "{open:?}");
+        send(&mut app, UiAction::CloseModal);
+        assert!(!over(&app) && app.build_model().settings.open, "{open:?}");
+        send(&mut app, UiAction::CloseModal);
+        assert!(!app.build_model().settings.open, "{open:?}");
+    }
+}
+
+#[test]
+fn a_machine_being_made_keeps_its_sheet_and_settings_under_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    send(&mut app, UiAction::OpenSettings);
+    send(&mut app, UiAction::OpenNewMachine);
+    app.areas.new_machine.creating = true;
+    send(&mut app, UiAction::CloseModal);
+    assert!(app.areas.new_machine.open && app.settings_open);
+}
+
+#[test]
+fn a_machine_just_made_is_shown_instead_of_settings() {
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::protocol::Response;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    send(&mut app, UiAction::OpenSettings);
+    let reply = Response { machine: Some("work".into()), ..Response::ok(1) };
+    app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(reply))))));
+    let model = app.build_model();
+    assert_eq!(model.selected_machine.as_deref(), Some("work"));
+    assert!(!model.settings.open);
+}
+
+#[test]
+fn all_machines_from_the_palette_closes_settings_however_it_is_chosen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    send(&mut app, UiAction::OpenSettings);
+    enter(&mut app, "All Machines");
+    assert!(!app.settings_open && !app.palette_open);
+
+    send(&mut app, UiAction::OpenSettings);
+    send(&mut app, UiAction::OpenPalette);
+    send(&mut app, UiAction::CloseModal);
+    send(&mut app, UiAction::PaletteRunKey("cmd:all-machines".into()));
+    assert!(!app.settings_open && !app.palette_open);
+}
+
+#[test]
+fn enter_pressed_twice_runs_a_command_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    enter(&mut app, "App Log");
+    let read = app.areas.dialogs.log_read;
+    send(&mut app, UiAction::PaletteRunSelected);
+    assert_eq!((read, app.areas.dialogs.log_read), (1, 1));
 }
