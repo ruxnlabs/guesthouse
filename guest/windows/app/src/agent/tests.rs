@@ -33,6 +33,20 @@ fn a_token_file_is_read_as_powershell_read_it() {
     assert_eq!(token_of(b""), "");
 }
 
+/// A change of token is a script the running agent runs, which writes the file: the next request has to
+/// carry the new one, and a file that can't be read or is empty takes nothing away.
+#[test]
+fn a_new_token_in_the_file_is_the_running_agents() {
+    let next = "fedcba9876543210fedcba9876543210";
+    let line = |token: &str| format!("{token} {}", base64_encode("'up'".as_bytes()));
+    let now = token_now(Some(format!("{next}\r\n").as_bytes()), TOKEN);
+    assert_eq!(network_script(&line(next), &now).as_deref(), Some("'up'"));
+    assert_eq!(network_script(&line(TOKEN), &now), None, "the old one is refused");
+    for nothing in [None, Some(&b""[..]), Some(b"\r\n"), Some(b"\xEF\xBB\xBF")] {
+        assert_eq!(token_now(nothing, TOKEN), TOKEN);
+    }
+}
+
 #[test]
 fn the_network_runs_only_what_carries_the_token() {
     let line = format!("{TOKEN} {}", base64_encode("'up'".as_bytes()));

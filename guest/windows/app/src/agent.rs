@@ -74,6 +74,12 @@ pub fn token_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
 
+/// The token a request is held to: what the token's file holds now, as a start may have a script put a
+/// new one in it while the agent runs, or the one before when the file says nothing.
+pub fn token_now(file: Option<&[u8]>, before: &str) -> String {
+    file.map(token_of).filter(|token| !token.is_empty()).unwrap_or_else(|| before.to_owned())
+}
+
 /// The script a line on the network carries: `TOKEN BASE64`. Nothing for a line without this
 /// machine's token, or whose script isn't Base64 of UTF-8, which is closed with no answer.
 pub fn network_script(line: &str, token: &str) -> Option<String> {

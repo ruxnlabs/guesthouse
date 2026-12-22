@@ -4,7 +4,8 @@
 mod port;
 
 use super::{
-    Options, PORT_MOST_LINE, PortLine, PortState, network_script, port_answer, read_port_line, token_of,
+    Options, PORT_MOST_LINE, PortLine, PortState, network_script, port_answer, read_port_line, token_now,
+    token_of,
 };
 use guesthouse_basics::capped_line::read_capped_bytes;
 use std::collections::VecDeque;
@@ -135,6 +136,7 @@ impl Agent {
     }
 
     fn serve(&mut self, event: Event) {
+        self.token = token_now(std::fs::read(&self.options.token_file).ok().as_deref(), &self.token);
         match event {
             Event::Network(mut stream, line) => {
                 if let Some(script) = network_script(&line, &self.token)
