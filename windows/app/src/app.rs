@@ -401,15 +401,16 @@ pub fn address(machine: &Machine) -> Option<IpAddr> {
     machine.address.as_deref().and_then(|text| text.parse().ok())
 }
 
-/// Lines describing how to reach a Linux machine by SSH.
+/// How to reach a Linux machine by SSH, each with a title short enough that the smallest window has room
+/// for the command beside it: from this PC with no network needed, and at the machine's own address.
 #[allow(dead_code)]
 pub fn ssh_lines(machine: &Machine, user: &str) -> Vec<(&'static str, String)> {
     let mut lines = Vec::new();
     if let Some(port) = machine.ssh_port {
-        lines.push(("SSH, no network needed", guesthouse_control::ssh_line(port, user)));
+        lines.push(("SSH", guesthouse_control::ssh_line(port, user)));
     }
     if let Some(address) = address(machine) {
-        lines.push(("SSH on the network", format!("ssh {user}@{address}")));
+        lines.push(("SSH by IP", format!("ssh {user}@{address}")));
     }
     lines
 }

@@ -132,10 +132,7 @@ fn an_ubuntu_guest_is_reached_by_its_port_and_by_its_address_when_it_has_one() {
     let mut machine = Machine { system: System::Linux, ..machine() };
     assert!(ssh_lines(&machine, "me").is_empty());
     machine.ssh_port = Some(2203);
-    assert_eq!(
-        ssh_lines(&machine, "me"),
-        [("SSH, no network needed", "ssh -p 2203 me@127.0.0.1".to_owned())]
-    );
+    assert_eq!(ssh_lines(&machine, "me"), [("SSH", "ssh -p 2203 me@127.0.0.1".to_owned())]);
     machine.address = Some("172.24.80.12".to_owned());
     let lines = ssh_lines(&machine, "me");
     assert_eq!(lines.len(), 2);
