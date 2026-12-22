@@ -27,7 +27,8 @@ const NEWS: f32 = 62.0;
 pub(crate) fn render_overview(m: &MachineVm, sections: Vec<AnyElement>, cx: &PageCx) -> Div {
     let banners = m.overview_banners.len() + usize::from(m.needs_restart_banner.is_some());
     let news = if cx.model.news.is_some() { NEWS } else { 0.0 };
-    let height = cx.room.stage(banners as f32 * BANNER + news);
+    let above = banners as f32 * BANNER + news;
+    let height = cx.room.stage(above);
     let (side, left_over) = side::render_side(m, height, cx);
     let gap = cx.room.gap();
 
@@ -59,7 +60,7 @@ pub(crate) fn render_overview(m: &MachineVm, sections: Vec<AnyElement>, cx: &Pag
                 .w_full()
                 .min_w_0()
                 // It starts where the window ends, so that nothing of it shows behind the machine bar.
-                .mt(px(cx.room.end() - gap))
+                .mt(px(cx.room.fold(above) - gap))
                 .flex()
                 .flex_col()
                 .gap(px(18.0))

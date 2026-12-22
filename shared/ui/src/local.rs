@@ -81,6 +81,11 @@ pub(crate) struct Room {
     pub bar: bool,
 }
 
+/// The least height at the foot of the window that says something of what follows the stage.
+const WORTH_SHOWING: f32 = 180.0;
+/// The space under the stage where what follows shows.
+const UNDER_STAGE: f32 = 26.0;
+
 impl Room {
     pub fn short(self) -> bool {
         self.height < SHORT
@@ -137,11 +142,24 @@ impl Room {
     /// The height of Overview's stage, so that the page fits the window without scrolling where it
     /// can. `above` is what else stands over it.
     pub fn stage(self, above: f32) -> f32 {
-        let left = self.height - self.top() - self.head() - self.gap() - self.end() - above;
+        let left = self.left(above);
         let wide = self.width - 48.0 - 16.0 - self.side();
         let tallest = wide / if self.narrow() { 1.08 } else { 1.36 };
         let least = if self.short() { 340.0 } else { 400.0 };
         left.min(tallest).max(least).round()
+    }
+
+    /// The space under the stage, before what follows it. What follows starts where the window ends,
+    /// so that no sliver of it shows behind the machine bar, unless the stage is as tall as it gets
+    /// and leaves room to show it.
+    pub fn fold(self, above: f32) -> f32 {
+        let spare = (self.left(above) - self.stage(above)).max(0.0);
+        if spare < WORTH_SHOWING { self.end() + spare } else { UNDER_STAGE }
+    }
+
+    /// What the window leaves for the stage.
+    fn left(self, above: f32) -> f32 {
+        self.height - self.top() - self.head() - self.gap() - self.end() - above
     }
 }
 
@@ -169,5 +187,15 @@ mod tests {
     fn a_tall_window_does_not_stretch_the_stage() {
         let r = room(1160.0, 1600.0, true);
         assert!(r.stage(0.0) < 600.0, "{}", r.stage(0.0));
+        assert_eq!(r.fold(0.0), UNDER_STAGE, "and what follows shows under it");
+    }
+
+    #[test]
+    fn what_follows_the_stage_shows_well_or_not_at_all() {
+        for height in (580..1600).map(|h| h as f32) {
+            let r = room(1015.0, height, true);
+            let shown = r.height - (r.top() + r.head() + r.gap() + r.stage(0.0) + r.fold(0.0));
+            assert!(shown < 1.0 || shown > WORTH_SHOWING, "{height}: {shown}");
+        }
     }
 }

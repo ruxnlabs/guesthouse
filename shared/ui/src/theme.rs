@@ -152,10 +152,9 @@ impl Palette {
     }
 }
 
-/// The window's font: the system's own on Windows and macOS, and the bundled Space Grotesk on Linux,
-/// where the system's differs from one desktop to the next.
+/// The window's font: the system's own.
 pub fn ui_font_family() -> &'static str {
-    if cfg!(target_os = "linux") { "Space Grotesk" } else { ".SystemUIFont" }
+    crate::fonts::ui_family()
 }
 
 /// The fixed-width font family bundled with the app (`JetBrains Mono`), for commands and logs.
