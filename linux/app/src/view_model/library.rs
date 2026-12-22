@@ -62,7 +62,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     MachineVm {
         id: machine.id.clone(),
         name: machine.name.clone(),
-        // The hero puts the graphics beside it, so Windows' own name doesn't say GPU-PV again.
+        // The page's head puts the graphics beside it, so Windows' own name doesn't say GPU-PV again.
         system_label: if windows { "Windows" } else { machine.kind_name() }.to_owned(),
         short_tag: short_tag(machine),
         icon: icon(machine),
@@ -114,7 +114,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
 }
 
 /// Status notices for a machine: error/card notes always stay visible above real QEMU/daemon logs,
-/// while GPU identity now lives in the Graphics box (#997). When no runtime logs exist yet, the
+/// while GPU identity now lives in the page's head, under the name (#997). When no runtime logs exist yet, the
 /// summary line stands in.
 pub fn lines(machine: &Machine, status: &Status, has_runtime_logs: bool) -> Vec<String> {
     let mut lines = Vec::new();
@@ -145,7 +145,7 @@ pub fn lines(machine: &Machine, status: &Status, has_runtime_logs: bool) -> Vec<
         } else {
             "The last start began from the snapshot it had gone back to"
         };
-        lines.push(format!("{before}: {}. Settings, Storage, Snapshots goes back to it.", point.name));
+        lines.push(format!("{before}: {}. Snapshots, on the Storage page, goes back to it.", point.name));
     }
     lines
 }
@@ -268,7 +268,7 @@ fn shared(machine: &Machine) -> String {
     }
 }
 
-/// "Updated 12 s ago", for the picture over the hero.
+/// "Updated 12 s ago", for the picture of its screen.
 fn age(written: SystemTime) -> Option<String> {
     let seconds = SystemTime::now().duration_since(written).ok()?.as_secs();
     Some(match seconds {
