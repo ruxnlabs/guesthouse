@@ -147,7 +147,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         activity.push(format!("{}: {}", note.heading(), note.detail));
     }
     if entry.state == "stopping_stalled" {
-        activity.push("Shutdown is taking longer than expected — use Force Off if needed.".into());
+        activity.push("Shutdown is taking longer than expected. Use Force Off if needed.".into());
     } else if entry.state == "starting"
         && entry.starting_since.is_some_and(|t| t.elapsed() > Duration::from_secs(12))
     {
@@ -287,7 +287,7 @@ fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<Resour
             let used = snap.host_total_memory_bytes.saturating_sub(snap.host_available_memory_bytes);
             format!("{:.1} / {:.0} GB", used as f64 / 1e9, snap.host_total_memory_bytes as f64 / 1e9)
         }
-        _ => "—".into(),
+        _ => "Not read yet".into(),
     };
     let pvg_memory = vm_rss_bytes.map(|b| format!("{:.0} MB VM RSS", b as f64 / (1024.0 * 1024.0)));
     Some(ResourceMonitorVm {
@@ -312,7 +312,7 @@ pub(super) fn tools_summary(
             State::Missing => format!("missing. {remedy}"),
             State::Unknown => format!("not verified. {remedy}"),
         };
-        lines.push(format!("{name} — {detail}"));
+        lines.push(format!("{name}: {detail}"));
     };
     let [a, b, c, d] = tools.version;
     row("Kosmodrom", tools.graphics, &format!("running {a}.{b}.{c}.{d}"), "Reinstall the driver in Display.");
@@ -436,7 +436,7 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Running if info.windows_express => match info.current {
             Some(Step::InstallSystem) => match info.quiet_minutes {
                 Some(minutes) => format!("No disk writes for {minutes} min. Open the screen to check for Windows prompts."),
-                None => "Choose Watch It Install to review the licence, enter your key and set up a local account.".into(),
+                None => "Choose Watch It Install to review the license, enter your key and set up a local account.".into(),
             },
             Some(Step::InstallDriver) => "Keep Windows running. It will restart automatically.".into(),
             Some(Step::FirstStart) => "Sign in again on the Windows screen to finish checking the display and Tools.".into(),
@@ -446,7 +446,7 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Done => "Installation finished and the machine is ready.".into(),
         _ => info
             .quiet_minutes
-            .map(|m| format!("Installer active (no disk writes for {m} min — still running)"))
+            .map(|m| format!("Installer active (no disk writes for {m} min, still running)"))
             .unwrap_or_else(|| "Installing guest system…".into()),
     };
 

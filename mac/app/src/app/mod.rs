@@ -104,7 +104,6 @@ pub struct App {
     pub install_states: HashMap<String, InstallInfo>,
     pub selected: Option<String>,
     pub tab: TabId,
-    pub machine_bar: bool,
     pub more_menu_open: bool,
     pub page_to_end: u64,
     pub loaded: bool,
@@ -203,7 +202,6 @@ impl App {
             install_states: HashMap::new(),
             selected: None,
             tab: initial_tab,
-            machine_bar: true,
             more_menu_open: false,
             page_to_end: 0,
             loaded: false,
@@ -638,7 +636,7 @@ impl App {
             AppMsg::UpdateInstalled(res) => match res {
                 Ok(outcome) => {
                     self.updates.installed(&outcome.version);
-                    self.set_toast(format!("Installing Guesthouse {} — restarting…", outcome.version), false);
+                    self.set_toast(format!("Installing Guesthouse {}. Restarting…", outcome.version), false);
                     if outcome.relaunching {
                         self.closing.store(true, Ordering::Relaxed);
                         return (false, true);
@@ -738,7 +736,7 @@ impl App {
                         self.tell_what_died(before.as_ref(), &st);
                     }
                     let id = st.machine.clone();
-                    // Windows needs the person to review the licence and complete OOBE.
+                    // Windows needs the person to review the license and complete OOBE.
                     // Open once as Setup starts, never on a background machine or a progress tick.
                     let show_setup = st.state == "running"
                         && prev.as_deref() != Some("running")
@@ -798,7 +796,7 @@ impl App {
                             installs.iter().cloned().map(|i| (i.machine.clone(), i)).collect();
                     }
                     if let Some(new_id) = &resp.machine {
-                        self.selected = Some(new_id.clone());
+                        self.show_machine(new_id);
                     }
                     self.reload_machines();
                     self.run_pending_launch_actions();

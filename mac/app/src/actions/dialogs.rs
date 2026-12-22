@@ -36,16 +36,11 @@ const KINDS: [&str; 6] = ["wont-start", "crashed", "picture", "slow", "install-f
 
 pub fn act(app: &mut App, action: DialogsAction) {
     match action {
-        DialogsAction::Key(key) => match key {
-            Key::NewMachine => {}
-            Key::MachineSettings => app.settings_open = true,
-            Key::Quit => {
-                if !super::work::hold_close(app) && app.should_allow_close() {
-                    app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            Key::Shortcuts => app.areas.dialogs.open = Some(OpenSheet::Shortcuts),
-        },
+        DialogsAction::Key(key) => pressed(app, key),
+        DialogsAction::Import => {
+            app.more_menu_open = false;
+            super::new_machine::choose_bundle(app);
+        }
         DialogsAction::OpenAbout => {
             app.more_menu_open = false;
             app.areas.dialogs.open = Some(OpenSheet::About);
@@ -77,6 +72,25 @@ pub fn act(app: &mut App, action: DialogsAction) {
         DialogsAction::SaveReport => start_report_bundle(app),
         DialogsAction::Mac(mac) => act_mac(app, mac),
         _ => {}
+    }
+}
+
+/// The window's keys. The palette lists them, and makes way for what they open.
+fn pressed(app: &mut App, key: Key) {
+    if key != Key::Quit {
+        app.palette_open = false;
+    }
+    match key {
+        // Nothing filled in on a sheet is thrown away.
+        Key::NewMachine if super::sheet_open(app) => {}
+        Key::NewMachine => super::new_machine::open(app),
+        Key::MachineSettings => app.settings_open = true,
+        Key::Quit => {
+            if !super::work::hold_close(app) && app.should_allow_close() {
+                app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Key::Shortcuts => app.areas.dialogs.open = Some(OpenSheet::Shortcuts),
     }
 }
 
