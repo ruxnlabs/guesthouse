@@ -227,6 +227,10 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         console: Some(console),
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
+        specs: crate::specs::of(m),
+        // The service doesn't say how much memory this PC has or how much a machine holds, and the
+        // app reads neither, so there is no card for it.
+        memory: None,
         preview_image,
         preview_age,
         compute_summary: format!("{} · {} vCPU", say_memory(m.memory_mb), m.processors),
