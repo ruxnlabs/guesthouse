@@ -441,6 +441,8 @@ fn apfs_snapshots_duplicate_carry_report_and_modals() {
     assert!(app.build_model().palette.open);
     app.handle_message(AppMsg::Ui(UiAction::CloseModal));
     assert!(!app.build_model().palette.open);
+    assert!(app.build_model().areas.dialogs.open.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::CloseModal));
     assert!(app.build_model().areas.dialogs.open.is_none());
 }
 
@@ -794,6 +796,7 @@ mod dialogs;
 mod install;
 mod overview;
 mod pages;
+mod questions;
 mod rename;
 mod startchecks;
 mod window;

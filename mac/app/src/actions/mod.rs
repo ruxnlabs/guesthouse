@@ -16,10 +16,11 @@ pub mod work;
 use guesthouse_core::install::state::Phase as InstallPhase;
 use guesthouse_core::protocol::Op;
 use guesthouse_ui::areas::devices::DevicesAction;
-use guesthouse_ui::{TabId, TextFieldId, UiAction};
+use guesthouse_ui::{DialogKind, TabId, TextFieldId, UiAction};
 
 use crate::app::App;
 use crate::app::palette::{ALL_MACHINES, MACHINE_BAR};
+use crate::view_model::library::shows_install_page;
 
 /// The licenses of what comes with Guesthouse.
 const LICENSES: &str = "https://github.com/ruxnlabs/guesthouse/blob/main/THIRD-PARTY.md";
@@ -129,11 +130,11 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::OpenSettings => {
             app.more_menu_open = false;
-            app.settings_open = true;
+            dialogs::open_settings(app);
         }
         UiAction::OpenReport => {
             app.more_menu_open = false;
-            app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::Report);
+            dialogs::open_report(app);
         }
         UiAction::CancelInstall(id) => {
             app.agent.send(Op::InstallCancel { machine: id });
@@ -154,9 +155,12 @@ pub fn act(app: &mut App, action: UiAction) {
             }
         }
         UiAction::AskDeleteMachine(_) => {
-            // The question is on that page.
             app.show_page(false);
-            app.tab = TabId::Advanced;
+            // The question is on that page. An install's page stands in for every tab, so there it is
+            // asked over the page, and the person stays where they are.
+            if !app.current().is_some_and(|entry| shows_install_page(app, entry)) {
+                app.tab = TabId::Advanced;
+            }
             devices::act(app, DevicesAction::Remove);
         }
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
@@ -186,11 +190,8 @@ pub fn act(app: &mut App, action: UiAction) {
             run_palette_command(app, &key);
         }
         UiAction::CloseModal => {
-            // Settings is a page: it stays under the sheet that closes.
-            if !sheet_open(app) {
-                app.settings_open = false;
-            }
-            close_sheets(app);
+            app.more_menu_open = false;
+            close_top(app);
         }
         UiAction::SetTheme(flavor) => look::set_theme(app, flavor),
         UiAction::SetAccent(accent) => look::set_accent(app, accent),
@@ -232,7 +233,8 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::RunAssignOwner => {
             app.shell.open_url("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
         }
-        UiAction::CopyText(text) => app.set_toast(format!("Copied: {text}"), false),
+        // What was copied isn't said: it can be a password, or a whole log.
+        UiAction::CopyText(_) => app.set_toast("Copied.", false),
         UiAction::TextChanged { field, value } => match field {
             TextFieldId::PaletteSearch => {
                 app.palette_query = value;
@@ -268,8 +270,8 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.set_toast(why, true);
             }
         }
-        UiAction::ConfirmDialog => start::answered(app, true),
-        UiAction::CancelDialog => start::answered(app, false),
+        UiAction::ConfirmDialog => answered(app, true),
+        UiAction::CancelDialog => answered(app, false),
         UiAction::DismissToast => app.toast = None,
         UiAction::DismissNews => app.updates.news_banner = None,
         _ => {}
@@ -281,17 +283,31 @@ fn sheet_open(app: &App) -> bool {
     app.palette_open || app.dialog.is_some() || app.areas.dialogs.open.is_some() || app.areas.new_machine.open
 }
 
-/// Closes what is over the page. New Machine stays while it makes one, to say how that went.
-fn close_sheets(app: &mut App) {
-    app.palette_open = false;
-    app.dialog = None;
-    if app.areas.start.asked.is_some() {
-        start::answered(app, false);
+/// The answer to the question over the page: a machine's delete, or what a start asks first.
+fn answered(app: &mut App, yes: bool) {
+    let kind = app.dialog.take().map(|dialog| dialog.kind);
+    if let Some(DialogKind::DeleteMachine(_)) = kind {
+        devices::act(app, DevicesAction::Answer(yes));
+    } else {
+        start::answered(app, yes);
     }
-    app.more_menu_open = false;
-    app.areas.dialogs.open = None;
-    if !app.areas.new_machine.creating {
-        app.areas.new_machine.close();
+}
+
+/// Closes the one thing on top, in the order the window draws them, and what is under it stays.
+/// Settings is a page, so it goes last. New Machine stays while it makes one, to say how that went.
+fn close_top(app: &mut App) {
+    if app.dialog.is_some() {
+        answered(app, false);
+    } else if app.palette_open {
+        app.palette_open = false;
+    } else if app.areas.new_machine.open {
+        if !app.areas.new_machine.creating {
+            app.areas.new_machine.close();
+        }
+    } else if app.areas.dialogs.open.is_some() {
+        app.areas.dialogs.open = None;
+    } else {
+        app.settings_open = false;
     }
 }
 
@@ -347,10 +363,6 @@ fn run_palette_command(app: &mut App, id: &str) {
         act(app, UiAction::ShowAllMachines(true));
     } else if id == MACHINE_BAR {
         look::toggle_machine_bar(app);
-    } else if id == "cmd:new" {
-        new_machine::open(app);
-    } else if id == "cmd:settings" {
-        app.settings_open = true;
     } else if id == "cmd:kosm-monitor" {
         if let Some(contents) =
             std::env::current_exe().ok().and_then(|exe| exe.ancestors().nth(2).map(std::path::Path::to_owned))
@@ -358,6 +370,12 @@ fn run_palette_command(app: &mut App, id: &str) {
             let launcher = contents.join("Resources/Kosmodrom/Kosmodrom Monitor.command");
             app.shell.show_in_finder(&launcher.to_string_lossy());
         }
+    } else if app.areas.new_machine.open {
+        // It stays over what the others open, and opened again it would lose what was filled in.
+    } else if id == "cmd:new" {
+        new_machine::open(app);
+    } else if id == "cmd:settings" {
+        dialogs::open_settings(app);
     } else if id == "cmd:log" {
         app.areas.dialogs.log_read += 1;
         app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::Log);
@@ -366,6 +384,6 @@ fn run_palette_command(app: &mut App, id: &str) {
     } else if id == "cmd:shortcuts" {
         app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::Shortcuts);
     } else if id == "cmd:report" {
-        app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::Report);
+        dialogs::open_report(app);
     }
 }

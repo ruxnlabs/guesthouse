@@ -13,7 +13,8 @@ use guesthouse_ui::areas::devices::{
 use super::work::{self, Key, Kind};
 use crate::app::message::AppMsg;
 use crate::app::{App, MachineEntry};
-use crate::view_model::devices::host_limits;
+use crate::view_model::devices::{host_limits, remove_dialog};
+use crate::view_model::library::shows_install_page;
 
 #[derive(Default)]
 pub struct DevicesState {
@@ -292,6 +293,11 @@ pub fn act(app: &mut App, action: DevicesAction) {
             });
         }
         DevicesAction::Remove if off && !work::refuse(app, &id) => {
+            if shows_install_page(app, &entry) {
+                app.dialog = Some(remove_dialog(&entry.machine));
+            } else {
+                app.page_to_end += 1;
+            }
             app.areas.devices.confirm_remove = Some(id);
         }
         DevicesAction::Answer(yes) => {

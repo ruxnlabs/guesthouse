@@ -97,17 +97,40 @@ fn pressed(app: &mut App, key: Key) {
         app.palette_open = false;
     }
     match key {
-        // Nothing filled in on a sheet is thrown away.
-        Key::NewMachine if super::sheet_open(app) => {}
-        Key::NewMachine => super::new_machine::open(app),
-        Key::MachineSettings => app.settings_open = true,
         Key::Quit => {
             if !super::work::hold_close(app) && app.should_allow_close() {
                 app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Nothing opens under a sheet unseen, and nothing filled in on one is thrown away.
+        _ if super::sheet_open(app) => {}
+        Key::NewMachine => super::new_machine::open(app),
+        Key::MachineSettings => app.settings_open = true,
         Key::Shortcuts => app.areas.dialogs.open = Some(OpenSheet::Shortcuts),
     }
+}
+
+/// Settings from a menu or the palette: a page, which a sheet over it would hide.
+pub fn open_settings(app: &mut App) {
+    pressed(app, Key::MachineSettings);
+}
+
+/// Opens Send Report. What was typed and not saved is still there; after a report that was saved it
+/// starts anew, about the machine that is shown.
+pub fn open_report(app: &mut App) {
+    let shown = app.current_id();
+    let shown = app.machines.iter().position(|entry| Some(&entry.machine.id) == shown.as_ref());
+    let st = &mut app.areas.dialogs;
+    if !st.report_busy && st.open != Some(OpenSheet::Report) {
+        if st.report_saved.take().is_some() {
+            st.report_issue = None;
+            st.report_description.clear();
+        }
+        if st.report_description.is_empty() {
+            st.report_machine = shown.unwrap_or(0);
+        }
+    }
+    st.open = Some(OpenSheet::Report);
 }
 
 fn start_report_bundle(app: &mut App) {
