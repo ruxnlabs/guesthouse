@@ -17,6 +17,8 @@ const SIDES: f32 = 48.0;
 const ASPECT: f32 = 1.9;
 /// A card's padding and its edge.
 const AROUND: f32 = 18.0;
+/// In a card this wide the state of a running machine is whole beside "Open Screen".
+const ROOMY: f32 = 320.0;
 
 /// How many cards stand side by side in `width`, and how wide each is.
 fn columns(width: f32, least: f32, gap: f32) -> (usize, f32) {
@@ -160,7 +162,7 @@ fn card(m: &MachineVm, width: f32, cx: &PageCx) -> Div {
                                 .child(div().min_w_0().truncate().child(state(m))),
                         ),
                 )
-                .children(button(m, cx)),
+                .children(button(m, width, cx)),
         )
 }
 
@@ -172,12 +174,13 @@ fn state(m: &MachineVm) -> String {
     }
 }
 
-fn button(m: &MachineVm, cx: &PageCx) -> Option<Stateful<Div>> {
+/// What the button of a card `width` wide does.
+fn button(m: &MachineVm, width: f32, cx: &PageCx) -> Option<Stateful<Div>> {
     let key = m.key().to_owned();
     let (label, action) = if m.can_start {
         ("Start", UiAction::StartMachine(key))
     } else if m.can_screen {
-        (if cx.room.narrow() { "Screen" } else { "Open Screen" }, UiAction::OpenScreen(key))
+        (if width < ROOMY { "Screen" } else { "Open Screen" }, UiAction::OpenScreen(key))
     } else {
         return None;
     };
