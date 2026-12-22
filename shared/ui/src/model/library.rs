@@ -18,6 +18,14 @@ pub enum ServiceView {
     Ready,
 }
 
+impl ServiceView {
+    /// Whether the machines are known, so that the window can go to any of them. That one of them
+    /// has no owner yet keeps nobody from the others.
+    pub fn lists_machines(&self) -> bool {
+        matches!(self, Self::Ready | Self::NeedsOwner { .. })
+    }
+}
+
 /// Lifecycle state, shown wherever a machine is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MachineStatus {
@@ -201,12 +209,8 @@ pub struct MachineVm {
     pub graphics_detail: String,
     pub preview_image: Option<Arc<gpui::Image>>,
     pub preview_age: Option<String>,
-    pub compute_summary: String,
-    pub compute_detail: String,
-    pub network_summary: String,
+    /// Beside the title of the Windows app's Network page: how many ports are forwarded.
     pub network_detail: String,
-    pub access_summary: String,
-    pub access_detail: String,
     /// Overview's card of what the machine is made of.
     pub specs: SpecsVm,
     /// Overview's memory card; `None` where the host doesn't know leaves it out.
@@ -216,7 +220,6 @@ pub struct MachineVm {
     pub install_detail: Option<String>,
     pub can_cancel_install: bool,
     pub can_delete: bool,
-    pub can_assign_owner: bool,
     pub activity_lines: Vec<String>,
     /// Buttons in the Activity Log's header, as (label, action id); the id goes to the host as an
     /// Overview banner's does (`MacUiAction::OverviewBanner`, Mac host). Empty, none.

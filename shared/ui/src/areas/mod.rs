@@ -20,11 +20,11 @@ pub mod storage_view;
 
 use crate::color_picker::Picker;
 use crate::components::{masked_field_box, segmented};
-use crate::local::{Act, Filter, Local, MenuKind, Room};
+use crate::local::{Act, Local, MenuKind, Room};
 use crate::model::{AppModel, MachineVm, TabId, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
-use gpui::{AnyElement, App, ClickEvent, Div, SharedString, Stateful, Window};
+use gpui::{AnyElement, App, ClickEvent, Div, ScrollHandle, SharedString, Stateful, Window};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -67,9 +67,8 @@ pub struct PageCx<'a> {
     pub(crate) menu_at: Option<usize>,
     /// The custom colour being picked, while its menu is open.
     pub(crate) picker: Option<Picker>,
-    /// All Machines shows, and which of them.
-    pub(crate) all_machines: bool,
-    pub(crate) filter: Filter,
+    /// Where the palette's list is scrolled to.
+    pub(crate) palette_scroll: &'a ScrollHandle,
 }
 
 impl PageCx<'_> {

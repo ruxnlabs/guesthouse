@@ -12,7 +12,10 @@
 //! - `staged`: changes not saved yet (the Windows app's Hardware).
 //! - `choose-folder`: the host asks for a folder; the desktop's chooser opens over the window.
 //!
-//! `dialogs.rs` and `new_machine.rs` list the states of theirs.
+//! - `all`: All Machines.
+//!
+//! The areas' files list more states of theirs: `devices.rs`, `dialogs.rs`, `display.rs`,
+//! `network.rs`, `new_machine.rs`, `storage.rs` and `windows.rs`.
 //!
 //! `GUESTHOUSE_APP_HOST` is whose app it is, `mac`, `linux` or `windows`: its words, its tabs and what
 //! its areas show. Left out, it is this computer's. `GUESTHOUSE_APP_MACHINES` is `one`, `several` or
@@ -66,6 +69,7 @@ pub fn model_from_env() -> AppModel {
             "Display" => TabId::Display,
             "Devices" => TabId::Devices,
             "Apps" => TabId::Apps,
+            "Plugins" => TabId::Plugins,
             "Advanced" => TabId::Advanced,
             _ => TabId::Overview,
         },
@@ -134,6 +138,7 @@ fn stage(model: &mut AppModel, state: &str) {
             };
         }
         "new" | "new-linux" => model.new_machine = sheets::new_machine(state == "new-linux"),
+        "all" => model.all_machines = true,
         "settings" => model.settings.open = true,
         "report" => model.report = sheets::report(),
         "palette" => model.palette = sheets::palette(),

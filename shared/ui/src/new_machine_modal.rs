@@ -2,56 +2,14 @@
 //! from, its hardware, its network and what happens then. The Mac and Linux apps ask it in two steps
 //! (`areas/new_machine_view.rs`), made of the same pieces.
 
+use crate::areas::PageCx;
 use crate::areas::new_machine_view::parts::{SHEET, field_row, foot_with, lead, path_row, small};
-use crate::areas::{Emit, PageCx};
 use crate::components::{BtnKind, Section, large_btn, section, segmented, setting_block};
-use crate::local::{Filter, Room};
-use crate::model::{AppModel, HostText, NewMachineVm, UiAction};
+use crate::model::{NewMachineVm, UiAction};
 use crate::new_machine_sections::{drive_sections, hardware, making, network, what_happens};
 use crate::sheet::{scroll, sheet};
-use crate::text_input::{FieldFocus, TextFieldId};
-use crate::theme::Palette;
-use gpui::{AnyElement, App, Div, IntoElement, ParentElement, Stateful, Styled, Window, div, px};
-use std::rc::Rc;
-use std::sync::Arc;
-
-/// The space the sheet leaves over and under itself.
-const BESIDE: f32 = 24.0;
-
-/// The sheet, for a caller with no [`PageCx`]. SHIM, gone once the window gives it one: this makes one
-/// with the little that a sheet asks of it, and lets the space the sheet is in bound it.
-pub fn render_new_machine_modal(
-    host: &HostText,
-    nm: &NewMachineVm,
-    focus: &FieldFocus,
-    p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut Window, &mut App) + Clone + 'static,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut Window, &mut App)> + Copy,
-) -> Div {
-    let model = AppModel { host: host.clone(), new_machine: nm.clone(), ..AppModel::default() };
-    let emit = || -> Emit { emit_clone() };
-    let cx = PageCx {
-        model: &model,
-        p,
-        focus,
-        on_focus: Arc::new(on_focus_field),
-        emit: &emit,
-        perform: Rc::new(|_, _, _| {}),
-        room: Room { width: f32::MAX, height: f32::MAX, bar: false },
-        menu: None,
-        menu_at: None,
-        picker: None,
-        all_machines: false,
-        filter: Filter::All,
-    };
-    div()
-        .h_full()
-        .py(px(BESIDE))
-        .flex()
-        .flex_col()
-        .justify_center()
-        .child(render_new_machine(&cx).max_h_full())
-}
+use crate::text_input::TextFieldId;
+use gpui::{AnyElement, Div, IntoElement, ParentElement, Stateful, Styled, div, px};
 
 /// The sheet of `cx.model.new_machine`.
 pub(crate) fn render_new_machine(cx: &PageCx) -> Stateful<Div> {

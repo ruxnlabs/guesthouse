@@ -11,7 +11,7 @@ use crate::color_picker::Picker;
 use crate::fields;
 use crate::line_edit::LineEdit;
 use crate::local::{Act, Filter, Local, MenuKind};
-use crate::model::{AppModel, PaletteShows, PathRequest, UiAction};
+use crate::model::{AppModel, PathRequest, UiAction};
 use crate::preview_release::{self, DrawnPreviews};
 use crate::text_field::FieldLayout;
 use crate::text_input::TextFieldId;
@@ -69,10 +69,10 @@ pub struct GuesthouseView {
     path_asked: Option<u64>,
     /// The page's scroll, moved to its end when the host changes `AppModel::page_to_end`.
     page_scroll: ScrollHandle,
+    palette_scroll: ScrollHandle,
     /// The screen previews drawn, let go of in GPUI when the host replaces them (`preview_release.rs`).
     previews: DrawnPreviews,
-    /// All Machines shows in place of a machine's page, and which of them.
-    all_machines: bool,
+    /// Which machines All Machines shows.
     filter: Filter,
     /// The open menu that is the window's own; the app's is the model's (`more_menu_open`).
     menu: Option<MenuKind>,
@@ -120,8 +120,8 @@ impl GuesthouseView {
             },
             path_asked: None,
             page_scroll: ScrollHandle::new(),
+            palette_scroll: ScrollHandle::new(),
             previews: DrawnPreviews::default(),
-            all_machines: false,
             filter: Filter::default(),
             menu: None,
             menu_at: None,
@@ -155,11 +155,14 @@ impl GuesthouseView {
         if next.settings.open != self.model.settings.open
             || next.active_tab != self.model.active_tab
             || next.selected_machine != self.model.selected_machine
+            || next.all_machines != self.model.all_machines
         {
             self.page_turned();
         }
-        // The host shows a machine by itself: one just made, or asked for from the tray.
-        self.all_machines &= next.selected_machine == self.model.selected_machine;
+        // The arrow keys can choose an entry that is out of sight.
+        if next.palette.open && next.palette.selected != self.model.palette.selected {
+            self.palette_scroll.scroll_to_item(next.palette.selected);
+        }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
         }
@@ -369,9 +372,9 @@ impl GuesthouseView {
         self.page_scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
-    /// A machine's page was asked for: All Machines, Settings and an open menu make way for it.
-    fn leave_for_a_machine(&mut self, cx: &mut Context<Self>) {
-        self.all_machines = false;
+    /// A machine's page was asked for, or `all` of them: Settings and an open menu make way for it.
+    fn leave_for(&mut self, all: bool, cx: &mut Context<Self>) {
+        self.model.all_machines = all;
         self.menu = None;
         self.model.more_menu_open = false;
         // The host closes Settings with the choice itself.
@@ -393,15 +396,6 @@ impl GuesthouseView {
     /// Changes what only the window knows.
     fn change(&mut self, change: Local, cx: &mut Context<Self>) {
         match change {
-            Local::AllMachines(on) => {
-                self.close_menu();
-                self.all_machines = on;
-                if self.model.settings.open {
-                    self.model.settings.open = false;
-                    (self.on_action)(UiAction::CloseModal);
-                }
-                self.page_turned();
-            }
             Local::Menu(kind) => {
                 let opens = self.open_menu() != Some(kind);
                 self.close_menu();
@@ -436,15 +430,6 @@ impl GuesthouseView {
             }
         }
         cx.notify();
-    }
-
-    /// The window's part of a palette entry: whether All Machines shows after it.
-    fn palette_shows(&mut self, shows: Option<PaletteShows>, cx: &mut Context<Self>) {
-        match shows {
-            Some(PaletteShows::Page) => self.all_machines = false,
-            Some(PaletteShows::AllMachines) => self.change(Local::AllMachines(true), cx),
-            Some(PaletteShows::Nothing) | None => {}
-        }
     }
 
     /// Whether a sheet is over the page.
@@ -503,20 +488,13 @@ impl GuesthouseView {
             UiAction::SelectMachine(key) => {
                 self.end_edit();
                 self.model.selected_machine = Some(key.clone());
-                self.leave_for_a_machine(cx);
+                self.leave_for(false, cx);
             }
             UiAction::SelectTab(tab) => {
                 self.model.active_tab = *tab;
-                self.leave_for_a_machine(cx);
+                self.leave_for(false, cx);
             }
-            UiAction::PaletteRunSelected => {
-                let run = self.model.palette.entries.get(self.model.palette.selected);
-                self.palette_shows(run.map(|entry| entry.shows), cx);
-            }
-            UiAction::PaletteRunKey(key) => {
-                let run = self.model.palette.entries.iter().find(|entry| entry.key == *key);
-                self.palette_shows(run.map(|entry| entry.shows), cx);
-            }
+            UiAction::ShowAllMachines(on) => self.leave_for(*on, cx),
             UiAction::SetTheme(t) => {
                 self.model.theme = *t;
                 cx.notify();

@@ -50,8 +50,6 @@ impl Filter {
 /// A change of the window's own state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Local {
-    /// Shows All Machines, or goes back to the machine.
-    AllMachines(bool),
     /// Opens this menu, or closes it if it is open.
     Menu(MenuKind),
     CloseMenu,

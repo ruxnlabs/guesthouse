@@ -192,8 +192,8 @@ fn linux_rows(prefs: &PreferencesVm, cx: &PageCx) -> Vec<Div> {
             "st-guest-keys",
             "Send Shortcuts to the Machine",
             "Such as Alt+Tab and Super, while its screen has the keyboard. Turn it off for a window manager \
-             run by its shortcuts, such as Hyprland or Sway. Ctrl+Alt+M then hands them over with the mouse \
-             until it's pressed again.",
+             run by its shortcuts, such as Hyprland or Sway. Typing still goes to the machine, and \
+             Ctrl+Alt+M hands it the shortcuts with the mouse until it's pressed again.",
             prefs.shortcuts_to_guest,
             on(DialogsAction::ToggleShortcutsToGuest),
             cx,
@@ -285,14 +285,16 @@ fn updates(cx: &PageCx) -> Section {
         let when = segmented("st-when", &labels, chosen, true, p, |n| {
             cx.on(UiAction::SetWhenOut(st.when_out_options[n].0.clone()))
         });
-        rows = rows.child(setting_row("Check Automatically", about, auto.into_any_element(), p)).child(
-            setting_row(
+        rows = rows.child(setting_row("Check Automatically", about, auto.into_any_element(), p));
+        // The Mac app has one way only to update.
+        if !st.when_out_options.is_empty() {
+            rows = rows.child(setting_row(
                 "When an Update Is Out",
                 "Running machines are never stopped without asking.",
                 when.into_any_element(),
                 p,
-            ),
-        );
+            ));
+        }
     }
     rows.children(cx.model.areas.dialogs.mac_settings.as_ref().map(|prefs| {
         switch(
@@ -328,7 +330,7 @@ fn help(cx: &PageCx) -> Section {
     let controls = div()
         .flex()
         .gap(px(6.0))
-        .child(button("st-licences", "Licences", true, UiAction::OpenLicences, cx))
+        .child(button("st-licenses", "Licenses", true, UiAction::OpenLicences, cx))
         .child(button("st-report", "Send Report…", true, UiAction::OpenReport, cx));
     let mut about = model.settings.app_version.clone();
     if let Some(prefs) = &model.areas.dialogs.mac_settings {

@@ -200,7 +200,7 @@ fn switch_entries(model: &AppModel) -> Vec<Entry> {
             ..Entry::send(m.name.clone(), UiAction::SelectMachine(m.key().to_owned()))
         })
         .collect();
-    let mut all = Entry::new("All Machines", Act::Window(Local::AllMachines(true))).after_line();
+    let mut all = Entry::send("All Machines", UiAction::ShowAllMachines(true)).after_line();
     all.end = format!("{} running", model.running_count());
     out.push(all);
     out.push(Entry::send("New Machine…", UiAction::OpenNewMachine));

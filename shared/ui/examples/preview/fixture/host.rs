@@ -2,7 +2,7 @@
 
 use super::{devices, display, network, storage};
 use guesthouse_ui::{
-    AppModel, ConsoleVm, HostText, UseRowVm,
+    AppModel, ConsoleVm, HostText, TabId, UseRowVm,
     areas::{
         dialogs::{MacSettingsVm, PreferencesVm},
         placement,
@@ -20,6 +20,11 @@ pub fn dress(model: &mut AppModel, host: &str) {
 
 fn mac(model: &mut AppModel) {
     areas(model, true);
+    // As the Mac app has them: no plugins, and Osmose for a Windows machine only.
+    let windows = model.current_machine().is_some_and(|m| m.system_label.contains("Windows"));
+    let mut tabs = placement::tabs();
+    tabs.retain(|tab| *tab != TabId::Plugins && (windows || *tab != TabId::Apps));
+    model.tabs = Some(tabs);
     model.host = HostText::macos();
     model.areas.dialogs.hide_run_setup = true;
     model.areas.dialogs.mac_settings = Some(MacSettingsVm {

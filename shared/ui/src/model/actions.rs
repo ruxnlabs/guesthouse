@@ -15,10 +15,12 @@ pub enum UiAction {
     MinimizeWindow,
     MaximizeOrRestoreWindow,
     ToggleMachineBar,
-    /// Shows a machine's page, whatever shows now: Settings closes.
+    /// Shows a machine's page, whatever shows now: All Machines and Settings close.
     SelectMachine(String),
-    /// Shows this page of the machine: Settings closes.
+    /// Shows this page of the machine: All Machines and Settings close.
     SelectTab(TabId),
+    /// Shows All Machines, or the selected machine again. Settings closes either way.
+    ShowAllMachines(bool),
     StartMachine(String),
     StopMachine(String),
     OpenScreen(String),

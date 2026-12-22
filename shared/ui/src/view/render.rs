@@ -9,7 +9,7 @@ use crate::fields;
 use crate::local::{Act, Room, TITLE_BAR};
 use crate::machine_bar::render_machine_bar;
 use crate::menu;
-use crate::model::{ServiceView, UiAction};
+use crate::model::UiAction;
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
 use crate::titlebar::{Chrome, content_size, render_titlebar};
@@ -46,16 +46,14 @@ impl GuesthouseView {
     fn bar_shows(&self) -> bool {
         self.model.machine_bar
             && !self.model.machines.is_empty()
-            && !self.all_machines
-            && self.model.service == ServiceView::Ready
+            && !self.model.all_machines
+            && self.model.service.lists_machines()
     }
 }
 
 impl Render for GuesthouseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(window);
-        // Without a machine there is nothing to go back to from All Machines.
-        self.all_machines &= !self.model.machines.is_empty();
         let entity = cx.entity().clone();
 
         let emit = || {
@@ -98,8 +96,7 @@ impl Render for GuesthouseView {
             menu: self.open_menu(),
             menu_at: self.menu_at,
             picker: self.picker,
-            all_machines: self.all_machines,
-            filter: self.filter,
+            palette_scroll: &self.palette_scroll,
         };
 
         let no_buttons = ButtonLayout { left: Vec::new(), right: Vec::new() };

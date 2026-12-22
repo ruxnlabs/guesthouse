@@ -80,12 +80,15 @@ fn ways(m: &MachineVm) -> Vec<Way> {
     ways
 }
 
+/// The newest snapshot's name; nothing while the disk is still being read for them.
 fn latest_snapshot(m: &MachineVm) -> String {
-    let rows = m.areas.storage.snapshots.as_ref().and_then(|area| area.snapshots.as_ref());
-    let latest = rows
-        .and_then(|rows| rows.first())
-        .map(|row| &row.name)
-        .or_else(|| m.storage.snapshots.first().map(|snapshot| &snapshot.name));
+    let latest = match &m.areas.storage.snapshots {
+        Some(area) => match &area.snapshots {
+            Some(rows) => rows.first().map(|row| &row.name),
+            None => return String::new(),
+        },
+        None => m.storage.snapshots.first().map(|snapshot| &snapshot.name),
+    };
     latest.map_or_else(|| "None yet".to_owned(), |name| format!("Latest: {name}"))
 }
 
@@ -204,7 +207,9 @@ fn memory_words(memory: MemoryShareVm, off: bool) -> (String, bool) {
 fn memory_card(m: &MachineVm, memory: MemoryShareVm, cx: &PageCx) -> Div {
     let p = cx.p;
     let title = if cfg!(target_os = "macos") { "This Mac's memory" } else { "This PC's memory" };
-    let (words, tight) = memory_words(memory, m.status == MachineStatus::Off);
+    // One whose installation stopped holds no memory either.
+    let off = matches!(m.status, MachineStatus::Off | MachineStatus::NeedsSetup { .. });
+    let (words, tight) = memory_words(memory, off);
     let share = |mib: u64| relative((mib as f32 / memory.total.max(1) as f32).clamp(0.0, 1.0));
     let own = if tight { p.amber } else { p.accent };
     let shares = [(memory.host, p.share_host), (memory.others, p.share_other), (memory.machine, own)];

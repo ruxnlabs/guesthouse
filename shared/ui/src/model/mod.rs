@@ -24,9 +24,7 @@ pub use library::{
     MachineVm, MemoryShareVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm, ServiceView, SpecsVm,
     UseRowVm,
 };
-pub use modals::{
-    DialogKind, DialogVm, PaletteEntryVm, PaletteShows, PaletteVm, ReportVm, SettingsVm, ToastVm,
-};
+pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
 pub use new_machine::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOption};
 pub use paths::{FileFilter, PathKind, PathRequest};
@@ -88,9 +86,29 @@ pub struct AppModel {
     /// Every tab but Overview shows only what the areas put on it, as the Linux app's do; `false`
     /// draws the Windows app's own Sharing, Hardware, Network and Storage cards first.
     pub areas_only: bool,
+    /// All Machines shows in place of the selected machine's page. Settings is over both, and leaves
+    /// this as it is.
+    pub all_machines: bool,
+}
+
+/// What a host says once the machine bar is turned `on` or off. `seen` says that a machine's page or
+/// Settings shows, where the bar can be seen to come: then only its going needs words, as they say
+/// what does its work.
+pub fn machine_bar_words(on: bool, seen: bool) -> Option<&'static str> {
+    match (on, seen) {
+        (true, true) => None,
+        (false, true) => Some("Bar hidden. Switch machines from the title bar."),
+        (true, false) => Some("The bar is on. It shows on each machine's page."),
+        (false, false) => Some("The bar is off on each machine's page."),
+    }
 }
 
 impl AppModel {
+    /// Whether the window shows All Machines: with none there is nothing to list.
+    pub fn shows_all_machines(&self) -> bool {
+        self.all_machines && !self.machines.is_empty()
+    }
+
     /// Returns the currently selected machine, falling back to the first item if any.
     pub fn current_machine(&self) -> Option<&MachineVm> {
         self.selected_machine

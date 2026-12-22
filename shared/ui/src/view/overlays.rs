@@ -4,10 +4,10 @@ use super::GuesthouseView;
 use crate::areas::{self, PageCx};
 use crate::components::{BtnKind, DivWhenExt, large_btn, lifted};
 use crate::model::{MachineVm, TabId, UiAction};
-use crate::new_machine_modal::render_new_machine_modal;
+use crate::new_machine_modal::render_new_machine;
 use crate::overview::render_log;
 use crate::palette_sheet::render_palette;
-use crate::report_modal::render_report_modal;
+use crate::report_modal::render_report;
 use crate::sheet::render_confirm;
 use gpui::{
     AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Stateful,
@@ -58,7 +58,7 @@ fn staged_changes(tab: TabId, m: &MachineVm) -> Option<Staged> {
 impl GuesthouseView {
     fn shown_staged(&self) -> Option<Staged> {
         let model = &self.model;
-        if self.all_machines || model.settings.open || model.areas_only {
+        if model.shows_all_machines() || model.settings.open || model.areas_only {
             return None;
         }
         model.current_machine().and_then(|m| staged_changes(model.shown_tab(), m))
@@ -153,10 +153,6 @@ impl GuesthouseView {
 
     fn open_sheet(&self, cx: &PageCx) -> Option<AnyElement> {
         let model = &self.model;
-        let on_focus = {
-            let focus = cx.on_focus.clone();
-            move |field, window: &mut gpui::Window, app: &mut gpui::App| focus(field, window, app)
-        };
         if let Some(dialog) = &model.dialog {
             return Some(render_confirm(dialog, cx).into_any_element());
         }
@@ -164,13 +160,10 @@ impl GuesthouseView {
             return Some(render_palette(cx).into_any_element());
         }
         if model.new_machine.open {
-            let (new, focus) = (&model.new_machine, cx.focus);
-            let sheet = render_new_machine_modal(&model.host, new, focus, cx.p, on_focus, cx.emit);
-            return Some(sheet.into_any_element());
+            return Some(render_new_machine(cx).into_any_element());
         }
         if model.report.open {
-            let sheet = render_report_modal(&model.report, cx.focus, cx.p, on_focus, cx.emit);
-            return Some(sheet.into_any_element());
+            return Some(render_report(&model.report, cx).into_any_element());
         }
         if let Some(sheet) = areas::modal(model, cx) {
             return Some(sheet.into_any_element());

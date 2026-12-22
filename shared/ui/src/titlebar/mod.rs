@@ -111,10 +111,10 @@ enum Pill {
 /// `None` until there is a machine to go to.
 fn pill(cx: &PageCx) -> Option<Pill> {
     let model = cx.model;
-    if model.machines.is_empty() || model.service != ServiceView::Ready {
+    if model.machines.is_empty() || !model.service.lists_machines() {
         return None;
     }
-    if model.machine_bar || cx.all_machines {
+    if model.machine_bar || model.all_machines {
         return Some(Pill::All);
     }
     let shown = model.current_machine().filter(|_| !model.settings.open);
@@ -124,7 +124,7 @@ fn pill(cx: &PageCx) -> Option<Pill> {
 /// The tabs the bar shows: a machine's, on its own pages.
 fn tabs<'a>(cx: &PageCx<'a>) -> &'a [TabId] {
     let model = cx.model;
-    let page = model.service == ServiceView::Ready && !cx.all_machines && !model.settings.open;
+    let page = model.service == ServiceView::Ready && !model.all_machines && !model.settings.open;
     match model.current_machine() {
         Some(m) if page && m.install_view.is_none() => model.tabs(),
         _ => &[],
@@ -251,8 +251,8 @@ fn bar_pill(id: &'static str, label: &str, on: bool, cx: &PageCx) -> Stateful<Di
 }
 
 fn all_machines(fit: &Fit, cx: &PageCx) -> AnyElement {
-    let on = cx.all_machines;
-    let pill = bar_pill("tb-all", "All Machines", on, cx).on_click(cx.go(Local::AllMachines(!on)));
+    let on = cx.model.all_machines && !cx.model.settings.open;
+    let pill = bar_pill("tb-all", "All Machines", on, cx).on_click(cx.on(UiAction::ShowAllMachines(!on)));
     if fit.words {
         pill.px(px(PILL_PAD)).child("All Machines").into_any_element()
     } else {

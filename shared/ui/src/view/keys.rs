@@ -6,7 +6,7 @@ use crate::fields;
 use crate::line_edit::{EditMods, KeyEditOutcome};
 use crate::local::{Local, MenuKind};
 use crate::menu;
-use crate::model::UiAction;
+use crate::model::{AppModel, UiAction};
 use gpui::{Context, KeyDownEvent, Window};
 
 impl GuesthouseView {
@@ -69,6 +69,17 @@ impl GuesthouseView {
             return;
         }
 
+        if cfg!(target_os = "macos")
+            && mods.ctrl
+            && !mods.alt
+            && !self.sheet_open()
+            && let Some(action) = machine_key(&self.model, key, mods.shift)
+        {
+            self.emit_action(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if self.model.palette.open && matches!(key, "up" | "down" | "enter") {
             let action = match key {
                 "up" => UiAction::PaletteMove(-1),
@@ -117,5 +128,44 @@ impl GuesthouseView {
             KeyEditOutcome::Escape => self.emit_action(UiAction::CloseModal, window, cx),
         }
         cx.stop_propagation();
+    }
+}
+
+/// The Mac app's keys for the selected machine: Cmd+Return starts it, Cmd+Shift+O opens its screen,
+/// and Cmd+1 and on show its pages, in the title bar's order.
+fn machine_key(model: &AppModel, key: &str, shift: bool) -> Option<UiAction> {
+    let m = model.current_machine()?;
+    match key {
+        "enter" if !shift && m.can_start => Some(UiAction::StartMachine(m.key().to_owned())),
+        "o" if shift && m.can_screen => Some(UiAction::OpenScreen(m.key().to_owned())),
+        _ if !shift && m.install_view.is_none() => {
+            let nth = key.parse::<usize>().ok()?.checked_sub(1)?;
+            model.tabs().get(nth).copied().map(UiAction::SelectTab)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{MachineVm, TabId};
+
+    #[test]
+    fn the_macs_keys_do_what_the_selected_machine_can() {
+        let mut m = MachineVm { id: "a".into(), can_start: true, ..MachineVm::default() };
+        let start = UiAction::StartMachine(m.key().to_owned());
+        let screen = UiAction::OpenScreen(m.key().to_owned());
+        let mut model = AppModel { machines: vec![m.clone()], ..AppModel::default() };
+        assert_eq!(machine_key(&model, "enter", false), Some(start));
+        assert_eq!(machine_key(&model, "o", true), None, "it is off");
+        assert_eq!(machine_key(&model, "1", false), Some(UiAction::SelectTab(TabId::ALL[0])));
+        assert_eq!(machine_key(&model, "0", false), None);
+        assert_eq!(machine_key(&model, "9", false), None, "there is no ninth page");
+        (m.can_start, m.can_screen) = (false, true);
+        model.machines = vec![m];
+        assert_eq!(machine_key(&model, "enter", false), None);
+        assert_eq!(machine_key(&model, "o", true), Some(screen));
+        assert_eq!(machine_key(&AppModel::default(), "enter", false), None);
     }
 }

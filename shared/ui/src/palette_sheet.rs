@@ -10,14 +10,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-/// The most entries listed: past these, a search finds the rest sooner than a scroll.
-const MOST: usize = 12;
 const ROW: f32 = 38.0;
 
 pub(crate) fn render_palette(cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
     let palette = &cx.model.palette;
-    let shown = palette.entries.iter().take(MOST);
     let mut rows = div()
         .id("pal-rows")
         .role(Role::ListBox)
@@ -25,10 +22,11 @@ pub(crate) fn render_palette(cx: &PageCx) -> Stateful<Div> {
         // One height whatever is listed, so that the sheet doesn't jump as the list is narrowed.
         .h(px(336.0))
         .overflow_y_scroll()
+        .track_scroll(cx.palette_scroll)
         .p(px(7.0))
         .flex()
         .flex_col();
-    for (n, entry) in shown.enumerate() {
+    for (n, entry) in palette.entries.iter().enumerate() {
         rows = rows.child(row(n, entry, n == palette.selected, cx));
     }
     // The host's list comes a frame after the palette opens: "no match" is only for a search.

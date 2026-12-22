@@ -93,9 +93,9 @@ pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, FileFilter,
     GuestKind, HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm,
     MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, NetworkDraftVm, NewMachineVm,
-    NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteShows, PaletteVm, PathKind, PathRequest,
-    PortForwardVm, PowerEntryVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView, SettingsVm,
-    SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
+    NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm,
+    PowerEntryVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView, SettingsVm, SharedFolderVm,
+    SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction, UseRowVm,
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use std::sync::Arc;

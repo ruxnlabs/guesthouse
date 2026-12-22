@@ -49,16 +49,16 @@ pub fn stepper(
     on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
     // At its end a button stays where it is, dimmed, and its click does nothing.
-    let end =
-        |id: &str, icon, label, can: bool, on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
-            icon_btn(format!("{id_prefix}-{id}"), icon, label, 28.0, false, p, move |event, window, cx| {
-                if can {
-                    on_click(event, window, cx);
-                }
-            })
-            .when(!can, |d| d.opacity(DISABLED).cursor(CursorStyle::Arrow))
-        };
+    let end = |id: &str, icon, label, can: bool, on_click: OnClick| {
+        icon_btn(format!("{id_prefix}-{id}"), icon, label, 28.0, false, p, move |event, window, cx| {
+            if can {
+                on_click(event, window, cx);
+            }
+        })
+        .when(!can, |d| d.opacity(DISABLED).cursor(CursorStyle::Arrow))
+    };
     div()
         .flex_shrink_0()
         .flex()

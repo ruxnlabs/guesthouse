@@ -78,29 +78,6 @@ pub fn notice_banner(message: &str, is_error: bool, p: &Palette) -> Div {
         .child(message.to_string())
 }
 
-/// SHIM, gone once every page is made of sections.
-pub fn card_header(title: &str, right: Option<&str>, p: &Palette) -> Div {
-    div()
-        .flex()
-        .justify_between()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
-        .children(right.map(|right| div().text_color(p.muted).child(right.to_owned())))
-}
-
-/// SHIM, gone once every page is made of sections.
-pub fn pill_badge(label: &str, fg: Rgba, bg: Rgba, _dot: bool) -> Div {
-    div()
-        .h(px(24.0))
-        .px(px(11.0))
-        .rounded_full()
-        .bg(bg)
-        .text_color(fg)
-        .flex()
-        .items_center()
-        .text_size(px(12.5))
-        .child(label.to_owned())
-}
-
 /// Extension trait for clean conditional builder chains.
 pub trait DivWhenExt: Sized {
     fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {

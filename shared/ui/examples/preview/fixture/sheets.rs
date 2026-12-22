@@ -1,8 +1,6 @@
 //! The sheets and Settings with something in them.
 
-use guesthouse_ui::{
-    NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteShows, PaletteVm, ReportVm, SettingsVm,
-};
+use guesthouse_ui::{NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm};
 
 pub fn settings() -> SettingsVm {
     SettingsVm {
@@ -43,7 +41,6 @@ pub fn palette() -> PaletteVm {
         subtitle: String::new(),
         shortcut: shortcut.to_owned(),
         enabled: true,
-        shows: PaletteShows::Nothing,
     };
     PaletteVm {
         open: true,

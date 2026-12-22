@@ -1,53 +1,16 @@
 //! The Windows app's report of a problem, as a sheet: what it is about in the person's words, then,
 //! once it is prepared, sending it, saving it, and an issue that names it.
 
+use crate::areas::PageCx;
 use crate::areas::dialogs_view::{REPORT_WIDTH, choices_below, under_title, well};
-use crate::areas::{Emit, PageCx};
 use crate::components::{
     BtnKind, Section, clickable_btn, large_btn, notice_banner, section, section_block, setting_block,
     setting_row,
 };
-use crate::local::{Filter, Room};
-use crate::model::{AppModel, ReportVm, UiAction};
+use crate::model::{ReportVm, UiAction};
 use crate::sheet::{foot, scroll, sheet};
-use crate::text_input::{FieldFocus, TextFieldId};
-use crate::theme::Palette;
-use gpui::{Div, IntoElement, ParentElement, Stateful, Styled, div, px};
-use std::rc::Rc;
-use std::sync::Arc;
-
-/// The space the sheet leaves to the window's edges, as `sheet.rs` has it.
-const BESIDE: f32 = 24.0;
-/// More than any window: see [`render_report_modal`].
-const ANY_ROOM: f32 = 100_000.0;
-
-/// SHIM, gone once `view/overlays.rs` calls [`render_report`] with its own `PageCx`. That knows the
-/// window's size; here the sheet is held to the window by what is around it instead.
-pub fn render_report_modal(
-    report: &ReportVm,
-    focus: &FieldFocus,
-    p: &Palette,
-    on_focus: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
-    emit: impl Fn() -> Emit + Copy,
-) -> Div {
-    let cx = PageCx {
-        // Asked only whether a field holds a password, and none here does.
-        model: &AppModel::default(),
-        p,
-        focus,
-        on_focus: Arc::new(on_focus),
-        emit: &emit,
-        perform: Rc::new(|_, _, _| {}),
-        room: Room { width: ANY_ROOM, height: ANY_ROOM, bar: false },
-        menu: None,
-        menu_at: None,
-        picker: None,
-        all_machines: false,
-        filter: Filter::default(),
-    };
-    let sheet = render_report(report, &cx).max_w_full().max_h_full();
-    div().size_full().p(px(BESIDE)).flex().items_center().justify_center().child(sheet)
-}
+use crate::text_input::TextFieldId;
+use gpui::{Div, IntoElement, ParentElement, Stateful, Styled};
 
 pub(crate) fn render_report(report: &ReportVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;

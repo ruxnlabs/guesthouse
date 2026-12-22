@@ -30,6 +30,10 @@ impl GuesthouseView {
     pub(super) fn page(&self, cx: &PageCx) -> Page {
         let mut previews = Vec::new();
         let content = match &self.model.service {
+            // Settings are the app's own: updates and a report are there with the service away too.
+            _ if self.model.settings.open => {
+                settings_column(page_head("Settings", None, cx), render_settings(cx))
+            }
             ServiceView::Ready => self.ready_page(cx, &mut previews),
             ServiceView::Connecting => say(None, &self.model.host.connecting, None, cx),
             ServiceView::NeedsOwner { note, action_label, busy } => {
@@ -41,7 +45,12 @@ impl GuesthouseView {
                     cx.p,
                     cx.on(UiAction::RunAssignOwner),
                 );
-                say(Some("One step before the first machine"), note, Some(button), cx)
+                let before = if self.model.machines.is_empty() {
+                    "One step before the first machine"
+                } else {
+                    "One step before this machine"
+                };
+                say(Some(before), note, Some(button), cx)
             }
             ServiceView::ServiceAway { reason, retry_label } => {
                 let button = large_btn(
@@ -69,11 +78,8 @@ impl GuesthouseView {
 
     fn ready_page(&self, cx: &PageCx, previews: &mut Vec<Arc<Image>>) -> Div {
         let model = &self.model;
-        if model.settings.open {
-            return settings_column(page_head("Settings", None, cx), render_settings(cx));
-        }
         let Some(m) = model.current_machine() else { return render_welcome(cx) };
-        if self.all_machines {
+        if model.shows_all_machines() {
             previews.extend(model.machines.iter().filter_map(drawn_preview).cloned());
             // Few enough to see at once, they are all shown.
             let filter = if model.machines.len() > 3 { self.filter } else { Filter::All };
