@@ -3,7 +3,6 @@
 
 use super::App;
 use guesthouse_app_core::tasks::State;
-use guesthouse_ui::PaletteShows;
 use guesthouse_ui::areas::dialogs::PowerAsk;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,8 +19,6 @@ pub struct Command {
     pub title: String,
     pub subtitle: String,
     pub enabled: bool,
-    /// The page it opens, which the window turns to by itself: only it knows whether All Machines shows.
-    pub shows: PaletteShows,
 }
 
 const MACHINE: &str = "machine:";
@@ -42,7 +39,6 @@ impl App {
                 title: entry.machine.name.clone(),
                 subtitle: entry.status.state.name().to_owned(),
                 enabled: true,
-                shows: PaletteShows::Page,
             })
             .collect();
         if let Some(entry) = self.current() {
@@ -53,7 +49,6 @@ impl App {
                 title: title.to_owned(),
                 subtitle: name.clone(),
                 enabled,
-                shows: PaletteShows::Nothing,
             };
             all.push(action("start", "Start", state == State::Off && !busy && !self.vm_running));
             all.push(action("stop", "Shut Down", matches!(state, State::Running | State::Paused) && !busy));
@@ -68,23 +63,22 @@ impl App {
                 matches!(state, State::Starting | State::Installing | State::Running | State::Paused),
             ));
         }
-        let app = |key: &str, title: &str, shows: PaletteShows| Command {
+        let app = |key: &str, title: &str| Command {
             key: key.to_owned(),
             group: "Guesthouse",
             title: title.to_owned(),
             subtitle: String::new(),
             enabled: true,
-            shows,
         };
         // With no machine there is no page of them, and no bar on one, as in the title bar's menus.
         if !self.machines.is_empty() {
-            all.push(app(ALL_MACHINES, "All Machines", PaletteShows::AllMachines));
+            all.push(app(ALL_MACHINES, "All Machines"));
             let turn = if self.machine_bar { "Hide Machine Bar" } else { "Show Machine Bar" };
-            all.push(app(MACHINE_BAR, turn, PaletteShows::Nothing));
+            all.push(app(MACHINE_BAR, turn));
         }
-        all.push(app("new", "New Machine", PaletteShows::Nothing));
-        all.push(app(SETTINGS, "Settings", PaletteShows::Page));
-        all.push(app("updates", "Check for Updates", PaletteShows::Nothing));
+        all.push(app("new", "New Machine"));
+        all.push(app(SETTINGS, "Settings"));
+        all.push(app("updates", "Check for Updates"));
         all.retain(|command| query.is_empty() || command.title.to_lowercase().contains(&query));
         all
     }
@@ -107,12 +101,14 @@ impl App {
         }
     }
 
+    /// Closes the palette and does what `key`'s command says. One that opens a page turns to it from
+    /// whatever shows, Settings too; any other leaves the page under the palette as it is.
     pub fn palette_run(&mut self, key: &str) {
         self.palette = None;
         let current = self.current().map(|entry| entry.machine.id.clone());
         if let Some(id) = key.strip_prefix(MACHINE) {
             self.selected = Some(id.to_owned());
-            self.leave_settings();
+            self.show_machine();
             crate::view_model::keep_to_offered_tabs(self);
             return;
         }
@@ -122,8 +118,7 @@ impl App {
             ("pause", Some(id)) => self.power_machine(&id, PowerAsk::Pause),
             ("continue", Some(id)) => self.power_machine(&id, PowerAsk::Continue),
             ("screen", Some(id)) => self.open_screen(&id),
-            // The page is the window's own; the host only leaves Settings for it.
-            (ALL_MACHINES, _) => self.leave_settings(),
+            (ALL_MACHINES, _) => self.show_all_machines(true),
             (MACHINE_BAR, _) => self.toggle_machine_bar(),
             ("new", _) => crate::actions::new_machine::open(self),
             (SETTINGS, _) => self.settings_open = true,

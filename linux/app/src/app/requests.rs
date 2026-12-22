@@ -166,7 +166,7 @@ impl App {
             AppRequest::Window => {}
             AppRequest::Settings(id) => {
                 if self.entry(&id).is_some() {
-                    self.leave_settings();
+                    self.show_machine();
                     self.palette = None;
                     self.selected = Some(id);
                     self.tab = TabId::Display;

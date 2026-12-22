@@ -88,15 +88,46 @@ fn the_machine_bar_is_turned_over_and_remembered() {
     assert!(crate::view_model::build(&app_with(&scratch, machines(&scratch))).machine_bar);
 }
 
+/// The bar comes and goes under Settings as under a machine's page; All Machines has none, so there
+/// what was done to it is said.
 #[test]
-fn the_machine_bar_turned_on_in_settings_says_where_it_is() {
+fn the_machine_bar_turned_over_where_it_is_not_seen_says_so() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    let turn = |app: &mut App| {
+        app.toast = None;
+        let model = act(app, UiAction::ToggleMachineBar);
+        (model.machine_bar, model.toast.map(|toast| toast.message))
+    };
+    let said = |words: &str| Some(words.to_owned());
     act(&mut app, UiAction::OpenSettings);
+    assert_eq!(turn(&mut app), (false, said("Bar hidden. Switch machines from the title bar.")));
+    assert_eq!(turn(&mut app), (true, None));
+    act(&mut app, UiAction::ShowAllMachines(true));
+    assert_eq!(turn(&mut app), (false, said("The bar is off on each machine's page.")));
+    assert_eq!(turn(&mut app), (true, said("The bar is on. It shows on each machine's page.")));
+    // With no machine there is no page the bar could be seen on.
+    let none = Scratch::new();
+    let mut empty = app_with(&none, Vec::new());
+    act(&mut empty, UiAction::OpenSettings);
+    assert_eq!(turn(&mut empty), (false, said("The bar is off on each machine's page.")));
+    assert_eq!(turn(&mut empty), (true, said("The bar is on. It shows on each machine's page.")));
+}
+
+/// Off on All Machines, then on again on a machine's page before the words that it is off have gone.
+#[test]
+fn the_machine_bar_back_in_sight_takes_back_that_it_is_off() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::ShowAllMachines(true));
     act(&mut app, UiAction::ToggleMachineBar);
+    assert!(act(&mut app, UiAction::SelectMachine("w11".into())).toast.is_some());
+    assert_eq!(act(&mut app, UiAction::ToggleMachineBar).toast, None);
+    // Words about something else stay.
+    act(&mut app, UiAction::ToggleMachineBar);
+    app.toast("Copied.");
     let model = act(&mut app, UiAction::ToggleMachineBar);
-    assert!(model.machine_bar && model.settings.open);
-    assert_eq!(model.toast.unwrap().message, "The bar is on. It shows on each machine's page.");
+    assert_eq!(model.toast.map(|toast| toast.message).as_deref(), Some("Copied."));
 }
 
 /// The file keeps what it held, and an old sidebar's choice is not taken for the bar's.

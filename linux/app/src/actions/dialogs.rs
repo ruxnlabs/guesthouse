@@ -149,7 +149,7 @@ fn pressed(app: &mut App, key: Key) {
         // A machine's settings are its pages here: the first after Overview, as a screen's ask opens.
         Key::MachineSettings if !app.machines.is_empty() => {
             app.more_menu_open = false;
-            app.leave_settings();
+            app.show_machine();
             app.tab = TabId::Display;
         }
         Key::MachineSettings => {}

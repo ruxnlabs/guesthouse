@@ -34,7 +34,7 @@ fn choosing_a_machine_shows_it() {
 fn start_launches_the_start_task_on_a_job() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    let model = act(&mut app, UiAction::StartMachine("Windows 11".into()));
+    let model = act(&mut app, UiAction::StartMachine("w11".into()));
     // On a PC whose card or driver isn't the one the guest was tried with, it asks first, as the GTK
     // app does. Which this PC is depends on its driver, so both are taken.
     if let Some(Question::StartAnyway { title, .. }) = &app.question {
@@ -52,12 +52,12 @@ fn stop_shuts_a_running_machine_down_and_asks_before_cutting_the_power() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
-    let model = act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    let model = act(&mut app, UiAction::StopMachine("w11".into()));
     assert_eq!(model.machines[0].stop_label, "Shut Down");
     assert!(app.jobs.whats().contains(&"stop w11".to_owned()));
 
     app.entry_mut("w11").unwrap().status = Status { state: State::Starting, busy: true, ..Status::default() };
-    let model = act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    let model = act(&mut app, UiAction::StopMachine("w11".into()));
     assert_eq!(app.question, Some(Question::ForceOff("w11".into())));
     let dialog = model.dialog.expect("a question");
     assert_eq!(dialog.confirm_label, "Force Off");
@@ -84,8 +84,8 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         saved: Vec::new(),
         vm_running: false,
         deleted: Vec::new(),
-        open_windows: Default::default(),
         pictures: Default::default(),
+        ram: None,
         counters: Default::default(),
         waiting: Default::default(),
         tools_owed: Default::default(),
@@ -163,28 +163,20 @@ fn a_plain_machine_has_no_network_or_apps_tab_but_its_ports_are_kept() {
 }
 
 #[test]
-fn the_network_and_access_tiles_say_what_is_set() {
+fn the_network_s_detail_says_what_is_set() {
     use guesthouse_app_core::network::{Forward, Mode, Protocol};
     let scratch = Scratch::new();
     let mut made = machines(&scratch);
-    made[0].clipboard = false;
     let app = app_with(&scratch, made.clone());
     let model = crate::view_model::build(&app);
     assert_eq!(model.machines[0].network_detail, "Intel network card");
-    assert_eq!(model.machines[0].access_detail, "Nothing shared");
-    // Ubuntu's network is fixed, and it has no Sharing page.
+    // Ubuntu's network is fixed.
     assert_eq!(model.machines[1].network_detail, "virtio network card");
-    assert_eq!(model.machines[1].access_detail, "Nothing shared");
 
-    made[0].clipboard = true;
-    made[0].share = "/home/someone/Shared".into();
     made[0].forwards = vec![Forward::new(Protocol::ALL[0], 8080, 80)];
-    made[1].share = "/ignored".into();
     let app = app_with(&scratch, made.clone());
     let model = crate::view_model::build(&app);
     assert_eq!(model.machines[0].network_detail, "1 port forward");
-    assert_eq!(model.machines[0].access_detail, "Shares the clipboard and a folder");
-    assert_eq!(model.machines[1].access_detail, "Nothing shared");
 
     made[0].network_mode = Mode::Bridged;
     made[0].bridge = "br0".into();
@@ -280,8 +272,8 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
             saved: Vec::new(),
             vm_running: false,
             deleted: Vec::new(),
-            open_windows: Default::default(),
             pictures: Default::default(),
+            ram: None,
             counters: Default::default(),
             waiting: Default::default(),
             tools_owed: ["w11".to_owned()].into(),
@@ -389,7 +381,7 @@ fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_conti
     act(&mut app, power(PowerAsk::Continue));
     assert!(app.jobs.whats().contains(&"continue w11".to_owned()));
     // Shut Down of a paused machine is the stop task, which continues it first.
-    act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    act(&mut app, UiAction::StopMachine("w11".into()));
     assert!(app.jobs.whats().contains(&"stop w11".to_owned()));
 }
 

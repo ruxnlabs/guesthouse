@@ -86,20 +86,9 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
             .map(|(user, password)| CredentialsVm { user, password }),
         graphics_summary: graphics(machine),
         graphics_detail,
-        compute_summary: format!("{} cores, {}", machine.cores, machine.ram_label()),
-        compute_detail: machine.kind_name().to_owned(),
-        network_summary: network(machine).to_owned(),
         network_detail: network_detail(machine),
-        access_summary: if entry.open.is_empty() {
-            "Screen".to_owned()
-        } else {
-            format!("{} app windows open", entry.open.iter().map(|program| program.windows).sum::<u32>())
-        },
-        access_detail: shared(machine),
         specs: super::specs::specs(app, entry),
-        // The card needs what the rest of this PC takes now, which nothing here reads. What this machine
-        // holds is among `use_rows`.
-        memory: None,
+        memory: super::memory::share(app, entry),
         install_step: (status.state == State::Installing && !status.step.is_empty())
             .then(|| status.step.clone()),
         preview_image: entry.picture.as_ref().map(|(_, image)| image.clone()),
@@ -242,30 +231,6 @@ fn network_detail(machine: &Machine) -> String {
         parts.push(if virtio { "virtio network card" } else { "Intel network card" }.to_owned());
     }
     parts.join(", ")
-}
-
-/// Under Access: what this PC shares with the guest, as the Sharing and Storage pages have it set.
-fn shared(machine: &Machine) -> String {
-    let mut things = Vec::new();
-    if !machine.android() && !machine.macos() && machine.clipboard {
-        things.push("the clipboard".to_owned());
-    }
-    if machine.kind != Kind::Linux {
-        if !machine.share.is_empty() {
-            things.push("a folder".to_owned());
-        }
-        match machine.drives.len() {
-            _ if machine.android() => {}
-            0 => {}
-            1 => things.push("1 drive".to_owned()),
-            many => things.push(format!("{many} drives")),
-        }
-    }
-    match things.as_slice() {
-        [] => "Nothing shared".to_owned(),
-        [one] => format!("Shares {one}"),
-        [first @ .., last] => format!("Shares {} and {last}", first.join(", ")),
-    }
 }
 
 /// "Updated 12 s ago", for the picture of its screen.

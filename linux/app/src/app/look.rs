@@ -23,7 +23,7 @@ impl App {
         });
     }
 
-    /// Leaves Settings for the page behind it.
+    /// Leaves Settings for the page behind it, a machine's or All Machines.
     pub fn leave_settings(&mut self) {
         self.settings_open = false;
         self.drop_unfinished_colors();

@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dialogs;
 pub mod display;
 mod library;
+mod memory;
 mod modals;
 pub mod network;
 pub mod new_machine;
@@ -42,6 +43,7 @@ pub fn build(app: &App) -> AppModel {
     let mut model = AppModel {
         title_version: format!("v{VERSION}"),
         machine_bar: app.machine_bar,
+        all_machines: app.all_machines,
         active_tab: app.tab,
         selected_machine: app.current().map(|entry| entry.machine.id.clone()),
         service: if app.loaded { ServiceView::Ready } else { ServiceView::Connecting },

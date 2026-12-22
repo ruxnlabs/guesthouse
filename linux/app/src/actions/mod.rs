@@ -71,7 +71,6 @@ impl App {
 
 /// Answers an action from the window.
 pub fn act(app: &mut App, action: UiAction) {
-    let palette_left = app.palette_left.take();
     match action {
         // The window does these itself.
         UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
@@ -83,8 +82,7 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
-            // The window has already left Settings for the machine's page.
-            app.leave_settings();
+            app.show_machine();
             if app.entry(&id).is_some() {
                 app.selected = Some(id);
                 crate::view_model::keep_to_offered_tabs(app);
@@ -92,12 +90,17 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
-            app.leave_settings();
+            app.show_machine();
             app.tab = tab;
         }
-        UiAction::StartMachine(_) => with_current(app, App::start_machine),
-        UiAction::StopMachine(_) => with_current(app, App::stop_machine),
-        UiAction::OpenScreen(_) => with_current(app, App::open_screen),
+        UiAction::ShowAllMachines(on) => {
+            app.more_menu_open = false;
+            app.show_all_machines(on);
+        }
+        // All Machines has these for every machine, not only the one chosen.
+        UiAction::StartMachine(id) => app.start_machine(&id),
+        UiAction::StopMachine(id) => app.stop_machine(&id),
+        UiAction::OpenScreen(id) => app.open_screen(&id),
         UiAction::ActivationToken(token) => app.activation_token = Some(token),
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
@@ -113,10 +116,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette = Some(Default::default());
         }
         UiAction::PaletteMove(by) => app.palette_move(by),
-        UiAction::PaletteRunSelected => {
-            app.palette = app.palette.take().or(palette_left);
-            app.palette_run_selected();
-        }
+        UiAction::PaletteRunSelected => app.palette_run_selected(),
         UiAction::PaletteRunKey(key) => app.palette_run(&key),
         UiAction::CloseModal => close_modal(app),
         UiAction::ConfirmDialog => app.answered(true),
@@ -177,10 +177,6 @@ pub fn act(app: &mut App, action: UiAction) {
 
 /// Closes the sheet over the page, or Settings when there is none. New Machine closes its topmost part
 /// by itself, and stays while it makes a machine.
-///
-/// The palette's All Machines, run with Enter over Settings, comes as this and then
-/// `PaletteRunSelected`: the window leaves Settings before it says what was run. The palette is kept
-/// for that one action, or it would find nothing to run and Settings would stay.
 fn close_modal(app: &mut App) {
     app.more_menu_open = false;
     if !dialogs::sheet_open(app) {
@@ -188,15 +184,9 @@ fn close_modal(app: &mut App) {
         return;
     }
     new_machine::close(app);
-    app.palette_left = app.palette.take();
+    app.palette = None;
     app.question = None;
     dialogs::close(app);
-}
-
-fn with_current(app: &mut App, then: fn(&mut App, &str)) {
-    if let Some(id) = app.current().map(|entry| entry.machine.id.clone()) {
-        then(app, &id);
-    }
 }
 
 fn open(app: &mut App, what: &str) {
