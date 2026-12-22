@@ -25,16 +25,17 @@ static bool surface_store(struct kosm_va_driver *d, struct kosm_va_surface *s, c
 	const uint32_t cpp = surface_cpp(s);
 	uint8_t *dst = kosm_gpu_frame_map(&d->gpu, &s->frame);
 	if (!dst || !w || !h || w > VDEC_MAX_SIDE || h > VDEC_MAX_SIDE ||
-	    (uint64_t)bytes != (uint64_t)w * cpp * (h + (h + 1u) / 2u))
+	    bytes != kosm_vdec_packed(w, h, cpp))
 		return false;
 	const uint32_t rows = h < s->height ? h : s->height;
-	const uint32_t row = (w < s->width ? w : s->width) * cpp;
+	const uint32_t cols = w < s->width ? w : s->width;
 	for (uint32_t y = 0; y < rows; y++)
-		memcpy(dst + (size_t)y * s->frame.pitch, packed + (size_t)y * w * cpp, row);
+		memcpy(dst + (size_t)y * s->frame.pitch, packed + (size_t)y * w * cpp, (size_t)cols * cpp);
 	packed += (size_t)h * w * cpp;
 	dst += s->frame.uv_offset;
 	for (uint32_t y = 0; y < (rows + 1u) / 2u; y++)
-		memcpy(dst + (size_t)y * s->frame.pitch, packed + (size_t)y * w * cpp, row);
+		memcpy(dst + (size_t)y * s->frame.pitch, packed + (size_t)y * kosm_vdec_chroma_row(w) * cpp,
+		       (size_t)kosm_vdec_chroma_row(cols) * cpp);
 	return true;
 }
 
@@ -164,6 +165,8 @@ static bool picture_put_slice(struct bs_writer *au, struct kosm_va_context *c, c
 static bool picture_fits(const struct kosm_va_context *c) {
 	if (!c->has_pic || c->bad_picture || !c->num_slices) return false;
 	if (c->codec == VDEC_CODEC_HEVC) return true;
+	/* Its header says the rest, and the host reads that. */
+	if (c->codec == VDEC_CODEC_VP9) return c->num_slices == 1;
 	const VAPictureParameterBufferH264 *p = &c->pic.h264;
 	/* The offsets of order count type 1 are in the stream's own SPS only.
 	 * Interlaced pictures come back from VideoToolbox other than they are
@@ -179,6 +182,11 @@ static bool picture_build(struct kosm_va_driver *d, struct kosm_va_context *c, s
 		    sl->size > b->alloc_bytes - sl->offset)
 			return false;
 		size_t len = sl->size;
+		if (c->codec == VDEC_CODEC_VP9) {
+			/* The "slice" is the frame as it is in the stream. */
+			bs_put_raw_bytes(au, b->data + sl->offset, len);
+			continue;
+		}
 		const uint8_t *nal = nal_without_start_code(b->data + sl->offset, &len);
 		if (!picture_put_slice(au, c, sl, nal, len)) return false;
 	}
@@ -204,10 +212,29 @@ static VAStatus kosm_BeginPicture(VADriverContextP ctx, VAContextID context, VAS
 	return VA_STATUS_SUCCESS;
 }
 
+/* What a codec's buffers have to hold, at least. No matrix: it has none, and
+ * one that comes is not looked at. */
+struct codec_buffers {
+	size_t picture, matrix, slice;
+};
+
+static struct codec_buffers codec_buffers(uint32_t codec) {
+	switch (codec) {
+	case VDEC_CODEC_H264:
+		return (struct codec_buffers){ sizeof(VAPictureParameterBufferH264), sizeof(VAIQMatrixBufferH264),
+					       sizeof(VASliceParameterBufferH264) };
+	case VDEC_CODEC_HEVC:
+		return (struct codec_buffers){ sizeof(VAPictureParameterBufferHEVC), sizeof(VAIQMatrixBufferHEVC),
+					       sizeof(VASliceParameterBufferHEVC) };
+	default:
+		return (struct codec_buffers){ sizeof(VADecPictureParameterBufferVP9), 0,
+					       sizeof(VASliceParameterBufferVP9) };
+	}
+}
+
 static void picture_add_slices(struct kosm_va_context *c, const struct kosm_va_buffer *b) {
-	const bool h264 = c->codec == VDEC_CODEC_H264;
-	const size_t least = h264 ? sizeof(VASliceParameterBufferH264) : sizeof(VASliceParameterBufferHEVC);
-	if (b->size < least || c->num_slices + (uint64_t)b->num_elements > KOSM_VA_MAX_SLICES) {
+	if (b->size < codec_buffers(c->codec).slice ||
+	    c->num_slices + (uint64_t)b->num_elements > KOSM_VA_MAX_SLICES) {
 		c->bad_picture = true;
 		return;
 	}
@@ -215,13 +242,17 @@ static void picture_add_slices(struct kosm_va_context *c, const struct kosm_va_b
 		struct kosm_va_slice *sl = &c->slices[c->num_slices++];
 		const uint8_t *at = b->data + (size_t)i * b->size;
 		*sl = (struct kosm_va_slice){ .data = VA_INVALID_ID };
-		if (h264) {
+		if (c->codec == VDEC_CODEC_H264) {
 			const VASliceParameterBufferH264 *p = (const void *)at;
 			sl->offset = p->slice_data_offset;
 			sl->size = p->slice_data_size;
 			sl->data_at = p->slice_data_bit_offset;
 			sl->l0_minus1 = p->num_ref_idx_l0_active_minus1;
 			sl->l1_minus1 = p->num_ref_idx_l1_active_minus1;
+		} else if (c->codec == VDEC_CODEC_VP9) {
+			const VASliceParameterBufferVP9 *p = (const void *)at;
+			sl->offset = p->slice_data_offset;
+			sl->size = p->slice_data_size;
 		} else {
 			const VASliceParameterBufferHEVC *p = (const void *)at;
 			sl->offset = p->slice_data_offset;
@@ -232,22 +263,22 @@ static void picture_add_slices(struct kosm_va_context *c, const struct kosm_va_b
 }
 
 static void picture_take_buffer(struct kosm_va_context *c, const struct kosm_va_buffer *b, VABufferID id) {
-	const bool h264 = c->codec == VDEC_CODEC_H264;
+	const struct codec_buffers least = codec_buffers(c->codec);
 	switch (b->type) {
 	case VAPictureParameterBufferType:
-		if (b->alloc_bytes < (h264 ? sizeof(c->pic.h264) : sizeof(c->pic.hevc))) {
+		if (b->alloc_bytes < least.picture) {
 			c->bad_picture = true;
 			break;
 		}
-		memcpy(&c->pic, b->data, h264 ? sizeof(c->pic.h264) : sizeof(c->pic.hevc));
+		memcpy(&c->pic, b->data, least.picture);
 		c->has_pic = true;
 		break;
 	case VAIQMatrixBufferType:
-		if (b->alloc_bytes < (h264 ? sizeof(c->iq.h264) : sizeof(c->iq.hevc))) {
+		if (b->alloc_bytes < least.matrix) {
 			c->bad_picture = true;
 			break;
 		}
-		memcpy(&c->iq, b->data, h264 ? sizeof(c->iq.h264) : sizeof(c->iq.hevc));
+		memcpy(&c->iq, b->data, least.matrix);
 		c->has_iq = true;
 		break;
 	case VASliceParameterBufferType:

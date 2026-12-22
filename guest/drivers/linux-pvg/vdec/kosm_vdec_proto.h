@@ -28,6 +28,7 @@
 enum vdec_codec {
 	VDEC_CODEC_H264 = 1,
 	VDEC_CODEC_HEVC = 2,
+	VDEC_CODEC_VP9 = 3,	/* a host that does not decode it says ERR 1 to its OPEN */
 };
 
 enum vdec_cmd {
@@ -79,6 +80,13 @@ enum vdec_cmd {
  * decoder that went away never answers, and a browser's GPU process must not
  * wait for it. */
 #define KOSM_VDEC_TIMEOUT_MS    3000
+
+/* A picture of two planes with rows packed: a chroma row holds pairs, so it is
+ * a sample longer than a luma row of an odd width. */
+static inline uint32_t kosm_vdec_chroma_row(uint32_t w) { return (w + 1u) & ~1u; }
+static inline uint64_t kosm_vdec_packed(uint32_t w, uint32_t h, uint32_t cpp) {
+	return cpp * ((uint64_t)w * h + (uint64_t)kosm_vdec_chroma_row(w) * ((h + 1u) / 2u));
+}
 
 struct vdec_msg_hdr {
 	uint32_t magic;
@@ -138,13 +146,17 @@ static inline bool kosm_vdec_write_all(int fd, const void *buf, size_t len) {
 	return true;
 }
 
-static inline bool kosm_vdec_wait_readable(int fd) {
-	struct pollfd p = { .fd = fd, .events = POLLIN };
+static inline bool kosm_vdec_wait(int fd, short events, int timeout_ms) {
+	struct pollfd p = { .fd = fd, .events = events };
 	int n;
 	do {
-		n = poll(&p, 1, KOSM_VDEC_TIMEOUT_MS);
+		n = poll(&p, 1, timeout_ms);
 	} while (n < 0 && errno == EINTR);
-	return n > 0 && (p.revents & POLLIN);
+	return n > 0 && (p.revents & events);
+}
+
+static inline bool kosm_vdec_wait_readable(int fd) {
+	return kosm_vdec_wait(fd, POLLIN, KOSM_VDEC_TIMEOUT_MS);
 }
 
 static inline bool kosm_vdec_read_all(int fd, void *buf, size_t len) {

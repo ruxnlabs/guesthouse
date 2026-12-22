@@ -4,10 +4,14 @@
  * slices that lean on the original parameter sets come out with the numbers
  * written in and everything else as it was, and no slice, however broken,
  * leads a read or write out of its buffer (run it with -fsanitize=address).
+ * What it asks a host is checked in kosm_vdec_test_host.h.
  *
  *   make check
  */
 #include "kosm_drv_video.c"
+
+#include <signal.h>
+#include <sys/wait.h>
 
 static int failures;
 #define CHECK(x) do { \
@@ -24,6 +28,8 @@ static uint32_t rnd(void) {
 	seed ^= seed << 5;
 	return seed;
 }
+
+#include "kosm_vdec_test_host.h"
 
 /* Slice data: any bytes, with zeros often enough to need emulation bytes. */
 static void put_data(struct bs_writer *w, unsigned bits) {
@@ -242,6 +248,11 @@ int main(int argc, char **argv) {
 	}
 	h264_counts_are_written_in(true, 0, 0, 5);	/* one reference: as it came */
 	the_first_answer_is_found();
+	signal(SIGPIPE, SIG_IGN);	/* a host that has gone is an error to the driver */
+	setenv("KOSM_VDEC_GPU_COPY", "0", 1);	/* the pictures here are nobody's */
+	only_what_the_host_decodes_is_offered();
+	a_vp9_frame_goes_out_as_it_is();
+	a_surface_has_its_own_picture_or_none();
 	broken_slices_stay_in_their_buffers(rounds);
 	if (failures) fprintf(stderr, "%d checks failed\n", failures);
 	else printf("ok\n");

@@ -19,6 +19,42 @@
 #define KOSM_VA_BUFFER_BASE   0x08000000u
 #define KOSM_VA_IMAGE_BASE    0x0a000000u
 
+/* A program asks for every profile several times over. */
+#define KOSM_VDEC_ASK_AGAIN_S 10
+#define KOSM_VP9_MIN_SIDE     64		/* VideoToolbox makes no VP9 decoder for less */
+
+/* =========================================================================
+ * Profiles
+ * ========================================================================= */
+
+struct kosm_va_profile {
+	VAProfile profile;
+	uint32_t codec;
+	bool ten_bit;
+};
+
+static const struct kosm_va_profile kProfiles[] = {
+	{ VAProfileH264ConstrainedBaseline, VDEC_CODEC_H264, false },
+	{ VAProfileH264Main, VDEC_CODEC_H264, false },
+	{ VAProfileH264High, VDEC_CODEC_H264, false },
+	{ VAProfileHEVCMain, VDEC_CODEC_HEVC, false },
+	{ VAProfileHEVCMain10, VDEC_CODEC_HEVC, true },
+	{ VAProfileVP9Profile0, VDEC_CODEC_VP9, false },
+	{ VAProfileVP9Profile2, VDEC_CODEC_VP9, true },
+};
+#define KOSM_VA_PROFILES (sizeof(kProfiles) / sizeof(kProfiles[0]))
+
+static const struct kosm_va_profile *profile_of(VAProfile p) {
+	for (size_t i = 0; i < KOSM_VA_PROFILES; i++)
+		if (kProfiles[i].profile == p) return &kProfiles[i];
+	return NULL;
+}
+
+/* H.264 and HEVC every host decodes; of others it is asked (vdec_ask_host). */
+static bool codec_is_asked_for(uint32_t codec) {
+	return codec != VDEC_CODEC_H264 && codec != VDEC_CODEC_HEVC;
+}
+
 /* =========================================================================
  * Driver internal state
  * ========================================================================= */
@@ -83,8 +119,9 @@ struct kosm_va_context {
 	VAProfile profile;
 	uint32_t width;
 	uint32_t height;
-	uint32_t codec;          /* VDEC_CODEC_H264 or VDEC_CODEC_HEVC */
+	uint32_t codec;          /* VDEC_CODEC_* */
 	bool ten_bit;            /* the open session's output */
+	uint32_t granted;        /* the VDEC_FEAT_* the host opened it with */
 	uint32_t host_session;   /* session_id on /dev/virtio-ports/com.ruxn.guesthouse.vdec */
 	uint64_t next_pts;
 	/* The parameter sets the session was sent last. */
@@ -95,6 +132,7 @@ struct kosm_va_context {
 	union {
 		VAPictureParameterBufferH264 h264;
 		VAPictureParameterBufferHEVC hevc;
+		VADecPictureParameterBufferVP9 vp9;
 	} pic;
 	union {
 		VAIQMatrixBufferH264 h264;
@@ -109,6 +147,10 @@ struct kosm_va_driver {
 	pthread_mutex_t lock;
 	int vdec_fd;
 	bool vdec_fresh;	/* just opened: the next session starts the host over */
+	/* What the host said of the codecs it is asked for (vdec_ask_host). */
+	bool asked;
+	uint32_t decodes;	/* one bit for each of kProfiles */
+	time_t ask_again;	/* not before, as the last question had no answer */
 	struct kosm_gpu gpu;
 	uint8_t *scratch;	/* a packed picture on its way through the CPU */
 	size_t scratch_size;
@@ -161,7 +203,18 @@ static bool vdec_ensure_fd(struct kosm_va_driver *d) {
 	if (d->vdec_fd >= 0) return true;
 	const char *path = getenv(KOSM_VDEC_ENV_DEV);
 	d->vdec_fd = kosm_vdec_open_dev(path);
+	/* Another program may have it for the moment its question takes. */
+	for (int i = 0; d->vdec_fd < 0 && errno == EBUSY && i < 10; i++) {
+		nanosleep(&(struct timespec){ .tv_nsec = 10000000 }, NULL);
+		d->vdec_fd = kosm_vdec_open_dev(path);
+	}
 	d->vdec_fresh = true;
+	/* With no decoder at the other end a write would not return. */
+	if (d->vdec_fd >= 0 && !kosm_vdec_wait(d->vdec_fd, POLLOUT, 500)) {
+		close(d->vdec_fd);
+		d->vdec_fd = -1;
+		errno = ENOTCONN;
+	}
 	return d->vdec_fd >= 0;
 }
 
@@ -188,6 +241,13 @@ static void vdec_close_fd(struct kosm_va_driver *d) {
 	for (int i = 0; i < KOSM_VA_MAX_SURFACES; i++) surface_lose(&d->surfaces[i]);
 }
 
+/* Gives the channel back when no context has it: another program may decode. */
+static void vdec_close_fd_unused(struct kosm_va_driver *d) {
+	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++)
+		if (d->contexts[i].used) return;
+	vdec_close_fd(d);
+}
+
 /* The first answer on a channel somebody else had before. What the host still
  * said to them may lie in front of it, cut off anywhere; nothing lies behind
  * it, as nothing else was asked. */
@@ -210,18 +270,21 @@ static bool vdec_read_first_ok(int fd, uint64_t nonce, struct vdec_msg_hdr *rsp)
 	}
 }
 
+/* Ends the context's session. false: the channel is gone. */
+static bool vdec_session_close(struct kosm_va_driver *d, struct kosm_va_context *c) {
+	struct vdec_msg_hdr rsp;
+	if (c->host_session != 0 && d->vdec_fd >= 0 &&
+	    (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0) ||
+	     !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))))
+		vdec_close_fd(d);
+	vdec_session_forget(c);
+	return d->vdec_fd >= 0;
+}
+
 static bool vdec_session_open(struct kosm_va_driver *d, struct kosm_va_context *c, bool ten_bit) {
 	if (c->host_session != 0 && d->vdec_fd >= 0 && c->ten_bit == ten_bit) return true;
 	if (!vdec_ensure_fd(d)) return false;
-	if (c->host_session != 0) {
-		struct vdec_msg_hdr rsp;
-		if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0) ||
-		    !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))) {
-			vdec_close_fd(d);
-			return false;
-		}
-		vdec_session_forget(c);
-	}
+	if (c->host_session != 0 && !vdec_session_close(d, c)) return false;
 
 	/* RESET ends every session of the channel: those of an owner that went
 	 * away without a word, and never this driver's own. */
@@ -246,7 +309,49 @@ static bool vdec_session_open(struct kosm_va_driver *d, struct kosm_va_context *
 	if (rsp.cmd != VDEC_RSP_OK || rsp.session_id == 0) return false;
 	c->host_session = rsp.session_id;
 	c->ten_bit = ten_bit;
+	c->granted = rsp.extra;
 	return true;
+}
+
+/* Asks the host which of the other codecs it decodes: a session of one opens
+ * or does not. The channel is given back unless a context has it. With no
+ * answer, as when another program decodes just now, they are not offered: an
+ * application then decodes on the CPU, while one that finds out at the first
+ * picture may show none. */
+static void vdec_ask_host(struct kosm_va_driver *d) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (d->asked || now.tv_sec < d->ask_again) return;
+	d->ask_again = now.tv_sec + KOSM_VDEC_ASK_AGAIN_S;
+	struct kosm_va_context *c = calloc(1, sizeof(*c));
+	if (!c) return;
+	/* A refusal does not say whose it is, so the channel is started over with
+	 * a codec that is always there. After that there is room for a session,
+	 * and a no is one to the codec. */
+	c->codec = VDEC_CODEC_H264;
+	bool well = vdec_ensure_fd(d) && vdec_session_open(d, c, false) && vdec_session_close(d, c);
+	uint32_t decodes = 0;
+	for (uint32_t i = 0; well && i < KOSM_VA_PROFILES; i++) {
+		const struct kosm_va_profile *p = &kProfiles[i];
+		if (!codec_is_asked_for(p->codec)) continue;
+		c->codec = p->codec;
+		if (vdec_session_open(d, c, p->ten_bit) && (!p->ten_bit || (c->granted & VDEC_FEAT_10BIT)))
+			decodes |= 1u << i;
+		well = vdec_session_close(d, c);
+	}
+	if (well) {
+		d->asked = true;
+		d->decodes = decodes;
+	}
+	free(c);
+	vdec_close_fd_unused(d);
+}
+
+static bool profile_supported(struct kosm_va_driver *d, const struct kosm_va_profile *p) {
+	if (!p) return false;
+	if (!codec_is_asked_for(p->codec)) return true;
+	vdec_ask_host(d);
+	return d->decodes & (1u << (p - kProfiles));
 }
 
 static void vdec_host_surface_free(struct kosm_va_driver *d, uint32_t session, uint32_t handle) {

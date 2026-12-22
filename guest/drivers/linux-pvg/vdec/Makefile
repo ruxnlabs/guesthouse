@@ -44,7 +44,7 @@ kosm_vdec_cli: kosm_vdec_cli.c kosm_vdec_proto.h
 	$(CC) $(CFLAGS_BASE) kosm_vdec_cli.c -o $@
 
 # The stream's slices and parameter sets, with no VM and no decoder.
-kosm_vdec_test: kosm_vdec_test.c kosm_drv_video.so
+kosm_vdec_test: kosm_vdec_test.c kosm_vdec_test_host.h kosm_drv_video.so
 	$(CC) $(CFLAGS_BASE) $(VA_CFLAGS) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 		kosm_vdec_test.c -o $@ -pthread
 

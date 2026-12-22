@@ -70,7 +70,7 @@ static VAStatus kosm_CreateImage(VADriverContextP ctx, VAImageFormat *format, in
 		return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
 
 	uint32_t bpc = (format->fourcc == VA_FOURCC_P010) ? 2u : 1u;
-	uint32_t pitch = (uint32_t)width * bpc;
+	uint32_t pitch = kosm_vdec_chroma_row((uint32_t)width) * bpc;
 	uint32_t uv_h = ((uint32_t)height + 1u) / 2u;
 	uint32_t y_bytes = pitch * (uint32_t)height;
 	uint32_t total = y_bytes + pitch * uv_h;
@@ -124,33 +124,34 @@ static bool surface_read(struct kosm_va_driver *d, struct kosm_va_surface *s, st
 	if (height > im->height) height = im->height;
 
 	const uint8_t *luma, *chroma;
-	uint32_t pitch;
+	uint32_t pitch, uv_pitch;
 	if (s->has_host_frame) {
 		struct vdec_msg_hdr frame;
 		if (!vdec_read_host_surface(d, s->host_session_id, s->host_surface_handle, &frame) ||
 		    frame.w > VDEC_MAX_SIDE || frame.h > VDEC_MAX_SIDE || frame.w < x + width ||
-		    frame.h < y + height || frame.payload_len != frame.w * cpp * (frame.h + (frame.h + 1u) / 2u))
+		    frame.h < y + height || frame.payload_len != kosm_vdec_packed(frame.w, frame.h, cpp))
 			return false;
 		pitch = frame.w * cpp;
+		uv_pitch = kosm_vdec_chroma_row(frame.w) * cpp;
 		luma = d->scratch;
 		chroma = luma + (size_t)pitch * frame.h;
 	} else {
 		luma = s->frame.handle ? kosm_gpu_frame_map(&d->gpu, &s->frame) : NULL;
 		/* Nothing decoded yet: the image stays as it is. */
 		if (!luma) return !s->frame.handle && !s->lost;
-		pitch = s->frame.pitch;
+		pitch = uv_pitch = s->frame.pitch;
 		chroma = luma + s->frame.uv_offset;
 	}
-	const uint32_t im_pitch = im->width * cpp;
+	const uint32_t im_pitch = kosm_vdec_chroma_row(im->width) * cpp;
 	const uint64_t im_luma = (uint64_t)im_pitch * im->height;
 	if (buf->alloc_bytes < im_luma + (uint64_t)im_pitch * ((im->height + 1u) / 2u)) return false;
 	luma += (size_t)y * pitch + (size_t)x * cpp;
-	chroma += (size_t)(y / 2u) * pitch + (size_t)x * cpp;
+	chroma += (size_t)(y / 2u) * uv_pitch + (size_t)x * cpp;
 	for (uint32_t row = 0; row < height; row++)
 		memcpy(buf->data + (size_t)row * im_pitch, luma + (size_t)row * pitch, (size_t)width * cpp);
 	for (uint32_t row = 0; row < (height + 1u) / 2u; row++)
-		memcpy(buf->data + im_luma + (size_t)row * im_pitch, chroma + (size_t)row * pitch,
-		       (size_t)width * cpp);
+		memcpy(buf->data + im_luma + (size_t)row * im_pitch, chroma + (size_t)row * uv_pitch,
+		       (size_t)kosm_vdec_chroma_row(width) * cpp);
 	return true;
 }
 
@@ -307,7 +308,9 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	}
-	bool is_10bit = (cfg->profile == VAProfileHEVCMain10);
+	const struct kosm_va_profile *p = profile_of(cfg->profile);
+	const bool is_10bit = p->ten_bit;
+	const int32_t least = p->codec == VDEC_CODEC_VP9 ? KOSM_VP9_MIN_SIDE : 16;
 	bool exports = kosm_gpu_open(&d->gpu);
 	pthread_mutex_unlock(&d->lock);
 
@@ -328,7 +331,7 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMinWidth,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = 16 } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = least } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMaxWidth,
@@ -338,7 +341,7 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMinHeight,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = 16 } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = least } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMaxHeight,

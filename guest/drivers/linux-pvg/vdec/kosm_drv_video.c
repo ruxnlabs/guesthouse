@@ -66,35 +66,30 @@
  * VA-API VTable implementation
  * ========================================================================= */
 
-static const VAProfile kSupportedProfiles[] = {
-	VAProfileH264ConstrainedBaseline,
-	VAProfileH264Main,
-	VAProfileH264High,
-	VAProfileHEVCMain,
-	VAProfileHEVCMain10,
-};
-
-static bool profile_supported(VAProfile p) {
-	for (size_t i = 0; i < sizeof(kSupportedProfiles) / sizeof(kSupportedProfiles[0]); i++) {
-		if (kSupportedProfiles[i] == p) return true;
-	}
-	return false;
+/* The profile's entry when the host decodes it. */
+static const struct kosm_va_profile *profile_find(struct kosm_va_driver *d, VAProfile profile) {
+	const struct kosm_va_profile *p = profile_of(profile);
+	if (!d) return NULL;
+	pthread_mutex_lock(&d->lock);
+	if (!profile_supported(d, p)) p = NULL;
+	pthread_mutex_unlock(&d->lock);
+	return p;
 }
 
 static VAStatus kosm_QueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_profiles) {
-	(void)ctx;
-	if (!profile_list || !num_profiles) return VA_STATUS_ERROR_INVALID_PARAMETER;
-	int n = (int)(sizeof(kSupportedProfiles) / sizeof(kSupportedProfiles[0]));
-	for (int i = 0; i < n; i++) profile_list[i] = kSupportedProfiles[i];
+	struct kosm_va_driver *d = drv_of(ctx);
+	if (!d || !profile_list || !num_profiles) return VA_STATUS_ERROR_INVALID_PARAMETER;
+	int n = 0;
+	for (size_t i = 0; i < KOSM_VA_PROFILES; i++)
+		if (profile_find(d, kProfiles[i].profile)) profile_list[n++] = kProfiles[i].profile;
 	*num_profiles = n;
 	return VA_STATUS_SUCCESS;
 }
 
 static VAStatus kosm_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
 					    VAEntrypoint *entrypoint_list, int *num_entrypoints) {
-	(void)ctx;
 	if (!entrypoint_list || !num_entrypoints) return VA_STATUS_ERROR_INVALID_PARAMETER;
-	if (!profile_supported(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+	if (!profile_find(drv_of(ctx), profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 	entrypoint_list[0] = VAEntrypointVLD;
 	*num_entrypoints = 1;
 	return VA_STATUS_SUCCESS;
@@ -102,13 +97,13 @@ static VAStatus kosm_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile prof
 
 static VAStatus kosm_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint,
 					 VAConfigAttrib *attrib_list, int num_attribs) {
-	(void)ctx;
-	if (!profile_supported(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+	const struct kosm_va_profile *p = profile_find(drv_of(ctx), profile);
+	if (!p) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 	if (entrypoint != VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 	for (int i = 0; i < num_attribs; i++) {
 		switch (attrib_list[i].type) {
 		case VAConfigAttribRTFormat:
-			attrib_list[i].value = (profile == VAProfileHEVCMain10)
+			attrib_list[i].value = p->ten_bit
 				? (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10)
 				: VA_RT_FORMAT_YUV420;
 			break;
@@ -133,10 +128,11 @@ static VAStatus kosm_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEnt
 				  VAConfigAttrib *attrib_list, int num_attribs, VAConfigID *config_id) {
 	struct kosm_va_driver *d = drv_of(ctx);
 	if (!d || !config_id) return VA_STATUS_ERROR_INVALID_PARAMETER;
-	if (!profile_supported(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+	const struct kosm_va_profile *p = profile_find(d, profile);
+	if (!p) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 	if (entrypoint != VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 
-	uint32_t rt_format = (profile == VAProfileHEVCMain10) ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+	uint32_t rt_format = p->ten_bit ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
 	for (int i = 0; i < num_attribs; i++) {
 		if (attrib_list[i].type == VAConfigAttribRTFormat) {
 			uint32_t v = attrib_list[i].value;
@@ -301,9 +297,7 @@ static VAStatus kosm_CreateContext(VADriverContextP ctx, VAConfigID config_id, i
 			c->profile = cfg->profile;
 			c->width = (uint32_t)picture_width;
 			c->height = (uint32_t)picture_height;
-			c->codec = (cfg->profile == VAProfileHEVCMain || cfg->profile == VAProfileHEVCMain10)
-				? VDEC_CODEC_HEVC
-				: VDEC_CODEC_H264;
+			c->codec = profile_of(cfg->profile)->codec;
 			c->cur_target = VA_INVALID_SURFACE;
 			*context = KOSM_VA_CONTEXT_BASE + (uint32_t)i;
 			pthread_mutex_unlock(&d->lock);
@@ -315,15 +309,10 @@ static VAStatus kosm_CreateContext(VADriverContextP ctx, VAConfigID config_id, i
 }
 
 static void context_end(struct kosm_va_driver *d, struct kosm_va_context *c) {
-	struct vdec_msg_hdr rsp;
-	if (c->host_session != 0 && d->vdec_fd >= 0 &&
-	    (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0) ||
-	     !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))))
-		vdec_close_fd(d);
-	/* The host's session took its pictures along. */
+	/* The host's session takes its pictures along. */
 	for (int i = 0; i < KOSM_VA_MAX_SURFACES; i++)
 		if (d->surfaces[i].host_session_id == c->host_session) surface_lose(&d->surfaces[i]);
-	vdec_session_forget(c);
+	(void)vdec_session_close(d, c);
 	memset(c, 0, sizeof(*c));
 }
 
@@ -338,9 +327,7 @@ static VAStatus kosm_DestroyContext(VADriverContextP ctx, VAContextID context) {
 	}
 	context_end(d, c);
 	/* Another program may decode now. */
-	bool busy = false;
-	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++) busy |= d->contexts[i].used;
-	if (!busy) vdec_close_fd(d);
+	vdec_close_fd_unused(d);
 	pthread_mutex_unlock(&d->lock);
 	return VA_STATUS_SUCCESS;
 }
@@ -515,7 +502,7 @@ static VAStatus kosm_driver_init(VADriverContextP ctx) {
 
 	ctx->version_major = VA_MAJOR_VERSION;
 	ctx->version_minor = VA_MINOR_VERSION;
-	ctx->max_profiles = (int)(sizeof(kSupportedProfiles) / sizeof(kSupportedProfiles[0]));
+	ctx->max_profiles = (int)KOSM_VA_PROFILES;
 	ctx->max_entrypoints = 1;
 	ctx->max_attributes = 4;
 	ctx->max_image_formats = (int)(sizeof(kImageFormats) / sizeof(kImageFormats[0]));
