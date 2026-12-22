@@ -9,6 +9,7 @@ mod library;
 mod modals;
 pub mod network;
 pub mod new_machine;
+mod specs;
 pub mod storage;
 mod taking;
 

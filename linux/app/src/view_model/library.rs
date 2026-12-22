@@ -1,4 +1,4 @@
-//! One machine as the sidebar and its Overview show it: its state, the words the GTK app's card says
+//! One machine as the machine bar, All Machines and its Overview show it: its state, the words the GTK app's card says
 //! (`window/machine_card.rs`, `lines`), what can be done to it now, and the picture its screen left.
 
 use crate::app::{App, Entry};
@@ -96,6 +96,10 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
             format!("{} app windows open", entry.open.iter().map(|program| program.windows).sum::<u32>())
         },
         access_detail: shared(machine),
+        specs: super::specs::specs(app, entry),
+        // The card needs what the rest of this PC takes now, which nothing here reads. What this machine
+        // holds is among `use_rows`.
+        memory: None,
         install_step: (status.state == State::Installing && !status.step.is_empty())
             .then(|| status.step.clone()),
         preview_image: entry.picture.as_ref().map(|(_, image)| image.clone()),
@@ -188,7 +192,7 @@ fn short_tag(machine: &Machine) -> String {
     .to_owned()
 }
 
-fn graphics(machine: &Machine) -> String {
+pub(super) fn graphics(machine: &Machine) -> String {
     match machine.kind {
         Kind::Windows => "GPU-PV",
         Kind::Linux if machine.gpu_preview => "GPU preview",
@@ -202,7 +206,7 @@ fn machine_screen(machine: &Machine) -> String {
     format!("{}, {} Hz", machine.screen, machine.screen_refresh_hz())
 }
 
-fn network(machine: &Machine) -> &'static str {
+pub(super) fn network(machine: &Machine) -> &'static str {
     use guesthouse_app_core::network::Mode;
     match machine.network_mode {
         Mode::None => "Off",
