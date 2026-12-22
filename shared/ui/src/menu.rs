@@ -255,6 +255,7 @@ pub(crate) fn scrim(cx: &PageCx) -> AnyElement {
 
 fn menu(kind: MenuKind, cx: &PageCx) -> AnyElement {
     let p = cx.p;
+    cx.menu_drawn.set(true);
     let mut list = div()
         .id("menu")
         .role(Role::Menu)

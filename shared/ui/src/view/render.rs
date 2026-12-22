@@ -18,6 +18,7 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -85,6 +86,7 @@ impl Render for GuesthouseView {
 
         let (width, height) = content_size(window);
         let room = Room { width, height: height - TITLE_BAR, bar: self.bar_shows() };
+        let menu_drawn = Cell::new(false);
         let page_cx = PageCx {
             model: &self.model,
             p: &p,
@@ -96,6 +98,7 @@ impl Render for GuesthouseView {
             menu: self.open_menu(),
             menu_at: self.menu_at,
             picker: self.picker,
+            menu_drawn: &menu_drawn,
             palette_scroll: &self.palette_scroll,
         };
 
@@ -159,7 +162,12 @@ impl Render for GuesthouseView {
             .text_color(p.text)
             .child(titlebar)
             .child(workspace)
-            .children(page_cx.menu.map(|_| menu::scrim(&page_cx)));
+            .children(menu_drawn.get().then(|| menu::scrim(&page_cx)));
+        if !menu_drawn.get() {
+            // Its button is not on the page any more: it would take keys and a click unseen, and open
+            // by itself when the button is back.
+            self.drop_menu();
+        }
         #[cfg(target_os = "linux")]
         self.activation.prepare(window);
         framed(root, &p, window)

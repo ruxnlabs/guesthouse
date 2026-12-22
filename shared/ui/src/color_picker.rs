@@ -107,6 +107,7 @@ impl Picker {
 /// The open picker's sheet.
 pub(crate) fn render_picker(picker: Picker, cx: &PageCx) -> AnyElement {
     let p = cx.p;
+    cx.menu_drawn.set(true);
     let pure = with_alpha(Picker { saturation: WHOLE, value: WHOLE, ..picker }.rgb(), 1.0);
     let (white, black) = (0xffffffff, 0x000000ff);
     let clear = |color: u32| rgba(color & 0xffffff00);

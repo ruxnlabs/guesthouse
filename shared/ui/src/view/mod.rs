@@ -19,7 +19,7 @@ use crate::text_field::FieldLayout;
 use crate::text_input::TextFieldId;
 use crate::theme::{BackdropMode, CustomThemeColors};
 use crate::window_buttons::ButtonLayout;
-use gpui::{ClipboardItem, Context, FocusHandle, Focusable, ScrollHandle, Window, point, px};
+use gpui::{ClipboardItem, Context, FocusHandle, Focusable, Point, ScrollHandle, Window};
 use paths::parent_of;
 use std::sync::Arc;
 
@@ -146,6 +146,10 @@ impl GuesthouseView {
         {
             self.page_turned();
         }
+        if has_sheet(&next) && !has_sheet(&self.model) {
+            // A menu would lie over it, and take its keys.
+            self.drop_menu();
+        }
         // The arrow keys can choose an entry that is out of sight.
         if next.palette.open && next.palette.selected != self.model.palette.selected {
             self.palette_scroll.scroll_to_item(next.palette.selected);
@@ -185,26 +189,7 @@ impl GuesthouseView {
             self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
         } else if next.new_machine.open && !self.model.new_machine.open {
             self.start_edit(TextFieldId::NewMachineName, next.new_machine.name.clone());
-        } else if !next.palette.open
-            && !next.new_machine.open
-            && !next.report.open
-            && matches!(
-                self.active_field,
-                Some(
-                    TextFieldId::PaletteSearch
-                        | TextFieldId::NewMachineName
-                        | TextFieldId::NewMachineInstaller
-                        | TextFieldId::NewMachineUser
-                        | TextFieldId::NewMachineLocation
-                        | TextFieldId::NewMachineShareFolder
-                        | TextFieldId::ReportNote
-                        | TextFieldId::ReportContact
-                )
-            )
-        {
-            self.end_edit();
-        }
-        if !next.settings.open && self.active_field.is_some_and(is_custom_color) {
+        } else if self.active_field.and_then(|field| its_sheet_open(&next, field)) == Some(false) {
             self.end_edit();
         }
 
@@ -294,15 +279,20 @@ impl GuesthouseView {
         if self.model.more_menu_open { Some(MenuKind::App) } else { self.menu }
     }
 
-    /// A different page shows: it starts at its top.
-    fn page_turned(&self) {
-        self.page_scroll.set_offset(point(px(0.0), px(0.0)));
+    /// A different page shows. It starts at its top, and what was open on the last one is not on it:
+    /// a menu, a machine's log, and the caret in one of its fields.
+    fn page_turned(&mut self) {
+        self.page_scroll.set_offset(Point::default());
+        self.drop_menu();
+        self.log_open = false;
+        if self.active_field.is_some_and(|field| its_sheet_open(&self.model, field).is_none()) {
+            self.end_edit();
+        }
     }
 
     /// A machine's page was asked for, or `all` of them: Settings and an open menu make way for it.
     fn leave_for(&mut self, all: bool, cx: &mut Context<Self>) {
         self.model.all_machines = all;
-        self.menu = None;
         self.model.more_menu_open = false;
         // The host closes Settings with the choice itself.
         self.model.settings.open = false;
@@ -364,14 +354,7 @@ impl GuesthouseView {
 
     /// Whether a sheet is over the page.
     fn sheet_open(&self) -> bool {
-        let model = &self.model;
-        model.dialog.is_some()
-            || model.palette.open
-            || model.new_machine.open
-            || model.report.open
-            || model.areas.new_machine.is_open()
-            || model.areas.dialogs.open.is_some()
-            || self.log_open
+        self.log_open || has_sheet(&self.model)
     }
 
     /// Closes the open sheet, or Settings when none is over the page, ahead of the host's own model.
@@ -390,17 +373,24 @@ impl GuesthouseView {
             // The host's own to close.
         } else if self.log_open {
             self.log_open = false;
-        } else {
+        } else if model.settings.open {
             model.settings.open = false;
+            // The page under it, which scrolls in its place.
+            self.page_turned();
         }
-        model.more_menu_open = false;
-        self.menu = None;
+        self.model.more_menu_open = false;
+        self.drop_menu();
     }
 
-    fn close_menu(&mut self) {
+    /// Lets go of the window's own menu, if one is open.
+    fn drop_menu(&mut self) {
         self.menu = None;
         self.menu_at = None;
         self.picker = None;
+    }
+
+    fn close_menu(&mut self) {
+        self.drop_menu();
         if self.model.more_menu_open {
             self.model.more_menu_open = false;
             (self.on_action)(UiAction::CloseMoreMenu);
@@ -428,7 +418,6 @@ impl GuesthouseView {
                 cx.notify();
             }
             UiAction::SelectMachine(key) => {
-                self.end_edit();
                 self.model.selected_machine = Some(key.clone());
                 self.leave_for(false, cx);
             }
@@ -457,6 +446,7 @@ impl GuesthouseView {
                 cx.notify();
             }
             UiAction::OpenPalette => {
+                self.close_menu();
                 self.model.palette.open = true;
                 self.start_edit(TextFieldId::PaletteSearch, self.model.palette.query.clone());
                 window.focus(&self.focus_handle, cx);
@@ -464,7 +454,7 @@ impl GuesthouseView {
             }
             // The host closes the open sheet, and Settings only when there is none over it.
             UiAction::CloseModal => {
-                if self.log_open {
+                if self.log_open && !has_sheet(&self.model) {
                     // Only the window knows of it.
                     self.log_open = false;
                     cx.notify();
@@ -483,15 +473,30 @@ impl GuesthouseView {
     }
 }
 
-/// The fields of Settings, which is a page and not a sheet.
-fn is_custom_color(field: TextFieldId) -> bool {
-    matches!(
-        field,
-        TextFieldId::CustomBgColor
-            | TextFieldId::CustomSurfaceColor
-            | TextFieldId::CustomTextColor
-            | TextFieldId::CustomAccentColor
-    )
+/// Whether the host has a sheet open. The Activity Log, the window's own, is under all of them.
+fn has_sheet(model: &AppModel) -> bool {
+    model.dialog.is_some()
+        || model.palette.open
+        || model.new_machine.open
+        || model.report.open
+        || model.areas.new_machine.is_open()
+        || model.areas.dialogs.open.is_some()
+}
+
+/// Whether the sheet `field` is on is open; `None` for a field of a page.
+fn its_sheet_open(model: &AppModel, field: TextFieldId) -> Option<bool> {
+    match field {
+        TextFieldId::PaletteSearch => Some(model.palette.open),
+        TextFieldId::NewMachineName
+        | TextFieldId::NewMachineInstaller
+        | TextFieldId::NewMachineUser
+        | TextFieldId::NewMachineLocation
+        | TextFieldId::NewMachineShareFolder => Some(model.new_machine.open),
+        TextFieldId::ReportNote | TextFieldId::ReportContact => Some(model.report.open),
+        TextFieldId::NewMachine(_) => Some(model.areas.new_machine.is_open()),
+        TextFieldId::Dialogs(_) => Some(model.areas.dialogs.open.is_some()),
+        _ => None,
+    }
 }
 
 impl Focusable for GuesthouseView {
