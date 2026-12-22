@@ -39,6 +39,19 @@ pub fn rule_of(config: Option<&str>) -> Rule {
     }
 }
 
+/// The rule in the file at `path`, as kosm-mesa's script sees it: a link, or a file that can't be
+/// read, is not kosm-mesa's.
+pub fn rule_of_path(path: &Path) -> Rule {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Rule::Off,
+        Ok(meta) if meta.file_type().is_file() => match fs::read_to_string(path) {
+            Ok(text) => rule_of(Some(&text)),
+            Err(_) => Rule::Own,
+        },
+        _ => Rule::Own,
+    }
+}
+
 /// Whether `name` is a program's file name as FEX names its AppConfig: a letter or digit, then
 /// letters, digits and `. _ + -`, 128 at most.
 pub fn program_name(name: &str) -> bool {
@@ -244,6 +257,38 @@ mod tests {
         );
         assert_eq!(rule_of(Some(r#"{"Config":{"TSOEnabled":"0"}}"#)), Rule::Own);
         assert_eq!(rule_of(Some("")), Rule::Own);
+    }
+
+    #[test]
+    fn a_link_or_a_folder_in_the_rules_place_is_not_ours() {
+        let dir = std::env::temp_dir().join(format!("kosm-panel-rule-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conf = dir.join("Config.json");
+        assert_eq!(rule_of_path(&conf), Rule::Off);
+
+        fs::write(&conf, format!("{RULE}\n")).unwrap();
+        assert_eq!(rule_of_path(&conf), Rule::On);
+
+        fs::write(&conf, format!("{LEGACY_RULE}\n")).unwrap();
+        assert_eq!(rule_of_path(&conf), Rule::On);
+
+        fs::write(&conf, r#"{"Config":{"TSOEnabled":"0"}}"#).unwrap();
+        assert_eq!(rule_of_path(&conf), Rule::Own);
+
+        let target = dir.join("target.json");
+        fs::write(&target, format!("{RULE}\n")).unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(rule_of_path(&link), Rule::Own);
+
+        let broken = dir.join("broken.json");
+        std::os::unix::fs::symlink(dir.join("missing.json"), &broken).unwrap();
+        assert_eq!(rule_of_path(&broken), Rule::Own);
+
+        assert_eq!(rule_of_path(&dir), Rule::Own);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

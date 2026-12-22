@@ -34,42 +34,77 @@ icd_files="$x86:$arm"
 rule="{\"Config\":{\"Env\":\"VK_DRIVER_FILES=$icd_files\"}}"
 old_rule='{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}'
 
-is_ours() {
-	[ -f "$conf" ] || return 1
-	cur=$(cat "$conf")
-	[ "$cur" = "$rule" ] || [ "$cur" = "$old_rule" ]
+# Sets state to what $conf is: missing, current, legacy (ours, naming the
+# folder) or other. A link, or anything else that is no plain file, is not
+# ours. Fails when the file is there and cannot be read.
+inspect_conf() {
+	if [ ! -e "$conf" ] && [ ! -L "$conf" ]; then
+		state=missing
+		return 0
+	fi
+	if [ -L "$conf" ] || [ ! -f "$conf" ]; then
+		state=other
+		return 0
+	fi
+	if ! cur=$(cat "$conf" 2>/dev/null); then
+		echo "kosm-mesa: cannot read $conf, so it stays as it is" >&2
+		return 1
+	fi
+	if [ "$cur" = "$rule" ]; then
+		state=current
+	elif [ "$cur" = "$old_rule" ]; then
+		state=legacy
+	else
+		state=other
+	fi
 }
 
 # Written beside the file and renamed into place, so FEX never reads half of
-# one.
+# one, and nothing stays behind when this is interrupted.
 write_rule() {
-	mkdir -p "${conf%/*}"
-	printf '%s\n' "$rule" > "$conf.new"
-	chmod 644 "$conf.new"
-	mv -f "$conf.new" "$conf"
+	dir=${conf%/*}
+	mkdir -p "$dir"
+	tmp=$(mktemp "${conf}.XXXXXX")
+	trap 'rm -f "${tmp:-}"' EXIT
+	trap 'rm -f "${tmp:-}"; trap - HUP; kill -HUP $$' HUP
+	trap 'rm -f "${tmp:-}"; trap - INT; kill -INT $$' INT
+	trap 'rm -f "${tmp:-}"; trap - TERM; kill -TERM $$' TERM
+	printf '%s\n' "$rule" > "$tmp"
+	chmod 0644 "$tmp"
+	mv -f "$tmp" "$conf"
+	tmp=
+	trap - EXIT HUP INT TERM
+	if command -v restorecon >/dev/null 2>&1; then
+		restorecon "$conf" 2>/dev/null || true
+	fi
 }
 
 case ${1:-} in
 on)
+	inspect_conf || exit 1
 	# A package made without the x86-64 driver has nothing in that folder
 	# for FEX's programs, and the rule would only take their own drivers
 	# from them: none is written, and ours from an earlier package goes.
-	if [ ! -e "$x86" ]; then
-		if is_ours; then
+	if [ ! -f "$x86" ]; then
+		if [ "$state" = current ] || [ "$state" = legacy ]; then
 			rm -f "$conf"
 		fi
 		exit 0
 	fi
-	if [ ! -e "$conf" ]; then
+	case $state in
+	missing | legacy)
 		write_rule
-	elif [ -f "$conf" ] && [ "$(cat "$conf")" = "$old_rule" ]; then
-		write_rule
-	elif [ ! -f "$conf" ] || [ "$(cat "$conf")" != "$rule" ]; then
+		;;
+	current)
+		;;
+	*)
 		echo "kosm-mesa: $conf is not ours and stays; for x86-64 programs on Kosmodrom add to its Config: \"Env\": \"VK_DRIVER_FILES=$icd_files\"" >&2
-	fi
+		;;
+	esac
 	;;
 off)
-	if is_ours; then
+	inspect_conf || exit 1
+	if [ "$state" = current ] || [ "$state" = legacy ]; then
 		rm -f "$conf"
 	fi
 	;;
