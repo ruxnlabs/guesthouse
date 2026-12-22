@@ -61,6 +61,7 @@ fn connect(context: &Context, id: &str) -> Connection {
 }
 
 /// What the host sent next, waiting for it while the host takes turns.
+#[track_caller]
 fn heard(host: &mut Host, plugin: &Connection) -> GuesthouseMessage {
     for _ in 0..50 {
         host.turn(Duration::from_millis(10));
@@ -423,6 +424,20 @@ fn asking(id: &str, capabilities: &str, more: &str) -> String {
     )
 }
 
+/// Gives the host turns until it has seen a link end. A program another test starts at that moment has
+/// a copy of the plugin's socket until it runs, and the link lasts as long. The host refuses a second
+/// one until then.
+#[track_caller]
+fn ended(host: &mut Host, seen: impl Fn() -> bool) {
+    for _ in 0..500 {
+        host.turn(Duration::from_millis(10));
+        if seen() {
+            return;
+        }
+    }
+    panic!("the host didn't see the link end");
+}
+
 /// The plugin's link, once it said hello and heard the host's.
 fn linked(host: &mut Host, context: &Context, id: &str) -> Connection {
     let plugin = connect(context, id);
@@ -750,7 +765,7 @@ fn usb_provider_accepts_only_a_live_ui_pick_and_expires_the_whole_group() {
     fs::rename(scratch.path("gone"), scratch.path("usb/1-1")).unwrap();
     choice.generation = offer().generation;
     drop(plugin);
-    host.turn(Duration::ZERO);
+    ended(&mut host, || !read_state(&notes).usb.contains_key("sensor"));
     let _again = linked(&mut host, &ctx, "sensor");
     assert!(!submit(&mut host, &choice));
     assert!(offer().active.is_none());
