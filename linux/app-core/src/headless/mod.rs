@@ -82,8 +82,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   start MACHINE [--no-wait]  start it, saying each step until it is ready
   stop MACHINE               ask the guest to shut down, and wait for it
   off MACHINE                cut the power, as Force Off does
-  pause MACHINE              hold a running machine where it is. On an AMD card its video memory moves
-                             into this PC's RAM meanwhile, if there is room
+  pause MACHINE              hold a running machine where it is. The video memory of a Windows machine
+                             on an AMD card moves into this PC's RAM meanwhile, if there is room
   continue MACHINE           let a paused machine go on
   log MACHINE                where the log is, and the end of it
   command MACHINE            what would start it beside your own QEMU or libvirt, printed
@@ -324,6 +324,7 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
                     "name": machine.name,
                     "os": kind_word(machine.kind),
                     "running": st.state == State::Running,
+                    "paused": st.state == State::Paused,
                     "allow_mcp": machine.allow_mcp,
                     "remote_view": remote,
                 })

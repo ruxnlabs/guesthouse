@@ -50,6 +50,8 @@ fn only_a_running_machine_is_paused_and_only_a_paused_one_continued() {
     assert_eq!(said(&context, "pause lab"), ("Lab is already paused.\n".to_owned(), Ok(())));
     assert!(said(&context, "status lab").0.contains("State: Paused\n"));
     assert_eq!(said(&context, "list").0, "Lab  lab  plain  Paused\n");
+    let json: serde_json::Value = serde_json::from_str(&said(&context, "list --json").0).unwrap();
+    assert_eq!((&json[0]["running"], &json[0]["paused"]), (&false.into(), &true.into()));
 }
 
 #[test]
