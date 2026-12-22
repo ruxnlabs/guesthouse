@@ -257,6 +257,8 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
     use guesthouse_app_core::process_stat::Seen;
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    // A page that reads nothing of its own at a look, so only the tools' jobs are seen.
+    app.tab = TabId::Network;
     let context = app.context.clone();
     let seen = |pid: u32, started: u64| {
         let folder = context.processes.join(pid.to_string());
@@ -392,7 +394,7 @@ fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_conti
 }
 
 #[test]
-fn gpu_info_lives_in_graphics_box_and_activity_log_reads_real_logs() {
+fn gpu_info_lives_in_the_page_s_head_and_activity_log_reads_real_logs() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     app.entry_mut("w11").unwrap().status = Status {

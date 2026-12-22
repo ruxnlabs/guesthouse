@@ -10,6 +10,8 @@
 mod jobs;
 mod library;
 pub(crate) mod logs;
+mod look;
+mod machine_bar;
 mod message;
 mod palette;
 mod questions;
@@ -34,7 +36,7 @@ use guesthouse_app_core::machine::{Machine, load};
 use guesthouse_app_core::machine_use::{Counters, Use};
 use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
 use guesthouse_app_core::tasks::Status;
-use guesthouse_ui::{AppModel, TabId, UiImage};
+use guesthouse_ui::{AppModel, CustomThemeColors, TabId, UiImage};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -120,15 +122,23 @@ pub struct App {
     /// The id of the machine the window shows.
     pub selected: Option<String>,
     pub tab: TabId,
+    /// Whether the machine bar is on each machine's page (`machine_bar.rs`).
     pub machine_bar: bool,
     pub more_menu_open: bool,
     /// Changed to scroll the page to its end once (`AppModel::page_to_end`).
     pub page_to_end: u64,
     /// The token the window made for the screen about to open (`UiAction::ActivationToken`).
     pub activation_token: Option<String>,
+    /// Settings shows in place of a machine's page. A sheet can be open over it.
     pub settings_open: bool,
     pub palette: Option<palette::Palette>,
+    /// The palette the last action closed, for the command that action was sent ahead of
+    /// (`actions::close_modal`).
+    pub palette_left: Option<palette::Palette>,
+    /// The look, its custom colors as they stand in their fields.
     pub look: Look,
+    /// The custom colors as each last was one (`look.rs`).
+    good_colors: CustomThemeColors,
     pub toast: Option<Toast>,
     /// The banner over the page: a newer release, machines that couldn't be read.
     pub news: Option<String>,
@@ -181,8 +191,10 @@ pub struct Start {
 impl App {
     pub fn new(start: Start) -> Self {
         let prefs = read_prefs(&start.context);
+        let look = prefs::look_here(&prefs);
         Self {
-            look: prefs::look_here(&prefs),
+            good_colors: look.custom.clone(),
+            look,
             starts_at_login: crate::shell::login::starts_at_login(&start.context.paths),
             context: start.context,
             jobs: start.jobs,
@@ -191,12 +203,13 @@ impl App {
             load_errors: Vec::new(),
             selected: start.machine,
             tab: TabId::Overview,
-            machine_bar: true,
+            machine_bar: prefs::wants_machine_bar(&prefs),
             more_menu_open: false,
             page_to_end: 0,
             activation_token: None,
             settings_open: false,
             palette: None,
+            palette_left: None,
             toast: start.started_over.then(|| Toast {
                 text: STARTED_OVER.to_owned(),
                 bad: false,

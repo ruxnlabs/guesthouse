@@ -145,6 +145,7 @@ pub fn tick(app: &mut App) {
 pub fn ask_remove(app: &mut App) {
     app.more_menu_open = false;
     let Some(id) = app.current().map(|entry| entry.machine.id.clone()) else { return };
+    app.leave_settings();
     app.tab = tab_of(CardId::Machine).unwrap_or(TabId::Advanced);
     app.areas.devices.remove_asked = Some(id);
     remove_if_asked(app);
