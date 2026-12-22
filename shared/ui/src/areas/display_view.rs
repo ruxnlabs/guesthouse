@@ -1,6 +1,4 @@
-//! The Display area, drawn: the cards it puts on a machine's tabs. The Display tab has the Display
-//! and Viewer cards, the Overview the GPU card, the Advanced tab the Graphics card, as the GTK app's
-//! settings put them.
+//! The Display area, drawn: its cards, on the tabs `placement.rs` gives them.
 
 use super::display::{CardVm, DisplayAction, DisplayArea, DisplayField, DisplayRow, RateVm};
 use super::placement::CardId;
@@ -58,6 +56,7 @@ fn rate_row(rate: &RateVm, cx: &PageCx, explain: &Explain) -> Div {
     let custom = rate.custom.as_ref().map(|value| {
         div()
             .w_full()
+            .mt(px(8.0))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -80,13 +79,14 @@ fn rate_row(rate: &RateVm, cx: &PageCx, explain: &Explain) -> Div {
     });
     let text =
         RowText { id: "refresh-rate", title: "Refresh Rate", subtitle: &rate.subtitle, info: &rate.info };
-    let mut below = div().w_full().flex().flex_col().gap(px(8.0)).child(rates);
+    // From the start, so the track is as wide as its choices and not as the card.
+    let mut below = div().w_full().flex().flex_col().items_start().child(rates);
     if let Some(custom) = custom {
         below = below.child(custom);
     }
     // Under the field, where the person is looking: the range, or why a rate was refused.
     if let Some(note) = &rate.note {
-        below = below.child(section_line(cx, note, rate.note_is_error));
+        below = below.child(section_line(cx, note, rate.note_is_error).pb_0());
     }
     row(cx, text, explain, None, Some(below.into_any_element()))
 }
