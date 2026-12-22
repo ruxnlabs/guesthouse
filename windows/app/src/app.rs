@@ -35,6 +35,7 @@ mod forms;
 mod lines;
 mod message;
 mod new_machine_vm;
+mod pages;
 mod plan;
 #[cfg(feature = "preview")]
 mod preview;
@@ -95,13 +96,19 @@ fn live() -> bool {
     true
 }
 
-/// Active screen or modal route.
+/// The page that shows, or the sheet over it. The window has one more page, All Machines, which only
+/// it knows of: to the app a machine's page stays under it (`Main::all_machines`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
-    Home,
+    /// No machine's page: there is no machine yet, or the service hasn't said.
+    Welcome,
+    /// The selected machine's.
     Machine,
+    /// The New Machine sheet, over `back_to`.
     New,
+    /// The report's sheet, over `back_to`.
     Report,
+    /// The app's Settings, a page of its own.
     AppSettings,
 }
 
@@ -198,11 +205,15 @@ pub struct Making {
 pub struct Main {
     pub seen: Seen,
     pub page: Page,
+    /// The page under the open sheet, which can be Settings.
     pub back_to: Page,
+    /// The page Settings was opened from.
     pub settings_back: Page,
+    /// The palette turned the window to All Machines. The window goes there and leaves it by itself
+    /// too and doesn't say so, so nothing that matters may hang on this being right.
+    pub all_machines: bool,
     pub section: Section,
     pub layout: Layout,
-    pub machine_bar: bool,
     pub more_menu_open: bool,
     pub selected: Option<String>,
     pub log: Log<Line>,
@@ -239,6 +250,8 @@ pub struct Main {
     pub restart_ask: bool,
     pub restart_line_closed: bool,
     pub palette: Option<Palette>,
+    /// The palette the window closed over Settings, until its next action (`run_closed_palette`).
+    closed_palette: Option<Palette>,
     pub making: Option<Making>,
     pending_open: Option<String>,
     pub console: Option<OpenConsole>,
@@ -283,12 +296,12 @@ impl Main {
         let installed = crate::system::installed();
         let mut main = Main {
             seen: Err(Unreached::NoService.words().to_owned()),
-            page: Page::Home,
-            back_to: Page::Home,
-            settings_back: Page::Home,
+            page: Page::Welcome,
+            back_to: Page::Welcome,
+            settings_back: Page::Welcome,
+            all_machines: false,
             section: Section::Overview,
             layout: Layout::of(DEFAULT_WIDTH),
-            machine_bar: true,
             more_menu_open: false,
             selected: None,
             log: new_log(),
@@ -307,6 +320,7 @@ impl Main {
             restart_ask: false,
             restart_line_closed: false,
             palette: None,
+            closed_palette: None,
             updates: Updates::new(installed, guesthouse_control::WINDOWS_VERSION),
             updater: Arc::new(crate::system::Network::new(
                 crate::preferences::folder().filter(|_| live && installed).as_deref(),

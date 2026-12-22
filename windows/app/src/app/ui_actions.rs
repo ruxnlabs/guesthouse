@@ -15,11 +15,13 @@ use crate::update;
 impl Main {
     /// Handles a user action emitted from the shared GPUI view.
     pub(super) fn handle_ui_action(&mut self, action: UiAction) {
+        let closed_palette = self.closed_palette.take();
         match action {
             UiAction::CloseWindow | UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
-            UiAction::ToggleMachineBar => self.machine_bar = !self.machine_bar,
+            UiAction::ToggleMachineBar => self.toggle_machine_bar(),
             UiAction::SelectMachine(name) => {
                 self.more_menu_open = false;
+                self.leave_for_a_machine();
                 self.enter(name, self.section);
             }
             UiAction::SelectTab(guesthouse_ui::TabId::Plugins) => {}
@@ -30,9 +32,9 @@ impl Main {
                     && let Some(first) =
                         self.status().and_then(|s| view_model::preferred_machine_name(&s.machines))
                 {
-                    self.page = Page::Machine;
                     self.select(Some(first));
                 }
+                self.leave_for_a_machine();
             }
             UiAction::StartMachine(_) => self.ask(Job::Start),
             UiAction::StopMachine(_) => self.ask(Job::Stop),
@@ -61,7 +63,7 @@ impl Main {
                 self.more_menu_open = false;
                 self.update(Message::OpenPalette);
             }
-            UiAction::CloseModal => self.close_active_modal(),
+            UiAction::CloseModal => self.close_the_open_one(),
             UiAction::DismissToast | UiAction::DismissNews => {
                 self.news = None;
                 self.restart_line_closed = true;
@@ -264,7 +266,10 @@ impl Main {
                 self.palette_key(if delta < 0 { Key::Up } else { Key::Down });
             }
             UiAction::PaletteRunKey(key) => self.run_palette(&key),
-            UiAction::PaletteRunSelected => self.palette_key(Key::Run),
+            UiAction::PaletteRunSelected => match closed_palette {
+                Some(closed) if self.palette.is_none() => self.run_closed_palette(closed),
+                _ => self.palette_key(Key::Run),
+            },
             UiAction::SelectReportMachine(idx) => self.update(Message::ReportMachine(Some(idx))),
             UiAction::SelectReportKind(idx) => self.update(Message::ReportKind(Some(idx))),
             UiAction::PrepareReport => self.prepare_report(),
@@ -290,11 +295,15 @@ impl Main {
         self.follow_remote_view();
     }
 
-    fn close_active_modal(&mut self) {
-        self.palette = None;
+    /// Closes what's on top, and only that: a question is answered with no, then the palette, then
+    /// the sheet, then Settings, which is the page under them.
+    fn close_the_open_one(&mut self) {
         self.more_menu_open = false;
-        self.answer_active_dialog(false);
-        if matches!(self.page, Page::New | Page::Report | Page::AppSettings) {
+        if self.asking() {
+            self.answer_active_dialog(false);
+        } else if let Some(palette) = self.palette.take() {
+            self.closed_palette = self.settings_open().then_some(palette);
+        } else {
             self.back();
         }
     }

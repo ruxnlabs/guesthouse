@@ -49,7 +49,7 @@ pub fn build(main: &Main) -> AppModel {
 
     AppModel {
         title_version,
-        machine_bar: main.machine_bar,
+        machine_bar: main.preferences.machine_bar,
         active_tab: tab_for_section(main.section),
         selected_machine: main.selected.clone().or_else(|| machines.first().map(|m| m.name.clone())),
         service,
@@ -72,11 +72,18 @@ pub fn build(main: &Main) -> AppModel {
     }
 }
 
+/// What stands in for the page. The window draws Settings and All Machines only for a service that's
+/// ready, so while one of them shows it is told so: Settings is where an update is, which puts a
+/// service of another version right.
 fn service_view(main: &Main) -> ServiceView {
+    if main.settings_open() {
+        return ServiceView::Ready;
+    }
     match &main.seen {
         Ok(_) => {
             if let Some(m) = main.machine()
                 && m.needs_owner
+                && !main.all_machines
             {
                 ServiceView::NeedsOwner {
                     note: format!(

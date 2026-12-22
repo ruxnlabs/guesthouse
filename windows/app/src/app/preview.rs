@@ -84,7 +84,7 @@ pub fn stage(main: &mut Main) {
             for (name, state) in [("win11", State::Running), ("build-box", State::Starting)] {
                 show(main, name, state);
             }
-            main.page = Page::Home;
+            main.page = Page::Welcome;
         }
         "linux" => {
             show(main, "ubuntu", State::Running);
@@ -149,7 +149,7 @@ pub fn stage(main: &mut Main) {
             for (name, state) in [("win11", State::Running), ("build-box", State::Off)] {
                 show(main, name, state);
             }
-            main.page = Page::Home;
+            main.page = Page::Welcome;
             updates(main, Some(Fetched::Text(release_file(&next_version()))));
         }
         "app-settings" | "updates-newest" => {
@@ -207,7 +207,7 @@ pub fn stage(main: &mut Main) {
             }
             show(main, "ubuntu", State::Off);
             if state == "owner-home" {
-                main.page = Page::Home;
+                main.page = Page::Welcome;
             }
         }
         "delete" => {
@@ -221,7 +221,7 @@ pub fn stage(main: &mut Main) {
                     for (name, state) in [("win11", State::Running), ("build-box", State::Starting)] {
                         show(main, name, state);
                     }
-                    main.page = Page::Home;
+                    main.page = Page::Welcome;
                 }
                 "palette-away" => main.seen = Err(Unreached::NoService.words().to_owned()),
                 _ => show(main, "win11", State::Running),
@@ -301,7 +301,7 @@ fn hyper_v(main: &mut Main, state: &str) {
         }
     }
     if state == "home-restart" {
-        main.page = Page::Home;
+        main.page = Page::Welcome;
         return;
     }
     show(main, "win11", State::Off);

@@ -53,7 +53,7 @@ impl Main {
                         self.enter(name, Section::Overview);
                     } else {
                         self.pending_open = Some(name);
-                        self.page = Page::Home;
+                        self.page = self.resting_page();
                         self.retry_service();
                     }
                 }
@@ -70,6 +70,7 @@ impl Main {
                     && section.offered(system)
                 {
                     self.section = section;
+                    self.leave_for_a_machine();
                     if section == Section::Overview {
                         self.refresh_selected_preview(true);
                     }

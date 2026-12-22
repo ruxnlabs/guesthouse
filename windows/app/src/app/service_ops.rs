@@ -230,41 +230,6 @@ impl Main {
         self.go(Page::Report);
     }
 
-    pub(super) fn go(&mut self, page: Page) {
-        match page {
-            Page::New | Page::Report
-                if matches!(self.page, Page::Home | Page::Machine | Page::AppSettings) =>
-            {
-                self.back_to = self.page
-            }
-            Page::AppSettings if matches!(self.page, Page::Home | Page::Machine) => {
-                self.settings_back = self.page
-            }
-            _ => {}
-        }
-        self.page = page;
-    }
-
-    pub(super) fn back(&mut self) {
-        self.page = match self.page {
-            Page::Home | Page::Machine => Page::Home,
-            Page::New | Page::Report => self.back_to,
-            Page::AppSettings => self.settings_back,
-        };
-    }
-
-    pub(super) fn enter(&mut self, name: String, section: Section) {
-        let exists = self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
-        if !exists {
-            return;
-        }
-        self.section = section;
-        self.page = Page::Machine;
-        if self.selected.as_ref() != Some(&name) {
-            self.select(Some(name));
-        }
-    }
-
     pub(super) fn asked(&self) -> Asked {
         let status = self.status();
         let machine = self.report.machine.clone().filter(|name| {
@@ -365,15 +330,8 @@ impl Main {
             Some(name) if !names.contains(name) => {
                 self.select(preferred);
                 if names.is_empty() {
-                    if self.page == Page::Machine {
-                        self.page = Page::Home;
-                    }
-                    if self.back_to == Page::Machine {
-                        self.back_to = Page::Home;
-                    }
-                    if self.settings_back == Page::Machine {
-                        self.settings_back = Page::Home;
-                    }
+                    self.all_machines = false;
+                    self.turn_pages(Page::Machine, Page::Welcome);
                 }
             }
             Some(_) if self.rewatch && was_away => self.select(self.selected.clone()),
@@ -384,9 +342,7 @@ impl Main {
             None => {
                 if let Some(first) = preferred {
                     self.select(Some(first));
-                    if self.page == Page::Home {
-                        self.page = Page::Machine;
-                    }
+                    self.turn_pages(Page::Welcome, Page::Machine);
                 }
             }
         }
