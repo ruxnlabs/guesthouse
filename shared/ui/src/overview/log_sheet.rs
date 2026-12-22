@@ -7,8 +7,8 @@ use crate::model::{MachineVm, UiAction};
 use crate::sheet::{foot, sheet};
 use crate::theme::monospace_family;
 use gpui::{
-    AnyElement, Div, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, div, list, px,
+    AnyElement, Div, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, ScrollHandle,
+    Stateful, StatefulInteractiveElement, Styled, div, list, px,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -24,6 +24,8 @@ struct Shown {
     machine: String,
     lines: Arc<Vec<String>>,
     list: ListState,
+    /// Where a short log is, whose lines are drawn all at once.
+    short: ScrollHandle,
 }
 
 thread_local! {
@@ -31,15 +33,19 @@ thread_local! {
         machine: String::new(),
         lines: Arc::new(Vec::new()),
         list: ListState::new(0, ListAlignment::Bottom, px(80.0)),
+        short: ScrollHandle::new(),
     });
 }
 
 /// The log opens at its end, wherever it was left the last time.
 pub(crate) fn log_opened() {
-    SHOWN.with_borrow_mut(|shown| shown.list.reset(shown.lines.len()));
+    SHOWN.with_borrow_mut(|shown| {
+        shown.list.reset(shown.lines.len());
+        shown.short.scroll_to_bottom();
+    });
 }
 
-fn kept(m: &MachineVm) -> (Arc<Vec<String>>, ListState) {
+fn kept(m: &MachineVm) -> (Arc<Vec<String>>, ListState, ScrollHandle) {
     SHOWN.with_borrow_mut(|shown| {
         let same = shown.machine == m.key();
         if !same || *shown.lines != m.activity_lines {
@@ -58,7 +64,7 @@ fn kept(m: &MachineVm) -> (Arc<Vec<String>>, ListState) {
             m.key().clone_into(&mut shown.machine);
             shown.lines = Arc::new(m.activity_lines.clone());
         }
-        (Arc::clone(&shown.lines), shown.list.clone())
+        (Arc::clone(&shown.lines), shown.list.clone(), shown.short.clone())
     })
 }
 
@@ -104,7 +110,7 @@ fn longest_run(before: &[String], now: &[String]) -> Option<(usize, usize, usize
 
 pub(crate) fn render_log(m: &MachineVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
-    let (lines, state) = kept(m);
+    let (lines, state, short) = kept(m);
     let well = div()
         .id("activity-log-scroll")
         .w_full()
@@ -129,7 +135,9 @@ pub(crate) fn render_log(m: &MachineVm, cx: &PageCx) -> Stateful<Div> {
         well.h(px(TALL)).child(list(state, draw).size_full())
     } else {
         let emit = cx.emitter();
-        well.overflow_y_scroll().children(lines.iter().enumerate().map(|(n, text)| line(n, text, &emit, p)))
+        well.overflow_y_scroll()
+            .track_scroll(&short)
+            .children(lines.iter().enumerate().map(|(n, text)| line(n, text, &emit, p)))
     };
 
     let mut buttons = foot();
@@ -195,7 +203,7 @@ mod tests {
         let mut m = MachineVm { name: "a".into(), ..MachineVm::default() };
         let mut show = |words: &str| {
             m.activity_lines = lines(words);
-            let (now, list) = kept(&m);
+            let (now, list, _) = kept(&m);
             now.get(list.logical_scroll_top().item_ix).cloned()
         };
         assert_eq!(show("top q1 q2 q3 q4 err"), None, "it opens at its end");
