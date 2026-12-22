@@ -157,9 +157,9 @@ impl Main {
             }
             Message::SignIn => self.ask(Job::Account),
             Message::Screen => {
-                // SAFETY: a plain call with ASFW_ANY.
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
-                self.ask(Job::View)
+                if let Some(name) = self.selected.clone() {
+                    self.open_screen(name);
+                }
             }
             Message::Console => self.open_console(),
             Message::Reconnect => {
@@ -335,7 +335,8 @@ impl Main {
                     let _ = self.jobs.send(job);
                 }
             }
-            Message::NewsClosed => self.news = None,
+            Message::NewsDone(id) if id == self.news_id => self.news = None,
+            Message::NewsDone(_) => {}
             Message::OpenSettings => {
                 if self.live {
                     self.opens_at_sign_in = crate::system::opens_at_sign_in();
@@ -433,7 +434,6 @@ impl Main {
                     self.restart_windows();
                 }
             }
-            Message::RestartLineClosed => self.restart_line_closed = true,
             Message::OpenPalette => {
                 if self.palette.is_none() && !self.asking() {
                     self.palette = Some(Palette::default());

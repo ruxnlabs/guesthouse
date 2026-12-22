@@ -59,6 +59,8 @@ pub use plan::{desktop_name, downloading, plan};
 
 /// How often an app left open looks for a newer Guesthouse by itself.
 const LOOK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a message that something went well stays: long enough to read the longest of them.
+const NEWS_LASTS: Duration = Duration::from_secs(6);
 /// The most lines a log keeps. The oldest go first.
 const LOG_LIMIT: usize = 500;
 /// Default logical window width used for legacy layout tests.
@@ -159,6 +161,8 @@ pub struct Account {
     pub password: String,
 }
 
+/// What the app last said, in a message over the page. One that says something went well goes by
+/// itself (`NEWS_LASTS`), and one that says something went wrong stays until it's clicked.
 #[derive(Clone, PartialEq, Eq)]
 pub struct News {
     pub text: String,
@@ -222,6 +226,8 @@ pub struct Main {
     pub(super) rewatch: bool,
     pub account: Option<Account>,
     pub news: Option<News>,
+    /// Which news is the last, so that the end of an earlier one doesn't take it away.
+    news_id: u64,
     pub deleting: Option<String>,
     pub drive_ask: Option<drive_setup::SetupAsk>,
     pub updates: Updates,
@@ -248,7 +254,6 @@ pub struct Main {
     pub assigning: Option<String>,
     watch_waits_for_owner: bool,
     pub restart_ask: bool,
-    pub restart_line_closed: bool,
     pub palette: Option<Palette>,
     /// The palette the window closed over Settings, until its next action (`run_closed_palette`).
     closed_palette: Option<Palette>,
@@ -310,6 +315,7 @@ impl Main {
             rewatch: false,
             account: None,
             news: None,
+            news_id: 0,
             deleting: None,
             drive_ask: None,
             bridge_ask: false,
@@ -318,7 +324,6 @@ impl Main {
             assigning: None,
             watch_waits_for_owner: false,
             restart_ask: false,
-            restart_line_closed: false,
             palette: None,
             closed_palette: None,
             updates: Updates::new(installed, guesthouse_control::WINDOWS_VERSION),

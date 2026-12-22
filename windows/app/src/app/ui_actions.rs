@@ -36,9 +36,9 @@ impl Main {
                 }
                 self.leave_for_a_machine();
             }
-            UiAction::StartMachine(_) => self.ask(Job::Start),
-            UiAction::StopMachine(_) => self.ask(Job::Stop),
-            UiAction::OpenScreen(_) => self.update(Message::Screen),
+            UiAction::StartMachine(name) => self.ask_of(name, Job::Start),
+            UiAction::StopMachine(name) => self.ask_of(name, Job::Stop),
+            UiAction::OpenScreen(name) => self.open_screen(name),
             UiAction::ToggleMoreMenu => self.more_menu_open = !self.more_menu_open,
             UiAction::CloseMoreMenu => self.more_menu_open = false,
             UiAction::OpenNewMachine => {
@@ -64,10 +64,8 @@ impl Main {
                 self.update(Message::OpenPalette);
             }
             UiAction::CloseModal => self.close_the_open_one(),
-            UiAction::DismissToast | UiAction::DismissNews => {
-                self.news = None;
-                self.restart_line_closed = true;
-            }
+            // The line that Windows has to restart isn't a message, and stays until it has.
+            UiAction::DismissToast | UiAction::DismissNews => self.news = None,
             UiAction::CopyText(text) => self.update(Message::Copy(text)),
             UiAction::BrowseInstallerIso => self.browse(),
             UiAction::BrowseSharedFolder => self.browse_folder(FolderFor::Form),
@@ -117,7 +115,7 @@ impl Main {
                 self.more_menu_open = false;
                 self.deleting = Some(name);
             }
-            UiAction::CancelInstall(_) => self.ask(Job::Stop),
+            UiAction::CancelInstall(name) => self.ask_of(name, Job::Stop),
             UiAction::ToggleRemoteView(_) => self.toggle_remote_view(),
             UiAction::RequestRemotePin(_) => self.ask_remote_view(Ask::OpenPairing),
             UiAction::StopRemotePairing => self.ask_remote_view(Ask::StopPairing),

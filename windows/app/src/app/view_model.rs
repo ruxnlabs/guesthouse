@@ -40,12 +40,10 @@ pub fn build(main: &Main) -> AppModel {
     sorted.sort_by_key(|m| state_sort_rank(m.state));
     let machines: Vec<MachineVm> = sorted.iter().map(|m| machine_vm(main, m)).collect();
 
-    let (title_version, news) = (
-        main.status()
-            .map(|s| format!("v{}", s.version))
-            .unwrap_or_else(|| format!("v{}", guesthouse_control::WINDOWS_VERSION)),
-        main.news.as_ref().map(|n| n.text.clone()),
-    );
+    let title_version = main
+        .status()
+        .map(|s| format!("v{}", s.version))
+        .unwrap_or_else(|| format!("v{}", guesthouse_control::WINDOWS_VERSION));
 
     AppModel {
         title_version,
@@ -54,7 +52,6 @@ pub fn build(main: &Main) -> AppModel {
         selected_machine: main.selected.clone().or_else(|| machines.first().map(|m| m.name.clone())),
         service,
         machines,
-        news,
         more_menu_open: main.more_menu_open,
         theme: main.theme,
         accent: main.accent,
@@ -243,8 +240,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         access_summary: if m.remote_view { "Remote View On".into() } else { "Remote View Off".into() },
         access_detail: if m.allow_mcp { "MCP Allowed".into() } else { "MCP Off".into() },
         needs_restart_banner: m.problem.clone().or_else(|| {
-            (!main.restart_line_closed && matches!(main.hyper_v(), HyperV::RestartPending))
-                .then(|| crate::hyper_v::HOME_LINE.to_owned())
+            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::HOME_LINE.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,

@@ -254,15 +254,37 @@ impl Main {
 
     pub(super) fn tell(&mut self, text: impl Into<String>, bad: bool) {
         self.news = Some(News { text: text.into(), bad });
-    }
-
-    pub(super) fn ask(&mut self, job: impl FnOnce(String) -> Job) {
-        if !self.live {
+        self.news_id += 1;
+        if bad || !self.live {
             return;
         }
+        let (id, window) = (self.news_id, self.window.clone());
+        let _ = std::thread::Builder::new().name("news".into()).spawn(move || {
+            std::thread::sleep(NEWS_LASTS);
+            let _ = window.tell(Message::NewsDone(id));
+        });
+    }
+
+    /// Asks the service for `job` on the selected machine.
+    pub(super) fn ask(&mut self, job: impl FnOnce(String) -> Job) {
         if let Some(name) = self.selected.clone() {
+            self.ask_of(name, job);
+        }
+    }
+
+    /// Asks the service for `job` on the machine `name`, which All Machines shows with the others
+    /// and needn't be the selected one.
+    pub(super) fn ask_of(&mut self, name: String, job: impl FnOnce(String) -> Job) {
+        if self.live {
             let _ = self.jobs.send(job(name));
         }
+    }
+
+    /// Opens the machine `name`'s screen, and lets its window come in front of this one.
+    pub(super) fn open_screen(&mut self, name: String) {
+        // SAFETY: a plain call with ASFW_ANY.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
+        self.ask_of(name, Job::View);
     }
 
     pub(super) fn select(&mut self, name: Option<String>) {

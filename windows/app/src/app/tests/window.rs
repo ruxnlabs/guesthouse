@@ -261,3 +261,56 @@ fn a_half_typed_color_is_shown_and_not_kept() {
     let model = after(&mut main, [typed(""), UiAction::CloseModal, UiAction::OpenSettings]);
     assert_eq!(model.custom_theme, dark);
 }
+
+#[test]
+fn a_message_goes_by_itself_and_takes_no_later_one_with_it() {
+    let mut main = test_main(two());
+    main.tell("win11 is deleted.", false);
+    let model = view_model::build(&main);
+    assert_eq!(said(&model), Some("win11 is deleted."));
+    assert_eq!(model.news, None, "it's said once, and not on the page as well");
+    let first = main.news_id;
+    main.tell("Copied.", false);
+    main.update(Message::NewsDone(first));
+    assert_eq!(said(&view_model::build(&main)), Some("Copied."), "the first one's time isn't this one's");
+    main.update(Message::NewsDone(main.news_id));
+    assert_eq!(said(&view_model::build(&main)), None);
+}
+
+#[test]
+fn putting_a_message_away_leaves_the_restart_line() {
+    let mut main = test_main(two());
+    if let Ok(status) = &mut main.seen {
+        status.bridging.hyper_v = HyperV::RestartPending;
+    }
+    main.tell("Copied.", false);
+    let model = after(&mut main, [UiAction::DismissToast]);
+    assert_eq!(said(&model), None);
+    assert!(model.machines.iter().all(|machine| machine.needs_restart_banner.is_some()));
+}
+
+#[test]
+fn a_machines_own_button_is_about_that_machine() {
+    // All Machines has a button on each card, whichever machine is selected. Neither machine is a
+    // Windows one, whose devices the app would start asking the service about.
+    let machines =
+        ["one", "two"].map(|name| Machine { name: name.into(), system: System::Linux, ..machine() });
+    let mut main = test_main(machines.into());
+    let (jobs, asked) = std::sync::mpsc::channel();
+    main.jobs = jobs;
+    main.live = true;
+    assert_eq!(main.selected.as_deref(), Some("one"));
+    let two = || "two".to_owned();
+    after(
+        &mut main,
+        [
+            UiAction::StartMachine(two()),
+            UiAction::OpenScreen(two()),
+            UiAction::StopMachine(two()),
+            UiAction::CancelInstall(two()),
+        ],
+    );
+    let asked: Vec<Job> = asked.try_iter().collect();
+    assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two()), Job::Stop(two())]);
+    assert_eq!(main.selected.as_deref(), Some("one"), "it stays where it is");
+}

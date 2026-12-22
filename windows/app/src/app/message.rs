@@ -118,7 +118,8 @@ pub enum Message {
     RevertSnapshot(u64),
     DeleteSnapshot(u64),
     SnapshotAnswered(bool),
-    NewsClosed,
+    /// The news of this number has been up for its time.
+    NewsDone(u64),
     OpenSettings,
     SetLookByItself(bool),
     SetSignIn(bool),
@@ -146,7 +147,6 @@ pub enum Message {
     MadeMine(String, Result<(), String>),
     RestartWindows,
     RestartAnswered(bool),
-    RestartLineClosed,
     OpenPalette,
     PaletteQuery(String),
     PaletteKey(palette::Key),
