@@ -292,7 +292,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 lean: None,
             });
         }
-        DevicesAction::Remove if off && !work::refuse(app, &id) => {
+        DevicesAction::Remove if entry.is_off() && !work::refuse(app, &id) => {
             if shows_install_page(app, &entry) {
                 app.dialog = Some(remove_dialog(&entry.machine));
             } else {
@@ -307,6 +307,11 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 && let Some(e) = app.entry(&mid).cloned()
                 && !work::refuse(app, &mid)
             {
+                // It can have started since it was asked, and a disk in use never goes to the Trash.
+                if !app.is_off(&mid) {
+                    app.set_toast("Shut down the machine before moving it to the Trash.", true);
+                    return;
+                }
                 let cleanup = super::apps::shortcuts::cleanup(app, &mid);
                 if app.shell.move_to_trash(&e.machine.folder) {
                     app.set_toast(format!("Moved '{}' to Trash", e.machine.name), false);

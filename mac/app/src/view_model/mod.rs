@@ -64,6 +64,7 @@ fn palette(app: &App, machines: &[MachineVm]) -> PaletteVm {
         active_machine: app.current().and_then(|now| machines.iter().find(|m| m.id == now.machine.id)),
         tabs: &tabs(app),
         machine_bar: app.prefs.machine_bar,
+        over_sheet: app.areas.dialogs.open.is_some() || app.areas.new_machine.open,
     })
 }
 

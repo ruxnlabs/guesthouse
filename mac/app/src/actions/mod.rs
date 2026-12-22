@@ -16,10 +16,12 @@ pub mod work;
 use guesthouse_core::install::state::Phase as InstallPhase;
 use guesthouse_core::protocol::Op;
 use guesthouse_ui::areas::devices::DevicesAction;
+use guesthouse_ui::areas::storage::StorageAsk;
 use guesthouse_ui::{DialogKind, TabId, TextFieldId, UiAction};
 
 use crate::app::App;
 use crate::app::palette::{ALL_MACHINES, MACHINE_BAR};
+use crate::view_model::dialogs::OpenSheet;
 use crate::view_model::library::shows_install_page;
 
 /// The licenses of what comes with Guesthouse.
@@ -126,16 +128,15 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::OpenNewMachine => {
             app.more_menu_open = false;
-            new_machine::open(app);
+            if app.dialog.is_none() {
+                new_machine::open(app);
+            }
         }
         UiAction::OpenSettings => {
             app.more_menu_open = false;
             dialogs::open_settings(app);
         }
-        UiAction::OpenReport => {
-            app.more_menu_open = false;
-            dialogs::open_report(app);
-        }
+        UiAction::OpenReport => dialogs::open_report(app),
         UiAction::CancelInstall(id) => {
             app.agent.send(Op::InstallCancel { machine: id });
         }
@@ -165,6 +166,8 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
+        // A question lies over the palette too, so it is answered first.
+        UiAction::OpenPalette if app.dialog.is_some() => app.more_menu_open = false,
         UiAction::OpenPalette => {
             app.more_menu_open = false;
             app.palette_open = true;
@@ -180,7 +183,8 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::PaletteRunSelected => {
             // With the palette closed there is no entry, so Enter pressed twice runs one once.
             let palette = app.build_model().palette;
-            if let Some(marked) = palette.entries.into_iter().nth(palette.selected) {
+            let marked = palette.entries.into_iter().nth(palette.selected);
+            if let Some(marked) = marked.filter(|entry| entry.enabled) {
                 app.palette_open = false;
                 run_palette_command(app, &marked.key);
             }
@@ -283,6 +287,31 @@ fn sheet_open(app: &App) -> bool {
     app.palette_open || app.dialog.is_some() || app.areas.dialogs.open.is_some() || app.areas.new_machine.open
 }
 
+/// Takes back what was asked about machine `id` while it was off: its delete, and what Storage asks.
+/// A snapshot stays asked, as one that runs can have it taken.
+pub(crate) fn drop_questions(app: &mut App, id: &str) {
+    let id = app.entry(id).map_or_else(|| id.to_owned(), |entry| entry.machine.id.clone());
+    if app.dialog.as_ref().is_some_and(|asked| asked.kind == DialogKind::DeleteMachine(id.clone())) {
+        app.dialog = None;
+    }
+    app.areas.devices.confirm_remove.take_if(|asked| *asked == id);
+    app.areas
+        .storage
+        .asking
+        .take_if(|(asked, ask)| *asked == id && !matches!(ask, StorageAsk::TakeSnapshot { .. }));
+}
+
+/// `drop_questions` of each machine asked about that is not off any more, or is gone.
+pub(crate) fn drop_stale_questions(app: &mut App) {
+    let remove = app.areas.devices.confirm_remove.clone();
+    let storage = app.areas.storage.asking.as_ref().map(|(id, _)| id.clone());
+    for id in remove.into_iter().chain(storage) {
+        if !app.machines.iter().any(|entry| entry.machine.id == id && entry.is_off()) {
+            drop_questions(app, &id);
+        }
+    }
+}
+
 /// The answer to the question over the page: a machine's delete, or what a start asks first.
 fn answered(app: &mut App, yes: bool) {
     let kind = app.dialog.take().map(|dialog| dialog.kind);
@@ -370,19 +399,16 @@ fn run_palette_command(app: &mut App, id: &str) {
             let launcher = contents.join("Resources/Kosmodrom/Kosmodrom Monitor.command");
             app.shell.show_in_finder(&launcher.to_string_lossy());
         }
-    } else if app.areas.new_machine.open {
-        // It stays over what the others open, and opened again it would lose what was filled in.
     } else if id == "cmd:new" {
         new_machine::open(app);
     } else if id == "cmd:settings" {
         dialogs::open_settings(app);
     } else if id == "cmd:log" {
-        app.areas.dialogs.log_read += 1;
-        app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::Log);
+        dialogs::open_sheet(app, OpenSheet::Log);
     } else if id == "cmd:about" {
-        app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::About);
+        dialogs::open_sheet(app, OpenSheet::About);
     } else if id == "cmd:shortcuts" {
-        app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::Shortcuts);
+        dialogs::open_sheet(app, OpenSheet::Shortcuts);
     } else if id == "cmd:report" {
         dialogs::open_report(app);
     }

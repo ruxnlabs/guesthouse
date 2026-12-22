@@ -251,7 +251,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Delete to Trash…".into(),
                 action: DevicesAction::Remove,
-                enabled: off && working.is_none(),
+                enabled: entry.is_off() && working.is_none(),
                 destructive: true,
             }],
         }),

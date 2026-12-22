@@ -73,6 +73,11 @@ impl MachineEntry {
         self.state == "installing" || self.install.as_ref().is_some_and(|i| i.state == InstallPhase::Running)
     }
 
+    /// Off, with no install writing to it either: the agent calls it off while files come down.
+    pub fn is_off(&self) -> bool {
+        !self.is_busy() && !self.is_installing()
+    }
+
     pub fn linux_iso(&self) -> Option<&Path> {
         if self.install.is_some() {
             return None;
@@ -345,6 +350,7 @@ impl App {
             next.push(MachineEntry { machine: Arc::new(m), state, reason, share, install, starting_since });
         }
         self.machines = next;
+        actions::drop_stale_questions(self);
         self.selected = prev_selected
             .filter(|id| self.machines.iter().any(|m| &m.machine.id == id))
             .or_else(|| self.machines.first().map(|m| m.machine.id.clone()));

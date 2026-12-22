@@ -238,7 +238,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         graphics_detail: app.gpu_info.as_ref().map(|gpu| gpu.name.clone()).unwrap_or_default(),
         network_detail: format!("{} port forward(s)", m.network.forwards.len()),
         preview_image: thumb,
-        can_delete: !busy,
+        can_delete: entry.is_off(),
         activity_lines: activity,
         activity_buttons,
         overview_banners: banners,

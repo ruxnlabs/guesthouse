@@ -19,6 +19,8 @@ pub struct PaletteInput<'a> {
     pub tabs: &'a [TabId],
     /// Whether the machine bar is on: its entry offers the other.
     pub machine_bar: bool,
+    /// Whether a sheet is open under the palette: what would open another then rests.
+    pub over_sheet: bool,
 }
 
 /// Builds filtered command palette entries for `AppModel::palette`.
@@ -92,7 +94,9 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
         if id == MACHINE_BAR && input.machines.is_empty() {
             continue;
         }
-        entries.push(entry(id, "Commands", title, sub, sc));
+        let opens = ["cmd:settings", "cmd:report", "cmd:shortcuts", "cmd:log", "cmd:about"].contains(&id);
+        let enabled = !(opens && input.over_sheet);
+        entries.push(PaletteEntryVm { enabled, ..entry(id, "Commands", title, sub, sc) });
     }
 
     let q = input.query.trim().to_lowercase();

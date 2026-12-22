@@ -1,23 +1,39 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! What lies over a page or is asked on it: a question comes where it can be seen, one thing closes
-//! at a time, nothing opens under a sheet, and Send Report starts anew once one was saved.
+//! What lies over a page or is asked on it: a question comes where it can be seen and goes when the
+//! machine starts, one thing closes at a time, nothing opens under a sheet, and Send Report starts
+//! anew once one was saved.
 
 use guesthouse_core::install::plan::{Guest, Plan, Step};
 use guesthouse_core::install::state::{InstallInfo, Source};
+use guesthouse_core::protocol::MachineState;
+use guesthouse_core::{agent::PID_FILE, process, store};
 use guesthouse_ui::areas::devices::DevicesAction;
 use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsSheet, Key};
-use guesthouse_ui::areas::storage::StorageAction;
+use guesthouse_ui::areas::storage::{StorageAction, StorageAsk};
 use guesthouse_ui::{DialogKind, TabId, UiAction};
 
 use super::window::{send, two_machines};
+use crate::agent::{AgentEvent, AgentPacket};
 use crate::app::App;
+use crate::app::message::AppMsg;
 use crate::view_model::dialogs::OpenSheet;
 
 /// An installation of the first machine that has failed, so that its page stands in for the tabs.
 fn failed_install(app: &mut App) {
     let mut info = InstallInfo::new("win", &Plan::for_guest(Guest::Windows), Source::Download);
     info.fail(Step::Fetch, None, "The download stopped.");
-    app.machines[0].install = Some(info);
+    app.machines[0].install = Some(info.clone());
+    app.install_states.insert("win".into(), info);
+}
+
+/// The agent says the first machine is in `state`.
+fn agent_says(app: &mut App, state: &str) {
+    let line = MachineState { machine: "win".into(), state: state.into(), ..Default::default() };
+    app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::State(line)))));
+}
+
+fn said(app: &App) -> String {
+    app.build_model().toast.map(|toast| toast.message).unwrap_or_default()
 }
 
 fn asked(app: &App) -> Option<&str> {
@@ -69,6 +85,82 @@ fn a_machine_whose_install_failed_is_deleted_from_its_page() {
 }
 
 #[test]
+fn a_question_about_a_machine_that_is_off_goes_as_it_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    for over_an_install in [false, true] {
+        if over_an_install {
+            failed_install(&mut app);
+        }
+        agent_says(&mut app, "off");
+        send(&mut app, UiAction::AskDeleteMachine("win".into()));
+        assert_eq!((app.dialog.is_some(), asked(&app)), (over_an_install, Some("win")));
+        agent_says(&mut app, "off");
+        assert_eq!(asked(&app), Some("win"), "still off, still asked");
+        agent_says(&mut app, "starting");
+        assert!(app.dialog.is_none() && asked(&app).is_none());
+        // A press on its way as the question went answers nothing.
+        send(&mut app, UiAction::ConfirmDialog);
+        send(&mut app, UiAction::Devices(DevicesAction::Answer(true)));
+        assert_eq!((said(&app), app.machines.len()), (String::new(), 2));
+    }
+
+    let mut app = two_machines(tmp.path());
+    let storage = |app: &App| app.areas.storage.asking.as_ref().map(|(_, ask)| ask.clone());
+    send(&mut app, UiAction::Storage(StorageAction::Duplicate));
+    agent_says(&mut app, "running");
+    assert_eq!(storage(&app), None);
+    // A snapshot can be taken of one that runs.
+    send(&mut app, UiAction::Storage(StorageAction::TakeSnapshot));
+    agent_says(&mut app, "running");
+    assert!(matches!(storage(&app), Some(StorageAsk::TakeSnapshot { .. })));
+}
+
+/// The agent can be away, or not have told of a start yet: the machine's process is asked for too.
+#[test]
+fn a_machine_whose_process_runs_keeps_its_folder_and_its_disk_s_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    let run = store::run_folder(&app.machines_dir(), "win");
+    std::fs::create_dir_all(&run).unwrap();
+    let this = process::identify(std::process::id() as i32).unwrap();
+    process::write_file(&run.join(PID_FILE), &this).unwrap();
+
+    send(&mut app, UiAction::AskDeleteMachine("win".into()));
+    send(&mut app, UiAction::Devices(DevicesAction::Answer(true)));
+    assert_eq!(said(&app), "Shut down the machine before moving it to the Trash.");
+    failed_install(&mut app);
+    app.toast = None;
+    send(&mut app, UiAction::AskDeleteMachine("win".into()));
+    send(&mut app, UiAction::ConfirmDialog);
+    assert_eq!(said(&app), "Shut down the machine before moving it to the Trash.");
+    send(&mut app, UiAction::Storage(StorageAction::AskGrowDisk));
+    send(&mut app, UiAction::Storage(StorageAction::Confirm));
+    assert_eq!(said(&app), "Shut down the machine first to grow the disk.");
+    assert!(crate::actions::work::of(&app, "win").is_none(), "nothing grows it");
+
+    std::fs::remove_file(run.join(PID_FILE)).unwrap();
+    send(&mut app, UiAction::AskDeleteMachine("win".into()));
+    send(&mut app, UiAction::ConfirmDialog);
+    assert_eq!(said(&app), "Moved 'Windows 11' to Trash");
+}
+
+/// The agent calls a machine off while the files of its installation come down.
+#[test]
+fn a_machine_that_is_being_installed_is_not_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    let info = InstallInfo::new("win", &Plan::for_guest(Guest::Windows), Source::Download);
+    app.install_states.insert("win".into(), info);
+    agent_says(&mut app, "off");
+    assert!(!app.build_model().machines[0].can_delete);
+    send(&mut app, UiAction::AskDeleteMachine("win".into()));
+    assert!(app.dialog.is_none() && asked(&app).is_none());
+    failed_install(&mut app);
+    assert!(app.build_model().machines[0].can_delete);
+}
+
+#[test]
 fn one_thing_closes_at_a_time_from_the_top() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = two_machines(tmp.path());
@@ -106,24 +198,80 @@ fn nothing_opens_unseen_under_a_sheet() {
     let mut app = two_machines(tmp.path());
     let key = |key| UiAction::Dialogs(DialogsAction::Key(key));
     let run = |key: &str| UiAction::PaletteRunKey(key.into());
-    send(&mut app, UiAction::OpenNewMachine);
-    app.areas.new_machine.name = "Half done".into();
-    for ask in [
+    let from_menu = [
+        UiAction::Dialogs(DialogsAction::OpenAbout),
+        UiAction::Dialogs(DialogsAction::OpenShortcuts),
+        UiAction::Dialogs(DialogsAction::OpenLog),
+        UiAction::OpenReport,
+        UiAction::OpenSettings,
+    ];
+    let asks = [
         key(Key::MachineSettings),
         key(Key::Shortcuts),
-        UiAction::OpenSettings,
+        UiAction::OpenNewMachine,
         run("cmd:new"),
         run("cmd:settings"),
         run("cmd:about"),
-    ] {
-        send(&mut app, ask);
-        assert!(!app.settings_open && app.areas.dialogs.open.is_none());
-        assert_eq!(app.areas.new_machine.name, "Half done");
+        run("cmd:log"),
+        run("cmd:report"),
+    ];
+    send(&mut app, UiAction::OpenNewMachine);
+    app.areas.new_machine.name = "Half done".into();
+    for ask in from_menu.iter().chain(&asks) {
+        send(&mut app, UiAction::ToggleMoreMenu);
+        send(&mut app, ask.clone());
+        assert!(!app.settings_open && app.areas.dialogs.open.is_none(), "{ask:?}");
+        assert_eq!(app.areas.new_machine.name, "Half done", "{ask:?}");
     }
     send(&mut app, UiAction::CloseModal);
+
+    // The report keeps its place too, and the log gives its own to the report its button asks for.
+    send(&mut app, UiAction::Dialogs(DialogsAction::OpenLog));
+    for ask in from_menu.iter().filter(|ask| **ask != UiAction::OpenReport) {
+        send(&mut app, ask.clone());
+        assert_eq!((app.areas.dialogs.open, app.settings_open), (Some(OpenSheet::Log), false), "{ask:?}");
+    }
+    send(&mut app, UiAction::OpenReport);
+    for ask in &from_menu {
+        send(&mut app, ask.clone());
+        assert_eq!((app.areas.dialogs.open, app.settings_open), (Some(OpenSheet::Report), false), "{ask:?}");
+    }
+    // What would do nothing is grey in the palette.
+    let grey = |app: &mut App| {
+        send(app, UiAction::OpenPalette);
+        let entries = app.build_model().palette.entries;
+        send(app, UiAction::CloseModal);
+        entries.into_iter().filter(|entry| !entry.enabled).map(|entry| entry.key).collect::<Vec<_>>()
+    };
+    let rest = ["cmd:settings", "cmd:report", "cmd:shortcuts", "cmd:log", "cmd:about"];
+    assert_eq!(grey(&mut app), rest);
+    send(&mut app, UiAction::CloseModal);
+    assert!(grey(&mut app).is_empty());
+
     send(&mut app, UiAction::OpenPalette);
     send(&mut app, UiAction::OpenSettings);
     assert!(app.settings_open && !app.palette_open, "the palette makes way");
+}
+
+#[test]
+fn nothing_opens_under_a_question() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    failed_install(&mut app);
+    send(&mut app, UiAction::AskDeleteMachine("win".into()));
+    for ask in [
+        UiAction::OpenPalette,
+        UiAction::OpenNewMachine,
+        UiAction::OpenReport,
+        UiAction::Dialogs(DialogsAction::OpenAbout),
+        UiAction::Dialogs(DialogsAction::Key(Key::NewMachine)),
+    ] {
+        send(&mut app, ask.clone());
+        // Enter would run the first command of a palette that is not seen.
+        send(&mut app, UiAction::PaletteRunSelected);
+        assert!(app.dialog.is_some() && !app.palette_open, "{ask:?}");
+        assert!(!app.areas.new_machine.open && app.areas.dialogs.open.is_none(), "{ask:?}");
+    }
 }
 
 #[test]
