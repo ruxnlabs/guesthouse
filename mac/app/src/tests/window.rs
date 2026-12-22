@@ -380,3 +380,20 @@ fn import_licenses_and_release_notes_are_answered() {
     let opened = shell.urls.lock().unwrap();
     assert_eq!(*opened, ["https://github.com/ruxnlabs/guesthouse/blob/main/THIRD-PARTY.md", page]);
 }
+
+#[test]
+fn the_palette_s_mark_stops_at_both_ends_and_comes_straight_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    send(&mut app, UiAction::OpenPalette);
+    let marked = |app: &App| app.build_model().palette.selected;
+    send(&mut app, UiAction::PaletteMove(-1));
+    assert_eq!(marked(&app), 0);
+    let last = app.build_model().palette.entries.len() - 1;
+    for _ in 0..last + 5 {
+        send(&mut app, UiAction::PaletteMove(1));
+    }
+    assert_eq!(marked(&app), last);
+    send(&mut app, UiAction::PaletteMove(-1));
+    assert_eq!(marked(&app), last - 1);
+}

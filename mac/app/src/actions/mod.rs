@@ -164,8 +164,10 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette_selected = 0;
         }
         UiAction::PaletteMove(delta) => {
-            let cur = app.palette_selected as i32;
-            app.palette_selected = (cur + delta).max(0) as usize;
+            // From the entry the list marks, which stops at its last one.
+            let palette = app.build_model().palette;
+            let last = palette.entries.len().saturating_sub(1);
+            app.palette_selected = palette.selected.saturating_add_signed(delta as isize).min(last);
         }
         UiAction::PaletteRunSelected => {
             if let Some(id) = marked_command(app) {
