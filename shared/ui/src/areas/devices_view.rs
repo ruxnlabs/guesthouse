@@ -9,9 +9,10 @@ use super::rows::{
 };
 use super::{Cards, PageCx, SharedEmit};
 use crate::components::{
-    BtnKind, DivWhenExt, Section, clickable_btn, row_words, section_block, stepper, toggle_switch,
+    BtnKind, DivWhenExt, Section, clickable_btn, icon_btn, row_words, section_block, stepper, toggle_switch,
 };
 use crate::icon_tiles;
+use crate::icons::Icon;
 use crate::model::{MachineGlyph, MachineIcon, MachineTint, TabId, UiAction};
 use crate::text_input::TextFieldId;
 use crate::theme::Palette;
@@ -82,6 +83,7 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ca
     let plain = [
         (CardId::Processor, &area.processor),
         (CardId::VideoMemory, &area.video_memory),
+        (CardId::Printers, &area.printers),
         (CardId::Sound, &area.sound),
         (CardId::Guest, &area.guest),
         (CardId::Security, &area.security),
@@ -189,9 +191,38 @@ fn usb_card(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Section 
     out
 }
 
+/// The switch that keeps the yes to a plugin, also when it changes.
+const TRUST: &str = "Always trust this extension";
+
 fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
     match each {
         DevicesRow::Switch(vm) => switch_row(cx, vm, explain, |key| act(DevicesAction::Toggle(key))),
+        DevicesRow::PluginHeader { note, id, expanded } => {
+            let (icon, label) = if *expanded {
+                (Icon::ChevronDown, "Hide settings")
+            } else {
+                (Icon::ChevronRight, "Show settings")
+            };
+            let toggle = icon_btn(
+                format!("plugin-settings-{id}"),
+                icon,
+                label,
+                28.0,
+                *expanded,
+                cx.p,
+                cx.on(act(DevicesAction::TogglePluginSettings(id.clone()))),
+            );
+            // The line over the row reaches over the arrow too.
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(cx.p.rule)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(toggle)
+                .child(div().flex_1().min_w_0().child(note_row(cx, note, explain, act).border_t_0()))
+        }
         DevicesRow::Note(vm) => {
             let row = note_row(cx, vm, explain, act);
             if vm.buttons.iter().any(|b| matches!(b.action, DevicesAction::PluginOn(_)) && !b.enabled) {
@@ -202,8 +233,15 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
         }
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
         DevicesRow::Choice(vm) => choice_row(cx, vm, explain, |key, n| act(DevicesAction::Choose(key, n))),
+        DevicesRow::PluginTrust { id, trusted, editable } => {
+            let action = DevicesAction::SetPluginTrust { id: id.clone(), trust: !trusted };
+            let id = format!("plugin-trust-{id}");
+            let switch = toggle_switch(id.clone(), *trusted, *editable, cx.p, cx.on(act(action)));
+            let text = RowText { id: &id, title: TRUST, subtitle: "", info: "" };
+            row(cx, text, explain, Some(switch.into_any_element()), None)
+        }
         DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => {
-            let extra = if let DevicesRow::PluginReview { license, permissions, .. } = each {
+            let extra = if let DevicesRow::PluginReview { license, permissions, trust, .. } = each {
                 let license = match license {
                     Some(action) => clickable_btn(
                         "plugin-review-license",
@@ -232,7 +270,18 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
                         cx.on(act(DevicesAction::PluginPermission(index))),
                     ));
                 }
-                Some((license, (!permissions.is_empty()).then_some(links)))
+                let switch = toggle_switch(
+                    "plugin-review-trust",
+                    *trust,
+                    true,
+                    cx.p,
+                    cx.on(act(DevicesAction::ToggleReviewTrust)),
+                );
+                let trust =
+                    div().flex().items_center().gap(px(10.0)).child(switch).child(row_words(TRUST, "", cx.p));
+                let controls = div().flex().flex_col().gap(px(8.0)).child(trust);
+                let controls = if permissions.is_empty() { controls } else { controls.child(links) };
+                Some((license, Some(controls)))
             } else {
                 None
             };

@@ -13,6 +13,7 @@ mod network;
 mod new_machine;
 mod overview;
 mod palette;
+mod printers;
 mod quiet;
 mod settings;
 mod shell;

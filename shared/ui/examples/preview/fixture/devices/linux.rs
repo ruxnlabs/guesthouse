@@ -18,6 +18,12 @@ const ONLY_ON_LINUX: (DevicesSwitch, DevicesSwitch) =
 const ONLY_ON_LINUX: (DevicesSwitch, DevicesSwitch) =
     (DevicesSwitch::PluginSetting(900), DevicesSwitch::PluginSetting(901));
 
+/// What the Printers card's buttons send, which only a Linux build has too.
+#[cfg(target_os = "linux")]
+const PRINTERS: DevicesAction = DevicesAction::Printers;
+#[cfg(not(target_os = "linux"))]
+const PRINTERS: DevicesAction = DevicesAction::ResetIcon;
+
 pub fn area(m: &MachineVm, running: bool) -> DevicesArea {
     let off = !running;
     let kind = if m.is_windows { "Windows" } else { "Ubuntu" };
@@ -69,6 +75,7 @@ pub fn area(m: &MachineVm, running: bool) -> DevicesArea {
             })
             .flatten(),
         sound: m.is_windows.then(|| card("Sound", locked, sound)).flatten(),
+        printers: (m.is_windows && running).then(|| card("Printers", "", linux_printers())).flatten(),
         usb: card(
             "USB Devices",
             if running {
@@ -107,6 +114,33 @@ pub fn area(m: &MachineVm, running: bool) -> DevicesArea {
         apps: m.is_windows.then(|| app_windows(&m.name, running)),
         ..DevicesArea::default()
     }
+}
+
+fn linux_printers() -> Vec<DevicesRow> {
+    vec![
+        DevicesRow::Note(note(
+            "local-printers",
+            "Shared printers",
+            (
+                "Add or remove a Windows copy. Linux keeps the printer.",
+                "Add a CUPS queue already shared over IPPS. Remove only Windows copies added here, even if the \
+                 printer is offline.",
+            ),
+            vec![button("Close", PRINTERS, true)],
+        )),
+        DevicesRow::Note(note(
+            "windows-printer-0",
+            "Office",
+            ("ipps://desk.local/printers/Office", ""),
+            vec![button("Remove from Windows", PRINTERS, true)],
+        )),
+        DevicesRow::Note(note(
+            "local-printer-0",
+            "Labels",
+            ("ipps://desk.local/printers/Labels", ""),
+            vec![button("Add to Windows", PRINTERS, true)],
+        )),
+    ]
 }
 
 fn linux_processor(off: bool) -> Vec<DevicesRow> {
@@ -161,6 +195,17 @@ fn linux_processor(off: bool) -> Vec<DevicesRow> {
                  available threads.",
             ),
             &["Standard", "Automatic"],
+            true,
+        ),
+        choice(
+            DevicesChoice::HostScheduling,
+            "Host Scheduling",
+            (
+                "Keep the current Linux scheduling policy",
+                "Background requests SCHED_BATCH for this VM's standard vCPU threads. Automatic uses Linux CPU \
+                 pressure. Default releases the request. CPU placement stays the same.",
+            ),
+            &["Default", "Background", "Automatic"],
             true,
         ),
     ]

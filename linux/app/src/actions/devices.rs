@@ -9,6 +9,7 @@
 pub mod apps;
 pub mod facts;
 pub mod plugins;
+pub mod printers;
 pub mod usb;
 
 use crate::app::{App, Message};
@@ -44,6 +45,7 @@ pub struct DevicesState {
     pub removing: Option<String>,
     /// The ··· menu's Delete for this machine, asked in the Machine card once its facts are read.
     remove_asked: Option<String>,
+    pub printers: printers::Printers,
     pub usb: usb::UsbState,
     pub apps: apps::AppsState,
     pub plugins: plugins::PluginsState,
@@ -68,13 +70,17 @@ pub enum Asked {
         name: String,
         sentences: Vec<String>,
         permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
+        trust: bool,
         sha256: String,
     },
+    /// Confirm removing just this Windows copy from this list.
+    RemovePrinter(u64, String),
     PluginConsent {
         id: String,
         name: String,
         sentences: Vec<String>,
         permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
+        trust: bool,
         sha256: String,
     },
     /// Take one of the user's plugins off every machine and delete it.
@@ -86,6 +92,7 @@ pub enum DevicesMsg {
     Facts(Box<DevicesFacts>),
     /// A machine was deleted or removed, or why it wasn't.
     Removed(String, Result<(), String>),
+    Printers(u64, Result<printers::Reply, String>),
     Usb(Box<usb::UsbFacts>),
     /// A USB device was attached or detached, or why it wasn't.
     UsbChanged(Result<(), String>),
@@ -117,6 +124,7 @@ const NEED_FACTS: [CardId; 4] = [CardId::Processor, CardId::VideoMemory, CardId:
 /// Each second: the facts of the machine shown are read when a tab that needs them shows and they
 /// are old, or the machine or tab is another.
 pub fn tick(app: &mut App) {
+    printers::tick(app);
     usb::tick(app);
     apps::tick(app);
     plugins::tick(app);
@@ -223,11 +231,34 @@ pub fn act(app: &mut App, action: DevicesAction) {
             machine.icon_color = None;
         }),
         DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
+        DevicesAction::Choose(DevicesChoice::HostScheduling, n) if off || running => {
+            use guesthouse_app_core::cpu_scheduling::Scheduling;
+            if let Some(&mode) = Scheduling::ALL.get(n)
+                && mode != machine.cpu_scheduling
+            {
+                save(app, &id, "host scheduling", move |machine| machine.cpu_scheduling = mode);
+            }
+        }
         DevicesAction::Choose(DevicesChoice::OnClose, n) => choose_on_close(app, &machine, n),
         DevicesAction::Choose(DevicesChoice::Profile, n) => choose_profile(app, &machine, n),
         DevicesAction::Explain(row) => {
             let state = &mut app.areas.devices;
             state.explained = if state.explained.as_deref() == Some(&row) { None } else { Some(row) };
+        }
+        DevicesAction::ToggleReviewTrust => {
+            let state = &mut app.areas.devices;
+            if !state.plugins.changing
+                && let Some((vm, Asked::PluginConsent { trust, .. } | Asked::InstallZip { trust, .. })) =
+                    &mut state.question
+                && vm == &machine.id
+            {
+                *trust = !*trust;
+            }
+        }
+        DevicesAction::SetPluginTrust { id, trust }
+            if !app.areas.devices.plugins.changing && app.areas.devices.question.is_none() =>
+        {
+            plugins::set_trust(app, &machine, &id, trust)
         }
         DevicesAction::Answer(yes) => answered(app, yes),
         // The steps run in the guest, so only in a machine that runs.
@@ -268,7 +299,28 @@ pub fn act(app: &mut App, action: DevicesAction) {
         | DevicesAction::RemovePlugin(_)
             if app.areas.devices.plugins.changing => {}
         DevicesAction::AddPluginZip => plugins::choose_zip(app, &machine),
+        DevicesAction::RemovePrinter { generation, receipt } if running => {
+            if app.areas.devices.printers.panel.as_ref().is_some_and(|p| {
+                !p.busy
+                    && p.generation == generation
+                    && p.machine == id
+                    && Some(p.process) == status.qemu
+                    && p.installed.iter().any(|i| i.receipt == receipt)
+            }) {
+                app.areas.devices.question = Some((id, Asked::RemovePrinter(generation, receipt)));
+                app.page_to_end += 1;
+            }
+        }
+        DevicesAction::Printers if running => printers::open(app),
+        DevicesAction::AddPrinter { generation, uri } if running => printers::add(app, generation, uri),
         DevicesAction::AddPlugin => plugins::choose_folder(app),
+        DevicesAction::TogglePluginSettings(plugin) => {
+            let expanded = &mut app.areas.devices.plugins.expanded;
+            let key = (machine.id.clone(), plugin);
+            if !expanded.remove(&key) {
+                expanded.insert(key);
+            }
+        }
         DevicesAction::PluginOn(plugin) => plugins::turn_on(app, &machine, &plugin),
         DevicesAction::PluginOff(plugin) => plugins::switch(app, &machine, &plugin, false, None),
         DevicesAction::PluginLicense(plugin) => plugins::show_license(app, &machine, Some(&plugin)),
@@ -397,6 +449,7 @@ fn answered(app: &mut App, yes: bool) {
     }
     let Some(machine) = app.entry(&id).map(|entry| entry.machine.clone()) else { return };
     match asked {
+        Asked::RemovePrinter(generation, receipt) => printers::remove(app, generation, &receipt),
         Asked::Remove { owned } => {
             app.areas.devices.removing = Some(id.clone());
             let what = if owned { "delete" } else { "remove" };
@@ -408,8 +461,10 @@ fn answered(app: &mut App, yes: bool) {
         Asked::RootStep { .. } => {}
         Asked::WindowsDriver(hint) => usb::driver::confirm(app, &machine, *hint),
         Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
-        Asked::InstallZip { sha256, .. } => plugins::install_zip(app, &machine, &sha256),
-        Asked::PluginConsent { id, sha256, .. } => plugins::switch(app, &machine, &id, true, Some(sha256)),
+        Asked::InstallZip { sha256, trust, .. } => plugins::install_zip(app, &machine, &sha256, trust),
+        Asked::PluginConsent { id, sha256, trust, .. } => {
+            plugins::switch_inner(app, &machine, &id, true, Some(sha256), trust)
+        }
         Asked::RemovePlugin { id, .. } => plugins::remove(app, id),
     }
 }
@@ -453,6 +508,7 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
                 Err(problem) => app.problem(problem),
             }
         }
+        DevicesMsg::Printers(generation, result) => printers::received(app, generation, result),
         DevicesMsg::Usb(facts) => usb::took(app, *facts),
         DevicesMsg::Apps(read) => apps::took(app, *read),
         DevicesMsg::AppsSwitched(done) => apps::switched(app, done),

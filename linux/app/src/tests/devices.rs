@@ -40,9 +40,39 @@ fn switch(card: &CardVm<DevicesRow>, key: DevicesSwitch) -> Option<(bool, bool)>
 
 fn note(card: &CardVm<DevicesRow>, id: &str) -> Option<NoteVm<DevicesAction>> {
     card.rows.iter().find_map(|row| match row {
-        DevicesRow::Note(vm) if vm.id == id => Some(vm.clone()),
+        DevicesRow::Note(vm) | DevicesRow::PluginHeader { note: vm, .. } if vm.id == id => Some(vm.clone()),
         _ => None,
     })
+}
+
+#[test]
+fn scheduling_is_per_machine_and_can_be_released_while_running() {
+    use guesthouse_app_core::cpu_scheduling::Scheduling;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut facts = DevicesFacts::unknown("w11");
+    facts.cpu_scheduling.pressure = true;
+    app.areas.devices.facts = Some(facts);
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    let card = area(&app, 0).processor.unwrap();
+    let row = card
+        .rows
+        .iter()
+        .find_map(|r| match r {
+            DevicesRow::Choice(c) if c.key == DevicesChoice::HostScheduling => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(row.labels, ["Default", "Background", "Automatic"]);
+    assert!(row.can_edit);
+    let before = load(&app.context, "w11").unwrap();
+    for (index, mode) in [(1, Scheduling::Background), (2, Scheduling::Automatic), (0, Scheduling::Default)] {
+        act(&mut app, devices(DevicesAction::Choose(DevicesChoice::HostScheduling, index)));
+        run_jobs(&mut app);
+        let mut expected = before.clone();
+        expected.cpu_scheduling = mode;
+        assert_eq!(load(&app.context, "w11").unwrap(), expected);
+    }
 }
 
 #[test]
@@ -473,7 +503,15 @@ fn a_plugin_that_is_on_has_a_row_for_each_setting_which_sets_it() {
     act(&mut app, devices(DevicesAction::Answer(true)));
     run_jobs(&mut app);
     run_jobs(&mut app);
+    let collapsed = plugins_card(&app);
+    assert!(note(&collapsed, "plugin-watcher").is_some());
+    assert_eq!(switch(&collapsed, DevicesSwitch::PluginSetting(0)), None);
+    let toggle = || devices(DevicesAction::TogglePluginSettings("watcher".to_owned()));
+    act(&mut app, toggle());
     let card = plugins_card(&app);
+    act(&mut app, toggle());
+    assert_eq!(plugins_card(&app), collapsed);
+    act(&mut app, toggle());
     assert_eq!(switch(&card, DevicesSwitch::PluginSetting(0)), Some((true, true)));
     let chips = card.rows.iter().find_map(|row| match row {
         DevicesRow::Choice(vm) if vm.key == DevicesChoice::PluginSetting(1) => Some(vm.clone()),
@@ -629,7 +667,7 @@ fn a_zip_for_another_guest_cannot_replace_the_installed_copy() {
     review_zip(&mut app, "ubuntu".into(), Ok(package));
     assert!(app.areas.devices.question.take().is_some());
     // Even an approval delivered against a different guest must leave the shelf alone.
-    install_zip(&mut app, &machine, &digest);
+    install_zip(&mut app, &machine, &digest, false);
     run_jobs(&mut app);
     assert_eq!(std::fs::read_to_string(old.folder.join("plugin.toml")).unwrap(), WATCHER);
     assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
@@ -961,9 +999,11 @@ fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
     assert!(!note(&card, "usb-usb-1-1").unwrap().buttons[1].enabled);
 }
 
+mod approval;
 mod automatic_ram;
 mod driver_setup;
 mod microphone;
+mod plugin_disclosure;
 mod streams;
 mod usb_editor;
 mod usb_sharing;

@@ -63,6 +63,68 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.processor = Some(processor(machine, status, facts));
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
+    if crate::actions::devices::printers::offered(entry) {
+        let panel = state.printers.panel.as_ref().filter(|p| p.machine == machine.id);
+        let mut row = note(
+            "local-printers",
+            "Shared printers",
+            panel.map_or("Add or remove a Windows copy. Linux keeps the printer.", |p| p.message.as_str()),
+            "Add a CUPS queue already shared over IPPS. Remove only Windows copies added here, even if the printer is offline.",
+        );
+        row.buttons.push(button(
+            if panel.is_some() { "Close" } else { "Manage" },
+            DevicesAction::Printers,
+            !status.busy && !panel.is_some_and(|p| p.busy),
+        ));
+        let mut rows = vec![DevicesRow::Note(row)];
+        if let Some(panel) = panel {
+            for (i, item) in panel.installed.iter().enumerate() {
+                let name = item.uri.rsplit('/').next().unwrap_or(&item.uri);
+                let mut row = note(&format!("windows-printer-{i}"), name, &item.uri, "");
+                row.buttons.push(button(
+                    "Remove from Windows",
+                    DevicesAction::RemovePrinter {
+                        generation: panel.generation,
+                        receipt: item.receipt.clone(),
+                    },
+                    !status.busy && !panel.busy,
+                ));
+                rows.push(DevicesRow::Note(row));
+            }
+            for (i, uri) in panel.queues.iter().enumerate() {
+                if panel.installed.iter().any(|p| p.uri == *uri) {
+                    continue;
+                }
+                let mut row =
+                    note(&format!("local-printer-{i}"), uri.rsplit('/').next().unwrap_or(uri), uri, "");
+                row.buttons.push(button(
+                    "Add to Windows",
+                    DevicesAction::AddPrinter { generation: panel.generation, uri: uri.clone() },
+                    !status.busy && !panel.busy,
+                ));
+                rows.push(DevicesRow::Note(row));
+            }
+            if let Some(Asked::RemovePrinter(generation, receipt)) = asked
+                && panel.generation == *generation
+                && !panel.busy
+                && !status.busy
+                && let Some(item) = panel.installed.iter().find(|p| p.receipt == *receipt)
+            {
+                let name = item.uri.rsplit('/').next().unwrap_or(&item.uri);
+                rows.push(DevicesRow::Question(QuestionVm {
+                    id: "remove-printer".into(),
+                    title: format!("Remove {name} from Windows?"),
+                    body: format!(
+                        "This removes the queue for {} from {}. Linux and other machines keep their access.",
+                        item.uri, machine.name
+                    ),
+                    block: None,
+                    confirm: Some(("Remove".into(), true)),
+                }));
+            }
+        }
+        area.printers = Some(CardVm { title: "Printers".into(), note: String::new(), rows });
+    }
     area.startup = Some(startup(machine, facts));
     area.icon = Some(icon_picker(machine));
     area.guest = guest(app, machine, status, facts);
@@ -275,6 +337,36 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
     }
     if let Some(facts) = facts {
         rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, manual)));
+    }
+    if let Some(facts) = facts {
+        use guesthouse_app_core::cpu_scheduling::Scheduling;
+        let read = &facts.cpu_scheduling;
+        let mode = machine.cpu_scheduling;
+        let subtitle = if mode.is_default() {
+            "Keep the current Linux scheduling policy"
+        } else if off {
+            "Applies to virtual CPU threads at the next start"
+        } else {
+            read.effective.as_deref().unwrap_or("Policy unverified · Check the machine log")
+        };
+        let mut labels = vec!["Default".to_owned(), "Background".to_owned()];
+        if mode == Scheduling::Automatic || read.pressure {
+            labels.push("Automatic".to_owned())
+        }
+        rows.push(DevicesRow::Choice(ChoiceVm {
+            key: DevicesChoice::HostScheduling,
+            title: "Host Scheduling".to_owned(),
+            subtitle: subtitle.to_owned(),
+            info: concat!(
+                "Background requests SCHED_BATCH for this VM's standard vCPU threads. ",
+                "Automatic uses Linux CPU pressure. Default releases the request. ",
+                "CPU placement stays the same."
+            )
+            .to_owned(),
+            labels,
+            chosen: Scheduling::ALL.iter().position(|m| *m == mode).unwrap_or_default(),
+            can_edit: off || (status.state == State::Running && !status.busy),
+        }));
     }
     CardVm {
         title: "Processor and Memory".to_owned(),

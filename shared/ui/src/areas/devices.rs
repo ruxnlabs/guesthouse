@@ -34,6 +34,8 @@ pub struct DevicesArea {
     pub startup: Option<CardVm<DevicesRow>>,
     /// The Machine card: deleting the machine or removing it from the library.
     pub machine: Option<CardVm<DevicesRow>>,
+    /// Existing IPPS queues on a Linux host.
+    pub printers: Option<CardVm<DevicesRow>>,
     /// USB Devices.
     pub usb: Option<CardVm<DevicesRow>>,
     /// Plugins: the plugins on this PC, and which the machine runs.
@@ -63,10 +65,22 @@ pub enum DevicesRow {
     /// A row of chips to choose one of, sent as `DevicesAction::Choose`.
     Choice(ChoiceVm<DevicesChoice>),
     Note(NoteVm<DevicesAction>),
+    /// Keeps status and actions visible when this plugin's settings are collapsed.
+    PluginHeader {
+        note: NoteVm<DevicesAction>,
+        id: String,
+        expanded: bool,
+    },
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
     /// A single decision for the whole plugin. The permission buttons only show details.
+    PluginTrust {
+        id: String,
+        trusted: bool,
+        editable: bool,
+    },
     PluginReview {
+        trust: bool,
         question: QuestionVm,
         license: Option<DevicesAction>,
         permissions: Vec<&'static str>,
@@ -201,6 +215,8 @@ pub enum DevicesChoice {
     CpuPlacement,
     /// Mac viewer close and app quit.
     OnClose,
+    /// Scheduling policy for the vCPUs on a Linux host.
+    HostScheduling,
     /// The plugin setting row of the Plugins card with this index, a choice.
     PluginSetting(u16),
 }
@@ -218,6 +234,18 @@ pub enum DevicesStepper {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevicesAction {
     Toggle(DevicesSwitch),
+    #[cfg(target_os = "linux")]
+    Printers,
+    #[cfg(target_os = "linux")]
+    AddPrinter {
+        generation: u64,
+        uri: String,
+    },
+    #[cfg(target_os = "linux")]
+    RemovePrinter {
+        generation: u64,
+        receipt: String,
+    },
     /// The machine's icon takes this glyph, or this colour, keeping the other.
     IconGlyph(MachineGlyph),
     IconTint(MachineTint),
@@ -288,12 +316,18 @@ pub enum DevicesAction {
     /// it is, or off.
     PluginOn(String),
     PluginOff(String),
+    TogglePluginSettings(String),
     /// Open the log of the plugin with this id's program on this machine.
     PluginLog(String),
     /// Review the terms without changing the pending installation or the plugin.
     PluginLicense(String),
     PluginZipLicense,
     PluginPermission(usize),
+    ToggleReviewTrust,
+    SetPluginTrust {
+        id: String,
+        trust: bool,
+    },
     /// Take one of the user's plugins off every machine and delete it; asks first.
     RemovePlugin(String),
     /// Take what is typed in this field, from its button or Enter.

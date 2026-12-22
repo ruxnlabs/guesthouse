@@ -175,16 +175,18 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
         ],
     });
     match (asked, asked.and_then(|asked| question(machine, asked))) {
-        (Some(Asked::InstallZip { license, permissions, .. }), Some(question)) => {
+        (Some(Asked::InstallZip { license, permissions, trust, .. }), Some(question)) => {
             rows.push(DevicesRow::PluginReview {
+                trust: *trust,
                 question,
                 license: license.as_ref().map(|_| DevicesAction::PluginZipLicense),
                 permissions: permissions.iter().map(|p| p.title).collect(),
             });
         }
-        (Some(Asked::PluginConsent { id, permissions, .. }), Some(question)) => {
+        (Some(Asked::PluginConsent { id, permissions, trust, .. }), Some(question)) => {
             let licensed = facts.plugins.iter().any(|p| p.on.entry.manifest.id == *id && p.license.is_some());
             rows.push(DevicesRow::PluginReview {
+                trust: *trust,
                 question,
                 license: licensed.then(|| DevicesAction::PluginLicense(id.clone())),
                 permissions: permissions.iter().map(|p| p.title).collect(),
@@ -198,12 +200,34 @@ pub fn card(machine: &Machine, state: &PluginsState, asked: Option<&Asked>) -> O
     let mut n: u16 = 0;
     // In the order of `setting_rows`, which finds a row again by its index.
     for fact in &facts.plugins {
-        rows.push(DevicesRow::Note(row(fact, free)));
+        let manifest = &fact.on.entry.manifest;
+        let id = manifest.id.clone();
+        let expandable = fact.on.enabled && fact.on.unfit.is_none() && !manifest.settings.is_empty();
+        let expanded = state.expanded.contains(&(machine.id.clone(), id.clone()));
+        let note = row(fact, free);
+        if expandable {
+            rows.push(DevicesRow::PluginHeader { note, id, expanded });
+            if !expanded {
+                // Row actions use indices into the full settings list, including
+                // collapsed groups. Keep subsequent plugins at their own indices.
+                n += manifest.settings.len() as u16;
+                continue;
+            }
+        } else {
+            rows.push(DevicesRow::Note(note));
+        }
         for setting in
             fact.on.entry.manifest.settings.iter().filter(|_| fact.on.enabled && fact.on.unfit.is_none())
         {
             rows.push(setting_row(machine, fact, setting, n, state, free));
             n += 1;
+        }
+        if fact.remembered || (fact.on.enabled && fact.on.unfit.is_none()) {
+            rows.push(DevicesRow::PluginTrust {
+                id: fact.on.entry.manifest.id.clone(),
+                trusted: fact.remembered,
+                editable: free,
+            });
         }
     }
     for (n, problem) in facts.problems.iter().enumerate() {
@@ -238,7 +262,7 @@ mod tests {
             folder_sha256: Some("0".repeat(64)),
             settings: Default::default(),
         };
-        let row = row(&PluginFact { on, run: None, license: None }, true);
+        let row = row(&PluginFact { remembered: false, on, run: None, license: None }, true);
         row.buttons
             .into_iter()
             .filter(|button| button.label.starts_with("Turn"))
