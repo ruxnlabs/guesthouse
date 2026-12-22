@@ -4,8 +4,9 @@
 use super::*;
 
 /// The display driver, the firewall, certificates and who runs this, over the stand-in for the rest.
+/// Windows keeps its own SystemRoot, as .NET loads parts of itself by it, and may do so at any time.
 const MORE_WINDOWS: &str = r#"
-$env:SystemRoot = Split-Path -Parent $people
+if (-not $env:SystemRoot) { $env:SystemRoot = Split-Path -Parent $people }
 $global:level = 12288
 $global:pnputil = 0
 $global:devices = [ordered]@{ 'ROOT\DISPLAY\0000' = 'Root\GuesthouseDisplay'; 'PCI\VEN_10DE' = 'PCI\VEN_10DE&DEV_2B85' }
@@ -227,7 +228,7 @@ fn a_guest_with_nothing_left_has_nothing_to_say() {
     let more = "function whoami.exe { $global:LASTEXITCODE = 0; 'S-1-16-16384' }
         function Get-PnpDevice { [CmdletBinding()] param([string]$Class) Write-Error 'none' }
         function Get-NetFirewallRule { [CmdletBinding()] param([string]$DisplayName) Write-Error 'none' }
-        $env:SystemRoot = Split-Path -Parent $people";
+        if (-not $env:SystemRoot) { $env:SystemRoot = Split-Path -Parent $people }";
     let said = tools.story(&Guest { more, ..Guest::default() }, &[Uninstall("@{ Quiet = $true }")]);
     let removed = format!("{} is removed", tools.program().display());
     assert_eq!(facts(&said, 0, "said"), [removed.as_str(), DONE], "{said}");

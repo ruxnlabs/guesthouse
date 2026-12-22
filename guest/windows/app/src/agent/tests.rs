@@ -406,7 +406,9 @@ fn scripts_share_a_powershell_and_nothing_of_their_own() {
     assert_eq!(said("'a'; return; 'b'"), "a\n");
     assert_eq!(said("'a'; break; 'b'"), "a\n");
     assert_eq!(said("[Console]::In.ReadLine(); 'went on'"), "went on\n");
-    assert_eq!(said("(Get-Location).Path").trim_end(), folder.0.to_str().unwrap());
+    // The temp folder may be given by its short name, and PowerShell says the long one.
+    let place = said("(Get-Location).Path");
+    assert_eq!(fs::canonicalize(place.trim_end()).unwrap(), fs::canonicalize(&folder.0).unwrap());
     let long = "é".repeat(2 << 20);
     assert_eq!(said(&format!("'{long}'.Length")), format!("{}\n", 2 << 20));
     assert_eq!(said("$PID"), process, "all in one process");
