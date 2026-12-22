@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dialogs;
 pub mod display;
 pub mod library;
+pub mod look;
 pub mod network;
 pub mod new_machine;
 pub mod start;
@@ -15,9 +16,10 @@ pub mod work;
 use guesthouse_core::install::state::Phase as InstallPhase;
 use guesthouse_core::protocol::Op;
 use guesthouse_ui::areas::devices::DevicesAction;
-use guesthouse_ui::{TabId, TextFieldId, UiAction};
+use guesthouse_ui::{PaletteShows, TabId, TextFieldId, UiAction};
 
 use crate::app::App;
+use crate::app::palette::{ALL_MACHINES, MACHINE_BAR};
 use crate::shell::prefs::{AppSurface, AppThemeMode};
 
 #[derive(Default)]
@@ -50,7 +52,7 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        UiAction::ToggleMachineBar => app.machine_bar = !app.machine_bar,
+        UiAction::ToggleMachineBar => look::toggle_machine_bar(app),
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
             if app.entry(&id).is_some() {
@@ -160,7 +162,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette_selected = (cur + delta).max(0) as usize;
         }
         UiAction::PaletteRunSelected => {
-            if let Some(id) = current_palette_key(app) {
+            if let Some(id) = marked_command(app) {
                 app.palette_open = false;
                 run_palette_command(app, &id);
             }
@@ -289,9 +291,12 @@ pub fn act(app: &mut App, action: UiAction) {
     }
 }
 
-fn current_palette_key(app: &App) -> Option<String> {
-    let model = app.build_model();
-    model.palette.entries.get(model.palette.selected).map(|e| e.key.clone())
+/// The command marked in the palette. For All Machines over Settings the window asks for a
+/// `CloseModal` first, as it does from the title bar, and that has closed the palette by now.
+fn marked_command(app: &App) -> Option<String> {
+    let palette = crate::view_model::palette(app, &app.build_model().machines, true);
+    let marked = palette.entries.into_iter().nth(palette.selected)?;
+    (app.palette_open || marked.shows == PaletteShows::AllMachines).then_some(marked.key)
 }
 
 pub fn tab_from_name(name: &str) -> Option<TabId> {
@@ -303,15 +308,14 @@ pub fn tab_from_name(name: &str) -> Option<TabId> {
         "network" => Some(TabId::Network),
         "sharing" => Some(TabId::Sharing),
         "advanced" => Some(TabId::Advanced),
+        "osmose" | "apps" => Some(TabId::Apps),
         _ => None,
     }
 }
 
 fn run_palette_command(app: &mut App, id: &str) {
     if let Some(m_id) = id.strip_prefix("machine:") {
-        if app.entry(m_id).is_some() {
-            app.selected = Some(m_id.to_string());
-        }
+        act(app, UiAction::SelectMachine(m_id.to_owned()));
     } else if let Some(m_id) = id.strip_prefix("continue:") {
         app.continue_machine(m_id.into());
     } else if let Some(m_id) = id.strip_prefix("screen:") {
@@ -325,8 +329,13 @@ fn run_palette_command(app: &mut App, id: &str) {
         }
     } else if let Some(tab_name) = id.strip_prefix("tab:") {
         if let Some(tab) = tab_from_name(tab_name) {
-            app.tab = tab;
+            act(app, UiAction::SelectTab(tab));
         }
+    } else if id == ALL_MACHINES {
+        // The window shows the page itself (`PaletteShows::AllMachines`); Settings makes way for it.
+        app.settings_open = false;
+    } else if id == MACHINE_BAR {
+        look::toggle_machine_bar(app);
     } else if id == "cmd:new" {
         new_machine::open(app);
     } else if id == "cmd:settings" {

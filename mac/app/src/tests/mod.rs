@@ -793,6 +793,7 @@ mod blocking;
 mod install;
 mod rename;
 mod startchecks;
+mod window;
 mod windows;
 
 #[test]

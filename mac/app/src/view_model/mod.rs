@@ -13,7 +13,9 @@ use std::path::PathBuf;
 
 use guesthouse_mcp_core::config::{bundled_mcp_binary_name, find_bundled_mcp, mcp_config_json};
 use guesthouse_ui::model::SettingsVm;
-use guesthouse_ui::{AppModel, BackdropMode, HostText, ServiceView, TabId, ThemeFlavor, ToastVm};
+use guesthouse_ui::{
+    AppModel, BackdropMode, HostText, MachineVm, PaletteVm, ServiceView, TabId, ThemeFlavor, ToastVm,
+};
 
 use crate::app::App;
 use crate::app::palette::{PaletteInput, build_palette};
@@ -31,6 +33,36 @@ pub fn keep_to_offered_tabs(app: &mut App) {
     if !tabs(app).contains(&app.tab) {
         app.tab = TabId::Overview;
     }
+}
+
+/// Where the agent stands, which is the page's own words until it answers.
+pub fn service(app: &App) -> ServiceView {
+    if app.agent_needs_approval {
+        ServiceView::NeedsOwner {
+            note: "Allow Guesthouse in System Settings → Login Items so it can start machines.".into(),
+            action_label: "Open Login Items".into(),
+            busy: false,
+        }
+    } else if app.agent_connected {
+        ServiceView::Ready
+    } else if let Some(err) = &app.agent_error {
+        ServiceView::ServiceAway { reason: err.clone(), retry_label: "Reconnect".into() }
+    } else {
+        ServiceView::Connecting
+    }
+}
+
+/// The command palette over `machines`, the list as the window has it.
+pub fn palette(app: &App, machines: &[MachineVm], open: bool) -> PaletteVm {
+    build_palette(PaletteInput {
+        query: &app.palette_query,
+        open,
+        selected: app.palette_selected,
+        machines,
+        active_machine: app.current().and_then(|now| machines.iter().find(|m| m.id == now.machine.id)),
+        tabs: &tabs(app),
+        machine_bar: app.prefs.machine_bar,
+    })
 }
 
 pub fn build(app: &App) -> AppModel {
@@ -55,37 +87,16 @@ pub fn build(app: &App) -> AppModel {
         AppSurface::Solid => BackdropMode::Solid,
     };
 
-    let active = app.current().and_then(|current| machines.iter().find(|m| m.id == current.machine.id));
-    let palette = build_palette(PaletteInput {
-        query: &app.palette_query,
-        open: app.palette_open,
-        selected: app.palette_selected,
-        machines: &machines,
-        active_machine: active,
-    });
+    let palette = palette(app, &machines, app.palette_open);
 
     let bundle = app.shell.bundle_info();
     let mcp = find_bundled_mcp(None).unwrap_or_else(|| PathBuf::from(bundled_mcp_binary_name()));
-    let service = if app.agent_needs_approval {
-        ServiceView::NeedsOwner {
-            note: "Allow Guesthouse in System Settings → Login Items so it can start machines.".into(),
-            action_label: "Open Login Items".into(),
-            busy: false,
-        }
-    } else if app.agent_connected {
-        ServiceView::Ready
-    } else if let Some(err) = &app.agent_error {
-        ServiceView::ServiceAway { reason: err.clone(), retry_label: "Reconnect".into() }
-    } else {
-        ServiceView::Connecting
-    };
-
     let mut model = AppModel {
         title_version: format!("v{}", bundle.version),
-        machine_bar: app.machine_bar,
+        machine_bar: app.prefs.machine_bar,
         active_tab: app.tab,
         selected_machine: app.current().map(|e| e.machine.id.clone()),
-        service,
+        service: service(app),
         machines,
         news: app.updates.banner(),
         news_button: app.updates.banner_button(),

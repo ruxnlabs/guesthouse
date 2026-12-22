@@ -89,6 +89,9 @@ pub struct Prefs {
     pub accent: guesthouse_ui::AccentColor,
     pub custom_colors: guesthouse_ui::CustomThemeColors,
     pub surface: AppSurface,
+    /// The bar of machines at the bottom of a machine's page. A file from before it has none, which
+    /// is on.
+    pub machine_bar: bool,
     pub show_in_menu_bar: bool,
     pub auto_check_updates: bool,
     pub quit_behavior: QuitBehavior,
@@ -109,6 +112,7 @@ impl Default for Prefs {
             accent: guesthouse_ui::AccentColor::default(),
             custom_colors: guesthouse_ui::CustomThemeColors::default(),
             surface: AppSurface::Frosted,
+            machine_bar: true,
             show_in_menu_bar: true,
             auto_check_updates: true,
             quit_behavior: QuitBehavior::Ask,

@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! What the window asks of the app for itself: the machine bar, the command palette, Settings and
+//! the sheets over it, and the theme's own colors.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use guesthouse_ui::{PaletteEntryVm, PaletteShows, TabId, UiAction};
+
+use super::{make_test_app, write_test_machine};
+use crate::app::App;
+use crate::app::message::AppMsg;
+use crate::shell::native::MockShell;
+use crate::shell::prefs::Prefs;
+
+/// An app with a Windows and a Linux machine, its agent answering.
+fn two_machines(support: &Path) -> App {
+    write_test_machine(support, "win", "Windows 11", "windows");
+    write_test_machine(support, "work", "Work", "linux");
+    let mut app = make_test_app(support, Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    app
+}
+
+fn send(app: &mut App, action: UiAction) {
+    app.handle_message(AppMsg::Ui(action));
+}
+
+fn said(app: &App) -> Option<String> {
+    app.build_model().toast.map(|toast| toast.message)
+}
+
+/// The entries of the palette opened now, with nothing typed.
+fn entries(app: &mut App) -> Vec<PaletteEntryVm> {
+    send(app, UiAction::OpenPalette);
+    let entries = app.build_model().palette.entries;
+    send(app, UiAction::CloseModal);
+    entries
+}
+
+/// Opens the palette, types `query` and presses Enter on the first match, as the window sends it:
+/// for All Machines over Settings it closes that first.
+fn enter(app: &mut App, query: &str) {
+    send(app, UiAction::OpenPalette);
+    let field = guesthouse_ui::TextFieldId::PaletteSearch;
+    send(app, UiAction::TextChanged { field, value: query.into() });
+    let model = app.build_model();
+    let marked = &model.palette.entries[model.palette.selected];
+    assert_eq!(marked.title, query);
+    if marked.shows == PaletteShows::AllMachines && model.settings.open {
+        send(app, UiAction::CloseModal);
+    }
+    send(app, UiAction::PaletteRunSelected);
+}
+
+#[test]
+fn the_machine_bar_is_on_until_turned_off_and_stays_off_after_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    assert!(app.build_model().machine_bar);
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert!(!app.build_model().machine_bar);
+    assert!(!make_test_app(tmp.path(), Arc::new(MockShell::new())).build_model().machine_bar);
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert!(make_test_app(tmp.path(), Arc::new(MockShell::new())).build_model().machine_bar);
+}
+
+#[test]
+fn turning_the_bar_over_says_only_what_the_window_cannot_show() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    let hidden = Some("Bar hidden. Switch machines from the title bar.".to_owned());
+    let on = Some("The bar is on. It shows on each machine's page.".to_owned());
+
+    // On a machine's page the bar is seen to come back, and what was said of it goes.
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert_eq!(said(&app), hidden);
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert_eq!(said(&app), None);
+
+    // Settings has no bar to see.
+    send(&mut app, UiAction::OpenSettings);
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert_eq!(said(&app), hidden);
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert_eq!(said(&app), on);
+
+    // Nor has the page shown while the agent is away.
+    send(&mut app, UiAction::SelectTab(TabId::Overview));
+    app.settings_open = false;
+    app.agent_connected = false;
+    send(&mut app, UiAction::ToggleMachineBar);
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert_eq!(said(&app), on);
+}
+
+#[test]
+fn another_message_outlives_the_bar_coming_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    send(&mut app, UiAction::ToggleMachineBar);
+    app.set_toast("Created machine", false);
+    send(&mut app, UiAction::ToggleMachineBar);
+    assert_eq!(said(&app).as_deref(), Some("Created machine"));
+}
+
+#[test]
+fn a_preferences_file_from_before_the_bar_is_read_and_its_sidebar_left_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = Prefs::file_path(tmp.path());
+    std::fs::write(
+        &file,
+        r#"{"theme": "light", "quit_behavior": "keep_running", "sidebar_open": false, "sidebar": {"width": 240}}"#,
+    )
+    .unwrap();
+    let shell = MockShell::new();
+    let prefs = Prefs::load(tmp.path(), &shell, true);
+    assert!(prefs.machine_bar);
+    assert_eq!(prefs.theme, crate::shell::prefs::AppThemeMode::Light);
+    assert_eq!(prefs.quit_behavior, crate::shell::prefs::QuitBehavior::KeepRunning);
+
+    prefs.save(tmp.path(), &shell, true);
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(!kept.contains("sidebar") && kept.contains(r#""machine_bar": true"#), "{kept}");
+}
+
+#[test]
+fn every_palette_entry_says_which_page_it_opens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    for entry in entries(&mut app) {
+        let expected = match entry.key.as_str() {
+            "cmd:all-machines" => PaletteShows::AllMachines,
+            "cmd:settings" => PaletteShows::Page,
+            key if key.starts_with("machine:") || key.starts_with("tab:") => PaletteShows::Page,
+            _ => PaletteShows::Nothing,
+        };
+        assert_eq!(entry.shows, expected, "{}", entry.key);
+    }
+}
+
+#[test]
+fn the_palette_lists_the_tabs_the_title_bar_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    for id in ["win", "work"] {
+        send(&mut app, UiAction::SelectMachine(id.into()));
+        let tabs: Vec<String> = app.build_model().tabs().iter().map(|tab| tab.label().to_owned()).collect();
+        let listed = entries(&mut app);
+        let listed: Vec<String> = listed.into_iter().filter(|e| e.group == "Tabs").map(|e| e.title).collect();
+        assert_eq!(listed, tabs);
+        for tab in tabs {
+            send(&mut app, UiAction::PaletteRunKey(format!("tab:{tab}")));
+            assert_eq!(app.tab.label(), tab);
+        }
+    }
+}
+
+#[test]
+fn the_palette_turns_the_bar_over_under_the_name_of_what_it_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    enter(&mut app, "Hide Machine Bar");
+    assert!(!app.prefs.machine_bar && !app.palette_open);
+    enter(&mut app, "Show Machine Bar");
+    assert!(app.prefs.machine_bar);
+}
+
+#[test]
+fn without_a_machine_the_palette_has_no_machine_pages_and_no_bar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    let keys: Vec<String> = entries(&mut app).into_iter().map(|entry| entry.key).collect();
+    assert!(keys.iter().all(|key| key.starts_with("cmd:")), "{keys:?}");
+    assert!(!keys.contains(&"cmd:machine-bar".to_owned()) && !keys.contains(&"cmd:all-machines".to_owned()));
+}
