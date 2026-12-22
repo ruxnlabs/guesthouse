@@ -257,7 +257,8 @@ impl VmPlan {
             plan.grant(Grant::Device, device);
         }
         // A throwaway run's disk is the overlay QEMU is handed open, and its own disk is a backing file.
-        if self.throwaway.is_none() {
+        // A drive the machine starts from is handed open too, and its image isn't in the line.
+        if self.throwaway.is_none() && self.system_drive.is_none() {
             plan.grant(Grant::Write, &self.disk);
         }
         for disk in &self.extra_disks {
@@ -297,8 +298,8 @@ impl VmPlan {
         if let Some(disk) = &self.throwaway {
             backing_files.push(PathBuf::from(disk));
         }
-        // Include backing chain files referenced by the primary disk.
-        if true {
+        // A drive the machine starts from in place of its image has none.
+        if self.system_drive.is_none() {
             let disk = Path::new(self.throwaway.as_ref().unwrap_or(&self.disk));
             backing_files.extend(checked_chain(disk, &self.backing_files)?);
         }

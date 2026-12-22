@@ -116,7 +116,7 @@ impl Access {
 }
 
 fn access_file(context: &Context, machine: &Machine) -> PathBuf {
-    machine.folder(context).join(ACCESS_FILE)
+    machine.windows_folder(context).join(ACCESS_FILE)
 }
 
 /// What the machine's file says. A file that can't be read is taken as no choice at all, which leaves

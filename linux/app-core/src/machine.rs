@@ -16,7 +16,7 @@ mod system_drive;
 
 pub use drive::Drive;
 use drive::NOT_A_DRIVE_NAME;
-pub use system_drive::SystemDrive;
+pub use system_drive::{DRIVES_FOLDER, SystemDrive};
 
 /// The sizes offered, which the display driver has.
 pub const SCREENS: [&str; 3] = ["1920x1080", "2560x1440", "3840x2160"];
@@ -468,9 +468,9 @@ impl Machine {
         self.folder(context).join(THUMBNAIL_FILE)
     }
 
-    /// The token the guest's agent wants. Each machine has its own.
+    /// The token the guest's agent wants. Each machine has its own, and so has a drive's Windows.
     pub fn token_file(&self, context: &Context) -> PathBuf {
-        self.folder(context).join(TOKEN_FILE)
+        self.windows_folder(context).join(TOKEN_FILE)
     }
 
     /// The key the shared folder is served under, which is part of the address the guest is given.

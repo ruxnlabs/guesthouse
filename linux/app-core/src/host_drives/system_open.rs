@@ -4,16 +4,16 @@
 
 use super::partitions::guid_bytes;
 use super::system_drive::{Sectors, StartDrive, kernel_name, sector_problem, system_drive_problems};
-use super::{SECTOR_BYTES, open_drive};
+use super::{SECTOR_BYTES, open_drive_to};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Machine, SystemDrive};
 use crate::usb::sysfs_text;
 use rustix::fs::{fstat, major, minor};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Seek, SeekFrom};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt};
 
 /// A GPT's header is in the drive's second sector, with these first and the table's GUID further on.
 const GPT_SIGNATURE: &[u8] = b"EFI PART";
@@ -73,8 +73,34 @@ pub(super) fn open(context: &Context, machine: &Machine, planned: &StartDrive) -
     if StartDrive::read(context, system) != *planned {
         return Err(changed(&system.id));
     }
-    let opened = open_drive(context, &planned.drive)?;
-    let folder = context.block_devices.join(&name);
+    let opened = open_drive_to(context, &planned.drive, true)?;
+    checked(context, system, &name, sectors, opened)
+}
+
+/// Looks at the drive as a start would, without being able to write to it, and lets go of it again. The
+/// kernel then has its say too: what sysfs doesn't show, as a pool the drive is part of, holds it from
+/// being taken.
+pub fn look(context: &Context, system: &SystemDrive) -> Result<()> {
+    let node = context.drive_ids.join(&system.id);
+    // A start refuses anything else, and it has the last word.
+    if !fs::metadata(node).is_ok_and(|found| found.file_type().is_block_device()) {
+        return Ok(());
+    }
+    let name = kernel_name(context, &system.id).ok_or_else(|| changed(&system.id))?;
+    let sectors = StartDrive::read(context, system).sectors.ok_or_else(|| changed(&system.id))?;
+    let opened = open_drive_to(context, &system.drive(), false)?;
+    checked(context, system, &name, sectors, opened).map(drop)
+}
+
+/// What was opened, if it's the drive the kernel calls `name` and the one that was chosen.
+fn checked(
+    context: &Context,
+    system: &SystemDrive,
+    name: &str,
+    sectors: Sectors,
+    opened: OwnedFd,
+) -> Result<OwnedFd> {
+    let folder = context.block_devices.join(name);
     let device = fstat(&opened).map_err(std::io::Error::from)?.st_rdev;
     let same_device = format!("{}:{}", major(device), minor(device)) == sysfs_text(&folder.join("dev"));
     let bytes = sysfs_text(&folder.join("size")).parse::<u64>().unwrap_or(0) * SECTOR_BYTES;

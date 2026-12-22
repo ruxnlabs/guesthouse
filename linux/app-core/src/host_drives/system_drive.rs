@@ -2,6 +2,7 @@
 //! everything that stands against it. All of it is judged when the drive is chosen and again at each
 //! start, and [`super::system_open`] looks once more at the very drive it opened.
 
+use super::partitions::guid_bytes;
 use super::{HostDrive, HostPartition, PARTITION_FILE, Uses, can_open, host_drives, is_offered, udev_value};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
@@ -224,7 +225,7 @@ fn table_of(context: &Context, host: &HostDrive) -> String {
 /// Why no Windows can start from what is on the drive.
 fn no_windows(context: &Context, host: &HostDrive) -> Option<String> {
     let id = &host.id;
-    if table_of(context, host).is_empty() {
+    if guid_bytes(&table_of(context, host)).is_none() {
         return Some(format!(
             "The drive {id} has no GPT partition table. A machine starts with UEFI, and Windows only starts \
              that way from a GPT drive."

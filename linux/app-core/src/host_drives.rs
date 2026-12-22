@@ -23,6 +23,7 @@ pub mod system_drive;
 mod system_open;
 
 pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered, why_partition_not_offered};
+pub use system_open::look as look_at_system_drive;
 
 /// Where QEMU finds the first drive open. The memory is at 12 and 13, the network at 10 and 11 and the
 /// unix sockets a jail's launcher opens from 20, so a drive's numbers are clear of all three.
@@ -486,10 +487,14 @@ impl OpenDrives {
     }
 }
 
+fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
+    open_drive_to(context, drive, true)
+}
+
 /// Exclusive, so the kernel refuses it while the host has it mounted or another machine has it, and
 /// refuses a mount while this has it. Direct, as QEMU only finds the descriptor in its set for a
 /// block node that is direct too.
-fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
+fn open_drive_to(context: &Context, drive: &Drive, write: bool) -> Result<OwnedFd> {
     // A name is only a link, and a hand-edited machine file could point it at any file. This looks
     // first, as opening some files (a pipe) would wait, and again on what was opened.
     if !drive.partitions.is_empty() {
@@ -504,7 +509,7 @@ fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
     }
     let opened = OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(write)
         .custom_flags((OFlags::EXCL | OFlags::DIRECT).bits() as i32)
         .open(node(context, drive));
     let file = opened.map_err(|error| match Errno::from_io_error(&error) {
