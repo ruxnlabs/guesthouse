@@ -202,7 +202,7 @@ fn picture(m: &MachineVm, height: f32, cx: &PageCx) -> Stateful<Div> {
         .rounded(px(13.0))
         .border_1()
         .border_color(clear)
-        .bg(if off { p.surface0 } else { rgba(0x0b0d15ff) })
+        .bg(if off { p.surface0 } else { rgba(0x0a0a0bff) })
         .flex()
         .items_center()
         .justify_center()
@@ -219,7 +219,7 @@ fn picture(m: &MachineVm, height: f32, cx: &PageCx) -> Stateful<Div> {
                 .object_fit(ObjectFit::Cover)
         }))
         .when(preview.is_some() && m.status == MachineStatus::Paused, |d| {
-            d.child(div().absolute().inset_0().rounded(px(12.0)).bg(rgba(0x0b0d1599)))
+            d.child(div().absolute().inset_0().rounded(px(12.0)).bg(rgba(0x0a0a0b99)))
         })
         .when(preview.is_none(), |d| d.child(m.status.label()))
 }

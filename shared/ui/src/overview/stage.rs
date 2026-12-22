@@ -14,7 +14,7 @@ use gpui::{
 };
 
 /// A screen is dark whatever the theme is.
-const GLASS: u32 = 0x0b0d15ff;
+const GLASS: u32 = 0x0a0a0bff;
 const WORDS: u32 = 0xffffffff;
 const FAINT: u32 = 0xffffffa8;
 const RADIUS: f32 = 20.0;
@@ -76,7 +76,7 @@ pub(super) fn render_stage(m: &MachineVm, cx: &PageCx) -> Stateful<Div> {
         }))
         // Darkened, a still picture reads as not running.
         .when(picture.is_some() && paused, |d| {
-            d.child(div().absolute().inset_0().rounded(px(RADIUS - 1.0)).bg(rgba(0x0b0d1599)))
+            d.child(div().absolute().inset_0().rounded(px(RADIUS - 1.0)).bg(rgba(0x0a0a0b99)))
         })
         .children(over(m, picture.is_some()))
         .children(m.preview_age.as_ref().filter(|_| picture.is_some()).map(|age| badge(age)));
@@ -98,7 +98,7 @@ fn badge(words: &str) -> Div {
         .h(px(26.0))
         .px(px(12.0))
         .rounded_full()
-        .bg(rgba(0x0c0e16b8))
+        .bg(rgba(0x0e0e10b8))
         .flex()
         .items_center()
         .text_size(px(12.5))
