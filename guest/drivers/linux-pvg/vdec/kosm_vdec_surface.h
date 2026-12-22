@@ -312,6 +312,8 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	const bool is_10bit = p->ten_bit;
 	const int32_t least = codec_is_asked_for(p->codec) ? KOSM_VDEC_MIN_SIDE : 16;
 	bool exports = kosm_gpu_open(&d->gpu);
+	uint32_t max_w, max_h;
+	picture_limits(d, p, &max_w, &max_h);
 	pthread_mutex_unlock(&d->lock);
 
 	VASurfaceAttrib attrs[7];
@@ -336,7 +338,7 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMaxWidth,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)VDEC_MAX_SIDE } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)max_w } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMinHeight,
@@ -346,7 +348,7 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMaxHeight,
 		.flags = VA_SURFACE_ATTRIB_GETTABLE,
-		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)VDEC_MAX_SIDE } },
+		.value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)max_h } },
 	};
 	attrs[n++] = (VASurfaceAttrib){
 		.type = VASurfaceAttribMemoryType,

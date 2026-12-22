@@ -77,11 +77,17 @@ static pid_t fake_host_start(const struct fake_host *host, char *path, size_t si
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
 	int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (ls < 0 || bind(ls, (struct sockaddr *)&addr, sizeof(addr)) || listen(ls, 4)) abort();
+	if (ls < 0 || bind(ls, (struct sockaddr *)&addr, sizeof(addr)) || listen(ls, 64)) abort();
 	pid_t child = fork();
 	if (child == 0) {
-		for (int fd; (fd = accept(ls, NULL, NULL)) >= 0; close(fd)) fake_host_serve(fd, host);
-		_exit(0);
+		for (;;) {
+			const int fd = accept(ls, NULL, NULL);
+			/* macOS says so of one that has closed again already. */
+			if (fd < 0 && (errno == ECONNABORTED || errno == EINTR)) continue;
+			if (fd < 0) _exit(0);
+			fake_host_serve(fd, host);
+			close(fd);
+		}
 	}
 	close(ls);
 	setenv(KOSM_VDEC_ENV_DEV, path, 1);
@@ -238,6 +244,80 @@ static VAStatus decode_vp9_frame(VADriverContextP ctx, VAContextID context, VASu
 	const VAStatus end = kosm_EndPicture(ctx, context);
 	for (int k = 0; k < 3; k++) CHECK(kosm_DestroyBuffer(ctx, b[k]) == VA_STATUS_SUCCESS);
 	return end;
+}
+
+/* As many videos as the host has decoders for, each with its surfaces, and no more. */
+static void videos_beyond_the_budget_are_refused_at_once(void) {
+	const struct fake_host host = { .codecs = 1u << VDEC_CODEC_H264, .features = ~0u };
+	const struct {
+		int w, h, most;
+	} kinds[] = { { 7680, 4320, 2 }, { 3840, 2160, 8 }, { 1920, 1088, KOSM_VA_MAX_CONTEXTS } };
+	char path[80];
+	pid_t child = fake_host_start(&host, path, sizeof(path));
+	struct VADriverVTable table;
+	struct VADriverContext ctx;
+	memset(&table, 0, sizeof(table));
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.vtable = &table;
+	CHECK(kosm_driver_init(&ctx) == VA_STATUS_SUCCESS);
+	VAConfigID config;
+	CHECK(kosm_CreateConfig(&ctx, VAProfileH264High, VAEntrypointVLD, NULL, 0, &config) == VA_STATUS_SUCCESS);
+	for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+		VAContextID c[KOSM_VA_MAX_CONTEXTS], more;
+		static VASurfaceID s[KOSM_VA_MAX_CONTEXTS][32];
+		for (int k = 0; k < kinds[i].most; k++) {
+			CHECK(!kosm_CreateContext(&ctx, config, kinds[i].w, kinds[i].h, 0, NULL, 0, &c[k]));
+			CHECK(!kosm_CreateSurfaces(&ctx, kinds[i].w, kinds[i].h, VA_RT_FORMAT_YUV420, 32, s[k]));
+		}
+		CHECK(kosm_CreateContext(&ctx, config, kinds[i].w, kinds[i].h, 0, NULL, 0, &more) != VA_STATUS_SUCCESS);
+		/* One ends, and there is room again. */
+		CHECK(kosm_DestroyContext(&ctx, c[0]) == VA_STATUS_SUCCESS);
+		CHECK(!kosm_CreateContext(&ctx, config, kinds[i].w, kinds[i].h, 0, NULL, 0, &c[0]));
+		for (int k = 0; k < kinds[i].most; k++) {
+			CHECK(kosm_DestroyContext(&ctx, c[k]) == VA_STATUS_SUCCESS);
+			CHECK(kosm_DestroySurfaces(&ctx, s[k], 32) == VA_STATUS_SUCCESS);
+		}
+	}
+	/* A program with a config for every video hears of it there: eight, and one
+	 * of HEVC, however small they are now. Two of 8K leave room for none. */
+	VAConfigID each[7], more;
+	VAContextID small, large[2];
+	for (int k = 0; k < 7; k++)
+		CHECK(!kosm_CreateConfig(&ctx, VAProfileH264High, VAEntrypointVLD, NULL, 0, &each[k]));
+	CHECK(!kosm_CreateContext(&ctx, each[0], 640, 360, 0, NULL, 0, &small));
+	CHECK(kosm_CreateConfig(&ctx, VAProfileH264High, VAEntrypointVLD, NULL, 0, &more) == VA_STATUS_ERROR_HW_BUSY);
+	CHECK(!kosm_CreateConfig(&ctx, VAProfileHEVCMain, VAEntrypointVLD, NULL, 0, &more));
+	CHECK(!kosm_DestroyConfig(&ctx, more) && !kosm_DestroyContext(&ctx, small));
+	for (int k = 1; k < 7; k++) CHECK(!kosm_DestroyConfig(&ctx, each[k]));
+	CHECK(!kosm_CreateConfig(&ctx, VAProfileH264High, VAEntrypointVLD, NULL, 0, &more) && !kosm_DestroyConfig(&ctx, more));
+	for (int k = 0; k < 2; k++) CHECK(!kosm_CreateContext(&ctx, k ? each[0] : config, 7680, 4320, 0, NULL, 0, &large[k]));
+	CHECK(kosm_CreateConfig(&ctx, VAProfileH264High, VAEntrypointVLD, NULL, 0, &more) == VA_STATUS_ERROR_HW_BUSY);
+	CHECK(kosm_Terminate(&ctx) == VA_STATUS_SUCCESS);
+	fake_host_end(child, path);
+}
+
+/* What the driver says is the largest picture has a buffer the kernel makes. */
+static void the_largest_picture_has_a_surface(void) {
+	struct kosm_va_driver *d = calloc(1, sizeof(*d));
+	if (!d) abort();
+	kosm_gpu_init(&d->gpu);
+	d->gpu.tried = true;	/* no device is looked for: with memory, and without */
+	for (size_t i = 0; i < 2 * KOSM_VA_PROFILES; i++) {
+		const struct kosm_va_profile *p = &kProfiles[i / 2];
+		uint32_t w, h;
+		d->gpu.buffers = i & 1u;
+		picture_limits(d, p, &w, &h);
+		if (!d->gpu.buffers) {
+			CHECK(w == VDEC_MAX_SIDE && h == VDEC_MAX_SIDE);
+			continue;
+		}
+		const uint32_t cpp = p->ten_bit ? 2 : 1;
+		struct kosm_frame_buffer fb;
+		const uint32_t rows = kosm_gpu_frame_layout(&fb, w, h, cpp);
+		CHECK(fb.pitch / 4u <= 8192 && rows <= 8192 && (uint64_t)fb.pitch * rows <= 64u << 20);
+		CHECK(w >= 5120 && h >= 3840);	/* 5K, and 4K upright */
+	}
+	free(d);
 }
 
 /* The fake host's picture, from 0, that vaGetImage gives for the surface; -1 for an error. */

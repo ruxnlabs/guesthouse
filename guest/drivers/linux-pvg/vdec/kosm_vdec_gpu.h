@@ -36,13 +36,25 @@ struct kosm_frame_buffer {
 	uint32_t uv_offset;
 };
 
+/* A picture of two planes, luma then interleaved chroma of half its rows; cpp
+ * is the bytes of a luma sample. Returns the rows of both. */
+static inline uint32_t kosm_gpu_frame_layout(struct kosm_frame_buffer *fb, uint32_t width, uint32_t height,
+					     uint32_t cpp) {
+	const uint32_t luma_rows = (height + 1u) & ~1u;
+	memset(fb, 0, sizeof(*fb));
+	fb->dmabuf_fd = -1;
+	fb->pitch = (((width + 1u) & ~1u) * cpp + KOSM_FRAME_ALIGN - 1u) & ~(KOSM_FRAME_ALIGN - 1u);
+	fb->uv_offset = fb->pitch * luma_rows;
+	return luma_rows + luma_rows / 2u;
+}
+
 #ifdef KOSM_VDEC_USE_STUB_VA
 
 struct kosm_gpu {
-	bool tried;
+	bool tried, buffers;
 };
 static void kosm_gpu_init(struct kosm_gpu *g) { memset(g, 0, sizeof(*g)); }
-static bool kosm_gpu_open(struct kosm_gpu *g) { g->tried = true; return false; }
+static bool kosm_gpu_open(struct kosm_gpu *g) { g->tried = true; return g->buffers; }
 static void kosm_gpu_close(struct kosm_gpu *g) { (void)g; }
 static bool kosm_gpu_frame_new(struct kosm_gpu *g, uint32_t width, uint32_t height, uint32_t cpp,
 			       struct kosm_frame_buffer *fb) {
@@ -320,17 +332,6 @@ static void kosm_gpu_frame_free(struct kosm_gpu *g, struct kosm_frame_buffer *fb
 	}
 	memset(fb, 0, sizeof(*fb));
 	fb->dmabuf_fd = -1;
-}
-
-/* A picture of two planes, luma then interleaved chroma of half its rows; cpp
- * is the bytes of a luma sample. Returns the rows of both. */
-static uint32_t kosm_gpu_frame_layout(struct kosm_frame_buffer *fb, uint32_t width, uint32_t height, uint32_t cpp) {
-	const uint32_t luma_rows = (height + 1u) & ~1u;
-	memset(fb, 0, sizeof(*fb));
-	fb->dmabuf_fd = -1;
-	fb->pitch = (((width + 1u) & ~1u) * cpp + KOSM_FRAME_ALIGN - 1u) & ~(KOSM_FRAME_ALIGN - 1u);
-	fb->uv_offset = fb->pitch * luma_rows;
-	return luma_rows + luma_rows / 2u;
 }
 
 /* Kosmodrom learns of the buffer's pages. Without that the CPU fills it. */

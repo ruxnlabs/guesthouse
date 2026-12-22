@@ -96,11 +96,31 @@ static VAStatus kosm_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile prof
 	return VA_STATUS_SUCCESS;
 }
 
+/* The largest picture whose surface gets memory: the kernel driver makes
+ * buffers of 8192 rows of both planes and 64 MiB at most (PVG_MAX_SIDE and
+ * PVG_SURFACE_MAX_BYTES in ../driver/pvg.h). A browser asks once and decodes
+ * larger videos itself. One that finds out in the middle of a video, when a
+ * site goes over to 8K, shows an error instead. So a profile that may have 10
+ * bits, as AV1's one does, ends where those do: with 5120x2880 and what is
+ * upright up to 3840, and not with 7680x4320. Without such memory pictures
+ * stay with the host, which has no such limit. */
+static void picture_limits(struct kosm_va_driver *d, const struct kosm_va_profile *p, uint32_t *w, uint32_t *h) {
+	*w = *h = VDEC_MAX_SIDE;
+	if (!kosm_gpu_open(&d->gpu)) return;
+	if (p->ten_bit) *w = 5120;
+	*h = p->ten_bit ? 4368 : 5460;
+}
+
 static VAStatus kosm_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint,
 					 VAConfigAttrib *attrib_list, int num_attribs) {
 	const struct kosm_va_profile *p = profile_find(drv_of(ctx), profile);
 	if (!p) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 	if (entrypoint != VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+	struct kosm_va_driver *d = drv_of(ctx);
+	uint32_t max_w, max_h;
+	pthread_mutex_lock(&d->lock);
+	picture_limits(d, p, &max_w, &max_h);
+	pthread_mutex_unlock(&d->lock);
 	for (int i = 0; i < num_attribs; i++) {
 		switch (attrib_list[i].type) {
 		case VAConfigAttribRTFormat:
@@ -112,10 +132,10 @@ static VAStatus kosm_GetConfigAttributes(VADriverContextP ctx, VAProfile profile
 			attrib_list[i].value = VA_DEC_SLICE_MODE_NORMAL;
 			break;
 		case VAConfigAttribMaxPictureWidth:
-			attrib_list[i].value = VDEC_MAX_SIDE;
+			attrib_list[i].value = max_w;
 			break;
 		case VAConfigAttribMaxPictureHeight:
-			attrib_list[i].value = VDEC_MAX_SIDE;
+			attrib_list[i].value = max_h;
 			break;
 		default:
 			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
@@ -123,6 +143,25 @@ static VAStatus kosm_GetConfigAttributes(VADriverContextP ctx, VAProfile profile
 		}
 	}
 	return VA_STATUS_SUCCESS;
+}
+
+/* Whether the host has a decoder left for one more video, also when that one
+ * and those there are go over to 4K. Chromium makes a config whenever a video
+ * begins or a site changes its size, and takes its own decoder when it gets
+ * none. Refused later, by vaCreateContext, a video that already played ends
+ * with an error. */
+static bool config_has_room(const struct kosm_va_driver *d) {
+	uint64_t area = KOSM_VDEC_CONFIG_AREA;
+	for (uint32_t i = 0; i < KOSM_VA_MAX_CONFIGS; i++) {
+		uint64_t of_this = 0;
+		if (!d->configs[i].used) continue;
+		for (int k = 0; k < KOSM_VA_MAX_CONTEXTS; k++) {
+			const struct kosm_va_context *c = &d->contexts[k];
+			if (c->used && c->config_id == KOSM_VA_CONFIG_BASE + i) of_this += (uint64_t)c->width * c->height;
+		}
+		area += of_this > KOSM_VDEC_CONFIG_AREA ? of_this : KOSM_VDEC_CONFIG_AREA;
+	}
+	return area <= KOSM_VDEC_MAX_AREA;
 }
 
 static VAStatus kosm_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint,
@@ -144,6 +183,11 @@ static VAStatus kosm_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEnt
 	}
 
 	pthread_mutex_lock(&d->lock);
+	/* Of HEVC browsers have no decoder of their own: it gets what is left. */
+	if (p->codec != VDEC_CODEC_HEVC && !config_has_room(d)) {
+		pthread_mutex_unlock(&d->lock);
+		return VA_STATUS_ERROR_HW_BUSY;
+	}
 	for (int i = 0; i < KOSM_VA_MAX_CONFIGS; i++) {
 		if (!d->configs[i].used) {
 			d->configs[i].used = true;
@@ -319,8 +363,17 @@ static VAStatus kosm_CreateContext(VADriverContextP ctx, VAConfigID config_id, i
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	}
+	/* The host's decoders share a budget. A video beyond it is better heard
+	 * of here than at the first picture: the program has not begun yet. */
+	uint64_t area = (uint64_t)picture_width * (uint64_t)picture_height;
+	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++)
+		if (d->contexts[i].used) area += (uint64_t)d->contexts[i].width * d->contexts[i].height;
+	if (area > KOSM_VDEC_MAX_AREA) {
+		pthread_mutex_unlock(&d->lock);
+		return VA_STATUS_ERROR_HW_BUSY;
+	}
 	/* The channel has one owner at a time: another program that decodes
-	 * now is better heard of here than at the first picture. */
+	 * now is better heard of here, too. */
 	if (!vdec_ensure_fd(d)) {
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_HW_BUSY;

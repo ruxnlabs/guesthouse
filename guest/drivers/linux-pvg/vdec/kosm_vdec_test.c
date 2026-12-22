@@ -255,6 +255,8 @@ int main(int argc, char **argv) {
 	only_what_the_host_decodes_is_offered();
 	a_vp9_frame_goes_out_as_it_is();
 	a_surface_has_its_own_picture_or_none();
+	videos_beyond_the_budget_are_refused_at_once();
+	the_largest_picture_has_a_surface();
 	an_av1_frame_finds_its_tiles_and_its_surface();
 	av1_references_are_the_ones_meant(20000);
 	av1_refuses_what_it_cannot_say();

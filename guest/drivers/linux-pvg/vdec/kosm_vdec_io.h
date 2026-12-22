@@ -8,7 +8,9 @@
 
 #define KOSM_VA_MAX_CONFIGS   16
 #define KOSM_VA_MAX_CONTEXTS  16
-#define KOSM_VA_MAX_SURFACES  256	/* a browser holds about 30 a video */
+/* A browser holds about 30 a video. Chromium takes one it does not get in the
+ * middle of a video for "all in use" and waits: enough for every context. */
+#define KOSM_VA_MAX_SURFACES  1024
 #define KOSM_VA_MAX_BUFFERS   2048
 #define KOSM_VA_MAX_IMAGES    32
 #define KOSM_VA_MAX_SLICES    600	/* the most an HEVC picture has */
@@ -22,6 +24,12 @@
 /* A program asks for every profile several times over. */
 #define KOSM_VDEC_ASK_AGAIN_S 10
 #define KOSM_VDEC_MIN_SIDE    64		/* VideoToolbox makes no VP9 or AV1 decoder for less */
+
+/* Pictures of all videos together (mac/vdec's MAX_PICTURE_AREA): two of
+ * 8192x4320, eight of 3840x2160. */
+#define KOSM_VDEC_MAX_AREA    ((uint64_t)2 * 8192 * 4320)
+/* What a config has of it at least: its video may go over to 4K. */
+#define KOSM_VDEC_CONFIG_AREA ((uint64_t)3840 * 2160)
 
 /* =========================================================================
  * Profiles
