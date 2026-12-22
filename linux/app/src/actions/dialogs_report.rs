@@ -109,6 +109,28 @@ pub fn open_report(app: &mut App) {
     });
 }
 
+/// Send Report from outside the window, a screen's menu for one: it can't see what is open here. What
+/// there is only to read makes way. Anything half done stays, and a message says why no report opens.
+pub fn report_asked(app: &mut App) {
+    let done = match &app.areas.dialogs.open {
+        Some(Open::Report(report)) => report.done(),
+        Some(Open::About | Open::Shortcuts | Open::PluginDetails(_)) => true,
+        Some(Open::Log(..)) | None => false,
+    };
+    if done {
+        app.areas.dialogs.open = None;
+    }
+    let writing = |app: &App| matches!(app.areas.dialogs.open, Some(Open::Report(_)));
+    if writing(app) {
+        // The one asked for is there already.
+        return;
+    }
+    open_report(app);
+    if !writing(app) {
+        app.toast("Finish or close what is open first, then send the report.");
+    }
+}
+
 /// Gathers again for what's chosen now. It's only reading, so it can run as often as a choice changes.
 fn look(app: &mut App) {
     let Some(report) = report_mut(app) else { return };

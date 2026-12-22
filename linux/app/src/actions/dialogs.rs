@@ -8,7 +8,7 @@
 #[path = "dialogs_report.rs"]
 mod report;
 
-pub use report::{Report, open_report};
+pub use report::{Report, open_report, report_asked};
 
 use crate::app::{App, Message};
 use crate::shell::{self, prefs};

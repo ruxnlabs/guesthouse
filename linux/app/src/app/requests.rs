@@ -174,7 +174,7 @@ impl App {
             }
             AppRequest::Report => {
                 self.palette = None;
-                crate::actions::dialogs::open_report(self);
+                crate::actions::dialogs::report_asked(self);
             }
         }
     }
