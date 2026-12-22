@@ -3,6 +3,7 @@
 use crate::message::{DecodeError, MOST_SLOTS, Message};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{
     self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
@@ -12,6 +13,7 @@ use std::io::{self, ErrorKind, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::time::Duration;
 
 /// What the socket is called in a VM's run folder.
 pub const SOCKET_NAME: &str = "frames.sock";
@@ -79,6 +81,16 @@ pub struct FrameSocket(OwnedFd);
 impl FrameSocket {
     pub fn connect(path: &Path) -> io::Result<Self> {
         let socket = new_socket()?;
+        net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+        Ok(Self(socket))
+    }
+
+    /// As [`Self::connect`], but a producer whose queue of viewers is full is only waited for this long,
+    /// and so is one that takes no messages after that.
+    pub fn connect_within(path: &Path, wait: Duration) -> io::Result<Self> {
+        let socket = new_socket()?;
+        // The wait for a place in the queue is a send's, to the kernel.
+        set_socket_timeout(&socket, Timeout::Send, Some(wait))?;
         net::connect(&socket, &SocketAddrUnix::new(path)?)?;
         Ok(Self(socket))
     }
@@ -178,6 +190,26 @@ mod tests {
         let (producer, viewer) = FrameSocket::pair().unwrap();
         drop(producer);
         assert_eq!(viewer.receive().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_producer_that_takes_no_viewers_is_not_waited_for_without_end() {
+        let folder = std::env::temp_dir().join(format!("frame-socket-full-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(SOCKET_NAME);
+        let _listener = FrameListener::bind(&path).unwrap();
+        let wait = Duration::from_millis(50);
+        // The queue holds its backlog and one more.
+        let mut waiting = Vec::new();
+        let refused = loop {
+            match FrameSocket::connect_within(&path, wait) {
+                Ok(viewer) => waiting.push(viewer),
+                Err(error) => break error,
+            }
+            assert!(waiting.len() < 16);
+        };
+        assert_eq!(refused.kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
