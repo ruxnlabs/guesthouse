@@ -36,6 +36,9 @@ impl GuesthouseView {
             }
             _ => return false,
         };
+        if let Some(at) = self.menu_at {
+            self.show_entry(&entries, at);
+        }
         cx.notify();
         true
     }

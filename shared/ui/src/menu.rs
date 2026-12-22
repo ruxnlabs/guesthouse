@@ -222,6 +222,11 @@ pub(crate) fn step(entries: &[Entry], at: Option<usize>, by: isize) -> Option<us
     None
 }
 
+/// Where entry `at` stands among the list's children, which the lines between entries are too.
+pub(crate) fn place(entries: &[Entry], at: usize) -> usize {
+    at + entries.iter().take(at + 1).skip(1).filter(|entry| entry.line).count()
+}
+
 fn width(kind: MenuKind) -> f32 {
     match kind {
         MenuKind::Power => 262.0,
@@ -263,6 +268,7 @@ fn menu(kind: MenuKind, cx: &PageCx) -> AnyElement {
         .w(px(width(kind)))
         .max_h(px(cx.room.height - EDGE))
         .overflow_y_scroll()
+        .track_scroll(cx.menu_scroll)
         .p(px(6.0))
         .rounded(px(18.0))
         .bg(p.modal_bg)
@@ -393,6 +399,13 @@ mod tests {
             ways.map(|ask| PowerEntryVm { label: format!("{ask:?}"), ask, enabled: true }).to_vec();
         let lines: Vec<bool> = entries(MenuKind::Power, &model, false).iter().map(|e| e.line).collect();
         assert_eq!(lines, [false, false, true, false]);
+    }
+
+    #[test]
+    fn the_lines_between_entries_count_where_one_stands() {
+        let list = entries(MenuKind::Switch, &model(), false);
+        let places: Vec<usize> = (0..list.len()).map(|at| place(&list, at)).collect();
+        assert_eq!(places, [0, 1, 3, 4], "a line is over All Machines");
     }
 
     #[test]

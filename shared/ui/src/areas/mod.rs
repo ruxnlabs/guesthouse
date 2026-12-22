@@ -70,8 +70,10 @@ pub struct PageCx<'a> {
     pub(crate) picker: Option<Picker>,
     /// Set as the open menu is drawn: its button may have gone from the page.
     pub(crate) menu_drawn: &'a Cell<bool>,
-    /// Where the palette's list is scrolled to.
+    /// Where the lists of the palette, the open menu and the machine bar are scrolled to.
     pub(crate) palette_scroll: &'a ScrollHandle,
+    pub(crate) menu_scroll: &'a ScrollHandle,
+    pub(crate) bar_scroll: &'a ScrollHandle,
 }
 
 impl PageCx<'_> {

@@ -12,6 +12,7 @@ use crate::color_picker::Picker;
 use crate::fields;
 use crate::line_edit::LineEdit;
 use crate::local::{Act, Filter, Local, MenuKind};
+use crate::menu;
 use crate::model::{AppModel, UiAction};
 use crate::overview::log_opened;
 use crate::preview_release::{self, DrawnPreviews};
@@ -57,6 +58,10 @@ pub struct GuesthouseView {
     /// The page's scroll, moved to its end when the host changes `AppModel::page_to_end`.
     page_scroll: ScrollHandle,
     palette_scroll: ScrollHandle,
+    menu_scroll: ScrollHandle,
+    bar_scroll: ScrollHandle,
+    /// The machine the bar was last scrolled to, by its place there, and how wide the window was.
+    bar_at: Option<(usize, f32)>,
     /// The screen previews drawn, let go of in GPUI when the host replaces them (`preview_release.rs`).
     previews: DrawnPreviews,
     /// Which machines All Machines shows.
@@ -108,6 +113,9 @@ impl GuesthouseView {
             path_asked: None,
             page_scroll: ScrollHandle::new(),
             palette_scroll: ScrollHandle::new(),
+            menu_scroll: ScrollHandle::new(),
+            bar_scroll: ScrollHandle::new(),
+            bar_at: None,
             previews: DrawnPreviews::default(),
             filter: Filter::default(),
             menu: None,
@@ -150,9 +158,15 @@ impl GuesthouseView {
             // A menu would lie over it, and take its keys.
             self.drop_menu();
         }
+        if next.more_menu_open && !self.model.more_menu_open {
+            self.menu_scroll.set_offset(Point::default());
+        }
+        if next.palette.open && !self.model.palette.open {
+            self.palette_scroll.set_offset(Point::default());
+        }
         // The arrow keys can choose an entry that is out of sight.
         if next.palette.open && next.palette.selected != self.model.palette.selected {
-            self.palette_scroll.scroll_to_item(next.palette.selected);
+            show_child(&self.palette_scroll, next.palette.selected, next.palette.entries.len());
         }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
@@ -253,6 +267,10 @@ impl GuesthouseView {
     pub(crate) fn commit_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(field) = self.active_field {
             self.dirty = true;
+            if field == TextFieldId::PaletteSearch {
+                // What matches is another list, whose first entry is chosen.
+                self.palette_scroll.set_offset(Point::default());
+            }
             let value = self.edit.text.clone();
             fields::write(&mut self.model, field, value.clone());
             (self.on_action)(UiAction::TextChanged { field, value });
@@ -324,6 +342,9 @@ impl GuesthouseView {
                     kind if opens => self.menu = Some(kind),
                     _ => {}
                 }
+                if opens {
+                    self.menu_opened(kind);
+                }
             }
             Local::CloseMenu => self.close_menu(),
             Local::Log(open) => {
@@ -380,6 +401,21 @@ impl GuesthouseView {
         }
         self.model.more_menu_open = false;
         self.drop_menu();
+    }
+
+    /// A menu opened: its list starts at its top, or where the entry is that shows now.
+    fn menu_opened(&self, kind: MenuKind) {
+        self.menu_scroll.set_offset(Point::default());
+        let entries = menu::entries(kind, &self.model, false);
+        if let Some(at) = entries.iter().position(|entry| entry.current) {
+            self.show_entry(&entries, at);
+        }
+    }
+
+    /// Moves the open menu's list so that its entry `at` is in sight.
+    fn show_entry(&self, entries: &[menu::Entry], at: usize) {
+        let place = |at| menu::place(entries, at);
+        show_child(&self.menu_scroll, place(at), place(entries.len() - 1) + 1);
     }
 
     /// Lets go of the window's own menu, if one is open.
@@ -447,6 +483,7 @@ impl GuesthouseView {
             }
             UiAction::OpenPalette => {
                 self.close_menu();
+                self.palette_scroll.set_offset(Point::default());
                 self.model.palette.open = true;
                 self.start_edit(TextFieldId::PaletteSearch, self.model.palette.query.clone());
                 window.focus(&self.focus_handle, cx);
@@ -497,6 +534,16 @@ fn its_sheet_open(model: &AppModel, field: TextFieldId) -> Option<bool> {
         TextFieldId::Dialogs(_) => Some(model.areas.dialogs.open.is_some()),
         _ => None,
     }
+}
+
+/// Moves a list so that its child `n` of `count` is in sight. At an end the list's own space shows too.
+fn show_child(list: &ScrollHandle, n: usize, count: usize) {
+    if n == 0 {
+        list.set_offset(Point::default());
+    } else if n + 1 == count {
+        list.scroll_to_bottom();
+    }
+    list.scroll_to_item(n);
 }
 
 impl Focusable for GuesthouseView {
