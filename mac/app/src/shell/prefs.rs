@@ -136,6 +136,8 @@ impl Prefs {
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .unwrap_or_default();
+        // An older app kept a color while it was half typed. The theme starts from its own there.
+        prefs.custom_colors = prefs.custom_colors.or_last(&guesthouse_ui::CustomThemeColors::default());
         let suite = Some(screen_defaults_suite(custom_support_dir));
         prefs.show_screen_statistics =
             shell.defaults_get_bool(suite, "showScreenStatistics", prefs.show_screen_statistics);

@@ -20,7 +20,6 @@ use guesthouse_ui::{PaletteShows, TabId, TextFieldId, UiAction};
 
 use crate::app::App;
 use crate::app::palette::{ALL_MACHINES, MACHINE_BAR};
-use crate::shell::prefs::{AppSurface, AppThemeMode};
 
 #[derive(Default)]
 pub struct AreaState {
@@ -184,29 +183,10 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.areas.new_machine.close();
             }
         }
-        UiAction::SetTheme(flavor) => {
-            use guesthouse_ui::ThemeFlavor;
-            app.prefs.theme = match flavor {
-                ThemeFlavor::System => AppThemeMode::System,
-                ThemeFlavor::Light => AppThemeMode::Light,
-                ThemeFlavor::Dark => AppThemeMode::Dark,
-                ThemeFlavor::Custom => AppThemeMode::Custom,
-            };
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
-        UiAction::SetAccent(accent) => {
-            app.prefs.accent = accent;
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
-        UiAction::SetBackdrop(mode) => {
-            use guesthouse_ui::BackdropMode;
-            app.prefs.surface = match mode {
-                BackdropMode::FrostedGlass => AppSurface::Frosted,
-                BackdropMode::Subtle => AppSurface::Subtle,
-                BackdropMode::Solid => AppSurface::Solid,
-            };
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
+        UiAction::SetTheme(flavor) => look::set_theme(app, flavor),
+        UiAction::SetAccent(accent) => look::set_accent(app, accent),
+        UiAction::SetBackdrop(mode) => look::set_backdrop(app, mode),
+        UiAction::ApplyCustomThemePreset(preset) => look::start_from(app, &preset),
         UiAction::ToggleAutoUpdate => {
             app.prefs.auto_check_updates = !app.prefs.auto_check_updates;
             app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
@@ -247,22 +227,10 @@ pub fn act(app: &mut App, action: UiAction) {
             TextFieldId::Network(nf) => network::set_field(app, nf, value),
             TextFieldId::Devices(df) => devices::set_field(app, df, value),
             TextFieldId::NewMachine(nf) => new_machine::set_field(app, nf, value),
-            TextFieldId::CustomBgColor => {
-                app.prefs.custom_colors.bg = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
-            TextFieldId::CustomSurfaceColor => {
-                app.prefs.custom_colors.surface = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
-            TextFieldId::CustomTextColor => {
-                app.prefs.custom_colors.text = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
-            TextFieldId::CustomAccentColor => {
-                app.prefs.custom_colors.accent = value;
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
+            TextFieldId::CustomBgColor
+            | TextFieldId::CustomSurfaceColor
+            | TextFieldId::CustomTextColor
+            | TextFieldId::CustomAccentColor => look::set_color(app, field, value),
             _ => {}
         },
         UiAction::Display(da) => display::act(app, da),

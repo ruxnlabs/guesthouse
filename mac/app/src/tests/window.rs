@@ -5,7 +5,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use guesthouse_ui::{PaletteEntryVm, PaletteShows, TabId, UiAction};
+use guesthouse_ui::{
+    CustomThemeColors, PaletteEntryVm, PaletteShows, TabId, TextFieldId, ThemeFlavor, UiAction,
+};
 
 use super::{make_test_app, write_test_machine};
 use crate::app::App;
@@ -20,6 +22,11 @@ fn two_machines(support: &Path) -> App {
     let mut app = make_test_app(support, Arc::new(MockShell::new()));
     app.agent_connected = true;
     app
+}
+
+/// The app as its next start finds it.
+fn started_again(support: &Path) -> App {
+    make_test_app(support, Arc::new(MockShell::new()))
 }
 
 fn send(app: &mut App, action: UiAction) {
@@ -42,8 +49,7 @@ fn entries(app: &mut App) -> Vec<PaletteEntryVm> {
 /// for All Machines over Settings it closes that first.
 fn enter(app: &mut App, query: &str) {
     send(app, UiAction::OpenPalette);
-    let field = guesthouse_ui::TextFieldId::PaletteSearch;
-    send(app, UiAction::TextChanged { field, value: query.into() });
+    send(app, UiAction::TextChanged { field: TextFieldId::PaletteSearch, value: query.into() });
     let model = app.build_model();
     let marked = &model.palette.entries[model.palette.selected];
     assert_eq!(marked.title, query);
@@ -60,9 +66,9 @@ fn the_machine_bar_is_on_until_turned_off_and_stays_off_after_a_restart() {
     assert!(app.build_model().machine_bar);
     send(&mut app, UiAction::ToggleMachineBar);
     assert!(!app.build_model().machine_bar);
-    assert!(!make_test_app(tmp.path(), Arc::new(MockShell::new())).build_model().machine_bar);
+    assert!(!started_again(tmp.path()).build_model().machine_bar);
     send(&mut app, UiAction::ToggleMachineBar);
-    assert!(make_test_app(tmp.path(), Arc::new(MockShell::new())).build_model().machine_bar);
+    assert!(started_again(tmp.path()).build_model().machine_bar);
 }
 
 #[test]
@@ -173,4 +179,61 @@ fn without_a_machine_the_palette_has_no_machine_pages_and_no_bar() {
     let keys: Vec<String> = entries(&mut app).into_iter().map(|entry| entry.key).collect();
     assert!(keys.iter().all(|key| key.starts_with("cmd:")), "{keys:?}");
     assert!(!keys.contains(&"cmd:machine-bar".to_owned()) && !keys.contains(&"cmd:all-machines".to_owned()));
+}
+
+#[test]
+fn a_preset_fills_in_the_custom_theme_and_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    for (preset, colors) in
+        [("light", CustomThemeColors::light_preset()), ("dark", CustomThemeColors::dark_preset())]
+    {
+        send(&mut app, UiAction::ApplyCustomThemePreset(preset.into()));
+        for model in [app.build_model(), started_again(tmp.path()).build_model()] {
+            assert_eq!(model.custom_theme, colors);
+            assert_eq!(model.theme, ThemeFlavor::Custom);
+        }
+    }
+    send(&mut app, UiAction::ApplyCustomThemePreset("sepia".into()));
+    assert_eq!(app.build_model().custom_theme, CustomThemeColors::dark_preset());
+}
+
+#[test]
+fn a_color_is_kept_once_it_is_one_and_never_half_typed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    let was = app.build_model().custom_theme;
+    let kept = |app: &App| {
+        let now = app.build_model().custom_theme;
+        assert_eq!(started_again(tmp.path()).build_model().custom_theme, now);
+        now
+    };
+    let mut typed = |field, value: &str| {
+        send(&mut app, UiAction::TextChanged { field, value: value.into() });
+        kept(&app)
+    };
+    for half in ["", "#", "#ff8", "#ff880", "#ff88000", "orange", "#ff88gg"] {
+        assert_eq!(typed(TextFieldId::CustomAccentColor, half), was, "{half}");
+    }
+    assert_eq!(typed(TextFieldId::CustomAccentColor, "#ff8800").accent, "#ff8800");
+    assert_eq!(typed(TextFieldId::CustomBgColor, "#101010").bg, "#101010");
+    assert_eq!(typed(TextFieldId::CustomSurfaceColor, "#202020").surface, "#202020");
+    assert_eq!(typed(TextFieldId::CustomTextColor, "f0f0f0").text, "f0f0f0");
+    // Deleting a digit again changes nothing that is kept.
+    assert_eq!(typed(TextFieldId::CustomAccentColor, "#ff880").accent, "#ff8800");
+}
+
+#[test]
+fn a_half_typed_color_from_an_older_app_becomes_the_theme_s_own_and_the_rest_stay() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        Prefs::file_path(tmp.path()),
+        r##"{"theme": "custom", "custom_colors": {"bg": "#12", "surface": "#223344", "text": "", "accent": "#ff8800"}}"##,
+    )
+    .unwrap();
+    let model = started_again(tmp.path()).build_model();
+    let own = CustomThemeColors::default();
+    assert_eq!(model.theme, ThemeFlavor::Custom);
+    let colors = CustomThemeColors { surface: "#223344".into(), accent: "#ff8800".into(), ..own };
+    assert_eq!(model.custom_theme, colors);
 }
