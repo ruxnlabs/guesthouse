@@ -92,9 +92,10 @@ fn hook(button: WindowButton, el: Stateful<Div>, emit: &dyn Fn() -> Emit) -> Sta
     el.on_click(move |_, window, cx| emit(action.clone(), window, cx))
 }
 
-/// Empty bar, which moves the window.
-fn drag(area: Div) -> Div {
-    let area = area.window_control_area(WindowControlArea::Drag);
+/// Under all of the bar, what moves the window. What can be pressed is over it and occludes it: the
+/// system takes a press on a point of it for its own, also where a button is drawn over that point.
+fn drag_area() -> Div {
+    let area = div().absolute().inset_0().window_control_area(WindowControlArea::Drag);
     #[cfg(target_os = "linux")]
     let area = crate::client_frame::drag_to_move(area);
     area
@@ -163,7 +164,6 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
         .pl(px(left))
         .flex()
         .items_center()
-        .child(drag(div().absolute().inset_0()))
         .children(side_buttons(&chrome.buttons.left, chrome, cx).map(|d| d.absolute().top_0().left(px(10.0))))
         .children(pill.map(|pill| match pill {
             Pill::All => all_machines(&fit, cx),
@@ -178,16 +178,18 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
         .items_center()
         .justify_end()
         .gap(px(STEP))
-        .child(drag(div().absolute().inset_0()))
-        .child(icon_btn(
-            "tb-search",
-            Icon::Search,
-            "Search machines and commands",
-            PILL,
-            cx.model.palette.open,
-            p,
-            cx.on(UiAction::OpenPalette),
-        ))
+        .child(
+            icon_btn(
+                "tb-search",
+                Icon::Search,
+                "Search machines and commands",
+                PILL,
+                cx.model.palette.open,
+                p,
+                cx.on(UiAction::OpenPalette),
+            )
+            .occlude(),
+        )
         .child(with_menu(
             icon_btn(
                 "tb-more",
@@ -198,6 +200,7 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
                 p,
                 cx.go(Local::Menu(MenuKind::App)),
             )
+            .occlude()
             .aria_expanded(cx.menu == Some(MenuKind::App)),
             PILL,
             MenuKind::App,
@@ -209,6 +212,7 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
         }));
 
     div()
+        .relative()
         .w_full()
         .h(px(TITLE_BAR))
         .flex_shrink_0()
@@ -219,6 +223,7 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
         .flex()
         .items_center()
         .gap(px(GAP))
+        .child(drag_area())
         .child(left_part)
         .children((!tabs.is_empty()).then(|| strip(tabs, &fit, cx)))
         .child(right_part)
@@ -232,6 +237,7 @@ fn bar_pill(id: &'static str, label: &str, on: bool, cx: &PageCx) -> Stateful<Di
         .id(id)
         .role(Role::Button)
         .aria_label(label.to_owned())
+        .occlude()
         .relative()
         .flex_shrink_0()
         .h(px(PILL))
@@ -294,6 +300,7 @@ fn strip(tabs: &[TabId], fit: &Fit, cx: &PageCx) -> Stateful<Div> {
     let mut strip = div()
         .id("tabs-strip")
         .role(Role::TabList)
+        .occlude()
         .when(fit.scrolls, |d| d.min_w_0().overflow_x_scroll())
         .when(!fit.scrolls, |d| d.flex_shrink_0())
         .p(px(3.0))
