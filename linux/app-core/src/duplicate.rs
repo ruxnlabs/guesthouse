@@ -114,6 +114,10 @@ pub fn staging_root(context: &Context) -> PathBuf {
 
 /// Says why this machine can't be copied now.
 fn refusal(context: &Context, source: &Machine) -> Option<Failure> {
+    // Its settings name a drive that only one machine can have, and what it runs isn't in its image.
+    if let Err(why) = crate::system_drive::needs_image(source, "It can't be duplicated") {
+        return Some(why);
+    }
     if status(context, source).state != State::Off {
         return Some(Failure::new(SHUT_DOWN_FIRST));
     }
@@ -198,6 +202,7 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         android_data: rerooted(&source.android_data, &from, &to),
         mac: unused_mac(context),
         drives: Vec::new(),
+        system_drive: None,
         extra_disks,
         start_with_pc: false,
         throwaway: source.throwaway || throwaway,

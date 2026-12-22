@@ -5,22 +5,41 @@
 use crate::agent::make_token;
 use crate::context::{Context, make_private_folder};
 use crate::failure::{Failure, Result};
+use crate::guest_driver_store::offered_version_in;
 use crate::host_drives::{look_at_system_drive, system_drive::choose};
 use crate::machine::{Machine, SystemDrive};
+use crate::settings::driver_folder;
+use crate::setup::inf::retail_version;
 use crate::tasks::{State, status};
+use crate::updates::VERSION;
 use crate::writable_copy::copy_writable;
 use std::fs;
 use std::path::Path;
 
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
+const FINISH_INSTALL: &str =
+    "Windows has not finished installing in this machine. Finish the install first, then choose a drive.";
 /// Why a drive's Windows has none of what is made of a disk image.
 const NO_IMAGE: &str = "as this machine starts from a drive of this PC and not from its disk image. Set it back to its image first";
-/// What has to be done in that Windows before its first start here, which the app can't do for it.
-pub const FIRST_STEPS: &str = "Before its first start here, start this PC from the drive, and in that Windows:\n\
-     1. Run powercfg /hibernate off as administrator, which turns Fast Startup off too.\n\
-     2. If BitLocker is on, have its recovery key at hand, as each start here asks for it.\n\
-     3. Install Guesthouse Tools, and put the token below in C:\\ProgramData\\Guesthouse\\token.txt.\n\
-     4. Shut it down, and start this PC from its own drive again.";
+
+/// What has to be done in that Windows before its first start here, which Guesthouse can't do for it. The
+/// agent's token is said after it.
+pub fn first_steps(context: &Context) -> String {
+    let driver = offered_version_in(&driver_folder(context)).map_or_else(
+        || "the version this PC's Linux has".to_owned(),
+        |version| format!("{}, which this machine uses", retail_version(&version)),
+    );
+    format!(
+        "Before its first start here, start this PC from the drive, and in that Windows:\n\
+         1. Run powercfg /hibernate off as administrator, which turns Fast Startup off too.\n\
+         2. If BitLocker is on, have its recovery key at hand: the key is in this PC's TPM, so Windows asks \
+         for it at each start here. Or suspend BitLocker.\n\
+         3. Install NVIDIA's driver {driver}.\n\
+         4. Install Guesthouse Tools with the setup of this version, {VERSION}, and put the token below in \
+         C:\\ProgramData\\Guesthouse\\token.txt.\n\
+         5. Turn it off with Shut down, and start this PC from its own drive again."
+    )
+}
 
 fn must_be_off(context: &Context, machine: &Machine) -> Result<()> {
     let now = status(context, machine);
@@ -35,6 +54,9 @@ pub fn needs_image(machine: &Machine, what: &str) -> Result<()> {
 /// Has the machine start from the drive `given`, by any path to it or its name.
 pub fn use_drive(context: &Context, machine: &mut Machine, given: &str) -> Result<()> {
     must_be_off(context, machine)?;
+    if machine.installing {
+        return Err(Failure::new(FINISH_INSTALL));
+    }
     // What is wrong with the machine is said before anything about the drive.
     let system_drive = choose(context, machine, given)?;
     look_at_system_drive(context, &system_drive)?;

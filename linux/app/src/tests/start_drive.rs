@@ -154,3 +154,15 @@ fn a_drive_that_is_in_use_or_not_this_users_says_so() {
     let Some(StorageAsk::StartDriveStep { copy, .. }) = &area(&model).asking else { panic!("no step") };
     assert!(copy.contains("ID_SERIAL}==\"Lab_SSD_1\""), "{copy}");
 }
+
+/// A printer added there would stay when that Windows starts the PC.
+#[test]
+fn this_pcs_printers_are_not_offered_to_a_windows_on_a_drive() {
+    let scratch = Scratch::new();
+    let mut app = app_on_storage(&scratch);
+    let entry = app.entry_mut("w11").unwrap();
+    entry.status = Status { state: State::Running, slot: Some(1), ..Status::default() };
+    assert!(crate::actions::devices::printers::offered(entry));
+    entry.machine.system_drive = Some(guesthouse_app_core::machine::SystemDrive::new(DRIVE, TABLE));
+    assert!(!crate::actions::devices::printers::offered(entry));
+}

@@ -146,6 +146,7 @@ pub fn choose(context: &Context, machine: &Machine, service: Service, on: bool) 
     if machine.kind != Kind::Windows {
         return Err(Failure(format!("{} {ONLY_WINDOWS}", service.key())));
     }
+    crate::system_drive::needs_image(machine, &format!("{} can't be changed", service.key()))?;
     if service == Service::Ssh
         && on
         && let Some(problem) = ssh_problem(context)

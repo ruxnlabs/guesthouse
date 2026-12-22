@@ -6,7 +6,7 @@ use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::host_drives::system_drive::{Standing, find, offer as standings};
 use guesthouse_app_core::machine::{Machine, load};
-use guesthouse_app_core::system_drive::{FIRST_STEPS, use_drive};
+use guesthouse_app_core::system_drive::{first_steps, use_drive};
 use guesthouse_ui::areas::storage::{StartDriveVm, StorageAsk};
 
 /// What a drive's row says when only the udev rule is missing.
@@ -70,7 +70,7 @@ fn choose(
     let token = std::fs::read_to_string(machine.token_file(context))?;
     let first = StorageAsk::StartDriveStep {
         title: "Before Its First Start".to_owned(),
-        body: FIRST_STEPS.to_owned(),
+        body: first_steps(context),
         copy: token.trim().to_owned(),
     };
     Ok((Box::new(machine), first))
