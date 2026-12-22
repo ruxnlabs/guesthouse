@@ -5,9 +5,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 36] = [
+const SENT_TO_THE_GUEST: [&str; 35] = [
     "SetupComplete.cmd",
-    "agent.ps1",
     "amd-media-foundation.ps1",
     "api-check.ps1",
     "autounattend.xml",
@@ -293,10 +292,9 @@ fn the_only_keys_are_the_published_ones_that_activate_nothing() {
 fn only_the_host_reaches_the_agent() {
     let setup = fs::read_to_string(guest_file("setup.ps1")).unwrap();
     assert!(setup.contains("-RemoteAddress 10.0.2.2"));
-    let agent = fs::read_to_string(guest_file("agent.ps1")).unwrap();
-    assert!(agent.contains("[string]$HostAddress = '10.0.2.2'"));
-    assert!(agent.contains("RemoteEndPoint"));
-    assert!(agent.contains("$lineMilliseconds = 10000"));
+    // The agent's own tests (app/tests/agent.rs) hold it to answering that address alone.
+    let options = fs::read_to_string(guest_file("app/src/agent.rs")).unwrap();
+    assert!(options.contains(r#"host_address: "10.0.2.2".into()"#));
 }
 
 #[test]

@@ -10,10 +10,11 @@
 //! The tests that need Windows itself, as a file in use or the registry, run only on Windows.
 #![cfg(test)]
 
-mod agent;
 mod ctl_channel;
 mod display_settings;
 mod driver_certificate;
+mod guest_tools;
+mod helpers;
 mod host_rules;
 mod install_disc;
 mod nv_files;
