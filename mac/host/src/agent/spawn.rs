@@ -198,35 +198,42 @@ impl Agent {
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
             // the request returns to the client before this worker starts.
-            let _starting = starting;
+            let starting = starting;
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
                 agent
                     .start_tpm(&launch, Some(&vmm_bin))
                     .and_then(|()| {
                         agent
                             .spawn_vmm(&id, run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
-                            .inspect(|()| agent.start_vdec(&id, &launch))
+                            .inspect(|_| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
                                 agent.stop_tpm(&launch.run_dir);
                             })
                     })
                     .inspect_err(|_| agent.stop_host(&id))
             });
-            if let Err(reason) = started {
-                crate::throwaway::cleanup_after_stop(
-                    &agent.shared.config.machines,
-                    &id,
-                    &launch.run_dir,
-                    false,
-                );
-                agent.apply(&id, Some(run), Event::StartRefused { reason });
+            match started {
+                Ok(watch) => {
+                    // Clearing up after a VMM that ended at once needs the lock.
+                    drop(starting);
+                    watch();
+                }
+                Err(reason) => {
+                    crate::throwaway::cleanup_after_stop(
+                        &agent.shared.config.machines,
+                        &id,
+                        &launch.run_dir,
+                        false,
+                    );
+                    agent.apply(&id, Some(run), Event::StartRefused { reason });
+                }
             }
         });
         Ok(())
     }
 
-    /// Starts the selected VMM process (`QEMU` or native `guesthouse-vmm`) and the threads that
-    /// watch it.
+    /// Starts the selected VMM process (`QEMU` or native `guesthouse-vmm`). Returns what starts the
+    /// threads that watch it.
     fn spawn_vmm(
         &self,
         id: &str,
@@ -235,7 +242,7 @@ impl Agent {
         launch: &mut Launch,
         vmm_kind: crate::vmm::VmmKind,
         binary: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<impl FnOnce() + use<>, String> {
         let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
         let run_dir = &launch.run_dir;
         let _ =
@@ -284,15 +291,16 @@ impl Agent {
             eprintln!("guesthouse-agent: {id}: cannot persist kosm-bus-ready marker: {err}");
         }
         let agent = self.clone();
-        let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
-        thread::spawn(move || {
-            agent.watch_child(&watch_id, run, child, &watch_dir, webdav, kosm_helpers);
-            drop(overlay);
-        });
-        let agent = self.clone();
-        let (ready_id, socket) = (id.to_string(), run_dir.join(vmm_kind.control_socket_name()));
-        thread::spawn(move || agent.wait_until_ready(&ready_id, run, &socket));
-        Ok(())
+        let (id, run_dir) = (id.to_string(), run_dir.clone());
+        Ok(move || {
+            let (ready, ready_id) = (agent.clone(), id.clone());
+            let socket = run_dir.join(vmm_kind.control_socket_name());
+            thread::spawn(move || {
+                agent.watch_child(&id, run, child, &run_dir, webdav, kosm_helpers);
+                drop(overlay);
+            });
+            thread::spawn(move || ready.wait_until_ready(&ready_id, run, &socket));
+        })
     }
 
     /// Waits for QEMU, our own child, and tells how it ended.
@@ -306,22 +314,11 @@ impl Agent {
         kosm_helpers: kosm_helpers::KosmHelperGuard,
     ) {
         let status = child.wait();
-        drop(kosm_helpers);
-        drop(webdav);
-        let _ = fs::remove_file(run_dir.join(PID_FILE));
-        let _ = fs::remove_file(run_dir.join(launch::INPUT_RING_FILE));
-        let _ = fs::remove_file(run_dir.join(launch::INPUT_WAKE_FILE));
-        let _ = fs::remove_file(run_dir.join(crate::input_ring::KOSM_BUS_INPUT_SHM_FILE));
-        let _ = fs::remove_file(run_dir.join(crate::input_ring::KOSM_BUS_INPUT_WAKE_FILE));
-        let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_STREAM_SHM_FILE));
-        let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_STREAM_WAKE_FILE));
-        let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_DROP_SPACE_WAKE_FILE));
         let event = Event::Exited(ending::of_child(run_dir, status));
-        self.share_stop(id);
-        self.stop_vdec(id, run_dir);
-        self.stop_host(id);
-        self.stop_tpm(run_dir);
-        crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
+        self.clear_up(id, run, run_dir, || {
+            drop(kosm_helpers);
+            drop(webdav);
+        });
         self.apply(id, Some(run), event);
     }
 

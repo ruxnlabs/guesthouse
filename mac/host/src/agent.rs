@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 mod adopt;
 mod alpine;
+mod clear_up;
 mod clock;
 mod diagnostics;
 mod disc;

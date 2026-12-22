@@ -164,10 +164,10 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
     if !resp.ok {
         return Err(fail(resp.error.unwrap_or_else(|| "Start failed.".to_owned())));
     }
-    let deadline = Instant::now() + if wait { START_WAIT } else { Duration::from_secs(5) };
-    let pid_file = store::run_folder(machines, id).join(crate::agent::PID_FILE);
+    let deadline = Instant::now() + START_WAIT;
+    let run_dir = store::run_folder(machines, id);
     while Instant::now() < deadline {
-        if !wait && process::read_file(&pid_file).is_some_and(|p| process::is_running(&p)) {
+        if !wait && has_its_helpers(&run_dir) {
             writeln!(out, "Starting {} in background.", machine.name)?;
             return Ok(());
         }
@@ -187,12 +187,15 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
             }
         }
     }
-    if wait {
-        Err(fail(format!("Timed out waiting for {} to start.", machine.name)))
-    } else {
-        writeln!(out, "Starting {} in background.", machine.name)?;
-        Ok(())
-    }
+    Err(fail(format!("Timed out waiting for {} to start.", machine.name)))
+}
+
+/// Whether the VMM in `run_dir` can do without the process that started it. A helper it has not
+/// connected to yet ends with that process. It writes its own pid file once it has them all.
+fn has_its_helpers(run_dir: &Path) -> bool {
+    let own = fs::read_to_string(run_dir.join(vmm::NATIVE_PID_FILE)).unwrap_or_default();
+    process::read_file(&run_dir.join(crate::agent::PID_FILE))
+        .is_some_and(|pid| own.trim() == pid.pid.to_string() && process::is_running(&pid))
 }
 
 /// Gracefully shuts down (`shutdown`) or cuts power (`force_off`) on `machine`.
@@ -242,6 +245,8 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
 }
 
 fn finish_stopped_cleanup(machines: &Path, id: &str, run_dir: &Path, pid_file: &Path) {
+    // Without the lock an agent is at this already, or the next start is.
+    let Some(_held) = snapshots::lock_ended(machines, id) else { return };
     let _ = fs::remove_file(pid_file);
     let host_pid_file = run_dir.join("host.pid");
     if process::read_file(&host_pid_file).is_none_or(|p| !process::is_running(&p)) {
@@ -512,6 +517,13 @@ mod tests {
         let host_pid_file = run_dir.join("host.pid");
         fs::write(&pid_file, "999999\n").unwrap();
         fs::write(&host_pid_file, "999999\n").unwrap();
+
+        // An agent clears up already, or the next start has the folder: nothing here is ours then.
+        let busy = fs::File::open(&machine_dir).unwrap();
+        busy.try_lock().unwrap();
+        finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file);
+        assert!(machine_dir.exists() && pid_file.exists() && host_pid_file.exists());
+        drop(busy);
 
         finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file);
 
