@@ -153,7 +153,9 @@ pub(super) fn launcher(
             };
             let file = launcher::add(context, machine, &program)?;
             let note = match (&program.launch, program.icon.is_some()) {
-                (Launch::Path { .. }, _) if running => " It is not a Start menu program, so it has no icon.",
+                (Launch::Path { .. }, false) if running => {
+                    " It is not a Start menu program, so it has no icon."
+                }
                 _ => "",
             };
             writeln!(

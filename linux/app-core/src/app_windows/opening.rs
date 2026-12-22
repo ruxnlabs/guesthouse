@@ -53,7 +53,7 @@ const NO_NAME: &str = "the program";
 
 /// A name from the program word alone: the file's name without `.exe`, the last part of a Start menu
 /// id, or a packaged app's own name out of its ID.
-fn derived_name(program: &str) -> String {
+pub fn derived_name(program: &str) -> String {
     let last = program.rsplit(['\\', '/']).next().unwrap_or(program);
     // `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App` is Microsoft's `WindowsNotepad`.
     let last = match last.split_once('!') {

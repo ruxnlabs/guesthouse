@@ -566,7 +566,7 @@ pub fn run(context: Arc<Context>, request: Request, token: Option<String>) -> Op
     let machine = super::find_machine(&context, &request.machine).ok();
     let program_name = match &machine {
         Some(machine) => opening::program_name(&context, machine, &request.program, request.start_menu),
-        None => request.program.clone(),
+        None => opening::derived_name(&request.program),
     };
     let (machine_id, machine_name) = match machine {
         Some(machine) => (machine.id, machine.name),
