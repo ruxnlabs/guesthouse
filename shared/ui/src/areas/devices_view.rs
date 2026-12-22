@@ -112,7 +112,8 @@ fn icon_card(vm: &IconPickerVm, cx: &PageCx) -> Div {
     let glyphs = div().flex().flex_wrap().gap(px(6.0)).children(MachineGlyph::ALL.into_iter().map(|glyph| {
         let chosen = glyph == current.glyph;
         let picture = if chosen {
-            img(icon_tiles::tile(MachineIcon { glyph, tint: current.tint })).size(px(ICON_BUTTON))
+            img(icon_tiles::tile(MachineIcon { glyph, tint: current.tint }, ICON_BUTTON))
+                .size(px(ICON_BUTTON))
         } else {
             img(icon_tiles::glyph(glyph, p.subtext)).size(px(ICON_GLYPH))
         };
@@ -149,7 +150,7 @@ fn icon_card(vm: &IconPickerVm, cx: &PageCx) -> Div {
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .child(img(icon_tiles::tile(current)).size(px(ICON_PREVIEW)))
+                .child(img(icon_tiles::tile(current, ICON_PREVIEW)).size(px(ICON_PREVIEW)))
                 .child(card_line(cx, "Shown beside the machine's name in the sidebar.", false)),
         )
         .child(label("GLYPH"))

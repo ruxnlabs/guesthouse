@@ -17,7 +17,7 @@ impl Main {
     pub(super) fn handle_ui_action(&mut self, action: UiAction) {
         match action {
             UiAction::CloseWindow | UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
-            UiAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            UiAction::ToggleMachineBar => self.machine_bar = !self.machine_bar,
             UiAction::SelectMachine(name) => {
                 self.more_menu_open = false;
                 self.enter(name, self.section);

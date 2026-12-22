@@ -82,7 +82,7 @@ pub fn build(app: &App) -> AppModel {
 
     let mut model = AppModel {
         title_version: format!("v{}", bundle.version),
-        sidebar_open: app.sidebar_open,
+        machine_bar: app.machine_bar,
         active_tab: app.tab,
         selected_machine: app.current().map(|e| e.machine.id.clone()),
         service,

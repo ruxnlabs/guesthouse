@@ -120,7 +120,7 @@ pub struct App {
     /// The id of the machine the window shows.
     pub selected: Option<String>,
     pub tab: TabId,
-    pub sidebar_open: bool,
+    pub machine_bar: bool,
     pub more_menu_open: bool,
     /// Changed to scroll the page to its end once (`AppModel::page_to_end`).
     pub page_to_end: u64,
@@ -191,7 +191,7 @@ impl App {
             load_errors: Vec::new(),
             selected: start.machine,
             tab: TabId::Overview,
-            sidebar_open: true,
+            machine_bar: true,
             more_menu_open: false,
             page_to_end: 0,
             activation_token: None,

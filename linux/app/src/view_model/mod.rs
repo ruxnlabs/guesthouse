@@ -40,7 +40,7 @@ pub fn build(app: &App) -> AppModel {
     }
     let mut model = AppModel {
         title_version: format!("v{VERSION}"),
-        sidebar_open: app.sidebar_open,
+        machine_bar: app.machine_bar,
         active_tab: app.tab,
         selected_machine: app.current().map(|entry| entry.machine.id.clone()),
         service: if app.loaded { ServiceView::Ready } else { ServiceView::Connecting },

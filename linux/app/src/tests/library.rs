@@ -17,8 +17,6 @@ fn the_store_s_machines_are_listed_and_the_first_is_shown() {
     assert_eq!(model.selected_machine.as_deref(), Some("w11"));
     assert_eq!(model.tabs(), crate::view_model::tabs(), "a Windows machine has every tab");
     assert_eq!(model.tabs().len(), 9);
-    // Linux has no service, so the sidebar has no dot for one.
-    assert_eq!(model.host.service_pill, None);
     assert!(model.machines[0].console.is_none());
 }
 

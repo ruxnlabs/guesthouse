@@ -49,7 +49,7 @@ pub fn build(main: &Main) -> AppModel {
 
     AppModel {
         title_version,
-        sidebar_open: main.sidebar_open,
+        machine_bar: main.machine_bar,
         active_tab: tab_for_section(main.section),
         selected_machine: main.selected.clone().or_else(|| machines.first().map(|m| m.name.clone())),
         service,

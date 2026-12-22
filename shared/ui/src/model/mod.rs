@@ -21,7 +21,8 @@ pub use host::HostText;
 pub use icon::{GuestKind, MachineGlyph, MachineIcon, MachineTint, glyph_svg};
 pub use library::{
     ConsoleVm, CredentialsVm, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
-    MachineVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm, ServiceView, UseRowVm,
+    MachineVm, MemoryShareVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm, ServiceView, SpecsVm,
+    UseRowVm,
 };
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
@@ -38,7 +39,8 @@ use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppModel {
     pub title_version: String,
-    pub sidebar_open: bool,
+    /// The machine bar shows on a machine's pages. Off, the title bar switches machines instead.
+    pub machine_bar: bool,
     pub active_tab: TabId,
     /// The chosen machine's `MachineVm::key()`.
     pub selected_machine: Option<String>,
@@ -118,12 +120,6 @@ impl AppModel {
         } else {
             tabs.first().copied().unwrap_or_default()
         }
-    }
-
-    /// Machine actions (`Open Screen`, `Start`, `Shut Down`) live once in the page masthead
-    /// (Overview and sub-tab header), never duplicated in the titlebar (#1049).
-    pub fn titlebar_has_machine_buttons(&self) -> bool {
-        false
     }
 
     /// Count of actively running or starting machines.

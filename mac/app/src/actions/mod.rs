@@ -50,7 +50,7 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        UiAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
+        UiAction::ToggleMachineBar => app.machine_bar = !app.machine_bar,
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
             if app.entry(&id).is_some() {

@@ -14,7 +14,7 @@ pub enum UiAction {
     CloseWindow,
     MinimizeWindow,
     MaximizeOrRestoreWindow,
-    ToggleSidebar,
+    ToggleMachineBar,
     SelectMachine(String),
     SelectTab(TabId),
     StartMachine(String),

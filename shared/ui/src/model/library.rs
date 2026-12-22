@@ -18,7 +18,7 @@ pub enum ServiceView {
     Ready,
 }
 
-/// Lifecycle state shown on sidebar pills and hero cards.
+/// Lifecycle state, shown wherever a machine is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MachineStatus {
     #[default]
@@ -117,6 +117,28 @@ pub struct UseRowVm {
     pub percent: Option<u8>,
 }
 
+/// What a machine is made of, each in a word or two for Overview's card. An empty one has no row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpecsVm {
+    pub graphics: String,
+    pub processor: String,
+    pub memory: String,
+    pub disk: String,
+    pub network: String,
+}
+
+/// This computer's memory and who holds it, in MiB, for Overview's memory card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryShareVm {
+    pub total: u64,
+    /// What the system and the other apps hold.
+    pub host: u64,
+    /// What the other machines hold.
+    pub others: u64,
+    /// What this machine holds now; while it is off, what it is set to have.
+    pub machine: u64,
+}
+
 /// One step row inside the in-machine install view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallStepVm {
@@ -156,7 +178,7 @@ pub struct MachineVm {
     pub name: String,
     pub system_label: String,
     pub short_tag: String,
-    /// The sidebar's tile for it: its kind's own glyph and colour, or the ones picked for it.
+    /// Its tile: its kind's own glyph and colour, or the ones picked for it.
     pub icon: MachineIcon,
     pub is_windows: bool,
     pub status: MachineStatus,
@@ -185,6 +207,10 @@ pub struct MachineVm {
     pub network_detail: String,
     pub access_summary: String,
     pub access_detail: String,
+    /// Overview's card of what the machine is made of.
+    pub specs: SpecsVm,
+    /// Overview's memory card; `None` where the host doesn't know leaves it out.
+    pub memory: Option<MemoryShareVm>,
     pub needs_restart_banner: Option<String>,
     pub install_step: Option<String>,
     pub install_detail: Option<String>,

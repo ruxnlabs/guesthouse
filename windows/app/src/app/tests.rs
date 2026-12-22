@@ -407,7 +407,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         settings_back: Page::Home,
         section: Section::Overview,
         layout: Layout::of(DEFAULT_WIDTH),
-        sidebar_open: true,
+        machine_bar: true,
         more_menu_open: false,
         selected: None,
         log: new_log(),
