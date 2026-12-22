@@ -124,6 +124,8 @@ pub fn app_windows(name: &str, running: bool) -> AppsVm {
             "{name} is off, so Windows cannot list its programs. These are the ones already in the launcher, and \
              each starts the machine when opened. The full list shows when the machine runs."
         ));
+        vm.programs = programs([("Blender 5.1", "Starts the machine to open")]);
+        return vm;
     }
     vm.programs = programs([
         ("Blender 5.1", "Open now, 2 windows"),
