@@ -42,7 +42,7 @@ public static class GpupvSessions {
 $idleCharsKept = 150
 $idleNetMilliseconds = 1000
 # The cards' own counts. Loopback is Windows talking to itself, and is none of them.
-function Get-IdleNetBytes {
+function Get-IdleTraffic {
     $sum = [long]0
     foreach ($card in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
         if ($card.NetworkInterfaceType -eq 'Loopback' -or $card.OperationalStatus -ne 'Up') { continue }
@@ -52,7 +52,7 @@ function Get-IdleNetBytes {
     $sum
 }
 $idleNetWatch = [Diagnostics.Stopwatch]::StartNew()
-$idleNetBefore = try { Get-IdleNetBytes } catch { $null }
+$idleNetBefore = try { Get-IdleTraffic } catch { $null }
 $toolsDir = Join-Path $env:ProgramFiles 'Guesthouse'
 $idleHelper = Join-Path $toolsDir 'idle-input.ps1'
 
@@ -89,7 +89,7 @@ try {
     if ($null -eq $idleNetBefore) { 'network failed' } else {
         $idleNetLeft = $idleNetMilliseconds - $idleNetWatch.ElapsedMilliseconds
         if ($idleNetLeft -gt 0) { Start-Sleep -Milliseconds $idleNetLeft }
-        $idleNetRate = ((Get-IdleNetBytes) - $idleNetBefore) * 1000 / $idleNetWatch.ElapsedMilliseconds
+        $idleNetRate = ((Get-IdleTraffic) - $idleNetBefore) * 1000 / $idleNetWatch.ElapsedMilliseconds
         'network ' + [long][Math]::Max(0, $idleNetRate)
     }
 } catch { 'network failed' }
