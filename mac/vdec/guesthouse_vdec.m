@@ -38,6 +38,7 @@ struct vdec_timing {
 #include "vdec_mach_proto.h"
 #include "vdec_parameters.h"
 #include "vdec_proto.h"
+#include "vdec_vp9.h"
 #if __has_include("kosm_bus_proto.h")
 #include "kosm_bus_proto.h"
 #else
@@ -117,16 +118,19 @@ struct vdec_session {
 	bool backpressure; /* pvg-host surface table is full; guest must FREE_SURFACE */
 	struct vdec_transport *io;
 	int send_err;
+	int dec_err; /* VideoToolbox had no picture for the unit */
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
 	 * won't precede the next queued picture. Use the SPS reorder depth. */
 	bool display_order;
 	bool lz4, prefer_raw;
 	bool iosurface;  /* zero-copy IOSurface Mach handoff to pvg-host */
-	bool ten_bit;    /* request P010 ('x420') output for HEVC Main10 */
+	bool ten_bit;    /* request P010 ('x420') output for HEVC Main10 and VP9 profile 2 */
 	uint64_t frame_count, nv12_bytes, payload_bytes;
 	uint32_t reorder;
 	struct h264_order order;
+	struct vp9_format vp9; /* what `dec` was made for */
+	uint8_t vp9_have;      /* the reference slots that hold a picture */
 	struct vdec_held held[MAX_HELD];
 	size_t nheld;
 	struct vdec_exported exported[VDEC_MACH_MAX_SLOTS];
@@ -558,7 +562,7 @@ static void handle_client(int fd) {
 			for (int i = 0; i < MAX_SESSIONS; i++) {
 				if (!sessions[i].active) { slot = &sessions[i]; break; }
 			}
-			if (!slot || (hdr.extra != VDEC_CODEC_H264 && hdr.extra != VDEC_CODEC_HEVC)) {
+			if (!slot || !codec_known(hdr.extra)) {
 				send_hdr(&io, VDEC_RSP_ERR, 0, 0, 0, 0, 0, 1);
 				free(payload);
 				continue;
@@ -576,11 +580,11 @@ static void handle_client(int fd) {
 			if ((hdr.session_id & VDEC_OPEN_IOSURFACE) != 0 && mach_connect(false)) {
 				slot->iosurface = true;
 				slot->lz4 = false; /* zero-copy IOSurface mode never sends raw/LZ4 frames */
-				if ((hdr.session_id & VDEC_OPEN_10BIT) != 0 && slot->codec == VDEC_CODEC_HEVC)
+				if ((hdr.session_id & VDEC_OPEN_10BIT) != 0 && slot->codec != VDEC_CODEC_H264)
 					slot->ten_bit = true;
 			}
 			slot->logged_reorder = UINT32_MAX;
-			if (payload && hdr.payload_len > 0) {
+			if (payload && hdr.payload_len > 0 && codec_has_parameter_sets(slot->codec)) {
 				parse_and_decode(slot, payload, hdr.payload_len, 0, false);
 				ensure_decoder(slot);
 			}
@@ -602,7 +606,7 @@ static void handle_client(int fd) {
 				s->backpressure = false;
 				s->prefer_raw = (hdr.w & VDEC_DECODE_RAW) != 0;
 				bool ok = payload && hdr.payload_len > 0
-					  ? parse_and_decode(s, payload, hdr.payload_len, pts, true)
+					  ? decode_unit(s, payload, hdr.payload_len, pts)
 					  : true;
 				if (!ok || s->send_err) {
 					uint32_t code = s->backpressure ? VDEC_ERR_BACKPRESSURE
@@ -653,7 +657,8 @@ static void handle_client(int fd) {
 						send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 3);
 					} else {
 						uint32_t extra = ((uint32_t)rbytes & 0xffffu) |
-								 (((uint32_t)rbytes & 0xffffu) << 16);
+								 (((uint32_t)(rbytes + (pw & 1) * (rbytes / pw)) & 0xffffu)
+								  << 16);
 						bool ok = send_hdr(&io, VDEC_RSP_FRAME, s->id, (uint32_t)pbytes,
 								   (uint64_t)found->pts, (uint32_t)pw, (uint32_t)ph,
 								   extra) &&

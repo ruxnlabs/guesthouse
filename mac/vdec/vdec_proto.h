@@ -6,9 +6,16 @@
 
 #define VDEC_MAGIC 0x43454456u /* 'VDEC' */
 
+/* H.264 and HEVC are always there. A vdec, or a Mac, that does not decode another one answers its
+ * OPEN with ERR 1, which is how a guest finds out. */
 enum vdec_codec {
 	VDEC_CODEC_H264 = 1,
 	VDEC_CODEC_HEVC = 2,
+	/* Profiles 0 and 2 (10 bits). OPEN has no payload. A DECODE carries one frame, or a superframe
+	 * with its index, and answers with the picture of the last frame in it, also when that frame
+	 * is a hidden one. The samples are the stream's own, of whichever range it is. After an ERR
+	 * every frame that needs others is one as well, until a frame that needs none. */
+	VDEC_CODEC_VP9 = 3,
 };
 
 enum vdec_cmd {
@@ -74,10 +81,12 @@ enum vdec_cmd {
 #define VDEC_FLAG_IOSURFACE VDEC_OPEN_IOSURFACE
 #define VDEC_FEAT_IOSURFACE 0x8u
 /* Request 10-bit P010 ('P010' / kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) output for
- * HEVC Main10 streams in IOSurface mode. */
+ * HEVC Main10 and VP9 profile 2 streams in IOSurface mode. */
 #define VDEC_OPEN_10BIT 0x10u
 #define VDEC_FEAT_10BIT 0x10u
-/* ERR.extra: 1 OPEN without a free session or with an unknown codec, 2 unknown session, 3 the
+/* FRAME: rows without gaps, luma then interleaved chroma of half as many rows (rounded up). A chroma
+ * row of an odd width is one sample longer than a luma row.
+ * ERR.extra: 1 OPEN without a free session or with an unknown codec, 2 unknown session, 3 the
  * access unit was not decoded, 4 unknown command, 5 picture beyond VDEC_MAX_SIDE or budget,
  * 6 host surface table full (back-pressure: guest must release surfaces via FREE_SURFACE). */
 #define VDEC_ERR_TOO_LARGE 5u

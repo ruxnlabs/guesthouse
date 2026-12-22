@@ -19,6 +19,7 @@ fn main() {
         "vdec_mach_proto.h",
         "vdec_parameters.h",
         "vdec_proto.h",
+        "vdec_vp9.h",
         "../../shared/kosm-bus-proto/include/kosm_bus_proto.h",
         "../../shared/kosm-bus-proto/include/kosm_bus_proto_services.h",
     ] {

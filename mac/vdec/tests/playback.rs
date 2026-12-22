@@ -167,7 +167,9 @@ fn full_range_and_main10_are_delivered_as_video_range_nv12() {
     let mut decoder = Decoder::start("colour");
     let full: &[u8] = include_bytes!("full.h264");
     let main10: &[u8] = include_bytes!("main10.hevc");
-    for (codec, clip) in [(1, full), (2, main10)] {
+    // VP9 is limited range in both of its profiles here (16/235 and 64/940).
+    let profile2: &[u8] = include_bytes!("profile2.vp9");
+    for (codec, clip) in [(1, full), (2, main10), (3, profile2)] {
         let id = decoder.open(codec);
         decoder.send(DECODE, id, 0, 0, clip);
         let h = decoder.reply();
@@ -182,6 +184,103 @@ fn full_range_and_main10_are_delivered_as_video_range_nv12() {
         assert!(decoder.frames(id).is_empty());
         assert!(decoder.command(id, CLOSE).is_empty());
     }
+}
+
+// libvpx. The same grey 128x96 frames with the square: a key frame, a superframe of a hidden frame
+// (to slot 2) and a shown one, a frame on its own. Then a key frame of 193x129.
+const VP9: &[u8] = include_bytes!("hidden.vp9");
+const VP9_AT: [usize; 5] = [0, 54, 103, 119, 177];
+
+/// One DECODE: the command of its last answer and the frames before it.
+fn vp9(decoder: &mut Decoder, id: u32, pts: i64, unit: &[u8]) -> (u32, Vec<(u32, u32, Vec<u8>)>) {
+    decoder.send(DECODE, id, pts, 0, unit);
+    let mut frames = vec![];
+    loop {
+        let h = decoder.reply();
+        assert_eq!(h[2], id);
+        if h[1] != 0x82 {
+            assert_eq!(h[3], 0);
+            return (h[1], frames);
+        }
+        assert_eq!(i64::from(h[4]) | (i64::from(h[5]) << 32), pts);
+        // A chroma row holds pairs of samples, also where the picture's width is odd.
+        assert_eq!(h[3], h[6] * h[7] + h[6].div_ceil(2) * 2 * h[7].div_ceil(2));
+        let mut nv12 = vec![0; h[3] as usize];
+        decoder.1.read_exact(&mut nv12).unwrap();
+        frames.push((h[6], h[7], nv12));
+    }
+}
+
+/// Where the white square begins in the row through its middle.
+fn square(frame: &(u32, u32, Vec<u8>)) -> Option<usize> {
+    let row = 48 * frame.0 as usize;
+    frame.2[row..row + frame.0 as usize].iter().position(|luma| *luma > 180)
+}
+
+#[test]
+fn vp9_gives_a_picture_for_every_unit_and_takes_a_new_size_at_a_key_frame() {
+    let mut decoder = Decoder::start("vp9");
+    let id = decoder.open(3);
+    let at = VP9_AT;
+    let unit = |n: usize| &VP9[at[n]..at[n + 1]];
+    let (hidden, shown) = (&VP9[54..54 + 27], &VP9[54 + 27..54 + 45]);
+    // As a demuxer hands it over: the superframe is one picture, the shown one.
+    let mut whole = vec![];
+    for n in 0..4 {
+        let (end, mut frames) = vp9(&mut decoder, id, n as i64, unit(n));
+        assert_eq!((end, frames.len()), (0x83, 1), "unit {n}");
+        whole.push(frames.remove(0));
+    }
+    assert_eq!(
+        whole.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+        [(128, 96), (128, 96), (128, 96), (193, 129)]
+    );
+    assert_eq!(whole.iter().map(square).collect::<Vec<_>>(), [Some(12), Some(16), Some(20), Some(12)]);
+    // As a VA-API program does: frame by frame, a picture for the hidden one too. Time starts again.
+    let mut split = vec![];
+    // show_existing_frame of slot 2, as a frame of its own.
+    for (n, frame) in [unit(0), hidden, shown, unit(2), &[0x8a]].into_iter().enumerate() {
+        let (end, mut frames) = vp9(&mut decoder, id, n as i64 - 9, frame);
+        assert_eq!((end, frames.len()), (0x83, 1), "frame {n}");
+        split.push(frames.remove(0));
+    }
+    assert!(split[0] == whole[0] && split[2] == whole[1] && split[3] == whole[2]);
+    assert!(split[4] == split[1] && square(&split[1]) > square(&split[3]));
+    assert!(decoder.command(id, DRAIN).is_empty());
+    assert!(decoder.command(id, FLUSH).is_empty());
+    assert!(decoder.command(id, CLOSE).is_empty());
+}
+
+#[test]
+fn vp9_says_error_until_a_whole_frame_when_a_reference_is_missing() {
+    let mut decoder = Decoder::start("vp9-lost");
+    let id = decoder.open(3);
+    let at = VP9_AT;
+    let unit = |n: usize| &VP9[at[n]..at[n + 1]];
+    let is_error = |decoder: &mut Decoder, what: &str, unit: &[u8]| {
+        assert_eq!(vp9(decoder, id, 0, unit), (0x84, vec![]), "{what}");
+    };
+    let is_picture = |decoder: &mut Decoder, what: &str, unit: &[u8]| {
+        let (end, frames) = vp9(decoder, id, 0, unit);
+        assert_eq!((end, frames.len()), (0x83, 1), "{what}");
+    };
+    is_error(&mut decoder, "a session that starts in the middle", unit(1));
+    is_error(&mut decoder, "nothing to show yet", &[0x8a]);
+    is_picture(&mut decoder, "a key frame", unit(0));
+    is_picture(&mut decoder, "and what builds on it", unit(1));
+    // The same frame, but with a size of its own (no size taken from a reference): 130x96.
+    // 86 00 40 92 .. is refresh 1, references 0 to 2, then the bit "size as reference 0".
+    let scaled = [0x86, 0x00, 0x40, 0x90, 0x01, 0x02, 0x00, 0xbe, 0, 0, 0, 0];
+    is_error(&mut decoder, "a frame of another size than its references", &scaled);
+    is_error(&mut decoder, "a frame after one that was not decoded", unit(2));
+    is_picture(&mut decoder, "the next key frame", unit(3));
+    is_error(&mut decoder, "a frame for the size before", &[scaled.as_slice(), &[0; 8]].concat());
+    is_picture(&mut decoder, "back to the first size", unit(0));
+    is_error(&mut decoder, "a key frame without its data", &unit(0)[..12]);
+    is_error(&mut decoder, "and what builds on it", unit(1));
+    is_picture(&mut decoder, "a key frame again", unit(0));
+    is_picture(&mut decoder, "and what builds on that", unit(1));
+    assert!(decoder.command(id, CLOSE).is_empty());
 }
 
 #[test]
