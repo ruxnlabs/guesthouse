@@ -41,13 +41,8 @@ impl Main {
             }
             Message::Created(ended) => {
                 if let Some(reason) = ended {
-                    // The sheet says why. Closed, it can't, and the service has removed the machine.
-                    let name = self.making.as_mut().map(|making| {
-                        making.ended = Some(Some(reason.clone()));
-                        making.name.clone()
-                    });
-                    if let Some(name) = name.filter(|_| self.page != Page::New) {
-                        self.tell(format!("{name} couldn't be made: {reason}"), true);
+                    if let Some(making) = &mut self.making {
+                        making.ended = Some(Some(reason));
                     }
                 } else if let Some(making) = self.making.take() {
                     self.form = Form::default();
@@ -349,7 +344,7 @@ impl Main {
                     let _ = self.jobs.send(job);
                 }
             }
-            Message::NewsDone(id) if id == self.news_id => self.news = None,
+            Message::NewsDone(id) if id == self.news_id => self.put_news_away(),
             Message::NewsDone(_) => {}
             Message::OpenSettings => {
                 if self.live {
@@ -486,6 +481,7 @@ impl Main {
             }
         }
         self.follow_force_ask();
+        self.tell_failed_making();
         self.follow_remote_view();
     }
 }

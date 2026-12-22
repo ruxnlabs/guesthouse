@@ -309,6 +309,33 @@ fn a_message_goes_by_itself_and_takes_no_later_one_with_it() {
 }
 
 #[test]
+fn a_bad_message_stays_until_it_is_clicked_whatever_good_one_comes() {
+    let bad = "new couldn't be made: disk full";
+    let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
+    let mut main = test_main(two());
+    main.tell(bad, true);
+    main.tell("Copied.", false);
+    main.tell("Copied.", false);
+    assert_eq!(now(&main).as_deref(), Some("Copied."), "the last thing done is answered");
+    main.update(Message::NewsDone(main.news_id));
+    assert_eq!(now(&main).as_deref(), Some(bad));
+    // Clicked away before its time is up, the good one takes nothing with it when that comes.
+    main.tell("Copied.", false);
+    let copied = main.news_id;
+    after(&mut main, [UiAction::DismissToast]);
+    main.update(Message::NewsDone(copied));
+    assert_eq!(now(&main).as_deref(), Some(bad));
+    after(&mut main, [UiAction::DismissToast]);
+    assert_eq!(now(&main), None);
+    // A later bad one is what there is to read.
+    main.tell("first", true);
+    main.tell("Copied.", false);
+    main.tell("second", true);
+    let model = after(&mut main, [UiAction::DismissToast]);
+    assert_eq!(said(&model), None);
+}
+
+#[test]
 fn putting_a_message_away_leaves_the_restart_line() {
     let mut main = test_main(two());
     if let Ok(status) = &mut main.seen {

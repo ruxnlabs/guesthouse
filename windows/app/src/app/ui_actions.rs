@@ -46,7 +46,8 @@ impl Main {
             UiAction::CloseMoreMenu => self.more_menu_open = false,
             UiAction::OpenNewMachine => {
                 self.more_menu_open = false;
-                if !self.busy() {
+                // Why the last one failed goes, once it was said.
+                if self.making.as_ref().is_some_and(|making| making.told) {
                     self.making = None;
                 }
                 self.go(Page::New);
@@ -68,7 +69,7 @@ impl Main {
             }
             UiAction::CloseModal => self.close_the_open_one(),
             // The line that Windows has to restart isn't a message, and stays until it has.
-            UiAction::DismissToast => self.news = None,
+            UiAction::DismissToast => self.put_news_away(),
             // The page's news is a newer Guesthouse, which Settings goes on saying is out.
             UiAction::DismissNews => self.updates_step(update::Input::PutAside),
             UiAction::CopyText(text) => self.update(Message::Copy(text)),

@@ -75,7 +75,7 @@ fn a_machine_or_a_tab_leaves_all_machines_and_settings() {
 
 #[test]
 fn a_machine_just_made_is_shown_from_all_machines() {
-    let made = |name: &str| Making { name: name.into(), lines: new_log(), ended: None };
+    let made = |name: &str| Making { name: name.into(), lines: new_log(), ended: None, told: false };
     // One the list has already, and which is even the selected one.
     let mut main = in_all_machines(true);
     main.making = Some(made("win11"));
@@ -95,7 +95,7 @@ fn a_making_that_fails_is_told_wherever_the_window_is() {
     let reason = || "There isn't room for it on D:.".to_owned();
     let told = "new couldn't be made: There isn't room for it on D:.";
     let fails = |main: &mut Main| {
-        main.making = Some(Making { name: "new".into(), lines: new_log(), ended: None });
+        main.making = Some(Making { name: "new".into(), lines: new_log(), ended: None, told: false });
         main.update(Message::Created(Some(reason())));
         view_model::build(main)
     };
@@ -116,13 +116,38 @@ fn a_making_that_fails_is_told_wherever_the_window_is() {
 }
 
 #[test]
+fn a_making_that_fails_under_the_palette_is_told_by_whatever_shows_next() {
+    let run = |key: &str| UiAction::PaletteRunKey(key.into());
+    // What's done with the palette, the message it leaves, and the reason on the sheet if that shows.
+    for (next, told, on_sheet) in [
+        (run("go:ubuntu"), Some("new couldn't be made: disk full"), None),
+        (run("settings"), Some("new couldn't be made: disk full"), None),
+        (run("new"), None, Some("disk full")),
+        (UiAction::CloseModal, None, Some("disk full")),
+    ] {
+        let mut main = test_main(two());
+        after(&mut main, [UiAction::OpenNewMachine]);
+        main.making = Some(Making { name: "new".into(), lines: new_log(), ended: None, told: false });
+        after(&mut main, [UiAction::OpenPalette]);
+        main.update(Message::Created(Some("disk full".into())));
+        assert_eq!(said(&view_model::build(&main)), None, "the palette is over it");
+        let model = after(&mut main, [next]);
+        let sheet = &model.new_machine;
+        assert_eq!((said(&model), sheet.error.as_deref().filter(|_| sheet.open)), (told, on_sheet));
+        // It's said once.
+        let model = after(&mut main, [UiAction::DismissToast, UiAction::OpenNewMachine]);
+        assert_eq!((said(&model), &model.new_machine.error), (None, &None));
+    }
+}
+
+#[test]
 fn new_machine_is_ready_to_fill_in_from_the_button_and_the_palette() {
     let palette = [UiAction::OpenPalette, UiAction::PaletteRunKey("new".into())];
     for ways in [vec![UiAction::OpenNewMachine], palette.to_vec()] {
         let mut main = test_main(two());
         // One that failed before, whose reason was read then.
-        main.making =
-            Some(Making { name: "bad".into(), lines: new_log(), ended: Some(Some("disk full".into())) });
+        let ended = Some(Some("disk full".into()));
+        main.making = Some(Making { name: "bad".into(), lines: new_log(), ended, told: true });
         let model = after(&mut main, ways);
         assert!(model.new_machine.open && !model.palette.open);
         assert_eq!(main.form.choice, Some(CHOICES[0]), "the system that looks chosen is");

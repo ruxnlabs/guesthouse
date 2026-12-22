@@ -204,6 +204,8 @@ pub struct Making {
     pub name: String,
     pub lines: Log<Line>,
     pub ended: Option<Option<String>>,
+    /// Why it failed was said, by its sheet or by a message.
+    pub told: bool,
 }
 
 /// Root state for the Windows app controller.
@@ -227,6 +229,8 @@ pub struct Main {
     pub(super) rewatch: bool,
     pub account: Option<Account>,
     pub news: Option<News>,
+    /// A message that something went wrong, which a good one shows in place of for its moment.
+    held_news: Option<News>,
     /// Which news is the last, so that the end of an earlier one doesn't take it away.
     news_id: u64,
     pub deleting: Option<String>,
@@ -318,6 +322,7 @@ impl Main {
             rewatch: false,
             account: None,
             news: None,
+            held_news: None,
             news_id: 0,
             deleting: None,
             force_ask: None,

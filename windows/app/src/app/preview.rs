@@ -133,6 +133,7 @@ pub fn stage(main: &mut Main) {
                     note("Applying Windows to the disk. This takes a few minutes."),
                 ]),
                 ended,
+                told: false,
             });
         }
         new if new.starts_with("new-") => new_machine(main, new),
@@ -756,6 +757,7 @@ fn new_machine(main: &mut Main, state: &str) {
                 note("Downloading Debian 13.8.0: 397 of 794 MB"),
             ]),
             ended: None,
+            told: false,
         });
     }
 }

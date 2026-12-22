@@ -421,6 +421,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         rewatch: false,
         account: None,
         news: None,
+        held_news: None,
         news_id: 0,
         deleting: None,
         force_ask: None,
@@ -602,7 +603,7 @@ fn creation_success_closes_new_machine_modal_and_opens_machine() {
         vec![Machine { name: "win11".into(), system: System::Windows, state: State::Off, ..machine() }];
     let mut main = test_main(list);
     main.page = Page::New;
-    main.making = Some(Making { name: "win11".into(), lines: new_log(), ended: None });
+    main.making = Some(Making { name: "win11".into(), lines: new_log(), ended: None, told: false });
 
     main.update(Message::Created(None));
     assert_eq!(main.page, Page::Machine);
@@ -611,7 +612,7 @@ fn creation_success_closes_new_machine_modal_and_opens_machine() {
 
     // Failure keeps the modal open with the error shown.
     main.page = Page::New;
-    main.making = Some(Making { name: "bad".into(), lines: new_log(), ended: None });
+    main.making = Some(Making { name: "bad".into(), lines: new_log(), ended: None, told: false });
     main.update(Message::Created(Some("disk full".into())));
     assert_eq!(main.page, Page::New);
     assert_eq!(view_model::build(&main).new_machine.error.as_deref(), Some("disk full"));

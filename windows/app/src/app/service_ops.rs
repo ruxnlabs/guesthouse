@@ -253,8 +253,11 @@ impl Main {
         }
     }
 
+    /// Says something over whatever page shows: that it went well, for a moment, or that it went wrong,
+    /// until that's clicked away. A good one over a bad one gives its place back.
     pub(super) fn tell(&mut self, text: impl Into<String>, bad: bool) {
-        self.news = Some(News { text: text.into(), bad });
+        let before = self.news.replace(News { text: text.into(), bad });
+        self.held_news = before.filter(|before| before.bad).or(self.held_news.take()).filter(|_| !bad);
         self.news_id += 1;
         if bad || !self.live {
             return;
@@ -264,6 +267,29 @@ impl Main {
             std::thread::sleep(NEWS_LASTS);
             let _ = window.tell(Message::NewsDone(id));
         });
+    }
+
+    /// Takes the message away, and shows again the bad one a good one was shown in place of.
+    pub(super) fn put_news_away(&mut self) {
+        self.news = self.held_news.take();
+        // The good one's time, if it isn't up yet, isn't this one's.
+        self.news_id += 1;
+    }
+
+    /// Says why a making failed, once: its sheet does, when nothing lies over it, and a message does
+    /// anywhere else. The service has removed the machine by then.
+    pub(super) fn tell_failed_making(&mut self) {
+        let on_sheet = self.page == Page::New;
+        if on_sheet && (self.palette.is_some() || self.asking()) {
+            return;
+        }
+        let Some(making) = self.making.as_mut().filter(|making| !making.told) else { return };
+        let Some(Some(reason)) = &making.ended else { return };
+        let words = format!("{} couldn't be made: {reason}", making.name);
+        making.told = true;
+        if !on_sheet {
+            self.tell(words, true);
+        }
     }
 
     /// Asks the service for `job` on the selected machine.
@@ -573,7 +599,7 @@ impl Main {
         if !self.form.missing(&self.machine_names()).is_empty() {
             return;
         }
-        self.making = Some(Making { name: machine.name.clone(), lines: new_log(), ended: None });
+        self.making = Some(Making { name: machine.name.clone(), lines: new_log(), ended: None, told: false });
         bridge::create(machine, self.window.clone());
     }
 
