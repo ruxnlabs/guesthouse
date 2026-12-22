@@ -368,8 +368,7 @@ impl Helper {
         unsafe { WTSRegisterSessionNotification(hwnd(self.hwnd), 0) };
         let _ = std::fs::remove_file(QUIT_FILE);
         // The host shows a window as Windows draws it. One that grows out of the middle of its place would be seen in a black frame.
-        self.stilled = windows_move() == Some(true);
-        if self.stilled {
+        if windows_move() == Some(true) {
             set_windows_move(false);
         }
         self.install_hooks();

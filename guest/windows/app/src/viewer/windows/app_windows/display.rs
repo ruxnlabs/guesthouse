@@ -381,7 +381,8 @@ impl Helper {
             let _ = self.set_scale(self.original_percent);
         }
         self.put_steps_back();
-        if std::mem::take(&mut self.stilled) {
+        // What the user has it at, and not what this helper found: one before it may have been ended with no time to put it back.
+        if user_wants_windows_to_move() {
             set_windows_move(true);
         }
     }

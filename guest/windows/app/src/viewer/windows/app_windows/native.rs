@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -294,6 +295,27 @@ pub fn windows_move() -> Option<bool> {
     let read =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETANIMATION, info.cbSize, (&raw mut info).cast(), 0) };
     (read != 0).then_some(info.iMinAnimate != 0)
+}
+
+/// Whether the user's own settings have it so, as they are read at sign-in. Windows does unless it was turned off.
+pub fn user_wants_windows_to_move() -> bool {
+    let key: Vec<u16> = "Control Panel\\Desktop\\WindowMetrics\0".encode_utf16().collect();
+    let value: Vec<u16> = "MinAnimate\0".encode_utf16().collect();
+    let mut text = [0u16; 16];
+    let mut bytes = size_of_val(&text) as u32;
+    // SAFETY: the names end in a zero, and the buffer is a local of the size given.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    read != 0 || text[0] != u16::from(b'0')
 }
 
 /// Sets that until the user signs out. It is not written to the user's settings.
