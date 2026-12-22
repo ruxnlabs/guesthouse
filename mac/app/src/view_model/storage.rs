@@ -155,8 +155,10 @@ pub fn fill(app: &App, entry: &MachineEntry, disk_bytes: Option<u64>, area: &mut
     area.asking = st.asking.as_ref().filter(|(owner, _)| owner == &m.id).map(|(_, ask)| ask.clone());
 }
 
+/// The newest first, as Overview names the first row as the latest. The core lists the oldest first.
 fn map_snapshots(list: &[SnapshotShown]) -> Vec<SnapshotRowVm> {
     list.iter()
+        .rev()
         .map(|s| {
             let size = s
                 .own_bytes

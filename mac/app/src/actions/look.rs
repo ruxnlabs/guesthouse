@@ -2,14 +2,12 @@
 //! How the window looks: its theme and colors, the backdrop and the machine bar. Each choice goes
 //! into the preferences file as it is made.
 
+use guesthouse_ui::model::machine_bar_words;
 use guesthouse_ui::theme::parse_hex_rgb;
-use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ServiceView, TextFieldId, ThemeFlavor};
+use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, TextFieldId, ThemeFlavor};
 
 use crate::app::App;
 use crate::shell::prefs::{AppSurface, AppThemeMode, Prefs};
-
-const BAR_HIDDEN: &str = "Bar hidden. Switch machines from the title bar.";
-const BAR_ON: &str = "The bar is on. It shows on each machine's page.";
 
 impl App {
     /// Changes the preferences, and keeps them for the next start.
@@ -79,18 +77,20 @@ pub fn set_color(app: &mut App, field: TextFieldId, value: String) {
 /// Turns the machine bar over, and says what came of it where the window can't show it.
 pub fn toggle_machine_bar(app: &mut App) {
     app.prefer(|prefs| prefs.machine_bar = !prefs.machine_bar);
-    if !app.prefs.machine_bar {
-        app.set_toast(BAR_HIDDEN, false);
-    } else if !shows_a_machine(app) {
-        app.set_toast(BAR_ON, false);
-    } else if app.toast.as_ref().is_some_and(|(said, ..)| said == BAR_HIDDEN) {
+    if let Some(words) = machine_bar_words(app.prefs.machine_bar, shows_the_bar(app)) {
+        app.set_toast(words, false);
+    } else if app.toast.as_ref().is_some_and(|(said, ..)| says_the_bar_is_off(said)) {
         // Turned off and on again: the bar is there to see, so the message is no longer true.
         app.toast = None;
     }
 }
 
-/// Whether the window is on a machine's page. All Machines is the window's own, and the app isn't
-/// told of it.
-fn shows_a_machine(app: &App) -> bool {
-    !app.settings_open && app.current().is_some() && crate::view_model::service(app) == ServiceView::Ready
+/// Whether the page that shows has the bar while it is on: a machine's and Settings do, All Machines
+/// doesn't, and none does until the agent has said which machines there are.
+fn shows_the_bar(app: &App) -> bool {
+    !app.all_machines && crate::view_model::service(app).lists_machines()
+}
+
+fn says_the_bar_is_off(said: &str) -> bool {
+    [true, false].into_iter().any(|seen| machine_bar_words(false, seen) == Some(said))
 }

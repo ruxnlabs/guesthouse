@@ -16,7 +16,7 @@ pub mod work;
 use guesthouse_core::install::state::Phase as InstallPhase;
 use guesthouse_core::protocol::Op;
 use guesthouse_ui::areas::devices::DevicesAction;
-use guesthouse_ui::{PaletteShows, TabId, TextFieldId, UiAction};
+use guesthouse_ui::{TabId, TextFieldId, UiAction};
 
 use crate::app::App;
 use crate::app::palette::{ALL_MACHINES, MACHINE_BAR};
@@ -57,7 +57,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::ToggleMachineBar => look::toggle_machine_bar(app),
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
-            app.settings_open = false;
+            app.show_page(false);
             if app.entry(&id).is_some() {
                 app.selected = Some(id.clone());
                 crate::view_model::keep_to_offered_tabs(app);
@@ -73,7 +73,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::SelectTab(TabId::Plugins) => {}
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
-            app.settings_open = false;
+            app.show_page(false);
             app.tab = tab;
             // The ready page of a finished install stands in place of every tab until it is left.
             // Choosing a tab leaves it, as "Show the Machine" does; otherwise the tabs do nothing.
@@ -93,6 +93,10 @@ pub fn act(app: &mut App, action: UiAction) {
                     _ => {}
                 }
             }
+        }
+        UiAction::ShowAllMachines(all) => {
+            app.more_menu_open = false;
+            app.show_page(all);
         }
         UiAction::StartMachine(id) => {
             let target = (!id.is_empty()).then_some(id).or_else(|| app.current_id());
@@ -151,7 +155,7 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::AskDeleteMachine(_) => {
             // The question is on that page.
-            app.settings_open = false;
+            app.show_page(false);
             app.tab = TabId::Advanced;
             devices::act(app, DevicesAction::Remove);
         }
@@ -170,9 +174,11 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette_selected = palette.selected.saturating_add_signed(delta as isize).min(last);
         }
         UiAction::PaletteRunSelected => {
-            if let Some(id) = marked_command(app) {
+            // With the palette closed there is no entry, so Enter pressed twice runs one once.
+            let palette = app.build_model().palette;
+            if let Some(marked) = palette.entries.into_iter().nth(palette.selected) {
                 app.palette_open = false;
-                run_palette_command(app, &id);
+                run_palette_command(app, &marked.key);
             }
         }
         UiAction::PaletteRunKey(key) => {
@@ -291,19 +297,18 @@ fn close_sheets(app: &mut App) {
 
 impl App {
     /// Shows a machine's page because of something other than a click on it: a machine just made, a
-    /// second launch, a shortcut. Settings, a page too, makes way.
+    /// second launch, a shortcut. All Machines and Settings, pages too, make way, also when the
+    /// machine was the selected one already.
     pub(crate) fn show_machine(&mut self, id: &str) {
         self.selected = Some(id.to_owned());
-        self.settings_open = false;
+        self.show_page(false);
     }
-}
 
-/// The command marked in the palette. For All Machines over Settings the window asks for a
-/// `CloseModal` first, as it does from the title bar, and that has closed the palette by now.
-fn marked_command(app: &App) -> Option<String> {
-    let palette = crate::view_model::palette(app, &app.build_model().machines, true);
-    let marked = palette.entries.into_iter().nth(palette.selected)?;
-    (app.palette_open || marked.shows == PaletteShows::AllMachines).then_some(marked.key)
+    /// Shows `all` the machines, or the selected machine's page. Settings is over both, and closes.
+    fn show_page(&mut self, all: bool) {
+        self.settings_open = false;
+        self.all_machines = all;
+    }
 }
 
 pub fn tab_from_name(name: &str) -> Option<TabId> {
@@ -339,8 +344,7 @@ fn run_palette_command(app: &mut App, id: &str) {
             act(app, UiAction::SelectTab(tab));
         }
     } else if id == ALL_MACHINES {
-        // The window shows the page itself (`PaletteShows::AllMachines`); Settings makes way for it.
-        app.settings_open = false;
+        act(app, UiAction::ShowAllMachines(true));
     } else if id == MACHINE_BAR {
         look::toggle_machine_bar(app);
     } else if id == "cmd:new" {

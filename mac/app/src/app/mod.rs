@@ -123,6 +123,8 @@ pub struct App {
     pub palette_query: String,
     pub palette_selected: usize,
     pub settings_open: bool,
+    /// All Machines shows in place of the selected machine's page. Settings is over both.
+    pub all_machines: bool,
     pub dialog: Option<DialogVm>,
     pub logs: Vec<String>,
     pub updates: UpdateState,
@@ -221,6 +223,7 @@ impl App {
             palette_query: String::new(),
             palette_selected: 0,
             settings_open: false,
+            all_machines: false,
             dialog: None,
             logs: Vec::new(),
             updates: UpdateState::default(),
@@ -649,6 +652,7 @@ impl App {
             },
             AppMsg::WindowsProgress(value) => self.areas.new_machine.windows_disc.update(value),
             AppMsg::Work(msg) => actions::work::handle(self, msg),
+            AppMsg::ReportMade(made) => actions::dialogs::report_made(self, made),
             AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
@@ -658,17 +662,11 @@ impl App {
                 if label == "Driver Update" {
                     self.driver_checks.preparing = None;
                 }
-                if label == "Bug Report" {
-                    self.areas.dialogs.report_busy = false;
-                }
                 if let Some(info) = install_info {
                     self.install_states.insert(info.machine.clone(), *info);
                 }
                 match result {
                     Ok(Some(msg)) => {
-                        if label == "Bug Report" {
-                            self.areas.dialogs.report_saved = Some(msg.clone());
-                        }
                         self.push_log(format!("{label}: {msg}"));
                         self.set_toast(msg, false);
                     }
@@ -681,7 +679,7 @@ impl App {
                 if let Some(id) = machine
                     && (self.selected.is_none() || self.entry(&id).is_none())
                 {
-                    self.selected = Some(id);
+                    self.show_machine(&id);
                 }
                 self.reload_machines();
             }

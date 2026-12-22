@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use guesthouse_core::install::plan::{Guest, Step};
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
-use guesthouse_core::{auto_snapshot, network, rules};
+use guesthouse_core::{auto_snapshot, rules};
 use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
@@ -154,7 +154,6 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         activity.push("Taking longer than usual to boot…".into());
     }
 
-    let mem_gb = (m.memory_mb as f64 / 1024.0).round().max(1.0) as u64;
     let account = entry.install.as_ref().map(|i| i.account.as_str()).unwrap_or("");
     let credentials = app
         .revealed_credentials
@@ -167,11 +166,6 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         .and_then(|snap| snap.machines.iter().find(|t| t.id == m.id))
         .and_then(|t| t.resident_memory_bytes);
 
-    let net_mode = match m.network.mode {
-        network::NetworkMode::Nat => "Shared (NAT)",
-        network::NetworkMode::None => "Disconnected",
-        network::NetworkMode::Bridged => "Bridged",
-    };
     let mut ssh_lines = Vec::new();
     let user = if !account.is_empty() { account } else { "user" };
     for fw in &m.network.forwards {
@@ -181,15 +175,6 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         }
     }
     let has_rdp = is_windows && m.remote_desktop == Some(true);
-    let access_summary = if has_rdp && !ssh_lines.is_empty() {
-        "RDP & SSH".into()
-    } else if has_rdp {
-        "Remote Desktop".into()
-    } else if !ssh_lines.is_empty() {
-        "SSH Enabled".into()
-    } else {
-        "Local Screen".into()
-    };
 
     let install_view = entry
         .install
@@ -232,12 +217,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         no_account: account.is_empty(),
         graphics_summary: "Kosmodrom".into(),
         graphics_detail: app.gpu_info.as_ref().map(|gpu| gpu.name.clone()).unwrap_or_default(),
-        compute_summary: format!("{} cores · {} GB RAM", m.cores, mem_gb),
-        compute_detail: format!("{} MB allocated", m.memory_mb),
-        network_summary: net_mode.into(),
         network_detail: format!("{} port forward(s)", m.network.forwards.len()),
-        access_summary,
-        access_detail: if !account.is_empty() { format!("Account: {account}") } else { String::new() },
         preview_image: thumb,
         can_delete: !busy,
         activity_lines: activity,

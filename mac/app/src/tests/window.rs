@@ -5,9 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use guesthouse_ui::{
-    CustomThemeColors, PaletteEntryVm, PaletteShows, TabId, TextFieldId, ThemeFlavor, UiAction,
-};
+use guesthouse_ui::{CustomThemeColors, PaletteEntryVm, TabId, TextFieldId, ThemeFlavor, UiAction};
 
 use super::{make_test_app, write_test_machine};
 use crate::app::App;
@@ -16,7 +14,7 @@ use crate::shell::native::MockShell;
 use crate::shell::prefs::Prefs;
 
 /// An app with a Windows and a Linux machine, its agent answering.
-fn two_machines(support: &Path) -> App {
+pub(super) fn two_machines(support: &Path) -> App {
     write_test_machine(support, "win", "Windows 11", "windows");
     write_test_machine(support, "work", "Work", "linux");
     let mut app = make_test_app(support, Arc::new(MockShell::new()));
@@ -29,7 +27,7 @@ fn started_again(support: &Path) -> App {
     make_test_app(support, Arc::new(MockShell::new()))
 }
 
-fn send(app: &mut App, action: UiAction) {
+pub(super) fn send(app: &mut App, action: UiAction) {
     app.handle_message(AppMsg::Ui(action));
 }
 
@@ -45,17 +43,13 @@ fn entries(app: &mut App) -> Vec<PaletteEntryVm> {
     entries
 }
 
-/// Opens the palette, types `query` and presses Enter on the first match, as the window sends it:
-/// for All Machines over Settings it closes that first.
-fn enter(app: &mut App, query: &str) {
+/// Opens the palette, types `query` and presses Enter on the first match, as the window sends it.
+pub(super) fn enter(app: &mut App, query: &str) {
     send(app, UiAction::OpenPalette);
     send(app, UiAction::TextChanged { field: TextFieldId::PaletteSearch, value: query.into() });
     let model = app.build_model();
     let marked = &model.palette.entries[model.palette.selected];
     assert_eq!(marked.title, query);
-    if marked.shows == PaletteShows::AllMachines && model.settings.open {
-        send(app, UiAction::CloseModal);
-    }
     send(app, UiAction::PaletteRunSelected);
 }
 
@@ -84,19 +78,33 @@ fn turning_the_bar_over_says_only_what_the_window_cannot_show() {
     send(&mut app, UiAction::ToggleMachineBar);
     assert_eq!(said(&app), None);
 
-    // Settings has no bar to see.
+    // Settings has the bar too.
     send(&mut app, UiAction::OpenSettings);
     send(&mut app, UiAction::ToggleMachineBar);
     assert_eq!(said(&app), hidden);
     send(&mut app, UiAction::ToggleMachineBar);
-    assert_eq!(said(&app), on);
+    assert_eq!(said(&app), None);
 
-    // Nor has the page shown while the agent is away.
-    send(&mut app, UiAction::SelectTab(TabId::Overview));
-    app.agent_connected = false;
+    // All Machines has none to see, and neither has what shows while the agent is away.
+    let off = Some("The bar is off on each machine's page.".to_owned());
+    send(&mut app, UiAction::ShowAllMachines(true));
+    for connected in [true, false] {
+        app.agent_connected = connected;
+        app.all_machines = connected;
+        send(&mut app, UiAction::ToggleMachineBar);
+        assert_eq!(said(&app), off);
+        send(&mut app, UiAction::ToggleMachineBar);
+        assert_eq!(said(&app), on);
+    }
+
+    // What was said on All Machines goes too, once the bar is seen to come.
+    app.agent_connected = true;
+    send(&mut app, UiAction::ShowAllMachines(true));
     send(&mut app, UiAction::ToggleMachineBar);
+    send(&mut app, UiAction::SelectMachine("win".into()));
+    assert_eq!(said(&app), off);
     send(&mut app, UiAction::ToggleMachineBar);
-    assert_eq!(said(&app), on);
+    assert_eq!(said(&app), None);
 }
 
 #[test]
@@ -127,21 +135,6 @@ fn a_preferences_file_from_before_the_bar_is_read_and_its_sidebar_left_behind() 
     prefs.save(tmp.path(), &shell, true);
     let kept = std::fs::read_to_string(&file).unwrap();
     assert!(!kept.contains("sidebar") && kept.contains(r#""machine_bar": true"#), "{kept}");
-}
-
-#[test]
-fn every_palette_entry_says_which_page_it_opens() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = two_machines(tmp.path());
-    for entry in entries(&mut app) {
-        let expected = match entry.key.as_str() {
-            "cmd:all-machines" => PaletteShows::AllMachines,
-            "cmd:settings" => PaletteShows::Page,
-            key if key.starts_with("machine:") || key.starts_with("tab:") => PaletteShows::Page,
-            _ => PaletteShows::Nothing,
-        };
-        assert_eq!(entry.shows, expected, "{}", entry.key);
-    }
 }
 
 #[test]
@@ -298,35 +291,6 @@ fn a_machine_being_made_keeps_its_sheet_and_settings_under_it() {
     app.areas.new_machine.creating = true;
     send(&mut app, UiAction::CloseModal);
     assert!(app.areas.new_machine.open && app.settings_open);
-}
-
-#[test]
-fn a_machine_just_made_is_shown_instead_of_settings() {
-    use crate::agent::{AgentEvent, AgentPacket};
-    use guesthouse_core::protocol::Response;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = two_machines(tmp.path());
-    send(&mut app, UiAction::OpenSettings);
-    let reply = Response { machine: Some("work".into()), ..Response::ok(1) };
-    app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(reply))))));
-    let model = app.build_model();
-    assert_eq!(model.selected_machine.as_deref(), Some("work"));
-    assert!(!model.settings.open);
-}
-
-#[test]
-fn all_machines_from_the_palette_closes_settings_however_it_is_chosen() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = two_machines(tmp.path());
-    send(&mut app, UiAction::OpenSettings);
-    enter(&mut app, "All Machines");
-    assert!(!app.settings_open && !app.palette_open);
-
-    send(&mut app, UiAction::OpenSettings);
-    send(&mut app, UiAction::OpenPalette);
-    send(&mut app, UiAction::CloseModal);
-    send(&mut app, UiAction::PaletteRunKey("cmd:all-machines".into()));
-    assert!(!app.settings_open && !app.palette_open);
 }
 
 #[test]

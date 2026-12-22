@@ -56,10 +56,10 @@ pub fn service(app: &App) -> ServiceView {
 }
 
 /// The command palette over `machines`, the list as the window has it.
-pub fn palette(app: &App, machines: &[MachineVm], open: bool) -> PaletteVm {
+fn palette(app: &App, machines: &[MachineVm]) -> PaletteVm {
     build_palette(PaletteInput {
         query: &app.palette_query,
-        open,
+        open: app.palette_open,
         selected: app.palette_selected,
         machines,
         active_machine: app.current().and_then(|now| machines.iter().find(|m| m.id == now.machine.id)),
@@ -94,7 +94,7 @@ pub fn build(app: &App) -> AppModel {
         AppSurface::Solid => BackdropMode::Solid,
     };
 
-    let palette = palette(app, &machines, app.palette_open);
+    let palette = palette(app, &machines);
 
     let bundle = app.shell.bundle_info();
     let mcp = find_bundled_mcp(None).unwrap_or_else(|| PathBuf::from(bundled_mcp_binary_name()));
@@ -135,6 +135,7 @@ pub fn build(app: &App) -> AppModel {
         tabs: Some(tabs(app)),
         path_request: app.path.as_ref().map(|(req, _)| req.clone()),
         areas_only: true,
+        all_machines: app.all_machines,
         ..AppModel::default()
     };
     new_machine::fill(app, &mut model.areas.new_machine);
