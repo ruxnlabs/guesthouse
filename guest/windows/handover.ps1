@@ -29,9 +29,11 @@ function Write-Line([string]$Text) {
     try { Add-Content -LiteralPath $log -Value "$((Get-Date).ToString('s')) $Text" } catch { }
 }
 
-# The agent the task runs: by -File as setup made it, or by the guard below.
+# The agent the task runs: Guesthouse's program, as setup makes the task of a guest whose service could
+# not be made, or a script from before the program by -File, or either by the guard below.
 function Get-TaskAgent($Task) {
     foreach ($action in @($Task.Actions)) {
+        if ("$($action.Execute)" -like '*\guesthouse-guest.exe') { return $action.Execute }
         $arguments = "$($action.Arguments)"
         if ($arguments -match "& '([^']+)'") { return $Matches[1] }
         if ($arguments -match '-File\s+(?:"([^"]+)"|(\S+))') {
@@ -74,8 +76,9 @@ function Wait-ServiceAgent([string]$Name, [int]$Port) {
 # The agent the task started, and anything still running its file.
 function Stop-TaskAgent([string]$Agent) {
     Stop-ScheduledTask -TaskName $oldTask -ErrorAction SilentlyContinue
-    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Agent) } |
+    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'guesthouse-guest.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Agent) -and
+            ($_.Name -eq 'powershell.exe' -or $_.CommandLine -match '"?\s+agent(\s|$)') } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
@@ -83,6 +86,19 @@ function Remove-Trial {
     if (-not (Get-Service -Name $trialName -ErrorAction SilentlyContinue)) { return }
     Stop-Service -Name $trialName -Force -ErrorAction SilentlyContinue
     & sc.exe delete $trialName | Out-Null
+}
+
+# Has Windows write what the service runs to the disk now. Left to itself it writes the registry some
+# time later than a file's removal, and a power cut in between left the service with a program that was
+# gone, and the host with no agent to mend the guest through.
+function Save-ServiceProgram {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$serviceName", $true)
+    if (-not $key) { throw "the service $serviceName is not in the registry" }
+    try {
+        # Flush only writes out a key that this object has set something in.
+        $key.SetValue('ImagePath', $key.GetValue('ImagePath', $null, 'DoNotExpandEnvironmentNames'), $key.GetValueKind('ImagePath'))
+        $key.Flush()
+    } finally { $key.Dispose() }
 }
 
 # The service's programs from before, and the old folder. A file still in use keeps it, and a later
@@ -105,7 +121,9 @@ if ($task) {
     try {
         $taskAgent = Get-TaskAgent $task
         if (-not $taskAgent) { throw "the $oldTask task runs no agent this knows" }
-        $guard = "-NoProfile -ExecutionPolicy Bypass -Command `"if ((Get-Service $serviceName -ea 0).StartType -eq 'Automatic') {{ exit }}; & '{0}'`"" -f $taskAgent
+        # PowerShell only waits for a program that has no console when it reads what that says.
+        $how = if ($taskAgent -like '*.exe') { ' agent | Out-Null' }
+        $guard = "-NoProfile -ExecutionPolicy Bypass -Command `"if ((Get-Service $serviceName -ea 0).StartType -eq 'Automatic') {{ exit }}; & '{0}'{1}`"" -f $taskAgent, $how
         Set-ScheduledTask -TaskName $oldTask -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $guard) | Out-Null
         Stop-TaskAgent $taskAgent
         if ((Get-Service -Name $serviceName).Status -ne 'Stopped') { Stop-Service -Name $serviceName -Force }
@@ -126,6 +144,7 @@ if ($task) {
     }
     # From here the service has the agent, and the task's guard keeps it from starting another.
     if ($handed) {
+        Save-ServiceProgram
         Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -ErrorAction SilentlyContinue
         Remove-Before $Old
         Write-Line 'handed over'
@@ -159,6 +178,7 @@ if ($task) {
         } catch { $why += "; the service did not start: $($_.Exception.Message)" }
     }
     if ($proven) {
+        Save-ServiceProgram
         Remove-Before $Old
         Write-Line 'handed over'
     } else {

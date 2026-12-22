@@ -7,6 +7,7 @@ use super::*;
 use crate::agent::stand_in::ScriptedAgent;
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
+use crate::guest_shell::stand_in::ScriptedShell;
 use crate::machine::Machine;
 use crate::monitor::{Command, Monitor};
 use crate::parking::Parking;
@@ -17,9 +18,11 @@ use crate::testing::Scratch;
 use crate::vm_host::stand_in::RecordingHost;
 use guesthouse_daemon::park;
 use serde_json::{Value, json};
-use std::io;
+use std::fs;
+use std::io::{self, Write};
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 /// For a QEMU that holds the guest at a stop and whose answer never comes.
@@ -220,6 +223,74 @@ fn a_windows_guest_has_its_clock_set_and_one_that_is_not_is_a_line_on_its_row() 
     }
 }
 
+/// An Ubuntu machine whose install gave it a key.
+fn ubuntu(context: &Context) -> Machine {
+    let vm = Machine { kind: Kind::Linux, ..machine(context) };
+    let key = vm.ssh_files(context).0;
+    fs::create_dir_all(key.parent().unwrap()).unwrap();
+    fs::write(key, "key").unwrap();
+    vm
+}
+
+#[test]
+fn an_ubuntu_guest_has_its_clock_set_and_one_that_is_not_is_a_line_on_its_row() {
+    let set = ShellAnswer::Ran { status: 0, output: "clock set\n".into() };
+    let failed = ShellAnswer::Ran { status: 1, output: "date: cannot set date".into() };
+    let away = ShellAnswer::Unreachable("Connection refused".into());
+    for (answer, error) in [(set, ""), (failed, CLOCK_NOT_SET), (away, CLOCK_NOT_SET)] {
+        let scratch = Scratch::new();
+        let (mut context, vm, qemu) = running(&scratch, ubuntu, "paused", "");
+        let shell = Arc::new(ScriptedShell::answering(vec![answer]));
+        context.shell = shell.clone();
+        crate::pause::write_note(&context, &vm).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, CONTINUE_TASK, vm.clone());
+        go_on(&mut task).unwrap();
+        assert_eq!(qemu.names(), ["cont", "query-status"]);
+        assert_eq!(task.error, error);
+        let asked = shell.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].command, clock_command());
+        let said: u128 = String::from_utf8(asked[0].input.clone()).unwrap().trim().parse().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+        assert!(now - said < 60_000, "{said} is not the host's time, {now}");
+        assert!(!paused_on_purpose(&context, &vm));
+    }
+}
+
+#[test]
+fn an_ubuntu_clock_is_moved_only_when_it_is_far_off() {
+    // The guest's own clock stands at 1000.250 s, and `date -s` is written down.
+    let scratch = Scratch::new();
+    let set = scratch.path("set");
+    let text = format!(
+        "#!/bin/sh\ncase \"$1\" in +%s%3N) echo 1000250;; *) echo \"$*\" > {};; esac\n",
+        set.display()
+    );
+    let date = scratch.program("date", &text);
+    let path = format!("{}:/usr/bin:/bin", date.parent().unwrap().display());
+    for (host, moved) in [
+        ("1001000", None),
+        ("2800007", Some("-u -s @2800.007")),
+        ("900000", Some("-u -s @900.000")),
+        ("", None),
+    ] {
+        let _ = fs::remove_file(&set);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &clock_command()])
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(format!("{host}\n").as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(fs::read_to_string(&set).ok().as_deref().map(str::trim), moved, "{host}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).contains(CLOCK_SET), !host.is_empty(), "{host}");
+    }
+}
+
 #[test]
 fn shut_down_of_a_paused_machine_continues_it_first() {
     let scratch = Scratch::new();
@@ -255,19 +326,23 @@ fn a_shutdown_of_a_running_machine_sends_qemu_nothing_more() {
 
 #[test]
 fn a_gpu_machine_on_a_card_pause_was_not_tried_on_is_refused_in_a_sentence() {
-    for maker in [GpuMaker::Nvidia, GpuMaker::Intel] {
+    let scratch = Scratch::new();
+    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Intel), "running", "");
+    let host = RecordingHost::default();
+    let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err();
+    assert_eq!(refused.0, "Pause has not been tested on Intel cards yet.");
+    assert!(qemu.heard().is_empty());
+}
+
+#[test]
+fn a_gpu_machine_on_a_card_pause_was_tried_on_is_held_and_its_daemon_parked() {
+    for maker in [GpuMaker::Amd, GpuMaker::Nvidia] {
         let scratch = Scratch::new();
         let (context, vm, qemu) = running(&scratch, windows_on(maker), "running", "");
         let host = RecordingHost::default();
-        let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap_err();
-        assert_eq!(refused.0, format!("Pause has not been tested on {} cards yet.", maker.name()));
-        assert!(qemu.heard().is_empty());
+        pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap();
+        assert_eq!(qemu.names(), ["stop", "query-status", "park"], "{}", maker.name());
     }
-    let scratch = Scratch::new();
-    let (context, vm, qemu) = running(&scratch, windows_on(GpuMaker::Amd), "running", "");
-    let host = RecordingHost::default();
-    pause(&mut Task::new(&context, &host, PAUSE_TASK, vm)).unwrap();
-    assert_eq!(qemu.names(), ["stop", "query-status", "park"]);
 }
 
 #[test]
@@ -309,6 +384,19 @@ fn what_needs_the_guest_is_refused_while_it_is_paused_and_shutdown_is_not() {
     let mut task = Task::new(&context, &host, "stop", vm);
     super::super::run_action(&mut task, &[]).unwrap();
     assert_eq!(qemu.names(), ["cont", "query-status"]);
+}
+
+#[test]
+fn a_machine_whose_power_was_cut_while_paused_starts_again() {
+    let scratch = Scratch::new();
+    let (context, vm) = super::super::tests::start_ready_machine(&scratch);
+    crate::pause::write_note(&context, &vm).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "start", vm.clone());
+    // No guest answers here, so the start ends later on. It has to get as far as the VM.
+    let _ = super::super::run_action(&mut task, &[]);
+    assert_eq!(host.said().first().map(String::as_str), Some("start gpu"));
+    assert!(!paused_on_purpose(&context, &vm));
 }
 
 /// A Windows guest on an AMD card, which the daemon serves, held with its note and its daemon parked,
