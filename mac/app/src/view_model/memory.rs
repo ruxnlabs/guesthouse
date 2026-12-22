@@ -72,6 +72,8 @@ mod tests {
             running,
             allocated_memory_mb: 16 * CARD,
             resident_memory_bytes: resident,
+            guest_ram_resident_bytes: None,
+            phys_footprint_bytes: None,
             graphics_memory_bytes: graphics,
             frames_published: None,
         }

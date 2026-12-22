@@ -65,6 +65,8 @@ fn the_memory_card_waits_for_a_reading_and_follows_the_machine_s_state() {
         running: held.is_some(),
         allocated_memory_mb: 4096,
         resident_memory_bytes: held,
+        guest_ram_resident_bytes: None,
+        phys_footprint_bytes: None,
         graphics_memory_bytes: None,
         frames_published: None,
     };
