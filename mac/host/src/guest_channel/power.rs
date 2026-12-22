@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The guest's helper powers its machine off or restarts it.
 
+use super::scripts::WIN_LOCK_SCRIPT;
 use super::{Bounded, LINUX_POWER_HELPER, WINDOWS_POWER_HELPER, socket_path};
 use serde_json::{Value, json};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// What the guest is asked to do with itself.
@@ -123,13 +125,57 @@ pub fn powers_off(machines: &Path, id: &str, still: impl Fn() -> bool) -> bool {
     false
 }
 
+/// Why a Windows may not shut down: said while it is still being asked, and once it runs on.
+pub const BEHIND_LOCK_SCREEN: &str = "Someone is signed in to Windows behind its lock screen, where it passes over a shutdown. If it keeps running, sign in and shut it down there. Force Off ends it at once, and what is not saved in it is lost.";
+/// What the script needs in a guest that is busy with other requests.
+const LOCK_WAIT: Duration = Duration::from_secs(4);
+
+/// Whether Windows says that someone is signed in behind its lock screen. It takes the power button
+/// then and does nothing, without asking the programs, and what does shut it down from outside ends
+/// them unasked. So it is only told, and nothing is forced. False when nobody answers in time, as
+/// a guest that is on its way does not. `still` as for `powers_off`.
+pub fn is_behind_lock_screen(machines: &Path, id: &str, still: impl Fn() -> bool) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    // An answer to an earlier shutdown may come late, from this process or another, and Windows may
+    // have been unlocked since.
+    let asked = (u64::from(std::process::id()) << 32) | (NEXT.fetch_add(1, Ordering::Relaxed) & 0xffff_ffff);
+    let request = json!({ "op": "report", "script": WIN_LOCK_SCRIPT, "sync_id": asked });
+    let deadline = Instant::now() + LOCK_WAIT;
+    while let Ok(stream) = UnixStream::connect(socket_path(machines, id)) {
+        let mut port = Bounded { stream, deadline, got: Vec::new() };
+        if port.send(&request) {
+            // Answers to somebody's earlier requests may come first.
+            for _ in 0..Bounded::MAX_STALE_LINES {
+                let Some(line) = port.line() else { break };
+                // Only helpers from version 3 say which request they answer.
+                if line.get("sync_id").is_some_and(|of| *of != asked) {
+                    continue;
+                }
+                if let Some(text) = line.get("text").and_then(Value::as_str)
+                    && text.contains("guesthouse: ")
+                {
+                    return text.lines().any(|line| line.trim() == "guesthouse: locked");
+                }
+            }
+        }
+        if deadline.saturating_duration_since(Instant::now()) <= PORT_AGAIN {
+            break;
+        }
+        std::thread::sleep(PORT_AGAIN);
+        if !still() {
+            break;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
 
     const HELLO: &str = "{\"ok\":true,\"guest\":\"linux\",\"version\":7}\n";
@@ -165,6 +211,23 @@ mod tests {
 
     fn asked(clients: Vec<Vec<&'static str>>) -> bool {
         with_helper(clients, |machines| powers_off(machines, "test", || true)).0
+    }
+
+    #[test]
+    fn a_windows_locked_with_someone_signed_in_is_told_from_any_other() {
+        let locked =
+            |clients| with_helper(clients, |machines| is_behind_lock_screen(machines, "test", || true)).0;
+        const YES: &str = "{\"ok\":true,\"text\":\"guesthouse: locked\\r\\n\"}\n";
+        const NOT: &str = "{\"ok\":true,\"text\":\"guesthouse: not locked\\r\\n\"}\n";
+        assert!(locked(vec![vec![YES]]));
+        assert!(!locked(vec![vec![NOT]]));
+        // Put off the port first, and behind the answer to somebody's hello.
+        let late: &str = Box::leak(format!("{HELLO}{YES}").into_boxed_str());
+        assert!(locked(vec![vec![], vec![late]]));
+        // What it said to an earlier shutdown is not the answer to this one.
+        let old = YES.replacen('{', "{\"sync_id\":1,", 1);
+        let after: &str = Box::leak(format!("{old}{NOT}").into_boxed_str());
+        assert!(!locked(vec![vec![after]]));
     }
 
     #[test]

@@ -144,6 +144,8 @@ pub enum Event {
     StartTimedOut,
     /// The guest has not gone in time after being asked, or after a force off.
     ShutdownStalled,
+    /// The guest was asked to power off and is known to pass over it, so it runs on.
+    ShutdownPassedOver,
     /// The QEMU process is gone (or the graphics process, which takes the machine with it).
     Exited(Ending),
 }
@@ -274,6 +276,10 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         },
         Event::ShutdownStalled => match status {
             ShuttingDown { .. } => Ok(ShuttingDown { stalled: true }),
+            _ => unchanged(),
+        },
+        Event::ShutdownPassedOver => match status {
+            ShuttingDown { .. } => Ok(Running),
             _ => unchanged(),
         },
         Event::Exited(ending) => match status {
@@ -414,6 +420,16 @@ mod tests {
         );
         assert_eq!(next(&Running, &Event::ShutdownStalled), Ok(Running));
         assert_eq!(next(&Stopped, &Event::ShutdownStalled), Ok(Stopped));
+    }
+
+    #[test]
+    fn a_shutdown_the_guest_passes_over_leaves_it_running() {
+        let passed_over = Event::ShutdownPassedOver;
+        assert_eq!(next(&ShuttingDown { stalled: false }, &passed_over), Ok(Running));
+        assert_eq!(next(&Stopped, &passed_over), Ok(Stopped));
+        // So its own restart later is a restart, not the end of that shutdown.
+        let restarts = Event::Exited(Ending { restarts: true, ..Ending::new(true, "") });
+        assert_eq!(next(&Running, &restarts), Ok(Starting));
     }
 
     #[test]

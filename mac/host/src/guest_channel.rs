@@ -262,7 +262,9 @@ pub fn ping_and_sync(machines: &Path, id: &str) -> Result<HelloReply, String> {
 }
 
 mod power;
-pub use power::{GuestPower, PowerAsk, ask_power, powers_off, takes_power};
+pub use power::{
+    BEHIND_LOCK_SCREEN, GuestPower, PowerAsk, ask_power, is_behind_lock_screen, powers_off, takes_power,
+};
 
 /// Severity level for a host-to-guest cache-trim request (`trim_caches`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

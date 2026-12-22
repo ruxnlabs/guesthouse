@@ -7,7 +7,7 @@
 //! - Otherwise it acts as `guesthouse-vmm`: writes argv lines to `fake-vmm.args`, writes its PID
 //!   to `--pid-file` (removing it on clean exits), connects to `--pvg-socket`, binds `--vmm-sock`
 //!   speaking the native 1-line JSON RPC protocol, and honors disk-name quirks (`failstart`,
-//!   `stubborn`, `askshelper`, `wakesfirst`, `deaf`, `selfexit`, `crash`).
+//!   `stubborn`, `askshelper`, `lockscreen`, `wakesfirst`, `deaf`, `selfexit`, `crash`).
 #![allow(clippy::disallowed_methods)]
 
 #[path = "../fake_parent/mod.rs"]
@@ -92,7 +92,10 @@ pub fn main() {
     }
 
     let quirks = Quirks {
-        stubborn: has("stubborn") || has("deaf") || has("askshelper"),
+        stubborn: has("stubborn")
+            || has("deaf")
+            || has("askshelper")
+            || (has("lockscreen") && !has("wakesfirst")),
         deaf: has("deaf"),
         first_press_ignored: has("wakesfirst"),
     };
@@ -120,6 +123,20 @@ pub fn main() {
                 return json!({"ok": true});
             }
             json!({"ok": true, "guest": "linux", "version": 7})
+        });
+    }
+
+    // Windows with someone signed in behind its lock screen, and the helper it has had so far.
+    if has("lockscreen") {
+        serve_helper(|req| match req["op"].as_str() {
+            Some("report") => {
+                json!({"ok": true, "text": "guesthouse: locked\r\n", "sync_id": req["sync_id"]})
+            }
+            Some("hello") => {
+                append_line("fake-vmm.hellos", if req["clock"] == true { "clock" } else { "plain" });
+                json!({"ok": true, "guest": "windows", "version": 4, "clock_ms": 1})
+            }
+            _ => json!({"ok": false, "error": "Unknown operation"}),
         });
     }
 

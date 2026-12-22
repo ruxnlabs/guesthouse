@@ -86,6 +86,16 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             detail: "Use Force Off if needed.".into(),
             ..OverviewBannerVm::default()
         });
+    } else if matches!(entry.state.as_str(), "running" | "stopping")
+        && let Some(why) = &entry.reason
+    {
+        banners.push(OverviewBannerVm {
+            id: "runs_on".into(),
+            title: if entry.state == "running" { "Still running" } else { "May not shut down" }.into(),
+            detail: why.clone(),
+            is_error: true,
+            ..OverviewBannerVm::default()
+        });
     } else if entry.state == "starting" && entry.starting_since.is_some_and(|t| t.elapsed() >= SLOW_BOOT) {
         banners.push(OverviewBannerVm {
             id: "slow_boot".into(),

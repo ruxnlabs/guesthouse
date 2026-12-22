@@ -2,8 +2,8 @@
 //! Shutdown, restart and reset, including a machine held at pause.
 
 use super::{
-    Agent, Duration, Event, Instant, POLL, QUIT_WAIT, Slot, StartAgain, StartAsk, Status, TERM_WAIT, helper,
-    lock, process, state, thread,
+    Agent, Duration, Event, Instant, LOOK_AFTER, POLL, QUIT_WAIT, Slot, StartAgain, StartAsk, Status,
+    TERM_WAIT, helper, lock, process, state, thread,
 };
 use crate::state::Ending;
 use crate::{guest_channel, vmm};
@@ -37,6 +37,10 @@ impl Agent {
         thread::spawn(move || {
             if agent.prepare_shutdown(&id, ticket, needs_cont) {
                 agent.power_off(&id, ticket, by);
+                if needs_cont {
+                    // One that runs on after all has the clock of when it was held.
+                    agent.sync_clock(Some(&id));
+                }
             }
         });
     }
@@ -117,7 +121,18 @@ impl Agent {
                 return;
             }
         }
-        if self.wait_while(id, ticket, config.second_press_after) {
+        let again_at = Instant::now() + config.second_press_after;
+        // A guest that goes does so within the moment, or no longer answers.
+        if self.wait_while(id, ticket, LOOK_AFTER.min(config.second_press_after)) {
+            return;
+        }
+        let machine = crate::store::find(&config.machines, id);
+        let windows = !asked && machine.is_ok_and(|machine| machine.kind == crate::launch::WINDOWS);
+        let locked = || guest_channel::is_behind_lock_screen(&config.machines, id, still);
+        if windows && locked() {
+            self.hold_up(id, ticket, Some(guest_channel::BEHIND_LOCK_SCREEN));
+        }
+        if self.wait_while(id, ticket, again_at.saturating_duration_since(Instant::now())) {
             return;
         }
         // Exactly one more try, not a loop, and by the helper again if it was only busy before. It
@@ -129,6 +144,17 @@ impl Agent {
             && let Err(error) = ctrl.powerdown()
         {
             eprintln!("guesthouse-agent: {id}: second system_powerdown: {error}");
+        }
+        // The second press may have worked where the first only woke the display.
+        if windows {
+            if self.wait_while(id, ticket, config.second_press_after) {
+                return;
+            }
+            if locked() {
+                self.pass_over(id, ticket, guest_channel::BEHIND_LOCK_SCREEN);
+                return;
+            }
+            self.hold_up(id, ticket, None);
         }
         let left = config.shutdown_timeout.saturating_sub(began.elapsed());
         if !self.wait_while(id, ticket, left) {

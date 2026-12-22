@@ -59,6 +59,8 @@ const POLL: Duration = Duration::from_millis(200);
 /// Windows woke the display and carried on, and the next press shut it down in about 4 s). A
 /// press during a shutdown already under way is ignored by Windows, so the second one does no harm.
 pub(crate) const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
+/// How long after the power button Windows is asked whether it passes over it.
+pub(crate) const LOOK_AFTER: Duration = Duration::from_millis(700);
 /// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 const TERM_WAIT: Duration = Duration::from_secs(5);
@@ -201,6 +203,9 @@ struct Slot {
     install: install::InstallSlot,
     /// A restart the user asked for: the machine is started again with this once it stopped.
     again: Option<StartAgain>,
+    /// Why the guest may not shut down, or runs on, though it was asked to. Until it is asked for
+    /// something else.
+    held_up: Option<&'static str>,
     /// What this run was started with, for the start after a restart of the guest's own.
     started: StartAgain,
     /// When the guest restarted, for the limit.
@@ -216,6 +221,9 @@ impl Slot {
     fn told(&self, id: &str, status: &Status) -> MachineState {
         let mut state = MachineState::new(id, status);
         state.snapshotting = self.snapshotting;
+        if matches!(status, Status::Running | Status::ShuttingDown { .. }) {
+            state.reason = self.held_up.map(str::to_owned);
+        }
         state.graphics = self.graphics.is_news().then(|| self.graphics.clone());
         state
     }
@@ -445,6 +453,32 @@ impl Agent {
         }
     }
 
+    /// Tells `why` the guest may not go at the shutdown of `ticket`, which goes on, or that nothing is
+    /// known to hold it up any more.
+    fn hold_up(&self, id: &str, ticket: u64, why: Option<&'static str>) {
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get_mut(id).filter(|slot| slot.ticket == ticket) else { return };
+        if matches!(slot.status(), Status::ShuttingDown { .. }) && slot.held_up != why {
+            slot.held_up = why;
+            self.storage_changed(id, slot);
+        }
+    }
+
+    /// The guest passes over the shutdown of `ticket`: it runs on, and `why` is told with that. A
+    /// restart that was to follow is off, or the guest's own shutdown later would set it going.
+    fn pass_over(&self, id: &str, ticket: u64, why: &'static str) {
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get_mut(id).filter(|slot| slot.ticket == ticket) else { return };
+        if matches!(slot.status(), Status::ShuttingDown { .. })
+            && let Ok(new) = state::next(&slot.status(), &Event::ShutdownPassedOver)
+        {
+            eprintln!("guesthouse-agent: {id}: {why}");
+            slot.again = None;
+            slot.held_up = Some(why);
+            self.set(id, slot, new);
+        }
+    }
+
     fn control_socket(&self, id: &str) -> PathBuf {
         crate::vmm::control_socket_for_run_dir(&store::run_folder(&self.shared.config.machines, id))
     }
@@ -526,12 +560,15 @@ impl Agent {
         if new == Status::Stopped {
             slot.graphics = GraphicsNews::default();
         }
+        if new != Status::Running && !new.stalled() {
+            slot.held_up = None;
+        }
         let line = StateChange::line(slot.told(id, &new));
         slot.status = Some(new);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
     }
 
-    /// Storage changes leave the power state alone. Tell other windows to refresh their cards.
+    /// Storage changes, and what holds a shutdown up, leave the power state alone. Tell other windows to refresh their cards.
     fn storage_changed(&self, id: &str, slot: &Slot) {
         let line = StateChange::line(slot.told(id, &slot.status()));
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
