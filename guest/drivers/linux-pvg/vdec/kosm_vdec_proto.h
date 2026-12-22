@@ -28,7 +28,9 @@
 enum vdec_codec {
 	VDEC_CODEC_H264 = 1,
 	VDEC_CODEC_HEVC = 2,
-	VDEC_CODEC_VP9 = 3,	/* a host that does not decode it says ERR 1 to its OPEN */
+	/* A host that does not decode one of these says ERR 1 to its OPEN. */
+	VDEC_CODEC_VP9 = 3,
+	VDEC_CODEC_AV1 = 4,
 };
 
 enum vdec_cmd {

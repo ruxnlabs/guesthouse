@@ -37,14 +37,14 @@ endif
 
 all: kosm_drv_video.so kosm_vdec_cli
 
-kosm_drv_video.so: kosm_drv_video.c kosm_vdec_proto.h kosm_vdec_bitstream.h kosm_vdec_slice.h kosm_vdec_gpu.h kosm_vdec_io.h kosm_vdec_picture.h kosm_vdec_surface.h va_compat.h
+kosm_drv_video.so: kosm_drv_video.c kosm_vdec_proto.h kosm_vdec_bitstream.h kosm_vdec_slice.h kosm_vdec_av1.h kosm_vdec_gpu.h kosm_vdec_io.h kosm_vdec_picture.h kosm_vdec_surface.h va_compat.h
 	$(CC) $(CFLAGS_BASE) $(VA_CFLAGS) $(LDFLAGS_SO) kosm_drv_video.c -o $@
 
 kosm_vdec_cli: kosm_vdec_cli.c kosm_vdec_proto.h
 	$(CC) $(CFLAGS_BASE) kosm_vdec_cli.c -o $@
 
 # The stream's slices and parameter sets, with no VM and no decoder.
-kosm_vdec_test: kosm_vdec_test.c kosm_vdec_test_host.h kosm_drv_video.so
+kosm_vdec_test: kosm_vdec_test.c kosm_vdec_test_av1.h kosm_vdec_test_host.h kosm_drv_video.so
 	$(CC) $(CFLAGS_BASE) $(VA_CFLAGS) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 		kosm_vdec_test.c -o $@ -pthread
 

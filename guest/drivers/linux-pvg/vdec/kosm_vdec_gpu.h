@@ -51,6 +51,13 @@ static bool kosm_gpu_frame_new(struct kosm_gpu *g, uint32_t width, uint32_t heig
 	fb->dmabuf_fd = -1;
 	return false;
 }
+static bool kosm_gpu_frame_adopt(struct kosm_gpu *g, int fd, uint32_t width, uint32_t height, uint32_t cpp,
+				 const uint32_t pitches[2], const uint32_t offsets[2],
+				 struct kosm_frame_buffer *fb) {
+	(void)fd; (void)pitches; (void)offsets;
+	return kosm_gpu_frame_new(g, width, height, cpp, fb);
+}
+static void kosm_gpu_frame_region(struct kosm_gpu *g, struct kosm_frame_buffer *fb) { (void)g; (void)fb; }
 static uint8_t *kosm_gpu_frame_map(struct kosm_gpu *g, struct kosm_frame_buffer *fb) {
 	(void)g; (void)fb;
 	return NULL;
@@ -315,21 +322,40 @@ static void kosm_gpu_frame_free(struct kosm_gpu *g, struct kosm_frame_buffer *fb
 	fb->dmabuf_fd = -1;
 }
 
-/* A buffer for a picture of two planes, luma then interleaved chroma of half
- * its rows; cpp is the bytes of a luma sample. */
-static bool kosm_gpu_frame_new(struct kosm_gpu *g, uint32_t width, uint32_t height, uint32_t cpp,
-			       struct kosm_frame_buffer *fb) {
+/* A picture of two planes, luma then interleaved chroma of half its rows; cpp
+ * is the bytes of a luma sample. Returns the rows of both. */
+static uint32_t kosm_gpu_frame_layout(struct kosm_frame_buffer *fb, uint32_t width, uint32_t height, uint32_t cpp) {
+	const uint32_t luma_rows = (height + 1u) & ~1u;
 	memset(fb, 0, sizeof(*fb));
 	fb->dmabuf_fd = -1;
-	if (!g->buffers) return false;
-	uint32_t luma_rows = (height + 1u) & ~1u;
 	fb->pitch = (((width + 1u) & ~1u) * cpp + KOSM_FRAME_ALIGN - 1u) & ~(KOSM_FRAME_ALIGN - 1u);
 	fb->uv_offset = fb->pitch * luma_rows;
+	return luma_rows + luma_rows / 2u;
+}
+
+/* Kosmodrom learns of the buffer's pages. Without that the CPU fills it. */
+static void kosm_gpu_frame_region(struct kosm_gpu *g, struct kosm_frame_buffer *fb) {
+	struct drm_pvg_bypass_region region = { .kind = KOSM_REGION_GUEST, .handle = fb->handle };
+	if (!g->copies || kosm_gpu_ioctl(g->fd, DRM_IOCTL_PVG_BYPASS_REGION, &region)) return;
+	fb->region = region.region;
+	fb->serial = region.serial;
+	if (fb->region && !kosm_gpu_region_ready(g, fb->region, fb->serial)) {
+		struct drm_pvg_bypass_region_free gone = { .region = fb->region, .serial = fb->serial };
+		(void)kosm_gpu_ioctl(g->fd, DRM_IOCTL_PVG_BYPASS_REGION_FREE, &gone);
+		fb->region = 0;
+	}
+}
+
+/* A buffer for such a picture. */
+static bool kosm_gpu_frame_new(struct kosm_gpu *g, uint32_t width, uint32_t height, uint32_t cpp,
+			       struct kosm_frame_buffer *fb) {
+	const uint32_t rows = kosm_gpu_frame_layout(fb, width, height, cpp);
+	if (!g->buffers) return false;
 	/* The kernel's buffers are pictures of four bytes a pixel. */
 	struct drm_pvg_bo_create bo = {
 		.flags = PVG_BO_SURFACE,
 		.width = fb->pitch / 4u,
-		.height = luma_rows + luma_rows / 2u,
+		.height = rows,
 	};
 	if (kosm_gpu_ioctl(g->fd, DRM_IOCTL_PVG_BO_CREATE, &bo)) return false;
 	fb->handle = bo.handle;
@@ -342,25 +368,33 @@ static bool kosm_gpu_frame_new(struct kosm_gpu *g, uint32_t width, uint32_t heig
 		return false;
 	}
 	fb->dmabuf_fd = prime.fd;
-	if (g->copies) {
-		struct drm_pvg_bypass_region region = { .kind = KOSM_REGION_GUEST, .handle = bo.handle };
-		if (kosm_gpu_ioctl(g->fd, DRM_IOCTL_PVG_BYPASS_REGION, &region) == 0) {
-			fb->region = region.region;
-			fb->serial = region.serial;
-		}
-		/* Without one the CPU fills this buffer. */
-		if (fb->region && !kosm_gpu_region_ready(g, fb->region, fb->serial)) {
-			struct drm_pvg_bypass_region_free gone = { .region = fb->region, .serial = fb->serial };
-			(void)kosm_gpu_ioctl(g->fd, DRM_IOCTL_PVG_BYPASS_REGION_FREE, &gone);
-			fb->region = 0;
-		}
-	}
+	kosm_gpu_frame_region(g, fb);
 	return true;
+}
+
+/* A buffer kosm_gpu_frame_new() made, back from the application as a dma-buf
+ * after its surface was destroyed. Memory laid out any other way is refused. */
+static bool kosm_gpu_frame_adopt(struct kosm_gpu *g, int fd, uint32_t width, uint32_t height, uint32_t cpp,
+				 const uint32_t pitches[2], const uint32_t offsets[2],
+				 struct kosm_frame_buffer *fb) {
+	const uint32_t rows = kosm_gpu_frame_layout(fb, width, height, cpp);
+	const off_t size = lseek(fd, 0, SEEK_END);
+	if (!g->buffers || pitches[0] != fb->pitch || pitches[1] != fb->pitch || offsets[0] != 0 ||
+	    offsets[1] != fb->uv_offset || size < 0 || (uint64_t)size < (uint64_t)fb->pitch * rows)
+		return false;
+	struct drm_prime_handle prime = { .fd = fd };
+	if (kosm_gpu_ioctl(g->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime)) return false;
+	fb->handle = prime.handle;
+	fb->size = (uint64_t)size;
+	fb->dmabuf_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	return fb->dmabuf_fd >= 0;
 }
 
 static uint8_t *kosm_gpu_frame_map(struct kosm_gpu *g, struct kosm_frame_buffer *fb) {
 	if (!fb->cpu && fb->handle) {
-		void *cpu = mmap(NULL, fb->size, PROT_READ | PROT_WRITE, MAP_SHARED, g->fd, (off_t)fb->map_offset);
+		/* One that came back is known by its dma-buf only. */
+		void *cpu = mmap(NULL, fb->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+				 fb->map_offset ? g->fd : fb->dmabuf_fd, (off_t)fb->map_offset);
 		if (cpu != MAP_FAILED) fb->cpu = cpu;
 		else KOSM_VDEC_SAY("a frame buffer of %llu bytes at %#llx: %s", (unsigned long long)fb->size,
 				   (unsigned long long)fb->map_offset, strerror(errno));

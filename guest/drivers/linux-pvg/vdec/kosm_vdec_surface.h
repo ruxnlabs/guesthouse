@@ -310,7 +310,7 @@ static VAStatus kosm_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID con
 	}
 	const struct kosm_va_profile *p = profile_of(cfg->profile);
 	const bool is_10bit = p->ten_bit;
-	const int32_t least = p->codec == VDEC_CODEC_VP9 ? KOSM_VP9_MIN_SIDE : 16;
+	const int32_t least = codec_is_asked_for(p->codec) ? KOSM_VDEC_MIN_SIDE : 16;
 	bool exports = kosm_gpu_open(&d->gpu);
 	pthread_mutex_unlock(&d->lock);
 

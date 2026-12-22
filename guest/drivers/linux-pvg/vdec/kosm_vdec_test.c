@@ -4,7 +4,8 @@
  * slices that lean on the original parameter sets come out with the numbers
  * written in and everything else as it was, and no slice, however broken,
  * leads a read or write out of its buffer (run it with -fsanitize=address).
- * What it asks a host is checked in kosm_vdec_test_host.h.
+ * What it asks a host is checked in kosm_vdec_test_host.h, and the
+ * headers it writes for AV1 in kosm_vdec_test_av1.h.
  *
  *   make check
  */
@@ -29,6 +30,7 @@ static uint32_t rnd(void) {
 	return seed;
 }
 
+#include "kosm_vdec_test_av1.h"
 #include "kosm_vdec_test_host.h"
 
 /* Slice data: any bytes, with zeros often enough to need emulation bytes. */
@@ -253,6 +255,11 @@ int main(int argc, char **argv) {
 	only_what_the_host_decodes_is_offered();
 	a_vp9_frame_goes_out_as_it_is();
 	a_surface_has_its_own_picture_or_none();
+	an_av1_frame_finds_its_tiles_and_its_surface();
+	av1_references_are_the_ones_meant(20000);
+	av1_refuses_what_it_cannot_say();
+	av1_motion_reads_back(rounds / 4);
+	broken_av1_stays_in_its_buffers(rounds / 4);
 	broken_slices_stay_in_their_buffers(rounds);
 	if (failures) fprintf(stderr, "%d checks failed\n", failures);
 	else printf("ok\n");

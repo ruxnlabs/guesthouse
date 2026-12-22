@@ -21,7 +21,7 @@
 
 /* A program asks for every profile several times over. */
 #define KOSM_VDEC_ASK_AGAIN_S 10
-#define KOSM_VP9_MIN_SIDE     64		/* VideoToolbox makes no VP9 decoder for less */
+#define KOSM_VDEC_MIN_SIDE    64		/* VideoToolbox makes no VP9 or AV1 decoder for less */
 
 /* =========================================================================
  * Profiles
@@ -30,7 +30,7 @@
 struct kosm_va_profile {
 	VAProfile profile;
 	uint32_t codec;
-	bool ten_bit;
+	bool ten_bit;		/* also: AV1 has one profile for 8 bits and 10 */
 };
 
 static const struct kosm_va_profile kProfiles[] = {
@@ -41,6 +41,7 @@ static const struct kosm_va_profile kProfiles[] = {
 	{ VAProfileHEVCMain10, VDEC_CODEC_HEVC, true },
 	{ VAProfileVP9Profile0, VDEC_CODEC_VP9, false },
 	{ VAProfileVP9Profile2, VDEC_CODEC_VP9, true },
+	{ VAProfileAV1Profile0, VDEC_CODEC_AV1, true },
 };
 #define KOSM_VA_PROFILES (sizeof(kProfiles) / sizeof(kProfiles[0]))
 
@@ -110,6 +111,7 @@ struct kosm_va_slice {
 	uint32_t offset, size;
 	uint32_t data_at;		/* H.264: bits, HEVC: bytes from the NAL's start to
 					 * the slice data, without emulation prevention */
+	uint32_t tile;			/* AV1: its number in the frame */
 	uint8_t l0_minus1, l1_minus1;	/* reference index counts */
 };
 
@@ -126,6 +128,8 @@ struct kosm_va_context {
 	uint64_t next_pts;
 	/* The parameter sets the session was sent last. */
 	struct bs_writer sent_sps, sent_pps;
+	/* AV1: the references the session has. */
+	struct kosm_av1 av1;
 	/* In-progress picture assembly (vaBeginPicture .. vaEndPicture) */
 	VASurfaceID cur_target;
 	bool has_pic, has_iq;
@@ -133,6 +137,7 @@ struct kosm_va_context {
 		VAPictureParameterBufferH264 h264;
 		VAPictureParameterBufferHEVC hevc;
 		VADecPictureParameterBufferVP9 vp9;
+		VADecPictureParameterBufferAV1 av1;
 	} pic;
 	union {
 		VAIQMatrixBufferH264 h264;
@@ -140,6 +145,7 @@ struct kosm_va_context {
 	} iq;
 	struct kosm_va_slice slices[KOSM_VA_MAX_SLICES];
 	uint32_t num_slices;
+	VABufferID early_data;   /* came before the slices in it (Chromium's AV1) */
 	bool bad_picture;        /* more slices than there is room for, or buffers too short */
 };
 
@@ -222,6 +228,7 @@ static void vdec_session_forget(struct kosm_va_context *c) {
 	c->host_session = 0;
 	bs_free(&c->sent_sps);
 	bs_free(&c->sent_pps);
+	av1_forget(&c->av1);
 }
 
 /* The picture that stayed on the host is there no longer. */

@@ -52,7 +52,9 @@ static void fake_host_serve(int fd, const struct fake_host *host) {
 			struct vdec_surface_meta meta = {
 				.surface_handle = 5 + place, .width = host->w, .height = host->h, .fourcc = VDEC_FOURCC_NV12,
 			};
-			const bool same = q.payload_len == sizeof(kFrame) && !memcmp(unit, kFrame, sizeof(kFrame));
+			/* The VP9 frame of the test below, or any unit of AV1. */
+			const bool same = (q.payload_len == sizeof(kFrame) && !memcmp(unit, kFrame, sizeof(kFrame))) ||
+					  unit[0] == 0x0a;
 			if (same) held[place] = ++pictures;
 			if (same && (!kosm_vdec_send_hdr(fd, VDEC_RSP_SURFACE, sid, sizeof(meta), 0, 0, 0, 5) ||
 				     !kosm_vdec_write_all(fd, &meta, sizeof(meta))))
@@ -107,15 +109,17 @@ static bool offered(VADriverContextP ctx, VAProfile profile) {
 
 /* A codec is offered when the host says that it has it, and only then. */
 static void only_what_the_host_decodes_is_offered(void) {
-	const uint32_t old = 1u << VDEC_CODEC_H264 | 1u << VDEC_CODEC_HEVC, all = old | 1u << VDEC_CODEC_VP9;
+	const uint32_t old = 1u << VDEC_CODEC_H264 | 1u << VDEC_CODEC_HEVC, some = old | 1u << VDEC_CODEC_VP9;
+	const uint32_t all = some | 1u << VDEC_CODEC_AV1;
 	const struct {
 		struct fake_host host;
-		bool there, vp9, vp9_10;
+		bool there, vp9, vp9_10, av1;
 	} kinds[] = {
-		{ { .codecs = old, .features = ~0u }, true, false, false },
-		{ { .codecs = all, .features = ~0u }, true, true, true },
-		{ { .codecs = all, .features = ~VDEC_FEAT_10BIT }, true, true, false },
-		{ { .codecs = all }, false, false, false },	/* the helper is not there */
+		{ { .codecs = old, .features = ~0u }, true, false, false, false },
+		{ { .codecs = some, .features = ~0u }, true, true, true, false },
+		{ { .codecs = all, .features = ~0u }, true, true, true, true },
+		{ { .codecs = all, .features = ~VDEC_FEAT_10BIT }, true, true, false, false },
+		{ { .codecs = all }, false, false, false, false },	/* the helper is not there */
 	};
 	for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		char path[80];
@@ -131,6 +135,7 @@ static void only_what_the_host_decodes_is_offered(void) {
 		clock_gettime(CLOCK_MONOTONIC, &from);
 		CHECK(offered(&ctx, VAProfileVP9Profile0) == kinds[i].vp9);
 		CHECK(offered(&ctx, VAProfileVP9Profile2) == kinds[i].vp9_10);
+		CHECK(offered(&ctx, VAProfileAV1Profile0) == kinds[i].av1);
 		CHECK(offered(&ctx, VAProfileH264High) && offered(&ctx, VAProfileHEVCMain10));
 		/* A no is an answer: nobody waits for the time it takes to give up. */
 		clock_gettime(CLOCK_MONOTONIC, &to);
@@ -285,6 +290,108 @@ static void a_surface_has_its_own_picture_or_none(void) {
 	for (int i = 1; i < 5; i++) CHECK(own || picture_of(&ctx, s[i]) == -1);
 	CHECK(kosm_DestroyContext(&ctx, context) == VA_STATUS_SUCCESS);
 	CHECK(kosm_Terminate(&ctx) == VA_STATUS_SUCCESS);
+}
+
+/* Whether the fake host's picture is in the surface: in its memory, or known
+ * to be on the host where there is no such memory. */
+static bool has_picture(struct kosm_va_driver *d, VASurfaceID id) {
+	struct kosm_va_surface *s = get_surface(d, id);
+	if (!s->frame.handle) return s->has_host_frame;
+	const uint8_t *at = kosm_gpu_frame_map(&d->gpu, &s->frame);
+	return at && at[s->frame.pitch + 1u] == fake_sample(1, 1) &&
+	       at[s->frame.uv_offset + 5u] == fake_sample(s->height, 5);
+}
+
+static VAStatus surface_from(VADriverContextP ctx, VASurfaceAttribExternalBuffers *ext, unsigned attributes,
+			     VASurfaceID *id) {
+	VASurfaceAttrib how[2];
+	memset(how, 0, sizeof(how));
+	how[0].type = VASurfaceAttribMemoryType;
+	how[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+	how[1].type = VASurfaceAttribExternalBufferDescriptor;
+	how[1].value.value.p = ext;
+	return kosm_CreateSurfaces2(ctx, VA_RT_FORMAT_YUV420, 128, 96, id, 1, how, attributes);
+}
+
+/* A surface's memory comes back from the application, and no other does. */
+static void surfaces_come_back(VADriverContextP ctx, VASurfaceID *surface) {
+	const VAStatus refused = VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+	uintptr_t fd = 0;
+	VASurfaceAttribExternalBuffers ext = { .pixel_format = VA_FOURCC_NV12, .width = 128, .height = 96,
+					       .num_planes = 2, .buffers = &fd, .num_buffers = 1 };
+	VASurfaceID id = 0;
+	CHECK(surface_from(ctx, &ext, 1, &id) == refused && surface_from(ctx, &ext, 2, &id) == refused);
+	if (!kosm_gpu_open(&drv_of(ctx)->gpu)) return;	/* needs the pvg driver */
+	VADRMPRIMESurfaceDescriptor desc;
+	CHECK(kosm_ExportSurfaceHandle(ctx, *surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, 0, &desc) ==
+	      VA_STATUS_SUCCESS);
+	fd = (uintptr_t)desc.objects[0].fd;
+	ext.pitches[0] = desc.layers[0].pitch[0];
+	ext.pitches[1] = desc.layers[1].pitch[0];
+	ext.offsets[1] = desc.layers[1].offset[0];
+	CHECK(surface_from(ctx, &ext, 2, &id) == refused);	/* the first is still there, */
+	CHECK(kosm_gpu_frame_map(&drv_of(ctx)->gpu, &get_surface(drv_of(ctx), *surface)->frame) != NULL);
+	CHECK(kosm_DestroySurfaces(ctx, surface, 1) == VA_STATUS_SUCCESS);
+	ext.offsets[1] += 256;
+	CHECK(surface_from(ctx, &ext, 2, &id) == refused);	/* not laid out like this, */
+	ext.offsets[1] -= 256;
+	CHECK(surface_from(ctx, &ext, 2, surface) == VA_STATUS_SUCCESS);
+	close(desc.objects[0].fd);
+}
+
+/* AV1 as Chromium hands it over: the data first, then a buffer for every tile;
+ * and with film grain, where the picture goes to the surface that is shown. */
+static void an_av1_frame_finds_its_tiles_and_its_surface(void) {
+	const struct fake_host host = {
+		.codecs = 1u << VDEC_CODEC_H264 | 1u << VDEC_CODEC_AV1, .features = ~0u, .w = 128, .h = 96,
+	};
+	char path[80];
+	pid_t child = fake_host_start(&host, path, sizeof(path));
+	struct VADriverVTable table;
+	struct VADriverContext ctx;
+	memset(&table, 0, sizeof(table));
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.vtable = &table;
+	CHECK(kosm_driver_init(&ctx) == VA_STATUS_SUCCESS);
+	VAConfigID config;
+	VAContextID context;
+	VASurfaceID surface[3];
+	CHECK(kosm_CreateConfig(&ctx, VAProfileAV1Profile0, VAEntrypointVLD, NULL, 0, &config) == VA_STATUS_SUCCESS);
+	CHECK(kosm_CreateSurfaces(&ctx, 128, 96, VA_RT_FORMAT_YUV420, 2, surface) == VA_STATUS_SUCCESS);
+	CHECK(kosm_CreateSurfaces(&ctx, 127, 96, VA_RT_FORMAT_YUV420, 1, &surface[2]) == VA_STATUS_SUCCESS);
+	CHECK(kosm_CreateContext(&ctx, config, 128, 96, 0, surface, 2, &context) == VA_STATUS_SUCCESS);
+	surfaces_come_back(&ctx, &surface[0]);
+	/* Right; with grain; the second tile twice; one past the end; a surface too small. */
+	for (int kind = 0; kind < 5; kind++) {
+		VADecPictureParameterBufferAV1 p;
+		av1_plain(&p, AV1_KEY, true);
+		p.current_frame = kind == 4 ? surface[2] : surface[0];
+		p.current_display_picture = kind == 1 ? surface[1] : VA_INVALID_SURFACE;
+		p.seq_info_fields.fields.film_grain_params_present = 1;
+		p.film_grain_info.film_grain_info_fields.bits.apply_grain = kind == 1;
+		p.tile_cols = 2;
+		uint8_t data[16] = { 0 };
+		VABufferID b[4];
+		CHECK(!kosm_CreateBuffer(&ctx, context, VAPictureParameterBufferType, sizeof(p), 1, &p, &b[0]));
+		CHECK(!kosm_CreateBuffer(&ctx, context, VASliceDataBufferType, sizeof(data), 1, data, &b[1]));
+		for (uint16_t t = 0; t < 2; t++) {
+			VASliceParameterBufferAV1 s;
+			memset(&s, 0, sizeof(s));
+			s.slice_data_offset = 3u + 6u * t;
+			s.slice_data_size = kind == 3 && t ? 8 : 6;
+			s.tile_column = kind == 2 ? 1 : t;
+			CHECK(!kosm_CreateBuffer(&ctx, context, VASliceParameterBufferType, sizeof(s), 1, &s, &b[2 + t]));
+		}
+		CHECK(kosm_BeginPicture(&ctx, context, p.current_frame) == VA_STATUS_SUCCESS);
+		CHECK(kosm_RenderPicture(&ctx, context, b, 4) == VA_STATUS_SUCCESS);
+		CHECK(kosm_EndPicture(&ctx, context) == (kind < 2 ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR));
+		if (kind < 2) CHECK(has_picture(drv_of(&ctx), surface[kind]));
+		if (kind == 0) CHECK(!has_picture(drv_of(&ctx), surface[1]));
+		for (int k = 0; k < 4; k++) CHECK(kosm_DestroyBuffer(&ctx, b[k]) == VA_STATUS_SUCCESS);
+	}
+	CHECK(kosm_DestroyContext(&ctx, context) == VA_STATUS_SUCCESS);
+	CHECK(kosm_Terminate(&ctx) == VA_STATUS_SUCCESS);
+	fake_host_end(child, path);
 }
 
 #endif

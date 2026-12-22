@@ -162,9 +162,14 @@ static bool picture_put_slice(struct bs_writer *au, struct kosm_va_context *c, c
 
 /* What the made-up parameter sets have no words for. It is known
  * with the first picture, and not before. */
-static bool picture_fits(const struct kosm_va_context *c) {
+static bool picture_fits(const struct kosm_va_context *c, const struct kosm_va_surface *s) {
 	if (!c->has_pic || c->bad_picture || !c->num_slices) return false;
 	if (c->codec == VDEC_CODEC_HEVC) return true;
+	/* FFmpeg keeps its surfaces when a sequence of larger pictures follows;
+	 * a part of one is not what anybody wants to see. */
+	if (c->codec == VDEC_CODEC_AV1)
+		return av1_fits(&c->pic.av1, s->fourcc == VA_FOURCC_P010) &&
+		       c->pic.av1.frame_width_minus1 < s->width && c->pic.av1.frame_height_minus1 < s->height;
 	/* Its header says the rest, and the host reads that. */
 	if (c->codec == VDEC_CODEC_VP9) return c->num_slices == 1;
 	const VAPictureParameterBufferH264 *p = &c->pic.h264;
@@ -175,6 +180,7 @@ static bool picture_fits(const struct kosm_va_context *c) {
 }
 
 static bool picture_build(struct kosm_va_driver *d, struct kosm_va_context *c, struct bs_writer *au) {
+	struct av1_tile tiles[KOSM_VA_MAX_SLICES] = { { 0 } };
 	for (uint32_t i = 0; i < c->num_slices; i++) {
 		const struct kosm_va_slice *sl = &c->slices[i];
 		const struct kosm_va_buffer *b = get_buffer(d, sl->data);
@@ -187,9 +193,18 @@ static bool picture_build(struct kosm_va_driver *d, struct kosm_va_context *c, s
 			bs_put_raw_bytes(au, b->data + sl->offset, len);
 			continue;
 		}
+		if (c->codec == VDEC_CODEC_AV1) {
+			/* As many tiles as the frame has, and none twice: all of them. */
+			if (sl->tile >= c->num_slices || tiles[sl->tile].data) return false;
+			tiles[sl->tile] = (struct av1_tile){ .data = b->data + sl->offset, .size = sl->size };
+			continue;
+		}
 		const uint8_t *nal = nal_without_start_code(b->data + sl->offset, &len);
 		if (!picture_put_slice(au, c, sl, nal, len)) return false;
 	}
+	if (c->codec == VDEC_CODEC_AV1 &&
+	    !av1_build(au, &c->av1, &c->pic.av1, c->width, c->height, tiles, c->num_slices))
+		return false;
 	return !au->oom && au->len > 0 && au->len <= VDEC_MAX_AU;
 }
 
@@ -207,6 +222,7 @@ static VAStatus kosm_BeginPicture(VADriverContextP ctx, VAContextID context, VAS
 	c->has_pic = false;
 	c->has_iq = false;
 	c->num_slices = 0;
+	c->early_data = VA_INVALID_ID;
 	c->bad_picture = false;
 	pthread_mutex_unlock(&d->lock);
 	return VA_STATUS_SUCCESS;
@@ -226,6 +242,9 @@ static struct codec_buffers codec_buffers(uint32_t codec) {
 	case VDEC_CODEC_HEVC:
 		return (struct codec_buffers){ sizeof(VAPictureParameterBufferHEVC), sizeof(VAIQMatrixBufferHEVC),
 					       sizeof(VASliceParameterBufferHEVC) };
+	case VDEC_CODEC_AV1:
+		return (struct codec_buffers){ sizeof(VADecPictureParameterBufferAV1), 0,
+					       sizeof(VASliceParameterBufferAV1) };
 	default:
 		return (struct codec_buffers){ sizeof(VADecPictureParameterBufferVP9), 0,
 					       sizeof(VASliceParameterBufferVP9) };
@@ -241,7 +260,7 @@ static void picture_add_slices(struct kosm_va_context *c, const struct kosm_va_b
 	for (uint32_t i = 0; i < b->num_elements; i++) {
 		struct kosm_va_slice *sl = &c->slices[c->num_slices++];
 		const uint8_t *at = b->data + (size_t)i * b->size;
-		*sl = (struct kosm_va_slice){ .data = VA_INVALID_ID };
+		*sl = (struct kosm_va_slice){ .data = c->early_data };
 		if (c->codec == VDEC_CODEC_H264) {
 			const VASliceParameterBufferH264 *p = (const void *)at;
 			sl->offset = p->slice_data_offset;
@@ -253,6 +272,12 @@ static void picture_add_slices(struct kosm_va_context *c, const struct kosm_va_b
 			const VASliceParameterBufferVP9 *p = (const void *)at;
 			sl->offset = p->slice_data_offset;
 			sl->size = p->slice_data_size;
+		} else if (c->codec == VDEC_CODEC_AV1) {
+			const VASliceParameterBufferAV1 *p = (const void *)at;
+			sl->offset = p->slice_data_offset;
+			sl->size = p->slice_data_size;
+			sl->tile = (uint32_t)p->tile_row * c->pic.av1.tile_cols + p->tile_column;
+			if (!c->has_pic || p->tile_column >= c->pic.av1.tile_cols) c->bad_picture = true;
 		} else {
 			const VASliceParameterBufferHEVC *p = (const void *)at;
 			sl->offset = p->slice_data_offset;
@@ -285,7 +310,9 @@ static void picture_take_buffer(struct kosm_va_context *c, const struct kosm_va_
 		picture_add_slices(c, b);
 		break;
 	case VASliceDataBufferType:
-		/* It belongs to the slices described since the last one. */
+		/* It belongs to the slices described since the last one, or
+		 * else to those that follow. */
+		if (!c->num_slices || c->slices[c->num_slices - 1].data != VA_INVALID_ID) c->early_data = id;
 		for (uint32_t i = c->num_slices; i > 0 && c->slices[i - 1].data == VA_INVALID_ID; i--)
 			c->slices[i - 1].data = id;
 		break;
@@ -310,12 +337,24 @@ static VAStatus kosm_RenderPicture(VADriverContextP ctx, VAContextID context, VA
 	return st;
 }
 
+/* Where the picture goes. AV1 with film grain names two surfaces: one for the
+ * picture with it, which is the one that is shown, and one for the picture
+ * without it, which later ones are made from. The host's decoder keeps that one
+ * itself and gives the other. */
+static struct kosm_va_surface *picture_target(struct kosm_va_driver *d, const struct kosm_va_context *c) {
+	VASurfaceID id = c->cur_target;
+	if (c->codec == VDEC_CODEC_AV1 && c->has_pic &&
+	    c->pic.av1.film_grain_info.film_grain_info_fields.bits.apply_grain)
+		id = c->pic.av1.current_display_picture;
+	return get_surface(d, id);
+}
+
 static VAStatus kosm_EndPicture(VADriverContextP ctx, VAContextID context) {
 	struct kosm_va_driver *d = drv_of(ctx);
 	if (!d) return VA_STATUS_ERROR_INVALID_DISPLAY;
 	pthread_mutex_lock(&d->lock);
 	struct kosm_va_context *c = get_context(d, context);
-	struct kosm_va_surface *s = c ? get_surface(d, c->cur_target) : NULL;
+	struct kosm_va_surface *s = c ? picture_target(d, c) : NULL;
 	VAStatus st = !c ? VA_STATUS_ERROR_INVALID_CONTEXT
 		      : !s ? VA_STATUS_ERROR_INVALID_SURFACE
 			   : VA_STATUS_SUCCESS;
@@ -326,7 +365,7 @@ static VAStatus kosm_EndPicture(VADriverContextP ctx, VAContextID context) {
 		s->lost = false;
 		/* The session first: a new one is sent every parameter set. */
 		st = VA_STATUS_ERROR_DECODING_ERROR;
-		if (!picture_fits(c)) {
+		if (!picture_fits(c, s)) {
 			KOSM_VDEC_SAY("not a picture this driver can put together: %u slices", c->num_slices);
 		} else if (!vdec_session_open(d, c, s->fourcc == VA_FOURCC_P010)) {
 			KOSM_VDEC_SAY("no session on the host: %s", strerror(errno));
@@ -341,6 +380,7 @@ static VAStatus kosm_EndPicture(VADriverContextP ctx, VAContextID context) {
 			s->lost = true;
 			bs_free(&c->sent_sps);
 			bs_free(&c->sent_pps);
+			av1_forget(&c->av1);
 		}
 		bs_free(&au);
 		c->cur_target = VA_INVALID_SURFACE;

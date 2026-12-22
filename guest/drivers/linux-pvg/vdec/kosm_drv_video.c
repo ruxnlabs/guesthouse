@@ -59,6 +59,7 @@
 
 #include "kosm_vdec_bitstream.h"
 #include "kosm_vdec_slice.h"
+#include "kosm_vdec_av1.h"
 #include "kosm_vdec_gpu.h"
 #include "kosm_vdec_io.h"
 
@@ -194,6 +195,31 @@ static VAStatus kosm_QueryConfigAttributes(VADriverContextP ctx, VAConfigID conf
 	return VA_STATUS_SUCCESS;
 }
 
+/* A surface for memory that one of this driver's had before: Chromium destroys
+ * its surfaces when a sequence of the same size but with other tools begins or
+ * is sought to, keeps the dma-bufs it has of them and wants surfaces for those
+ * again. */
+static bool surface_adopt(struct kosm_va_driver *d, struct kosm_va_surface *s,
+			  const VASurfaceAttribExternalBuffers *ext) {
+	if (ext->num_buffers != 1 || !ext->buffers || ext->num_planes != 2 || ext->flags ||
+	    ext->pixel_format != s->fourcc || ext->width != s->width || ext->height != s->height ||
+	    !kosm_gpu_open(&d->gpu))
+		return false;
+	bool ok = kosm_gpu_frame_adopt(&d->gpu, (int)ext->buffers[0], s->width, s->height,
+				       s->fourcc == VA_FOURCC_P010 ? 2 : 1, ext->pitches, ext->offsets, &s->frame);
+	/* The kernel gives the handle there is: with a surface still around, it is
+	 * that one's to close. */
+	for (int i = 0; s->frame.handle && i < KOSM_VA_MAX_SURFACES; i++) {
+		if (&d->surfaces[i] != s && d->surfaces[i].used && d->surfaces[i].frame.handle == s->frame.handle) {
+			s->frame.handle = 0;
+			ok = false;
+		}
+	}
+	if (ok) kosm_gpu_frame_region(&d->gpu, &s->frame);
+	else kosm_gpu_frame_free(&d->gpu, &s->frame);
+	return ok;
+}
+
 static VAStatus kosm_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsigned int width,
 				     unsigned int height, VASurfaceID *surfaces, unsigned int num_surfaces,
 				     VASurfaceAttrib *attrib_list, unsigned int num_attribs) {
@@ -205,17 +231,19 @@ static VAStatus kosm_CreateSurfaces2(VADriverContextP ctx, unsigned int format, 
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
 	uint32_t fourcc = (format == VA_RT_FORMAT_YUV420_10) ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+	uint32_t memory = VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+	const void *ext = NULL;
 	for (unsigned i = 0; i < num_attribs; i++) {
-		/* Surfaces are this driver's own memory; it takes none in. */
-		if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor ||
-		    (attrib_list[i].type == VASurfaceAttribMemoryType &&
-		     attrib_list[i].value.value.i != VA_SURFACE_ATTRIB_MEM_TYPE_VA))
-			return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+		if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor) ext = attrib_list[i].value.value.p;
+		if (attrib_list[i].type == VASurfaceAttribMemoryType) memory = (uint32_t)attrib_list[i].value.value.i;
 		if (attrib_list[i].type == VASurfaceAttribPixelFormat) {
 			uint32_t pf = (uint32_t)attrib_list[i].value.value.i;
 			if (pf == VA_FOURCC_NV12 || pf == VA_FOURCC_P010) fourcc = pf;
 		}
 	}
+	/* Surfaces are this driver's own memory; it takes no other in. */
+	const bool back = memory == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME && ext && num_surfaces == 1;
+	if (!back && (ext || memory != VA_SURFACE_ATTRIB_MEM_TYPE_VA)) return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
 
 	pthread_mutex_lock(&d->lock);
 	unsigned allocated = 0;
@@ -239,6 +267,15 @@ static VAStatus kosm_CreateSurfaces2(VADriverContextP ctx, unsigned int format, 
 		}
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	}
+	if (back) {
+		struct kosm_va_surface *s = get_surface(d, surfaces[0]);
+		if (!surface_adopt(d, s, ext)) {
+			memset(s, 0, sizeof(*s));
+			surfaces[0] = VA_INVALID_SURFACE;
+			pthread_mutex_unlock(&d->lock);
+			return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+		}
 	}
 	pthread_mutex_unlock(&d->lock);
 	return VA_STATUS_SUCCESS;
@@ -299,6 +336,7 @@ static VAStatus kosm_CreateContext(VADriverContextP ctx, VAConfigID config_id, i
 			c->height = (uint32_t)picture_height;
 			c->codec = profile_of(cfg->profile)->codec;
 			c->cur_target = VA_INVALID_SURFACE;
+			c->early_data = VA_INVALID_ID;
 			*context = KOSM_VA_CONTEXT_BASE + (uint32_t)i;
 			pthread_mutex_unlock(&d->lock);
 			return VA_STATUS_SUCCESS;
