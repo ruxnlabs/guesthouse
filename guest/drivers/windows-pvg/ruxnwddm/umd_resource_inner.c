@@ -421,6 +421,36 @@ static HRESULT allocate(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CREA
 	return hr;
 }
 
+// Lets go of all a resource holds but its kernel allocation, when it is
+// destroyed and when its making or opening fails.
+static void release_inner(UMD_DEVICE *dev, UMD_RESOURCE *r)
+{
+	if (r->inner_token || r->surface_token)
+		umd_blt_forget(dev, r->inner_token, r->surface_token);
+	if (r->inner || r->inner_uv || r->display || r->readback) {
+		umd_lock(dev);
+		if (r->readback) {
+			nv12_release_readback(r->readback);
+			r->readback = NULL;
+		}
+		if (r->display) {
+			ID3D11Resource_Release(r->display);
+			r->display = NULL;
+		}
+		if (r->inner_uv) {
+			ID3D11Resource_Release(r->inner_uv);
+			r->inner_uv = NULL;
+		}
+		if (r->inner) {
+			ID3D11Resource_Release(r->inner);
+			r->inner = NULL;
+		}
+		umd_unlock(dev);
+	}
+	umd_free(r->cpu);
+	r->cpu = NULL;
+}
+
 static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATERESOURCE *args,
 				     D3D10DDI_HRESOURCE hres, D3D10DDI_HRTRESOURCE rt)
 {
@@ -460,11 +490,6 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 		} else if (SUCCEEDED(hr)) {
 			hr = E_FAIL;
 		}
-		if (FAILED(hr) && r->inner) {
-			ID3D11Resource_Release(r->inner);
-			r->inner = NULL;
-			r->inner_token = 0;
-		}
 		umd_log("CreateResource primary convert fmt/hr", ((ULONG64)r->format << 32) | (ULONG)hr);
 	} else if (needs_kernel(r) && fits_surface(r, args) && umd_inner_surface_next(r->width, r->height)) {
 		umd_inner_clear_failures();
@@ -488,6 +513,7 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 		umd_log("CreateResource: needs the kernel, no surface: format, levels, width, height",
 			(ULONG64)r->format << 48 | (ULONG64)r->mip_levels << 40 | (ULONG64)r->width << 20 | r->height);
 	if (FAILED(hr)) {
+		release_inner(dev, r);
 		umd_error(dev, hr, "CreateResource failed");
 		return;
 	}
@@ -564,8 +590,10 @@ static void APIENTRY open_resource(D3D10DDI_HDEVICE h, const D3D10DDIARG_OPENRES
 	umd_log(r->surface_token ? "OpenResource surface token" : "OpenResource: no surface, a texture of its own",
 		r->surface_token ? r->surface_token :
 				   ((ULONG64)r->format << 48 | (ULONG64)r->width << 24 | r->height));
-	if (FAILED(hr))
+	if (FAILED(hr)) {
+		release_inner(dev, r);
 		umd_error(dev, hr, "OpenResource failed");
+	}
 }
 
 static void APIENTRY destroy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres)
@@ -574,30 +602,7 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hre
 	UMD_RESOURCE *r = resource_of(hres);
 	D3DDDICB_DEALLOCATE cb;
 
-	if (r->inner_token || r->surface_token)
-		umd_blt_forget(dev, r->inner_token, r->surface_token);
-	if (r->inner || r->inner_uv || r->display || r->readback) {
-		umd_lock(dev);
-		if (r->readback) {
-			nv12_release_readback(r->readback);
-			r->readback = NULL;
-		}
-		if (r->display) {
-			ID3D11Resource_Release(r->display);
-			r->display = NULL;
-		}
-		if (r->inner_uv) {
-			ID3D11Resource_Release(r->inner_uv);
-			r->inner_uv = NULL;
-		}
-		if (r->inner) {
-			ID3D11Resource_Release(r->inner);
-			r->inner = NULL;
-		}
-		umd_unlock(dev);
-	}
-	umd_free(r->cpu);
-	r->cpu = NULL;
+	release_inner(dev, r);
 	// Made or opened, the resource's allocations are let go here, by the
 	// runtime's handle, as the milestone 2 path does (umd_resource.c).
 	// Opened ones were once left to the runtime, which never closed them:
