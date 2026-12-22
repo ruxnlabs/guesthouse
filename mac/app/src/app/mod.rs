@@ -652,6 +652,7 @@ impl App {
             },
             AppMsg::WindowsProgress(value) => self.areas.new_machine.windows_disc.update(value),
             AppMsg::Work(msg) => actions::work::handle(self, msg),
+            AppMsg::ReportMade(made) => actions::dialogs::report_made(self, made),
             AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
@@ -661,17 +662,11 @@ impl App {
                 if label == "Driver Update" {
                     self.driver_checks.preparing = None;
                 }
-                if label == "Bug Report" {
-                    self.areas.dialogs.report_busy = false;
-                }
                 if let Some(info) = install_info {
                     self.install_states.insert(info.machine.clone(), *info);
                 }
                 match result {
                     Ok(Some(msg)) => {
-                        if label == "Bug Report" {
-                            self.areas.dialogs.report_saved = Some(msg.clone());
-                        }
                         self.push_log(format!("{label}: {msg}"));
                         self.set_toast(msg, false);
                     }

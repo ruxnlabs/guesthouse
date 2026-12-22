@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! What the sheets say and do: the keyboard shortcuts and the palette's hints of them, and About.
-//! And the snapshots' order, which Overview counts on.
+//! What the sheets say and do: the keyboard shortcuts and the palette's hints of them, About, and
+//! the issue a saved report offers. And the snapshots' order, which Overview counts on.
 
 use std::sync::Arc;
 
+use guesthouse_core::report::{Request, bundle, collect};
 use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsSheet};
 use guesthouse_ui::{TabId, UiAction};
 
 use super::window::{send, two_machines};
 use super::{make_test_app, write_test_machine};
+use crate::actions::dialogs::{SavedReport, issue_link};
 use crate::app::App;
+use crate::app::message::AppMsg;
 use crate::shell::native::MockShell;
 
 /// Every row of the Keyboard Shortcuts sheet: what the keys do, then the keys.
@@ -89,6 +92,66 @@ fn about_has_the_macs_own_icon_drawn_for_the_size_it_is_shown_at() {
     let Some(DialogsSheet::About(about)) = open else { panic!("the sheet is open") };
     let svg = std::str::from_utf8(about.icon_svg.expect("an icon")).unwrap();
     assert!(svg.starts_with("<svg ") && svg.contains(r#"width="128" height="128" viewBox="0 0 400 400""#));
+}
+
+#[test]
+fn a_saved_report_offers_an_issue_that_opens_in_the_browser() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    let issue = UiAction::Dialogs(DialogsAction::OpenReportIssue);
+    send(&mut app, UiAction::OpenReport);
+    send(&mut app, issue.clone());
+    assert!(shell.urls.lock().unwrap().is_empty(), "nothing is saved yet");
+
+    let saved = |app: &App| match app.build_model().areas.dialogs.open {
+        Some(DialogsSheet::Report(report)) => (report.saved, report.ready),
+        _ => panic!("the sheet is open"),
+    };
+    app.areas.dialogs.report_busy = true;
+    app.handle_message(AppMsg::ReportMade(Err("tar could not run".into())));
+    assert_eq!(saved(&app), (None, true));
+    assert_eq!(
+        app.toast.as_ref().map(|(said, bad, _)| (said.as_str(), *bad)),
+        Some(("tar could not run", true))
+    );
+
+    app.areas.dialogs.report_busy = true;
+    let link = "https://github.com/ruxnlabs/guesthouse/issues/new?title=Report";
+    let archive = tmp.path().join("report.tar.gz");
+    let made = SavedReport { archive: archive.clone(), issue: link.into() };
+    app.handle_message(AppMsg::ReportMade(Ok(made)));
+    assert_eq!(saved(&app), (Some(archive.display().to_string()), true));
+    send(&mut app, issue);
+    assert_eq!(*shell.urls.lock().unwrap(), [link]);
+}
+
+#[test]
+fn the_issue_has_the_reports_name_and_words_without_the_machines_name_the_contact_or_a_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "quillon-box", "Quillon", "windows");
+    let request = Request {
+        machine: Some("quillon-box".into()),
+        kind: "crashed".into(),
+        description: "Quillon went black".into(),
+        contact: "someone@example.org".into(),
+        app_version: "1.2.3".into(),
+        ..Request::default()
+    };
+    let places = collect::Places { support: tmp.path().into(), home: tmp.path().into() };
+    let mut found = collect::Collection::default();
+    found.add("app/agent.log", "guesthouse-agent: quillon-box: found running again".into());
+    let made = bundle::prepare(&request, &found, &places).unwrap();
+    let link = issue_link(&made);
+    let name = made.archive.file_name().unwrap().to_string_lossy().replace(".tar.gz", "");
+    let start = format!("https://github.com/ruxnlabs/guesthouse/issues/new?title=Report%20{name}&body=");
+    assert!(link.starts_with(&start), "{link}");
+    for part in ["crashed", "1.2.3", "went%20black"] {
+        assert!(link.contains(part), "{part}: {link}");
+    }
+    for private in ["uillon", "example.org", "running%20again"] {
+        assert!(!link.contains(private), "{private}: {link}");
+    }
 }
 
 #[test]
