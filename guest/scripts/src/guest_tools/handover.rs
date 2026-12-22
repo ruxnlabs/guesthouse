@@ -32,6 +32,12 @@ fn a_guest_of_0_22_0_loses_the_script_once_its_service_is_the_new_one() {
     let now = format!("GuesthouseAgent {copy} Automatic Running");
     assert_eq!(told(&said, 1, "service"), [now.as_str()], "{said}");
     assert!(!told(&said, 1, "file").contains(&"guesthouse-agent-000000000000.exe"), "{said}");
+    // After a power cut the service has the program the disk says, so where the hand-over has Windows
+    // write that out, it is the new one, and the one before is still there.
+    for line in told(&said, 1, "did").into_iter().filter(|line| line.contains(" on the disk beside ")) {
+        assert!(line.starts_with(copy.as_str()), "{said}");
+        assert!(line.contains("guesthouse-agent-000000000000.exe"), "{said}");
+    }
 
     let third = told(&said, 2, "answer")[0];
     assert!(third.starts_with("tools current; took away agent.ps1; the session helper is new"), "{said}");

@@ -191,12 +191,32 @@ function Write-Guest([string]$Step, $Answer) {
 function Invoke-Start($files, [string]$version) {
     Write-Guest 'start' ((& { . $guestTools }) -join '|')
 }
+# The services' keys as .NET gives them, for a script that has Windows write one to the disk: with what
+# the service runs, and the services' programs that are there at that moment.
+$global:localMachine = [pscustomobject]@{} | Add-Member -PassThru ScriptMethod OpenSubKey {
+    param($Path, $Writable)
+    $service = $global:services[(Split-Path -Leaf $Path)]
+    if (-not $service) { return }
+    $key = [pscustomobject]@{ Service = $service }
+    $key | Add-Member ScriptMethod GetValue { $this.Service.PathName }
+    $key | Add-Member ScriptMethod GetValueKind { 'ExpandString' }
+    $key | Add-Member ScriptMethod SetValue { param($Name, $Value) $this.Service.PathName = $Value }
+    $key | Add-Member ScriptMethod Flush {
+        $programs = @(Get-ChildItem -LiteralPath (Join-Path $env:ProgramFiles 'Guesthouse') -Filter 'guesthouse-agent-*.exe' -Name)
+        [void]($this.Service.PathName -match '^"([^"]+)"')
+        Add-Did "$(Split-Path -Leaf $Matches[1]) on the disk beside $($programs -join ' ')"
+    }
+    $key | Add-Member ScriptMethod Dispose { }
+    $key
+}
 # The task guest-tools.ps1 made for the hand-over, run by its own arguments, with waits a test can take.
+# No function can stand in for .NET's registry, so the script is given one in its place.
 function Invoke-Handover {
     $arguments = $global:tasks['guesthouse-handover'].Actions[0].Arguments
     if ($arguments -notmatch '-File "([^"]+)" -Data "([^"]+)" -Old "([^"]+)" -Program "([^"]+)"$') { throw "the hand-over's task runs $arguments" }
     if ((Split-Path -Leaf $Matches[1]) -ne 'handover.ps1') { throw "the hand-over's task runs $($Matches[1])" }
-    & $handover -Data $Matches[2] -Old $Matches[3] -Program $Matches[4] -AnswerSeconds 0 -UpSeconds 1
+    $text = [IO.File]::ReadAllText($handover).Replace('[Microsoft.Win32.Registry]::LocalMachine', '$global:localMachine')
+    & ([scriptblock]::Create($text)) -Data $Matches[2] -Old $Matches[3] -Program $Matches[4] -AnswerSeconds 0 -UpSeconds 1
     Write-Guest 'hand-over' (Get-Content -LiteralPath (Join-Path $Matches[2] 'handover.log') -Tail 1)
 }
 "##;
