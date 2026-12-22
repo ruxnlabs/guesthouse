@@ -2,8 +2,10 @@
 //! built on pure `calloop` + `wayland-client` + `OwnSurface` with zero GTK.
 
 mod dispatch;
+mod frames;
 pub mod hub;
 pub mod identity;
+mod input;
 pub mod launch;
 pub mod opening;
 pub mod plan;
