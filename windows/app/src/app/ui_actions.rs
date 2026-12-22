@@ -15,14 +15,17 @@ use crate::update;
 impl Main {
     /// Handles a user action emitted from the shared GPUI view.
     pub(super) fn handle_ui_action(&mut self, action: UiAction) {
-        let closed_palette = self.closed_palette.take();
         match action {
             UiAction::CloseWindow | UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
             UiAction::ToggleMachineBar => self.toggle_machine_bar(),
             UiAction::SelectMachine(name) => {
                 self.more_menu_open = false;
-                self.leave_for_a_machine();
+                self.leave_for(false);
                 self.enter(name, self.section);
+            }
+            UiAction::ShowAllMachines(all) => {
+                self.more_menu_open = false;
+                self.leave_for(all);
             }
             UiAction::SelectTab(guesthouse_ui::TabId::Plugins) => {}
             UiAction::SelectTab(tab) => {
@@ -34,7 +37,7 @@ impl Main {
                 {
                     self.select(Some(first));
                 }
-                self.leave_for_a_machine();
+                self.leave_for(false);
             }
             UiAction::StartMachine(name) => self.ask_of(name, Job::Start),
             UiAction::StopMachine(name) => self.ask_of(name, Job::Stop),
@@ -65,7 +68,9 @@ impl Main {
             }
             UiAction::CloseModal => self.close_the_open_one(),
             // The line that Windows has to restart isn't a message, and stays until it has.
-            UiAction::DismissToast | UiAction::DismissNews => self.news = None,
+            UiAction::DismissToast => self.news = None,
+            // The page's news is a newer Guesthouse, which Settings goes on saying is out.
+            UiAction::DismissNews => self.updates_step(update::Input::PutAside),
             UiAction::CopyText(text) => self.update(Message::Copy(text)),
             UiAction::BrowseInstallerIso => self.browse(),
             UiAction::BrowseSharedFolder => self.browse_folder(FolderFor::Form),
@@ -93,7 +98,9 @@ impl Main {
             UiAction::DownloadUpdate => self.updates_step(update::Input::Download),
             UiAction::CancelUpdate => self.updates_step(update::Input::Cancel),
             UiAction::LaterUpdate => self.updates_step(update::Input::PutAside),
-            UiAction::ApplyUpdate => self.install(false),
+            // The news has one button, for the next step: the download, and then the install.
+            UiAction::ApplyUpdate if self.updates.ready() => self.install(false),
+            UiAction::ApplyUpdate => self.updates_step(update::Input::Download),
             UiAction::OpenReleaseNotes => {
                 let ver = self
                     .updates
@@ -102,7 +109,7 @@ impl Main {
                     .unwrap_or_else(|| guesthouse_control::WINDOWS_VERSION.to_owned());
                 self.update(Message::ReleaseNotes(ver));
             }
-            UiAction::OpenLicences => self.update(Message::Licences),
+            UiAction::OpenLicences => self.update(Message::Licenses),
             UiAction::RunAssignOwner => self.make_mine(),
             UiAction::RetryService => self.retry_service(),
             UiAction::OpenConsole => self.open_console(),
@@ -209,8 +216,8 @@ impl Main {
                 }
             }
             UiAction::TakeSnapshot => self.update(Message::TakeSnapshot),
-            UiAction::RestoreSnapshot(label) => self.prompt_snapshot(&label, true),
-            UiAction::DeleteSnapshot(label) => self.prompt_snapshot(&label, false),
+            UiAction::RestoreSnapshot(name) => self.prompt_snapshot(&name, true),
+            UiAction::DeleteSnapshot(name) => self.prompt_snapshot(&name, false),
             UiAction::SelectNewSystem(idx) => {
                 if let Some(choice) = CHOICES.get(idx).copied() {
                     self.choose(choice);
@@ -264,10 +271,7 @@ impl Main {
                 self.palette_key(if delta < 0 { Key::Up } else { Key::Down });
             }
             UiAction::PaletteRunKey(key) => self.run_palette(&key),
-            UiAction::PaletteRunSelected => match closed_palette {
-                Some(closed) if self.palette.is_none() => self.run_closed_palette(closed),
-                _ => self.palette_key(Key::Run),
-            },
+            UiAction::PaletteRunSelected => self.palette_key(Key::Run),
             UiAction::SelectReportMachine(idx) => self.update(Message::ReportMachine(Some(idx))),
             UiAction::SelectReportKind(idx) => self.update(Message::ReportKind(Some(idx))),
             UiAction::PrepareReport => self.prepare_report(),
@@ -299,8 +303,8 @@ impl Main {
         self.more_menu_open = false;
         if self.asking() {
             self.answer_active_dialog(false);
-        } else if let Some(palette) = self.palette.take() {
-            self.closed_palette = self.settings_open().then_some(palette);
+        } else if self.palette.is_some() {
+            self.palette = None;
         } else {
             self.back();
         }
@@ -407,15 +411,12 @@ impl Main {
         self.pending_fwd_guest.clear();
     }
 
-    fn prompt_snapshot(&mut self, label: &str, revert: bool) {
+    fn prompt_snapshot(&mut self, name: &str, revert: bool) {
         let Some(machine) = self.machine() else { return };
-        let Some(snap) = machine.snapshots.iter().find(|s| s.label == label) else { return };
-        self.snapshot_ask = Some(SnapshotAsk {
-            machine: machine.name.clone(),
-            id: snap.id,
-            label: snap.label.clone(),
-            revert,
-        });
+        let all = &machine.snapshots;
+        let Some(snap) = all.iter().find(|s| view_model::snapshot_name(all, s) == name) else { return };
+        self.snapshot_ask =
+            Some(SnapshotAsk { machine: machine.name.clone(), id: snap.id, label: name.to_owned(), revert });
     }
 
     fn apply_text_change(&mut self, field: TextFieldId, value: String) {

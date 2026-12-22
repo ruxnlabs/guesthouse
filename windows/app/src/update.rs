@@ -433,10 +433,10 @@ impl Updates {
         }
     }
 
-    /// Whether to say outside Settings that a newer one is out: it is, and it wasn't put aside. The
-    /// window has nowhere that says so yet.
-    pub fn dot(&self) -> bool {
-        self.newer().is_some() && !self.put_aside
+    /// The newer one, while the window says over every page that it's out: until it's put aside, when
+    /// only Settings does.
+    pub fn news(&self) -> Option<&Latest> {
+        self.newer().filter(|_| !self.put_aside)
     }
 
     /// Whether the newer one is downloaded and checked, ready to install.

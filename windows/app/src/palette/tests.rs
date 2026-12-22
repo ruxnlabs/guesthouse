@@ -171,43 +171,6 @@ fn with_the_service_away_only_the_apps_own_are_offered() {
 }
 
 #[test]
-fn each_entry_says_which_page_it_shows() {
-    let machines = machines();
-    let list = offered(Here::Machine("media".into(), Section::Overview), Some(&machines), true);
-    let mut pages = [Vec::new(), Vec::new(), Vec::new()];
-    for entry in &list {
-        let at = match entry.shows() {
-            PaletteShows::Page => 0,
-            PaletteShows::AllMachines => 1,
-            PaletteShows::Nothing => 2,
-        };
-        pages[at].push(entry.key.as_str());
-    }
-    let [page, all, nothing] = pages;
-    assert_eq!(
-        page,
-        [
-            "section Remote View:media",
-            "section Hardware:media",
-            "section Network:media",
-            "section Storage:media",
-            // Another machine's actions go to its page first.
-            "go:gaming",
-            "screen:gaming",
-            "stop:gaming",
-            "go:build-box",
-            "stop:build-box",
-            "go:office",
-            "settings",
-            // Looking is done in Settings.
-            "look",
-        ]
-    );
-    assert_eq!(all, ["all"]);
-    assert_eq!(nothing, ["start:media", "new", "bar", "report"], "they're done over the page that shows");
-}
-
-#[test]
 fn the_bars_entry_says_what_it_does_now() {
     let machines = machines();
     let named = |machine_bar| {

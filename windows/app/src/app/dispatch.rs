@@ -70,7 +70,7 @@ impl Main {
                     && section.offered(system)
                 {
                     self.section = section;
-                    self.leave_for_a_machine();
+                    self.leave_for(false);
                     if section == Section::Overview {
                         self.refresh_selected_preview(true);
                     }
@@ -394,9 +394,9 @@ impl Main {
                 };
                 self.open_page(&link);
             }
-            Message::Licences => {
+            Message::Licenses => {
                 if self.live
-                    && let Err(words) = crate::system::open_licences()
+                    && let Err(words) = crate::system::open_licenses()
                 {
                     self.tell(words, true);
                 }

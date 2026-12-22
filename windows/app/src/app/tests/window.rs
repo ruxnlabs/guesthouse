@@ -1,10 +1,11 @@
 //! The window's own state as the app keeps it: the machine bar, Settings as a page with sheets over
-//! it, and the command palette's way between pages.
+//! it, and what the window is told of the machines. The way between pages is in `pages.rs`.
 
 use super::*;
-use guesthouse_ui::{AppModel, PaletteShows, ServiceView, TabId, TextFieldId, UiAction};
+use guesthouse_ui::model::machine_bar_words;
+use guesthouse_ui::{AppModel, ServiceView, TabId, TextFieldId, UiAction};
 
-fn two() -> Vec<Machine> {
+pub(super) fn two() -> Vec<Machine> {
     vec![
         Machine { name: "win11".into(), state: State::Running, ..machine() },
         Machine { name: "ubuntu".into(), system: System::Linux, ..machine() },
@@ -12,19 +13,16 @@ fn two() -> Vec<Machine> {
 }
 
 /// Does `actions` as the window sends them, and says what the window is told then.
-fn after(main: &mut Main, actions: impl IntoIterator<Item = UiAction>) -> AppModel {
+pub(super) fn after(main: &mut Main, actions: impl IntoIterator<Item = UiAction>) -> AppModel {
     for action in actions {
         main.update(Message::Ui(action));
     }
     view_model::build(main)
 }
 
-fn said(model: &AppModel) -> Option<&str> {
+pub(super) fn said(model: &AppModel) -> Option<&str> {
     model.toast.as_ref().map(|toast| toast.message.as_str())
 }
-
-const HIDDEN: &str = "Bar hidden. Switch machines from the title bar.";
-const ON: &str = "The bar is on. It shows on each machine's page.";
 
 #[test]
 fn hiding_the_machine_bar_is_said_and_kept() {
@@ -32,7 +30,8 @@ fn hiding_the_machine_bar_is_said_and_kept() {
     assert!(view_model::build(&main).machine_bar, "it shows until it's hidden");
     let model = after(&mut main, [UiAction::ToggleMachineBar]);
     assert!(!model.machine_bar);
-    assert_eq!(said(&model), Some(HIDDEN));
+    assert!(said(&model).is_some());
+    assert_eq!(said(&model), machine_bar_words(false, true));
     assert!(!main.preferences.machine_bar, "it's kept with the app's other choices");
     // Back on a machine's page, where it's seen to appear, nothing is said, and what was said goes.
     let model = after(&mut main, [UiAction::ToggleMachineBar]);
@@ -42,16 +41,30 @@ fn hiding_the_machine_bar_is_said_and_kept() {
 
 #[test]
 fn a_bar_that_comes_on_out_of_sight_is_said() {
+    // Settings over a machine's page has the bar too, so it's seen to come.
     let mut main = test_main(two());
     after(&mut main, [UiAction::ToggleMachineBar, UiAction::OpenSettings]);
     let model = after(&mut main, [UiAction::ToggleMachineBar]);
     assert!(model.machine_bar && model.settings.open);
-    assert_eq!(said(&model), Some(ON));
-    // All Machines has no bar either.
+    assert_eq!(said(&model), None);
+    // All Machines has none, nor has Settings over it.
+    for over in [None, Some(UiAction::OpenSettings)] {
+        let mut main = test_main(two());
+        after(&mut main, [UiAction::ShowAllMachines(true)]);
+        after(&mut main, over);
+        for on in [false, true] {
+            let model = after(&mut main, [UiAction::ToggleMachineBar]);
+            assert_eq!(model.machine_bar, on);
+            assert!(said(&model).is_some());
+            assert_eq!(said(&model), machine_bar_words(on, false));
+        }
+    }
+    // What was said there of a bar that's off goes too, once it's seen to come.
     let mut main = test_main(two());
-    after(&mut main, [UiAction::ToggleMachineBar, UiAction::OpenPalette]);
-    let model = after(&mut main, [UiAction::PaletteRunKey("all".into()), UiAction::ToggleMachineBar]);
-    assert_eq!(said(&model), Some(ON));
+    after(&mut main, [UiAction::ShowAllMachines(true), UiAction::ToggleMachineBar]);
+    let model = after(&mut main, [UiAction::ShowAllMachines(false), UiAction::ToggleMachineBar]);
+    assert!(model.machine_bar);
+    assert_eq!(said(&model), None);
     // Another message isn't taken away by the bar.
     let mut main = test_main(two());
     main.preferences.machine_bar = false;
@@ -126,59 +139,18 @@ fn settings_shows_where_a_machine_cannot() {
     main.take_status(Err("The service can't be reached.".into()));
     assert!(matches!(view_model::build(&main).service, ServiceView::ServiceAway { .. }));
     let model = after(&mut main, [UiAction::OpenSettings]);
-    assert!(model.settings.open && model.service == ServiceView::Ready);
+    assert!(model.settings.open);
+    assert!(matches!(model.service, ServiceView::ServiceAway { .. }), "the window is told how it is");
     let model = after(&mut main, [UiAction::CloseModal]);
-    assert!(matches!(model.service, ServiceView::ServiceAway { .. }));
-    // A machine with no owner has a page of its own kind, which Settings and All Machines leave.
+    assert!(!model.settings.open && matches!(model.service, ServiceView::ServiceAway { .. }));
+    // A machine with no owner has a page of its own kind, and is in All Machines with the others.
     let unowned = Machine { needs_owner: true, ..machine() };
     let mut main = test_main(vec![unowned]);
     assert!(matches!(view_model::build(&main).service, ServiceView::NeedsOwner { .. }));
-    assert_eq!(after(&mut main, [UiAction::OpenSettings]).service, ServiceView::Ready);
-    after(&mut main, [UiAction::CloseModal, UiAction::OpenPalette]);
-    assert_eq!(after(&mut main, [UiAction::PaletteRunKey("all".into())]).service, ServiceView::Ready);
+    let model = after(&mut main, [UiAction::ShowAllMachines(true)]);
+    assert!(model.shows_all_machines() && model.service == ServiceView::Ready);
     let model = after(&mut main, [UiAction::SelectMachine("win".into())]);
     assert!(matches!(model.service, ServiceView::NeedsOwner { .. }), "and its page is there again");
-}
-
-#[test]
-fn each_palette_entry_tells_the_window_which_page_it_shows() {
-    let mut main = test_main(two());
-    let model = after(&mut main, [UiAction::OpenPalette]);
-    let shows = |key: &str| model.palette.entries.iter().find(|entry| entry.key == key).map(|e| e.shows);
-    assert_eq!(shows("go:ubuntu"), Some(PaletteShows::Page));
-    assert_eq!(shows("settings"), Some(PaletteShows::Page));
-    assert_eq!(shows("all"), Some(PaletteShows::AllMachines));
-    assert_eq!(shows("bar"), Some(PaletteShows::Nothing));
-}
-
-#[test]
-fn the_palette_goes_to_all_machines_from_settings() {
-    // The window closes Settings on its way there, and says so before it says what was run.
-    for run in [UiAction::PaletteRunKey("all".into()), UiAction::PaletteRunSelected] {
-        let mut main = test_main(two());
-        after(&mut main, [UiAction::OpenSettings, UiAction::OpenPalette]);
-        let at = main.palette_found().0.iter().position(|entry| entry.key == "all").unwrap();
-        main.palette.as_mut().unwrap().at = at;
-        let model = after(&mut main, [UiAction::CloseModal, run]);
-        assert!(!model.settings.open && !model.palette.open);
-        assert!(main.all_machines);
-        assert_eq!(said(&model), None);
-    }
-}
-
-#[test]
-fn an_entry_runs_once_and_only_with_the_palette_open() {
-    let mut main = test_main(two());
-    let twice = [UiAction::OpenPalette, UiAction::PaletteRunKey("bar".into())];
-    after(&mut main, twice);
-    let model = after(&mut main, [UiAction::PaletteRunKey("bar".into())]);
-    assert!(!model.machine_bar, "the second press of a double click does nothing");
-    // Nor does Enter once the palette over Settings was closed on any other entry.
-    after(&mut main, [UiAction::OpenSettings, UiAction::OpenPalette]);
-    let at = main.palette_found().0.iter().position(|entry| entry.key == "bar").unwrap();
-    main.palette.as_mut().unwrap().at = at;
-    let model = after(&mut main, [UiAction::CloseModal, UiAction::PaletteRunSelected]);
-    assert!(!model.machine_bar && model.settings.open);
 }
 
 #[test]
@@ -268,7 +240,7 @@ fn a_message_goes_by_itself_and_takes_no_later_one_with_it() {
     main.tell("win11 is deleted.", false);
     let model = view_model::build(&main);
     assert_eq!(said(&model), Some("win11 is deleted."));
-    assert_eq!(model.news, None, "it's said once, and not on the page as well");
+    assert_eq!(model.news, None, "it's said once, and not over the page as well");
     let first = main.news_id;
     main.tell("Copied.", false);
     main.update(Message::NewsDone(first));
@@ -321,25 +293,48 @@ fn a_report_starts_about_the_machine_whose_page_shows() {
     let model = after(&mut main, [UiAction::OpenReport]);
     assert_eq!(model.report.machines[model.report.machine_index], "win11");
     // From All Machines or Settings it's about none, until one is chosen.
-    let all = [UiAction::OpenPalette, UiAction::PaletteRunKey("all".into())];
-    for from in [all.to_vec(), vec![UiAction::OpenSettings]] {
+    for from in [UiAction::ShowAllMachines(true), UiAction::OpenSettings] {
         let mut main = test_main(two());
-        after(&mut main, from);
+        after(&mut main, [from]);
         assert_eq!(after(&mut main, [UiAction::OpenReport]).report.machine_index, 0);
     }
 }
 
 #[test]
-fn all_machines_is_left_when_the_selected_machine_goes() {
-    let mut main = test_main(two());
-    after(&mut main, [UiAction::OpenPalette, UiAction::PaletteRunKey("all".into())]);
-    let Ok(status) = main.seen.clone() else { panic!("the service answers") };
-    main.take_status(Ok(status.clone()));
-    assert!(main.all_machines, "the same machines change nothing");
-    let left = two().into_iter().filter(|machine| machine.name == "ubuntu").collect();
-    main.take_status(Ok(crate::bridge::Status { machines: left, ..status.clone() }));
-    assert_eq!(main.selected.as_deref(), Some("ubuntu"));
-    assert!(!main.all_machines, "the window shows the machine that's selected instead");
-    main.take_status(Ok(crate::bridge::Status { machines: Vec::new(), ..status }));
-    assert_eq!((main.selected.as_deref(), main.page), (None, Page::Welcome));
+fn the_ports_forwarded_are_said_in_words() {
+    for (count, words) in [(0, "0 port forwards"), (1, "1 port forward"), (2, "2 port forwards")] {
+        let forwards = vec![Forward { host_port: 8080, guest_port: 80 }; count];
+        let main = test_main(vec![Machine { forwards, ..machine() }]);
+        let detail = view_model::build(&main).machines[0].network_detail.clone();
+        assert_eq!(detail, format!("No IP yet · {words}"));
+    }
+}
+
+#[test]
+fn snapshots_are_the_newest_first_and_each_is_asked_about_as_itself() {
+    let snapshot = |id, label: &str| SnapshotInfo {
+        id,
+        label: label.to_owned(),
+        taken: 1_795_000_000 + id,
+        current: false,
+    };
+    // As the service lists them, the oldest first. A label can be used again.
+    let snapshots = vec![snapshot(1, "clean"), snapshot(2, "drivers"), snapshot(5, "clean")];
+    let mut main = test_main(vec![Machine { snapshots, ..machine() }]);
+    let model = view_model::build(&main);
+    let names: Vec<&str> = model.machines[0].storage.snapshots.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["clean (ID 5)", "drivers", "clean (ID 1)"]);
+    for (name, id) in names.into_iter().zip([5, 2, 1]) {
+        let name = name.to_owned();
+        for (action, revert) in
+            [(UiAction::RestoreSnapshot(name.clone()), true), (UiAction::DeleteSnapshot(name.clone()), false)]
+        {
+            let model = after(&mut main, [action]);
+            assert!(model.dialog.is_some_and(|dialog| dialog.title.contains(&name)), "{name}");
+            let ask = main.snapshot_ask.take().unwrap();
+            assert_eq!((ask.id, ask.revert), (id, revert), "{name}");
+        }
+    }
+    after(&mut main, [UiAction::DeleteSnapshot("gone".into())]);
+    assert!(main.snapshot_ask.is_none());
 }

@@ -289,8 +289,6 @@ impl Main {
     }
 
     pub(super) fn select(&mut self, name: Option<String>) {
-        // The window leaves All Machines when another machine is selected.
-        self.all_machines &= self.selected == name;
         self.selected = name;
         self.watch = None;
         self.rewatch = false;
@@ -353,9 +351,9 @@ impl Main {
         }
         match &self.selected {
             Some(name) if !names.contains(name) => {
+                // All Machines, if it shows, goes on showing the ones that are left.
                 self.select(preferred);
                 if names.is_empty() {
-                    self.all_machines = false;
                     self.turn_pages(Page::Machine, Page::Welcome);
                 }
             }
@@ -365,7 +363,9 @@ impl Main {
             }
             Some(_) => {}
             None => {
+                // The first machine there is has its own page shown.
                 if let Some(first) = preferred {
+                    self.all_machines = false;
                     self.select(Some(first));
                     self.turn_pages(Page::Welcome, Page::Machine);
                 }

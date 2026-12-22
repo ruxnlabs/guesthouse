@@ -15,13 +15,8 @@
 #![allow(dead_code)]
 
 use guesthouse_control::{Machine, State, System};
-use guesthouse_ui::PaletteShows;
 
 use crate::shell::Section;
-
-/// The most entries the palette lists at once, which is as many as the window draws. A query narrows
-/// the rest down.
-pub const MOST_SHOWN: usize = 12;
 
 /// Whether a machine's Start can be pressed now, on its page, in All Machines and in the palette.
 pub fn can_start(machine: &Machine) -> bool {
@@ -73,20 +68,6 @@ pub enum Step {
     Look,
 }
 
-impl Step {
-    /// The page it turns the window to. Only the window knows whether All Machines shows, so it
-    /// leaves that page, or goes to it, as it's told here.
-    fn shows(&self) -> PaletteShows {
-        match self {
-            Step::Open(_) | Step::Section(_) | Step::Settings => PaletteShows::Page,
-            Step::AllMachines => PaletteShows::AllMachines,
-            // A sheet opens over the page, and the rest are done where the window is.
-            Step::NewMachine | Step::Report => PaletteShows::Nothing,
-            Step::Start | Step::Stop | Step::Screen | Step::MachineBar | Step::Look => PaletteShows::Nothing,
-        }
-    }
-}
-
 /// What an entry is about, which the list shows as a heading over its entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Group {
@@ -128,11 +109,6 @@ impl Entry {
         }
     }
 
-    /// The page the window shows once it's run: the first any of its steps turns to.
-    pub fn shows(&self) -> PaletteShows {
-        self.steps.iter().map(Step::shows).find(|shows| *shows != PaletteShows::Nothing).unwrap_or_default()
-    }
-
     /// What the list's row is called by a screen reader: its name, its hint, and its group.
     pub fn spoken(&self) -> String {
         let mut words = self.name.clone();
@@ -155,7 +131,7 @@ impl Entry {
 pub enum Here {
     /// A machine's page, by name, on a section.
     Machine(String, Section),
-    /// Settings, All Machines once the palette went to it, or a sheet over any page.
+    /// Settings, All Machines, or a sheet over any page.
     Elsewhere,
 }
 
