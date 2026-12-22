@@ -314,3 +314,32 @@ fn a_machines_own_button_is_about_that_machine() {
     assert_eq!(asked, [Job::Start(two()), Job::View(two()), Job::Stop(two()), Job::Stop(two())]);
     assert_eq!(main.selected.as_deref(), Some("one"), "it stays where it is");
 }
+
+#[test]
+fn a_report_starts_about_the_machine_whose_page_shows() {
+    let mut main = test_main(two());
+    let model = after(&mut main, [UiAction::OpenReport]);
+    assert_eq!(model.report.machines[model.report.machine_index], "win11");
+    // From All Machines or Settings it's about none, until one is chosen.
+    let all = [UiAction::OpenPalette, UiAction::PaletteRunKey("all".into())];
+    for from in [all.to_vec(), vec![UiAction::OpenSettings]] {
+        let mut main = test_main(two());
+        after(&mut main, from);
+        assert_eq!(after(&mut main, [UiAction::OpenReport]).report.machine_index, 0);
+    }
+}
+
+#[test]
+fn all_machines_is_left_when_the_selected_machine_goes() {
+    let mut main = test_main(two());
+    after(&mut main, [UiAction::OpenPalette, UiAction::PaletteRunKey("all".into())]);
+    let Ok(status) = main.seen.clone() else { panic!("the service answers") };
+    main.take_status(Ok(status.clone()));
+    assert!(main.all_machines, "the same machines change nothing");
+    let left = two().into_iter().filter(|machine| machine.name == "ubuntu").collect();
+    main.take_status(Ok(crate::bridge::Status { machines: left, ..status.clone() }));
+    assert_eq!(main.selected.as_deref(), Some("ubuntu"));
+    assert!(!main.all_machines, "the window shows the machine that's selected instead");
+    main.take_status(Ok(crate::bridge::Status { machines: Vec::new(), ..status }));
+    assert_eq!((main.selected.as_deref(), main.page), (None, Page::Welcome));
+}

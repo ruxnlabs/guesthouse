@@ -222,6 +222,7 @@ impl Main {
         {
             self.report.machine = self.selected.clone().filter(|name| {
                 self.page == Page::Machine
+                    && !self.all_machines
                     && self
                         .status()
                         .is_some_and(|status| reportable(&status.machines).any(|m| &m.name == name))
@@ -288,6 +289,8 @@ impl Main {
     }
 
     pub(super) fn select(&mut self, name: Option<String>) {
+        // The window leaves All Machines when another machine is selected.
+        self.all_machines &= self.selected == name;
         self.selected = name;
         self.watch = None;
         self.rewatch = false;
