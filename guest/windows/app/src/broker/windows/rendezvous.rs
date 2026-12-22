@@ -184,13 +184,16 @@ fn text_value(key: &str, value: &str) -> Option<String> {
         if error != ERROR_SUCCESS {
             return None;
         }
-        let mut text = &buffer[..(size as usize / 2).min(buffer.len())];
-        if let [rest @ .., 0] = text {
-            text = rest;
-        }
-        return Some(String::from_utf16_lossy(text));
+        return Some(until_nul(&buffer[..(size as usize / 2).min(buffer.len())]));
     }
     None
+}
+
+/// The text before the first nul. Windows gives the size the text had before its variables were filled
+/// in, so where that made it shorter, the end of the old text comes after the nul.
+fn until_nul(text: &[u16]) -> String {
+    let end = text.iter().position(|&unit| unit == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..end])
 }
 
 #[cfg(test)]
@@ -202,7 +205,15 @@ mod tests {
     fn text_is_read_with_its_variables_filled_in() {
         let key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
         let windows = text_value(key, "windir").unwrap();
-        assert!(!windows.contains('%') && windows.contains('\\'), "{windows}");
+        assert!(!windows.contains(['%', '\0']) && windows.contains('\\'), "{windows}");
         assert_eq!(text_value(key, "guesthouse-no-such-value"), None);
+    }
+
+    #[test]
+    fn what_is_left_behind_the_end_of_a_text_is_not_read() {
+        let units: Vec<u16> = "C:\\Windows\0%\0".encode_utf16().collect();
+        assert_eq!(until_nul(&units), "C:\\Windows");
+        assert_eq!(until_nul(&units[..4]), "C:\\W");
+        assert_eq!(until_nul(&[]), "");
     }
 }
