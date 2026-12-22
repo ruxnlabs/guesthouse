@@ -27,12 +27,15 @@ fn the_more_menu_shuts_down_restarts_force_restarts_and_forces_off_with_the_agen
     assert_eq!(
         entries(&app),
         [
-            ("Shut Down".into(), false),
-            ("Restart".into(), false),
+            ("Shut Down".into(), true),
+            ("Restart".into(), true),
             ("Force Restart".into(), false),
             ("Force Off".into(), true)
         ]
     );
+    app.palette_open = true;
+    assert!(!app.build_model().palette.entries.iter().any(|e| e.title.starts_with("Shut Down")));
+    app.palette_open = false;
     app.machines[0].state = "running".into();
     assert!(entries(&app).iter().all(|(_, enabled)| *enabled));
 

@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 const WAIT_POLL: Duration = Duration::from_millis(200);
 const START_WAIT: Duration = Duration::from_secs(40);
 const STOP_WAIT: Duration = Duration::from_secs(60);
+/// The agent says itself when a guest has not gone in time. This is longer than it takes for that.
+const AGENT_STOP_WAIT: Duration = Duration::from_secs(75);
 /// How long a machine whose control socket is closed may take to be gone.
 const GOING_WAIT: Duration = Duration::from_secs(3);
 /// How long another process may be at clearing up after the run `stop` ended.
@@ -216,7 +218,9 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
         let op = if force { "force_off" } else { "shutdown" };
         let req = json!({ "v": 1, "id": 1, "op": op, "machine": id });
         send_via_connection(&conn, &req, 1)?;
-        wait_for_connection_state(&conn, id, &["off"], STOP_WAIT)?;
+        if wait_for_connection_state(&conn, id, &["off", "stopping_stalled"], AGENT_STOP_WAIT)? != "off" {
+            return Err(fail(still_runs(machine)));
+        }
         writeln!(out, "{} stopped.", machine.name)?;
         return Ok(());
     }
@@ -271,10 +275,14 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
         }
         std::thread::sleep(WAIT_POLL);
     }
-    Err(fail(format!(
-        "Timed out waiting for {} to stop. It still runs: the guest may be finishing work or waiting for an answer on its screen. `guesthouse-vm off {id}` turns it off.",
-        machine.name
-    )))
+    Err(fail(still_runs(machine)))
+}
+
+fn still_runs(machine: &Machine) -> String {
+    format!(
+        "Timed out waiting for {} to stop. It still runs: the guest may be finishing work or waiting for an answer on its screen. `guesthouse-vm stop {}` asks it again, `guesthouse-vm off {}` turns it off, and what is not saved in it is lost.",
+        machine.name, machine.id, machine.id
+    )
 }
 
 fn gone_within(pid: &process::Pid, limit: Duration) -> bool {

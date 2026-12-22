@@ -146,3 +146,18 @@ fn closing_a_window_or_the_app_presses_the_button_and_leaves_the_helper_alone() 
     assert!(world.ask("force_off").ok);
     world.goes_to("off");
 }
+
+#[test]
+fn a_guest_that_did_not_go_can_be_asked_again() {
+    let world = World::running("stubborn");
+    assert!(world.ask("shutdown").ok);
+    assert!(!world.ask("shutdown").ok, "one request at a time");
+    assert_eq!(world.goes_to("stopping_stalled"), ["stopping", "stopping_stalled"]);
+    // What kept it may be gone by now, so the button is pressed again.
+    let before = world.presses();
+    assert!(world.ask("shutdown").ok);
+    assert_eq!(world.goes_to("stopping_stalled"), ["stopping", "stopping_stalled"]);
+    assert!(world.presses() > before);
+    assert!(world.ask("force_off").ok);
+    world.goes_to("off");
+}

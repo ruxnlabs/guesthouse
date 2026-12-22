@@ -224,7 +224,8 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         },
         Event::ShutDown => match status {
             // Continued first, so the guest can hear the power button (`agent::pause`).
-            Running | Paused => Ok(ShuttingDown { stalled: false }),
+            // A shutdown that stalled may be asked for again: what kept the guest may be gone.
+            Running | Paused | ShuttingDown { stalled: true } => Ok(ShuttingDown { stalled: false }),
             Unresponsive => Err(refuse("the machine is not responding".into())),
             Starting => Err(refuse("the machine is still starting; use Force Off".into())),
             ShuttingDown { .. } => Err(refuse("the machine is already shutting down".into())),
@@ -363,9 +364,15 @@ mod tests {
     #[test]
     fn shut_down_needs_a_running_machine() {
         assert_eq!(next(&Running, &Event::ShutDown), Ok(ShuttingDown { stalled: false }));
-        for status in [Stopped, Starting, failed("x"), ShuttingDown { stalled: true }] {
+        for status in [Stopped, Starting, failed("x"), ShuttingDown { stalled: false }] {
             assert!(next(&status, &Event::ShutDown).is_err(), "{status:?}");
         }
+    }
+
+    #[test]
+    fn a_stalled_shutdown_is_asked_for_again() {
+        let stalled = ShuttingDown { stalled: true };
+        assert_eq!(next(&stalled, &Event::ShutDown), Ok(ShuttingDown { stalled: false }));
     }
 
     #[test]

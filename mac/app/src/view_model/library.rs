@@ -6,6 +6,7 @@ use std::time::Duration;
 use guesthouse_core::install::plan::{Guest, Step};
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
 use guesthouse_core::{auto_snapshot, rules};
+use guesthouse_state_core::common::State;
 use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
@@ -263,8 +264,10 @@ fn power_menu(state: rules::PageState, installing: bool) -> Vec<PowerEntryVm> {
     } else if state.can_pause(installing) {
         add("Pause", PowerAsk::Pause, true);
     }
-    add("Shut Down", PowerAsk::ShutDown, running || paused);
-    add("Restart", PowerAsk::Restart, running || paused);
+    // A guest that has not gone can be asked again, not only cut off.
+    let stalled = state == rules::PageState::Shared(State::StoppingStalled);
+    add("Shut Down", PowerAsk::ShutDown, running || paused || stalled);
+    add("Restart", PowerAsk::Restart, running || paused || stalled);
     add("Force Restart", PowerAsk::ForceRestart, running);
     add("Force Off", PowerAsk::ForceOff, true);
     entries

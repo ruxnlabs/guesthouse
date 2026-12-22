@@ -178,7 +178,7 @@ struct Slot {
     old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
-    /// Continue was requested, but QEMU has not yet acknowledged it.
+    /// Continue was requested, by itself or by a shutdown, but QEMU has not yet acknowledged it.
     resume_pending: bool,
     /// Serialize pause, continue and snapshots per QEMU. One silent machine must not
     /// take the other machines' entire sleep budget.
@@ -476,8 +476,10 @@ impl Agent {
         let new = state::next(&before, &event).map_err(|refused| refused.0)?;
         slot.ticket += 1;
         slot.again = again;
+        // Kept until the guest goes on: if this request cannot get it to, the next one has to.
+        slot.resume_pending |= before == Status::Paused;
         self.set(id, slot, new);
-        Ok((slot.ticket, before == Status::Paused || slot.resume_pending))
+        Ok((slot.ticket, slot.resume_pending))
     }
 
     /// Applies something that happened, for the run it belongs to (or any run with `None`). A

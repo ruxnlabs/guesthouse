@@ -172,10 +172,15 @@ impl Agent {
         if !self.is_latest(id, ticket) {
             return false;
         }
-        if needs_cont && let Err(error) = self.continue_guest(id) {
-            eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
-            self.stall(id, ticket);
-            return false;
+        if needs_cont {
+            if let Err(error) = self.continue_guest(id) {
+                eprintln!("guesthouse-agent: {id}: cont before shutting down: {error}");
+                self.stall(id, ticket);
+                return false;
+            }
+            if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|slot| slot.ticket == ticket) {
+                slot.resume_pending = false;
+            }
         }
         self.is_latest(id, ticket)
     }
@@ -468,6 +473,18 @@ pub(super) mod tests {
         assert_eq!(state(&agent), "stopping");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+    }
+
+    #[test]
+    fn a_held_guest_that_would_not_go_on_is_continued_by_the_next_shutdown() {
+        let (_dir, agent, heard) = agent_with(Status::Paused, "cont");
+        for _ in 0..2 {
+            assert_eq!(ask(&agent, "shutdown")["ok"], true);
+            for _ in 0..TRIES {
+                assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+            }
+            wait_for_state(&agent, "stopping_stalled");
+        }
     }
 
     #[test]
