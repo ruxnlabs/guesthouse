@@ -338,3 +338,45 @@ fn enter_pressed_twice_runs_a_command_once() {
     send(&mut app, UiAction::PaletteRunSelected);
     assert_eq!((read, app.areas.dialogs.log_read), (1, 1));
 }
+
+#[test]
+fn the_keys_open_what_they_say_and_throw_nothing_away() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, Key};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = two_machines(tmp.path());
+    let press = |app: &mut App| send(app, UiAction::Dialogs(DialogsAction::Key(Key::NewMachine)));
+    send(&mut app, UiAction::OpenPalette);
+    press(&mut app);
+    assert!(app.areas.new_machine.open && !app.palette_open);
+    app.areas.new_machine.name = "Half done".into();
+    press(&mut app);
+    assert_eq!(app.areas.new_machine.name, "Half done");
+
+    send(&mut app, UiAction::CloseModal);
+    send(&mut app, UiAction::OpenPalette);
+    send(&mut app, UiAction::Dialogs(DialogsAction::Key(Key::MachineSettings)));
+    assert!(app.settings_open && !app.palette_open);
+}
+
+#[test]
+fn import_licenses_and_release_notes_are_answered() {
+    use crate::app::updates::UpdateOffer;
+    use guesthouse_ui::areas::dialogs::DialogsAction;
+    let tmp = tempfile::tempdir().unwrap();
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    send(&mut app, UiAction::Dialogs(DialogsAction::Import));
+    let asked = app.build_model().path_request.unwrap();
+    assert_eq!(asked.title.as_deref(), Some("Import Machine (.guesthouse)"));
+
+    send(&mut app, UiAction::OpenLicences);
+    let page = "https://github.com/ruxnlabs/guesthouse/releases/tag/mac-v0.2.0";
+    for notes in [None, Some("file:///Applications"), Some(page)] {
+        let notes = notes.map(str::to_owned);
+        let (version, url) = ("0.2.0".to_owned(), String::new());
+        app.updates.available = Some(UpdateOffer { available: true, version, url, notes, sha256: None });
+        send(&mut app, UiAction::OpenReleaseNotes);
+    }
+    let opened = shell.urls.lock().unwrap();
+    assert_eq!(*opened, ["https://github.com/ruxnlabs/guesthouse/blob/main/THIRD-PARTY.md", page]);
+}

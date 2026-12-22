@@ -21,6 +21,9 @@ use guesthouse_ui::{PaletteShows, TabId, TextFieldId, UiAction};
 use crate::app::App;
 use crate::app::palette::{ALL_MACHINES, MACHINE_BAR};
 
+/// The licenses of what comes with Guesthouse.
+const LICENSES: &str = "https://github.com/ruxnlabs/guesthouse/blob/main/THIRD-PARTY.md";
+
 #[derive(Default)]
 pub struct AreaState {
     pub apps: apps::State,
@@ -209,6 +212,14 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.tx.clone(),
             );
         }
+        UiAction::OpenReleaseNotes => {
+            // The address comes with the update's own file: nothing but a web page is opened.
+            let page = app.updates.available.as_ref().and_then(|offer| offer.notes.clone());
+            if let Some(page) = page.filter(|page| page.starts_with("https://")) {
+                app.shell.open_url(&page);
+            }
+        }
+        UiAction::OpenLicences => app.shell.open_url(LICENSES),
         UiAction::RetryService => app.agent.reconnect(),
         UiAction::RunAssignOwner => {
             app.shell.open_url("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");

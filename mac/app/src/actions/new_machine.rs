@@ -132,6 +132,24 @@ impl NewMachineState {
     }
 }
 
+/// Asks for the exported machine to import: New Machine's own way, and the app menu's.
+pub fn choose_bundle(app: &mut App) {
+    app.choose_paths(
+        PathRequest {
+            title: Some("Import Machine (.guesthouse)".into()),
+            filters: vec![FileFilter {
+                name: "Guesthouse Machine".into(),
+                suffixes: vec!["guesthouse".into()],
+            }],
+            ..PathRequest::new(
+                0,
+                PathKind::Open { folders: false, multiple: false, accept: Some("Import".into()) },
+            )
+        },
+        super::PathFor::NewMachine(PathFor::ImportBundle),
+    );
+}
+
 pub fn open(app: &mut App) {
     if app.areas.new_machine.creating {
         app.areas.new_machine.open = true;
@@ -173,24 +191,7 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             if let Some(&kind) = MacNewKind::ALL.get(idx) {
                 if kind == MacNewKind::Import {
                     app.areas.new_machine.close();
-                    app.choose_paths(
-                        PathRequest {
-                            title: Some("Import Machine (.guesthouse)".into()),
-                            filters: vec![FileFilter {
-                                name: "Guesthouse Machine".into(),
-                                suffixes: vec!["guesthouse".into()],
-                            }],
-                            ..PathRequest::new(
-                                0,
-                                PathKind::Open {
-                                    folders: false,
-                                    multiple: false,
-                                    accept: Some("Import".into()),
-                                },
-                            )
-                        },
-                        super::PathFor::NewMachine(PathFor::ImportBundle),
-                    );
+                    choose_bundle(app);
                     return;
                 }
                 let st = &mut app.areas.new_machine;
