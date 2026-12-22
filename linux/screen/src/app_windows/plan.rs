@@ -384,6 +384,10 @@ impl BetweenModes {
 /// How long the screen the guest needs must stay the same before a larger one is set: a window being
 /// dragged larger in the guest asks for many.
 pub const GROW_STILL: Duration = Duration::from_millis(500);
+/// The same for a need that had not changed for [`CALM`] and is no window being dragged: a program was
+/// opened, and its window waits for the room.
+pub const GROW_OPENED: Duration = Duration::from_millis(100);
+pub const CALM: Duration = Duration::from_secs(1);
 /// And before a smaller one is: each new size takes Windows' monitor away for a moment and lays every
 /// window out again, so a window closed and opened again soon should not cost two.
 pub const SHRINK_STILL: Duration = Duration::from_secs(5);
@@ -395,14 +399,18 @@ pub const SIZE_ASK_AGAIN: Duration = Duration::from_secs(15);
 #[derive(Debug, Default)]
 pub struct SizeFollow {
     seen: Option<(Size, Instant)>,
+    /// The need changed after it had been the same for a while.
+    calm: bool,
     asked: Option<(Size, Instant)>,
 }
 
 impl SizeFollow {
-    /// The size to set now, if any, given what the helper needs and the screen it has.
-    pub fn look(&mut self, need: Option<Size>, screen: Size, now: Instant) -> Option<Size> {
+    /// The size to set now, if any, given what the helper needs, the screen it has, and whether the user
+    /// is sizing a window.
+    pub fn look(&mut self, need: Option<Size>, screen: Size, sizing: bool, now: Instant) -> Option<Size> {
         let need = need.filter(|need| need.w > 0 && need.h > 0)?;
         if self.seen.is_none_or(|(seen, _)| seen != need) {
+            self.calm = self.seen.is_none_or(|(_, since)| now.duration_since(since) >= CALM);
             self.seen = Some((need, now));
         }
         let (_, since) = self.seen?;
@@ -412,7 +420,11 @@ impl SizeFollow {
         if self.asked.is_some_and(|(asked, at)| asked == need && now.duration_since(at) < SIZE_ASK_AGAIN) {
             return None;
         }
-        let wait = if need.w > screen.w || need.h > screen.h { GROW_STILL } else { SHRINK_STILL };
+        let wait = match need.w > screen.w || need.h > screen.h {
+            true if self.calm && !sizing => GROW_OPENED,
+            true => GROW_STILL,
+            false => SHRINK_STILL,
+        };
         if now.duration_since(since) < wait {
             return None;
         }
@@ -619,15 +631,35 @@ mod tests {
         let small = Size { w: 1920, h: 1080 };
         let large = Size { w: 3200, h: 1080 };
         let mut follow = SizeFollow::default();
-        assert_eq!(follow.look(None, small, at(0)), None, "the helper has not said");
-        assert_eq!(follow.look(Some(small), small, at(0)), None, "it has what it needs");
-        assert_eq!(follow.look(Some(large), small, at(100)), None, "just seen");
-        assert_eq!(follow.look(Some(large), small, at(600)), Some(large), "grows after half a second");
-        assert_eq!(follow.look(Some(large), small, at(700)), None, "asked once");
-        assert_eq!(follow.look(Some(small), large, at(1000)), None);
-        assert_eq!(follow.look(Some(small), large, at(4000)), None, "shrinks only after five seconds");
-        assert_eq!(follow.look(Some(small), large, at(6000)), Some(small));
-        assert_eq!(follow.look(Some(small), large, at(22000)), Some(small), "asked again when not taken");
+        let mut look = |need, screen, ms| follow.look(need, screen, false, at(ms));
+        assert_eq!(look(None, small, 0), None, "the helper has not said");
+        assert_eq!(look(Some(small), small, 0), None, "it has what it needs");
+        assert_eq!(look(Some(large), small, 100), None, "just seen");
+        assert_eq!(look(Some(large), small, 600), Some(large), "grows after half a second");
+        assert_eq!(look(Some(large), small, 700), None, "asked once");
+        assert_eq!(look(Some(small), large, 1000), None);
+        assert_eq!(look(Some(small), large, 4000), None, "shrinks only after five seconds");
+        assert_eq!(look(Some(small), large, 6000), Some(small));
+        assert_eq!(look(Some(small), large, 22000), Some(small), "asked again when not taken");
+    }
+
+    #[test]
+    fn a_program_that_was_opened_gets_its_room_at_once_and_a_window_being_sized_waits() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let size = |w: i32| Size { w, h: 1080 };
+        let mut follow = SizeFollow::default();
+        assert_eq!(follow.look(Some(size(1920)), size(1920), false, at(0)), None);
+        assert_eq!(follow.look(Some(size(2560)), size(1920), false, at(5000)), None);
+        assert_eq!(follow.look(Some(size(2560)), size(1920), false, at(5100)), Some(size(2560)));
+        // Another change so soon after is one of many.
+        assert_eq!(follow.look(Some(size(3200)), size(2560), false, at(5500)), None);
+        assert_eq!(follow.look(Some(size(3200)), size(2560), false, at(5700)), None);
+        assert_eq!(follow.look(Some(size(3200)), size(2560), false, at(6000)), Some(size(3200)));
+        let mut sized = SizeFollow::default();
+        assert_eq!(sized.look(Some(size(2560)), size(1920), true, at(0)), None);
+        assert_eq!(sized.look(Some(size(2560)), size(1920), true, at(200)), None, "the user holds its edge");
+        assert_eq!(sized.look(Some(size(2560)), size(1920), true, at(500)), Some(size(2560)));
     }
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {

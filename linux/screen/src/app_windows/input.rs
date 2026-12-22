@@ -1,5 +1,6 @@
 //! The pointer, buttons and keys of the app windows, as the guest is told them.
 
+use super::dispatch::BLUR_AFTER;
 use super::dispatch::apply_hover_cursor;
 use super::hub::AppWindowsHub;
 use super::plan::{HostChange, focus_request, follow_host_state, point_for, tablet_value};
@@ -33,6 +34,27 @@ impl AppWindowsHub {
             && let Some(req) = focus_request(None, &view.cell)
         {
             self.send_request(req);
+        }
+    }
+
+    /// The compositor has let go of a window it moved or sized for the user, and the keyboard comes back
+    /// a moment after the pointer.
+    pub(super) fn drag_is_over(&mut self) {
+        if std::mem::take(&mut self.dragging) {
+            self.blur_at = self.blur_at.map(|_| Instant::now() + BLUR_AFTER);
+        }
+    }
+
+    /// The user has gone to something that isn't one of the guest's windows: the guest hears of it, so
+    /// that an open menu closes and its window no longer looks like the one in use.
+    pub(super) fn tell_blur(&mut self) {
+        // While the compositor moves or sizes a window it can have the keyboard, and gives it back.
+        if self.dragging || self.blur_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.blur_at = None;
+        if self.focused_surface.is_none() && self.secure_surface.is_none() && !self.paused {
+            self.send_request(Request::Blur);
         }
     }
 

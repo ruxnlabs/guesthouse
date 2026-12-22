@@ -2,15 +2,22 @@
 
 use super::dispatch::apply_hover_cursor;
 use super::hub::AppWindowsHub;
+use super::plan::Presence;
+use super::view::ViewRole;
 use crate::frames::dmabuf_feedback;
 use crate::frames::slot_hold::HeldFrame;
 use crate::frames::socket_frames::SocketFrames;
 use crate::frames::{CursorUpdate, FrameSource};
 use calloop::generic::Generic;
 use calloop::{Interest, Mode, PostAction};
-use guesthouse_app_core::app_windows::{Size, modes};
+use guesthouse_app_core::app_windows::{Size, State, modes};
 use guesthouse_app_core::input::{Guest, INPUT_SOCKET, TABLET};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long a frame left out between two modes has to be the newest before it is shown. Not sooner:
+/// shown the moment the wait ended it was one of the black ones, a quarter second before the frame that
+/// followed.
+const LEFT_OUT_STILL: Duration = Duration::from_millis(500);
 
 impl AppWindowsHub {
     pub(super) fn ensure_connections(&mut self) {
@@ -149,34 +156,114 @@ impl AppWindowsHub {
             }
         }
 
-        let t0 = Instant::now();
         if let Some(slot) = self.gpu_socket.as_mut().and_then(FrameSource::newest_slot) {
-            let held = HeldFrame::new(slot);
-            let (fw, fh) = held.size();
-            self.screen_size = Size { w: fw, h: fh };
-            self.latest_frame = Some(held);
-            let sids: Vec<u32> = self.views.keys().copied().collect();
-            for sid in sids {
-                self.redraw_view(sid);
-            }
-            self.frames_sent += 1;
-            self.bench.record_recv_to_commit(t0.elapsed());
+            self.on_frame(HeldFrame::new(slot));
+        } else if self.left_out.as_ref().is_some_and(|(_, since)| since.elapsed() >= LEFT_OUT_STILL)
+            && let Some((frame, _)) = self.left_out.take()
+        {
+            self.on_frame(frame);
         }
+    }
+
+    /// A new frame on every window, one after the other with nothing between, so the windows of one
+    /// program change together. One from between two modes of the guest's screen is left out, and each
+    /// window keeps the picture it has.
+    fn on_frame(&mut self, frame: HeldFrame) {
+        let started = Instant::now();
+        let (w, h) = frame.size();
+        let size = Size { w, h };
+        let screen = self.link.client.model().screen();
+        if screen.w > 0 {
+            self.between.layout_is(self.link.client.model().seq());
+            if self.between.holds(size, screen, started) {
+                self.left_out = Some((frame, started));
+                return;
+            }
+        }
+        self.left_out = None;
+        self.screen_size = size;
+        self.latest_frame = Some(frame);
+        let sids: Vec<u32> = self.views.keys().copied().collect();
+        for sid in sids {
+            self.redraw_view(sid);
+        }
+        self.frames_sent += 1;
+        self.bench.record_recv_to_commit(started.elapsed());
+    }
+
+    /// Shows the windows that wait for a picture of their own, once there is one, and any that has
+    /// waited too long as it is.
+    pub(super) fn show_waiting(&mut self) {
+        let waiting: Vec<(u32, bool)> = self
+            .views
+            .iter()
+            .filter(|(_, view)| view.configured && !view.committed)
+            .map(|(&sid, view)| (sid, view.waited_too_long()))
+            .collect();
+        for (sid, too_long) in waiting {
+            self.redraw_view(sid);
+            if too_long {
+                self.map_view(sid);
+            }
+        }
+    }
+
+    /// Puts a window on the screen, with its picture if that has come.
+    pub(super) fn map_view(&mut self, sid: u32) {
+        // A dialog comes after the window it belongs to: a compositor that tiles decides by the parent
+        // a window has as it comes up, and takes none that isn't up itself.
+        if self.owner_is_coming(sid) {
+            return;
+        }
+        self.apply_pending_parents();
+        let (Some(compositor), Some(view)) = (self.compositor.clone(), self.views.get_mut(&sid)) else {
+            return;
+        };
+        if view.committed || !view.configured {
+            return;
+        }
+        view.map(&compositor, &self.qh);
+        // One that is minimized in the guest from the first the host hears of it opens that way.
+        if view.cell.state == State::Minimized
+            && let ViewRole::Toplevel { toplevel, can_minimize: true, .. } = &view.role
+        {
+            toplevel.set_minimized();
+            view.presence = Presence::Minimizing;
+        }
+        self.activate_opened(sid);
+    }
+
+    fn owner_is_coming(&self, sid: u32) -> bool {
+        let owner = self.views.get(&sid).and_then(|view| match &view.role {
+            ViewRole::Toplevel { owner_pending, .. } => owner_pending.as_ref(),
+            _ => None,
+        });
+        owner
+            .and_then(|id| self.by_cell.get(id))
+            .and_then(|sid| self.views.get(sid))
+            .is_some_and(|owner| !owner.committed && !owner.waited_too_long())
     }
 
     pub(super) fn redraw_view(&mut self, sid: u32) {
         let (Some(frame), Some(comp)) = (&self.latest_frame, self.compositor.clone()) else {
             return;
         };
+        // The frame there is belongs to the layout before this one, and this cell would cut it wrong.
+        if self.between.leaves_out(Instant::now()) {
+            return;
+        }
+        let (w, h) = frame.size();
+        let screen = Size { w, h };
         let sdr_nits = self.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
         let shm = self.shm.clone();
         let dm = self.dmabuf.clone();
         let pres = self.presentation.clone();
         let qh = self.qh.clone();
+        let mut ready = false;
         if let Some(view) = self.views.get_mut(&sid) {
-            view.show_frame(
+            ready = view.show_frame(
                 frame,
-                self.screen_size,
+                screen,
                 &comp,
                 shm.as_ref(),
                 dm.as_ref(),
@@ -185,6 +272,9 @@ impl AppWindowsHub {
                 sdr_nits,
                 &qh,
             );
+        }
+        if ready {
+            self.map_view(sid);
         }
     }
 }

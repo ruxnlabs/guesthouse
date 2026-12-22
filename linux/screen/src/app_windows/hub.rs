@@ -3,8 +3,11 @@
 //! `SuperTap`, clipboard, file drop, and guest helper layout sync.
 
 use super::identity;
-use super::plan::{Order, ScaleFollow, SizeFollow, Step, follow_guest_state, owner_window, steps};
+use super::plan::{
+    BetweenModes, Order, ScaleFollow, SizeFollow, Step, follow_guest_state, owner_window, steps,
+};
 use super::published::Published;
+use super::resting::{self, Resting};
 use super::screen_sync::OutputInfo;
 use super::super_tap::SuperTap;
 use super::view::{AppView, ViewRole, secure_cell};
@@ -55,6 +58,7 @@ use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresent
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
@@ -86,6 +90,7 @@ pub struct AppWindowsHub {
     pub ring_sync: Option<RingSyncFds>,
     pub cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
     pub decoration_mgr: Option<ZxdgDecorationManagerV1>,
+    pub activation: Option<XdgActivationV1>,
     pub data_mgr: Option<WlDataDeviceManager>,
     pub colour: ColourTracker,
     pub seat: SeatInput,
@@ -108,8 +113,23 @@ pub struct AppWindowsHub {
     pub focused_surface: Option<u32>,
     pub screen_size: Size,
     pub latest_frame: Option<HeldFrame>,
+    /// Whether the guest is between two modes of its screen, whose frames no window shows.
+    pub(super) between: BetweenModes,
+    /// The newest frame that was left out between two modes and since when, to show after all once the
+    /// guest has drawn nothing more: then it is the guest's screen as it stands.
+    pub(super) left_out: Option<(HeldFrame, Instant)>,
     pub scale_follow: ScaleFollow,
     pub size_follow: SizeFollow,
+    pub(super) resting: Resting,
+    /// The helper in the guest answers, so what the model holds is so now.
+    pub(super) link_up: bool,
+    pub(super) paused: bool,
+    /// When a click last asked for the paused machine to go on.
+    pub(super) waking: Option<Instant>,
+    /// When the guest is to be told that none of its windows has the focus.
+    pub(super) blur_at: Option<Instant>,
+    /// The compositor moves or sizes a window for the user, and has the keyboard until it is done.
+    pub(super) dragging: bool,
     pub super_tap: SuperTap,
     pub keys_down: BTreeSet<u32>,
     pub buttons_down: BTreeSet<&'static str>,
@@ -200,6 +220,7 @@ impl AppWindowsHub {
             ring_sync: None,
             cursor_shape_mgr: None,
             decoration_mgr: None,
+            activation: None,
             data_mgr: None,
             colour: ColourTracker::default(),
             seat: SeatInput::new(),
@@ -222,8 +243,16 @@ impl AppWindowsHub {
             focused_surface: None,
             screen_size: Size { w: 1920, h: 1080 },
             latest_frame: None,
+            between: BetweenModes::default(),
+            left_out: None,
             scale_follow: ScaleFollow::default(),
             size_follow: SizeFollow::default(),
+            resting: Resting::default(),
+            link_up: false,
+            paused: false,
+            waking: None,
+            blur_at: None,
+            dragging: false,
             super_tap: SuperTap::default(),
             keys_down: BTreeSet::new(),
             buttons_down: BTreeSet::new(),
@@ -288,7 +317,9 @@ impl AppWindowsHub {
             Timer::from_duration(Duration::from_millis(50)),
             |_, _, h: &mut Self| {
                 h.poll_helper();
+                h.tell_blur();
                 h.tick_views();
+                h.show_waiting();
                 TimeoutAction::ToDuration(Duration::from_millis(50))
             },
         );
@@ -353,10 +384,19 @@ impl AppWindowsHub {
                 Update::Status(status) => {
                     self.can_said = false;
                     self.screen_said = None;
-                    if matches!(status, Status::Up) {
+                    self.link_up = matches!(status, Status::Up);
+                    if self.link_up {
                         self.scale_follow.link_up();
                     }
                     self.log(&format!("app windows: the link is {status:?}"));
+                }
+                Update::Answered { n, result: Ok(answer) } if !answer.ok => {
+                    self.log(&format!("app windows: request {n} was refused: {}", answer.error));
+                    // Whatever was refused: if it was a scale, no layout comes for it.
+                    self.between.scale_refused();
+                }
+                Update::Answered { n, result: Err(failure) } => {
+                    self.log(&format!("app windows: request {n} failed: {failure:?}"));
                 }
                 Update::Answered { .. } => {}
             }
@@ -388,6 +428,9 @@ impl AppWindowsHub {
             Step::Screen(size) => {
                 if self.screen_size != size {
                     self.scale_follow.screen_changed();
+                    if self.latest_frame.is_some() {
+                        self.between.screen_changed(Instant::now());
+                    }
                 }
                 self.screen_size = size;
                 self.log(&format!("app windows: the guest's screen is {}x{}", size.w, size.h));
@@ -478,12 +521,13 @@ impl AppWindowsHub {
     fn update_cell(&mut self, cell: guesthouse_app_core::app_windows::Cell, what: Fields) {
         let Some(&sid) = self.by_cell.get(&cell.id) else { return };
         let mut new_app_id = None;
+        let mut presented = false;
         if let Some(view) = self.views.get_mut(&sid) {
             view.cell = cell.clone();
             if what.title
                 && let ViewRole::Toplevel { toplevel, .. } = &view.role
             {
-                toplevel.set_title(cell.title.clone());
+                toplevel.set_title(resting::title(&cell.title, self.paused));
             }
             if what.other
                 && let ViewRole::Toplevel { toplevel, app_id, .. } = &mut view.role
@@ -512,6 +556,7 @@ impl AppWindowsHub {
                 {
                     toplevel.set_minimized();
                 }
+                presented = matches!(order, Order::Present);
             }
             if what.popup_link
                 && let ViewRole::Toplevel { owner_pending, .. } = &mut view.role
@@ -523,6 +568,10 @@ impl AppWindowsHub {
             self.published.set(sid, aid);
         }
         self.apply_pending_parents();
+        // The program that was opened runs already, and has brought its window to the front.
+        if (presented || what.focus && cell.focus) && self.focused_surface != Some(sid) {
+            self.activate_opened(sid);
+        }
         if what.cell {
             if let (Some(comp), Some(view)) = (self.compositor.clone(), self.views.get_mut(&sid)) {
                 let wanted = view.wanted_size();
@@ -640,9 +689,11 @@ impl AppWindowsHub {
             return;
         }
         // A paused guest answers nothing: its windows stay as they are until it goes on.
-        if status.state == VmState::Paused {
+        self.follow_pause(status.state == VmState::Paused);
+        if self.paused {
             return;
         }
+        self.look_at_rest();
         self.ensure_connections();
         self.published.flush();
     }
