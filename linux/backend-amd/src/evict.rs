@@ -1,11 +1,15 @@
 //! Moving guest video memory off an AMD card while the VM is paused, without root privileges.
 //!
-//! `AMDGPU_GEM_OP_SET_PLACEMENT` sets each unexported VRAM buffer's preferred and allowed domains
-//! to `DOMAIN_GTT` (host RAM), and an SDMA NOP submission on the owning render-node file makes
+//! `AMDGPU_GEM_OP_SET_PLACEMENT` sets each VRAM buffer's preferred and allowed domains to
+//! `DOMAIN_GTT` (host RAM), and an SDMA NOP submission on the owning render-node file makes
 //! `amdgpu` validate and migrate those buffers out of VRAM. They go [`STEP_BYTES`] at a time, and the
 //! daemon looks at its sockets between two steps. On resume, placement is set back to `DOMAIN_VRAM`
 //! (for which `amdgpu` automatically keeps `DOMAIN_GTT` as a fallback when the card is full), so the
 //! guest's next submission brings its buffers back to VRAM seamlessly.
+//!
+//! Buffers handed out as files go too: the window's slots, and what the guest's CPU has locked. The
+//! kernel moves them under whoever holds the file, as it does when the card runs full. A viewer on
+//! the same card and a CPU mapping follow the buffer. One the kernel has pinned stays where it is.
 
 use crate::copy_ib::{self, CopyIb};
 use crate::info::HW_IP_DMA;
@@ -182,8 +186,8 @@ impl AmdBackend {
         let mut by_space: BTreeMap<SpaceId, Vec<(MemoryId, GemHandle, u64)>> = BTreeMap::new();
         let mut total_bytes: u64 = 0;
 
-        for (&id, &Bo { handle, origin, vram_bytes, exported }) in &self.memory {
-            if vram_bytes == 0 || exported || self.evicted.seen.contains(&id) {
+        for (&id, &Bo { handle, origin, vram_bytes }) in &self.memory {
+            if vram_bytes == 0 || self.evicted.seen.contains(&id) {
                 continue;
             }
             if total_bytes >= STEP_BYTES {

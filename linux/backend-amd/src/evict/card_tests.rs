@@ -33,7 +33,7 @@ impl Rig {
         let alignment = backend.device.info().va_alignment;
         let handle =
             memory::create(&backend.device, BUFFER, alignment, DOMAIN_GTT, CpuAccess::Required).unwrap();
-        let staging = Bo { handle, origin: Origin::Made, vram_bytes: 0, exported: false };
+        let staging = Bo { handle, origin: Origin::Made, vram_bytes: 0 };
         Some(Self { backend, space, staging })
     }
 
@@ -155,4 +155,45 @@ fn a_step_takes_no_more_than_host_ram_has_room_for_and_the_next_takes_the_rest()
         rig.check(memory, seed as u32 + 1, "after it was let back");
     }
     rig.close(&buffers[1..]);
+}
+
+/// A buffer handed out as a file, as the window's slots are, with a second open of the card that has
+/// taken it in and a CPU mapping of the file, as QEMU has of what the guest locks.
+#[test]
+fn a_buffer_handed_out_as_a_file_goes_too_and_its_holders_see_it_wherever_it_is() {
+    let Some(mut rig) = Rig::open() else { return };
+    let memory = rig.backend.allocate_video_memory(BUFFER, MemoryKind::PLAIN).unwrap().0;
+    rig.write(memory, 5);
+    let file = rig.backend.export_memory(memory, BUFFER).unwrap();
+    let mut viewer = AmdBackend::open_card(None).unwrap();
+    viewer.make_always_valid();
+    let taken_in = memory::import(&viewer.device, &file).unwrap();
+    // SAFETY: a fresh mapping of the whole buffer, taken away below before the file is closed.
+    let start = unsafe {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        libc::mmap(std::ptr::null_mut(), BUFFER as usize, access, libc::MAP_SHARED, file.as_raw_fd(), 0)
+    };
+    assert_ne!(start, libc::MAP_FAILED);
+    // SAFETY: the mapping is `BUFFER` bytes, and every run on the card is waited for before it is used.
+    let mapped = unsafe { std::slice::from_raw_parts_mut(start.cast::<u32>(), BUFFER as usize / 4) };
+    let right = |mapped: &[u32], seed| mapped.iter().enumerate().all(|(at, &word)| word == pattern(seed, at));
+    assert!(right(mapped, 5));
+
+    let held = rig.on_card();
+    assert_eq!(rig.backend.release_video_memory(ALL_OF_IT), BUFFER);
+    assert!(rig.on_card().0 + BUFFER / MIB <= held.0, "{held:?} then {:?}", rig.on_card());
+    assert!(right(mapped, 5), "the CPU's mapping follows it off the card");
+    mapped.iter_mut().enumerate().for_each(|(at, word)| *word = pattern(6, at));
+    rig.check(memory, 6, "after the CPU wrote it off the card");
+    rig.backend.restore_video_memory();
+    rig.check(memory, 6, "after it was let back");
+    assert!(right(mapped, 6), "and the CPU's mapping follows it back");
+    rig.write(memory, 7);
+    assert!(right(mapped, 7));
+    eprintln!("a shared buffer: {held:?} before, {:?} after it was let back", rig.on_card());
+
+    // SAFETY: the mapping made above, which nothing uses any more.
+    unsafe { libc::munmap(start, BUFFER as usize) };
+    memory::close(&viewer.device, taken_in);
+    rig.close(&[memory]);
 }
