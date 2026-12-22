@@ -315,6 +315,19 @@ fn what_needs_the_guest_is_refused_while_it_is_paused_and_shutdown_is_not() {
     assert_eq!(qemu.names(), ["cont", "query-status"]);
 }
 
+#[test]
+fn a_machine_whose_power_was_cut_while_paused_starts_again() {
+    let scratch = Scratch::new();
+    let (context, vm) = super::super::tests::start_ready_machine(&scratch);
+    crate::pause::write_note(&context, &vm).unwrap();
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "start", vm.clone());
+    // No guest answers here, so the start ends later on. It has to get as far as the VM.
+    let _ = super::super::run_action(&mut task, &[]);
+    assert_eq!(host.said().first().map(String::as_str), Some("start gpu"));
+    assert!(!paused_on_purpose(&context, &vm));
+}
+
 /// A Windows guest on an AMD card, which the daemon serves, held with its note and its daemon parked,
 /// and an agent that sets its clock.
 fn paused_gpu_guest(scratch: &Scratch, refuse: &'static str) -> (Context, Machine, Arc<Qemu>) {
