@@ -6,7 +6,7 @@ use crate::components::{BtnKind, DivWhenExt, clickable_btn, surface};
 use crate::icons::{self, Icon};
 use crate::local::{Act, Local};
 use crate::menu::take_snapshot;
-use crate::model::{MachineStatus, MachineVm, MemoryShareVm, TabId, UiAction};
+use crate::model::{MachineVm, MemoryShareVm, TabId, UiAction};
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, div, img, px, relative,

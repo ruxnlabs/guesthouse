@@ -2,7 +2,7 @@
 //! it, and what the window is told of the machines. The way between pages is in `pages.rs`.
 
 use super::*;
-use guesthouse_ui::model::machine_bar_words;
+use guesthouse_ui::machine_bar_words;
 use guesthouse_ui::{AppModel, ServiceView, TabId, TextFieldId, UiAction};
 
 pub(super) fn two() -> Vec<Machine> {

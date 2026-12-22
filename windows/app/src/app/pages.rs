@@ -1,7 +1,7 @@
 //! Which page the window shows: a machine's, All Machines, Settings, or a sheet over any of them, and
 //! the machine bar at the foot of a machine's page.
 
-use guesthouse_ui::model::machine_bar_words;
+use guesthouse_ui::machine_bar_words;
 
 use super::*;
 

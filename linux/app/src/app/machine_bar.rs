@@ -3,7 +3,7 @@
 
 use super::App;
 use crate::shell::prefs;
-use guesthouse_ui::model::machine_bar_words;
+use guesthouse_ui::machine_bar_words;
 
 impl App {
     /// Turns the bar over and remembers it. Said in words where the change can't be seen, or leaves

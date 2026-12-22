@@ -73,7 +73,7 @@ pub enum Step {
 pub enum Group {
     /// The machine whose page is shown, or another one, by name, with its state.
     Machine { name: String, state: State },
-    /// The app's own: All Machines, New Machine, Settings, Report a Problem.
+    /// The app's own: All Machines, New Machine, Settings, Send Report.
     App,
 }
 
@@ -233,7 +233,7 @@ pub fn entries(now: &Now) -> Vec<Entry> {
         let words = if now.machine_bar { "Hide Machine Bar" } else { "Show Machine Bar" };
         app("bar", words, "", vec![Step::MachineBar]);
     }
-    app("report", "Report a Problem", "", vec![Step::Report]);
+    app("report", "Send Report", "", vec![Step::Report]);
     if now.can_look {
         app("look", "Look for Updates", "in Settings", vec![Step::Settings, Step::Look]);
     }

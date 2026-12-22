@@ -2,7 +2,7 @@
 //! How the window looks: its theme and colors, the backdrop and the machine bar. Each choice goes
 //! into the preferences file as it is made.
 
-use guesthouse_ui::model::machine_bar_words;
+use guesthouse_ui::machine_bar_words;
 use guesthouse_ui::theme::parse_hex_rgb;
 use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, TextFieldId, ThemeFlavor};
 
