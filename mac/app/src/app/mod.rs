@@ -123,6 +123,8 @@ pub struct App {
     pub palette_query: String,
     pub palette_selected: usize,
     pub settings_open: bool,
+    /// All Machines shows in place of the selected machine's page. Settings is over both.
+    pub all_machines: bool,
     pub dialog: Option<DialogVm>,
     pub logs: Vec<String>,
     pub updates: UpdateState,
@@ -221,6 +223,7 @@ impl App {
             palette_query: String::new(),
             palette_selected: 0,
             settings_open: false,
+            all_machines: false,
             dialog: None,
             logs: Vec::new(),
             updates: UpdateState::default(),
@@ -681,7 +684,7 @@ impl App {
                 if let Some(id) = machine
                     && (self.selected.is_none() || self.entry(&id).is_none())
                 {
-                    self.selected = Some(id);
+                    self.show_machine(&id);
                 }
                 self.reload_machines();
             }
