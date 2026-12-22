@@ -25,6 +25,7 @@ mod plugin_payload;
 mod printers;
 mod release_catalog;
 mod screen;
+mod session;
 
 use std::fs;
 use std::path::{Path, PathBuf};

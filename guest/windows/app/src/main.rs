@@ -6,6 +6,7 @@
 //! guest-tools.ps1 makes the two copies, named for the program's bytes as it named the C# programs
 //! for their source, so a new program goes through the hand-over and the helpers' change as before;
 //! the copies go by their own name. `service DATA` and `session` name the same parts by hand.
+//! `guesthouse-guest in-session` is the agent's scripts' way to a user's session ([`in_session`]).
 
 // No console window in any part: the service and the agent have no screen, and the session's helper
 // would flash one at each sign-in. The agent's PowerShell still talks to it through pipes.
@@ -20,6 +21,8 @@ mod broker;
 mod controller;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod helper;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod in_session;
 #[cfg(windows)]
 mod service;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -44,6 +47,7 @@ fn main() {
         Some("session") => run_helper(&words[1..]),
         Some("app-windows-serial") => run_viewer("app-windows-serial"),
         Some("viewer") => run_viewer(words.get(1).map_or("", String::as_str)),
+        Some("in-session") => run_in_session(&words[1..]),
         Some("agent") => match agent::Options::parse(&words[1..]) {
             Ok(options) => run_agent(options),
             Err(why) => {
@@ -116,6 +120,17 @@ fn run_viewer(name: &str) -> i32 {
 #[cfg(not(windows))]
 fn run_viewer(_name: &str) -> i32 {
     eprintln!("the viewer's helpers run in a Windows guest");
+    1
+}
+
+#[cfg(windows)]
+fn run_in_session(args: &[String]) -> i32 {
+    in_session::windows::run(args)
+}
+
+#[cfg(not(windows))]
+fn run_in_session(_args: &[String]) -> i32 {
+    eprintln!("the users' sessions are a Windows guest's");
     1
 }
 

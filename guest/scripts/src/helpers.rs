@@ -18,8 +18,6 @@ fn helper_scripts_clear_quit_file_and_bound_start_waits() {
     let task_start_at = start.find("Start-ViewerHelper -Name $helperName").unwrap();
     assert!(clear_at < task_start_at, "helper-start must remove app-windows.quit before starting the helper");
     assert!(start.contains("-Deadline $helperDeadline"), "helper-start must keep to the host's wait");
-    let session_src = std::fs::read_to_string(guest_script("session.ps1")).unwrap();
-    assert!(session_src.contains("if ((Get-HelperLeft $Deadline) -le $keptMs"), "missing deadline bound");
 }
 
 #[test]

@@ -67,11 +67,9 @@ fn no_helper_in_the_users_session_is_given_the_token() {
         assert!(text.contains("$helper = Connect-ViewerHelper 87"), "{ask}");
         assert!(!text.contains("token.txt") && !text.contains("WriteLine($key"), "{ask}");
     }
+    // The program makes the key and gives it to the helper on its input: no script has it.
     let session = fs::read_to_string(guest_file("session.ps1")).unwrap();
-    assert!(session.contains("[Security.Cryptography.RandomNumberGenerator]::Create()"));
-    assert!(session.contains(
-        "$run = ConvertFrom-SessionAnswer (Start-SessionScript -Name $Name -File $file -Text $key -Sta:$Sta -Within $within)"
-    ));
+    assert!(session.contains("Invoke-InSession (\"start $Name $Port $(Get-HelperLeft $Deadline)\""));
     for name in SENT_TO_THE_GUEST {
         let text = fs::read(guest_file(name)).unwrap();
         assert!(

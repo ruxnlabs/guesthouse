@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Registry::{
 const PARENT: &str = r"SOFTWARE\Guesthouse";
 const NAME: &str = "Session";
 const AGENT_NAME: &str = "Agent";
+const CONTROL_VALUE: &str = "Control";
 /// SYSTEM and administrators may do anything with the key and those in it, and users may read them.
 /// Nothing from above.
 const SESSION_KEY_SECURITY: &str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)";
@@ -126,11 +127,11 @@ pub fn publish(session: &str, control: &str) -> Result<(), String> {
     set_text(&key, "Pipe", session)?;
     // The control pipe's name only for those who may use it: nothing a user runs has any business
     // with it. A service from before, in the same boot, put it here.
-    let control_name = wide("Control");
+    let control_name = wide(CONTROL_VALUE);
     // SAFETY: the name ends with a nul.
     unsafe { RegDeleteValueW(key.0, control_name.as_ptr()) };
     let agent = create(key.0, AGENT_NAME, REG_OPTION_VOLATILE, Some(AGENT_KEY_SECURITY))?;
-    set_text(&agent, "Control", control)
+    set_text(&agent, CONTROL_VALUE, control)
 }
 
 /// Says the pipes are gone, as well as it can.
@@ -148,8 +149,17 @@ pub fn withdraw() {
 
 /// The Run value that starts the helper at sign-in, with what it names in it, if it is text.
 pub fn run_value() -> Option<String> {
-    let key = wide(RUN_KEY);
-    let value = wide(RUN_VALUE);
+    text_value(RUN_KEY, RUN_VALUE)
+}
+
+/// The control pipe's name, as [`publish`] told it, for one who may read it.
+pub fn control_pipe() -> Option<String> {
+    text_value(&format!(r"{PARENT}\{NAME}\{AGENT_NAME}"), CONTROL_VALUE)
+}
+
+fn text_value(key: &str, value: &str) -> Option<String> {
+    let key = wide(key);
+    let value = wide(value);
     let mut buffer: Vec<u16> = vec![0; 260];
     for _ in 0..4 {
         let mut size = (buffer.len() * 2) as u32;
@@ -181,4 +191,18 @@ pub fn run_value() -> Option<String> {
         return Some(String::from_utf16_lossy(text));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows has `windir` as `%SystemRoot%`, filled in where it is read, as a Run value may be.
+    #[test]
+    fn text_is_read_with_its_variables_filled_in() {
+        let key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        let windows = text_value(key, "windir").unwrap();
+        assert!(!windows.contains('%') && windows.contains('\\'), "{windows}");
+        assert_eq!(text_value(key, "guesthouse-no-such-value"), None);
+    }
 }
