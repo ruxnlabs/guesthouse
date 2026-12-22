@@ -64,6 +64,12 @@ impl GuesthouseView {
         model.current_machine().and_then(|m| staged_changes(model.shown_tab(), m))
     }
 
+    /// How much higher a page with unsaved changes ends, so that its last row can be scrolled clear of
+    /// their note.
+    pub(super) fn under_note(&self) -> f32 {
+        if self.shown_staged().is_some() { NOTE_HEIGHT } else { 0.0 }
+    }
+
     /// The note of a page's unsaved changes, with what saves them and what drops them.
     pub(super) fn staged(&self, cx: &PageCx) -> Option<Div> {
         let staged = self.shown_staged()?;
@@ -111,7 +117,7 @@ impl GuesthouseView {
     pub(super) fn toast(&self, cx: &PageCx) -> Option<Div> {
         let toast = self.model.toast.as_ref()?;
         let p = cx.p;
-        let up = if self.shown_staged().is_some() { NOTE_HEIGHT } else { 0.0 };
+        let up = self.under_note();
         let message = div()
             .id("toast-banner")
             .occlude()

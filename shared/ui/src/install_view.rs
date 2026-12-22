@@ -2,11 +2,12 @@
 //! screen with how far it is, and beside it the steps, or the account to sign in with. It stands in for
 //! the machine's tabs (Mac host).
 
-use crate::areas::Emit;
+use crate::areas::PageCx;
 use crate::areas::dialogs::{DialogsAction, MacUiAction};
 use crate::areas::new_machine_view::parts::{Mark, mark};
 use crate::components::{BtnKind, DivWhenExt, chip, clickable_btn, large_btn, state_dot, surface};
 use crate::icon_tiles;
+use crate::local::NEWS;
 use crate::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus, MachineVm, UiAction,
 };
@@ -17,14 +18,7 @@ use gpui::{
     WindowAppearance, div, img, px, relative,
 };
 
-/// The screen is no lower than this, and in a tall window no taller than that.
-const SCREEN_LEAST: f32 = 330.0;
-const SCREEN_MOST: f32 = 700.0;
 const SCREEN_CORNER: f32 = 20.0;
-/// The column beside the screen: its share of the page, and the least and most it takes.
-const SIDE: f32 = 0.27;
-const SIDE_LEAST: f32 = 262.0;
-const SIDE_MOST: f32 = 304.0;
 const TILE: f32 = 60.0;
 /// The words on the screen are no wider than this.
 const WORDS: f32 = 460.0;
@@ -40,13 +34,13 @@ struct Page<'a> {
     m: &'a MachineVm,
     install: &'a InstallProgressVm,
     p: &'a Palette,
-    emit: &'a dyn Fn() -> Emit,
+    cx: &'a PageCx<'a>,
 }
 
 impl Page<'_> {
     /// A click that sends `actions`, in their order.
     fn on(&self, actions: Vec<UiAction>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        let emit = (self.emit)();
+        let emit = (self.cx.emit)();
         move |_, window, app| {
             for action in &actions {
                 emit(action.clone(), window, app);
@@ -69,20 +63,15 @@ fn mac_act(action: MacUiAction) -> UiAction {
 }
 
 /// The page of `m`, whose installation stands as `install` says.
-pub fn render_install_view(
-    m: &MachineVm,
-    install: &InstallProgressVm,
-    p: &Palette,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut Window, &mut App)> + Copy,
-) -> Div {
-    let emit = || -> Emit { emit_clone() };
-    let page = Page { m, install, p, emit: &emit };
-    div().w_full().flex_1().min_w_0().flex().flex_col().gap(px(14.0)).child(head(&page)).child(
+///
+/// The screen is where Overview's is and as large, so that nothing moves once the machine is ready.
+pub(crate) fn render_install_view(m: &MachineVm, install: &InstallProgressVm, cx: &PageCx) -> Div {
+    let page = Page { m, install, p: cx.p, cx };
+    let above = if cx.model.news.is_some() { NEWS } else { 0.0 };
+    div().w_full().min_w_0().flex().flex_col().gap(px(cx.room.gap())).child(head(&page)).child(
         div()
             .w_full()
-            .flex_1()
-            .min_h(px(SCREEN_LEAST))
-            .max_h(px(SCREEN_MOST))
+            .h(px(cx.room.stage(above)))
             .flex()
             .gap(px(16.0))
             .child(screen(&page))
@@ -135,7 +124,7 @@ fn head(page: &Page) -> Div {
         .join(" · ");
     div()
         .w_full()
-        .min_h(px(51.0))
+        .min_h(px(page.cx.room.head()))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -317,17 +306,7 @@ fn side(page: &Page) -> Option<Div> {
             steps(if failed { "Steps" } else { "Installing" }, page)?
         }
     };
-    Some(
-        div()
-            .w(relative(SIDE))
-            .min_w(px(SIDE_LEAST))
-            .max_w(px(SIDE_MOST))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .child(card),
-    )
+    Some(div().w(px(page.cx.room.side())).h_full().flex_shrink_0().flex().flex_col().child(card))
 }
 
 fn card(title: &str, p: &Palette) -> Div {

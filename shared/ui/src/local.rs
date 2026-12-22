@@ -84,6 +84,9 @@ const WORTH_SHOWING: f32 = 180.0;
 /// The space under the stage where what follows shows.
 const UNDER_STAGE: f32 = 26.0;
 
+/// The height a page's news of the app takes, with the space under it.
+pub(crate) const NEWS: f32 = 62.0;
+
 impl Room {
     pub fn short(self) -> bool {
         self.height < SHORT

@@ -1,44 +1,47 @@
 //! The Windows app's Sharing page: Remote View, which shows the machine on other devices, the devices
 //! paired for it with what each may do, and what local AI tools may do.
 
-use crate::areas::Emit;
+use crate::areas::PageCx;
 use crate::components::{
     BtnKind, Section, chip, clickable_btn, notice_banner, row_words, section, section_block, setting_row,
     toggle_switch,
 };
-use crate::model::{HostText, MachineVm, RemoteDeviceVm, SharingVm, UiAction};
-use crate::tab_hardware::{on, page_column};
-use crate::theme::{Palette, monospace_family};
+use crate::model::{MachineVm, RemoteDeviceVm, SharingVm, UiAction};
+use crate::tabs::page_column;
+use crate::theme::monospace_family;
 use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 /// The code two people compare when a device is paired.
 const CODE_TEXT: f32 = 22.0;
 
 /// Draws the Sharing page.
-pub fn render_sharing(host: &HostText, m: &MachineVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Div {
+pub(crate) fn render_sharing(m: &MachineVm, cx: &PageCx) -> Div {
+    let p = cx.p;
     let sh = &m.sharing;
     let devices = (!sh.rv_devices.is_empty()).then(|| {
         let rows = sh.rv_devices.iter().enumerate();
         section("Paired Devices", p)
             .note("What each device may do while it views this machine.")
-            .children(rows.map(|(n, device)| device_row(n, device, p, emit)))
+            .children(rows.map(|(n, device)| device_row(n, device, cx)))
     });
-    page_column(false).child(remote_view(m, p, emit)).children(devices).child(ai_tools(host, m, p, emit))
+    page_column().child(remote_view(m, cx)).children(devices).child(ai_tools(m, cx))
 }
 
-fn copy(id: &'static str, label: &str, text: &str, p: &Palette, emit: &dyn Fn() -> Emit) -> AnyElement {
-    let copy = on(emit, UiAction::CopyText(text.to_owned()));
+fn copy(id: &'static str, label: &str, text: &str, cx: &PageCx) -> AnyElement {
+    let p = cx.p;
+    let copy = cx.on(UiAction::CopyText(text.to_owned()));
     clickable_btn(id, label, BtnKind::Secondary, true, p, copy).into_any_element()
 }
 
-fn remote_view(m: &MachineVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
+fn remote_view(m: &MachineVm, cx: &PageCx) -> Section {
+    let p = cx.p;
     let sh = &m.sharing;
     let allow = toggle_switch(
         "sh-rv-toggle",
         sh.rv_enabled,
         sh.rv_toggle_enabled,
         p,
-        on(emit, UiAction::ToggleRemoteView(m.name.clone())),
+        cx.on(UiAction::ToggleRemoteView(m.name.clone())),
     );
     // Under the switch, as they are about it: why it was refused, who has the screen, what waits.
     let notes: Vec<Div> = [&sh.rv_note, &sh.rv_viewer_note, &sh.rv_held_note]
@@ -47,12 +50,12 @@ fn remote_view(m: &MachineVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
         .map(|note| notice_banner(note, false, p))
         .collect();
     let address = sh.rv_address.as_ref().map(|address| {
-        setting_row("Connection Address", address, copy("sh-copy-addr", "Copy", address, p, emit), p)
+        setting_row("Connection Address", address, copy("sh-copy-addr", "Copy", address, cx), p)
     });
     let fingerprint = sh
         .rv_fingerprint
         .as_ref()
-        .map(|print| setting_row("Host Fingerprint", print, copy("sh-copy-fp", "Copy", print, p, emit), p));
+        .map(|print| setting_row("Host Fingerprint", print, copy("sh-copy-fp", "Copy", print, cx), p));
     section("Remote View", p)
         .note(&sh.rv_status)
         .child(setting_row(
@@ -62,16 +65,16 @@ fn remote_view(m: &MachineVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
             p,
         ))
         .children((!notes.is_empty()).then(|| section_block(p).children(notes)))
-        .children(pairing(sh, &m.name, p, emit))
+        .children(pairing(sh, &m.name, cx))
         .children(address)
         .children(fingerprint)
 }
 
 /// Where pairing stands: a device that waits for an answer, pairing that is open, or what opens it.
-fn pairing(sh: &SharingVm, machine: &str, p: &Palette, emit: &dyn Fn() -> Emit) -> Option<Div> {
+fn pairing(sh: &SharingVm, machine: &str, cx: &PageCx) -> Option<Div> {
+    let p = cx.p;
     let status = sh.rv_pairing_status.as_deref();
-    let button =
-        |id, label, kind, enabled, action| clickable_btn(id, label, kind, enabled, p, on(emit, action));
+    let button = |id, label, kind, enabled, action| clickable_btn(id, label, kind, enabled, p, cx.on(action));
     if let Some((device, code)) = &sh.rv_pending_device {
         let answers = div()
             .flex()
@@ -109,14 +112,15 @@ fn pairing(sh: &SharingVm, machine: &str, p: &Palette, emit: &dyn Fn() -> Emit) 
 }
 
 /// A paired device, and under it a switch for each thing it may do.
-fn device_row(n: usize, device: &RemoteDeviceVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Div {
+fn device_row(n: usize, device: &RemoteDeviceVm, cx: &PageCx) -> Div {
+    let p = cx.p;
     let remove = clickable_btn(
         SharedString::from(format!("sh-dev-rm-{n}")),
         "Remove",
         BtnKind::Danger,
         true,
         p,
-        on(emit, UiAction::RemoveRemoteDevice(device.fingerprint.clone())),
+        cx.on(UiAction::RemoveRemoteDevice(device.fingerprint.clone())),
     );
     let head = div()
         .w_full()
@@ -137,21 +141,22 @@ fn device_row(n: usize, device: &RemoteDeviceVm, p: &Palette, emit: &dyn Fn() ->
             .items_center()
             .gap(px(8.0))
             .child(div().text_size(px(13.0)).text_color(p.subtext).child(label.clone()))
-            .child(toggle_switch(id, *now, true, p, on(emit, turn)))
+            .child(toggle_switch(id, *now, true, p, cx.on(turn)))
     });
     section_block(p)
         .child(head)
         .child(div().w_full().flex().flex_wrap().gap_x(px(22.0)).gap_y(px(10.0)).children(allowed))
 }
 
-fn ai_tools(host: &HostText, m: &MachineVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
+fn ai_tools(m: &MachineVm, cx: &PageCx) -> Section {
+    let p = cx.p;
     let sh = &m.sharing;
     let allow = toggle_switch(
         "sh-mcp-toggle",
         sh.mcp_enabled,
         sh.mcp_can_toggle,
         p,
-        on(emit, UiAction::ToggleMcp(m.name.clone())),
+        cx.on(UiAction::ToggleMcp(m.name.clone())),
     );
     let clients = sh.mcp_clients.iter().map(|(name, found)| {
         let (words, fill, state) =
@@ -160,17 +165,18 @@ fn ai_tools(host: &HostText, m: &MachineVm, p: &Palette, emit: &dyn Fn() -> Emit
     });
     section("AI Tools", p)
         .note("They reach the machine through the Model Context Protocol (MCP).")
-        .child(setting_row("Allow MCP Control", &host.mcp_note, allow.into_any_element(), p))
+        .child(setting_row("Allow MCP Control", &cx.model.host.mcp_note, allow.into_any_element(), p))
         .children((!sh.mcp_clients.is_empty()).then(|| {
             section_block(p)
                 .child(row_words("Clients on This PC", "", p))
                 .child(div().flex().flex_wrap().gap(px(6.0)).children(clients))
         }))
-        .children((!sh.mcp_config_snippet.is_empty()).then(|| config(&sh.mcp_config_snippet, p, emit)))
+        .children((!sh.mcp_config_snippet.is_empty()).then(|| config(&sh.mcp_config_snippet, cx)))
 }
 
 /// What to put in a client's own settings so that it finds the machines: shown, and copied whole.
-fn config(text: &str, p: &Palette, emit: &dyn Fn() -> Emit) -> Div {
+fn config(text: &str, cx: &PageCx) -> Div {
+    let p = cx.p;
     let lines =
         text.lines().map(|line| div().child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }));
     section_block(p)
@@ -181,7 +187,7 @@ fn config(text: &str, p: &Palette, emit: &dyn Fn() -> Emit) -> Div {
                 .items_center()
                 .gap(px(12.0))
                 .child(row_words("Client Config", "For an MCP client's own settings.", p).flex_1().min_w_0())
-                .child(copy("sh-copy-mcp", "Copy Config", text, p, emit)),
+                .child(copy("sh-copy-mcp", "Copy Config", text, cx)),
         )
         .child(
             div()

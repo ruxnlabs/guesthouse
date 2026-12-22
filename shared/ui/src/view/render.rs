@@ -15,7 +15,7 @@ use crate::theme::Palette;
 use crate::titlebar::{Chrome, content_size, render_titlebar};
 use crate::window_buttons::ButtonLayout;
 use gpui::{
-    Context, Div, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
 use std::rc::Rc;
@@ -127,7 +127,7 @@ impl Render for GuesthouseView {
             .overflow_x_hidden()
             .px(px(PAGE_SIDE))
             .pt(px(room.top()))
-            .pb(px(room.end()))
+            .pb(px(room.end() + self.under_note()))
             .flex()
             .flex_col()
             .gap(px(room.gap()))
@@ -168,6 +168,6 @@ impl Render for GuesthouseView {
 
 /// On Windows and macOS the window's frame is the system's own.
 #[cfg(not(target_os = "linux"))]
-fn framed(root: Div, _p: &Palette, _window: &mut Window) -> Div {
+fn framed(root: gpui::Div, _p: &Palette, _window: &mut Window) -> gpui::Div {
     root
 }

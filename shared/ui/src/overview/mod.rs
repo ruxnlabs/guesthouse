@@ -14,14 +14,13 @@ pub(crate) use side::gigabytes;
 use crate::areas::PageCx;
 use crate::areas::dialogs::{DialogsAction, MacUiAction};
 use crate::components::{BtnKind, DivWhenExt, clickable_btn};
+use crate::local::NEWS;
 use crate::model::{MachineStatus, MachineVm, OverviewBannerVm, UiAction};
 use gpui::{AnyElement, Div, FontWeight, ParentElement, Styled, div, px};
 use std::sync::Arc;
 
 /// The height of a line over the page, with the space under it.
 const BANNER: f32 = 66.0;
-/// The page's news, where there is some.
-const NEWS: f32 = 62.0;
 
 /// The page. `sections` are the areas' cards on it.
 pub(crate) fn render_overview(m: &MachineVm, sections: Vec<AnyElement>, cx: &PageCx) -> Div {

@@ -6,7 +6,7 @@ use crate::all_machines::render_all_machines;
 use crate::areas::{self, PageCx};
 use crate::components::{BtnKind, DivWhenExt, chip, clickable_btn, large_btn, state_chip, surface};
 use crate::install_view::render_install_view;
-use crate::local::Filter;
+use crate::local::{Filter, NEWS};
 use crate::model::{MachineVm, ServiceView, TabId, UiAction};
 use crate::overview::{drawn_preview, render_overview};
 use crate::settings_page::render_settings;
@@ -17,8 +17,6 @@ use std::sync::Arc;
 
 /// A page of settings is no wider than this, so that a row's control stays near its words.
 const PAGE_WIDTH: f32 = 868.0;
-/// The height a page's news takes, with the space under it.
-pub(super) const NEWS: f32 = 62.0;
 
 /// A page, and the screen previews it draws.
 pub(super) struct Page {
@@ -86,7 +84,7 @@ impl GuesthouseView {
             return render_all_machines(filter, cx);
         }
         if let Some(install) = &m.install_view {
-            return render_install_view(m, install, cx.p, cx.emit);
+            return render_install_view(m, install, cx);
         }
         let tab = model.shown_tab();
         if tab == TabId::Overview {
@@ -98,16 +96,12 @@ impl GuesthouseView {
 
     /// A machine's page of settings: the window's own cards for the Windows app, and the areas'.
     fn tab_page(&self, tab: TabId, m: &MachineVm, cx: &PageCx) -> Div {
-        let on_focus = {
-            let focus = cx.on_focus.clone();
-            move |field, window: &mut gpui::Window, app: &mut gpui::App| focus(field, window, app)
-        };
         let own = match tab {
             _ if self.model.areas_only => None,
-            TabId::Sharing => Some(render_sharing(&self.model.host, m, cx.p, cx.emit)),
-            TabId::Hardware => Some(render_hardware(m, cx.p, cx.emit)),
-            TabId::Network => Some(render_network(&self.model, m, cx.focus, cx.p, on_focus, cx.emit)),
-            TabId::Storage => Some(render_storage(m, cx.focus, cx.p, on_focus, cx.emit)),
+            TabId::Sharing => Some(render_sharing(m, cx)),
+            TabId::Hardware => Some(render_hardware(m, cx)),
+            TabId::Network => Some(render_network(m, cx)),
+            TabId::Storage => Some(render_storage(m, cx)),
             _ => None,
         };
         let sections = areas::machine_sections(tab, m, cx);

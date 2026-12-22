@@ -444,15 +444,27 @@ impl GuesthouseView {
             || self.log_open
     }
 
-    /// Closes the open sheet, ahead of the host's own model.
-    fn close_sheets(&mut self) {
-        self.model.palette.open = false;
-        self.model.new_machine.open = false;
-        self.model.report.open = false;
-        self.model.dialog = None;
-        self.model.more_menu_open = false;
+    /// Closes the open sheet, or Settings when none is over the page, ahead of the host's own model.
+    /// Only the one on top goes, as with the host.
+    fn close_top(&mut self) {
+        let model = &mut self.model;
+        if model.dialog.is_some() {
+            model.dialog = None;
+        } else if model.palette.open {
+            model.palette.open = false;
+        } else if model.new_machine.open {
+            model.new_machine.open = false;
+        } else if model.report.open {
+            model.report.open = false;
+        } else if model.areas.new_machine.is_open() || model.areas.dialogs.open.is_some() {
+            // The host's own to close.
+        } else if self.log_open {
+            self.log_open = false;
+        } else {
+            model.settings.open = false;
+        }
+        model.more_menu_open = false;
         self.menu = None;
-        self.log_open = false;
     }
 
     fn close_menu(&mut self) {
@@ -528,10 +540,7 @@ impl GuesthouseView {
                     cx.notify();
                     return;
                 }
-                if !self.sheet_open() {
-                    self.model.settings.open = false;
-                }
-                self.close_sheets();
+                self.close_top();
                 self.end_edit();
                 cx.notify();
             }

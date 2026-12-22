@@ -2,16 +2,16 @@
 //! for a machine on a physical drive what the service found on it. The folders wait in the window's
 //! note of unsaved changes, which saves them; the rest is done when it is pressed.
 
-use crate::areas::Emit;
+use crate::areas::PageCx;
 use crate::components::{
     BtnKind, Section, chip, clickable_btn, notice_banner, row_words, section, section_block, setting_row,
-    stepper, text_field_box, toggle_switch,
+    stepper, toggle_switch,
 };
 use crate::model::{MachineVm, SharedFolderVm, SnapshotVm, StorageVm, UiAction};
-use crate::tab_hardware::{on, page_column};
-use crate::text_input::{FieldFocus, TextFieldId};
+use crate::tabs::page_column;
+use crate::text_input::TextFieldId;
 use crate::theme::Palette;
-use gpui::{AnyElement, App, Div, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use gpui::{AnyElement, Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 /// A disk grows by this much at a time, and to no more than the most, both in GB.
 const DISK_STEP: i32 = 16;
@@ -23,21 +23,13 @@ const DISK_LEAST: u32 = 16;
 const LABEL_WIDTH: f32 = 220.0;
 
 /// Draws the Storage page.
-pub fn render_storage(
-    m: &MachineVm,
-    focus: &FieldFocus,
-    p: &Palette,
-    on_focus: impl Fn(TextFieldId, &mut Window, &mut App) + Clone + 'static,
-    emit: &dyn Fn() -> Emit,
-) -> Div {
+pub(crate) fn render_storage(m: &MachineVm, cx: &PageCx) -> Div {
+    let p = cx.p;
     let st = &m.storage;
     if m.is_drive {
-        return page_column(false).child(partitions(st, p)).child(on_its_system(st, p, emit));
+        return page_column().child(partitions(st, p)).child(on_its_system(st, cx));
     }
-    page_column(st.dirty || st.saving)
-        .child(disk(st, p, emit))
-        .child(shared_folders(st, p, emit))
-        .child(snapshots(st, focus, p, on_focus, emit))
+    page_column().child(disk(st, cx)).child(shared_folders(st, cx)).child(snapshots(st, cx))
 }
 
 /// A row's controls side by side.
@@ -50,10 +42,10 @@ fn button(
     label: &str,
     enabled: bool,
     action: UiAction,
-    p: &Palette,
-    emit: &dyn Fn() -> Emit,
+    cx: &PageCx,
 ) -> AnyElement {
-    clickable_btn(id, label, BtnKind::Secondary, enabled, p, on(emit, action)).into_any_element()
+    let p = cx.p;
+    clickable_btn(id, label, BtnKind::Secondary, enabled, p, cx.on(action)).into_any_element()
 }
 
 fn problem(why: Option<&String>, p: &Palette) -> Option<Div> {
@@ -65,7 +57,8 @@ fn locked(st: &StorageVm, to: &str) -> String {
     if st.can_edit { String::new() } else { format!("The machine must be off to {to}.") }
 }
 
-fn disk(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
+fn disk(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
     // A disk never shrinks.
     let least = st.disk_current_gb.unwrap_or(DISK_UNKNOWN).max(DISK_LEAST);
     let size = controls()
@@ -75,8 +68,8 @@ fn disk(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
             st.can_edit && st.disk_gb > least,
             st.can_edit && st.disk_gb < DISK_MOST,
             p,
-            on(emit, UiAction::StorageDeltaDisk(-DISK_STEP)),
-            on(emit, UiAction::StorageDeltaDisk(DISK_STEP)),
+            cx.on(UiAction::StorageDeltaDisk(-DISK_STEP)),
+            cx.on(UiAction::StorageDeltaDisk(DISK_STEP)),
         ))
         .child(clickable_btn(
             "st-grow",
@@ -84,11 +77,11 @@ fn disk(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
             BtnKind::Primary,
             st.can_grow,
             p,
-            on(emit, UiAction::GrowDisk),
+            cx.on(UiAction::GrowDisk),
         ));
     let folder = controls()
-        .child(button("st-move", "Move…", st.can_move, UiAction::MoveDisks, p, emit))
-        .child(button("st-move-default", "Default Place", st.can_move, UiAction::MoveDisksDefault, p, emit));
+        .child(button("st-move", "Move…", st.can_move, UiAction::MoveDisks, cx))
+        .child(button("st-move-default", "Default Place", st.can_move, UiAction::MoveDisksDefault, cx));
     section("Disk", p)
         .note(&locked(st, "change its disk"))
         .child(setting_row("Virtual Disk", &st.disk_current_label, size.into_any_element(), p))
@@ -96,60 +89,53 @@ fn disk(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
         .children(problem(st.disk_problem.as_ref(), p))
 }
 
-fn shared_folders(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
+fn shared_folders(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
     let mut out = section("Shared Folders", p)
         .note(&format!(
             "Folders of this PC that the machine sees over VirtioFS. {}",
             locked(st, "change them")
         ))
-        .right(button("st-add-share", "Add Folder…", st.can_edit, UiAction::AddSharedFolder, p, emit));
+        .right(button("st-add-share", "Add Folder…", st.can_edit, UiAction::AddSharedFolder, cx));
     if st.shares.is_empty() {
         out = out.child(section_block(p).child(row_words("No shared folders yet", "", p)));
     }
-    out.children(st.shares.iter().map(|share| folder_row(share, st.can_edit, p, emit)))
+    out.children(st.shares.iter().map(|share| folder_row(share, st.can_edit, cx)))
         .children(problem(st.shares_problem.as_ref(), p))
 }
 
-fn folder_row(share: &SharedFolderVm, can_edit: bool, p: &Palette, emit: &dyn Fn() -> Emit) -> Div {
+fn folder_row(share: &SharedFolderVm, can_edit: bool, cx: &PageCx) -> Div {
+    let p = cx.p;
     let n = share.index;
     let read_only = toggle_switch(
         SharedString::from(format!("st-ro-share-{n}")),
         share.read_only,
         can_edit,
         p,
-        on(emit, UiAction::ToggleShareReadOnly(n)),
+        cx.on(UiAction::ToggleShareReadOnly(n)),
     );
     let path = if share.host_path.is_empty() { "No folder chosen yet" } else { &share.host_path };
     let end = controls()
-        .child(button(format!("st-br-share-{n}"), "Browse…", can_edit, UiAction::BrowseShareRow(n), p, emit))
+        .child(button(format!("st-br-share-{n}"), "Browse…", can_edit, UiAction::BrowseShareRow(n), cx))
         .child(button(
             format!("st-rm-share-{n}"),
             "Remove",
             can_edit,
             UiAction::RemoveSharedFolder(n.to_string()),
-            p,
-            emit,
+            cx,
         ))
         .child(div().ml(px(8.0)).text_size(px(12.5)).text_color(p.subtext).child("Read Only"))
         .child(read_only);
     setting_row(&share.name, path, end.into_any_element(), p)
 }
 
-fn snapshots(
-    st: &StorageVm,
-    focus: &FieldFocus,
-    p: &Palette,
-    on_focus: impl Fn(TextFieldId, &mut Window, &mut App) + Clone + 'static,
-    emit: &dyn Fn() -> Emit,
-) -> Section {
-    let label = text_field_box(
+fn snapshots(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
+    let label = cx.text_field(
         "st-snap-name",
         TextFieldId::SnapshotName,
         &st.snapshot_name_input,
         "Such as Clean state",
-        focus,
-        p,
-        on_focus,
     );
     let take = controls().child(div().w(px(LABEL_WIDTH)).child(label)).child(clickable_btn(
         "st-take-snap",
@@ -157,7 +143,7 @@ fn snapshots(
         BtnKind::Primary,
         st.can_snapshot && !st.snapshot_busy,
         p,
-        on(emit, UiAction::TakeSnapshot),
+        cx.on(UiAction::TakeSnapshot),
     ));
     section("Snapshots", p)
         .note(&format!(
@@ -165,10 +151,11 @@ fn snapshots(
             locked(st, "save one or go back to one")
         ))
         .child(setting_row("New Snapshot", "Give it a name to save it.", take.into_any_element(), p))
-        .children(st.snapshots.iter().map(|snapshot| snapshot_row(snapshot, st, p, emit)))
+        .children(st.snapshots.iter().map(|snapshot| snapshot_row(snapshot, st, cx)))
 }
 
-fn snapshot_row(snapshot: &SnapshotVm, st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Div {
+fn snapshot_row(snapshot: &SnapshotVm, st: &StorageVm, cx: &PageCx) -> Div {
+    let p = cx.p;
     let name = &snapshot.name;
     let end = controls()
         .child(button(
@@ -176,8 +163,7 @@ fn snapshot_row(snapshot: &SnapshotVm, st: &StorageVm, p: &Palette, emit: &dyn F
             "Restore",
             st.can_rollback && !st.snapshot_busy,
             UiAction::RestoreSnapshot(name.clone()),
-            p,
-            emit,
+            cx,
         ))
         .child(clickable_btn(
             SharedString::from(format!("st-del-snap-{name}")),
@@ -185,7 +171,7 @@ fn snapshot_row(snapshot: &SnapshotVm, st: &StorageVm, p: &Palette, emit: &dyn F
             BtnKind::Danger,
             !st.snapshot_busy,
             p,
-            on(emit, UiAction::DeleteSnapshot(name.clone())),
+            cx.on(UiAction::DeleteSnapshot(name.clone())),
         ));
     let about = format!("{} · {}", snapshot.created_label, snapshot.size_label);
     setting_row(name, &about, end.into_any_element(), p)
@@ -200,7 +186,8 @@ fn partitions(st: &StorageVm, p: &Palette) -> Section {
 }
 
 /// What Guesthouse has put in the system on the drive, and what puts it there or takes it out.
-fn on_its_system(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Section {
+fn on_its_system(st: &StorageVm, cx: &PageCx) -> Section {
+    let p = cx.p;
     // How the check came out, as the host counts it: supported, not known, not supported.
     let (words, fill) = match st.drive_check_tone {
         1 => (p.green, p.green_bg),
@@ -216,8 +203,7 @@ fn on_its_system(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Sectio
         "Look Again",
         st.drive_can_recheck,
         UiAction::RecheckDrive,
-        p,
-        emit,
+        cx,
     ));
     let set_up = clickable_btn(
         "st-drv-setup",
@@ -225,9 +211,9 @@ fn on_its_system(st: &StorageVm, p: &Palette, emit: &dyn Fn() -> Emit) -> Sectio
         BtnKind::Primary,
         st.drive_can_setup,
         p,
-        on(emit, ask(false)),
+        cx.on(ask(false)),
     );
-    let remove = button("st-drv-remove", "Remove Guesthouse…", st.drive_can_remove, ask(true), p, emit);
+    let remove = button("st-drv-remove", "Remove Guesthouse…", st.drive_can_remove, ask(true), cx);
     section("Guesthouse in Its System", p)
         .child(setting_row(
             "What Is Installed",
