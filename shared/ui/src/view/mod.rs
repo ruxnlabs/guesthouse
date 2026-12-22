@@ -11,7 +11,7 @@ use crate::color_picker::Picker;
 use crate::fields;
 use crate::line_edit::LineEdit;
 use crate::local::{Act, Filter, Local, MenuKind};
-use crate::model::{AppModel, PathRequest, UiAction};
+use crate::model::{AppModel, PaletteShows, PathRequest, UiAction};
 use crate::preview_release::{self, DrawnPreviews};
 use crate::text_field::FieldLayout;
 use crate::text_input::TextFieldId;
@@ -158,6 +158,8 @@ impl GuesthouseView {
         {
             self.page_turned();
         }
+        // The host shows a machine by itself: one just made, or asked for from the tray.
+        self.all_machines &= next.selected_machine == self.model.selected_machine;
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
         }
@@ -372,11 +374,8 @@ impl GuesthouseView {
         self.all_machines = false;
         self.menu = None;
         self.model.more_menu_open = false;
-        if self.model.settings.open {
-            // Settings is the host's to close, and it closes before the page is turned.
-            self.model.settings.open = false;
-            (self.on_action)(UiAction::CloseModal);
-        }
+        // The host closes Settings with the choice itself.
+        self.model.settings.open = false;
         self.page_turned();
         cx.notify();
     }
@@ -439,6 +438,15 @@ impl GuesthouseView {
         cx.notify();
     }
 
+    /// The window's part of a palette entry: whether All Machines shows after it.
+    fn palette_shows(&mut self, shows: Option<PaletteShows>, cx: &mut Context<Self>) {
+        match shows {
+            Some(PaletteShows::Page) => self.all_machines = false,
+            Some(PaletteShows::AllMachines) => self.change(Local::AllMachines(true), cx),
+            Some(PaletteShows::Nothing) | None => {}
+        }
+    }
+
     /// Whether a sheet is over the page.
     fn sheet_open(&self) -> bool {
         let model = &self.model;
@@ -451,11 +459,10 @@ impl GuesthouseView {
             || self.log_open
     }
 
-    /// Closes what `CloseModal` closes, ahead of the host's own model.
+    /// Closes the open sheet, ahead of the host's own model.
     fn close_sheets(&mut self) {
         self.model.palette.open = false;
         self.model.new_machine.open = false;
-        self.model.settings.open = false;
         self.model.report.open = false;
         self.model.dialog = None;
         self.model.more_menu_open = false;
@@ -502,6 +509,14 @@ impl GuesthouseView {
                 self.model.active_tab = *tab;
                 self.leave_for_a_machine(cx);
             }
+            UiAction::PaletteRunSelected => {
+                let run = self.model.palette.entries.get(self.model.palette.selected);
+                self.palette_shows(run.map(|entry| entry.shows), cx);
+            }
+            UiAction::PaletteRunKey(key) => {
+                let run = self.model.palette.entries.iter().find(|entry| entry.key == *key);
+                self.palette_shows(run.map(|entry| entry.shows), cx);
+            }
             UiAction::SetTheme(t) => {
                 self.model.theme = *t;
                 cx.notify();
@@ -527,18 +542,20 @@ impl GuesthouseView {
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
+            // The host closes the open sheet, and Settings only when there is none over it.
             UiAction::CloseModal => {
-                // Settings is a page: closing a sheet over it goes back to it.
-                let back_to_settings = self.model.settings.open && self.sheet_open();
+                if self.log_open {
+                    // Only the window knows of it.
+                    self.log_open = false;
+                    cx.notify();
+                    return;
+                }
+                if !self.sheet_open() {
+                    self.model.settings.open = false;
+                }
                 self.close_sheets();
                 self.end_edit();
                 cx.notify();
-                if back_to_settings {
-                    (self.on_action)(action);
-                    self.model.settings.open = true;
-                    (self.on_action)(UiAction::OpenSettings);
-                    return;
-                }
             }
             // Enter and the Rename button both come here. The host returns the trimmed
             // name on success, or the original draft and an explanation on failure.

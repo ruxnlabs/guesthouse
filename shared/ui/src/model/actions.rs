@@ -15,7 +15,9 @@ pub enum UiAction {
     MinimizeWindow,
     MaximizeOrRestoreWindow,
     ToggleMachineBar,
+    /// Shows a machine's page, whatever shows now: Settings closes.
     SelectMachine(String),
+    /// Shows this page of the machine: Settings closes.
     SelectTab(TabId),
     StartMachine(String),
     StopMachine(String),
@@ -26,9 +28,11 @@ pub enum UiAction {
     ToggleMoreMenu,
     CloseMoreMenu,
     OpenNewMachine,
+    /// Shows Settings, a page of its own. Other sheets open over it, and leave it open.
     OpenSettings,
     OpenReport,
     OpenPalette,
+    /// Closes the open sheet, or Settings, which is a page, when none is over it.
     CloseModal,
     DismissToast,
     CopyText(String),

@@ -24,7 +24,9 @@ pub use library::{
     MachineVm, MemoryShareVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm, ServiceView, SpecsVm,
     UseRowVm,
 };
-pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
+pub use modals::{
+    DialogKind, DialogVm, PaletteEntryVm, PaletteShows, PaletteVm, ReportVm, SettingsVm, ToastVm,
+};
 pub use network::{NetworkDraftVm, PortForwardVm};
 pub use new_machine::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOption};
 pub use paths::{FileFilter, PathKind, PathRequest};

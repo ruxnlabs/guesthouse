@@ -9,6 +9,19 @@ pub struct PaletteEntryVm {
     pub subtitle: String,
     pub shortcut: String,
     pub enabled: bool,
+    /// What the window itself does when the entry is run, before the host hears of it.
+    pub shows: PaletteShows,
+}
+
+/// The page a palette entry is about. Only the window knows whether All Machines shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaletteShows {
+    /// It opens no page: the one under the palette stays.
+    #[default]
+    Nothing,
+    /// A machine's page, or Settings.
+    Page,
+    AllMachines,
 }
 
 /// Command palette modal state.
