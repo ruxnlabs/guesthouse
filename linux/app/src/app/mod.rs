@@ -126,8 +126,12 @@ pub struct App {
     pub page_to_end: u64,
     /// The token the window made for the screen about to open (`UiAction::ActivationToken`).
     pub activation_token: Option<String>,
+    /// Settings shows in place of a machine's page. A sheet can be open over it.
     pub settings_open: bool,
     pub palette: Option<palette::Palette>,
+    /// The palette the last action closed, for the command that action was sent ahead of
+    /// (`actions::close_modal`).
+    pub palette_left: Option<palette::Palette>,
     pub look: Look,
     pub toast: Option<Toast>,
     /// The banner over the page: a newer release, machines that couldn't be read.
@@ -197,6 +201,7 @@ impl App {
             activation_token: None,
             settings_open: false,
             palette: None,
+            palette_left: None,
             toast: start.started_over.then(|| Toast {
                 text: STARTED_OVER.to_owned(),
                 bad: false,
