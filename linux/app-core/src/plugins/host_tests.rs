@@ -488,9 +488,7 @@ fn one_plugin_at_a_time_watches_the_screen_on_a_machine_that_serves_it_a_mirror(
     assert!(matches!(replacement.receive().unwrap(), Received::Packet(bytes) if bytes == b"retry"));
 
     drop(first);
-    for _ in 0..5 {
-        host.turn(Duration::from_millis(10));
-    }
+    ended(&mut host, || !read_state(&context.notes_folder(None)).plugins["first"].connected);
     second.send(&Request::WatchScreen.packet(5), &[]).unwrap();
     let (answer, fds) = answered(&mut host, &second);
     assert_eq!((answer.ok, fds.len()), (true, 1), "the first let go with its link");
