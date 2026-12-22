@@ -183,6 +183,58 @@ fn a_machines_facts_are_its_kept_settings() {
 }
 
 #[test]
+fn the_stop_button_is_there_until_a_machine_is_off_and_then_forces_it() {
+    let shown = |state| {
+        let main = test_main(vec![Machine { state, ..machine() }]);
+        view_model::build(&main).machines.remove(0)
+    };
+    for state in [State::Starting, State::Running] {
+        let shown = shown(state);
+        assert_eq!((shown.can_stop, shown.stop_label.as_str()), (true, "Shut Down"), "{state:?}");
+    }
+    // One whose guest hangs has no other way to be turned off.
+    for state in [State::Stopping, State::StoppingStalled] {
+        let shown = shown(state);
+        assert_eq!((shown.can_stop, shown.stop_label.as_str()), (true, "Force Stop"), "{state:?}");
+    }
+    // The service refuses to stop a making, so nothing offers it.
+    for state in [State::Off, State::Failed, State::Installing] {
+        let shown = shown(state);
+        assert!(!shown.can_stop && !shown.can_cancel_install, "{state:?}");
+    }
+}
+
+#[test]
+fn only_a_linux_server_has_no_screen() {
+    let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+    let linux = Machine { system: System::Linux, state: State::Running, ..machine() };
+    for (made, none) in [
+        (Machine { system: System::Windows, ..linux.clone() }, false),
+        (Machine { desktop: Some(guesthouse_control::Desktop::Gnome), ..linux.clone() }, false),
+        // A system of the person's own, which may have a desktop the app knows nothing of.
+        (Machine { drive: Some(drive), ..linux.clone() }, false),
+        (linux, true),
+    ] {
+        assert_eq!(view_model::build(&test_main(vec![made])).machines[0].no_screen, none);
+    }
+}
+
+#[test]
+fn remote_desktop_says_what_it_waits_for() {
+    let shown = |state, address: Option<&str>| {
+        let main = test_main(vec![Machine { state, address: address.map(str::to_owned), ..machine() }]);
+        let shown = view_model::build(&main).machines.remove(0);
+        (shown.can_rdp, shown.rdp_note)
+    };
+    let waits = (false, "Once it's on the network".to_owned());
+    assert_eq!(shown(State::Running, None), waits);
+    // The last run's address, which the service keeps, isn't one to open now.
+    assert_eq!(shown(State::Off, Some("172.24.80.12")), waits);
+    let (can, note) = shown(State::Running, Some("172.24.80.12"));
+    assert!(can && note.starts_with("172.24.80.12"), "{note}");
+}
+
+#[test]
 fn a_preset_and_a_picked_color_take_effect_and_are_kept() {
     let mut main = test_main(two());
     for (id, preset) in

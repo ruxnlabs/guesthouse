@@ -262,6 +262,8 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         let windows = machine("m", System::Windows, state);
         assert_eq!(can_start(&windows), matches!(state, State::Off | State::Failed), "{state:?}");
         assert_eq!(can_ask_to_stop(&windows), matches!(state, State::Starting | State::Running), "{state:?}");
+        let stopping = matches!(state, State::Stopping | State::StoppingStalled);
+        assert_eq!(can_force_stop(&windows), stopping, "{state:?}");
         assert_eq!(can_open_screen(&windows, true), state == State::Running, "{state:?}");
         assert!(!can_open_screen(&windows, false));
         // A Linux guest's screen is Guesthouse's viewer's alone, which needs no address.

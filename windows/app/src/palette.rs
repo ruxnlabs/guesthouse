@@ -29,6 +29,12 @@ pub fn can_ask_to_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
 }
 
+/// Whether a machine that was asked to shut down can be turned off at once now, by Force Stop: its
+/// guest may hang and never shut down. To the service it's a second Stop.
+pub fn can_force_stop(machine: &Machine) -> bool {
+    matches!(machine.state, State::Stopping | State::StoppingStalled) && !machine.needs_owner
+}
+
 /// Whether a Linux guest has a screen to open: one made with a desktop, or one started from this PC's
 /// own partitions, which is the user's own system and not a server Guesthouse made.
 pub fn linux_has_screen(machine: &Machine) -> bool {
