@@ -298,6 +298,16 @@ impl ScaleFollow {
 /// its cells out on agree again, and how long at most: see [`BetweenModes`].
 pub const MODE_SETTLE: Duration = Duration::from_millis(150);
 pub const MODE_MOST: Duration = Duration::from_secs(4);
+/// How long a frame left out between two modes has to be the newest before it is shown. Not sooner:
+/// shown the moment the wait ended it was one of the black ones, a quarter second before the frame that
+/// followed.
+pub const LEFT_OUT_STILL: Duration = Duration::from_millis(500);
+/// Windows can begin a mode with one or two black frames and send the next 1.7 seconds later, mostly at
+/// the first change after a start (measured on an NVIDIA and an AMD card). They come within 4 ms; when
+/// it goes on drawing there are more after them. So frames that all came this soon are taken for the
+/// black ones, and the windows keep the picture they have for the longer time.
+pub const FIRST_FRAMES: Duration = Duration::from_millis(20);
+pub const BLACK_STILL: Duration = Duration::from_millis(2200);
 
 /// The guest between two modes of its screen. Windows takes its monitor away for the change, and the
 /// frames of that time are black or of a screen the cells were not laid out on: every app window was
@@ -315,6 +325,8 @@ pub struct BetweenModes {
     /// another comes the cells are those of the old scale, and the frames already of the new one:
     /// each window showed a part of some other for two seconds (measured, 125 to 150 %).
     scaling: Option<Option<u64>>,
+    /// The size of the newest frame, and when the first and the last of that size came.
+    same: Option<(Size, Instant, Instant)>,
 }
 
 impl BetweenModes {
@@ -360,6 +372,20 @@ impl BetweenModes {
         self.agreed = None;
     }
 
+    /// A frame of this size came then.
+    pub fn frame_came(&mut self, size: Size, at: Instant) {
+        let first = self.same.filter(|(had, ..)| *had == size).map_or(at, |(_, first, _)| first);
+        self.same = Some((size, first, at));
+    }
+
+    /// How long a frame that was left out has to be the newest before it is shown.
+    pub fn still_for(&self) -> Duration {
+        match self.same {
+            Some((_, first, last)) if last.duration_since(first) < FIRST_FRAMES => BLACK_STILL,
+            _ => LEFT_OUT_STILL,
+        }
+    }
+
     /// Whether a frame of this size, with the helper's screen as it is, is left out.
     pub fn holds(&mut self, frame: Size, screen: Size, now: Instant) -> bool {
         if frame != screen || self.scaling.is_some() {
@@ -374,7 +400,7 @@ impl BetweenModes {
         let Some(since) = self.since else { return false };
         let agreed = *self.agreed.get_or_insert(now);
         if now.duration_since(agreed) >= MODE_SETTLE || now.duration_since(since) >= MODE_MOST {
-            *self = Self::default();
+            *self = Self { same: self.same, ..Self::default() };
             return false;
         }
         true

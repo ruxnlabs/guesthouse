@@ -100,6 +100,32 @@ fn the_frames_between_two_modes_are_left_out_and_no_others() {
 }
 
 #[test]
+fn a_mode_that_begins_with_two_frames_and_no_more_is_taken_for_black_longer() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let (old, new) = (Size { w: 1920, h: 1080 }, Size { w: 2560, h: 1488 });
+    let mut between = BetweenModes::default();
+    for ms in [0, 7, 500] {
+        between.frame_came(old, at(ms));
+    }
+    assert_eq!(between.still_for(), LEFT_OUT_STILL);
+    between.frame_came(new, at(1000));
+    assert_eq!(between.still_for(), BLACK_STILL, "one frame");
+    between.frame_came(new, at(1004));
+    assert_eq!(between.still_for(), BLACK_STILL, "two at once");
+    between.frame_came(new, at(1004));
+    assert_eq!(between.still_for(), BLACK_STILL, "looked at again, it is no later frame");
+    between.frame_came(new, at(1028));
+    assert_eq!(between.still_for(), LEFT_OUT_STILL, "Windows goes on drawing");
+    // The end of the wait forgets the change and not the frames: a new scale has the same size.
+    between.screen_changed(at(1100));
+    assert!(between.holds(new, new, at(1110)));
+    assert!(!between.holds(new, new, at(1300)));
+    between.frame_came(new, at(5000));
+    assert_eq!(between.still_for(), LEFT_OUT_STILL);
+}
+
+#[test]
 fn frames_are_left_out_from_a_new_scale_until_its_layout() {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);

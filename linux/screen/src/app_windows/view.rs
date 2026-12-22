@@ -58,8 +58,10 @@ const GUEST_ANSWER: Duration = Duration::from_millis(1200);
 /// that it is there and draws it at the same time, and the frame on its way then is of the moment
 /// before: another window, or the dark behind them all.
 const NEW_WINDOW_SETTLE: Duration = Duration::from_millis(40);
-/// How long a new window waits for a picture of its own before it is shown without one.
-const PICTURE_WAIT: Duration = Duration::from_secs(2);
+/// How long a new window waits for a picture of its own before it is shown without one. Longer than
+/// Windows can take after a change of size: with 2 seconds a window came up black just before its
+/// picture (see `plan::FIRST_FRAMES`).
+const PICTURE_WAIT: Duration = Duration::from_secs(3);
 
 /// Whether a size the compositor gave is what the view asked for recently.
 pub fn asked_for(

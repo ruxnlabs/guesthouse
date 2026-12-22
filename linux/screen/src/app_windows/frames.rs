@@ -12,12 +12,7 @@ use calloop::generic::Generic;
 use calloop::{Interest, Mode, PostAction};
 use guesthouse_app_core::app_windows::{Size, State, modes};
 use guesthouse_app_core::input::{Guest, INPUT_SOCKET, TABLET};
-use std::time::{Duration, Instant};
-
-/// How long a frame left out between two modes has to be the newest before it is shown. Not sooner:
-/// shown the moment the wait ended it was one of the black ones, a quarter second before the frame that
-/// followed.
-const LEFT_OUT_STILL: Duration = Duration::from_millis(500);
+use std::time::Instant;
 
 impl AppWindowsHub {
     pub(super) fn ensure_connections(&mut self) {
@@ -158,7 +153,7 @@ impl AppWindowsHub {
 
         if let Some(slot) = self.gpu_socket.as_mut().and_then(FrameSource::newest_slot) {
             self.on_frame(HeldFrame::new(slot), Instant::now());
-        } else if self.left_out.as_ref().is_some_and(|(_, since)| since.elapsed() >= LEFT_OUT_STILL)
+        } else if self.left_out.as_ref().is_some_and(|(_, since)| since.elapsed() >= self.between.still_for())
             && let Some((frame, came)) = self.left_out.take()
         {
             self.on_frame(frame, came);
@@ -172,6 +167,7 @@ impl AppWindowsHub {
         let started = Instant::now();
         let (w, h) = frame.size();
         let size = Size { w, h };
+        self.between.frame_came(size, came);
         let screen = self.link.client.model().screen();
         if screen.w > 0 {
             self.between.layout_is(self.link.client.model().seq());
