@@ -154,7 +154,9 @@ pub struct AppView {
     pub configured: bool,
     /// The window is on the screen: its surface has a buffer.
     pub committed: bool,
-    opened_at: Instant,
+    pub opened_at: Instant,
+    /// It came up while the viewer was looking, and is not one of those there from before.
+    pub is_new: bool,
     pub presence: super::plan::Presence,
     wanted_lately: Vec<((i32, i32), Instant)>,
     host_size: Option<((i32, i32), Instant)>,
@@ -279,6 +281,7 @@ impl AppView {
             configured: false,
             committed: false,
             opened_at: Instant::now(),
+            is_new: false,
             presence: super::plan::Presence::Up,
             wanted_lately: vec![((w, h), Instant::now())],
             host_size: None,
@@ -373,6 +376,7 @@ impl AppView {
             configured: false,
             committed: false,
             opened_at: Instant::now(),
+            is_new: false,
             presence: super::plan::Presence::Up,
             wanted_lately: Vec::new(),
             host_size: None,

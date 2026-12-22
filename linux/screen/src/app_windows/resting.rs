@@ -81,7 +81,7 @@ fn put_to_rest(context: &Context, machine: &Machine, slot: Slot, empty: &AtomicB
         return;
     }
     let reading = take(context, machine, slot.number(), qemu.pid);
-    let limits = Limits { input_quiet_seconds: INPUT_QUIET, vcpu_cores: QUIET_CORES };
+    let limits = Limits { input_quiet_seconds: INPUT_QUIET, vcpu_cores: QUIET_CORES, ..Limits::default() };
     let verdict = judge(&reading, &limits);
     let note = |text: &str| {
         let _ = write_log(context, &format!("app windows: {}: {text}", machine.name));

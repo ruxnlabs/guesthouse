@@ -3,7 +3,7 @@
 use super::dispatch::apply_hover_cursor;
 use super::hub::AppWindowsHub;
 use super::plan::Presence;
-use super::view::{AppView, ViewRole};
+use super::view::ViewRole;
 use crate::frames::dmabuf_feedback;
 use crate::frames::slot_hold::HeldFrame;
 use crate::frames::socket_frames::SocketFrames;
@@ -157,18 +157,18 @@ impl AppWindowsHub {
         }
 
         if let Some(slot) = self.gpu_socket.as_mut().and_then(FrameSource::newest_slot) {
-            self.on_frame(HeldFrame::new(slot));
+            self.on_frame(HeldFrame::new(slot), Instant::now());
         } else if self.left_out.as_ref().is_some_and(|(_, since)| since.elapsed() >= LEFT_OUT_STILL)
-            && let Some((frame, _)) = self.left_out.take()
+            && let Some((frame, came)) = self.left_out.take()
         {
-            self.on_frame(frame);
+            self.on_frame(frame, came);
         }
     }
 
     /// A new frame on every window, one after the other with nothing between, so the windows of one
     /// program change together. One from between two modes of the guest's screen is left out, and each
     /// window keeps the picture it has.
-    fn on_frame(&mut self, frame: HeldFrame) {
+    fn on_frame(&mut self, frame: HeldFrame, came: Instant) {
         let started = Instant::now();
         let (w, h) = frame.size();
         let size = Size { w, h };
@@ -176,13 +176,14 @@ impl AppWindowsHub {
         if screen.w > 0 {
             self.between.layout_is(self.link.client.model().seq());
             if self.between.holds(size, screen, started) {
-                self.left_out = Some((frame, started));
+                self.left_out = Some((frame, came));
                 return;
             }
         }
         self.left_out = None;
         self.screen_size = size;
         self.latest_frame = Some(frame);
+        self.latest_frame_at = came;
         let sids: Vec<u32> = self.views.keys().copied().collect();
         for sid in sids {
             self.redraw_view(sid);
@@ -223,6 +224,8 @@ impl AppWindowsHub {
             return;
         }
         view.map(&compositor, &self.qh);
+        let up =
+            format!("app windows: {} is up after {} ms", view.cell.id, view.opened_at.elapsed().as_millis());
         // One that is minimized in the guest from the first the host hears of it opens that way.
         if view.cell.state == State::Minimized
             && let ViewRole::Toplevel { toplevel, can_minimize: true, .. } = &view.role
@@ -230,6 +233,7 @@ impl AppWindowsHub {
             toplevel.set_minimized();
             view.presence = Presence::Minimizing;
         }
+        self.log(&up);
         self.activate_opened(sid);
     }
 
@@ -255,8 +259,15 @@ impl AppWindowsHub {
         let (w, h) = frame.size();
         let screen = Size { w, h };
         // One that isn't up yet comes up on the larger screen that is on its way, and not in the black before it.
-        let waits = |view: &AppView| !view.committed && !view.cell.popup && !view.waited_too_long();
-        if self.views.get(&sid).is_some_and(waits) && self.size_follow.is_growing(screen, Instant::now()) {
+        // And not with a frame from before it was there. With no other window open that one is black, and a
+        // Windows that has just started took a second to send the next (seen with the first program).
+        if let Some(view) = self.views.get(&sid)
+            && !view.committed
+            && !view.cell.popup
+            && !view.waited_too_long()
+            && (self.size_follow.is_growing(screen, Instant::now())
+                || view.is_new && self.latest_frame_at <= view.opened_at)
+        {
             return;
         }
         let sdr_nits = self.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);

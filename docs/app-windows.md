@@ -69,7 +69,7 @@ From a terminal, `guesthouse --app NAME PROGRAM` does the same as Open for a pro
 
 A machine that is only used for its programs need not run all day. Click a program while the machine is paused and it goes on, which takes about a second, and the program opens. If a program's windows were still open when the machine was paused, they stay on your desktop with (Paused) in their titles. Click in one or press a key in it and the machine goes on. That first click or key only wakes the machine.
 
-It also goes back to rest by itself. When the last app window has been closed for a minute and Windows is quiet, Guesthouse pauses the machine. It uses no processor time while it is paused, and keeps its memory. A download, a playing video, somebody connected to it or a program that is still working keeps it running, and Guesthouse looks again every minute.
+It also goes back to rest by itself. When the last app window has been closed for a minute and Windows is quiet, Guesthouse pauses the machine. It uses no processor time while it is paused, and keeps its memory. A download, a playing video, somebody connected to it by Remote Desktop or a program that is still working keeps it running, and Guesthouse looks again every minute.
 
 This happens to a machine that was started or continued by opening a program. One you started yourself, continued yourself or opened with Show Screen stays on. To choose for one machine, use `guesthouse-vm set NAME on-close`.
 
@@ -92,5 +92,5 @@ Opening a window starts one viewer for the machine. It stays while the machine r
 
 - The secure desktop, which shows for the User Account Control prompt, and the lock screen, show as one window of the whole screen. The programs are left where they are meanwhile and take no input.
 - Resizing is new and has had little testing.
-- It was tried on KDE Plasma with an NVIDIA card and a Windows 11 guest. On GNOME, sway, Hyprland and niri the pictures show, but whether the mouse and keyboard work there has not been checked. COSMIC works in part. X11 is not supported.
+- It was tried on KDE Plasma and on GNOME with an NVIDIA card and a Windows 11 guest. On sway, Hyprland and niri the pictures show, but whether the mouse and keyboard work there has not been checked. COSMIC works in part. X11 is not supported.
 - A program that is neither in the Start menu nor packaged is not listed on the Apps page. Open it by its path from a terminal.
