@@ -3,24 +3,25 @@
 
 use super::App;
 use crate::shell::prefs;
-
-const HIDDEN: &str = "Bar hidden. Switch machines from the title bar.";
-const SHOWS_ELSEWHERE: &str = "The bar is on. It shows on each machine's page.";
+use guesthouse_ui::model::machine_bar_words;
 
 impl App {
-    /// Turns the bar over and remembers it. Said in words where the change can't be seen: when it goes,
-    /// how to switch machines now; when it comes while no machine's page shows, where it is. Whether
-    /// All Machines shows is the window's own to know, so nothing is said of the bar there.
+    /// Turns the bar over and remembers it. Said in words where the change can't be seen, or leaves
+    /// something to be known: how to switch machines without it.
     pub fn toggle_machine_bar(&mut self) {
         self.machine_bar = !self.machine_bar;
         self.remember(prefs::machine_bar_fields(self.machine_bar));
-        if !self.machine_bar {
-            self.toast(HIDDEN);
-        } else if self.settings_open || self.machines.is_empty() {
-            self.toast(SHOWS_ELSEWHERE);
-        } else if self.toast.as_ref().is_some_and(|toast| toast.text == HIDDEN) {
+        // All Machines has no bar, nor has a window with no machine to put on one.
+        let seen = !self.all_machines && !self.machines.is_empty();
+        if let Some(words) = machine_bar_words(self.machine_bar, seen) {
+            self.toast(words);
+        } else if self.toast.as_ref().is_some_and(|toast| says_the_bar_is_off(&toast.text)) {
             // It is back before the words that it went are gone.
             self.toast = None;
         }
     }
+}
+
+fn says_the_bar_is_off(text: &str) -> bool {
+    [true, false].into_iter().any(|seen| machine_bar_words(false, seen) == Some(text))
 }

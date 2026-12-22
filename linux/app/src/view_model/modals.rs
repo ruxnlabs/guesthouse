@@ -22,7 +22,6 @@ pub fn palette(app: &App) -> PaletteVm {
                 subtitle: command.subtitle,
                 shortcut: String::new(),
                 enabled: command.enabled,
-                shows: command.shows,
             })
             .collect(),
     }

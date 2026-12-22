@@ -60,6 +60,7 @@ fn stages() -> Vec<Stage> {
         }),
         ("empty", |app| app.machines.clear()),
         ("no-bar", |app| app.machine_bar = false),
+        ("all-machines", |app| app.all_machines = true),
         ("settings", |app| app.settings_open = true),
         ("settings-custom", |app| {
             app.settings_open = true;

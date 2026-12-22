@@ -84,7 +84,6 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         saved: Vec::new(),
         vm_running: false,
         deleted: Vec::new(),
-        open_windows: Default::default(),
         pictures: Default::default(),
         counters: Default::default(),
         waiting: Default::default(),
@@ -163,28 +162,20 @@ fn a_plain_machine_has_no_network_or_apps_tab_but_its_ports_are_kept() {
 }
 
 #[test]
-fn the_network_and_access_tiles_say_what_is_set() {
+fn the_network_s_detail_says_what_is_set() {
     use guesthouse_app_core::network::{Forward, Mode, Protocol};
     let scratch = Scratch::new();
     let mut made = machines(&scratch);
-    made[0].clipboard = false;
     let app = app_with(&scratch, made.clone());
     let model = crate::view_model::build(&app);
     assert_eq!(model.machines[0].network_detail, "Intel network card");
-    assert_eq!(model.machines[0].access_detail, "Nothing shared");
-    // Ubuntu's network is fixed, and it has no Sharing page.
+    // Ubuntu's network is fixed.
     assert_eq!(model.machines[1].network_detail, "virtio network card");
-    assert_eq!(model.machines[1].access_detail, "Nothing shared");
 
-    made[0].clipboard = true;
-    made[0].share = "/home/someone/Shared".into();
     made[0].forwards = vec![Forward::new(Protocol::ALL[0], 8080, 80)];
-    made[1].share = "/ignored".into();
     let app = app_with(&scratch, made.clone());
     let model = crate::view_model::build(&app);
     assert_eq!(model.machines[0].network_detail, "1 port forward");
-    assert_eq!(model.machines[0].access_detail, "Shares the clipboard and a folder");
-    assert_eq!(model.machines[1].access_detail, "Nothing shared");
 
     made[0].network_mode = Mode::Bridged;
     made[0].bridge = "br0".into();
@@ -280,7 +271,6 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
             saved: Vec::new(),
             vm_running: false,
             deleted: Vec::new(),
-            open_windows: Default::default(),
             pictures: Default::default(),
             counters: Default::default(),
             waiting: Default::default(),

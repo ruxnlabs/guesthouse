@@ -29,7 +29,6 @@ use crate::shell::notify::Notifier;
 use crate::shell::prefs::{self, Look};
 use crate::shell::sleep::SleepGuard;
 use crate::shell::tray::Tray;
-use guesthouse_app_core::app_windows::open_windows::OpenProgram;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Machine, load};
@@ -46,8 +45,6 @@ pub struct Entry {
     /// As its file was last read or saved.
     pub machine: Machine,
     pub status: Status,
-    /// The programs with app windows open, as its viewer says.
-    pub open: Vec<OpenProgram>,
     /// The last picture its screen left, and when it was written.
     pub picture: Option<(SystemTime, Arc<UiImage>)>,
     /// What its QEMU had taken at the last look, and from that and the look before, what it takes now.
@@ -64,7 +61,6 @@ impl Entry {
         Self {
             machine,
             status: Status::default(),
-            open: Vec::new(),
             picture: None,
             counters: None,
             taking: None,
@@ -119,9 +115,11 @@ pub struct App {
     /// False until the first read of the store answers.
     pub loaded: bool,
     pub load_errors: Vec<String>,
-    /// The id of the machine the window shows.
+    /// The id of the machine whose pages the window shows.
     pub selected: Option<String>,
     pub tab: TabId,
+    /// All Machines shows in place of the machine's page.
+    pub all_machines: bool,
     /// Whether the machine bar is on each machine's page (`machine_bar.rs`).
     pub machine_bar: bool,
     pub more_menu_open: bool,
@@ -129,12 +127,10 @@ pub struct App {
     pub page_to_end: u64,
     /// The token the window made for the screen about to open (`UiAction::ActivationToken`).
     pub activation_token: Option<String>,
-    /// Settings shows in place of a machine's page. A sheet can be open over it.
+    /// Settings shows in place of a machine's page or All Machines, whichever it was opened over. A
+    /// sheet can be open over it.
     pub settings_open: bool,
     pub palette: Option<palette::Palette>,
-    /// The palette the last action closed, for the command that action was sent ahead of
-    /// (`actions::close_modal`).
-    pub palette_left: Option<palette::Palette>,
     /// The look, its custom colors as they stand in their fields.
     pub look: Look,
     /// The custom colors as each last was one (`look.rs`).
@@ -203,13 +199,13 @@ impl App {
             load_errors: Vec::new(),
             selected: start.machine,
             tab: TabId::Overview,
+            all_machines: false,
             machine_bar: prefs::wants_machine_bar(&prefs),
             more_menu_open: false,
             page_to_end: 0,
             activation_token: None,
             settings_open: false,
             palette: None,
-            palette_left: None,
             toast: start.started_over.then(|| Toast {
                 text: STARTED_OVER.to_owned(),
                 bad: false,
@@ -286,7 +282,7 @@ impl App {
         self.machines.iter_mut().find(|entry| entry.machine.id == id)
     }
 
-    /// The machine the window shows: the chosen one, or the first.
+    /// The machine whose pages the window shows: the chosen one, or the first.
     pub fn current(&self) -> Option<&Entry> {
         self.selected.as_deref().and_then(|id| self.entry(id)).or_else(|| self.machines.first())
     }
