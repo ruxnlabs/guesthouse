@@ -240,7 +240,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         access_summary: if m.remote_view { "Remote View On".into() } else { "Remote View Off".into() },
         access_detail: if m.allow_mcp { "MCP Allowed".into() } else { "MCP Off".into() },
         needs_restart_banner: m.problem.clone().or_else(|| {
-            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::HOME_LINE.to_owned())
+            matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
         }),
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,

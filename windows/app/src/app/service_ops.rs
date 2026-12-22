@@ -63,7 +63,7 @@ impl Main {
         if !self.live {
             if let Ok(status) = &mut self.seen {
                 status.bridging.hyper_v = HyperV::RestartPending;
-                status.bridging.reason = Some(crate::hyper_v::HOME_LINE.to_owned());
+                status.bridging.reason = Some(crate::hyper_v::RESTART_LINE.to_owned());
             }
             let (words, bad) = crate::hyper_v::ended_words(None);
             self.tell(words, bad);

@@ -4,8 +4,8 @@
 //! It offers only what the page's own buttons would do now, and each entry is the very messages
 //! those buttons send, in order: an action on a machine whose page isn't the one shown goes to its
 //! page first, as the buttons are there. So nothing can be done from the palette that the buttons
-//! would refuse. What can't be undone isn't offered: Delete, and Stop now, which turns a machine off
-//! as pulling its plug would, are left to their buttons, which ask first.
+//! would refuse. What can't be undone isn't offered: Delete, and Force Stop, which turns a machine
+//! off as pulling its plug would, are left to their own buttons.
 //!
 //! A query matches an entry when each of its words, in any order and any case, begins a word of the
 //! entry's name or of its machine's name: `win st` finds Start win11. The entries are then in three
@@ -23,13 +23,13 @@ use crate::shell::Section;
 /// the rest down.
 pub const MOST_SHOWN: usize = 12;
 
-/// Whether a machine's Start can be pressed now, in its title bar and the palette.
+/// Whether a machine's Start can be pressed now, on its page, in All Machines and in the palette.
 pub fn can_start(machine: &Machine) -> bool {
     matches!(machine.state, State::Off | State::Failed) && machine.working.is_none() && !machine.needs_owner
 }
 
-/// Whether a machine can be asked to shut down now: Stop, and not Stop now, which its button turns
-/// into once it's stopping, and which the palette doesn't offer.
+/// Whether a machine can be asked to shut down now: Stop, and not Force Stop, which its button
+/// turns into once it's stopping, and which the palette doesn't offer.
 pub fn can_ask_to_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
 }
@@ -58,7 +58,7 @@ pub enum Step {
     Open(String),
     /// Show a section of the machine's page that's shown.
     Section(Section),
-    /// The shown machine's Start, Stop and Open screen.
+    /// The shown machine's Start, Stop and Open Screen.
     Start,
     Stop,
     Screen,
@@ -166,7 +166,7 @@ pub struct Now<'a> {
     pub here: Here,
     /// `None` while the service can't be asked: then only the app's own are offered.
     pub machines: Option<&'a [Machine]>,
-    /// Whether each machine, by name, has an address, for Open screen.
+    /// Whether each machine, by name, has an address, for Open Screen.
     pub addressed: &'a dyn Fn(&Machine) -> bool,
     pub can_look: bool,
     pub machine_bar: bool,
