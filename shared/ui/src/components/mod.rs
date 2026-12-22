@@ -62,6 +62,27 @@ pub(crate) fn chip(p: &Palette) -> Div {
         .font_weight(FontWeight::MEDIUM)
 }
 
+/// A state in a pill of its own colors, with a dot where `with_dot`. The guest's and the installer's
+/// windows use it too.
+pub fn pill_badge(label: &str, fg: Rgba, bg: Rgba, with_dot: bool) -> Div {
+    let dot = with_dot.then(|| div().size(px(7.0)).rounded_full().bg(fg));
+    div()
+        .flex_shrink_0()
+        .h(px(24.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(bg)
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .whitespace_nowrap()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .children(dot)
+        .child(label.to_owned())
+}
+
 /// Inline informational or error callout banner.
 pub fn notice_banner(message: &str, is_error: bool, p: &Palette) -> Div {
     let (fg, bg) = if is_error { (p.red, p.red_bg) } else { (p.amber, p.amber_bg) };
