@@ -8,15 +8,18 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The folder with Kosmodrom's driver files, one for each architecture.
-pub const ICD: &str = "/opt/kosm-mesa/share/vulkan/icd.d";
+/// Kosmodrom's driver files for both architectures, as `VK_DRIVER_FILES` names them. Not their
+/// folder: Steam's container opens each entry as a file.
+pub const ICD: &str = "/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json:/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json";
 pub const ICD_ARM: &str = "/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json";
 pub const ICD_X86: &str = "/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json";
 /// kosm-mesa's script for the rule, which only root runs.
 pub const SCRIPT: &str = "/usr/lib/kosm-mesa/fex";
 pub const CONFIG: &str = "/usr/share/fex-emu/Config.json";
 /// The rule as kosm-mesa's script writes it, and as it knows its own again.
-const RULE: &str = r#"{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}"#;
+const RULE: &str = r#"{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json:/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"}}"#;
+/// The rule of an older kosm-mesa, which named the folder. The script knows it as its own too.
+const LEGACY_RULE: &str = r#"{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}"#;
 
 /// What FEX's system-wide configuration says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,9 +32,9 @@ pub enum Rule {
 
 /// The rule in `config`'s text (`None`: no such file), told as kosm-mesa's script tells it.
 pub fn rule_of(config: Option<&str>) -> Rule {
-    match config {
+    match config.map(|text| text.trim_end_matches('\n')) {
         None => Rule::Off,
-        Some(text) if text.trim_end_matches('\n') == RULE => Rule::On,
+        Some(RULE) | Some(LEGACY_RULE) => Rule::On,
         Some(_) => Rule::Own,
     }
 }
@@ -226,7 +229,15 @@ mod tests {
         assert_eq!(rule_of(None), Rule::Off);
         assert_eq!(rule_of(Some(&format!("{RULE}\n"))), Rule::On);
         assert_eq!(rule_of(Some(RULE)), Rule::On);
+        assert_eq!(rule_of(Some(&format!("{LEGACY_RULE}\n"))), Rule::On);
+        assert_eq!(rule_of(Some(LEGACY_RULE)), Rule::On);
         // The same JSON with other spacing is a file kosm-mesa's script would not take away.
+        assert_eq!(
+            rule_of(Some(
+                r#"{"Config": {"Env": "VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json:/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"}}"#
+            )),
+            Rule::Own
+        );
         assert_eq!(
             rule_of(Some(r#"{"Config": {"Env": "VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}"#)),
             Rule::Own
