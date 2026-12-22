@@ -11,6 +11,7 @@ use crate::areas::rows::question;
 use crate::areas::storage::{OfferedDriveVm, SnapshotsVm, StorageAction, StorageAsk, StorageField};
 use crate::components::{BtnKind, DivWhenExt, setting_row, toggle_switch};
 use crate::text_input::TextFieldId;
+use crate::view::reveal::Asked;
 use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
 use std::mem::discriminant;
 
@@ -26,20 +27,22 @@ enum Tone {
     Lasting,
 }
 
-/// Whether `now` is a question that has just opened, and not the one `before` as it is typed in. One
-/// whose drives or cost have come counts as new: it is taller than it was, and its buttons lower.
-pub(crate) fn newly_asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> bool {
+/// What has happened to the question `before`, now that it is `now`. One that is typed in is the same
+/// one, and one whose drives or cost have come is taller than it was.
+pub(crate) fn asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> Asked {
     use StorageAsk::{AddDrive, DeleteSnapshot, Duplicate, GoBack, Grow, RemoveDisk};
-    let (Some(before), Some(now)) = (before, now) else { return now.is_some() };
-    match (before, now) {
+    let Some(now) = now else { return Asked::Nothing };
+    let Some(before) = before else { return Asked::Opened };
+    let another = match (before, now) {
         (Grow { path: a, .. }, Grow { path: b, .. }) => a != b,
         (RemoveDisk { path: a }, RemoveDisk { path: b }) => a != b,
         (GoBack { tag: a, .. }, GoBack { tag: b, .. }) => a != b,
         (DeleteSnapshot { tag: a, .. }, DeleteSnapshot { tag: b, .. }) => a != b,
-        (AddDrive { offered: a }, AddDrive { offered: b }) => a.is_some() != b.is_some(),
-        (Duplicate { cost: a, .. }, Duplicate { cost: b, .. }) => a.is_some() != b.is_some(),
+        (AddDrive { offered: None }, AddDrive { offered: Some(_) })
+        | (Duplicate { cost: None, .. }, Duplicate { cost: Some(_), .. }) => return Asked::Grown,
         _ => discriminant(before) != discriminant(now),
-    }
+    };
+    if another { Asked::Opened } else { Asked::Nothing }
 }
 
 /// A question that holds more than its words: the title, what it means, `rows`, and its buttons.
@@ -255,19 +258,19 @@ mod tests {
     #[test]
     fn typing_in_a_question_does_not_open_it_again() {
         let add = |size: &str| StorageAsk::AddDisk { size: size.into(), folder: "/m".into() };
-        assert!(newly_asked(None, Some(&add("40"))));
-        assert!(!newly_asked(Some(&add("40")), Some(&add("50"))));
-        assert!(!newly_asked(Some(&add("40")), None));
+        assert_eq!(asked(None, Some(&add("40"))), Asked::Opened);
+        assert_eq!(asked(Some(&add("40")), Some(&add("50"))), Asked::Nothing);
+        assert_eq!(asked(Some(&add("40")), None), Asked::Nothing);
         let delete = |tag: &str| StorageAsk::DeleteSnapshot {
             tag: tag.into(),
             title: "Delete?".into(),
             body: String::new(),
         };
-        assert!(newly_asked(Some(&add("40")), Some(&delete("a"))));
-        assert!(!newly_asked(Some(&delete("a")), Some(&delete("a"))));
-        assert!(newly_asked(Some(&delete("a")), Some(&delete("b"))));
+        assert_eq!(asked(Some(&add("40")), Some(&delete("a"))), Asked::Opened);
+        assert_eq!(asked(Some(&delete("a")), Some(&delete("a"))), Asked::Nothing);
+        assert_eq!(asked(Some(&delete("a")), Some(&delete("b"))), Asked::Opened);
         let drives = |offered| StorageAsk::AddDrive { offered };
-        assert!(newly_asked(Some(&drives(None)), Some(&drives(Some(Vec::new())))));
-        assert!(!newly_asked(Some(&drives(Some(Vec::new()))), Some(&drives(Some(Vec::new())))));
+        assert_eq!(asked(Some(&drives(None)), Some(&drives(Some(Vec::new())))), Asked::Grown);
+        assert_eq!(asked(Some(&drives(Some(Vec::new()))), Some(&drives(Some(Vec::new())))), Asked::Nothing);
     }
 }

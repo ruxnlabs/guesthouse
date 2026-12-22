@@ -6,7 +6,7 @@ mod ask;
 mod drives;
 mod snapshots;
 
-pub(crate) use ask::newly_asked;
+pub(crate) use ask::asked;
 
 use super::placement::CardId;
 use super::rows::{Explain, RowText, explanation, info_button, row, titled};

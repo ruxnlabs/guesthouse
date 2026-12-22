@@ -306,14 +306,10 @@ fn a_duplicate_s_question_brings_the_page_to_its_end() {
     let mut app = app_with(&scratch, machines(&scratch));
     act(&mut app, UiAction::SelectTab(TabId::Storage));
     assert_eq!(act(&mut app, storage(StorageAction::Duplicate)).page_to_end, 1);
-    let cost = |app: &mut App| {
-        let planned = Ok(("Copy".to_owned(), "It takes no room.".to_owned()));
-        app.update(Message::Storage(StorageMsg::Planned("w11".into(), planned)));
-        crate::view_model::build(app).page_to_end
-    };
-    assert_eq!(cost(&mut app), 2, "the cost makes the question taller");
-    act(&mut app, UiAction::SelectTab(TabId::Overview));
-    assert_eq!(cost(&mut app), 2, "another page stays where it is");
+    let planned = Ok(("Copy".to_owned(), "It takes no room.".to_owned()));
+    app.update(Message::Storage(StorageMsg::Planned("w11".into(), planned)));
+    let end = crate::view_model::build(&app).page_to_end;
+    assert_eq!(end, 1, "the page is not pulled back to a question it was scrolled from");
 }
 
 #[test]

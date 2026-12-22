@@ -11,7 +11,7 @@ mod render;
 pub(crate) mod reveal;
 
 use crate::areas::storage::StorageAsk;
-use crate::areas::storage_view::newly_asked;
+use crate::areas::storage_view;
 use crate::color_picker::Picker;
 use crate::fields;
 use crate::line_edit::LineEdit;
@@ -27,8 +27,7 @@ use crate::window_buttons::ButtonLayout;
 use gpui::{ClipboardItem, Context, FocusHandle, Focusable, Point, ScrollHandle, Window};
 use layers::{Layer, can_type_in, has_sheet, layer_of, top};
 use paths::parent_of;
-use std::cell::Cell;
-use std::rc::Rc;
+use reveal::Question;
 use std::sync::Arc;
 
 /// The application id of the Linux screens' windows, which a token names.
@@ -69,8 +68,8 @@ pub struct GuesthouseView {
     bar_scroll: ScrollHandle,
     /// The machine the bar was last scrolled to, by its place there, and how wide the window was.
     bar_at: Option<(usize, f32)>,
-    /// A question has opened on the page that is not yet brought into sight (`reveal.rs`).
-    asked: Rc<Cell<bool>>,
+    /// The question on the page, which is brought into sight when it opens.
+    question: Question,
     /// The screen previews drawn, let go of in GPUI when the host replaces them (`preview_release.rs`).
     previews: DrawnPreviews,
     /// Which machines All Machines shows.
@@ -125,7 +124,7 @@ impl GuesthouseView {
             menu_scroll: ScrollHandle::new(),
             bar_scroll: ScrollHandle::new(),
             bar_at: None,
-            asked: Rc::default(),
+            question: Question::default(),
             previews: DrawnPreviews::default(),
             filter: Filter::default(),
             menu: None,
@@ -179,10 +178,9 @@ impl GuesthouseView {
             show_child(&self.palette_scroll, next.palette.selected, next.palette.entries.len());
         }
         let question = shown_question(&next);
-        if newly_asked(shown_question(&self.model), question) {
-            self.asked.set(true);
-        } else if question.is_none() {
-            self.asked.set(false);
+        self.question.hear(storage_view::asked(shown_question(&self.model), question));
+        if question.is_none() {
+            self.question.forget();
         }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
@@ -322,6 +320,7 @@ impl GuesthouseView {
     /// a menu, a machine's log, and the caret in one of its fields.
     fn page_turned(&mut self) {
         self.page_scroll.set_offset(Point::default());
+        self.question.forget();
         self.drop_menu();
         self.log_open = false;
         if self.active_field.is_some_and(|field| layer_of(field) == Layer::Page) {

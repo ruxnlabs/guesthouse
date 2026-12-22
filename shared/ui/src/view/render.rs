@@ -119,7 +119,7 @@ impl Render for GuesthouseView {
             bar_scroll: &self.bar_scroll,
             reveal: Reveal {
                 page: self.page_scroll.clone(),
-                asked: Rc::clone(&self.asked),
+                question: self.question.clone(),
                 top: room.top(),
                 foot: room.end() + self.under_note(),
             },

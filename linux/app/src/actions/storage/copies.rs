@@ -12,7 +12,7 @@ use guesthouse_app_core::import::import as import_file;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::throwaway::set_throwaway;
 use guesthouse_ui::areas::storage::{StorageAction, StorageAsk};
-use guesthouse_ui::{FileFilter, PathKind, TabId};
+use guesthouse_ui::{FileFilter, PathKind};
 use std::path::PathBuf;
 
 /// Works out what the copy costs first, as that is what the question says.
@@ -47,12 +47,8 @@ pub(super) fn planned(app: &mut App, id: &str, planned: Result<(String, String),
                 && about == id
             {
                 *name = suggested;
+                // It makes the question taller, and the window follows it where it is still in sight.
                 *cost = Some(cost_text);
-                // What it costs makes the question taller. Another page may show by now.
-                let elsewhere = app.settings_open || app.all_machines || app.tab != TabId::Storage;
-                if !elsewhere && app.current().is_some_and(|entry| entry.machine.id == id) {
-                    app.page_to_end += 1;
-                }
             }
         }
         Err(problem) => {
