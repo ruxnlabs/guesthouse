@@ -45,6 +45,11 @@ pub(crate) fn has_sheet(model: &AppModel) -> bool {
     top(model) != Layer::Page
 }
 
+/// Whether the question of `before` is over in `after`: gone, or another one in its place.
+pub(crate) fn new_question(before: &AppModel, after: &AppModel) -> bool {
+    before.dialog.as_ref().map(|asked| &asked.kind) != after.dialog.as_ref().map(|asked| &asked.kind)
+}
+
 /// The layer `field` is on.
 pub(crate) fn layer_of(field: TextFieldId) -> Layer {
     match field {
@@ -125,6 +130,21 @@ mod tests {
         model.dialog = Some(question());
         assert!(!can_type_in(&model, TextFieldId::PaletteSearch));
         assert_eq!(top(&model), Layer::Question);
+    }
+
+    #[test]
+    fn a_question_is_over_when_it_is_gone_or_another_one_is_asked() {
+        let asks = |kind: Option<DialogKind>| AppModel {
+            dialog: kind.map(|kind| DialogVm { kind, ..question() }),
+            ..AppModel::default()
+        };
+        let force = || Some(DialogKind::ForceStop("one".into()));
+        assert!(new_question(&asks(force()), &asks(None)));
+        assert!(new_question(&asks(force()), &asks(Some(DialogKind::ForceStop("two".into())))));
+        // The same one, whose words have changed.
+        let mut later = asks(force());
+        later.dialog.as_mut().unwrap().body = "It has run for an hour.".into();
+        assert!(!new_question(&asks(force()), &later));
     }
 
     #[test]

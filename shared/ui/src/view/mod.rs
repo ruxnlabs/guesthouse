@@ -25,7 +25,7 @@ use crate::text_input::TextFieldId;
 use crate::theme::{BackdropMode, CustomThemeColors};
 use crate::window_buttons::ButtonLayout;
 use gpui::{ClipboardItem, Context, FocusHandle, Focusable, Point, ScrollHandle, Window};
-use layers::{Layer, can_type_in, has_sheet, layer_of, top};
+use layers::{Layer, can_type_in, has_sheet, layer_of, new_question, top};
 use paths::parent_of;
 use reveal::Question;
 use std::sync::Arc;
@@ -33,6 +33,9 @@ use std::sync::Arc;
 /// The application id of the Linux screens' windows, which a token names.
 #[cfg(target_os = "linux")]
 const SCREEN_APP_ID: &str = "io.github.xnixy.Guesthouse.Screen";
+/// How long the window takes no clicks once a question went away by itself: about as long as a hand that
+/// was on its way to a button needs to stop.
+const SETTLES_IN: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// The window's content, for as long as the window is open.
 pub struct GuesthouseView {
@@ -84,6 +87,10 @@ pub struct GuesthouseView {
     log_open: bool,
     /// The custom theme's colours as each last was one, for while another is half typed.
     good_colors: CustomThemeColors,
+    /// The open question was answered here, so it is the user who ends it.
+    answered: bool,
+    /// Questions that went away by themselves a moment ago (`settle`).
+    settling: usize,
 }
 
 impl GuesthouseView {
@@ -132,6 +139,8 @@ impl GuesthouseView {
             picker: None,
             log_open: false,
             good_colors,
+            answered: false,
+            settling: 0,
         };
         if let Some(request) = asked {
             view.path_asked = Some(request.id);
@@ -177,6 +186,12 @@ impl GuesthouseView {
         if next.palette.open && next.palette.selected != self.model.palette.selected {
             show_child(&self.palette_scroll, next.palette.selected, next.palette.entries.len());
         }
+        if self.model.dialog.is_some() && new_question(&self.model, &next) && !self.answered {
+            self.settle(cx);
+        }
+        if next.dialog.is_none() || (self.model.dialog.is_some() && new_question(&self.model, &next)) {
+            self.answered = false;
+        }
         let question = shown_question(&next);
         self.question.hear(storage_view::asked(shown_question(&self.model), question));
         if question.is_none() {
@@ -217,7 +232,8 @@ impl GuesthouseView {
         }
 
         match top(&next) {
-            Layer::Palette if top(&self.model) != Layer::Palette => {
+            // Also when a question over it was answered. It has the caret for as long as it's on top.
+            Layer::Palette => {
                 self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
             }
             Layer::NewMachine if !self.model.new_machine.open => {
@@ -451,8 +467,23 @@ impl GuesthouseView {
         }
     }
 
+    /// Takes no clicks for a moment: the one meant for a question that just went away would land on what
+    /// was under it, which can be the opposite of the answer (Click to Start under Force Stop).
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        self.settling += 1;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLES_IN).await;
+            let _ = this.update(cx, |view, cx| {
+                view.settling -= 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
+            UiAction::ConfirmDialog | UiAction::CancelDialog => self.answered = true,
             #[cfg(not(target_os = "macos"))]
             UiAction::CloseWindow => window.remove_window(),
             // A token from this click, so that the screen comes forward as GTK's did.
@@ -517,6 +548,7 @@ impl GuesthouseView {
                     cx.notify();
                     return;
                 }
+                self.answered |= self.model.dialog.is_some();
                 self.close_top();
                 self.end_edit();
                 cx.notify();

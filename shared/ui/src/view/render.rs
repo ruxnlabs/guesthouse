@@ -185,7 +185,8 @@ impl Render for GuesthouseView {
             .text_color(p.text)
             .child(titlebar)
             .child(workspace)
-            .children(menu_drawn.get().then(|| menu::scrim(&page_cx)));
+            .children(menu_drawn.get().then(|| menu::scrim(&page_cx)))
+            .children((self.settling > 0).then(|| div().absolute().inset_0().top(px(TITLE_BAR)).occlude()));
         if !menu_drawn.get() {
             // Its button is not on the page any more: it would take keys and a click unseen, and open
             // by itself when the button is back.
