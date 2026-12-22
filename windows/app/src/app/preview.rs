@@ -8,15 +8,15 @@
 //! $env:GUESTHOUSE_APP_PREVIEW = "running"; .\target\debug\guesthouse-app.exe
 //! ```
 //!
-//! The states are `home` (a machine's page, with others running, for a look at the machine bar and
-//! at All Machines, which only the window's own buttons open), `running`, `linux`, `starting`,
-//! `empty` (no machines yet, the first run's page), `away`, `refused`, `new`, `making`, `failed`,
-//! `delete`, `settings` (a stopped machine's settings being changed) and `settings-refused` (the
-//! service said no to them), `report-new` (the report page, being written), `new-pick`,
+//! The states are `home` (a machine's page, with others running, for a look at the machine bar),
+//! `all` (the same machines in All Machines), `running`, `linux`, `starting`, `empty` (no machines
+//! yet, the first run's page), `away`, `refused`, `new`, `making`, `failed`, `delete`, `settings`
+//! (a stopped machine's settings being changed) and `settings-refused` (the service said no to
+//! them), `report-new` (the report page, being written), `new-pick`,
 //! `new-debian`, `new-iso`, `new-drive` and `new-download` (New Machine's other states, which
 //! `new_machine` says), `report` (a prepared report, and `report-sent` once it has an ID) and
 //! `report-away` (the report's sheet when the service can't be reached). `update` is a machine's
-//! page with a newer Guesthouse out, which only Settings says, and the app's Settings page is
+//! page with a newer Guesthouse out, as the news over it says, and the app's Settings page is
 //! `app-settings`, with how the updates stand as `updates-newest` (the same), `updates-looking`,
 //! `updates-out`, `updates-unreached` and `updates-repo` (a build of the repo), and an update's
 //! own: `updates-downloading`, `updates-download-failed`, `updates-verifying`, `updates-mismatch`,
@@ -32,7 +32,7 @@
 //! line about the restart. The command palette is open in `palette` (on a running machine's page),
 //! `palette-query` (with `st` typed), `palette-home` (with what it offers on All Machines) and
 //! `palette-away` (the service not answering). `owner` is the page of a machine that needs an
-//! owner, and `owner-home` has it selected with All Machines a press away. A preview counts as
+//! owner, and `owner-home` is All Machines with it selected. A preview counts as
 //! installed, reads and writes none of the person's settings, and never reaches the file drop,
 //! downloads or runs anything: its updater is `update::Fake`, whose look finds what its state did,
 //! whose download and check go well at once, and whose installer ends having done nothing. Nothing
@@ -83,10 +83,11 @@ pub fn stage(main: &mut Main) {
     // them.
     main.take_status(Ok(status()));
     match state.as_str() {
-        "home" => {
+        "home" | "all" => {
             for (name, state) in [("win11", State::Running), ("build-box", State::Starting)] {
                 show(main, name, state);
             }
+            main.all_machines = state == "all";
         }
         "linux" => {
             show(main, "ubuntu", State::Running);

@@ -1,6 +1,8 @@
 use super::*;
-use guesthouse_control::{Forward, Share};
+use guesthouse_control::{Forward, Share, SnapshotInfo};
 
+mod news;
+mod pages;
 mod window;
 
 fn machine() -> Machine {
@@ -445,7 +447,6 @@ fn test_main(machines: Vec<Machine>) -> Main {
         watch_waits_for_owner: false,
         restart_ask: false,
         palette: None,
-        closed_palette: None,
         making: None,
         pending_open: None,
         console: None,

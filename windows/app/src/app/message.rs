@@ -138,7 +138,7 @@ pub enum Message {
     InstallerEnded(u64, i32),
     LaterUpdate,
     ReleaseNotes(String),
-    Licences,
+    Licenses,
     TurnOnHyperV,
     HyperVAnswered(bool),
     HyperVNote,

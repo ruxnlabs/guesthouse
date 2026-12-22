@@ -98,13 +98,13 @@ fn live() -> bool {
     true
 }
 
-/// The page that shows, or the sheet over it. The window has one more page, All Machines, which only
-/// it knows of: to the app a machine's page stays under it (`Main::all_machines`).
+/// The page that shows, or the sheet over it. All Machines isn't one of these: it takes the place of
+/// a machine's page (`Main::all_machines`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     /// No machine's page: there is no machine yet, or the service hasn't said.
     Welcome,
-    /// The selected machine's.
+    /// The selected machine's, or All Machines in its place.
     Machine,
     /// The New Machine sheet, over `back_to`.
     New,
@@ -213,8 +213,8 @@ pub struct Main {
     pub back_to: Page,
     /// The page Settings was opened from.
     pub settings_back: Page,
-    /// The palette turned the window to All Machines. The window goes there and leaves it by itself
-    /// too and doesn't say so, so nothing that matters may hang on this being right.
+    /// All Machines shows in place of the selected machine's page. Settings and the sheets open over
+    /// it and leave this as it is, and it's `false` again whenever the app goes to a machine.
     pub all_machines: bool,
     pub section: Section,
     pub layout: Layout,
@@ -255,8 +255,6 @@ pub struct Main {
     watch_waits_for_owner: bool,
     pub restart_ask: bool,
     pub palette: Option<Palette>,
-    /// The palette the window closed over Settings, until its next action (`run_closed_palette`).
-    closed_palette: Option<Palette>,
     pub making: Option<Making>,
     pending_open: Option<String>,
     pub console: Option<OpenConsole>,
@@ -325,7 +323,6 @@ impl Main {
             watch_waits_for_owner: false,
             restart_ask: false,
             palette: None,
-            closed_palette: None,
             updates: Updates::new(installed, guesthouse_control::WINDOWS_VERSION),
             updater: Arc::new(crate::system::Network::new(
                 crate::preferences::folder().filter(|_| live && installed).as_deref(),

@@ -1,10 +1,9 @@
-//! Which page the window shows, as far as the app knows: a machine's, Settings, or a sheet over
-//! either, and the machine bar at the foot of a machine's page.
+//! Which page the window shows: a machine's, All Machines, Settings, or a sheet over any of them, and
+//! the machine bar at the foot of a machine's page.
+
+use guesthouse_ui::model::machine_bar_words;
 
 use super::*;
-
-const BAR_HIDDEN: &str = "Bar hidden. Switch machines from the title bar.";
-const BAR_ON: &str = "The bar is on. It shows on each machine's page.";
 
 impl Main {
     /// Whether a sheet, New Machine or a report, is over the page.
@@ -43,9 +42,10 @@ impl Main {
         if self.selected.is_some() { Page::Machine } else { Page::Welcome }
     }
 
-    /// Shows the selected machine's page: Settings closes, and an open sheet stays, over that page.
-    pub(super) fn leave_for_a_machine(&mut self) {
-        self.all_machines = false;
+    /// Shows the selected machine's page, or with `all` All Machines: Settings closes either way, and
+    /// an open sheet stays, over that page.
+    pub(super) fn leave_for(&mut self, all: bool) {
+        self.all_machines = all;
         let page = self.resting_page();
         if self.sheet_open() {
             self.back_to = page;
@@ -54,30 +54,23 @@ impl Main {
         }
     }
 
-    /// Leaves whatever shows for All Machines, which is a page of the window's own.
-    pub(super) fn show_all_machines(&mut self) {
-        self.page = self.resting_page();
-        self.all_machines = true;
-    }
-
     /// Hides the machine bar, or shows it, and says so where that can't be seen.
     pub(super) fn toggle_machine_bar(&mut self) {
         let on = !self.preferences.machine_bar;
-        let shows = self.page == Page::Machine
-            && !self.all_machines
-            && self.machine().is_some_and(|m| !m.needs_owner);
         // Said before it's kept, so that a choice that couldn't be kept says that instead.
-        match on {
-            false => self.tell(BAR_HIDDEN, false),
-            true if !shows => self.tell(BAR_ON, false),
-            // The bar is there to be seen, and the message that it's hidden isn't true any more.
-            true if self.news.as_ref().is_some_and(|news| news.text == BAR_HIDDEN) => self.news = None,
-            true => {}
+        if let Some(words) = machine_bar_words(on, !self.all_machines) {
+            self.tell(words, false);
+        } else if let Some(news) = &self.news
+            && [true, false].iter().any(|seen| machine_bar_words(false, *seen) == Some(news.text.as_str()))
+        {
+            // The bar is there to be seen, and the message that it's off isn't true any more.
+            self.news = None;
         }
         self.prefer(|preferences| preferences.machine_bar = on);
     }
 
-    /// Goes into a machine's page, on `section`. Nothing for a machine there isn't any more.
+    /// Goes into a machine's page, on `section`, from whatever shows, also when it's the selected one
+    /// already. Nothing for a machine there isn't any more.
     pub(super) fn enter(&mut self, name: String, section: Section) {
         let exists = self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
         if !exists {
