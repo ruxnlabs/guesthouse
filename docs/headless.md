@@ -229,7 +229,7 @@ The disks Guesthouse makes stand alone. A disk you built on another file yoursel
 
 ## Starting from a drive of this PC
 
-A Windows machine on an NVIDIA card can start the Windows that is already on a drive of this PC, the one the PC also starts from by itself. **This has not run with a real drive yet.** Have a copy of what is on the drive before you try it.
+A Windows machine on an NVIDIA card can start the Windows that is already on a drive of this PC, the one the PC also starts from by itself. **This has run with a pretend drive only, which had a copy of a virtual machine's Windows on it. It has not run with a PC's own drive yet.** Have a copy of what is on the drive before you try it.
 
 ```
 guesthouse-vm set NAME system-drive DRIVE

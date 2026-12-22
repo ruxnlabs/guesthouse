@@ -566,7 +566,7 @@ fn driver_text(context: &Context, machine: &Machine) -> String {
         Driver::Installed => "in Windows".to_owned(),
         Driver::Failed if state.reason.is_empty() => "taken out, as it failed".to_owned(),
         Driver::Failed => format!("taken out, as it failed: {}", state.reason),
-        Driver::Absent if machine.starts_from_drive() => "not in the drive's Windows".to_owned(),
+        Driver::Absent if machine.starts_from_drive() => "none seen in the drive's Windows yet".to_owned(),
         Driver::Absent if DriverPackage::find(context).is_some() => "goes in at the next start".to_owned(),
         Driver::Absent => "none in this build".to_owned(),
     }
