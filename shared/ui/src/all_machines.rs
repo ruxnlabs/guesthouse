@@ -39,10 +39,10 @@ fn summary(model: &AppModel) -> String {
         0 => "Nothing running".to_owned(),
         n => format!("{n} running"),
     };
-    // Every machine is told the same total; the first one's own share is free while it is off.
-    let free = model.machines.first().and_then(|m| {
+    // Every machine whose share is known is told the same totals; its own is free while it is off.
+    let free = model.machines.iter().find_map(|m| {
         let memory = m.memory?;
-        let own = if m.status == MachineStatus::Off { 0 } else { memory.machine };
+        let own = if m.status.holds_memory() { memory.machine } else { 0 };
         Some(memory.total.saturating_sub(memory.host + memory.others + own))
     });
     match free {
@@ -243,6 +243,15 @@ mod tests {
             assert!(count as f32 * each + (count - 1) as f32 * gap <= width);
         }
         assert_eq!(columns(200.0, 290.0, 16.0).0, 1);
+    }
+
+    #[test]
+    fn a_machine_without_figures_hides_nobodys_and_one_whose_install_stopped_holds_none() {
+        let memory = Some(MemoryShareVm { total: 48 << 10, host: 8 << 10, others: 0, machine: 16 << 10 });
+        let stopped = MachineStatus::NeedsSetup { label: "Not installed".into() };
+        let known = MachineVm { status: stopped, memory, ..MachineVm::default() };
+        let model = AppModel { machines: vec![MachineVm::default(), known], ..AppModel::default() };
+        assert_eq!(summary(&model), "Nothing running · 40 GB of memory free");
     }
 
     #[test]

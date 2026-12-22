@@ -103,7 +103,7 @@ fn mac_keys() -> ShortcutsVm {
                 ("New Machine", "Cmd+N"),
                 ("Settings", "Cmd+,"),
                 ("Keyboard Shortcuts", "Cmd+?"),
-                ("Switch Machine Tab", "Cmd+1..7"),
+                ("Switch Machine Tab", "Cmd+1 to Cmd+8"),
             ],
         ),
         ("Machine", &[("Start Selected Machine", "Cmd+Return"), ("Open Screen Viewer", "Cmd+Shift+O")]),

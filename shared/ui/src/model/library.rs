@@ -45,6 +45,12 @@ pub enum MachineStatus {
 }
 
 impl MachineStatus {
+    /// Whether the machine has memory of the computer's now: not while it is off, nor after an
+    /// installation that stopped.
+    pub fn holds_memory(&self) -> bool {
+        !matches!(self, Self::Off | Self::NeedsSetup { .. })
+    }
+
     /// Short status word rendered beside the status dot.
     pub fn label(&self) -> String {
         match self {

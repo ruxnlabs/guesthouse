@@ -59,6 +59,9 @@ const GUEST_LOGS_NOTE: &str = "From a running Windows guest: Guesthouse's own gu
 const AFTER_SAVING: &str = "Your browser opens on one filled in with the report's facts, what you wrote and a few \
                             lines of the app's own log, for you to check before you post it. Attach the saved \
                             report to it.";
+/// The Mac app's, whose issue has no log in it.
+const AFTER_SAVING_MAC: &str = "Your browser opens on one filled in with the report's facts and what you wrote, \
+                                for you to check before you post it. Attach the saved report to it.";
 const AFTER_SENDING: &str = "Your browser opens on one filled in with the report's ID, what you wrote and a few \
                              lines of the app's own log, for you to check before you post it.";
 
@@ -111,7 +114,9 @@ fn message(report: &ReportSheetVm, cx: &PageCx) -> Option<AnyElement> {
     }
     if let Some(path) = &report.saved {
         let file = section_block(p).child(row_words("Report File", path, p));
-        return Some(section("Saved", p).child(file).child(ask(AFTER_SAVING)).into_any_element());
+        let mac = cx.model.areas.dialogs.mac_settings.is_some();
+        let words = if mac { AFTER_SAVING_MAC } else { AFTER_SAVING };
+        return Some(section("Saved", p).child(file).child(ask(words)).into_any_element());
     }
     let problem = report.send.as_ref().and_then(|send| send.problem.as_ref());
     let words = problem.or(report.thin.as_ref())?;
