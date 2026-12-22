@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use guesthouse_control::report::ProblemKind;
+use guesthouse_ui::UiAction;
 
 use super::*;
 use crate::bridge::Job;
@@ -39,9 +40,14 @@ impl Main {
                 }
             }
             Message::Created(ended) => {
-                if ended.is_some() {
-                    if let Some(making) = &mut self.making {
-                        making.ended = Some(ended);
+                if let Some(reason) = ended {
+                    // The sheet says why. Closed, it can't, and the service has removed the machine.
+                    let name = self.making.as_mut().map(|making| {
+                        making.ended = Some(Some(reason.clone()));
+                        making.name.clone()
+                    });
+                    if let Some(name) = name.filter(|_| self.page != Page::New) {
+                        self.tell(format!("{name} couldn't be made: {reason}"), true);
                     }
                 } else if let Some(making) = self.making.take() {
                     self.form = Form::default();
@@ -78,7 +84,7 @@ impl Main {
             }
             Message::Layout(layout) => self.layout = layout,
             Message::Focus => {}
-            Message::NewMachine => self.go(Page::New),
+            Message::NewMachine => self.handle_ui_action(UiAction::OpenNewMachine),
             Message::NewMachineAs(choice) => {
                 self.go(Page::New);
                 if !self.busy() {
