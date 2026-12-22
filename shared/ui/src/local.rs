@@ -80,7 +80,7 @@ pub(crate) struct Room {
 }
 
 /// The least height at the foot of the window that says something of what follows the stage.
-const WORTH_SHOWING: f32 = 180.0;
+const WORTH_SHOWING: f32 = 120.0;
 /// The space under the stage where what follows shows.
 const UNDER_STAGE: f32 = 26.0;
 
