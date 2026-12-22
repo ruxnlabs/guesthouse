@@ -236,6 +236,155 @@ static void av1_motion_reads_back(unsigned rounds) {
 	}
 }
 
+/* A value of a motion that a stream can have, now and then at the end of its range. */
+static int32_t motion_value(bool translation, bool high_precision, int k) {
+	const int mx = 1 << (k >= 2 || !translation ? 12 : 9 - !high_precision);
+	const int unit = 1 << (k >= 2 ? 1 : translation ? 13 + !high_precision : 10);
+	const int span = rnd() % 2 ? mx : 9;
+	const int32_t v = rnd() % 8 ? (int32_t)(rnd() % (2u * (unsigned)span + 1u)) - span : rnd() & 1u ? mx : -mx;
+	return v * unit + (k % 3 == 2 ? 1 << 16 : 0);
+}
+
+static void some_motion(VAWarpedMotionParamsAV1 *m, bool high_precision) {
+	const uint32_t type = rnd() % 4;
+	const bool translation = type == VAAV1TransformationTranslation;
+	m->wmtype = (VAAV1TransformationType)type;
+	for (int k = 0; k < 6; k++) {
+		const bool said = type >= VAAV1TransformationRotzoom || (translation && k < 2);
+		m->wmmat[k] = said ? motion_value(translation, high_precision, k) : k % 3 == 2 ? 1 << 16 : 0;
+	}
+	if (type != VAAV1TransformationRotzoom) return;
+	m->wmmat[4] = -m->wmmat[3];
+	m->wmmat[5] = m->wmmat[2];
+}
+
+static void some_grain(VAFilmGrainStructAV1 *g) {
+	uint8_t *any = (uint8_t *)g;
+	for (size_t i = 0; i < sizeof(*g); i++) any[i] = (uint8_t)(rnd() >> 8);
+	g->film_grain_info_fields.bits.apply_grain = rnd() % 4 != 0;
+	g->num_y_points = (uint8_t)(rnd() % 15);
+	g->num_cb_points = (uint8_t)(rnd() % 11);
+	g->num_cr_points = (uint8_t)(rnd() % 11);
+	g->cb_offset &= 511;
+	g->cr_offset &= 511;
+}
+
+/* global_motion_params() (5.9.24); `before` is prevGmParams. */
+static void read_global_motion(const uint8_t *b, size_t *at, const VADecPictureParameterBufferAV1 *p,
+			       int32_t before[AV1_REFS][6]) {
+	const bool high = p->pic_info_fields.bits.allow_high_precision_mv;
+	for (uint32_t i = 0; i < AV1_REFS; i++) {
+		uint32_t type = VAAV1TransformationIdentity;
+		if (take(b, at, 1))
+			type = take(b, at, 1) ? VAAV1TransformationRotzoom
+			       : take(b, at, 1) ? VAAV1TransformationTranslation : VAAV1TransformationAffine;
+		CHECK(type == (uint32_t)p->wm[i].wmtype);
+		const bool translation = type == VAAV1TransformationTranslation;
+		int32_t v[6] = { 0, 0, 1 << 16, 0, 0, 1 << 16 };
+		if (type >= VAAV1TransformationRotzoom) {
+			for (int k = 2; k < (type == VAAV1TransformationAffine ? 6 : 4); k++)
+				v[k] = read_motion(b, at, false, high, k, before[i][k]);
+			if (type == VAAV1TransformationRotzoom) {
+				v[4] = -v[3];
+				v[5] = v[2];
+			}
+		}
+		for (int k = 0; type != VAAV1TransformationIdentity && k < 2; k++)
+			v[k] = read_motion(b, at, translation, high, k, before[i][k]);
+		CHECK(memcmp(v, p->wm[i].wmmat, sizeof(v)) == 0);
+	}
+}
+
+/* film_grain_params() (5.9.30) of a frame with 4:2:0. */
+static void read_film_grain(const uint8_t *b, size_t *at, const VAFilmGrainStructAV1 *g, bool inter) {
+	CHECK(take(b, at, 1) == g->film_grain_info_fields.bits.apply_grain);
+	if (!g->film_grain_info_fields.bits.apply_grain) return;
+	CHECK(take(b, at, 16) == g->grain_seed);
+	if (inter) CHECK(take(b, at, 1) == 1);
+	const uint32_t y = take(b, at, 4);
+	CHECK(y == g->num_y_points);
+	for (uint32_t i = 0; i < y; i++)
+		CHECK(take(b, at, 8) == g->point_y_value[i] && take(b, at, 8) == g->point_y_scaling[i]);
+	const uint32_t from_luma = take(b, at, 1);
+	CHECK(from_luma == g->film_grain_info_fields.bits.chroma_scaling_from_luma);
+	uint32_t cb = 0, cr = 0;
+	if (!from_luma && y) {
+		cb = take(b, at, 4);
+		CHECK(cb == g->num_cb_points);
+		for (uint32_t i = 0; i < cb; i++)
+			CHECK(take(b, at, 8) == g->point_cb_value[i] && take(b, at, 8) == g->point_cb_scaling[i]);
+		cr = take(b, at, 4);
+		CHECK(cr == g->num_cr_points);
+		for (uint32_t i = 0; i < cr; i++)
+			CHECK(take(b, at, 8) == g->point_cr_value[i] && take(b, at, 8) == g->point_cr_scaling[i]);
+	}
+	CHECK(take(b, at, 2) == g->film_grain_info_fields.bits.grain_scaling_minus_8);
+	const uint32_t lag = take(b, at, 2), luma = 2 * lag * (lag + 1), chroma = y ? luma + 1 : luma;
+	CHECK(lag == g->film_grain_info_fields.bits.ar_coeff_lag);
+	for (uint32_t i = 0; y && i < luma; i++) CHECK((int)take(b, at, 8) - 128 == g->ar_coeffs_y[i]);
+	for (uint32_t i = 0; (from_luma || cb) && i < chroma; i++)
+		CHECK((int)take(b, at, 8) - 128 == g->ar_coeffs_cb[i]);
+	for (uint32_t i = 0; (from_luma || cr) && i < chroma; i++)
+		CHECK((int)take(b, at, 8) - 128 == g->ar_coeffs_cr[i]);
+	CHECK(take(b, at, 2) == g->film_grain_info_fields.bits.ar_coeff_shift_minus_6);
+	CHECK(take(b, at, 2) == g->film_grain_info_fields.bits.grain_scale_shift);
+	if (cb) CHECK(take(b, at, 8) == g->cb_mult && take(b, at, 8) == g->cb_luma_mult && take(b, at, 9) == g->cb_offset);
+	if (cr) CHECK(take(b, at, 8) == g->cr_mult && take(b, at, 8) == g->cr_luma_mult && take(b, at, 9) == g->cr_offset);
+	CHECK(take(b, at, 1) == g->film_grain_info_fields.bits.overlap_flag);
+	CHECK(take(b, at, 1) == g->film_grain_info_fields.bits.clip_to_restricted_range);
+}
+
+/* Motion and grain are the end of a frame's header. What is before them is as
+ * long as in the same frame without either, and a motion is told by the one of
+ * the frame's primary reference, which came with that one's header. */
+static void av1_motion_and_grain_read_back(unsigned frames) {
+	struct kosm_av1 a = { .max_w = 128, .max_h = 96 };
+	unsigned moved = 0, grained = 0;
+	for (uint32_t i = 0; i < AV1_SLOTS; i++) av1_no_motion(a.slots[i].gm);
+	for (unsigned n = 0; n < frames; n++) {
+		VADecPictureParameterBufferAV1 p;
+		const uint32_t type = rnd() % 8 ? AV1_INTER : rnd() & 1u ? AV1_KEY : AV1_INTRA_ONLY;
+		const bool inter = type == AV1_INTER, show = rnd() & 1u;
+		av1_plain(&p, type, show);
+		p.current_frame = 9;
+		p.seq_info_fields.fields.film_grain_params_present = rnd() & 1u;
+		p.pic_info_fields.bits.showable_frame = !show && (rnd() & 1u);
+		p.pic_info_fields.bits.allow_high_precision_mv = inter && (rnd() & 1u);
+		if (inter && rnd() % 4) p.primary_ref_frame = (uint8_t)(rnd() % AV1_REFS);
+		uint32_t ref[AV1_REFS];
+		for (uint32_t i = 0; i < AV1_REFS; i++) ref[i] = rnd() % AV1_SLOTS;
+		const bool grain = p.seq_info_fields.fields.film_grain_params_present &&
+				   (show || p.pic_info_fields.bits.showable_frame);
+
+		struct bs_writer w;
+		struct kosm_av1_picture next;
+		size_t slots_at;
+		bs_init(&w);
+		CHECK(av1_frame_header(&w, &a, &p, ref, &next, &slots_at));
+		size_t at = w.len * 8u + (size_t)w.bit_pos - (inter ? AV1_REFS : 0u) - grain;
+		bs_free(&w);
+
+		for (uint32_t i = 0; inter && i < AV1_REFS; i++)
+			some_motion(&p.wm[i], p.pic_info_fields.bits.allow_high_precision_mv);
+		if (grain) some_grain(&p.film_grain_info);
+		int32_t before[AV1_REFS][6];
+		av1_no_motion(before);
+		if (p.primary_ref_frame != AV1_NO_PRIMARY) memcpy(before, a.slots[ref[p.primary_ref_frame]].gm, sizeof(before));
+		bs_init(&w);
+		CHECK(av1_frame_header(&w, &a, &p, ref, &next, &slots_at));
+		const size_t end = w.len * 8u + (size_t)w.bit_pos;
+		bs_put_rbsp_trailing(&w);
+		if (inter) read_global_motion(w.buf, &at, &p, before);
+		if (grain) read_film_grain(w.buf, &at, &p.film_grain_info, inter);
+		CHECK(at == end);
+		bs_free(&w);
+		moved += inter && p.wm[0].wmtype != VAAV1TransformationIdentity;
+		grained += grain && p.film_grain_info.film_grain_info_fields.bits.apply_grain;
+		a.slots[rnd() % AV1_SLOTS] = next;
+	}
+	CHECK(moved > frames / 4 && grained > frames / 8);
+}
+
 /* Any parameters, with buffers exactly as large as they say. */
 static void broken_av1_stays_in_its_buffers(unsigned rounds) {
 	struct kosm_av1 a = { 0 };
@@ -243,11 +392,15 @@ static void broken_av1_stays_in_its_buffers(unsigned rounds) {
 	for (unsigned i = 0; i < rounds; i++) {
 		VADecPictureParameterBufferAV1 p;
 		av1_plain(&p, i % 8 ? rnd() % 4 : (uint32_t)AV1_KEY, rnd() & 1u);
-		for (unsigned k = rnd() % 12; k--;) {
-			/* Not past the global motion, and no enum with a value it has not. */
-			const size_t at = rnd() % offsetof(VADecPictureParameterBufferAV1, wm);
-			((uint8_t *)&p)[at] = (uint8_t)(rnd() >> 8);
+		/* Half of them with motion and grain that are right, or were before this: */
+		const bool rich = rnd() & 1u;
+		for (uint32_t k = 0; rich && k < AV1_REFS; k++)
+			some_motion(&p.wm[k], p.pic_info_fields.bits.allow_high_precision_mv);
+		if (rich) {
+			p.seq_info_fields.fields.film_grain_params_present = 1;
+			some_grain(&p.film_grain_info);
 		}
+		for (unsigned k = rnd() % 12; k--;) ((uint8_t *)&p)[rnd() % sizeof(p)] = (uint8_t)(rnd() >> 8);
 		p.anchor_frames_list = NULL;
 		for (uint32_t k = 0; k < AV1_SLOTS; k++) p.ref_frame_map[k] = 1 + rnd() % 12;
 		p.current_frame = 1 + rnd() % 12;

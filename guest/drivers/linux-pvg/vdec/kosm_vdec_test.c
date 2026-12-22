@@ -261,6 +261,7 @@ int main(int argc, char **argv) {
 	av1_references_are_the_ones_meant(20000);
 	av1_refuses_what_it_cannot_say();
 	av1_motion_reads_back(rounds / 4);
+	av1_motion_and_grain_read_back(rounds / 4);
 	broken_av1_stays_in_its_buffers(rounds / 4);
 	broken_slices_stay_in_their_buffers(rounds);
 	if (failures) fprintf(stderr, "%d checks failed\n", failures);
