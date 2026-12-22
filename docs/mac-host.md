@@ -28,7 +28,7 @@ These programs run for one machine. The app, the viewer and the agent are the pe
 With the person's whole account, as any program of theirs:
 
 - `guesthouse-pvg-host`, the graphics process in `mac/pvg-host`, one per machine. It serves the machine's graphics device, Kosmodrom's, with `libkosm_host.dylib`: the guest's work runs on Metal 4 in this process, so if it fails, it's this process that goes, not `guesthouse-vmm` or the agent. It hands the guest's picture to the viewer as IOSurfaces, through `rmframes`, with no copy on the way. It maps all of the guest's memory and uses the Mac's GPU.
-- `guesthouse-share`, the WebDAV server for a Windows machine's shared folder (`shared/share`). `guesthouse-vmm` forwards connections from the guest to `10.0.2.4` on port 80 over `share.sock`. The server applies the folder's read-only or read-write setting.
+- `guesthouse-share`, the WebDAV server for a Windows machine's shared folder (`shared/share`). `guesthouse-vmm` forwards connections from the guest to `10.0.2.4` on port 80 over `share.sock`. The server applies the folder's read-only or read-write setting. The agent ends it with the machine, and where no agent is left it ends by itself once `guesthouse-vmm` has gone.
 - `rmhost`, while a machine may be seen from another device. It listens on the network, on the machine's port, and talks to `guesthouse-vmm` over its control socket (`vmm.sock`).
 
 In a sandbox each enters by itself, once it has opened what it needs:
