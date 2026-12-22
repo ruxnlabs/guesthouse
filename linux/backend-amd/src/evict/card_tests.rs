@@ -116,6 +116,7 @@ fn a_pause_moves_every_kind_of_buffer_off_the_card_and_back_with_its_content() {
     for round in 0..3 {
         let started = Instant::now();
         assert_eq!(rig.backend.release_video_memory(ALL_OF_IT), total);
+        assert_eq!(rig.backend.release_video_memory(ALL_OF_IT), 0, "no buffer is taken up twice");
         let took = started.elapsed();
         let away = rig.on_card();
         eprintln!("round {round}: {} MiB off the card in {took:?}: {held:?} to {away:?} MiB", total / MIB);
@@ -133,4 +134,25 @@ fn a_pause_moves_every_kind_of_buffer_off_the_card_and_back_with_its_content() {
         eprintln!("round {round}: let back, {:?} MiB after one copy of each", rig.on_card());
     }
     rig.close(&buffers);
+}
+
+#[test]
+fn a_step_takes_no_more_than_host_ram_has_room_for_and_the_next_takes_the_rest() {
+    let Some(mut rig) = Rig::open() else { return };
+    let take = |rig: &mut Rig| rig.backend.allocate_video_memory(BUFFER, MemoryKind::PLAIN).unwrap().0;
+    let buffers = [take(&mut rig), take(&mut rig), take(&mut rig)];
+    for (seed, &memory) in buffers.iter().enumerate() {
+        rig.write(memory, seed as u32 + 1);
+    }
+    assert_eq!(rig.backend.release_video_memory(BUFFER - 1), 0, "not one of them fits");
+    assert_eq!(rig.backend.release_video_memory(2 * BUFFER), 2 * BUFFER);
+    // Gone meanwhile, as by a message the guest sent just before it was held.
+    rig.backend.release_memory(buffers[0]);
+    let left = rig.backend.release_video_memory(ALL_OF_IT);
+    assert!(left <= BUFFER, "{left:#x}");
+    rig.backend.restore_video_memory();
+    for (seed, &memory) in buffers.iter().enumerate().skip(1) {
+        rig.check(memory, seed as u32 + 1, "after it was let back");
+    }
+    rig.close(&buffers[1..]);
 }
