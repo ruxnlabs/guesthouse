@@ -287,6 +287,23 @@ pub fn work_area() -> Option<Rect> {
     (unsafe { wm::SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) } != 0).then_some(rect)
 }
 
+/// Whether Windows shows a window opening, minimizing and maximizing as a movement, or None when it does not say.
+pub fn windows_move() -> Option<bool> {
+    let mut info = wm::ANIMATIONINFO { cbSize: size_of::<wm::ANIMATIONINFO>() as u32, iMinAnimate: 0 };
+    // SAFETY: the structure is a local of the size it says, as the action writes.
+    let read =
+        unsafe { wm::SystemParametersInfoW(wm::SPI_GETANIMATION, info.cbSize, (&raw mut info).cast(), 0) };
+    (read != 0).then_some(info.iMinAnimate != 0)
+}
+
+/// Sets that until the user signs out. It is not written to the user's settings.
+pub fn set_windows_move(on: bool) {
+    let mut info =
+        wm::ANIMATIONINFO { cbSize: size_of::<wm::ANIMATIONINFO>() as u32, iMinAnimate: i32::from(on) };
+    // SAFETY: the structure is a local of the size it says, which the action only reads.
+    unsafe { wm::SystemParametersInfoW(wm::SPI_SETANIMATION, info.cbSize, (&raw mut info).cast(), 0) };
+}
+
 /// The full path of a process's program, "" when it cannot be read.
 pub fn full_path_of(pid: u32) -> String {
     // SAFETY: the handle is closed below; the buffer holds as many units as said.

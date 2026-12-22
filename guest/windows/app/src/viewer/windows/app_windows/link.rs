@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
 
 // A window is told of once its size has stood for a moment and its cell holds all of it. The dialog that opens a file
@@ -602,7 +603,8 @@ fn focus_target(h: Hwnd) -> Hwnd {
     if enabled != 0 && is_window_visible(enabled) { enabled } else { h }
 }
 
-// SetForegroundWindow is refused to a program that did not get the last input, so this thread joins the input of the one that did.
+// SetForegroundWindow is refused to a program that did not get the last input. So this one sends an input that does nothing, and joins
+// the input of the thread that has the focus: with a packaged program in front, joining alone was refused (seen with Calculator).
 fn give_focus(h: Hwnd) -> bool {
     // BringWindowToTop would wait for a stuck window, on the helper's only UI thread
     if is_hung(h) {
@@ -619,6 +621,9 @@ fn give_focus(h: Hwnd) -> bool {
         let joined = foreground_thread != 0
             && foreground_thread != mine
             && AttachThreadInput(mine, foreground_thread, 1) != 0;
+        // Neither a movement nor a button.
+        let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+        SendInput(1, &nothing, size_of::<INPUT>() as i32);
         BringWindowToTop(hwnd(h));
         SetForegroundWindow(hwnd(h));
         if joined {

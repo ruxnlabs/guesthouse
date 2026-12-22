@@ -381,6 +381,9 @@ impl Helper {
             let _ = self.set_scale(self.original_percent);
         }
         self.put_steps_back();
+        if std::mem::take(&mut self.stilled) {
+            set_windows_move(true);
+        }
     }
 
     pub fn shutdown(&mut self) {

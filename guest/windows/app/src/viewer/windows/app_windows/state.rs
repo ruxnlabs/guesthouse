@@ -544,6 +544,8 @@ pub struct Helper {
     pub seen_h: i32,
     pub seen_work: Rect,
     pub original_percent: i32,
+    /// Windows moved its windows as they open before this helper stopped that, so it does again at the end.
+    pub stilled: bool,
     pub original_steps: HashMap<String, i32>,
     pub scale_taken: bool,
     pub wanted_percent: i32,
@@ -610,6 +612,7 @@ impl Helper {
             seen_h: 0,
             seen_work: Rect::default(),
             original_percent: 0,
+            stilled: false,
             original_steps: HashMap::new(),
             scale_taken: false,
             wanted_percent: 0,
