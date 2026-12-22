@@ -280,7 +280,15 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         // desktop. It's the user's own system, so its screen is offered.
         let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
         let own = Machine { desktop: None, drive: Some(drive), ..machine("a", System::Linux, state) };
-        assert_eq!(can_open_screen(&own, false), state == State::Running, "{state:?}");
+        // Nothing but the person can shut it down, so its screen is there while it stops too.
+        assert_eq!(can_open_screen(&own, false), state == State::Running || stopping, "{state:?}");
+        // The palette says how it's shut down, and leaves asking its guest to the ones that can be.
+        for (machine, how) in [(own, "from inside it"), (linux, "asks its guest")] {
+            let list = offered(Here::Elsewhere, Some(&[machine]), false);
+            let stop = list.iter().find(|entry| entry.key.starts_with("stop:"));
+            let said = matches!(state, State::Starting | State::Running).then_some(how);
+            assert_eq!(stop.map(|entry| entry.hint.as_str()), said, "{state:?}");
+        }
     }
 }
 

@@ -165,6 +165,22 @@ fn a_machine_can_be_shut_down_again_once_it_was_not_or_runs_anew() {
 }
 
 #[test]
+fn a_system_that_cannot_be_asked_is_shut_down_from_inside() {
+    let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+    let shown = |state, drive| {
+        let mut main = test_main(vec![Machine { drive, ..on(state, "a") }]);
+        let model = after(&mut main, [press("win")]);
+        let shown = &model.machines[0];
+        let note = shown.overview_banners.first().map(|note| note.title.clone());
+        (note, shown.can_screen, model.dialog.map(|dialog| dialog.body.contains("poweroff")))
+    };
+    let note = Some("Shut this system down from inside it".to_owned());
+    assert_eq!(shown(State::Stopping, Some(drive.clone())), (note, true, Some(true)));
+    assert_eq!(shown(State::Running, Some(drive)), (None, true, None));
+    assert_eq!(shown(State::Stopping, None), (None, false, Some(false)), "its guest was asked");
+}
+
+#[test]
 fn a_machine_that_is_off_is_sent_no_stop() {
     for state in [State::Off, State::Failed, State::Installing] {
         let (mut main, sent) = live(&["one"]);

@@ -3,8 +3,8 @@
 use guesthouse_control::{Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System};
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
-    NetworkDraftVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm,
-    StorageVm, ToastVm,
+    NetworkDraftVm, OverviewBannerVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm,
+    SnapshotVm, StorageVm, ToastVm,
 };
 
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm, update_news};
@@ -232,6 +232,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         preview_image,
         preview_age,
         network_detail: format!("{} · {forwards}", m.address.as_deref().unwrap_or("No IP yet")),
+        overview_banners: shut_down_note(m).into_iter().collect(),
         needs_restart_banner: m.problem.clone().or_else(|| {
             matches!(main.hyper_v(), HyperV::RestartPending).then(|| crate::hyper_v::RESTART_LINE.to_owned())
         }),
@@ -251,6 +252,16 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         // What other hosts add (the areas): this app shows none of it.
         ..MachineVm::default()
     }
+}
+
+/// What Shut Down left to the person, over the Overview of a machine the service can't ask.
+fn shut_down_note(m: &Machine) -> Option<OverviewBannerVm> {
+    (palette::can_force_stop(m) && palette::shuts_down_from_inside(m)).then(|| OverviewBannerVm {
+        id: "shut-down".into(),
+        title: "Shut this system down from inside it".into(),
+        detail: "Guesthouse can't ask it to. Use its own menu, or poweroff.".into(),
+        ..OverviewBannerVm::default()
+    })
 }
 
 fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {

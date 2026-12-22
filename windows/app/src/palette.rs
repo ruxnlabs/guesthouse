@@ -41,12 +41,19 @@ pub fn linux_has_screen(machine: &Machine) -> bool {
     machine.desktop.is_some() || machine.drive.is_some()
 }
 
+/// Whether only the person can shut a machine's guest down, from inside it: one started from this PC's
+/// own partitions has nothing of Guesthouse's to ask. Its Shut Down stops nothing by itself.
+pub fn shuts_down_from_inside(machine: &Machine) -> bool {
+    machine.drive.is_some()
+}
+
 /// Whether a machine's screen can be opened now: running and set up, and a Linux guest with a screen
 /// (`linux_has_screen`). Guesthouse's viewer reaches the guest without the network; a Windows guest
-/// still waits for an address, the sign that it's up.
+/// still waits for an address, the sign that it's up. One that has to be shut down from inside keeps
+/// its screen while it is.
 pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
     (if machine.system == System::Linux { linux_has_screen(machine) } else { has_address })
-        && machine.state == State::Running
+        && (machine.state == State::Running || (can_force_stop(machine) && shuts_down_from_inside(machine)))
         && machine.set_up
         && !machine.needs_owner
 }
@@ -154,6 +161,11 @@ pub struct Now<'a> {
     pub machine_bar: bool,
 }
 
+/// What Shut Down does to a machine, beside it.
+fn stop_hint(machine: &Machine) -> &'static str {
+    if shuts_down_from_inside(machine) { "from inside it" } else { "asks its guest" }
+}
+
 /// What the palette offers now, in its own order: the shown machine's actions and its other
 /// sections, then each other machine's, then the app's own.
 pub fn entries(now: &Now) -> Vec<Entry> {
@@ -182,7 +194,7 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             add("start", "Start", "boots it", vec![Step::Start]);
         }
         if can_ask_to_stop(machine) {
-            add("stop", "Shut Down", "asks its guest", vec![Step::Stop]);
+            add("stop", "Shut Down", stop_hint(machine), vec![Step::Stop]);
         }
         // One that needs an owner has no sections until it has one.
         for other in Section::ALL.into_iter().filter(|other| *other != section && !machine.needs_owner) {
@@ -212,7 +224,7 @@ pub fn entries(now: &Now) -> Vec<Entry> {
             add("start", format!("Start {name}"), "boots it", vec![open.clone(), Step::Start]);
         }
         if can_ask_to_stop(machine) {
-            add("stop", format!("Shut Down {name}"), "asks its guest", vec![open, Step::Stop]);
+            add("stop", format!("Shut Down {name}"), stop_hint(machine), vec![open, Step::Stop]);
         }
     }
     let mut app = |key: &str, name: &str, hint: &str, steps: Vec<Step>| {
