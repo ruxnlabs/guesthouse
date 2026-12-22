@@ -4,7 +4,7 @@
 
 use super::partitions::guid_bytes;
 use super::system_drive::{Sectors, StartDrive, kernel_name, sector_problem, system_drive_problems};
-use super::{SECTOR_BYTES, open_drive_to};
+use super::{SECTOR_BYTES, open_drive_to, saved_session};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Machine, SystemDrive};
@@ -54,6 +54,14 @@ fn is_the_one(file: &mut File, system: &SystemDrive, bytes: u64, sectors: Sector
         && table_guid(file, sectors.logical) == chosen
 }
 
+fn session_saved(id: &str) -> Failure {
+    Failure(format!(
+        "The Windows on the drive {id} saved its session there when it was last turned off, as hibernation \
+         and Fast Startup do. Taken up on other hardware, it could damage what is on the drive. Start this PC \
+         from the drive, run powercfg /hibernate off there as administrator, and shut it down."
+    ))
+}
+
 /// Opens the drive for this start and nobody else, or says why it can't be. `planned` is what the line
 /// QEMU gets was made from, which must still hold.
 pub(super) fn open(context: &Context, machine: &Machine, planned: &StartDrive) -> Result<OwnedFd> {
@@ -74,12 +82,17 @@ pub(super) fn open(context: &Context, machine: &Machine, planned: &StartDrive) -
         return Err(changed(&system.id));
     }
     let opened = open_drive_to(context, &planned.drive, true)?;
-    checked(context, system, &name, sectors, opened)
+    let file = File::from(checked(context, system, &name, sectors, opened)?);
+    if saved_session::is_on(context, &name, &file) {
+        return Err(session_saved(&system.id));
+    }
+    Ok(file.into())
 }
 
 /// Looks at the drive as a start would, without being able to write to it, and lets go of it again. The
 /// kernel then has its say too: what sysfs doesn't show, as a pool the drive is part of, holds it from
-/// being taken.
+/// being taken. A session saved on it is left to the start, as the user turns that off on the same visit
+/// to that Windows as the token goes in.
 pub fn look(context: &Context, system: &SystemDrive) -> Result<()> {
     let node = context.drive_ids.join(&system.id);
     // A start refuses anything else, and it has the last word.

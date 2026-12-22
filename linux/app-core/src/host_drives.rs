@@ -19,6 +19,7 @@ use std::process::Command;
 mod busy;
 mod claims;
 pub mod partitions;
+mod saved_session;
 pub mod system_drive;
 mod system_open;
 
