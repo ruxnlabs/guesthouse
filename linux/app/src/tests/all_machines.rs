@@ -3,10 +3,11 @@
 
 use super::{act, app_with, machines};
 use crate::actions::new_machine::NewMachineMsg;
-use crate::app::{App, Message};
+use crate::app::{App, Message, Question};
 use crate::instance::Asked;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::screen::app_request::AppRequest;
+use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_ui::areas::dialogs::{DialogsAction, Key};
 use guesthouse_ui::{AppModel, TabId, UiAction};
@@ -106,4 +107,28 @@ fn it_stays_when_the_chosen_machine_goes_and_shows_nothing_with_none_left() {
     app.removed("ubuntu");
     let model = crate::view_model::build(&app);
     assert_eq!(shows(&model), (false, false), "the welcome page, as with no machine there is no list");
+}
+
+/// Each card has its own machine's button, whichever is the chosen one.
+#[test]
+fn a_card_s_button_acts_on_its_own_machine() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::ShowAllMachines(true));
+    app.entry_mut("ubuntu").unwrap().status = Status { state: State::Running, ..Status::default() };
+    act(&mut app, UiAction::OpenScreen("ubuntu".into()));
+    act(&mut app, UiAction::StopMachine("ubuntu".into()));
+    app.entry_mut("ubuntu").unwrap().status = Status::default();
+    let model = act(&mut app, UiAction::StartMachine("ubuntu".into()));
+    // Whether a start asks first depends on this PC's card and driver.
+    if let Some(Question::StartAnyway { id, .. }) = &app.question {
+        assert_eq!(id, "ubuntu");
+        act(&mut app, UiAction::ConfirmDialog);
+    }
+    let asked = app.jobs.whats();
+    for what in ["screen ubuntu", "stop ubuntu", "start ubuntu"] {
+        assert!(asked.contains(&what.to_owned()), "{what} in {asked:?}");
+    }
+    assert!(!asked.iter().any(|what| what.ends_with("w11")), "{asked:?}");
+    assert_eq!((shows(&model), model.selected_machine.as_deref()), ((true, false), Some("w11")));
 }

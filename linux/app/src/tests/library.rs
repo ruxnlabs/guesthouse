@@ -34,7 +34,7 @@ fn choosing_a_machine_shows_it() {
 fn start_launches_the_start_task_on_a_job() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    let model = act(&mut app, UiAction::StartMachine("Windows 11".into()));
+    let model = act(&mut app, UiAction::StartMachine("w11".into()));
     // On a PC whose card or driver isn't the one the guest was tried with, it asks first, as the GTK
     // app does. Which this PC is depends on its driver, so both are taken.
     if let Some(Question::StartAnyway { title, .. }) = &app.question {
@@ -52,12 +52,12 @@ fn stop_shuts_a_running_machine_down_and_asks_before_cutting_the_power() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
-    let model = act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    let model = act(&mut app, UiAction::StopMachine("w11".into()));
     assert_eq!(model.machines[0].stop_label, "Shut Down");
     assert!(app.jobs.whats().contains(&"stop w11".to_owned()));
 
     app.entry_mut("w11").unwrap().status = Status { state: State::Starting, busy: true, ..Status::default() };
-    let model = act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    let model = act(&mut app, UiAction::StopMachine("w11".into()));
     assert_eq!(app.question, Some(Question::ForceOff("w11".into())));
     let dialog = model.dialog.expect("a question");
     assert_eq!(dialog.confirm_label, "Force Off");
@@ -379,7 +379,7 @@ fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_conti
     act(&mut app, power(PowerAsk::Continue));
     assert!(app.jobs.whats().contains(&"continue w11".to_owned()));
     // Shut Down of a paused machine is the stop task, which continues it first.
-    act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    act(&mut app, UiAction::StopMachine("w11".into()));
     assert!(app.jobs.whats().contains(&"stop w11".to_owned()));
 }
 

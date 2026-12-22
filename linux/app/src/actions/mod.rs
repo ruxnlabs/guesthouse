@@ -97,9 +97,10 @@ pub fn act(app: &mut App, action: UiAction) {
             app.more_menu_open = false;
             app.show_all_machines(on);
         }
-        UiAction::StartMachine(_) => with_current(app, App::start_machine),
-        UiAction::StopMachine(_) => with_current(app, App::stop_machine),
-        UiAction::OpenScreen(_) => with_current(app, App::open_screen),
+        // All Machines has these for every machine, not only the one chosen.
+        UiAction::StartMachine(id) => app.start_machine(&id),
+        UiAction::StopMachine(id) => app.stop_machine(&id),
+        UiAction::OpenScreen(id) => app.open_screen(&id),
         UiAction::ActivationToken(token) => app.activation_token = Some(token),
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
@@ -186,12 +187,6 @@ fn close_modal(app: &mut App) {
     app.palette = None;
     app.question = None;
     dialogs::close(app);
-}
-
-fn with_current(app: &mut App, then: fn(&mut App, &str)) {
-    if let Some(id) = app.current().map(|entry| entry.machine.id.clone()) {
-        then(app, &id);
-    }
 }
 
 fn open(app: &mut App, what: &str) {
