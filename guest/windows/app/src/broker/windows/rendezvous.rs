@@ -11,8 +11,8 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE,
-    REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 
 const PARENT: &str = r"SOFTWARE\Guesthouse";
@@ -150,7 +150,6 @@ pub fn withdraw() {
 pub fn run_value() -> Option<String> {
     let key = wide(RUN_KEY);
     let value = wide(RUN_VALUE);
-    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
     let mut buffer: Vec<u16> = vec![0; 260];
     for _ in 0..4 {
         let mut size = (buffer.len() * 2) as u32;
@@ -160,7 +159,9 @@ pub fn run_value() -> Option<String> {
                 HKEY_LOCAL_MACHINE,
                 key.as_ptr(),
                 value.as_ptr(),
-                flags,
+                // Takes text with variables in it too, and fills them in. Asking for that type by name
+                // as well is refused, but for a caller that wants them left alone.
+                RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
                 buffer.as_mut_ptr().cast(),
                 &mut size,
