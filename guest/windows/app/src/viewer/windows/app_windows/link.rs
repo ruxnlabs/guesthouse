@@ -337,7 +337,7 @@ impl Helper {
         let kind = text(r, "t");
         // A side connection looks and starts programs. What changes a window belongs to the driving connection.
         if link.side
-            && ["focus", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
+            && ["focus", "blur", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
                 .contains(&kind.as_str())
         {
             answer(link, n, false, &format!("a side connection cannot {kind} a window"));
@@ -354,6 +354,10 @@ impl Helper {
                 answer(link, n, true, "");
             }
             "focus" => self.wait(link, n, "focus", r),
+            "blur" => {
+                self.blur();
+                answer(link, n, true, "");
+            }
             "minimize" => self.wait(link, n, "minimize", r),
             "restore" => self.wait(link, n, "restore", r),
             "resize" => self.wait(link, n, "resize", r),
@@ -368,6 +372,16 @@ impl Helper {
                 answer(link, n, true, "");
             }
             _ => answer(link, n, false, &format!("this helper does not know the request {}", text(r, "t"))),
+        }
+    }
+
+    // The host's focus went to something that is not a window of this guest. Windows' own desktop takes it here, as after
+    // a click on it: an open menu closes, and the window that had the focus is drawn as one that has not.
+    fn blur(&mut self) {
+        self.pending.retain(|p| p.kind != "focus");
+        let desktop = shell_window();
+        if desktop != 0 && self.cells.contains(foreground_window()) {
+            give_focus(desktop);
         }
     }
 
@@ -542,7 +556,8 @@ impl Helper {
     fn launch(&mut self, link: &Arc<Link>, n: i64, r: &Value) {
         let (mut path, args, app) = (text(r, "path"), text(r, "args"), text(r, "app"));
         if path.is_empty() && !app.is_empty() {
-            match super::apps::shortcut_of(&app) {
+            let packaged = super::apps::packaged_path(&app);
+            match packaged.map_or_else(|| super::apps::shortcut_of(&app), |path| Ok(Some(path))) {
                 Ok(Some(found)) => path = found,
                 Ok(None) => {
                     answer(link, n, false, "no program in the Start menu has that id");

@@ -174,6 +174,12 @@ pub fn desktop_window() -> Hwnd {
     unsafe { wm::GetDesktopWindow() as Hwnd }
 }
 
+/// The desktop with its icons, 0 while Explorer is not up.
+pub fn shell_window() -> Hwnd {
+    // SAFETY: no arguments.
+    unsafe { wm::GetShellWindow() as Hwnd }
+}
+
 pub fn foreground_window() -> Hwnd {
     // SAFETY: no arguments.
     unsafe { wm::GetForegroundWindow() as Hwnd }
