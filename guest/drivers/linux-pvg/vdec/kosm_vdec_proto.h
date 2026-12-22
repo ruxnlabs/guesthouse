@@ -8,9 +8,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -69,15 +72,13 @@ enum vdec_cmd {
 #define VDEC_MAX_HEADER         (3u * VDEC_PS_COUNT * (4u + VDEC_PS_BYTES))
 #define VDEC_MAX_AU             (16u << 20)
 
-/* Vendor DRM format modifier tagging a zero-copy Kosmodrom host vdec IOSurface
- * handle in VADRMPRIMESurfaceDescriptor.objects[0].drm_format_modifier:
- *   bits 56..63: 0x4b ('K' = Kosmodrom vendor tag)
- *   bits 32..55: 0x000001 (vdec IOSurface kind)
- *   bits  0..31: host surface_handle (KOSM_SURFACE_OWN | slot) */
-#define DRM_FORMAT_MOD_KOSM_VDEC_TAG   0x4b00000100000000ull
-#define DRM_FORMAT_MOD_KOSM_VDEC(h)    (DRM_FORMAT_MOD_KOSM_VDEC_TAG | (uint64_t)(uint32_t)(h))
-#define DRM_FORMAT_MOD_IS_KOSM_VDEC(m) (((m) & 0xffffffff00000000ull) == DRM_FORMAT_MOD_KOSM_VDEC_TAG)
-#define DRM_FORMAT_MOD_KOSM_HANDLE(m)  ((uint32_t)((m) & 0xffffffffull))
+/* The largest picture there is, P010 of 8192x8192. */
+#define VDEC_MAX_FRAME          (VDEC_MAX_SIDE * VDEC_MAX_SIDE * 3u)
+
+/* How long an answer may take. The host decodes a picture in milliseconds; a
+ * decoder that went away never answers, and a browser's GPU process must not
+ * wait for it. */
+#define KOSM_VDEC_TIMEOUT_MS    3000
 
 struct vdec_msg_hdr {
 	uint32_t magic;
@@ -113,6 +114,15 @@ _Static_assert(sizeof(struct vdec_msg_hdr) == 36, "vdec_msg_hdr must be 36 bytes
 _Static_assert(sizeof(struct vdec_surface_meta) == 64, "vdec_surface_meta must be 64 bytes");
 #endif
 
+/* KOSM_VDEC_DEBUG=1 says on stderr why something did not work. */
+#define KOSM_VDEC_SAY(...) do { \
+	const char *say = getenv("KOSM_VDEC_DEBUG"); \
+	if (say && say[0] == '1') { \
+		fprintf(stderr, "kosm_vdec: " __VA_ARGS__); \
+		fputc('\n', stderr); \
+	} \
+} while (0)
+
 static inline bool kosm_vdec_write_all(int fd, const void *buf, size_t len) {
 	const uint8_t *p = (const uint8_t *)buf;
 	while (len > 0) {
@@ -128,9 +138,19 @@ static inline bool kosm_vdec_write_all(int fd, const void *buf, size_t len) {
 	return true;
 }
 
+static inline bool kosm_vdec_wait_readable(int fd) {
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	int n;
+	do {
+		n = poll(&p, 1, KOSM_VDEC_TIMEOUT_MS);
+	} while (n < 0 && errno == EINTR);
+	return n > 0 && (p.revents & POLLIN);
+}
+
 static inline bool kosm_vdec_read_all(int fd, void *buf, size_t len) {
 	uint8_t *p = (uint8_t *)buf;
 	while (len > 0) {
+		if (!kosm_vdec_wait_readable(fd)) return false;
 		ssize_t n = read(fd, p, len);
 		if (n == 0) return false;
 		if (n < 0) {

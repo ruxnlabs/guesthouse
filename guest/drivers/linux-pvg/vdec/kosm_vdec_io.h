@@ -8,10 +8,10 @@
 
 #define KOSM_VA_MAX_CONFIGS   16
 #define KOSM_VA_MAX_CONTEXTS  16
-#define KOSM_VA_MAX_SURFACES  64
-#define KOSM_VA_MAX_BUFFERS   256
+#define KOSM_VA_MAX_SURFACES  256	/* a browser holds about 30 a video */
+#define KOSM_VA_MAX_BUFFERS   2048
 #define KOSM_VA_MAX_IMAGES    32
-#define KOSM_VA_MAX_SLICES    64
+#define KOSM_VA_MAX_SLICES    600	/* the most an HEVC picture has */
 
 #define KOSM_VA_CONFIG_BASE   0x01000000u
 #define KOSM_VA_CONTEXT_BASE  0x02000000u
@@ -36,19 +36,17 @@ struct kosm_va_surface {
 	uint32_t height;
 	uint32_t rt_format;
 	uint32_t fourcc;
-	/* Zero-copy host IOSurface metadata (from 64-byte VDEC_RSP_SURFACE). */
-	bool has_host_frame;
+	/* Its memory, for as long as the surface lives: what an export hands
+	 * out and every picture is copied to (kosm_vdec_gpu.h). Made at the
+	 * first export or picture. */
+	struct kosm_frame_buffer frame;
+	/* Without such memory (an older kernel driver) the picture stays in
+	 * the helper's IOSurface and is read from there for a VAImage. The
+	 * helper keeps 32 of them: then the oldest is `lost`, and its handle
+	 * is another picture's. */
+	bool has_host_frame, lost;
 	uint32_t host_session_id;
 	uint32_t host_surface_handle;
-	uint32_t host_iosurface_id;
-	uint32_t y_stride;
-	uint32_t uv_stride;
-	uint64_t frame_id;
-	uint64_t pts;
-	/* Guest pvg DRM GEM / PRIME handle referencing the host surface. */
-	uint32_t gem_handle;
-	int dmabuf_fd;
-	uint32_t drm_size;
 };
 
 struct kosm_va_buffer {
@@ -70,6 +68,15 @@ struct kosm_va_image {
 	VASurfaceID derived_surface;
 };
 
+/* A slice as the application described it, and where its bytes are. */
+struct kosm_va_slice {
+	VABufferID data;		/* VA_INVALID_ID until the data came */
+	uint32_t offset, size;
+	uint32_t data_at;		/* H.264: bits, HEVC: bytes from the NAL's start to
+					 * the slice data, without emulation prevention */
+	uint8_t l0_minus1, l1_minus1;	/* reference index counts */
+};
+
 struct kosm_va_context {
 	bool used;
 	VAConfigID config_id;
@@ -77,32 +84,34 @@ struct kosm_va_context {
 	uint32_t width;
 	uint32_t height;
 	uint32_t codec;          /* VDEC_CODEC_H264 or VDEC_CODEC_HEVC */
-	bool ten_bit;
+	bool ten_bit;            /* the open session's output */
 	uint32_t host_session;   /* session_id on /dev/virtio-ports/com.ruxn.guesthouse.vdec */
-	uint32_t host_features;  /* granted VDEC_FEAT_* */
 	uint64_t next_pts;
-	bool sent_params;
+	/* The parameter sets the session was sent last. */
+	struct bs_writer sent_sps, sent_pps;
 	/* In-progress picture assembly (vaBeginPicture .. vaEndPicture) */
 	VASurfaceID cur_target;
-	bool has_h264_pic;
-	VAPictureParameterBufferH264 h264_pic;
-	bool has_h264_slice;
-	VASliceParameterBufferH264 h264_slice;
-	bool has_hevc_pic;
-	VAPictureParameterBufferHEVC hevc_pic;
-	bool has_hevc_slice;
-	VASliceParameterBufferHEVC hevc_slice;
-	uint32_t slice_offsets[KOSM_VA_MAX_SLICES];
-	uint32_t slice_sizes[KOSM_VA_MAX_SLICES];
-	uint32_t num_slice_params;
-	VABufferID slice_data_bufs[KOSM_VA_MAX_SLICES];
-	uint32_t num_slice_data;
+	bool has_pic, has_iq;
+	union {
+		VAPictureParameterBufferH264 h264;
+		VAPictureParameterBufferHEVC hevc;
+	} pic;
+	union {
+		VAIQMatrixBufferH264 h264;
+		VAIQMatrixBufferHEVC hevc;
+	} iq;
+	struct kosm_va_slice slices[KOSM_VA_MAX_SLICES];
+	uint32_t num_slices;
+	bool bad_picture;        /* more slices than there is room for, or buffers too short */
 };
 
 struct kosm_va_driver {
 	pthread_mutex_t lock;
 	int vdec_fd;
-	int drm_fd;
+	bool vdec_fresh;	/* just opened: the next session starts the host over */
+	struct kosm_gpu gpu;
+	uint8_t *scratch;	/* a packed picture on its way through the CPU */
+	size_t scratch_size;
 	struct kosm_va_config configs[KOSM_VA_MAX_CONFIGS];
 	struct kosm_va_context contexts[KOSM_VA_MAX_CONTEXTS];
 	struct kosm_va_surface surfaces[KOSM_VA_MAX_SURFACES];
@@ -152,113 +161,152 @@ static bool vdec_ensure_fd(struct kosm_va_driver *d) {
 	if (d->vdec_fd >= 0) return true;
 	const char *path = getenv(KOSM_VDEC_ENV_DEV);
 	d->vdec_fd = kosm_vdec_open_dev(path);
+	d->vdec_fresh = true;
 	return d->vdec_fd >= 0;
 }
 
+static void vdec_session_forget(struct kosm_va_context *c) {
+	c->host_session = 0;
+	bs_free(&c->sent_sps);
+	bs_free(&c->sent_pps);
+}
+
+/* The picture that stayed on the host is there no longer. */
+static void surface_lose(struct kosm_va_surface *s) {
+	s->lost |= s->has_host_frame;
+	s->has_host_frame = false;
+}
+
+/* The channel has one owner at a time and what the host kept for this one
+ * goes with it: every context starts a session anew. */
 static void vdec_close_fd(struct kosm_va_driver *d) {
 	if (d->vdec_fd >= 0) {
 		close(d->vdec_fd);
 		d->vdec_fd = -1;
 	}
+	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++) vdec_session_forget(&d->contexts[i]);
+	for (int i = 0; i < KOSM_VA_MAX_SURFACES; i++) surface_lose(&d->surfaces[i]);
 }
 
-static bool vdec_session_open(struct kosm_va_driver *d, struct kosm_va_context *c) {
-	if (c->host_session != 0 && d->vdec_fd >= 0) return true;
-	if (!vdec_ensure_fd(d)) return false;
+/* The first answer on a channel somebody else had before. What the host still
+ * said to them may lie in front of it, cut off anywhere; nothing lies behind
+ * it, as nothing else was asked. */
+static bool vdec_read_first_ok(int fd, uint64_t nonce, struct vdec_msg_hdr *rsp) {
+	uint8_t buf[16384 + sizeof(*rsp)];
+	size_t have = 0;
+	for (;;) {
+		if (!kosm_vdec_wait_readable(fd)) return false;
+		ssize_t n = read(fd, buf + have, sizeof(buf) - have);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return false;
+		have += (size_t)n;
+		if (have < sizeof(*rsp)) continue;
+		memcpy(rsp, buf + have - sizeof(*rsp), sizeof(*rsp));
+		if (rsp->magic == VDEC_MAGIC && rsp->payload_len == 0 && rsp->pts_lo == (uint32_t)nonce &&
+		    rsp->pts_hi == (uint32_t)(nonce >> 32))
+			return true;
+		memmove(buf, buf + have - sizeof(*rsp), sizeof(*rsp));
+		have = sizeof(*rsp);
+	}
+}
 
-	uint32_t flags = VDEC_OPEN_IOSURFACE | VDEC_OPEN_RESET;
-	if (c->ten_bit) flags |= VDEC_OPEN_10BIT;
-	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_OPEN, flags, 0, 1, c->width, c->height, c->codec)) {
-		vdec_close_fd(d);
-		return false;
+static bool vdec_session_open(struct kosm_va_driver *d, struct kosm_va_context *c, bool ten_bit) {
+	if (c->host_session != 0 && d->vdec_fd >= 0 && c->ten_bit == ten_bit) return true;
+	if (!vdec_ensure_fd(d)) return false;
+	if (c->host_session != 0) {
+		struct vdec_msg_hdr rsp;
+		if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0) ||
+		    !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))) {
+			vdec_close_fd(d);
+			return false;
+		}
+		vdec_session_forget(c);
 	}
+
+	/* RESET ends every session of the channel: those of an owner that went
+	 * away without a word, and never this driver's own. */
+	uint32_t flags = VDEC_OPEN_IOSURFACE;
+	uint64_t nonce = 0;
+	if (d->vdec_fresh) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		flags |= VDEC_OPEN_RESET;
+		nonce = ((uint64_t)getpid() << 40) ^ ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec);
+	}
+	if (ten_bit) flags |= VDEC_OPEN_10BIT;
 	struct vdec_msg_hdr rsp;
-	if (!kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC ||
-	    rsp.cmd != VDEC_RSP_OK || rsp.session_id == 0) {
+	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_OPEN, flags, 0, nonce, c->width, c->height, c->codec) ||
+	    !(d->vdec_fresh ? vdec_read_first_ok(d->vdec_fd, nonce, &rsp)
+			    : kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))) ||
+	    rsp.magic != VDEC_MAGIC) {
 		vdec_close_fd(d);
 		return false;
 	}
+	d->vdec_fresh = false;
+	if (rsp.cmd != VDEC_RSP_OK || rsp.session_id == 0) return false;
 	c->host_session = rsp.session_id;
-	c->host_features = rsp.extra;
+	c->ten_bit = ten_bit;
 	return true;
 }
 
+static void vdec_host_surface_free(struct kosm_va_driver *d, uint32_t session, uint32_t handle) {
+	struct vdec_msg_hdr rsp;
+	if (d->vdec_fd < 0) return;
+	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_FREE_SURFACE, session, 0, 0, 0, 0, handle) ||
+	    !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC)
+		vdec_close_fd(d);
+}
+
 static void vdec_surface_release_host(struct kosm_va_driver *d, struct kosm_va_surface *s) {
-	if (!s->has_host_frame || !s->host_surface_handle) return;
-	if (d->vdec_fd >= 0 && s->host_session_id != 0) {
-		if (kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_FREE_SURFACE, s->host_session_id, 0, 0, 0, 0,
-				       s->host_surface_handle)) {
-			struct vdec_msg_hdr rsp;
-			if (!kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC)
-				vdec_close_fd(d);
-		} else {
-			vdec_close_fd(d);
-		}
-	}
+	if (!s->has_host_frame) return;
 	s->has_host_frame = false;
-	s->host_surface_handle = 0;
-	s->host_iosurface_id = 0;
+	vdec_host_surface_free(d, s->host_session_id, s->host_surface_handle);
 }
 
-static void vdec_surface_release_drm(struct kosm_va_driver *d, struct kosm_va_surface *s) {
-	if (s->dmabuf_fd >= 0) {
-		close(s->dmabuf_fd);
-		s->dmabuf_fd = -1;
-	}
-#ifndef KOSM_VDEC_USE_STUB_VA
-	if (s->gem_handle && d->drm_fd >= 0) {
-		struct drm_gem_close gc = { .handle = s->gem_handle };
-		(void)ioctl(d->drm_fd, DRM_IOCTL_GEM_CLOSE, &gc);
-	}
-#else
-	(void)d;
-#endif
-	s->gem_handle = 0;
-	s->drm_size = 0;
+static bool vdec_scratch(struct kosm_va_driver *d, size_t size) {
+	if (d->scratch_size >= size) return true;
+	uint8_t *p = realloc(d->scratch, size);
+	if (!p) return false;
+	d->scratch = p;
+	d->scratch_size = size;
+	return true;
 }
 
-/* Fallback CPU readback via VDEC_CMD_READ_SURFACE, used ONLY if a software consumer
- * calls vaDeriveImage or vaGetImage. Zero bytes cross QEMU in the normal PRIME path. */
-static bool vdec_surface_read_cpu(struct kosm_va_driver *d, struct kosm_va_surface *s,
-				  uint8_t *dst, size_t dst_cap, size_t *out_len) {
-	if (!s->has_host_frame || !s->host_surface_handle || d->vdec_fd < 0) return false;
-	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_READ_SURFACE, s->host_session_id, 0, 0, 0, 0,
-				s->host_surface_handle)) {
+/* Reads a message's payload: into the scratch buffer, or nowhere. */
+static bool vdec_take_payload(struct kosm_va_driver *d, uint32_t len, bool keep) {
+	if (len <= VDEC_MAX_FRAME && vdec_scratch(d, keep ? len : 4096)) {
+		if (keep) return kosm_vdec_read_all(d->vdec_fd, d->scratch, len);
+		while (len > 0) {
+			uint32_t part = len > 4096 ? 4096 : len;
+			if (!kosm_vdec_read_all(d->vdec_fd, d->scratch, part)) return false;
+			len -= part;
+		}
+		return true;
+	}
+	return false;
+}
+
+/* A picture of the helper's into the scratch buffer, packed. */
+static bool vdec_read_host_surface(struct kosm_va_driver *d, uint32_t session, uint32_t handle,
+				   struct vdec_msg_hdr *frame) {
+	if (d->vdec_fd < 0) return false;
+	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_READ_SURFACE, session, 0, 0, 0, 0, handle)) {
 		vdec_close_fd(d);
 		return false;
 	}
-	bool got_frame = false;
+	bool got = false;
 	for (;;) {
 		struct vdec_msg_hdr rsp;
-		if (!kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC) {
+		if (!kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC ||
+		    !vdec_take_payload(d, rsp.payload_len, rsp.cmd == VDEC_RSP_FRAME)) {
 			vdec_close_fd(d);
 			return false;
 		}
 		if (rsp.cmd == VDEC_RSP_FRAME) {
-			if (rsp.payload_len > dst_cap) {
-				/* Drain unread bytes cleanly to keep protocol framed. */
-				uint8_t scratch[4096];
-				size_t rem = rsp.payload_len;
-				while (rem > 0) {
-					size_t chunk = rem > sizeof(scratch) ? sizeof(scratch) : rem;
-					if (!kosm_vdec_read_all(d->vdec_fd, scratch, chunk)) {
-						vdec_close_fd(d);
-						return false;
-					}
-					rem -= chunk;
-				}
-				return false;
-			}
-			if (!kosm_vdec_read_all(d->vdec_fd, dst, rsp.payload_len)) {
-				vdec_close_fd(d);
-				return false;
-			}
-			if (out_len) *out_len = rsp.payload_len;
-			got_frame = true;
-		} else if (rsp.cmd == VDEC_RSP_DONE) {
-			return got_frame;
+			*frame = rsp;
+			got = true;
 		} else {
-			return false;
+			return got && rsp.cmd == VDEC_RSP_DONE;
 		}
 	}
 }

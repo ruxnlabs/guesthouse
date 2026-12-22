@@ -3,17 +3,19 @@
  * kosm_drv_video.c — Linux VA-API hardware video decode driver for Kosmodrom
  * (kosm_drv_video.so).
  *
- * Zero-copy pipeline:
- *   VA-API app (mpv / FFmpeg / Firefox / Chromium / GStreamer)
- *     -> VAPictureParameterBuffer* + VASliceDataBuffer*
- *     -> Annex-B bitstream reconstruction (SPS/PPS/VPS + slice NALs)
- *     -> /dev/virtio-ports/com.ruxn.guesthouse.vdec (VDEC_OPEN_IOSURFACE)
- *     -> Mac guesthouse-vdec (VideoToolbox -> IOSurface -> Mach port)
- *     -> Mac guesthouse-pvg-host (vdec_import -> libkosm_host MTLTexture)
- *     -> 64-byte vdec_surface_meta reply (0 bytes of raw YUV over QEMU)
- *     -> vaExportSurfaceHandle (VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
- *        with pvg GEM/dma-buf handle + DRM_FORMAT_MOD_KOSM_VDEC(surface_handle)
- *     -> Fallback vaDeriveImage / vaGetImage via VDEC_CMD_READ_SURFACE on demand.
+ *   VA-API app (Chromium, mpv, FFmpeg, GStreamer)
+ *     -> picture, matrix and slice buffers
+ *     -> the stream put together again (kosm_vdec_picture.h)
+ *     -> /dev/virtio-ports/com.ruxn.guesthouse.vdec
+ *     -> Mac guesthouse-vdec: VideoToolbox, the picture an IOSurface
+ *     -> Mac guesthouse-pvg-host: known to Kosmodrom by a handle
+ *     -> a blit of the Mac's GPU into the VA surface's own memory
+ *        (kosm_vdec_gpu.h)
+ *     -> vaExportSurfaceHandle (DRM_PRIME_2): that memory as a linear dma-buf,
+ *        the same one for as long as the surface lives
+ *     -> vaDeriveImage / vaGetImage: read from it.
+ * With an older kernel driver there is no such memory: no export, and images
+ * are read from the host.
  */
 #define _GNU_SOURCE
 
@@ -26,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef KOSM_VDEC_USE_STUB_VA
@@ -52,9 +55,11 @@
 #define DRM_FORMAT_R16 0x20363152u
 #endif
 
-#define KOSM_VA_VENDOR "Kosmodrom VideoToolbox Zero-Copy VA-API Driver 0.1"
+#define KOSM_VA_VENDOR "Kosmodrom VideoToolbox VA-API Driver 0.2"
 
 #include "kosm_vdec_bitstream.h"
+#include "kosm_vdec_slice.h"
+#include "kosm_vdec_gpu.h"
 #include "kosm_vdec_io.h"
 
 /* =========================================================================
@@ -205,6 +210,11 @@ static VAStatus kosm_CreateSurfaces2(VADriverContextP ctx, unsigned int format, 
 
 	uint32_t fourcc = (format == VA_RT_FORMAT_YUV420_10) ? VA_FOURCC_P010 : VA_FOURCC_NV12;
 	for (unsigned i = 0; i < num_attribs; i++) {
+		/* Surfaces are this driver's own memory; it takes none in. */
+		if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor ||
+		    (attrib_list[i].type == VASurfaceAttribMemoryType &&
+		     attrib_list[i].value.value.i != VA_SURFACE_ATTRIB_MEM_TYPE_VA))
+			return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
 		if (attrib_list[i].type == VASurfaceAttribPixelFormat) {
 			uint32_t pf = (uint32_t)attrib_list[i].value.value.i;
 			if (pf == VA_FOURCC_NV12 || pf == VA_FOURCC_P010) fourcc = pf;
@@ -222,9 +232,7 @@ static VAStatus kosm_CreateSurfaces2(VADriverContextP ctx, unsigned int format, 
 			s->height = height;
 			s->rt_format = format;
 			s->fourcc = fourcc;
-			s->y_stride = (fourcc == VA_FOURCC_P010) ? width * 2u : width;
-			s->uv_stride = s->y_stride;
-			s->dmabuf_fd = -1;
+			s->frame.dmabuf_fd = -1;
 			surfaces[allocated++] = KOSM_VA_SURFACE_BASE + (uint32_t)i;
 		}
 	}
@@ -255,7 +263,7 @@ static VAStatus kosm_DestroySurfaces(VADriverContextP ctx, VASurfaceID *surface_
 		struct kosm_va_surface *s = get_surface(d, surface_list[i]);
 		if (!s) continue;
 		vdec_surface_release_host(d, s);
-		vdec_surface_release_drm(d, s);
+		kosm_gpu_frame_free(&d->gpu, &s->frame);
 		memset(s, 0, sizeof(*s));
 	}
 	pthread_mutex_unlock(&d->lock);
@@ -278,6 +286,12 @@ static VAStatus kosm_CreateContext(VADriverContextP ctx, VAConfigID config_id, i
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	}
+	/* The channel has one owner at a time: another program that decodes
+	 * now is better heard of here than at the first picture. */
+	if (!vdec_ensure_fd(d)) {
+		pthread_mutex_unlock(&d->lock);
+		return VA_STATUS_ERROR_HW_BUSY;
+	}
 	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++) {
 		if (!d->contexts[i].used) {
 			struct kosm_va_context *c = &d->contexts[i];
@@ -290,7 +304,6 @@ static VAStatus kosm_CreateContext(VADriverContextP ctx, VAConfigID config_id, i
 			c->codec = (cfg->profile == VAProfileHEVCMain || cfg->profile == VAProfileHEVCMain10)
 				? VDEC_CODEC_HEVC
 				: VDEC_CODEC_H264;
-			c->ten_bit = (cfg->profile == VAProfileHEVCMain10);
 			c->cur_target = VA_INVALID_SURFACE;
 			*context = KOSM_VA_CONTEXT_BASE + (uint32_t)i;
 			pthread_mutex_unlock(&d->lock);
@@ -299,6 +312,19 @@ static VAStatus kosm_CreateContext(VADriverContextP ctx, VAConfigID config_id, i
 	}
 	pthread_mutex_unlock(&d->lock);
 	return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+}
+
+static void context_end(struct kosm_va_driver *d, struct kosm_va_context *c) {
+	struct vdec_msg_hdr rsp;
+	if (c->host_session != 0 && d->vdec_fd >= 0 &&
+	    (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0) ||
+	     !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))))
+		vdec_close_fd(d);
+	/* The host's session took its pictures along. */
+	for (int i = 0; i < KOSM_VA_MAX_SURFACES; i++)
+		if (d->surfaces[i].host_session_id == c->host_session) surface_lose(&d->surfaces[i]);
+	vdec_session_forget(c);
+	memset(c, 0, sizeof(*c));
 }
 
 static VAStatus kosm_DestroyContext(VADriverContextP ctx, VAContextID context) {
@@ -310,13 +336,11 @@ static VAStatus kosm_DestroyContext(VADriverContextP ctx, VAContextID context) {
 		pthread_mutex_unlock(&d->lock);
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
 	}
-	if (c->host_session != 0 && d->vdec_fd >= 0) {
-		if (kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0)) {
-			struct vdec_msg_hdr rsp;
-			(void)kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp));
-		}
-	}
-	memset(c, 0, sizeof(*c));
+	context_end(d, c);
+	/* Another program may decode now. */
+	bool busy = false;
+	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++) busy |= d->contexts[i].used;
+	if (!busy) vdec_close_fd(d);
 	pthread_mutex_unlock(&d->lock);
 	return VA_STATUS_SUCCESS;
 }
@@ -444,225 +468,7 @@ static VAStatus kosm_ReleaseBufferHandle(VADriverContextP ctx, VABufferID buf_id
 	return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
-static VAStatus kosm_BeginPicture(VADriverContextP ctx, VAContextID context, VASurfaceID render_target) {
-	struct kosm_va_driver *d = drv_of(ctx);
-	if (!d) return VA_STATUS_ERROR_INVALID_DISPLAY;
-	pthread_mutex_lock(&d->lock);
-	struct kosm_va_context *c = get_context(d, context);
-	struct kosm_va_surface *s = get_surface(d, render_target);
-	if (!c || !s) {
-		pthread_mutex_unlock(&d->lock);
-		return !c ? VA_STATUS_ERROR_INVALID_CONTEXT : VA_STATUS_ERROR_INVALID_SURFACE;
-	}
-	c->cur_target = render_target;
-	c->has_h264_pic = false;
-	c->has_h264_slice = false;
-	c->has_hevc_pic = false;
-	c->has_hevc_slice = false;
-	c->num_slice_params = 0;
-	c->num_slice_data = 0;
-	pthread_mutex_unlock(&d->lock);
-	return VA_STATUS_SUCCESS;
-}
-
-static VAStatus kosm_RenderPicture(VADriverContextP ctx, VAContextID context, VABufferID *buffers,
-				   int num_buffers) {
-	struct kosm_va_driver *d = drv_of(ctx);
-	if (!d || !buffers || num_buffers < 0) return VA_STATUS_ERROR_INVALID_PARAMETER;
-	pthread_mutex_lock(&d->lock);
-	struct kosm_va_context *c = get_context(d, context);
-	if (!c) {
-		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	}
-	for (int i = 0; i < num_buffers; i++) {
-		struct kosm_va_buffer *b = get_buffer(d, buffers[i]);
-		if (!b) {
-			pthread_mutex_unlock(&d->lock);
-			return VA_STATUS_ERROR_INVALID_BUFFER;
-		}
-		switch (b->type) {
-		case VAPictureParameterBufferType:
-			if (c->codec == VDEC_CODEC_H264 &&
-			    b->alloc_bytes >= sizeof(VAPictureParameterBufferH264)) {
-				memcpy(&c->h264_pic, b->data, sizeof(c->h264_pic));
-				c->has_h264_pic = true;
-			} else if (c->codec == VDEC_CODEC_HEVC &&
-				   b->alloc_bytes >= sizeof(VAPictureParameterBufferHEVC)) {
-				memcpy(&c->hevc_pic, b->data, sizeof(c->hevc_pic));
-				c->has_hevc_pic = true;
-			}
-			break;
-		case VASliceParameterBufferType:
-			if (c->codec == VDEC_CODEC_H264 &&
-			    b->size >= sizeof(VASliceParameterBufferH264)) {
-				const VASliceParameterBufferH264 *sp =
-					(const VASliceParameterBufferH264 *)b->data;
-				c->h264_slice = sp[0];
-				c->has_h264_slice = true;
-				for (uint32_t k = 0; k < b->num_elements && c->num_slice_params < KOSM_VA_MAX_SLICES;
-				     k++) {
-					c->slice_offsets[c->num_slice_params] = sp[k].slice_data_offset;
-					c->slice_sizes[c->num_slice_params] = sp[k].slice_data_size;
-					c->num_slice_params++;
-				}
-			} else if (c->codec == VDEC_CODEC_HEVC &&
-				   b->size >= sizeof(VASliceParameterBufferHEVC)) {
-				const VASliceParameterBufferHEVC *sp =
-					(const VASliceParameterBufferHEVC *)b->data;
-				c->hevc_slice = sp[0];
-				c->has_hevc_slice = true;
-				for (uint32_t k = 0; k < b->num_elements && c->num_slice_params < KOSM_VA_MAX_SLICES;
-				     k++) {
-					c->slice_offsets[c->num_slice_params] = sp[k].slice_data_offset;
-					c->slice_sizes[c->num_slice_params] = sp[k].slice_data_size;
-					c->num_slice_params++;
-				}
-			}
-			break;
-		case VASliceDataBufferType:
-			if (c->num_slice_data < KOSM_VA_MAX_SLICES)
-				c->slice_data_bufs[c->num_slice_data++] = buffers[i];
-			break;
-		default:
-			break;
-		}
-	}
-	pthread_mutex_unlock(&d->lock);
-	return VA_STATUS_SUCCESS;
-}
-
-static VAStatus kosm_EndPicture(VADriverContextP ctx, VAContextID context) {
-	struct kosm_va_driver *d = drv_of(ctx);
-	if (!d) return VA_STATUS_ERROR_INVALID_DISPLAY;
-	pthread_mutex_lock(&d->lock);
-	struct kosm_va_context *c = get_context(d, context);
-	if (!c) {
-		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	}
-	struct kosm_va_surface *target = get_surface(d, c->cur_target);
-	if (!target) {
-		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_INVALID_SURFACE;
-	}
-
-	/* Reconstruct Annex-B access unit from VA-API picture + slice buffers. */
-	struct bs_writer au;
-	bs_init(&au);
-	if (c->codec == VDEC_CODEC_H264 && c->has_h264_pic) {
-		if (!c->sent_params || c->h264_pic.frame_num == 0) {
-			synth_h264_sps_pps(&au, c->profile, &c->h264_pic,
-					   c->has_h264_slice ? &c->h264_slice : NULL);
-			c->sent_params = true;
-		}
-	} else if (c->codec == VDEC_CODEC_HEVC && c->has_hevc_pic) {
-		if (!c->sent_params || c->hevc_pic.slice_parsing_fields.bits.IdrPicFlag ||
-		    c->hevc_pic.slice_parsing_fields.bits.RapPicFlag) {
-			synth_hevc_vps_sps_pps(&au, c->profile, &c->hevc_pic);
-			c->sent_params = true;
-		}
-	}
-
-	for (uint32_t i = 0; i < c->num_slice_data; i++) {
-		struct kosm_va_buffer *sb = get_buffer(d, c->slice_data_bufs[i]);
-		if (!sb || !sb->data) continue;
-		size_t total = (size_t)sb->size * (size_t)sb->num_elements;
-		if (i < c->num_slice_params &&
-		    (size_t)c->slice_offsets[i] + (size_t)c->slice_sizes[i] <= total &&
-		    c->slice_sizes[i] > 0) {
-			bs_emit_slice(&au, sb->data + c->slice_offsets[i], c->slice_sizes[i]);
-		} else {
-			bs_emit_slice(&au, sb->data, total);
-		}
-	}
-
-	if (au.oom || au.len == 0 || au.len > VDEC_MAX_AU) {
-		bs_free(&au);
-		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_DECODING_ERROR;
-	}
-
-	/* Release previous host frame bound to this VA surface before decoding anew. */
-	vdec_surface_release_host(d, target);
-
-	if (!vdec_session_open(d, c)) {
-		bs_free(&au);
-		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_OPERATION_FAILED;
-	}
-
-	uint64_t pts = c->next_pts++;
-	bool ok = kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_DECODE, c->host_session,
-				     (uint32_t)au.len, pts, 0, 0, 0) &&
-		  kosm_vdec_write_all(d->vdec_fd, au.buf, au.len);
-	bs_free(&au);
-	if (!ok) {
-		vdec_close_fd(d);
-		c->host_session = 0;
-		pthread_mutex_unlock(&d->lock);
-		return VA_STATUS_ERROR_DECODING_ERROR;
-	}
-
-	/* Receive ONLY the 64-byte vdec_surface_meta reply (0 bytes of raw YUV!). */
-	VAStatus st = VA_STATUS_SUCCESS;
-	for (;;) {
-		struct vdec_msg_hdr rsp;
-		if (!kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC) {
-			vdec_close_fd(d);
-			c->host_session = 0;
-			st = VA_STATUS_ERROR_DECODING_ERROR;
-			break;
-		}
-		if (rsp.cmd == VDEC_RSP_SURFACE && rsp.payload_len == sizeof(struct vdec_surface_meta)) {
-			struct vdec_surface_meta meta;
-			if (!kosm_vdec_read_all(d->vdec_fd, &meta, sizeof(meta))) {
-				vdec_close_fd(d);
-				c->host_session = 0;
-				st = VA_STATUS_ERROR_DECODING_ERROR;
-				break;
-			}
-			target->has_host_frame = (meta.status == 0 && meta.surface_handle != 0);
-			target->host_session_id = c->host_session;
-			target->host_surface_handle = meta.surface_handle;
-			target->host_iosurface_id = meta.iosurface_id;
-			target->width = meta.width ? meta.width : target->width;
-			target->height = meta.height ? meta.height : target->height;
-			target->fourcc = meta.fourcc ? meta.fourcc : target->fourcc;
-			target->y_stride = meta.y_stride ? meta.y_stride : target->y_stride;
-			target->uv_stride = meta.uv_stride ? meta.uv_stride : target->uv_stride;
-			target->frame_id = meta.frame_id;
-			target->pts = meta.pts;
-		} else if (rsp.cmd == VDEC_RSP_DONE) {
-			break;
-		} else if (rsp.cmd == VDEC_RSP_ERR) {
-			st = (rsp.extra == VDEC_ERR_BACKPRESSURE)
-				? VA_STATUS_ERROR_SURFACE_BUSY
-				: VA_STATUS_ERROR_DECODING_ERROR;
-			break;
-		} else {
-			/* Unexpected non-zero payload: drain to preserve framing. */
-			uint8_t discard[4096];
-			size_t rem = rsp.payload_len;
-			while (rem > 0) {
-				size_t chunk = rem > sizeof(discard) ? sizeof(discard) : rem;
-				if (!kosm_vdec_read_all(d->vdec_fd, discard, chunk)) {
-					vdec_close_fd(d);
-					c->host_session = 0;
-					st = VA_STATUS_ERROR_DECODING_ERROR;
-					break;
-				}
-				rem -= chunk;
-			}
-			if (st != VA_STATUS_SUCCESS) break;
-		}
-	}
-
-	c->cur_target = VA_INVALID_SURFACE;
-	pthread_mutex_unlock(&d->lock);
-	return st;
-}
-
+#include "kosm_vdec_picture.h"
 #include "kosm_vdec_surface.h"
 
 static VAStatus kosm_Terminate(VADriverContextP ctx) {
@@ -673,21 +479,17 @@ static VAStatus kosm_Terminate(VADriverContextP ctx) {
 	for (int i = 0; i < KOSM_VA_MAX_SURFACES; i++) {
 		if (d->surfaces[i].used) {
 			vdec_surface_release_host(d, &d->surfaces[i]);
-			vdec_surface_release_drm(d, &d->surfaces[i]);
+			kosm_gpu_frame_free(&d->gpu, &d->surfaces[i].frame);
 		}
 	}
-	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++) {
-		if (d->contexts[i].used && d->contexts[i].host_session && d->vdec_fd >= 0) {
-			if (kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, d->contexts[i].host_session, 0, 0, 0, 0, 0)) {
-				struct vdec_msg_hdr rsp;
-				(void)kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp));
-			}
-		}
-	}
+	for (int i = 0; i < KOSM_VA_MAX_CONTEXTS; i++)
+		if (d->contexts[i].used) context_end(d, &d->contexts[i]);
 	for (int i = 0; i < KOSM_VA_MAX_BUFFERS; i++) {
 		if (d->buffers[i].used) free(d->buffers[i].data);
 	}
 	vdec_close_fd(d);
+	kosm_gpu_close(&d->gpu);
+	free(d->scratch);
 	pthread_mutex_unlock(&d->lock);
 	pthread_mutex_destroy(&d->lock);
 	free(d);
@@ -706,11 +508,10 @@ static VAStatus kosm_driver_init(VADriverContextP ctx) {
 	if (!d) return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	pthread_mutex_init(&d->lock, NULL);
 	d->vdec_fd = -1;
-	d->drm_fd = -1;
-	if (ctx->drm_state) {
-		const struct drm_state *ds = (const struct drm_state *)ctx->drm_state;
-		d->drm_fd = ds->fd;
-	}
+	kosm_gpu_init(&d->gpu);
+	/* Now, not at the first surface: a browser shuts its GPU process off
+	 * from the device nodes later. */
+	(void)kosm_gpu_open(&d->gpu);
 
 	ctx->version_major = VA_MAJOR_VERSION;
 	ctx->version_minor = VA_MINOR_VERSION;
@@ -718,7 +519,7 @@ static VAStatus kosm_driver_init(VADriverContextP ctx) {
 	ctx->max_entrypoints = 1;
 	ctx->max_attributes = 4;
 	ctx->max_image_formats = (int)(sizeof(kImageFormats) / sizeof(kImageFormats[0]));
-	ctx->max_subpic_formats = 0;
+	ctx->max_subpic_formats = 1;	/* libva refuses a driver that says 0 */
 	ctx->max_display_attributes = 0;
 	ctx->str_vendor = KOSM_VA_VENDOR;
 	ctx->pDriverData = d;

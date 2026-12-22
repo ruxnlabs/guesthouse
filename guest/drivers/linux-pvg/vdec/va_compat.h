@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Minimal libva 2.x (va/va.h + va/va_backend.h + va/va_drmcommon.h) ABI header
- * used ONLY when compile-checking kosm_drv_video.c on macOS without libva-devel
- * (-DKOSM_VDEC_USE_STUB_VA). Native Linux/Fedora builds use system libva headers.
+ * Stands in for the headers of libva 2.x (va/va.h and those beside it) where
+ * kosm_drv_video.c is compiled and checked without them
+ * (-DKOSM_VDEC_USE_STUB_VA): on macOS, and on Linux without libva's, as in CI.
+ * The packages are built with the system's. The names, values and structures
+ * are libva's, Copyright (c) 2007-2019 Intel Corporation, under the MIT
+ * licence: the notice is in THIRD-PARTY.md at the top of this repo.
  */
 #ifndef KOSM_VDEC_VA_COMPAT_H
 #define KOSM_VDEC_VA_COMPAT_H
@@ -41,6 +44,7 @@ typedef void *VADisplay;
 #define VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT   0x0000000e
 #define VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE  0x0000000f
 #define VA_STATUS_ERROR_SURFACE_BUSY            0x00000010
+#define VA_STATUS_ERROR_HW_BUSY 0x00000022
 #define VA_STATUS_ERROR_FLAG_NOT_SUPPORTED      0x00000011
 #define VA_STATUS_ERROR_INVALID_PARAMETER       0x00000012
 #define VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED 0x00000013
@@ -293,6 +297,12 @@ typedef struct _VAPictureParameterBufferH264 {
 	uint32_t va_reserved[4];
 } VAPictureParameterBufferH264;
 
+typedef struct _VAIQMatrixBufferH264 {
+	uint8_t ScalingList4x4[6][16];
+	uint8_t ScalingList8x8[2][64];
+	uint32_t va_reserved[4];
+} VAIQMatrixBufferH264;
+
 typedef struct _VASliceParameterBufferH264 {
 	uint32_t slice_data_size;
 	uint32_t slice_data_offset;
@@ -326,6 +336,22 @@ typedef struct _VASliceParameterBufferH264 {
 	int16_t chroma_offset_l1[32][2];
 	uint32_t va_reserved[4];
 } VASliceParameterBufferH264;
+
+#define VA_PICTURE_HEVC_INVALID			0x00000001
+#define VA_PICTURE_HEVC_LONG_TERM_REFERENCE	0x00000008
+#define VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE	0x00000010
+#define VA_PICTURE_HEVC_RPS_ST_CURR_AFTER	0x00000020
+#define VA_PICTURE_HEVC_RPS_LT_CURR		0x00000040
+
+typedef struct _VAIQMatrixBufferHEVC {
+	uint8_t ScalingList4x4[6][16];
+	uint8_t ScalingList8x8[6][64];
+	uint8_t ScalingList16x16[6][64];
+	uint8_t ScalingList32x32[2][64];
+	uint8_t ScalingListDC16x16[6];
+	uint8_t ScalingListDC32x32[2];
+	uint32_t va_reserved[4];
+} VAIQMatrixBufferHEVC;
 
 typedef struct _VAPictureHEVC {
 	VASurfaceID picture_id;
