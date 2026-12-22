@@ -1,7 +1,7 @@
 //! Made-up machines in place of the service's, for looking at each of the window's states without a
 //! service or a GPU. Only a build with the `preview` feature has it. GUESTHOUSE_APP_PREVIEW names
 //! the state, GUESTHOUSE_APP_THEME may say `light` or `dark`, and GUESTHOUSE_APP_SECTION may name the
-//! section a machine's page opens on (`Hardware`, `Network`, `Storage` or `Remote View`):
+//! section a machine's page opens on (`Hardware`, `Network`, `Storage` or `Sharing`):
 //!
 //! ```powershell
 //! cargo build -p guesthouse-app-windows --features preview

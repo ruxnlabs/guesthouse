@@ -199,10 +199,14 @@ fn a_query_finds_entries_by_the_starts_of_their_words_in_three_runs() {
     assert_eq!(found(""), keys(&list), "an empty query finds every entry, in order");
     assert_eq!(found("   "), keys(&list));
     // Names that begin with it, in the palette's order.
-    assert_eq!(found("st"), ["section Storage:gaming", "start:media"]);
+    assert_eq!(found("st"), ["section Storage:gaming", "start:media", "stop:gaming", "stop:build-box"]);
     // By the names the window has for them.
     assert_eq!(found("shut"), ["stop:gaming", "stop:build-box"]);
     assert_eq!(found("sharing"), ["section Sharing:gaming"]);
+    // And by the ones people know them by, after those.
+    assert_eq!(found("stop"), ["stop:gaming", "stop:build-box"]);
+    assert_eq!(found("stop box"), ["stop:build-box"]);
+    assert_eq!(found("remote view"), ["section Sharing:gaming"]);
     // Then those of a machine whose name begins with it, then the rest.
     assert_eq!(found("media"), ["go:media", "start:media"]);
     assert_eq!(found("box sh"), ["stop:build-box"]);

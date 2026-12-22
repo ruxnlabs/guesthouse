@@ -8,9 +8,10 @@
 //! off as pulling its plug would, are left to their own buttons.
 //!
 //! A query matches an entry when each of its words, in any order and any case, begins a word of the
-//! entry's name or of its machine's name: `win st` finds Start win11. The entries are then in three
-//! runs, each in the palette's own order: those whose name begins with the whole query, then those
-//! whose machine's name begins with its first word, then the rest.
+//! entry's name or of its machine's name, or another word people know it by: `win st` finds Start win11,
+//! and `stop` finds Shut Down. The entries are then in three runs, each in the palette's own order:
+//! those whose name begins with the whole query, then those whose machine's name begins with its first
+//! word, then the rest.
 
 #![allow(dead_code)]
 
@@ -114,6 +115,16 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Other words it's found by, which the window doesn't use for it: Shut Down was Stop, and is in
+    /// other programs, and Sharing has Remote View.
+    fn also(&self) -> &'static str {
+        match self.steps.last() {
+            Some(Step::Stop) => "stop",
+            Some(Step::Section(Section::RemoteView)) => "remote view",
+            _ => "",
+        }
+    }
+
     /// The machine it's about, if any.
     fn machine(&self) -> Option<&str> {
         match &self.group {
@@ -268,7 +279,8 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// The entries `query` finds, in the order described at the top: each word of the query begins a
-/// word of the entry's name or its machine's, in any case. An empty query finds them all.
+/// word of the entry's name, its machine's or its other words, in any case. An empty query finds them
+/// all.
 pub fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
     let asked: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if asked.is_empty() {
@@ -278,6 +290,7 @@ pub fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
     let mut runs: [Vec<Entry>; 3] = Default::default();
     for entry in entries {
         let mut known = words(&entry.name);
+        known.extend(words(entry.also()));
         if let Some(machine) = entry.machine() {
             known.extend(words(machine));
         }
