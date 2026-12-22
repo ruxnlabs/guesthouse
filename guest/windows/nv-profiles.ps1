@@ -50,8 +50,10 @@ try {
 # 1 prefers the layered DXGI swap chain. 0x2065EF11 bit 1 lets OpenGL make that chain when the
 # display it draws on isn't one the driver keeps, which is how it is once display-name.ps1 has
 # renamed ours. 0x20324987 bit 8 has the chain take OpenGL's own surface instead of going through
-# the driver's interop copies. The driver's own default for each is 0 or automatic.
-$settings = @(@(0x20D690F8, 1), @(0x2065EF11, 2), @(0x20324987, 0x100))
+# the driver's interop copies, and its bit 1 takes out the thread the driver would present from: with
+# bit 8 alone an OpenGL program can hang at its first window. The driver's own default for each is 0
+# or automatic. After the value comes what earlier versions wrote, which is ours too where it's marked.
+$settings = @(@(0x20D690F8, 1), @(0x2065EF11, 2), @(0x20324987, 0x102, 0x100))
 # Where it's noted that a value in the global profile is ours, one value for each id.
 $markKey = 'HKLM:\SOFTWARE\Guesthouse\NvidiaProfile'
 
@@ -131,11 +133,12 @@ function Set-Profile {
         if (-not ('GuesthouseDrs' -as [type])) { Add-Type -TypeDefinition $drs -ErrorAction Stop }
         $marks = Get-ItemProperty -LiteralPath $markKey -ea 0
         $said = foreach ($setting in $settings) {
-            $id, $want = [uint32]$setting[0], [uint32]$setting[1]
+            $id, $written = [uint32[]]$setting
+            $want = @($written)[0]
             $markName = '0x{0:X8}' -f $id
             $value = [GuesthouseDrs]::Read($id)
             $ours = $marks.$markName -eq 1
-            if ($ours -and $value -ne $want) {
+            if ($ours -and $written -notcontains $value) {
                 # The user changed it since, or took it out: it's theirs now.
                 Remove-ItemProperty -LiteralPath $markKey -Name $markName -ErrorAction Stop
                 $ours = $false
@@ -151,7 +154,7 @@ function Set-Profile {
                 continue
             }
             if (-not $ours) { "kept $markName"; continue }
-            if ($value -eq $want) { [GuesthouseDrs]::Remove($id) }
+            [GuesthouseDrs]::Remove($id)
             Remove-ItemProperty -LiteralPath $markKey -Name $markName -ErrorAction Stop
             "took back $markName"
         }
