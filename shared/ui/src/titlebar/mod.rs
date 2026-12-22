@@ -5,7 +5,7 @@
 mod fit;
 
 use crate::areas::{Emit, PageCx};
-use crate::components::{DivWhenExt, icon_btn, raised, segment};
+use crate::components::{DISABLED, DivWhenExt, icon_btn, raised, segment};
 use crate::icon_tiles;
 use crate::icons::{self, Icon};
 use crate::local::{Local, MenuKind, TITLE_BAR};
@@ -169,6 +169,8 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
             Pill::All => all_machines(&fit, cx),
             Pill::Switch(name) => switcher(name, &fit, cx),
         }));
+    // A question is answered before anything else: the palette would open under it unseen.
+    let asking = cx.model.dialog.is_some();
     let right_part = div()
         .relative()
         .flex_1()
@@ -188,7 +190,8 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
                 p,
                 cx.on(UiAction::OpenPalette),
             )
-            .occlude(),
+            .occlude()
+            .when(asking, |d| d.opacity(DISABLED).cursor(CursorStyle::Arrow)),
         )
         .child(with_menu(
             icon_btn(

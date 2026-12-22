@@ -3,6 +3,7 @@
 //! are in `keys.rs`.
 
 mod keys;
+pub(crate) mod layers;
 mod overlays;
 mod page;
 mod paths;
@@ -24,6 +25,7 @@ use crate::text_input::TextFieldId;
 use crate::theme::{BackdropMode, CustomThemeColors};
 use crate::window_buttons::ButtonLayout;
 use gpui::{ClipboardItem, Context, FocusHandle, Focusable, Point, ScrollHandle, Window};
+use layers::{Layer, can_type_in, has_sheet, layer_of, top};
 use paths::parent_of;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -195,8 +197,11 @@ impl GuesthouseView {
             }
         }
 
-        // The host can also change the selection, for example when it removes a machine.
-        if self.active_field.is_some_and(|field| !fields::still_shown(&self.model, &next, field)) {
+        // The host can also change the selection, for example when it removes a machine. And what comes
+        // over a field covers it: it would be typed in unseen, and Enter would send it.
+        if self.active_field.is_some_and(|field| {
+            !can_type_in(&next, field) || !fields::still_shown(&self.model, &next, field)
+        }) {
             self.end_edit();
         }
         // Keep a draft until the field loses the caret or the host takes over after a rename.
@@ -213,12 +218,14 @@ impl GuesthouseView {
             fields::write(&mut next, picker.field, picker.hex());
         }
 
-        if next.palette.open && !self.model.palette.open {
-            self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
-        } else if next.new_machine.open && !self.model.new_machine.open {
-            self.start_edit(TextFieldId::NewMachineName, next.new_machine.name.clone());
-        } else if self.active_field.and_then(|field| its_sheet_open(&next, field)) == Some(false) {
-            self.end_edit();
+        match top(&next) {
+            Layer::Palette if top(&self.model) != Layer::Palette => {
+                self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
+            }
+            Layer::NewMachine if !self.model.new_machine.open => {
+                self.start_edit(TextFieldId::NewMachineName, next.new_machine.name.clone());
+            }
+            _ => {}
         }
 
         if let Some(request) = &next.path_request
@@ -317,7 +324,7 @@ impl GuesthouseView {
         self.page_scroll.set_offset(Point::default());
         self.drop_menu();
         self.log_open = false;
-        if self.active_field.is_some_and(|field| its_sheet_open(&self.model, field).is_none()) {
+        if self.active_field.is_some_and(|field| layer_of(field) == Layer::Page) {
             self.end_edit();
         }
     }
@@ -396,22 +403,20 @@ impl GuesthouseView {
     /// Only the one on top goes, as with the host.
     fn close_top(&mut self) {
         let model = &mut self.model;
-        if model.dialog.is_some() {
-            model.dialog = None;
-        } else if model.palette.open {
-            model.palette.open = false;
-        } else if model.new_machine.open {
-            model.new_machine.open = false;
-        } else if model.report.open {
-            model.report.open = false;
-        } else if model.areas.new_machine.is_open() || model.areas.dialogs.open.is_some() {
+        match top(model) {
+            Layer::Question => model.dialog = None,
+            Layer::Palette => model.palette.open = false,
+            Layer::NewMachine => model.new_machine.open = false,
+            Layer::Report => model.report.open = false,
             // The host's own to close.
-        } else if self.log_open {
-            self.log_open = false;
-        } else if model.settings.open {
-            model.settings.open = false;
-            // The page under it, which scrolls in its place.
-            self.page_turned();
+            Layer::AreaNewMachine | Layer::AreaDialogs => {}
+            Layer::Page if self.log_open => self.log_open = false,
+            Layer::Page if model.settings.open => {
+                model.settings.open = false;
+                // The page under it, which scrolls in its place.
+                self.page_turned();
+            }
+            Layer::Page => {}
         }
         self.model.more_menu_open = false;
         self.drop_menu();
@@ -495,6 +500,8 @@ impl GuesthouseView {
                 }
                 cx.notify();
             }
+            // It would open under the question unseen, and take the keys once that is answered.
+            UiAction::OpenPalette if self.model.dialog.is_some() => return,
             UiAction::OpenPalette => {
                 self.close_menu();
                 self.palette_scroll.set_offset(Point::default());
@@ -521,32 +528,6 @@ impl GuesthouseView {
             _ => {}
         }
         (self.on_action)(action);
-    }
-}
-
-/// Whether the host has a sheet open. The Activity Log, the window's own, is under all of them.
-fn has_sheet(model: &AppModel) -> bool {
-    model.dialog.is_some()
-        || model.palette.open
-        || model.new_machine.open
-        || model.report.open
-        || model.areas.new_machine.is_open()
-        || model.areas.dialogs.open.is_some()
-}
-
-/// Whether the sheet `field` is on is open; `None` for a field of a page.
-fn its_sheet_open(model: &AppModel, field: TextFieldId) -> Option<bool> {
-    match field {
-        TextFieldId::PaletteSearch => Some(model.palette.open),
-        TextFieldId::NewMachineName
-        | TextFieldId::NewMachineInstaller
-        | TextFieldId::NewMachineUser
-        | TextFieldId::NewMachineLocation
-        | TextFieldId::NewMachineShareFolder => Some(model.new_machine.open),
-        TextFieldId::ReportNote | TextFieldId::ReportContact => Some(model.report.open),
-        TextFieldId::NewMachine(_) => Some(model.areas.new_machine.is_open()),
-        TextFieldId::Dialogs(_) => Some(model.areas.dialogs.open.is_some()),
-        _ => None,
     }
 }
 

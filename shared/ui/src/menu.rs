@@ -10,6 +10,7 @@ use crate::icon_tiles;
 use crate::local::{Act, Local, MenuKind};
 use crate::model::{AppModel, MachineIcon, MachineVm, TabId, UiAction};
 use crate::theme::{Palette, ThemeFlavor};
+use crate::view::layers::has_sheet;
 use gpui::{
     Anchor, AnyElement, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Rgba, Role, SharedString, StatefulInteractiveElement, Styled, anchored, deferred, div,
@@ -94,23 +95,26 @@ fn app_entries(model: &AppModel, is_dark: bool) -> Vec<Entry> {
         if is_dark { ("Light Theme", ThemeFlavor::Light) } else { ("Dark Theme", ThemeFlavor::Dark) };
     out.push(Entry::send(label, UiAction::SetTheme(other)));
 
+    // What opens a sheet or a page would open it under the sheet that is there, unseen.
+    let covered = has_sheet(model);
     // The rest of the menu where the host has one (Mac and Linux), and its two entries where not.
-    let settings = Entry::send("Settings…", UiAction::OpenSettings);
-    let report = Entry::send("Send Report…", UiAction::OpenReport);
+    let settings = Entry::send("Settings…", UiAction::OpenSettings).unless(covered);
+    let report = Entry::send("Send Report…", UiAction::OpenReport).unless(covered);
     if !model.areas.dialogs.menu {
         out.extend([settings.after_line(), report]);
         return out;
     }
-    out.push(Entry::send("Import Machine…", dialogs(DialogsAction::Import)).after_line());
+    let opens = |label, action| Entry::send(label, dialogs(action)).unless(covered);
+    out.push(opens("Import Machine…", DialogsAction::Import).after_line());
     out.push(settings);
-    out.push(Entry::send("Show Log", dialogs(DialogsAction::OpenLog)).after_line());
+    out.push(opens("Show Log", DialogsAction::OpenLog).after_line());
     out.push(report);
     out.push(Entry::send("Check for Updates", UiAction::LookForUpdate));
     if !model.areas.dialogs.hide_run_setup {
-        out.push(Entry::send("Run Setup Again", dialogs(DialogsAction::RunSetup)));
+        out.push(opens("Run Setup Again", DialogsAction::RunSetup));
     }
-    out.push(Entry::send("Keyboard Shortcuts", dialogs(DialogsAction::OpenShortcuts)).after_line());
-    out.push(Entry::send("About Guesthouse", dialogs(DialogsAction::OpenAbout)));
+    out.push(opens("Keyboard Shortcuts", DialogsAction::OpenShortcuts).after_line());
+    out.push(opens("About Guesthouse", DialogsAction::OpenAbout));
     out
 }
 
@@ -205,7 +209,8 @@ fn switch_entries(model: &AppModel) -> Vec<Entry> {
     let mut all = Entry::send("All Machines", UiAction::ShowAllMachines(true)).after_line();
     all.end = format!("{} running", model.running_count());
     out.push(all);
-    out.push(Entry::send("New Machine…", UiAction::OpenNewMachine));
+    // New Machine open already would start anew, and what was filled in would be gone.
+    out.push(Entry::send("New Machine…", UiAction::OpenNewMachine).unless(has_sheet(model)));
     out
 }
 
@@ -376,6 +381,20 @@ mod tests {
         }
         model.areas.dialogs.hide_run_setup = true;
         assert!(!labels(MenuKind::App, &model).contains(&"Run Setup Again".to_owned()));
+    }
+
+    #[test]
+    fn under_a_sheet_the_app_menu_only_offers_what_can_be_seen_to_happen() {
+        let mut model = model();
+        let usable = |kind, model: &AppModel| -> Vec<String> {
+            entries(kind, model, false).into_iter().filter(|e| e.enabled).map(|e| e.label).collect()
+        };
+        assert_eq!(usable(MenuKind::App, &model), labels(MenuKind::App, &model));
+        model.palette.open = true;
+        assert_eq!(usable(MenuKind::App, &model), ["Hide Machine Bar", "Dark Theme"]);
+        model.areas.dialogs.menu = true;
+        assert_eq!(usable(MenuKind::App, &model), ["Hide Machine Bar", "Dark Theme", "Check for Updates"]);
+        assert_eq!(usable(MenuKind::Switch, &model), ["a", "b", "All Machines"]);
     }
 
     #[test]

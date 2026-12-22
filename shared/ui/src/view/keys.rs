@@ -1,6 +1,7 @@
 //! The window's keys: the palette's, an open menu's, the host's own, and a text field's.
 
 use super::GuesthouseView;
+use super::layers::{Layer, top};
 use crate::areas;
 use crate::fields;
 use crate::line_edit::{EditMods, KeyEditOutcome};
@@ -26,7 +27,8 @@ impl GuesthouseView {
             "enter" | "space" => {
                 let dark = self.is_dark(window);
                 let acts = self.menu_at.and_then(|at| {
-                    menu::entries(kind, &self.model, dark).into_iter().nth(at).map(|entry| entry.acts)
+                    let entry = menu::entries(kind, &self.model, dark).into_iter().nth(at)?;
+                    entry.enabled.then_some(entry.acts)
                 });
                 if let Some(acts) = acts {
                     self.change(Local::CloseMenu, cx);
@@ -59,7 +61,8 @@ impl GuesthouseView {
 
         // Ctrl+K (or Cmd+K on macOS) opens the palette, and closes it again.
         if mods.ctrl && !mods.alt && key == "k" {
-            let action = if self.model.palette.open { UiAction::CloseModal } else { UiAction::OpenPalette };
+            let open = top(&self.model) == Layer::Palette;
+            let action = if open { UiAction::CloseModal } else { UiAction::OpenPalette };
             self.emit_action(action, window, cx);
             cx.stop_propagation();
             return;
@@ -85,7 +88,7 @@ impl GuesthouseView {
             return;
         }
 
-        if self.model.palette.open && matches!(key, "up" | "down" | "enter") {
+        if top(&self.model) == Layer::Palette && matches!(key, "up" | "down" | "enter") {
             let action = match key {
                 "up" => UiAction::PaletteMove(-1),
                 "down" => UiAction::PaletteMove(1),
