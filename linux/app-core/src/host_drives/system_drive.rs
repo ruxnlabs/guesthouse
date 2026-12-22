@@ -37,6 +37,15 @@ pub struct Sectors {
     pub physical: u32,
 }
 
+/// What a window says of a drive a machine is to start from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    Fits,
+    /// Only the udev rule is missing.
+    NeedsAccess,
+    Refused(String),
+}
+
 /// How a drive goes on the guest's line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartDrive {
@@ -258,56 +267,93 @@ fn needs_nvidia(machine: &Machine) -> Option<String> {
     (machine.windows_maker() != Some(GpuMaker::Nvidia)).then(|| FOR_NVIDIA.to_owned())
 }
 
+/// The first thing that stands against starting `machine` from `host`, but for this user's access.
+fn unfit(context: &Context, machine: &Machine, host: &HostDrive, others: &[Machine]) -> Option<String> {
+    against(context, machine, host, others).into_iter().next().or_else(|| no_windows(context, host))
+}
+
 /// The drive the user gave as this machine can keep it, or the first thing that stands against it.
 pub fn choose(context: &Context, machine: &Machine, given: &str) -> Result<SystemDrive> {
     if let Some(problem) = needs_nvidia(machine) {
         return Err(Failure(problem));
     }
     let host = find(context, given)?;
-    let mut found = against(context, machine, &host, &all_others(context, machine));
-    found.extend(no_windows(context, &host));
-    // Last, as a rule for a drive that can't be used anyway would be of no use.
-    found.extend(access_problem(context, &host));
-    match found.into_iter().next() {
+    // Access is last, as a rule for a drive that can't be used anyway would be of no use.
+    let problem = unfit(context, machine, &host, &all_others(context, machine))
+        .or_else(|| access_problem(context, &host));
+    match problem {
         Some(problem) => Err(Failure(problem)),
         None => Ok(SystemDrive::new(host.id.clone(), table_of(context, &host))),
     }
 }
 
+/// Each of this PC's drives, with whether `machine` can be set to start from it.
+pub fn offer(context: &Context, machine: &Machine) -> Vec<(HostDrive, Standing)> {
+    let others = all_others(context, machine);
+    let standing = |host: &HostDrive| {
+        let problem = needs_nvidia(machine).or_else(|| unfit(context, machine, host, &others));
+        match problem {
+            Some(problem) => Standing::Refused(problem),
+            None if access_problem(context, host).is_some() => Standing::NeedsAccess,
+            None => Standing::Fits,
+        }
+    };
+    let drives = host_drives(context).into_iter();
+    drives.map(|host| (host.clone(), standing(&host))).collect()
+}
+
+/// How the drive this machine starts from stands now, or nothing for a machine with an image.
+pub fn standing(context: &Context, machine: &Machine) -> Option<Standing> {
+    machine.system_drive.as_ref()?;
+    let (unfit, access) = stands_against(context, machine);
+    Some(match unfit.into_iter().next() {
+        Some(problem) => Standing::Refused(problem),
+        None if access.is_some() => Standing::NeedsAccess,
+        None => Standing::Fits,
+    })
+}
+
 /// Why the drive this machine starts from can't be used now. Empty for a machine with an image.
 pub fn system_drive_problems(context: &Context, machine: &Machine) -> Vec<String> {
-    let Some(system) = &machine.system_drive else { return Vec::new() };
+    let (mut found, access) = stands_against(context, machine);
+    found.extend(access);
+    found
+}
+
+/// What stands against the drive itself, and then this user's access to it.
+fn stands_against(context: &Context, machine: &Machine) -> (Vec<String>, Option<String>) {
+    let only = |problem: String| (vec![problem], None);
+    let Some(system) = &machine.system_drive else { return (Vec::new(), None) };
     let id = &system.id;
     if !system.partitions.is_empty() {
-        return vec![format!(
+        return only(format!(
             "This machine was set to start from some partitions of the drive {id}, and this version of \
              Guesthouse only starts one from a whole drive. Set it back to its disk image, or choose a drive."
-        )];
+        ));
     }
     if !system.is_whole_and_known() {
-        return vec![format!(
+        return only(format!(
             "An earlier version of Guesthouse set this machine to start from the drive {id}. Choose the drive \
              once more, so this one notes which it is: guesthouse-vm set {} system-drive {id}",
             machine.id
-        )];
+        ));
     }
     if let Some(problem) = needs_nvidia(machine) {
-        return vec![problem];
+        return only(problem);
     }
     let missing = || {
-        vec![format!(
+        only(format!(
             "The drive {id}, which this machine starts from, is missing. Plug it in again, or set the \
              machine back to its disk image."
-        )]
+        ))
     };
     let Some(name) = kernel_name(context, id) else { return missing() };
     let host = match find(context, id) {
         Ok(host) if host.kernel_name == name => host,
         Ok(_) => return missing(),
-        Err(failure) => return vec![failure.0],
+        Err(failure) => return only(failure.0),
     };
     let mut found = against(context, machine, &host, &all_others(context, machine));
-    found.extend(access_problem(context, &host));
     if table_of(context, &host) != system.table {
         found.insert(
             0,
@@ -317,7 +363,7 @@ pub fn system_drive_problems(context: &Context, machine: &Machine) -> Vec<String
             ),
         );
     }
-    found
+    (found, access_problem(context, &host))
 }
 
 #[cfg(test)]

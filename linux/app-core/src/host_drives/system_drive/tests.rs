@@ -281,6 +281,41 @@ fn a_drive_this_user_cannot_open_comes_with_the_one_rule_that_allows_it() {
 }
 
 #[test]
+fn each_drive_is_offered_with_what_stands_against_it() {
+    let scratch = Scratch::new();
+    let context = pc_with_windows(&scratch);
+    fake_disk(&scratch, "sdq", "65:0", 2_000_000, "Data");
+    sectors_of(&scratch, "sdq", "512", "512");
+    name_it(&scratch, "ata-Data_1", "sdq");
+    let on_drive = Machine { system_drive: chosen(), ..machine("win") };
+    let standings = |machine: &Machine| {
+        let offered = offer(&context, machine).into_iter();
+        offered.map(|(host, standing)| (host.id, standing)).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let offered = standings(&machine("win"));
+    assert_eq!(offered[DRIVE], Standing::Fits);
+    let Standing::Refused(why) = &offered["ata-Data_1"] else { panic!("no Windows is on it") };
+    assert!(why.contains("no GPT partition table"), "{why}");
+    assert_eq!(
+        (standing(&context, &machine("win")), standing(&context, &on_drive)),
+        (None, Some(Standing::Fits))
+    );
+
+    scratch.write("mountinfo", "22 1 259:72 / /mnt/win rw - ntfs3 /dev/nvme7n1p2 rw\n");
+    let Standing::Refused(why) = &standings(&machine("win"))[DRIVE] else { panic!("it is mounted") };
+    assert!(why.contains("is mounted at /mnt/win"), "{why}");
+    assert_eq!(standing(&context, &on_drive), Some(Standing::Refused(why.clone())));
+    scratch.write("mountinfo", "");
+
+    if rustix::process::getuid().is_root() {
+        return; // Root opens anything.
+    }
+    fs::set_permissions(scratch.path("dev/nvme7n1"), fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(standings(&machine("win"))[DRIVE], Standing::NeedsAccess);
+    assert_eq!(standing(&context, &on_drive), Some(Standing::NeedsAccess));
+}
+
+#[test]
 fn a_link_to_another_drive_under_the_kept_name_is_not_followed_blindly() {
     let scratch = Scratch::new();
     let context = pc_with_windows(&scratch);
