@@ -30,6 +30,12 @@ const SLOW_DECODER: &str = "#!/bin/sh\n\
     trap 'sleep 1; exit 0' TERM\n\
     while [ -e \"$0\" ]; do sleep 0.1; done\n";
 
+/// A helper that needs a second to end and takes its socket with it, as the real ones do.
+const SLOW_HELPER: &str = "#!/bin/sh\n\
+    : > \"$1\"\n\
+    trap 'sleep 1; rm -f \"$1\"; exit 0' TERM\n\
+    while [ -e \"$0\" ]; do sleep 0.1; done\n";
+
 struct Support(PathBuf);
 
 impl Drop for Support {
@@ -257,6 +263,35 @@ fn a_run_whose_folder_was_taken_over_ends_only_its_own_processes() {
         assert_eq!(support.named(file).pid, sleeper.0.id() as i32);
     }
     assert!(support.run().join("vdec.sock").exists());
+}
+
+#[test]
+fn slow_helpers_of_an_adopted_run_leave_the_next_runs_sockets() {
+    let support = Support::new();
+    let mut vmm = support.sleeper("machine.pid");
+    let script = support.script("slow-helper", SLOW_HELPER);
+    let mut helpers = ["audio", "net", "usb"].map(|name| {
+        let socket = support.run().join(format!("{name}-sup.sock"));
+        let child = Command::new(&script).arg(&socket).spawn().unwrap();
+        let pid = process::identify(child.id() as i32).unwrap();
+        process::write_file(&support.run().join(format!("{name}-helper.pid")), &pid).unwrap();
+        wait_for("the helper", || socket.exists());
+        Sleeper(child)
+    });
+    let app = support.agent();
+    vmm.0.kill().unwrap();
+    vmm.0.wait().unwrap();
+    wait_for("the end to be seen", || !support.run().join("machine.pid").exists());
+    let cli = support.agent();
+    start(&cli);
+    wait_for("the app's agent to be done with its run", || ended(&app));
+    for helper in &mut helpers {
+        wait_for("the first run's helpers to end", || !helper.runs());
+    }
+    thread::sleep(Duration::from_millis(300));
+    support.assert_whole();
+    assert!(op(&cli, "force_off").ok);
+    wait_for("the second run to end", || state_of(&cli) == "off");
 }
 
 #[test]

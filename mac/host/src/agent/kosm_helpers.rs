@@ -112,8 +112,12 @@ pub(super) fn named(run_dir: &Path) -> Vec<Pid> {
 /// Terminates any surviving `guesthouse-kosm-helper` processes recorded in `run_dir`
 /// and removes their PID and socket files. Safe to call when no helpers are left.
 pub(super) fn stop_leftovers(run_dir: &Path) {
-    for pid in named(run_dir) {
-        process::terminate(&pid);
+    let mut left = named(run_dir);
+    left.retain(process::terminate);
+    // Each removes its socket as it goes: not the one of a start that follows at once.
+    let deadline = Instant::now() + HELPER_STOP_TIMEOUT;
+    while left.iter().any(process::is_running) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(15));
     }
     for name in ALL_PID_FILES.iter().chain(&ALL_SOCK_FILES) {
         let _ = fs::remove_file(run_dir.join(name));

@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 const WAIT_POLL: Duration = Duration::from_millis(200);
 const START_WAIT: Duration = Duration::from_secs(40);
 const STOP_WAIT: Duration = Duration::from_secs(60);
+/// How long another process may be at clearing up after the run `stop` ended.
+const CLEAR_UP_WAIT: Duration = Duration::from_secs(10);
 
 fn fail(msg: impl Into<String>) -> Problem {
     Problem::Failed(msg.into())
@@ -235,7 +237,9 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
         if !process::is_running(&pid) {
-            finish_stopped_cleanup(machines, id, &run_dir, &pid_file);
+            if !finish_stopped_cleanup(machines, id, &run_dir, &pid_file, CLEAR_UP_WAIT) {
+                return Err(fail(format!("{} stopped, but something started it again.", machine.name)));
+            }
             writeln!(out, "{} stopped.", machine.name)?;
             return Ok(());
         }
@@ -244,15 +248,36 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     Err(fail(format!("Timed out waiting for {} to stop.", machine.name)))
 }
 
-fn finish_stopped_cleanup(machines: &Path, id: &str, run_dir: &Path, pid_file: &Path) {
-    // Without the lock an agent is at this already, or the next start is.
-    let Some(_held) = snapshots::lock_ended(machines, id) else { return };
+/// Clears up after a run that ended, or waits up to `limit` for the agent that is at it. False when
+/// the machine runs again: then nothing here is the ended run's.
+fn finish_stopped_cleanup(
+    machines: &Path,
+    id: &str,
+    run_dir: &Path,
+    pid_file: &Path,
+    limit: Duration,
+) -> bool {
+    let deadline = Instant::now() + limit;
+    let _held = loop {
+        if let Some(held) = snapshots::lock_ended(machines, id) {
+            break held;
+        }
+        if vmm::live_pid(run_dir).is_some() {
+            return false;
+        }
+        // The agent deletes a throwaway copy as it clears up.
+        if !machines.join(id).exists() || Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let _ = fs::remove_file(pid_file);
     let host_pid_file = run_dir.join("host.pid");
     if process::read_file(&host_pid_file).is_none_or(|p| !process::is_running(&p)) {
         let _ = fs::remove_file(&host_pid_file);
     }
     throwaway::cleanup_after_stop(machines, id, run_dir, true);
+    true
 }
 
 /// Deletes a stopped machine folder (requires `--yes`).
@@ -518,14 +543,28 @@ mod tests {
         fs::write(&pid_file, "999999\n").unwrap();
         fs::write(&host_pid_file, "999999\n").unwrap();
 
-        // An agent clears up already, or the next start has the folder: nothing here is ours then.
+        let finish = |limit| finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file, limit);
+
+        // An agent clears up already: nothing here is ours then.
         let busy = fs::File::open(&machine_dir).unwrap();
         busy.try_lock().unwrap();
-        finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file);
+        assert!(finish(Duration::from_millis(100)));
         assert!(machine_dir.exists() && pid_file.exists() && host_pid_file.exists());
-        drop(busy);
 
-        finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file);
+        // The machine runs again.
+        let own = process::identify(std::process::id() as i32).unwrap();
+        process::write_file(&pid_file, &own).unwrap();
+        assert!(!finish(Duration::from_secs(30)));
+        assert!(machine_dir.exists() && pid_file.exists());
+        fs::write(&pid_file, "999999\n").unwrap();
+
+        // The agent is done while this waits for it.
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(busy);
+        });
+        assert!(finish(Duration::from_secs(30)));
+        done.join().unwrap();
 
         assert!(!machine_dir.exists(), "delete-when-stopped folder should be removed");
         assert!(!run_dir.exists(), "run folder for deleted throwaway copy should be removed");
