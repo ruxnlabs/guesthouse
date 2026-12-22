@@ -425,6 +425,9 @@ impl SizeFollow {
         let wait = match need.w > screen.w || need.h > screen.h {
             true if self.calm && !sizing => GROW_OPENED,
             true => GROW_STILL,
+            // The first size is set before the first window is there, if it can be: Windows shows black
+            // for a second after it, and with the longer wait that was under the window (seen).
+            false if self.asked.is_none() => GROW_OPENED,
             false => SHRINK_STILL,
         };
         if now.duration_since(since) < wait {

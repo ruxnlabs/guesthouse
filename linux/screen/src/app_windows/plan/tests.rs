@@ -209,6 +209,23 @@ fn the_screen_grows_soon_and_shrinks_late_to_what_the_windows_need() {
 }
 
 #[test]
+fn the_first_size_is_set_at_once_when_it_is_smaller_too() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let machine = Size { w: 3840, h: 2160 };
+    let need = Size { w: 2560, h: 1488 };
+    let mut follow = SizeFollow::default();
+    assert_eq!(follow.look(Some(need), machine, false, at(0)), None);
+    assert_eq!(follow.look(Some(need), machine, false, at(100)), Some(need), "no window is there yet");
+    let large = Size { w: 5120, h: 1488 };
+    assert_eq!(follow.look(Some(large), need, false, at(3000)), None);
+    assert_eq!(follow.look(Some(large), need, false, at(3100)), Some(large));
+    assert_eq!(follow.look(Some(need), large, false, at(9000)), None);
+    assert_eq!(follow.look(Some(need), large, false, at(9100)), None, "later ones wait as ever");
+    assert_eq!(follow.look(Some(need), large, false, at(14000)), Some(need));
+}
+
+#[test]
 fn a_program_that_was_opened_gets_its_room_at_once_and_a_window_being_sized_waits() {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
