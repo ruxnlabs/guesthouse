@@ -31,7 +31,7 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
         let name = &m.name;
         let power = match m.status {
             MachineStatus::Paused => Some(("continue", "Continue", "")),
-            MachineStatus::Running => Some(("toggle", "Shut Down", "Cmd+Shift+Q")),
+            MachineStatus::Running => Some(("toggle", "Shut Down", "")),
             _ if m.can_start => Some(("toggle", "Start", "Cmd+Return")),
             _ => None,
         };
@@ -62,10 +62,12 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
         let about = "Every machine with its picture and state";
         entries.push(entry(ALL_MACHINES, "Machines", "All Machines", about, ""));
     }
-    if input.active_machine.is_some() {
-        for tab in input.tabs {
+    if let Some(m) = input.active_machine {
+        for (nth, tab) in input.tabs.iter().enumerate() {
             let key = format!("tab:{}", tab.label());
-            entries.push(entry(&key, "Tabs", tab.label(), "Switch tab", ""));
+            // An installation's page stands in place of the tabs, and their keys rest until it is left.
+            let keys = if m.install_view.is_none() { tab_keys(nth) } else { String::new() };
+            entries.push(entry(&key, "Tabs", tab.label(), "Switch tab", &keys));
         }
     }
     for (id, title, sub, sc) in [
@@ -101,6 +103,11 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
     let selected = if entries.is_empty() { 0 } else { input.selected.min(entries.len() - 1) };
 
     PaletteVm { open: true, query: input.query.to_string(), selected, entries }
+}
+
+/// The keys that show the machine's page at `nth` in the title bar's order, counted from 0.
+pub fn tab_keys(nth: usize) -> String {
+    format!("Cmd+{}", nth + 1)
 }
 
 fn entry(key: &str, group: &str, title: &str, subtitle: &str, shortcut: &str) -> PaletteEntryVm {
