@@ -3,8 +3,8 @@
 //! scratch store; tasks (grow, snapshots, duplicate, export) are only seen asked for, never run.
 
 use super::{act, app_with, machines, run_jobs};
-use crate::actions::storage::{Read, keep_up};
-use crate::app::App;
+use crate::actions::storage::{Read, StorageMsg, keep_up};
+use crate::app::{App, Message};
 use guesthouse_app_core::machine::load;
 use guesthouse_app_core::snapshots::Snapshot;
 use guesthouse_app_core::tasks::{State, Status};
@@ -297,6 +297,23 @@ fn a_duplicate_says_its_cost_first_and_throwaway_comes_with_its_delete() {
         None => assert!(model.toast.as_ref().unwrap().is_error),
         other => panic!("{other:?}"),
     }
+}
+
+/// The question is in Copies, the page's last card, and Overview's menu asks it too.
+#[test]
+fn a_duplicate_s_question_brings_the_page_to_its_end() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::SelectTab(TabId::Storage));
+    assert_eq!(act(&mut app, storage(StorageAction::Duplicate)).page_to_end, 1);
+    let cost = |app: &mut App| {
+        let planned = Ok(("Copy".to_owned(), "It takes no room.".to_owned()));
+        app.update(Message::Storage(StorageMsg::Planned("w11".into(), planned)));
+        crate::view_model::build(app).page_to_end
+    };
+    assert_eq!(cost(&mut app), 2, "the cost makes the question taller");
+    act(&mut app, UiAction::SelectTab(TabId::Overview));
+    assert_eq!(cost(&mut app), 2, "another page stays where it is");
 }
 
 #[test]

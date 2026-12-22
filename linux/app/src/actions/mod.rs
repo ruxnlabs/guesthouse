@@ -175,18 +175,21 @@ pub fn act(app: &mut App, action: UiAction) {
     }
 }
 
-/// Closes the sheet over the page, or Settings when there is none. New Machine closes its topmost part
-/// by itself, and stays while it makes a machine.
+/// Closes the one thing on top, in the order the window draws them, and what is under it stays: a
+/// question, the palette, New Machine, the Dialogs area's sheet, and Settings, which is a page. New
+/// Machine closes its topmost part by itself, and stays while it makes a machine.
 fn close_modal(app: &mut App) {
     app.more_menu_open = false;
-    if !dialogs::sheet_open(app) {
-        app.leave_settings();
+    if app.question.take().is_some() || app.palette.take().is_some() {
         return;
     }
-    new_machine::close(app);
-    app.palette = None;
-    app.question = None;
-    dialogs::close(app);
+    if app.areas.new_machine.is_open() {
+        new_machine::close(app);
+    } else if app.areas.dialogs.open.is_some() {
+        dialogs::close(app);
+    } else {
+        app.leave_settings();
+    }
 }
 
 fn open(app: &mut App, what: &str) {

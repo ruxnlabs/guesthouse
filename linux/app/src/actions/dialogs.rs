@@ -87,13 +87,10 @@ pub fn close(app: &mut App) {
 /// setup's, the recipe viewer, the Dialogs area's). A key that opens one then does nothing, as in the
 /// GTK app, and Escape closes it. Settings is a page, not one of them.
 pub(super) fn sheet_open(app: &App) -> bool {
-    let new_machine = &app.areas.new_machine;
     app.palette.is_some()
         || app.question.is_some()
         || app.areas.dialogs.open.is_some()
-        || new_machine.dialog.is_some()
-        || new_machine.setup.is_some()
-        || new_machine.viewer.is_some()
+        || app.areas.new_machine.is_open()
 }
 
 pub(super) fn show(app: &mut App, open: Open) {

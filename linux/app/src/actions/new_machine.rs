@@ -39,6 +39,13 @@ pub struct NewMachineState {
     pub unstarted: std::collections::HashSet<String>,
 }
 
+impl NewMachineState {
+    /// Whether any of its sheets is open: New Machine, first-run setup or the recipe viewer.
+    pub fn is_open(&self) -> bool {
+        self.dialog.is_some() || self.setup.is_some() || self.viewer.is_some()
+    }
+}
+
 impl std::fmt::Debug for NewMachineState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NewMachineState").finish_non_exhaustive()

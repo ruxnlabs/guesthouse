@@ -1,8 +1,9 @@
 //! The command palette: what it lists, the page each entry turns to, and what running one does.
 
 use super::{act, app_with, machines};
-use crate::app::App;
+use crate::app::{App, Question};
 use guesthouse_app_core::testing::Scratch;
+use guesthouse_ui::areas::dialogs::DialogsAction;
 use guesthouse_ui::{AppModel, PaletteEntryVm, TabId, TextFieldId, UiAction};
 
 fn entry<'a>(model: &'a AppModel, title: &str) -> &'a PaletteEntryVm {
@@ -100,4 +101,32 @@ fn the_machine_bar_is_turned_over_from_the_palette() {
     assert_eq!(model.toast.unwrap().message, "Bar hidden. Switch machines from the title bar.");
     let model = run(&mut app, "Show Machine Bar", false);
     assert!(model.machine_bar && model.toast.is_none(), "back, and no longer said to be hidden");
+}
+
+/// Each lies over the next, as the window draws them: Escape on the palette keeps a half filled-in New
+/// Machine.
+#[test]
+fn one_thing_closes_at_a_time_from_the_top() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenSettings);
+    act(&mut app, UiAction::Dialogs(DialogsAction::OpenAbout));
+    act(&mut app, UiAction::OpenNewMachine);
+    act(&mut app, UiAction::OpenPalette);
+    app.question = Some(Question::ForceOff("w11".into()));
+    let open = |model: &AppModel| {
+        [
+            model.dialog.is_some(),
+            model.palette.open,
+            model.areas.new_machine.is_open(),
+            model.areas.dialogs.open.is_some(),
+            model.settings.open,
+        ]
+    };
+    assert_eq!(open(&crate::view_model::build(&app)), [true; 5]);
+    for closed in 1..=5 {
+        let model = act(&mut app, UiAction::CloseModal);
+        let expected: Vec<bool> = (0..5).map(|n| n >= closed).collect();
+        assert_eq!(open(&model).to_vec(), expected);
+    }
 }

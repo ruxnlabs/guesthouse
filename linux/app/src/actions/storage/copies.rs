@@ -12,7 +12,7 @@ use guesthouse_app_core::import::import as import_file;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::throwaway::set_throwaway;
 use guesthouse_ui::areas::storage::{StorageAction, StorageAsk};
-use guesthouse_ui::{FileFilter, PathKind};
+use guesthouse_ui::{FileFilter, PathKind, TabId};
 use std::path::PathBuf;
 
 /// Works out what the copy costs first, as that is what the question says.
@@ -29,6 +29,8 @@ pub(super) fn plan_duplicate(app: &mut App, machine: &Machine) {
             delete: false,
         },
     );
+    // The question is in Copies, the page's last card.
+    app.page_to_end += 1;
     let machine = machine.clone();
     app.jobs.spawn(format!("plan copy {id}"), move |context| {
         let name = copy_name(&machine);
@@ -46,6 +48,11 @@ pub(super) fn planned(app: &mut App, id: &str, planned: Result<(String, String),
             {
                 *name = suggested;
                 *cost = Some(cost_text);
+                // What it costs makes the question taller. Another page may show by now.
+                let elsewhere = app.settings_open || app.all_machines || app.tab != TabId::Storage;
+                if !elsewhere && app.current().is_some_and(|entry| entry.machine.id == id) {
+                    app.page_to_end += 1;
+                }
             }
         }
         Err(problem) => {
