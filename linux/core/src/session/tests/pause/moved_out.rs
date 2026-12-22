@@ -1,6 +1,6 @@
 //! A paused guest's video memory going to host RAM and back on a card whose driver can't move it.
 
-use super::*;
+use super::super::*;
 use crate::session::moved_out::WORTH_MOVING;
 
 const BIG: u64 = 4 * WORTH_MOVING;
@@ -107,7 +107,7 @@ fn what_is_small_locked_or_fed_by_the_guest_itself_stays_on_the_card() {
 
 #[test]
 fn the_display_drivers_slots_stay_as_the_viewer_holds_their_files() {
-    let (session, _) = super::indirect::registered();
+    let (session, _) = super::super::indirect::registered();
     let mut session = prepared(session);
     let slots: Vec<_> = session.frames.indirect.as_ref().unwrap().slots.clone();
     assert!(slots.iter().all(|slot| slot.size >= WORTH_MOVING));

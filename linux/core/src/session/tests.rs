@@ -216,7 +216,6 @@ mod indirect;
 mod io_space;
 mod map_bounds;
 mod memory_told;
-mod moved_out;
 mod opening;
 mod pause;
 mod range_view;
