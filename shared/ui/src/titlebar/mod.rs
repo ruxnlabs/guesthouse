@@ -212,7 +212,7 @@ pub(crate) fn render_titlebar(cx: &PageCx, chrome: &Chrome, window: &Window) -> 
         .w_full()
         .h(px(TITLE_BAR))
         .flex_shrink_0()
-        .bg(p.sidebar_bg)
+        .bg(p.bar_bg)
         .border_b_1()
         .border_color(p.border)
         .when(chrome.corner > px(0.0), |d| d.rounded_t(chrome.corner))

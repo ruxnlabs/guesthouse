@@ -49,7 +49,7 @@ pub fn resolve_flavor(flavor: ThemeFlavor, os: WindowAppearance) -> ThemeFlavor 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
-    pub sidebar_bg: Rgba,
+    pub bar_bg: Rgba,
     pub main_bg: Rgba,
     pub card_bg: Rgba,
     pub modal_bg: Rgba,
@@ -119,7 +119,7 @@ impl Palette {
         let p = ThemePalette::build(flavor, accent, backdrop, custom, os_is_dark, true);
         Self {
             is_dark: p.is_dark,
-            sidebar_bg: to_gpui(p.sidebar_bg),
+            bar_bg: to_gpui(p.bar_bg),
             main_bg: to_gpui(p.main_bg),
             card_bg: to_gpui(p.card_bg),
             modal_bg: to_gpui(p.modal_bg),
@@ -220,7 +220,7 @@ mod tests {
             WindowAppearance::Dark,
         );
         assert!(p.is_dark);
-        assert!(p.sidebar_bg.a >= 0.75);
+        assert!(p.bar_bg.a >= 0.75);
         assert!(p.main_bg.a >= 0.80);
 
         let solid = Palette::build(

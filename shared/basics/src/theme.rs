@@ -345,7 +345,7 @@ impl FlavorTokens {
 pub struct ThemePalette {
     pub is_dark: bool,
     /// The title bar.
-    pub sidebar_bg: Color,
+    pub bar_bg: Color,
     /// The page under the cards.
     pub main_bg: Color,
     pub card_bg: Color,
@@ -434,7 +434,7 @@ impl ThemePalette {
 
         Self {
             is_dark: t.is_dark,
-            sidebar_bg: Color::from_rgb_alpha(t.bar, bar_a),
+            bar_bg: Color::from_rgb_alpha(t.bar, bar_a),
             main_bg: Color::from_rgb_alpha(t.page, page_a),
             card_bg: Color::from_rgb_alpha(t.card, card_a),
             modal_bg: Color::from_rgb_alpha(t.sheet, if opaque_modals { 1.0 } else { sheet_a }),
