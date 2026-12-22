@@ -115,7 +115,9 @@ fn a_mode_that_begins_with_two_frames_and_no_more_is_taken_for_black_longer() {
     assert_eq!(between.still_for(), BLACK_STILL, "two at once");
     between.frame_came(new, at(1004));
     assert_eq!(between.still_for(), BLACK_STILL, "looked at again, it is no later frame");
-    between.frame_came(new, at(1028));
+    between.frame_came(new, at(1099));
+    assert_eq!(between.still_for(), BLACK_STILL, "a slow card spreads them");
+    between.frame_came(new, at(1105));
     assert_eq!(between.still_for(), LEFT_OUT_STILL, "Windows goes on drawing");
     // The end of the wait forgets the change and not the frames: a new scale has the same size.
     between.screen_changed(at(1100));

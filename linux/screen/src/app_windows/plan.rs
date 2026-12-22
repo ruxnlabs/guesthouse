@@ -303,10 +303,10 @@ pub const MODE_MOST: Duration = Duration::from_secs(4);
 /// followed.
 pub const LEFT_OUT_STILL: Duration = Duration::from_millis(500);
 /// Windows can begin a mode with one or two black frames and send the next 1.7 seconds later, mostly at
-/// the first change after a start (measured on an NVIDIA and an AMD card). They come within 4 ms; when
-/// it goes on drawing there are more after them. So frames that all came this soon are taken for the
-/// black ones, and the windows keep the picture they have for the longer time.
-pub const FIRST_FRAMES: Duration = Duration::from_millis(20);
+/// the first change after a start (measured on an NVIDIA and an AMD card). They come close together, and
+/// when it goes on drawing there are more after this time. So frames that all came this soon are taken
+/// for the black ones, and the windows keep the picture they have for the longer time.
+pub const FIRST_FRAMES: Duration = Duration::from_millis(100);
 pub const BLACK_STILL: Duration = Duration::from_millis(2200);
 
 /// The guest between two modes of its screen. Windows takes its monitor away for the change, and the
