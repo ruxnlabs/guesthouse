@@ -6,6 +6,7 @@
 use guesthouse_app_core::actions::rebooted;
 use guesthouse_app_core::actions::running_tools::owed;
 use guesthouse_app_core::context::Context;
+use guesthouse_app_core::host::ram_now;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Machine, load_all};
 use guesthouse_app_core::machine_use::{self, Counters};
@@ -65,7 +66,9 @@ pub struct Report {
     pub deleted: Vec<String>,
     /// Each picture written since the last look: when, and its PNG.
     pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
-    /// What the kernel had counted for each running machine's QEMU, and when it was read.
+    /// This PC's memory, all of it and what is available, in bytes.
+    pub ram: Option<(u64, u64)>,
+    /// What the kernel had counted for each machine's QEMU, a paused one's too, and when it was read.
     pub counters: BTreeMap<String, (Instant, Counters)>,
     /// What this PC has got since each running Windows machine's start, that its next start brings it.
     pub waiting: BTreeMap<String, String>,
@@ -131,8 +134,7 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         Some((machine.id.clone(), (written, fs::read(&file).ok()?)))
     };
     let counted = |(id, found): (&String, &Status)| {
-        let qemu = found.qemu.filter(|_| found.state == State::Running)?;
-        Some((id.clone(), (Instant::now(), machine_use::read(context, qemu.pid)?)))
+        Some((id.clone(), (Instant::now(), machine_use::read(context, found.qemu?.pid)?)))
     };
     let waiting = |machine: &Machine| {
         let running = statuses[&machine.id].state == State::Running;
@@ -147,6 +149,7 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         })
         .collect();
     Report {
+        ram: ram_now(context),
         counters: statuses.iter().filter_map(counted).collect(),
         waiting: machines.iter().filter_map(waiting).collect(),
         tools_owed: running

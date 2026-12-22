@@ -88,9 +88,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         graphics_detail,
         network_detail: network_detail(machine),
         specs: super::specs::specs(app, entry),
-        // The card needs what the rest of this PC takes now, which nothing here reads. What this machine
-        // holds is among `use_rows`.
-        memory: None,
+        memory: super::memory::share(app, entry),
         install_step: (status.state == State::Installing && !status.step.is_empty())
             .then(|| status.step.clone()),
         preview_image: entry.picture.as_ref().map(|(_, image)| image.clone()),

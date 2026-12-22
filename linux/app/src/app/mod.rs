@@ -143,6 +143,8 @@ pub struct App {
     pub sign_in_shown: Option<String>,
     /// A VM runs in every slot, so no machine can start.
     pub vm_running: bool,
+    /// This PC's memory at the last look, all of it and what was available, in bytes.
+    pub ram: Option<(u64, u64)>,
     pub watch: refresh::Watch,
     /// The app's own saves of machine files, so a look begun before one isn't taken over it.
     pub writes: u64,
@@ -215,6 +217,7 @@ impl App {
             question: None,
             sign_in_shown: None,
             vm_running: false,
+            ram: None,
             watch: refresh::Watch::default(),
             writes: 0,
             updates: updates::Updates::default(),

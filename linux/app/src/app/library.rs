@@ -45,6 +45,7 @@ impl App {
     pub(super) fn took_look(&mut self, report: Report) {
         self.watch.reading = false;
         self.vm_running = report.vm_running;
+        self.ram = report.ram;
         for id in &report.deleted {
             self.removed(id);
         }

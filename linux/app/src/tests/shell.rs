@@ -135,6 +135,7 @@ fn look_only_starts_nothing_by_itself_but_a_click_still_acts() {
         vm_running: false,
         deleted: Vec::new(),
         pictures: Default::default(),
+        ram: None,
         counters: Default::default(),
         waiting: Default::default(),
         tools_owed: Default::default(),

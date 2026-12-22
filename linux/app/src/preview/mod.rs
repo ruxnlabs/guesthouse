@@ -179,6 +179,8 @@ pub fn run_if_asked() -> Option<ExitCode> {
         shown: Arc::default(),
     });
     app.update(Message::Loaded(machines(), Vec::new()));
+    // Made up as the machines' own figures are, so Overview's memory card shows.
+    app.ram = Some((64 << 30, 41 << 30));
     app.update(Message::WindowOpened);
     if let Some(theme) = std::env::var(THEME).ok().and_then(|theme| ThemeFlavor::from_id(&theme)) {
         app.look.theme = theme;

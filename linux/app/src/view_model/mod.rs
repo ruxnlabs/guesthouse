@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dialogs;
 pub mod display;
 mod library;
+mod memory;
 mod modals;
 pub mod network;
 pub mod new_machine;
