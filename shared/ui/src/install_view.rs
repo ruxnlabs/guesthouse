@@ -11,6 +11,7 @@ use crate::local::NEWS;
 use crate::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus, MachineVm, UiAction,
 };
+use crate::overview::stop_button;
 use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor};
 use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement,
@@ -85,10 +86,17 @@ fn head(page: &Page) -> Div {
     let say = |words: String, color: Rgba, dot: Rgba| {
         chip(p).text_color(color).child(div().size(px(7.0)).rounded_full().bg(dot)).child(words)
     };
+    // While the system installs by itself nothing else stops a machine that hangs.
+    let power = || {
+        (m.can_stop && !m.power_menu.is_empty())
+            .then(|| stop_button(m, page.cx))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     let (state, buttons) = match &install.phase {
         InstallProgressPhase::Running => {
             let words = install.percent.map_or("Installing".to_owned(), |percent| format!("{percent}%"));
-            let mut buttons = Vec::new();
+            let mut buttons = power();
             if install.can_cancel {
                 let cancel = vec![UiAction::CancelInstall(m.key().to_owned())];
                 buttons.push(page.button("inst-cancel", "Cancel Install", BtnKind::Secondary, cancel));
@@ -101,7 +109,7 @@ fn head(page: &Page) -> Div {
             let under_way = MachineStatus::Installing { percent: None, label: String::new() };
             (say(words, p.amber, state_dot(&under_way, p)), buttons)
         }
-        InstallProgressPhase::Failed { .. } => (say("Install Failed".to_owned(), p.red, p.red), Vec::new()),
+        InstallProgressPhase::Failed { .. } => (say("Install Failed".to_owned(), p.red, p.red), power()),
         InstallProgressPhase::Done { .. } => {
             let seen = || mac_act(MacUiAction::MarkInstallSeen);
             let buttons = vec![

@@ -201,6 +201,8 @@ pub struct MachineVm {
     pub can_stop: bool,
     pub stop_label: String,
     pub can_screen: bool,
+    /// The machine has no screen to open at all, now or later: a Linux server.
+    pub no_screen: bool,
     pub can_rdp: bool,
     /// What the Remote Desktop row says. Empty with `can_rdp` false, the row is left out: a host
     /// with no Remote Desktop to open (the Linux app, as GTK's had none) shows nothing of it.
@@ -264,5 +266,12 @@ impl MachineVm {
     /// `AppModel::selected_machine` holds and what the window's machine actions carry.
     pub fn key(&self) -> &str {
         if self.id.is_empty() { &self.name } else { &self.id }
+    }
+
+    /// Whether the machine is up and has memory of the computer's now. One that doesn't respond is
+    /// among those that need attention, but can still be stopped, so it is up.
+    pub fn is_up(&self) -> bool {
+        self.status.holds_memory()
+            || (matches!(self.status, MachineStatus::NeedsSetup { .. }) && self.can_stop)
     }
 }

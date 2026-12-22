@@ -99,11 +99,13 @@ fn actions(m: &MachineVm, cx: &PageCx) -> Vec<AnyElement> {
         } else if m.can_stop {
             row.push(stop_button(m, cx));
         }
-        let watch = cx.on(UiAction::OpenScreen(key()));
-        row.push(
-            large_btn("ov-open-screen", "Watch It Install", BtnKind::Primary, m.can_screen, p, watch)
-                .into_any_element(),
-        );
+        if m.can_screen {
+            let watch = cx.on(UiAction::OpenScreen(key()));
+            row.push(
+                large_btn("ov-open-screen", "Watch It Install", BtnKind::Primary, true, p, watch)
+                    .into_any_element(),
+            );
+        }
         return row;
     }
 
@@ -118,6 +120,8 @@ fn actions(m: &MachineVm, cx: &PageCx) -> Vec<AnyElement> {
             large_btn("ov-pause", &entry.label, BtnKind::Primary, entry.enabled, p, cx.on(action))
                 .into_any_element(),
         );
+    } else if m.no_screen && m.status.is_active() {
+        // SSH and the console are its ways in.
     } else if m.status.is_active() || m.status == MachineStatus::Paused || stopping_screen(m).is_some() {
         row.push(screen(BtnKind::Primary));
     } else if !m.can_stop {
@@ -146,7 +150,7 @@ fn more_button(cx: &PageCx) -> Div {
 }
 
 /// Shut Down: with every way to stop the machine in a menu where the host gives them, else at once.
-fn stop_button(m: &MachineVm, cx: &PageCx) -> AnyElement {
+pub(crate) fn stop_button(m: &MachineVm, cx: &PageCx) -> AnyElement {
     if m.power_menu.is_empty() {
         let stop = cx.on(UiAction::StopMachine(m.key().to_owned()));
         return large_btn("ov-stop", &m.stop_label, BtnKind::Secondary, true, cx.p, stop).into_any_element();

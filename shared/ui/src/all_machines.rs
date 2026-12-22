@@ -28,8 +28,8 @@ fn columns(width: f32, least: f32, gap: f32) -> (usize, f32) {
 fn shows(m: &MachineVm, filter: Filter) -> bool {
     match filter {
         Filter::All => true,
-        Filter::Running => m.status != MachineStatus::Off,
-        Filter::Off => m.status == MachineStatus::Off,
+        Filter::Running => m.is_up(),
+        Filter::Off => !m.is_up(),
     }
 }
 
@@ -42,7 +42,7 @@ fn summary(model: &AppModel) -> String {
     // Every machine whose share is known is told the same totals; its own is free while it is off.
     let free = model.machines.iter().find_map(|m| {
         let memory = m.memory?;
-        let own = if m.status.holds_memory() { memory.machine } else { 0 };
+        let own = if m.is_up() { memory.machine } else { 0 };
         Some(memory.total.saturating_sub(memory.host + memory.others + own))
     });
     match free {

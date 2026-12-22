@@ -8,11 +8,11 @@ use crate::components::{BtnKind, DivWhenExt, chip, clickable_btn, large_btn, sta
 use crate::install_view::render_install_view;
 use crate::local::{Filter, NEWS};
 use crate::model::{MachineVm, ServiceView, TabId, UiAction};
-use crate::overview::{drawn_preview, render_overview};
+use crate::overview::{drawn_preview, render_overview, stop_button};
 use crate::settings_page::render_settings;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
 use crate::welcome::render_welcome;
-use gpui::{Div, FontWeight, Image, ParentElement, Styled, div, px};
+use gpui::{Div, FontWeight, Image, IntoElement, ParentElement, Styled, div, px};
 use std::sync::Arc;
 
 /// A page of settings is no wider than this, so that a row's control stays near its words.
@@ -146,25 +146,11 @@ fn page_head(title: &str, m: Option<&MachineVm>, cx: &PageCx) -> Div {
     let Some(m) = m else { return head };
     let key = m.key().to_owned();
     let button = if m.can_start {
-        Some(large_btn(
-            "page-start",
-            "Start Machine",
-            BtnKind::Primary,
-            true,
-            p,
-            cx.on(UiAction::StartMachine(key)),
-        ))
-    } else if m.can_stop {
-        Some(large_btn(
-            "page-stop",
-            &m.stop_label,
-            BtnKind::Secondary,
-            true,
-            p,
-            cx.on(UiAction::StopMachine(key)),
-        ))
+        let start = cx.on(UiAction::StartMachine(key));
+        let start = large_btn("page-start", "Start Machine", BtnKind::Primary, true, p, start);
+        Some(start.into_any_element())
     } else {
-        None
+        m.can_stop.then(|| stop_button(m, cx))
     };
     head.child(state_chip(m, format!("{} · {}", m.name, m.status.label()), p))
         .child(div().flex_1())

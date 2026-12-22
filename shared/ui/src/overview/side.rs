@@ -207,7 +207,7 @@ fn memory_words(memory: MemoryShareVm, off: bool) -> (String, bool) {
 fn memory_card(m: &MachineVm, memory: MemoryShareVm, cx: &PageCx) -> Div {
     let p = cx.p;
     let title = if cfg!(target_os = "macos") { "This Mac's memory" } else { "This PC's memory" };
-    let (words, tight) = memory_words(memory, !m.status.holds_memory());
+    let (words, tight) = memory_words(memory, !m.is_up());
     let share = |mib: u64| relative((mib as f32 / memory.total.max(1) as f32).clamp(0.0, 1.0));
     let own = if tight { p.amber } else { p.accent };
     let shares = [(memory.host, p.share_host), (memory.others, p.share_other), (memory.machine, own)];

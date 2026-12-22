@@ -9,6 +9,7 @@ mod side;
 mod stage;
 
 pub(crate) use log_sheet::render_log;
+pub(crate) use masthead::stop_button;
 pub(crate) use side::gigabytes;
 
 use crate::areas::PageCx;

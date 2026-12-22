@@ -117,6 +117,7 @@ fn over(m: &MachineVm, picture: bool) -> Option<AnyElement> {
         MachineStatus::Starting => "Starting…".to_owned(),
         MachineStatus::Stopping => "Shutting down…".to_owned(),
         MachineStatus::Running if m.can_screen => "Click to open its screen".to_owned(),
+        MachineStatus::Running if m.no_screen => "This machine has no screen".to_owned(),
         MachineStatus::Running => "Its screen shows once setup finishes".to_owned(),
         MachineStatus::NeedsSetup { label } => label.clone(),
     };
