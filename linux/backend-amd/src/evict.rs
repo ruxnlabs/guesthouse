@@ -245,3 +245,6 @@ mod tests {
         assert!(EVICT_BO_CHUNK + 1 < 131_072);
     };
 }
+
+#[cfg(test)]
+mod card_tests;
