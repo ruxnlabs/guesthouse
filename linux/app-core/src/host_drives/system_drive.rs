@@ -6,6 +6,7 @@ use super::partitions::guid_bytes;
 use super::{HostDrive, HostPartition, PARTITION_FILE, Uses, can_open, host_drives, is_offered, udev_value};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
+use crate::gpu_maker::GpuMaker;
 use crate::machine::{Drive, Machine, SystemDrive, load_all, sorted_names};
 use crate::usb::sysfs_text;
 use std::fs;
@@ -22,6 +23,10 @@ const SMALL_SECTOR: u32 = 512;
 const LARGE_SECTOR: u32 = 4096;
 /// The largest QEMU takes for a disk's physical sectors.
 const LARGEST_PHYSICAL: u32 = 2 << 20;
+/// AMD's and Intel's drivers are installed in Windows, where NVIDIA's are only files in a folder that
+/// nothing but a virtual machine reads.
+const FOR_NVIDIA: &str = "Only a machine on an NVIDIA card can start from a drive of this PC. Another maker's \
+                          driver would have to be installed in that Windows, which also starts this PC.";
 /// How deep volumes on volumes are followed. LVM on LUKS on RAID is three.
 const MOST_LAYERS: usize = 8;
 
@@ -249,8 +254,15 @@ fn all_others(context: &Context, machine: &Machine) -> Vec<Machine> {
     load_all(context).0.into_iter().filter(|other| other.id != machine.id).collect()
 }
 
+fn needs_nvidia(machine: &Machine) -> Option<String> {
+    (machine.windows_maker() != Some(GpuMaker::Nvidia)).then(|| FOR_NVIDIA.to_owned())
+}
+
 /// The drive the user gave as this machine can keep it, or the first thing that stands against it.
 pub fn choose(context: &Context, machine: &Machine, given: &str) -> Result<SystemDrive> {
+    if let Some(problem) = needs_nvidia(machine) {
+        return Err(Failure(problem));
+    }
     let host = find(context, given)?;
     let mut found = against(context, machine, &host, &all_others(context, machine));
     found.extend(no_windows(context, &host));
@@ -258,7 +270,7 @@ pub fn choose(context: &Context, machine: &Machine, given: &str) -> Result<Syste
     found.extend(access_problem(context, &host));
     match found.into_iter().next() {
         Some(problem) => Err(Failure(problem)),
-        None => Ok(SystemDrive { table: table_of(context, &host), id: host.id }),
+        None => Ok(SystemDrive::new(host.id.clone(), table_of(context, &host))),
     }
 }
 
@@ -266,6 +278,22 @@ pub fn choose(context: &Context, machine: &Machine, given: &str) -> Result<Syste
 pub fn system_drive_problems(context: &Context, machine: &Machine) -> Vec<String> {
     let Some(system) = &machine.system_drive else { return Vec::new() };
     let id = &system.id;
+    if !system.partitions.is_empty() {
+        return vec![format!(
+            "This machine was set to start from some partitions of the drive {id}, and this version of \
+             Guesthouse only starts one from a whole drive. Set it back to its disk image, or choose a drive."
+        )];
+    }
+    if !system.is_whole_and_known() {
+        return vec![format!(
+            "An earlier version of Guesthouse set this machine to start from the drive {id}. Choose the drive \
+             once more, so this one notes which it is: guesthouse-vm set {} system-drive {id}",
+            machine.id
+        )];
+    }
+    if let Some(problem) = needs_nvidia(machine) {
+        return vec![problem];
+    }
     let missing = || {
         vec![format!(
             "The drive {id}, which this machine starts from, is missing. Plug it in again, or set the \

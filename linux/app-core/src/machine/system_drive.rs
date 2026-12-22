@@ -4,7 +4,6 @@
 use super::drive::is_plain_name;
 use super::{Drive, Kind, Machine, NOT_A_DRIVE_NAME};
 use crate::context::Context;
-use crate::gpu_maker::GpuMaker;
 use crate::host_drives::partitions::guid_bytes;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -16,26 +15,37 @@ use std::path::PathBuf;
 pub const DRIVES_FOLDER: &str = "system-drive";
 const DRIVE_FIRMWARE_FILE: &str = "vars.fd";
 const FOR_WINDOWS: &str = "Only an installed Windows machine can start from a drive of this PC.";
-/// AMD's and Intel's drivers are installed in Windows, where NVIDIA's are only files in a folder that
-/// nothing but a virtual machine reads.
-const FOR_NVIDIA: &str = "Only a machine on an NVIDIA card can start from a drive of this PC. Another maker's \
-                          driver would have to be installed in that Windows, which also starts this PC.";
 const NOT_THROWAWAY: &str =
     "A throwaway machine can't start from a drive of this PC, as what a run writes to the drive stays.";
-const NO_TABLE: &str = "The drive to start from needs the GUID of its partition table with its name.";
+const NOT_A_TABLE: &str = "The drive to start from has something else than a GUID for its partition table.";
 
-/// A whole drive, by what stays with it from one boot of the PC to the next.
+/// A whole drive, by what stays with it from one boot of the PC to the next. A file of 0.20 to 0.22 has
+/// only the name, and can have some partitions of the drive: it's read as it is, so the machine isn't
+/// lost, and its start asks for the drive to be chosen again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemDrive {
     /// Its name under `/dev/disk/by-id`.
     pub id: String,
     /// The GUID of its partition table when it was chosen. Some docks and copied drives share a name,
-    /// so a start goes on only with the drive that has this table.
+    /// so a start goes on only with the drive that has this table. Empty in a file from before it.
+    #[serde(default)]
     pub table: String,
+    /// The partitions an earlier version gave in place of the whole drive. Nothing starts with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partitions: Vec<String>,
 }
 
 impl SystemDrive {
+    pub fn new(id: impl Into<String>, table: impl Into<String>) -> Self {
+        Self { id: id.into(), table: table.into(), partitions: Vec::new() }
+    }
+
+    /// Whether this version chose it, and so knows which drive it is and that all of it was meant.
+    pub fn is_whole_and_known(&self) -> bool {
+        self.partitions.is_empty() && guid_bytes(&self.table).is_some()
+    }
+
     /// It as a drive a machine has, which is always the whole of it.
     pub fn drive(&self) -> Drive {
         Drive::new(self.id.clone())
@@ -53,18 +63,20 @@ impl Machine {
     }
 
     /// Where what belongs to the Windows this machine starts now is kept: the machine's folder for its
-    /// image's, and a folder of its own for a drive's.
+    /// image's, and a folder of its own for a drive's. A drive from an earlier version's file has none
+    /// yet, and its Windows the image's token.
     pub fn windows_folder(&self, context: &Context) -> PathBuf {
         let folder = self.folder(context);
         match &self.system_drive {
-            Some(system) => folder.join(DRIVES_FOLDER).join(&system.table),
-            None => folder,
+            Some(system) if system.is_whole_and_known() => folder.join(DRIVES_FOLDER).join(&system.table),
+            _ => folder,
         }
     }
 
     /// The firmware settings a start from the drive has. The image's Windows keeps its own.
     pub fn drive_firmware(&self, context: &Context) -> PathBuf {
-        self.windows_folder(context).join(DRIVE_FIRMWARE_FILE)
+        let table = self.system_drive.as_ref().map_or("", |system| &system.table);
+        self.folder(context).join(DRIVES_FOLDER).join(table).join(DRIVE_FIRMWARE_FILE)
     }
 
     /// What is wrong with starting from a drive with these settings, whatever the host has.
@@ -73,8 +85,6 @@ impl Machine {
         let mut found = Vec::new();
         if self.kind != Kind::Windows || self.installing {
             found.push(FOR_WINDOWS.to_owned());
-        } else if self.windows_maker() != Some(GpuMaker::Nvidia) {
-            found.push(FOR_NVIDIA.to_owned());
         }
         if self.throwaway {
             found.push(NOT_THROWAWAY.to_owned());
@@ -87,9 +97,8 @@ impl Machine {
                 system.id
             ));
         }
-        // It's joined to a folder, and a GUID can't lead out of one.
-        if guid_bytes(&system.table).is_none() {
-            found.push(NO_TABLE.to_owned());
+        if !system.table.is_empty() && guid_bytes(&system.table).is_none() {
+            found.push(NOT_A_TABLE.to_owned());
         }
         found
     }
@@ -106,7 +115,7 @@ mod tests {
     const TABLE: &str = "c4a1d5f2-0b7e-4c36-9b52-6a0f8d1e2c33";
 
     fn on_a_drive() -> Machine {
-        let system_drive = Some(SystemDrive { id: DRIVE.into(), table: TABLE.into() });
+        let system_drive = Some(SystemDrive::new(DRIVE, TABLE));
         Machine { system_drive, ..Machine::new("win", "Win", "/d.qcow2", "/v.fd") }
     }
 
@@ -136,17 +145,33 @@ mod tests {
         assert!(old.every_drive().is_empty());
     }
 
+    /// 0.20 to 0.22 wrote the name alone, or the name and some partitions. Either must be read, and
+    /// neither says enough to start from.
     #[test]
-    fn only_an_installed_windows_on_an_nvidia_card_starts_from_a_drive() {
+    fn an_earlier_versions_drive_is_read_and_kept_as_it_is() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let folder = context.paths.machines.join("old");
+        fs::create_dir_all(&folder).unwrap();
+        for theirs in [r#"{"id":"nvme-Disk_1"}"#, r#"{"id":"nvme-Disk_1","partitions":["aaaa-1"]}"#] {
+            let text =
+                format!(r#"{{"name":"Old","disk":"/d.qcow2","vars":"/v.fd","system_drive":{theirs}}}"#);
+            fs::write(folder.join(MACHINE_FILE), text).unwrap();
+            let old = load(&context, "old").unwrap();
+            assert!(!old.system_drive.as_ref().unwrap().is_whole_and_known(), "{theirs}");
+            assert_eq!(old.windows_folder(&context), old.folder(&context), "its token was the image's");
+            old.save(&context).unwrap();
+            let again = load(&context, "old").unwrap();
+            assert_eq!(again.system_drive, old.system_drive);
+        }
+    }
+
+    #[test]
+    fn only_an_installed_windows_starts_from_a_drive() {
         assert_eq!(on_a_drive().problems(0), Vec::<String>::new());
         assert_eq!(first_problem(&Machine { installing: true, ..on_a_drive() }), FOR_WINDOWS);
         for kind in [Kind::Plain, Kind::Linux] {
             assert_eq!(first_problem(&Machine { kind, ..on_a_drive() }), FOR_WINDOWS);
-        }
-        for maker in [GpuMaker::Amd, GpuMaker::Intel] {
-            let mut machine = on_a_drive();
-            machine.use_windows_card(maker, "0000:03:00.0");
-            assert_eq!(first_problem(&machine), FOR_NVIDIA);
         }
     }
 
@@ -158,14 +183,14 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_leads_elsewhere_and_a_missing_table_are_refused() {
+    fn a_name_or_a_table_that_leads_elsewhere_is_refused() {
         for id in ["", "..", "../../sda", "/dev/sda"] {
-            let system_drive = Some(SystemDrive { id: id.into(), table: TABLE.into() });
+            let system_drive = Some(SystemDrive::new(id, TABLE));
             assert_eq!(first_problem(&Machine { system_drive, ..on_a_drive() }), NOT_A_DRIVE_NAME);
         }
-        for table in ["", "..", "1a2b3c4d", "../../../../../../../../x"] {
-            let system_drive = Some(SystemDrive { id: DRIVE.into(), table: table.into() });
-            assert_eq!(first_problem(&Machine { system_drive, ..on_a_drive() }), NO_TABLE);
+        for table in ["..", "1a2b3c4d", "../../../../../../../../x"] {
+            let system_drive = Some(SystemDrive::new(DRIVE, table));
+            assert_eq!(first_problem(&Machine { system_drive, ..on_a_drive() }), NOT_A_TABLE);
         }
     }
 

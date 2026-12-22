@@ -129,7 +129,7 @@ mod tests {
     }
 
     fn chosen(table: &str) -> SystemDrive {
-        SystemDrive { id: "ata-Disk_1".into(), table: table.into() }
+        SystemDrive::new("ata-Disk_1", table)
     }
 
     #[test]

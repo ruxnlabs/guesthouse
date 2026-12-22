@@ -3,13 +3,14 @@
 //! that drive (see [`Machine::windows_folder`]), and stays there when the machine goes back.
 
 use crate::agent::make_token;
-use crate::context::Context;
+use crate::context::{Context, make_private_folder};
 use crate::failure::{Failure, Result};
 use crate::host_drives::{look_at_system_drive, system_drive::choose};
 use crate::machine::{Machine, SystemDrive};
 use crate::tasks::{State, status};
 use crate::writable_copy::copy_writable;
 use std::fs;
+use std::path::Path;
 
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 /// Why a drive's Windows has none of what is made of a disk image.
@@ -48,8 +49,13 @@ pub fn use_image(context: &Context, machine: &mut Machine) -> Result<()> {
 
 /// Saves the machine with this drive, or leaves it as it was.
 fn save_with(context: &Context, machine: &mut Machine, drive: Option<SystemDrive>) -> Result<()> {
+    // With 0.20 to 0.22 the drive's Windows had the image's token, and it still knows only that one.
+    let known = machine.system_drive.as_ref().filter(|before| {
+        !before.is_whole_and_known() && drive.as_ref().is_some_and(|now| now.id == before.id)
+    });
+    let its_token = known.map(|_| machine.token_file(context)).filter(|file| file.is_file());
     let before = std::mem::replace(&mut machine.system_drive, drive);
-    let saved = machine.save(context).and_then(|()| prepare(context, machine));
+    let saved = machine.save(context).and_then(|()| prepare(context, machine, its_token.as_deref()));
     if saved.is_err() {
         machine.system_drive = before;
         let _ = machine.save(context);
@@ -58,13 +64,26 @@ fn save_with(context: &Context, machine: &mut Machine, drive: Option<SystemDrive
 }
 
 /// Makes what a start from the drive needs beside it, where it isn't there yet: firmware settings with
-/// nothing in them, and the token its Windows is to be given.
-pub fn prepare(context: &Context, machine: &Machine) -> Result<()> {
+/// nothing in them, and the token its Windows is to be given, or `its_token` if it has one.
+fn prepare(context: &Context, machine: &Machine, its_token: Option<&Path>) -> Result<()> {
     if !machine.starts_from_drive() {
         return Ok(());
     }
-    fs::create_dir_all(machine.windows_folder(context))?;
-    make_token(context, machine)?;
+    make_private_folder(&machine.windows_folder(context))?;
+    match its_token {
+        Some(token) if !machine.token_file(context).exists() => {
+            fs::copy(token, machine.token_file(context))?;
+        }
+        _ => {
+            make_token(context, machine)?;
+        }
+    }
+    make_firmware(context, machine)
+}
+
+/// Firmware settings with nothing in them, for a drive that has none: the firmware finds the drive's
+/// EFI partition by itself.
+pub fn make_firmware(context: &Context, machine: &Machine) -> Result<()> {
     let firmware = machine.drive_firmware(context);
     if !firmware.exists() {
         copy_writable(&context.paths.firmware.vars, &firmware)?;
@@ -143,15 +162,31 @@ mod tests {
     }
 
     #[test]
-    fn what_a_start_needs_is_made_again_if_it_is_gone() {
+    fn what_a_start_needs_is_made_again_when_the_drive_is_chosen_again() {
         let scratch = Scratch::new();
         let context = pc_with_windows(&scratch);
         let mut machine = saved(&context);
         use_drive(&context, &mut machine, DRIVE).unwrap();
         fs::remove_dir_all(machine.folder(&context).join("system-drive")).unwrap();
-        prepare(&context, &machine).unwrap();
+        use_drive(&context, &mut machine, DRIVE).unwrap();
         assert!(machine.drive_firmware(&context).is_file() && machine.token_file(&context).is_file());
         assert!(machine.drive_firmware(&context).to_string_lossy().contains(TABLE));
+    }
+
+    /// With 0.20 to 0.22 the Windows on the drive was given the image's token.
+    #[test]
+    fn a_drive_an_earlier_version_chose_keeps_the_token_its_windows_knows() {
+        let scratch = Scratch::new();
+        let context = pc_with_windows(&scratch);
+        let mut machine = saved(&context);
+        let token = make_token(&context, &machine).unwrap();
+        machine.system_drive = Some(SystemDrive::new(DRIVE, ""));
+        machine.save(&context).unwrap();
+        use_drive(&context, &mut machine, DRIVE).unwrap();
+        assert_eq!(machine.system_drive, chosen());
+        let own = machine.token_file(&context);
+        assert!(own.starts_with(machine.windows_folder(&context)));
+        assert_eq!(fs::read_to_string(own).unwrap().trim(), token);
     }
 
     #[test]

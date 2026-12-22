@@ -38,7 +38,7 @@ fn machine(id: &str) -> Machine {
 }
 
 pub(crate) fn chosen() -> Option<SystemDrive> {
-    Some(SystemDrive { id: DRIVE.into(), table: TABLE.into() })
+    Some(SystemDrive::new(DRIVE, TABLE))
 }
 
 fn refusal(context: &Context, given: &str) -> String {
@@ -68,6 +68,37 @@ fn a_drive_is_kept_by_the_name_that_stays_with_it_whatever_leads_to_it() {
         assert_eq!(choose(&context, &machine("win"), given).map(Some), Ok(chosen()), "{given}");
     }
     assert_eq!(at_start(&context), "");
+}
+
+#[test]
+fn another_makers_card_starts_no_drive() {
+    let scratch = Scratch::new();
+    let context = pc_with_windows(&scratch);
+    for maker in [GpuMaker::Amd, GpuMaker::Intel] {
+        let mut machine = machine("win");
+        machine.use_windows_card(maker, "0000:03:00.0");
+        assert_eq!(choose(&context, &machine, DRIVE), Err(Failure::new(FOR_NVIDIA)));
+        machine.system_drive = chosen();
+        assert_eq!(system_drive_problems(&context, &machine), [FOR_NVIDIA]);
+    }
+}
+
+/// What 0.20 to 0.22 left: the name alone, and the name with some partitions of the drive, which must
+/// never give the guest the rest of it.
+#[test]
+fn an_earlier_versions_drive_starts_only_once_it_is_chosen_again() {
+    let scratch = Scratch::new();
+    let context = pc_with_windows(&scratch);
+    let nameless = SystemDrive::new(DRIVE, "");
+    let some = SystemDrive { partitions: vec!["aaaa-1".into()], ..SystemDrive::new(DRIVE, TABLE) };
+    for (theirs, text) in [(nameless, "set win system-drive nvme-Lab_SSD_1"), (some, "some partitions")] {
+        let machine = Machine { system_drive: Some(theirs), ..machine("win") };
+        let found = system_drive_problems(&context, &machine);
+        assert!(found.len() == 1 && found[0].contains(text), "{found:?}");
+        let planned = StartDrive::read(&context, machine.system_drive.as_ref().unwrap());
+        assert_eq!(super::super::system_open::open(&context, &machine, &planned).unwrap_err().0, found[0]);
+        assert_eq!(choose(&context, &machine, DRIVE).map(Some), Ok(chosen()));
+    }
 }
 
 #[test]
@@ -133,7 +164,7 @@ fn a_drive_another_machine_has_is_refused_running_or_not_and_by_any_name() {
         let scratch = Scratch::new();
         let context = pc_with_windows(&scratch);
         let mut other = Machine { name: "Games".into(), ..machine("games") };
-        other.system_drive = Some(SystemDrive { id: id.into(), table: TABLE.into() });
+        other.system_drive = Some(SystemDrive::new(id, TABLE));
         other.save(&context).unwrap();
         refused_with(&context, "Games starts from the drive");
         other.system_drive = None;
