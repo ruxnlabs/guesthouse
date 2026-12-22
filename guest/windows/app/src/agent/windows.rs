@@ -46,7 +46,7 @@ enum Event {
 }
 
 /// Serves until the service ends it, or until its files change. 3 is for no serial controller, 2 for
-/// no token, as `agent.ps1` said; 0 is a change, which the service starts the new program for.
+/// no token; 0 is a change, which the service starts the new program for.
 pub fn run(options: &Options) -> i32 {
     if !options.any_machine && !controller_here() {
         return 3;
@@ -305,7 +305,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(NO_WINDOW);
-        // Scripts ran from the program folder, where agent.ps1 was.
+        // Scripts run from the program's folder, which the host's count on.
         if let Some(folder) = program_folder() {
             command.current_dir(folder);
         }
@@ -370,17 +370,13 @@ fn program_folder() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
-/// The files whose change ends the agent: its own program, and `agent.ps1` beside it, which a start
-/// sends anew and then waits for an agent of another process to answer.
+/// The files whose change ends the agent: the program it runs as, and Guesthouse's program beside it,
+/// which a start sends anew and then waits for an agent of another process to answer. They are one
+/// file but when the service runs its own copy as the agent, which is to go once the program is back.
 fn watched_files() -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Ok(program) = std::env::current_exe() {
-        if let Some(folder) = program.parent() {
-            files.push(folder.join("agent.ps1"));
-        }
-        files.push(program);
-    }
-    files
+    let Ok(own) = std::env::current_exe() else { return Vec::new() };
+    let beside = own.with_file_name(crate::PROGRAM);
+    if own == beside { vec![own] } else { vec![own, beside] }
 }
 
 fn stamps(files: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {

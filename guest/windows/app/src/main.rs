@@ -1,5 +1,5 @@
 //! Guesthouse's own program in a Windows guest, one program in three parts:
-//! - `guesthouse-guest agent`: the agent the service runs (see [`agent`]), in place of `agent.ps1`;
+//! - `guesthouse-guest agent`: the agent the service runs (see [`agent`]);
 //! - the service itself ([`service`]), run as a copy named `guesthouse-agent-<hash>.exe "DATA"`;
 //! - the helper in each user's session ([`helper`]), run as a copy named `guesthouse-session-<hash>.exe`.
 //!
@@ -27,19 +27,20 @@ mod stamp;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod viewer;
 
+/// This program's own file, beside the copies of it that are the service and the sessions' helpers.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PROGRAM: &str = "guesthouse-guest.exe";
+/// The parts any copy does when it is asked by word: the viewer's helpers run as whichever copy the
+/// session's helper is, and the agent as the service's when the program itself doesn't run.
+const BY_WORD: [&str; 2] = ["viewer", "agent"];
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    // The viewer's helpers run as whichever copy of this program the session's helper is, so their
-    // word goes before the copy's name.
-    let viewer = words.first().is_some_and(|word| word == "viewer");
-    let code = match if viewer {
-        Some("viewer")
-    } else {
-        mode_by_name().or(words.first().map(String::as_str))
-    } {
-        Some("service") if mode_by_name().is_some() => run_service(&words),
+    let named = mode_by_name(words.first().map(String::as_str));
+    let code = match named.or(words.first().map(String::as_str)) {
+        Some("service") if named.is_some() => run_service(&words),
         Some("service") => run_service(&words[1..]),
-        Some("session") if mode_by_name().is_some() => run_helper(&words),
+        Some("session") if named.is_some() => run_helper(&words),
         Some("session") => run_helper(&words[1..]),
         Some("app-windows-serial") => run_viewer("app-windows-serial"),
         Some("viewer") => run_viewer(words.get(1).map_or("", String::as_str)),
@@ -76,12 +77,15 @@ fn run_agent(_options: agent::Options) -> i32 {
 }
 
 /// The part a copy of this program is, by the name guest-tools.ps1 gave it, or None for its own name.
-fn mode_by_name() -> Option<&'static str> {
+fn mode_by_name(first_word: Option<&str>) -> Option<&'static str> {
     let exe = std::env::current_exe().ok()?;
-    mode_of(exe.file_stem()?.to_str()?)
+    mode_of(exe.file_stem()?.to_str()?, first_word)
 }
 
-fn mode_of(stem: &str) -> Option<&'static str> {
+fn mode_of(stem: &str, first_word: Option<&str>) -> Option<&'static str> {
+    if first_word.is_some_and(|word| BY_WORD.contains(&word)) {
+        return None;
+    }
     let stem = stem.to_ascii_lowercase();
     if matches!(stem.as_str(), "guesthouseosmose" | "guesthouseappwindows") {
         Some("app-windows-serial")
@@ -131,11 +135,21 @@ fn run_helper(_args: &[String]) -> i32 {
 mod tests {
     #[test]
     fn a_copy_goes_by_its_name() {
-        assert_eq!(super::mode_of("guesthouse-agent-c809b77f4319"), Some("service"));
-        assert_eq!(super::mode_of("Guesthouse-Session-d95ee88f3c82"), Some("session"));
-        assert_eq!(super::mode_of("GuesthouseOsmose"), Some("app-windows-serial"));
-        assert_eq!(super::mode_of("GuesthouseAppWindows"), Some("app-windows-serial"));
-        assert_eq!(super::mode_of("guesthouse-guest"), None);
-        assert_eq!(super::mode_of("guesthouse-agent"), None);
+        assert_eq!(super::mode_of("guesthouse-agent-c809b77f4319", None), Some("service"));
+        assert_eq!(super::mode_of("Guesthouse-Session-d95ee88f3c82", None), Some("session"));
+        assert_eq!(super::mode_of("GuesthouseOsmose", None), Some("app-windows-serial"));
+        assert_eq!(super::mode_of("GuesthouseAppWindows", None), Some("app-windows-serial"));
+        assert_eq!(super::mode_of("guesthouse-guest", None), None);
+        assert_eq!(super::mode_of("guesthouse-agent", None), None);
+    }
+
+    /// The service is given the folder of its log, which is no word of ours, and starts its own copy as
+    /// the agent where the program doesn't run.
+    #[test]
+    fn a_copy_does_what_it_is_asked_by_word() {
+        let service = "guesthouse-agent-c809b77f4319";
+        assert_eq!(super::mode_of(service, Some(r"C:\ProgramData\Guesthouse")), Some("service"));
+        assert_eq!(super::mode_of(service, Some("agent")), None);
+        assert_eq!(super::mode_of("guesthouse-session-d95ee88f3c82", Some("viewer")), None);
     }
 }

@@ -11,7 +11,7 @@ fn ask(id: &str, token: &str, script: &str) -> String {
 }
 
 #[test]
-fn options_are_agent_ps1s_unless_given() {
+fn options_are_the_guests_own_unless_given() {
     let options = Options::parse(&[]).unwrap();
     assert_eq!(options.port, 8765);
     assert_eq!(options.host_address, "10.0.2.2");
@@ -149,8 +149,8 @@ fn a_worker_answer_needs_its_mark() {
 }
 
 /// The worker, in PowerShell 7 where this machine has it: each line runs in the same process, a
-/// function one script makes is gone for the next, as it was in `agent.ps1`, what a script has the
-/// console say isn't taken for its answer, and a failure is said.
+/// function one script makes is gone for the next, what a script has the console say isn't taken for
+/// its answer, and a failure is said.
 #[test]
 fn the_worker_runs_scripts_one_after_another() {
     let Ok(mut worker) = Command::new("pwsh")
