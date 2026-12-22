@@ -250,6 +250,8 @@ fn the_consoles_work_is_the_session_helpers() {
     let shown =
         fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
     assert!(!shown.contains("$Log") && !shown.contains("Out-File"), "the take-over writes no file");
+    // Hosts don't put remoteman in a guest whose take-over they can't see tells the displays apart.
+    assert!(shown.contains(guesthouse_remote_view_core::install::TAKE_OVER_MARK), "{shown}");
     let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
     assert!(report.contains("'console.log'") && report.contains(r"$dataDir\cap\console.log"));
 }

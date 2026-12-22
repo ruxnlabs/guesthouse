@@ -26,6 +26,7 @@ mod printers;
 mod release_catalog;
 mod screen;
 mod session;
+mod take_over;
 
 use std::fs;
 use std::path::{Path, PathBuf};

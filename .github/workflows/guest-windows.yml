@@ -8,6 +8,7 @@ on:
     paths:
       - "guest/windows/**"
       - "guest/scripts/**"
+      - "guest/drivers/windows-display/setup/**"
       - "tests/windows/**"
       - ".github/workflows/guest-windows.yml"
       # The crates that send the scripts to a guest or build them in.
