@@ -192,6 +192,12 @@ fn picture(m: &MachineVm, height: f32, cx: &PageCx) -> Stateful<Div> {
     let preview = drawn_preview(m);
     let off = m.status == MachineStatus::Off;
     let clear = rgba(0x00000000);
+    // Nothing behind a picture: it would show as a dark line around it in the light theme.
+    let behind = match (preview.is_some(), off) {
+        (true, _) => clear,
+        (false, true) => p.surface0,
+        (false, false) => rgba(0x0a0a0bff),
+    };
     div()
         .id(SharedString::from(format!("all-card-{}", m.key())))
         .role(Role::Button)
@@ -202,7 +208,7 @@ fn picture(m: &MachineVm, height: f32, cx: &PageCx) -> Stateful<Div> {
         .rounded(px(13.0))
         .border_1()
         .border_color(clear)
-        .bg(if off { p.surface0 } else { rgba(0x0a0a0bff) })
+        .bg(behind)
         .flex()
         .items_center()
         .justify_center()
