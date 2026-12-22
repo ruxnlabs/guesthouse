@@ -25,6 +25,7 @@ use guesthouse_app_core::screen::ask_to_close;
 use guesthouse_app_core::settings::read_prefs;
 use guesthouse_app_core::tasks::slot_of;
 use guesthouse_basics::theme::ThemePalette;
+use std::io::{self, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -477,11 +478,27 @@ impl OpeningDialog {
     }
 }
 
+/// What an opening prints, for whoever still reads it: a desktop that started this need not, and an
+/// opening does not fail over it.
+struct Printed;
+
+impl Write for Printed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _ = io::stdout().write_all(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = io::stdout().flush();
+        Ok(())
+    }
+}
+
 /// The opening, on a thread of its own: what a button asked for first, then the same steps a terminal
 /// gets, and then the wait for the program's window. What it prints goes where the command's did.
 fn work(job: &Job, first: First, say: &dyn Fn(Event)) {
     let Job { context, request, machine_id, machine_name, .. } = job;
-    let mut out = std::io::stdout();
+    let mut out = Printed;
     let before = match first {
         First::Nothing => Ok(()),
         First::TurnOn => {
@@ -514,7 +531,7 @@ fn work(job: &Job, first: First, say: &dyn Fn(Event)) {
             say(Event::Shown);
         }
         Err(stopped) => {
-            eprintln!("{}", stopped.text);
+            let _ = writeln!(io::stderr(), "{}", stopped.text);
             let _ = write_log(context, &format!("guesthouse --app {}: {}", request.machine, stopped.text));
             say(Event::Stopped(stopped));
         }
