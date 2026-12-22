@@ -258,6 +258,16 @@ mod tests {
     }
 
     #[test]
+    fn the_line_counts_the_machines_the_running_filter_lists() {
+        let machine = |status| MachineVm { status, ..MachineVm::default() };
+        let installing = MachineStatus::Installing { percent: Some(25), label: String::new() };
+        let all = [installing, MachineStatus::Stopping, MachineStatus::Paused, MachineStatus::Off];
+        let model = AppModel { machines: all.map(machine).to_vec(), ..AppModel::default() };
+        let listed = model.machines.iter().filter(|m| shows(m, Filter::Running)).count();
+        assert_eq!((summary(&model).as_str(), listed), ("3 running", 3));
+    }
+
+    #[test]
     fn the_free_memory_is_the_same_whichever_machine_comes_first() {
         let machine = |status, others, own| MachineVm {
             status,

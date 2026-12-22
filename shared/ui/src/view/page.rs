@@ -8,7 +8,7 @@ use crate::components::{BtnKind, DivWhenExt, clickable_btn, large_btn, state_chi
 use crate::install_view::render_install_view;
 use crate::local::{Filter, NEWS};
 use crate::model::{MachineVm, ServiceView, TabId, UiAction};
-use crate::overview::{drawn_preview, render_overview, stop_button};
+use crate::overview::{drawn_preview, render_overview, stage_preview, stop_button};
 use crate::settings_page::render_settings;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
 use crate::welcome::render_welcome;
@@ -88,7 +88,7 @@ impl GuesthouseView {
         }
         let tab = model.shown_tab();
         if tab == TabId::Overview {
-            previews.extend(drawn_preview(m).cloned());
+            previews.extend(stage_preview(m).cloned());
             return render_overview(m, areas::machine_sections(tab, m, cx), cx);
         }
         self.tab_page(tab, m, cx)

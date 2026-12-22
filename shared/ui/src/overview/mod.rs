@@ -115,14 +115,37 @@ fn render_banner(n: usize, banner: &OverviewBannerVm, cx: &PageCx) -> Div {
         })
 }
 
-/// The screen preview the Overview draws for `m`: only an active or paused machine's shows.
+/// The picture of its screen that `m`'s card shows: only an active or paused machine's, and that of one
+/// whose installer runs inside it.
 pub(crate) fn drawn_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
-    m.preview_image.as_ref().filter(|_| m.status.is_active() || m.status == MachineStatus::Paused)
+    let installs = matches!(m.status, MachineStatus::Installing { .. });
+    let shows = m.status.is_active() || m.status == MachineStatus::Paused || installs;
+    m.preview_image.as_ref().filter(|_| shows)
+}
+
+/// The one its Overview shows. How far along an installation is stands there in its picture's place.
+pub(crate) fn stage_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
+    drawn_preview(m).filter(|_| !matches!(m.status, MachineStatus::Installing { .. }))
 }
 
 /// The guest may be waiting for confirmation of the power button press.
 pub(crate) fn stopping_screen(m: &MachineVm) -> Option<UiAction> {
     (m.status == MachineStatus::Stopping && m.can_screen).then(|| UiAction::OpenScreen(m.key().to_owned()))
+}
+
+#[test]
+fn a_machine_s_picture_is_only_drawn_while_it_can_be_true() {
+    let mut m = MachineVm::default();
+    let mut drawn = |status| {
+        m.status = status;
+        m.preview_image = Some(Arc::new(gpui::Image::empty()));
+        (drawn_preview(&m).is_some(), stage_preview(&m).is_some())
+    };
+    assert_eq!(drawn(MachineStatus::Running), (true, true));
+    assert_eq!(drawn(MachineStatus::Paused), (true, true));
+    assert_eq!(drawn(MachineStatus::Installing { percent: Some(25), label: String::new() }), (true, false));
+    assert_eq!(drawn(MachineStatus::Off), (false, false));
+    assert_eq!(drawn(MachineStatus::NeedsSetup { label: "Install failed".into() }), (false, false));
 }
 
 #[test]
