@@ -10,6 +10,7 @@
 mod jobs;
 mod library;
 pub(crate) mod logs;
+mod machine_bar;
 mod message;
 mod palette;
 mod questions;
@@ -120,6 +121,7 @@ pub struct App {
     /// The id of the machine the window shows.
     pub selected: Option<String>,
     pub tab: TabId,
+    /// Whether the machine bar is on each machine's page (`machine_bar.rs`).
     pub machine_bar: bool,
     pub more_menu_open: bool,
     /// Changed to scroll the page to its end once (`AppModel::page_to_end`).
@@ -195,7 +197,7 @@ impl App {
             load_errors: Vec::new(),
             selected: start.machine,
             tab: TabId::Overview,
-            machine_bar: true,
+            machine_bar: prefs::wants_machine_bar(&prefs),
             more_menu_open: false,
             page_to_end: 0,
             activation_token: None,

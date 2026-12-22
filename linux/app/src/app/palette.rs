@@ -27,6 +27,7 @@ pub struct Command {
 const MACHINE: &str = "machine:";
 const ALL_MACHINES: &str = "all-machines";
 const SETTINGS: &str = "settings";
+const MACHINE_BAR: &str = "machine-bar";
 
 impl App {
     /// The commands the query matches, in the order shown.
@@ -75,9 +76,11 @@ impl App {
             enabled: true,
             shows,
         };
-        // With no machine there is no page of them, as in the title bar's menu.
+        // With no machine there is no page of them, and no bar on one, as in the title bar's menus.
         if !self.machines.is_empty() {
             all.push(app(ALL_MACHINES, "All Machines", PaletteShows::AllMachines));
+            let turn = if self.machine_bar { "Hide Machine Bar" } else { "Show Machine Bar" };
+            all.push(app(MACHINE_BAR, turn, PaletteShows::Nothing));
         }
         all.push(app("new", "New Machine", PaletteShows::Nothing));
         all.push(app(SETTINGS, "Settings", PaletteShows::Page));
@@ -121,6 +124,7 @@ impl App {
             ("screen", Some(id)) => self.open_screen(&id),
             // The page is the window's own; the host only leaves Settings for it.
             (ALL_MACHINES, _) => self.settings_open = false,
+            (MACHINE_BAR, _) => self.toggle_machine_bar(),
             ("new", _) => crate::actions::new_machine::open(self),
             (SETTINGS, _) => self.settings_open = true,
             ("updates", _) => self.check_for_updates(true),

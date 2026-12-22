@@ -21,6 +21,8 @@ const WINDOW_MAXIMIZED: &str = "maximized";
 /// The GTK app's switches, which mean the same here.
 pub const TRAY: &str = "tray";
 pub const NOTIFICATIONS: &str = "notifications";
+/// Whether the machine bar is on each machine's page.
+const MACHINE_BAR: &str = "machine_bar";
 
 /// How the window looks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -94,6 +96,16 @@ pub fn wants_notifications(prefs: &Fields) -> bool {
     prefs.get(NOTIFICATIONS) != Some(&Value::Bool(false))
 }
 
+/// Whether the machine bar shows. On unless turned off, so also in a file from before there was one.
+pub fn wants_machine_bar(prefs: &Fields) -> bool {
+    prefs.get(MACHINE_BAR) != Some(&Value::Bool(false))
+}
+
+/// The field that saves whether the machine bar shows.
+pub fn machine_bar_fields(on: bool) -> Fields {
+    Fields::from_iter([(MACHINE_BAR.to_owned(), Value::Bool(on))])
+}
+
 /// The main window's remembered size and maximized state, if valid numbers were saved.
 pub fn saved_window(prefs: &Fields) -> Option<SavedWindow> {
     let width = prefs.get(WINDOW_WIDTH).and_then(Value::as_u64)?.try_into().ok()?;
@@ -162,6 +174,17 @@ mod tests {
         assert!(wants_tray(&prefs(json!({ "tray": true }))));
         assert!(wants_notifications(&Fields::new()));
         assert!(!wants_notifications(&prefs(json!({ "notifications": false }))));
+    }
+
+    #[test]
+    fn the_machine_bar_is_on_unless_turned_off() {
+        assert!(wants_machine_bar(&Fields::new()), "a file from before there was a bar");
+        assert!(!wants_machine_bar(&machine_bar_fields(false)));
+        assert!(wants_machine_bar(&machine_bar_fields(true)));
+        // What isn't a yes or a no says nothing.
+        assert!(wants_machine_bar(&prefs(json!({ "machine_bar": "no" }))));
+        // A sidebar that was hidden is no answer about the bar.
+        assert!(wants_machine_bar(&prefs(json!({ "sidebar": false, "sidebar_collapsed": true }))));
     }
 
     #[test]

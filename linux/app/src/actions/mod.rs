@@ -77,7 +77,10 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
         // The window closes itself; what that means is `WindowClosed`'s.
         UiAction::CloseWindow => {}
-        UiAction::ToggleMachineBar => app.machine_bar = !app.machine_bar,
+        UiAction::ToggleMachineBar => {
+            app.more_menu_open = false;
+            app.toggle_machine_bar();
+        }
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
             // The window has already left Settings for the machine's page.

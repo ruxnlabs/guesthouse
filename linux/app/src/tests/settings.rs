@@ -1,4 +1,4 @@
-//! Settings, a page with sheets over it.
+//! Settings, a page with sheets over it, and what it changes of the window: the machine bar.
 
 use super::{act, app_with, machines};
 use guesthouse_app_core::testing::Scratch;
@@ -64,4 +64,48 @@ fn delete_asked_leaves_settings_for_the_card_that_asks() {
     let model = act(&mut app, UiAction::AskDeleteMachine("w11".into()));
     assert!(!model.settings.open);
     assert_eq!(model.shown_tab(), TabId::Advanced);
+}
+
+#[test]
+fn the_machine_bar_is_turned_over_and_remembered() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    assert!(crate::view_model::build(&app).machine_bar, "on until it is turned off");
+    let model = act(&mut app, UiAction::ToggleMachineBar);
+    assert!(!model.machine_bar);
+    let said = model.toast.expect("what to do without it");
+    assert_eq!(said.message, "Bar hidden. Switch machines from the title bar.");
+    assert!(!said.is_error);
+    // The next start has it as it was left.
+    let mut again = app_with(&scratch, machines(&scratch));
+    assert!(!crate::view_model::build(&again).machine_bar);
+    // It comes back under the machine's page, where it is seen: nothing is said.
+    let model = act(&mut again, UiAction::ToggleMachineBar);
+    assert!(model.machine_bar && model.toast.is_none());
+    assert!(crate::view_model::build(&app_with(&scratch, machines(&scratch))).machine_bar);
+}
+
+#[test]
+fn the_machine_bar_turned_on_in_settings_says_where_it_is() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenSettings);
+    act(&mut app, UiAction::ToggleMachineBar);
+    let model = act(&mut app, UiAction::ToggleMachineBar);
+    assert!(model.machine_bar && model.settings.open);
+    assert_eq!(model.toast.unwrap().message, "The bar is on. It shows on each machine's page.");
+}
+
+/// The file keeps what it held, and an old sidebar's choice is not taken for the bar's.
+#[test]
+fn an_older_preferences_file_has_the_bar_on() {
+    let scratch = Scratch::new();
+    let app = app_with(&scratch, machines(&scratch));
+    let older = serde_json::json!({ "sidebar": false, "tray": true });
+    app.remember(older.as_object().cloned().unwrap());
+    let mut next = app_with(&scratch, machines(&scratch));
+    assert!(crate::view_model::build(&next).machine_bar);
+    act(&mut next, UiAction::ToggleMachineBar);
+    assert_eq!(next.prefs().get("tray"), Some(&true.into()));
+    assert_eq!(next.prefs().get("machine_bar"), Some(&false.into()));
 }

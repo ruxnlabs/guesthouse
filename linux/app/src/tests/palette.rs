@@ -95,3 +95,18 @@ fn with_no_machine_there_is_no_page_of_them_to_open() {
     assert_eq!(model.palette.entries.len(), 1);
     assert!(act(&mut app, UiAction::PaletteRunSelected).settings.open);
 }
+
+#[test]
+fn the_machine_bar_is_turned_over_from_the_palette() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenPalette);
+    mark(&mut app, "Hide Machine Bar");
+    let model = act(&mut app, UiAction::PaletteRunSelected);
+    assert!(!model.machine_bar && !model.palette.open);
+    assert_eq!(model.toast.unwrap().message, "Bar hidden. Switch machines from the title bar.");
+    act(&mut app, UiAction::OpenPalette);
+    mark(&mut app, "Show Machine Bar");
+    let model = act(&mut app, UiAction::PaletteRunSelected);
+    assert!(model.machine_bar && model.toast.is_none(), "back, and no longer said to be hidden");
+}
