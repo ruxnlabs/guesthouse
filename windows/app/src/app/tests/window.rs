@@ -2,7 +2,7 @@
 //! it, and the command palette's way between pages.
 
 use super::*;
-use guesthouse_ui::{AppModel, PaletteShows, ServiceView, TabId, UiAction};
+use guesthouse_ui::{AppModel, PaletteShows, ServiceView, TabId, TextFieldId, UiAction};
 
 fn two() -> Vec<Machine> {
     vec![
@@ -208,4 +208,56 @@ fn a_machines_facts_are_its_kept_settings() {
     assert_eq!((specs.disk.as_str(), specs.network.as_str()), ("Up to 128 GB", "Shared"));
     assert_eq!(specs.graphics, "GeForce RTX 5090");
     assert!(model.machines.iter().all(|machine| machine.memory.is_none()), "the app reads no figure of it");
+}
+
+#[test]
+fn a_preset_and_a_picked_color_take_effect_and_are_kept() {
+    let mut main = test_main(two());
+    for (id, preset) in
+        [("light", CustomThemeColors::light_preset()), ("dark", CustomThemeColors::dark_preset())]
+    {
+        let model = after(&mut main, [UiAction::ApplyCustomThemePreset(id.into())]);
+        assert_eq!(model.custom_theme, preset, "{id}");
+        assert_eq!(main.preferences.custom_theme, preset, "{id}");
+    }
+    let picked = |field, value: &str| UiAction::TextChanged { field, value: value.into() };
+    let model = after(
+        &mut main,
+        [
+            picked(TextFieldId::CustomBgColor, "#102030"),
+            picked(TextFieldId::CustomSurfaceColor, "#203040"),
+            picked(TextFieldId::CustomTextColor, "#f0f0f0"),
+            picked(TextFieldId::CustomAccentColor, "#ff5500"),
+        ],
+    );
+    let expected = CustomThemeColors {
+        bg: "#102030".into(),
+        surface: "#203040".into(),
+        text: "#f0f0f0".into(),
+        accent: "#ff5500".into(),
+    };
+    assert_eq!(model.custom_theme, expected);
+    assert_eq!(main.preferences.custom_theme, expected);
+}
+
+#[test]
+fn a_half_typed_color_is_shown_and_not_kept() {
+    let mut main = test_main(two());
+    let dark = CustomThemeColors::dark_preset();
+    after(&mut main, [UiAction::OpenSettings, UiAction::ApplyCustomThemePreset("dark".into())]);
+    let typed =
+        |value: &str| UiAction::TextChanged { field: TextFieldId::CustomBgColor, value: value.into() };
+    let model = after(&mut main, [typed("#10")]);
+    assert_eq!(model.custom_theme.bg, "#10", "the field has what's typed");
+    assert_eq!(main.preferences.custom_theme, dark, "and the next start the last color it was");
+    // Another color is kept, and takes nothing half typed with it.
+    let accent = UiAction::TextChanged { field: TextFieldId::CustomAccentColor, value: "#ff5500".into() };
+    after(&mut main, [accent]);
+    let kept = CustomThemeColors { accent: "#ff5500".into(), ..dark.clone() };
+    assert_eq!(main.preferences.custom_theme, kept);
+    // The preset it already was puts the field right too, and so does coming back to Settings.
+    let model = after(&mut main, [typed("#10"), UiAction::ApplyCustomThemePreset("dark".into())]);
+    assert_eq!(model.custom_theme, dark);
+    let model = after(&mut main, [typed(""), UiAction::CloseModal, UiAction::OpenSettings]);
+    assert_eq!(model.custom_theme, dark);
 }

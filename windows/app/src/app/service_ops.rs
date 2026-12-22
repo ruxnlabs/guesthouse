@@ -635,6 +635,16 @@ impl Main {
         }
     }
 
+    /// Changes the custom theme's colors. The window is shown them as they're typed, and draws the
+    /// last good one of any that isn't a color yet. That's also the one that's kept, so the next
+    /// start never reads half a color.
+    pub(super) fn set_colors(&mut self, change: impl FnOnce(&mut CustomThemeColors)) {
+        let mut typed = self.custom_theme.clone();
+        change(&mut typed);
+        self.prefer(|preferences| preferences.keep_colors(&typed));
+        self.custom_theme = typed;
+    }
+
     pub(super) fn set_sign_in(&mut self, on: bool) {
         if on == self.opens_at_sign_in {
             return;

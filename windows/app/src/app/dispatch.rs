@@ -340,6 +340,8 @@ impl Main {
                 if self.live {
                     self.opens_at_sign_in = crate::system::opens_at_sign_in();
                 }
+                // A color left half typed the last time is the kept one again.
+                self.custom_theme = self.preferences.custom_theme.clone();
                 self.go(Page::AppSettings);
             }
             Message::SetLookByItself(on) => self.prefer(|preferences| preferences.look_by_itself = on),

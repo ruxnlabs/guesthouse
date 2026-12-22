@@ -80,7 +80,7 @@ impl Main {
                 } else {
                     guesthouse_ui::CustomThemeColors::dark_preset()
                 };
-                self.prefer(|p| p.custom_theme = next);
+                self.set_colors(|colors| *colors = next);
             }
             UiAction::ToggleAppAutostart => self.set_sign_in(!self.opens_at_sign_in),
             UiAction::ToggleAutoUpdate => {
@@ -438,10 +438,10 @@ impl Main {
             TextFieldId::PortForwardGuest => self.pending_fwd_guest = value,
             TextFieldId::ReportNote => self.report.what = value,
             TextFieldId::ReportContact => self.report.contact = value,
-            TextFieldId::CustomBgColor => self.prefer(|p| p.custom_theme.bg = value),
-            TextFieldId::CustomSurfaceColor => self.prefer(|p| p.custom_theme.surface = value),
-            TextFieldId::CustomTextColor => self.prefer(|p| p.custom_theme.text = value),
-            TextFieldId::CustomAccentColor => self.prefer(|p| p.custom_theme.accent = value),
+            TextFieldId::CustomBgColor => self.set_colors(|colors| colors.bg = value),
+            TextFieldId::CustomSurfaceColor => self.set_colors(|colors| colors.surface = value),
+            TextFieldId::CustomTextColor => self.set_colors(|colors| colors.text = value),
+            TextFieldId::CustomAccentColor => self.set_colors(|colors| colors.accent = value),
             // The areas' fields: this app shows none of the areas.
             TextFieldId::Display(_)
             | TextFieldId::Storage(_)
