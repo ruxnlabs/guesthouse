@@ -178,7 +178,7 @@ fn a_machines_facts_are_its_kept_settings() {
     let specs = &shown.specs;
     assert_eq!((specs.processor.as_str(), specs.memory.as_str()), ("4 cores", "8 GB"));
     assert_eq!((specs.disk.as_str(), specs.network.as_str()), ("Up to 128 GB", "Shared"));
-    assert_eq!(specs.graphics, "GeForce RTX 5090");
+    assert_eq!(specs.graphics, "RTX 5090");
     assert!(model.machines.iter().all(|machine| machine.memory.is_none()), "the app reads no figure of it");
 }
 
