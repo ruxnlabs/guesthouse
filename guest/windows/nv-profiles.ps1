@@ -52,10 +52,18 @@ try {
 # renamed ours. 0x20324987 bit 8 has the chain take OpenGL's own surface instead of going through
 # the driver's interop copies, and its bit 1 takes out the thread the driver would present from: with
 # bit 8 alone an OpenGL program can hang at its first window. The driver's own default for each is 0
-# or automatic. After the value comes what earlier versions wrote, which is ours too where it's marked.
-$settings = @(@(0x20D690F8, 1), @(0x2065EF11, 2), @(0x20324987, 0x102, 0x100))
-# Where it's noted that a value in the global profile is ours, one value for each id.
+# or automatic. The third number is what a mark of 1 stands for, which never changes.
+$settings = @(@(0x20D690F8, 1, 1), @(0x2065EF11, 2, 2), @(0x20324987, 0x102, 0x100))
+# Where it's noted that a value in the global profile is ours: for each id the value written, as text
+# such as 0x102, so a later version that writes another still knows it. A value is ours only while the
+# profile has it. The first versions noted a 1, whatever they wrote.
 $markKey = 'HKLM:\SOFTWARE\Guesthouse\NvidiaProfile'
+
+# The value a mark says is ours, or nothing without a mark or with one that can't be read.
+function Get-Marked($mark, [long]$first) {
+    if ($mark -is [string]) { if ($mark -match '^0x[0-9A-Fa-f]{1,8}$') { [long]$mark } }
+    elseif ($mark -eq 1) { $first }
+}
 
 $drs = @'
 using System;
@@ -133,12 +141,12 @@ function Set-Profile {
         if (-not ('GuesthouseDrs' -as [type])) { Add-Type -TypeDefinition $drs -ErrorAction Stop }
         $marks = Get-ItemProperty -LiteralPath $markKey -ea 0
         $said = foreach ($setting in $settings) {
-            $id, $written = [uint32[]]$setting
-            $want = @($written)[0]
+            $id, $want, $first = [uint32[]]$setting
             $markName = '0x{0:X8}' -f $id
             $value = [GuesthouseDrs]::Read($id)
-            $ours = $marks.$markName -eq 1
-            if ($ours -and $written -notcontains $value) {
+            $written = Get-Marked $marks.$markName $first
+            $ours = $null -ne $written
+            if ($ours -and $value -ne $written) {
                 # The user changed it since, or took it out: it's theirs now.
                 Remove-ItemProperty -LiteralPath $markKey -Name $markName -ErrorAction Stop
                 $ours = $false
@@ -149,7 +157,7 @@ function Set-Profile {
                 if ($value -ge 0 -and -not $ours) { "kept $markName = $value, the user's"; continue }
                 [GuesthouseDrs]::Write($id, $want)
                 if (-not (Test-Path -LiteralPath $markKey)) { New-Item -Path $markKey -Force -ErrorAction Stop | Out-Null }
-                New-ItemProperty -LiteralPath $markKey -Name $markName -PropertyType DWord -Value 1 -Force -ErrorAction Stop | Out-Null
+                New-ItemProperty -LiteralPath $markKey -Name $markName -PropertyType String -Value ('0x{0:X}' -f $want) -Force -ErrorAction Stop | Out-Null
                 "set $markName = $want"
                 continue
             }
