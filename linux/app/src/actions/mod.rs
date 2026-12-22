@@ -11,7 +11,7 @@ pub mod new_machine;
 pub mod storage;
 
 use crate::app::{App, Message};
-use crate::shell::{self, prefs};
+use crate::shell;
 use guesthouse_ui::{CustomThemeColors, FileFilter, PathKind, PathRequest, TextFieldId, UiAction};
 use std::path::PathBuf;
 
@@ -84,7 +84,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
             // The window has already left Settings for the machine's page.
-            app.settings_open = false;
+            app.leave_settings();
             if app.entry(&id).is_some() {
                 app.selected = Some(id);
                 crate::view_model::keep_to_offered_tabs(app);
@@ -92,7 +92,7 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
-            app.settings_open = false;
+            app.leave_settings();
             app.tab = tab;
         }
         UiAction::StartMachine(_) => with_current(app, App::start_machine),
@@ -130,12 +130,12 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::SetAccent(accent) => app.prefer(|look| look.accent = accent),
         UiAction::SetBackdrop(backdrop) => app.prefer(|look| look.backdrop = backdrop),
         UiAction::ApplyCustomThemePreset(id) => {
-            let colours = if id == "light" {
+            let colors = if id == "light" {
                 CustomThemeColors::light_preset()
             } else {
                 CustomThemeColors::dark_preset()
             };
-            app.prefer(|look| look.custom = colours);
+            app.recolor(|custom| *custom = colors);
         }
         UiAction::ToggleAppAutostart => {
             let wanted = !app.starts_at_login;
@@ -184,7 +184,7 @@ pub fn act(app: &mut App, action: UiAction) {
 fn close_modal(app: &mut App) {
     app.more_menu_open = false;
     if !dialogs::sheet_open(app) {
-        app.settings_open = false;
+        app.leave_settings();
         return;
     }
     new_machine::close(app);
@@ -213,10 +213,10 @@ fn typed(app: &mut App, field: TextFieldId, value: String) {
                 palette.at = 0;
             }
         }
-        TextFieldId::CustomBgColor => app.prefer(|look| look.custom.bg = value),
-        TextFieldId::CustomSurfaceColor => app.prefer(|look| look.custom.surface = value),
-        TextFieldId::CustomTextColor => app.prefer(|look| look.custom.text = value),
-        TextFieldId::CustomAccentColor => app.prefer(|look| look.custom.accent = value),
+        TextFieldId::CustomBgColor => app.recolor(|custom| custom.bg = value),
+        TextFieldId::CustomSurfaceColor => app.recolor(|custom| custom.surface = value),
+        TextFieldId::CustomTextColor => app.recolor(|custom| custom.text = value),
+        TextFieldId::CustomAccentColor => app.recolor(|custom| custom.accent = value),
         TextFieldId::Display(field) => display::typed(app, field, value),
         TextFieldId::Storage(field) => storage::typed(app, field, value),
         TextFieldId::Network(field) => network::typed(app, field, value),
@@ -258,12 +258,6 @@ pub fn took(app: &mut App, message: Message) {
 }
 
 impl App {
-    /// Changes the look, and remembers it.
-    fn prefer(&mut self, change: impl FnOnce(&mut prefs::Look)) {
-        change(&mut self.look);
-        self.remember(prefs::fields(&self.look));
-    }
-
     /// Overview's Show: the account's name and password, read from its file now.
     fn show_sign_in(&mut self) {
         let shown = self.current().map(|entry| entry.machine.id.clone());

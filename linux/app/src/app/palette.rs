@@ -112,7 +112,7 @@ impl App {
         let current = self.current().map(|entry| entry.machine.id.clone());
         if let Some(id) = key.strip_prefix(MACHINE) {
             self.selected = Some(id.to_owned());
-            self.settings_open = false;
+            self.leave_settings();
             crate::view_model::keep_to_offered_tabs(self);
             return;
         }
@@ -123,7 +123,7 @@ impl App {
             ("continue", Some(id)) => self.power_machine(&id, PowerAsk::Continue),
             ("screen", Some(id)) => self.open_screen(&id),
             // The page is the window's own; the host only leaves Settings for it.
-            (ALL_MACHINES, _) => self.settings_open = false,
+            (ALL_MACHINES, _) => self.leave_settings(),
             (MACHINE_BAR, _) => self.toggle_machine_bar(),
             ("new", _) => crate::actions::new_machine::open(self),
             (SETTINGS, _) => self.settings_open = true,

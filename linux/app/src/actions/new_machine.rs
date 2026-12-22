@@ -470,7 +470,7 @@ fn made_it(app: &mut App, made: Result<(Box<Machine>, Option<&'static str>), Str
             }
             app.selected = Some(id.clone());
             // New Machine opens over Settings too: the page is the new machine's.
-            app.settings_open = false;
+            app.leave_settings();
             match action {
                 // From All Settings: the machine's own settings, from their first tab.
                 None if then_settings => {

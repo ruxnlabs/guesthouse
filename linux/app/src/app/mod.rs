@@ -10,6 +10,7 @@
 mod jobs;
 mod library;
 pub(crate) mod logs;
+mod look;
 mod machine_bar;
 mod message;
 mod palette;
@@ -35,7 +36,7 @@ use guesthouse_app_core::machine::{Machine, load};
 use guesthouse_app_core::machine_use::{Counters, Use};
 use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
 use guesthouse_app_core::tasks::Status;
-use guesthouse_ui::{AppModel, TabId, UiImage};
+use guesthouse_ui::{AppModel, CustomThemeColors, TabId, UiImage};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -134,7 +135,10 @@ pub struct App {
     /// The palette the last action closed, for the command that action was sent ahead of
     /// (`actions::close_modal`).
     pub palette_left: Option<palette::Palette>,
+    /// The look, its custom colors as they stand in their fields.
     pub look: Look,
+    /// The custom colors as each last was one (`look.rs`).
+    good_colors: CustomThemeColors,
     pub toast: Option<Toast>,
     /// The banner over the page: a newer release, machines that couldn't be read.
     pub news: Option<String>,
@@ -187,8 +191,10 @@ pub struct Start {
 impl App {
     pub fn new(start: Start) -> Self {
         let prefs = read_prefs(&start.context);
+        let look = prefs::look_here(&prefs);
         Self {
-            look: prefs::look_here(&prefs),
+            good_colors: look.custom.clone(),
+            look,
             starts_at_login: crate::shell::login::starts_at_login(&start.context.paths),
             context: start.context,
             jobs: start.jobs,

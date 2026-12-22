@@ -1,9 +1,12 @@
-//! Settings, a page with sheets over it, and what it changes of the window: the machine bar.
+//! Settings, a page with sheets over it, and what it changes of the window: the machine bar
+//! and the custom theme.
 
 use super::{act, app_with, machines};
+use crate::app::{App, Message};
+use crate::shell::prefs::{Look, look};
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_ui::areas::dialogs::{DialogsAction, Key};
-use guesthouse_ui::{TabId, UiAction};
+use guesthouse_ui::{AppModel, CustomThemeColors, TabId, TextFieldId, ThemeFlavor, UiAction};
 
 #[test]
 fn a_machine_or_a_tab_chosen_leaves_settings() {
@@ -32,7 +35,7 @@ fn a_sheet_over_settings_closes_first() {
     for (sheet, open) in over {
         let mut app = app_with(&scratch, machines(&scratch));
         act(&mut app, UiAction::OpenSettings);
-        let shows = |model: &guesthouse_ui::AppModel| {
+        let shows = |model: &AppModel| {
             model.palette.open || model.areas.dialogs.open.is_some() || model.areas.new_machine.is_open()
         };
         let model = act(&mut app, open);
@@ -108,4 +111,66 @@ fn an_older_preferences_file_has_the_bar_on() {
     act(&mut next, UiAction::ToggleMachineBar);
     assert_eq!(next.prefs().get("tray"), Some(&true.into()));
     assert_eq!(next.prefs().get("machine_bar"), Some(&false.into()));
+}
+
+/// The look the next start would have.
+fn saved(app: &App) -> Look {
+    look(&app.prefs())
+}
+
+fn type_background(app: &mut App, value: &str) -> AppModel {
+    act(app, UiAction::TextChanged { field: TextFieldId::CustomBgColor, value: value.to_owned() })
+}
+
+#[test]
+fn a_preset_is_worn_and_remembered() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    for (id, colors) in
+        [("light", CustomThemeColors::light_preset()), ("dark", CustomThemeColors::dark_preset())]
+    {
+        let model = act(&mut app, UiAction::ApplyCustomThemePreset(id.into()));
+        assert_eq!((model.theme, &model.custom_theme), (ThemeFlavor::Custom, &colors), "{id}");
+        assert_eq!((saved(&app).theme, saved(&app).custom), (ThemeFlavor::Custom, colors), "{id}");
+    }
+}
+
+#[test]
+fn a_color_is_worn_and_remembered_once_it_is_one() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::ApplyCustomThemePreset("light".into()));
+    let model = type_background(&mut app, "#102030");
+    assert_eq!((model.theme, model.custom_theme.bg.as_str()), (ThemeFlavor::Custom, "#102030"));
+    assert_eq!(saved(&app).custom.bg, "#102030");
+    // Half typed, the field keeps what is in it and the file what was good.
+    let model = type_background(&mut app, "#1020");
+    assert_eq!(model.custom_theme.bg, "#1020");
+    let read = serde_json::to_string(&app.prefs()).unwrap();
+    assert!(read.contains("#102030") && !read.contains("\"#1020\""), "{read}");
+    // Another choice made meanwhile saves no half of it either.
+    act(&mut app, UiAction::SetAccent(guesthouse_ui::AccentColor::Mauve));
+    let accent = "#ff8800".to_owned();
+    act(&mut app, UiAction::TextChanged { field: TextFieldId::CustomAccentColor, value: accent.clone() });
+    let kept = CustomThemeColors { bg: "#102030".into(), accent, ..CustomThemeColors::light_preset() };
+    assert_eq!(saved(&app).custom, kept);
+    // The next start wears the last good ones.
+    assert_eq!(crate::view_model::build(&app_with(&scratch, machines(&scratch))).custom_theme, kept);
+}
+
+/// The window draws the last good color itself while one is typed; a window opened later never saw it.
+#[test]
+fn a_color_left_half_typed_goes_back_to_what_it_was() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenSettings);
+    act(&mut app, UiAction::ApplyCustomThemePreset("light".into()));
+    let bg = CustomThemeColors::light_preset().bg;
+    type_background(&mut app, "#e");
+    let model = act(&mut app, UiAction::CloseModal);
+    assert!(!model.settings.open);
+    assert_eq!(model.custom_theme.bg, bg);
+    type_background(&mut app, "#e");
+    app.update(Message::WindowClosed);
+    assert_eq!(crate::view_model::build(&app).custom_theme.bg, bg);
 }

@@ -39,8 +39,10 @@ fn parsed<T: serde::de::DeserializeOwned>(prefs: &Fields, key: &str) -> Option<T
 
 /// The look the preferences ask for. Before the shared window had saved one, the GTK app's scheme
 /// says light or dark; its accent ("desktop") and its looks (KDE, Tide, glass) have no match and are
-/// left at the shared window's own.
+/// left at the shared window's own. So is a custom color that is none: an earlier app saved each one
+/// as it was typed.
 pub fn look(prefs: &Fields) -> Look {
+    let custom: CustomThemeColors = parsed(prefs, CUSTOM_THEME).unwrap_or_default();
     let theme = parsed(prefs, THEME).unwrap_or(match prefs.get(SCHEME).and_then(Value::as_str) {
         Some("light") => ThemeFlavor::Light,
         Some("dark") => ThemeFlavor::Dark,
@@ -50,7 +52,7 @@ pub fn look(prefs: &Fields) -> Look {
         theme,
         accent: parsed(prefs, THEME_ACCENT).unwrap_or_default(),
         backdrop: parsed(prefs, BACKDROP).unwrap_or_default(),
-        custom: parsed(prefs, CUSTOM_THEME).unwrap_or_default(),
+        custom: custom.or_last(&CustomThemeColors::default()),
     }
 }
 
@@ -166,6 +168,13 @@ mod tests {
         let custom = fields(&Look { theme: ThemeFlavor::Custom, ..Look::default() });
         assert_eq!(custom.get("scheme"), Some(&json!("")));
         assert_eq!(look(&custom).theme, ThemeFlavor::Custom);
+    }
+
+    #[test]
+    fn a_saved_color_that_is_none_is_the_themes_own() {
+        let halfway = json!({ "custom_theme": { "bg": "#12", "text": "#ffffff", "accent": "" } });
+        let own = CustomThemeColors::default();
+        assert_eq!(look(&prefs(halfway)).custom, CustomThemeColors { text: "#ffffff".into(), ..own });
     }
 
     #[test]
