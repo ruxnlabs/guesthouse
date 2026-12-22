@@ -58,7 +58,7 @@ const POLL: Duration = Duration::from_millis(200);
 /// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
 /// Windows woke the display and carried on, and the next press shut it down in about 4 s). A
 /// press during a shutdown already under way is ignored by Windows, so the second one does no harm.
-const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
+pub(crate) const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
 /// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 const TERM_WAIT: Duration = Duration::from_secs(5);

@@ -7,7 +7,7 @@
 //! - Otherwise it acts as `guesthouse-vmm`: writes argv lines to `fake-vmm.args`, writes its PID
 //!   to `--pid-file` (removing it on clean exits), connects to `--pvg-socket`, binds `--vmm-sock`
 //!   speaking the native 1-line JSON RPC protocol, and honors disk-name quirks (`failstart`,
-//!   `stubborn`, `wakesfirst`, `deaf`, `selfexit`, `crash`).
+//!   `stubborn`, `askshelper`, `wakesfirst`, `deaf`, `selfexit`, `crash`).
 #![allow(clippy::disallowed_methods)]
 
 #[path = "../fake_parent/mod.rs"]
@@ -92,7 +92,7 @@ pub fn main() {
     }
 
     let quirks = Quirks {
-        stubborn: has("stubborn") || has("deaf"),
+        stubborn: has("stubborn") || has("deaf") || has("askshelper"),
         deaf: has("deaf"),
         first_press_ignored: has("wakesfirst"),
     };
@@ -107,6 +107,21 @@ pub fn main() {
         held_pvg.push(stream);
     }
     std::mem::forget(held_pvg);
+
+    // A guest whose desktop only asks at the power button, and whose helper powers off.
+    if has("askshelper") {
+        serve_helper(|req| {
+            if req["op"] == "power" && req["what"] == "off" {
+                append_line("fake-vmm.asked", "off");
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(300));
+                    leave(0);
+                });
+                return json!({"ok": true});
+            }
+            json!({"ok": true, "guest": "linux", "version": 7})
+        });
+    }
 
     if let Some(vmm_sock) = flag_value(&args, "--vmm-sock") {
         let _ = std::fs::remove_file(&vmm_sock);
@@ -129,6 +144,22 @@ pub fn main() {
     loop {
         thread::sleep(Duration::from_secs(3600));
     }
+}
+
+/// The guest's helper on `agent.sock`, for one client after the other.
+fn serve_helper(answer: impl Fn(&Value) -> Value + Send + 'static) {
+    let _ = std::fs::remove_file("agent.sock");
+    let listener = UnixListener::bind("agent.sock").expect("agent.sock");
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            while let Some(line) = read_line_dropping_fds(&stream) {
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                if writeln!(stream, "{}", answer(&req)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Reads a single JSON line from `stream`, closing any attached `SCM_RIGHTS` file descriptors.

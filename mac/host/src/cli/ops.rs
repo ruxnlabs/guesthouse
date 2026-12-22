@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lifecycle, snapshot, cloning, guest-channel, and USB operations for `guesthouse-vm`.
 
-use crate::agent::{Agent, Config, InstallConfig, ending::Found};
+use crate::agent::{Agent, Config, InstallConfig, SECOND_PRESS_AFTER, ending::Found};
 use crate::cli::Problem;
 use crate::cli::args::UsbAction;
 use crate::protocol::{MachineState, Response};
@@ -9,7 +9,8 @@ use crate::server::Connection;
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, Machine};
 use crate::{
-    auto_snapshot, carry, duplicate, idle, lean, process, scan_exclusions, snapshots, throwaway, usb, vmm,
+    auto_snapshot, carry, duplicate, guest_channel, idle, lean, process, scan_exclusions, snapshots,
+    throwaway, usb, vmm,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 const WAIT_POLL: Duration = Duration::from_millis(200);
 const START_WAIT: Duration = Duration::from_secs(40);
 const STOP_WAIT: Duration = Duration::from_secs(60);
+/// How long a machine whose control socket is closed may take to be gone.
+const GOING_WAIT: Duration = Duration::from_secs(3);
 /// How long another process may be at clearing up after the run `stop` ended.
 const CLEAR_UP_WAIT: Duration = Duration::from_secs(10);
 /// How long an agent has to start a machine again whose guest restarted instead of shutting down.
@@ -77,7 +80,7 @@ fn cli_agent_config(machines: &Path) -> Config {
         install: InstallConfig::default(),
         signed: false,
         shutdown_timeout: Duration::from_secs(60),
-        second_press_after: Duration::from_secs(5),
+        second_press_after: SECOND_PRESS_AFTER,
         start_timeout: Duration::from_secs(30),
     }
 }
@@ -225,6 +228,10 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     };
     let ctrl = vmm::control_for_run_dir(&run_dir);
     let found = Found::now(&run_dir);
+    let still = || process::is_running(&pid);
+    // For one more try, as the agent makes it: by the helper again if it was only busy, or else a
+    // second press, for a guest that only woke at the first.
+    let mut try_again = None;
     if force {
         let _ = ctrl.quit();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -235,7 +242,16 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
             process::terminate(&pid);
         }
     } else {
-        ctrl.powerdown().map_err(|e| fail(format!("Cannot ask {} to shut down: {e}", machine.name)))?;
+        let asked = guest_channel::powers_off(machines, id, still);
+        // A helper that took the request but could not say so leaves nobody to press the button on.
+        if !asked
+            && still()
+            && let Err(e) = ctrl.powerdown()
+            && !gone_within(&pid, GOING_WAIT)
+        {
+            return Err(fail(format!("Cannot ask {} to shut down: {e}", machine.name)));
+        }
+        try_again = Some((Instant::now() + SECOND_PRESS_AFTER, asked));
     }
     let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
@@ -247,9 +263,29 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
             writeln!(out, "{} stopped.", machine.name)?;
             return Ok(());
         }
+        if let Some((_, asked)) = try_again.take_if(|(at, _)| Instant::now() >= *at)
+            && (asked || !guest_channel::powers_off(machines, id, still))
+            && still()
+        {
+            let _ = ctrl.powerdown();
+        }
         std::thread::sleep(WAIT_POLL);
     }
-    Err(fail(format!("Timed out waiting for {} to stop.", machine.name)))
+    Err(fail(format!(
+        "Timed out waiting for {} to stop. It still runs: the guest may be finishing work or waiting for an answer on its screen. `guesthouse-vm off {id}` turns it off.",
+        machine.name
+    )))
+}
+
+fn gone_within(pid: &process::Pid, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while process::is_running(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(WAIT_POLL);
+    }
+    true
 }
 
 /// Whether an agent starts the machine again within `limit`.

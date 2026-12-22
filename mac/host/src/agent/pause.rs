@@ -20,6 +20,7 @@
 //! ask, so `stop` and `cont` reach QEMU in the order they were asked. QMP takes one client per
 //! socket, so each is one short conversation (`control`), as every other use of it.
 
+use super::shutdown::By;
 use super::{Agent, Status, lock};
 use crate::control;
 use crate::state::{self, Event};
@@ -81,7 +82,7 @@ impl Agent {
         let shutdown = event == Event::ShutDown;
         if let Some(ticket) = self.change(id, event, Some(expected))? {
             if shutdown {
-                self.begin_power_off(id, ticket, false);
+                self.begin_power_off(id, ticket, false, By::Button);
             } else {
                 let (agent, id) = (self.clone(), id.to_owned());
                 thread::spawn(move || agent.tell(&id, ticket, "stop"));
@@ -436,6 +437,16 @@ pub(super) mod tests {
         assert_eq!(ask(&agent, "pause")["ok"], true);
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
         // The guest restarted and the machine was started again meanwhile.
+        lock(&agent.shared.slots).get_mut("m").unwrap().ticket += 1;
+        assert!(heard.recv_timeout(AGAIN_AFTER * 3).is_err());
+    }
+
+    #[test]
+    fn a_shutdown_is_not_tried_again_on_the_next_run() {
+        let (_dir, agent, heard) = agent_with(Status::Running, "powerdown");
+        assert_eq!(ask(&agent, "shutdown")["ok"], true);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+        // It went after all, and the user's restart has started it again meanwhile.
         lock(&agent.shared.slots).get_mut("m").unwrap().ticket += 1;
         assert!(heard.recv_timeout(AGAIN_AFTER * 3).is_err());
     }

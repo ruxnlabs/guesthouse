@@ -32,6 +32,8 @@ pub const LINUX_POWER_HELPER: u64 = 5;
 pub const WINDOWS_POWER_HELPER: u64 = 5;
 /// The first Linux helper that takes `trim_caches`.
 pub const LINUX_TRIM_CACHES_HELPER: u64 = 6;
+// Until a Windows helper takes `power`, one that said so would be asked and never do it.
+const _: () = assert!(WINDOWS_POWER_HELPER > WINDOWS_HELPER_VERSION);
 const _: () = assert!(LINUX_POWER_HELPER <= HELPER_VERSION && LINUX_TRIM_CACHES_HELPER <= HELPER_VERSION);
 /// One deadline covers detection, scheduling and confirmation after resume.
 pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -260,7 +262,7 @@ pub fn ping_and_sync(machines: &Path, id: &str) -> Result<HelloReply, String> {
 }
 
 mod power;
-pub use power::{GuestPower, PowerAsk, ask_power, takes_power};
+pub use power::{GuestPower, PowerAsk, ask_power, powers_off, takes_power};
 
 /// Severity level for a host-to-guest cache-trim request (`trim_caches`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
