@@ -16,8 +16,8 @@ use crate::model::{MachineGlyph, MachineIcon, MachineTint, TabId, UiAction};
 use crate::text_input::TextFieldId;
 use crate::theme::Palette;
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
+    AnyElement, Div, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -341,7 +341,10 @@ fn apps_page(vm: &AppsVm, cx: &PageCx, explain: &Explain, out: &mut Vec<AnyEleme
             None,
         ));
     }
-    out.push(list.into_any_element());
+    // With app windows off the Mac app has nothing to list, and a heading over no card says nothing.
+    if vm.message.is_some() || !vm.programs.is_empty() || vm.more.is_some() {
+        out.push(list.into_any_element());
+    }
     out.push(
         div()
             .px(px(6.0))
