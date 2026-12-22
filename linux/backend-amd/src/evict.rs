@@ -61,6 +61,15 @@ impl AmdBackend {
     /// Moves the next step of eligible VRAM allocations to GTT within `host_ram_budget`, returning the
     /// bytes it moved. Zero when there are none left, or when this step failed and stays on the card.
     pub(crate) fn release_vram(&mut self, host_ram_budget: u64) -> u64 {
+        let moved = self.release_next_step(host_ram_budget);
+        // A pause that moved nothing has nothing to restore, and the next one tries every buffer again.
+        if moved == 0 && self.evicted.items.is_empty() {
+            self.evicted.seen.clear();
+        }
+        moved
+    }
+
+    fn release_next_step(&mut self, host_ram_budget: u64) -> u64 {
         self.finish_copy_on_card();
         if let Err(error) = self.ensure_copy_ib() {
             log::warn!("skipping VRAM release while paused: {error}");

@@ -145,6 +145,9 @@ fn a_step_takes_no_more_than_host_ram_has_room_for_and_the_next_takes_the_rest()
         rig.write(memory, seed as u32 + 1);
     }
     assert_eq!(rig.backend.release_video_memory(BUFFER - 1), 0, "not one of them fits");
+    // As after a pause whose first step the card refused. Nothing calls for a restore after that.
+    rig.backend.evicted.seen.extend(buffers);
+    assert_eq!(rig.backend.release_video_memory(ALL_OF_IT), 0);
     assert_eq!(rig.backend.release_video_memory(2 * BUFFER), 2 * BUFFER);
     // Gone meanwhile, as by a message the guest sent just before it was held.
     rig.backend.release_memory(buffers[0]);
