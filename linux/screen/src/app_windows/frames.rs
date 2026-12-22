@@ -3,7 +3,7 @@
 use super::dispatch::apply_hover_cursor;
 use super::hub::AppWindowsHub;
 use super::plan::Presence;
-use super::view::ViewRole;
+use super::view::{AppView, ViewRole};
 use crate::frames::dmabuf_feedback;
 use crate::frames::slot_hold::HeldFrame;
 use crate::frames::socket_frames::SocketFrames;
@@ -254,6 +254,11 @@ impl AppWindowsHub {
         }
         let (w, h) = frame.size();
         let screen = Size { w, h };
+        // One that isn't up yet comes up on the larger screen that is on its way, and not in the black before it.
+        let waits = |view: &AppView| !view.committed && !view.cell.popup && !view.waited_too_long();
+        if self.views.get(&sid).is_some_and(waits) && self.size_follow.is_growing(screen, Instant::now()) {
+            return;
+        }
         let sdr_nits = self.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
         let shm = self.shm.clone();
         let dm = self.dmabuf.clone();

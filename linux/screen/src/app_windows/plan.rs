@@ -393,6 +393,8 @@ pub const CALM: Duration = Duration::from_secs(1);
 pub const SHRINK_STILL: Duration = Duration::from_secs(5);
 /// A size asked for that the guest has not taken is asked for again after this.
 pub const SIZE_ASK_AGAIN: Duration = Duration::from_secs(15);
+/// The longest a window that opens waits for a larger screen.
+pub const GROWTH_MOST: Duration = Duration::from_millis(1500);
 
 /// Nobody picks the guest's screen: it is what the helper says its windows need, which it works out
 /// between the floor and the ceiling the host gave it.
@@ -430,6 +432,19 @@ impl SizeFollow {
         }
         self.asked = Some((need, now));
         Some(need)
+    }
+
+    /// Whether a larger screen is on its way. Windows shows black from some moment before the frames
+    /// have the new size, so a window that is about to come up waits: put up then, it was black for a
+    /// quarter of a second (seen with the first two programs after a start).
+    pub fn is_growing(&self, screen: Size, now: Instant) -> bool {
+        let larger = |need: Size| need.w > screen.w || need.h > screen.h;
+        let since = match (self.seen, self.asked) {
+            (Some((need, _)), Some((asked, at))) if need == asked && larger(need) => at,
+            (Some((need, at)), _) if larger(need) => at,
+            _ => return false,
+        };
+        now.duration_since(since) < GROWTH_MOST
     }
 }
 
@@ -487,6 +502,24 @@ mod tests {
         follow.link_up();
         assert_eq!(follow.look(Some(1.5), 150, &steps, at(2000)), Some(150), "said again to a new link");
         assert_eq!(follow.look(Some(1.5), 150, &steps, at(2015)), None);
+    }
+
+    #[test]
+    fn a_window_that_opens_waits_for_a_larger_screen_and_not_for_ever() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let size = |w, h| Size { w, h };
+        let (small, large) = (size(2560, 1488), size(3200, 1488));
+        let mut follow = SizeFollow::default();
+        assert!(!follow.is_growing(small, at(0)), "nothing is known yet");
+        assert_eq!(follow.look(Some(large), small, false, at(0)), None);
+        assert!(follow.is_growing(small, at(10)), "about to be asked for");
+        assert_eq!(follow.look(Some(large), small, false, at(100)), Some(large));
+        assert!(follow.is_growing(small, at(900)));
+        assert!(!follow.is_growing(large, at(950)), "it is there");
+        assert!(!follow.is_growing(small, at(1600)), "Windows did not take it");
+        assert_eq!(follow.look(Some(small), large, false, at(3000)), None);
+        assert!(!follow.is_growing(large, at(3100)), "a smaller one is not waited for");
     }
 
     #[test]
