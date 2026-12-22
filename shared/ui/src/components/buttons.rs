@@ -60,9 +60,9 @@ pub fn large_btn(
     pill(id.into(), label, LARGE, colors(kind, (p.red, on_red(p)), p), enabled, p, on_click)
 }
 
-/// The words on a red fill. The red is the dark or the light theme's own in a custom theme too, so
-/// they don't follow the accent, as `on_accent` does.
-fn on_red(p: &Palette) -> Rgba {
+/// The words and signs on a red fill. The red is the dark or the light theme's own in a custom theme
+/// too, so they don't follow the accent, as `on_accent` does.
+pub(crate) fn on_red(p: &Palette) -> Rgba {
     gpui::rgba(if p.is_dark { 0x08090dff } else { 0xffffffff })
 }
 
