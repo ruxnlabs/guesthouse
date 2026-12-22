@@ -657,6 +657,8 @@ pub(super) mod tests {
 
         let shut_reply = agent.handle(r#"{"v":1,"id":3,"op":"shutdown","machine":"native-vm"}"#);
         assert!(shut_reply.contains(r#""ok":true"#), "{shut_reply}");
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+        // A continue whose answer the agent has not read yet is sent once more first.
+        let next = std::iter::from_fn(|| heard.recv_timeout(WAIT).ok()).find(|op| op != "cont");
+        assert_eq!(next.as_deref(), Some("powerdown"));
     }
 }
