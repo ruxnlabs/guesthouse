@@ -19,7 +19,9 @@
 //!
 //! `GUESTHOUSE_APP_HOST` is whose app it is, `mac`, `linux` or `windows`: its words, its tabs and what
 //! its areas show. Left out, it is this computer's. `GUESTHOUSE_APP_MACHINES` is `one`, `several` or
-//! `many`, and `GUESTHOUSE_APP_BAR` `off` hides the machine bar.
+//! `many`, and `GUESTHOUSE_APP_BAR` `off` hides the machine bar. `GUESTHOUSE_APP_THEME` is `light`,
+//! `dark`, or `custom` or `custom-light`, a theme of the user's own made from the dark one or the light
+//! one, with `GUESTHOUSE_APP_ACCENT`, such as `#ff6a00`, as its accent.
 
 mod devices;
 mod dialogs;
@@ -33,8 +35,8 @@ mod storage;
 mod windows;
 
 use guesthouse_ui::{
-    AppModel, BackdropMode, DialogKind, DialogVm, MachineStatus, PathKind, PathRequest, ServiceView, TabId,
-    ThemeFlavor, ToastVm,
+    AppModel, BackdropMode, CustomThemeColors, DialogKind, DialogVm, MachineStatus, PathKind, PathRequest,
+    ServiceView, TabId, ThemeFlavor, ToastVm,
 };
 use machines::{linux, windows_machine};
 
@@ -53,9 +55,10 @@ pub fn model_from_env() -> AppModel {
         theme: match read("THEME").as_str() {
             "light" => ThemeFlavor::Light,
             "dark" => ThemeFlavor::Dark,
-            "custom" => ThemeFlavor::Custom,
+            "custom" | "custom-light" => ThemeFlavor::Custom,
             _ => ThemeFlavor::System,
         },
+        custom_theme: custom_theme(read("THEME") == "custom-light", read("ACCENT")),
         backdrop: match read("BACKDROP").as_str() {
             "subtle" => BackdropMode::Subtle,
             "solid" => BackdropMode::Solid,
@@ -81,6 +84,14 @@ pub fn model_from_env() -> AppModel {
     dialogs::stage(&mut model, &state);
     new_machine::stage(&mut model, &state);
     model
+}
+
+fn custom_theme(light: bool, accent: String) -> CustomThemeColors {
+    let mut colors = if light { CustomThemeColors::light_preset() } else { CustomThemeColors::dark_preset() };
+    if !accent.is_empty() {
+        colors.accent = accent;
+    }
+    colors
 }
 
 /// Puts `m` first and shows it.
