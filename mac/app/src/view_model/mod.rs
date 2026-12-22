@@ -5,8 +5,10 @@ pub mod devices;
 pub mod dialogs;
 pub mod display;
 pub mod library;
+pub mod memory;
 pub mod network;
 pub mod new_machine;
+pub mod specs;
 pub mod storage;
 
 use std::path::PathBuf;
@@ -14,7 +16,8 @@ use std::path::PathBuf;
 use guesthouse_mcp_core::config::{bundled_mcp_binary_name, find_bundled_mcp, mcp_config_json};
 use guesthouse_ui::model::SettingsVm;
 use guesthouse_ui::{
-    AppModel, BackdropMode, HostText, MachineVm, PaletteVm, ServiceView, TabId, ThemeFlavor, ToastVm,
+    AppModel, BackdropMode, HostText, MachineStatus, MachineVm, PaletteVm, ServiceView, TabId, ThemeFlavor,
+    ToastVm,
 };
 
 use crate::app::App;
@@ -69,8 +72,12 @@ pub fn build(app: &App) -> AppModel {
     let mut machines: Vec<_> = app.machines.iter().map(|entry| library::machine_vm(app, entry)).collect();
 
     for (vm, entry) in machines.iter_mut().zip(&app.machines) {
+        let disk = storage::main_disk_bytes(&entry.machine);
+        vm.specs = specs::of(&entry.machine, disk);
+        let set_to = (vm.status == MachineStatus::Off).then_some(entry.machine.memory_mb);
+        vm.memory = app.telemetry.as_ref().and_then(|now| memory::share(now, &vm.id, set_to));
         display::fill(app, entry, &mut vm.areas.display);
-        storage::fill(app, entry, &mut vm.areas.storage);
+        storage::fill(app, entry, disk, &mut vm.areas.storage);
         network::fill(app, entry, &mut vm.areas.network);
         devices::fill(app, entry, &mut vm.areas.devices);
     }
