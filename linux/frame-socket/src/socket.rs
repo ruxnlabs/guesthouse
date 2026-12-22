@@ -95,6 +95,17 @@ impl FrameSocket {
         Ok(Self(socket))
     }
 
+    /// As [`Self::connect_within`], but a full queue isn't waited for at all: that's an error of the kind
+    /// `WouldBlock`, for whoever would rather ask again than stand still.
+    pub fn connect_now(path: &Path, wait: Duration) -> io::Result<Self> {
+        let socket = new_socket()?;
+        set_socket_timeout(&socket, Timeout::Send, Some(wait))?;
+        set_nonblocking(&socket, true)?;
+        net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+        set_nonblocking(&socket, false)?;
+        Ok(Self(socket))
+    }
+
     /// Two ends joined together, for a test or a viewer's stand-in.
     pub fn pair() -> io::Result<(Self, Self)> {
         let (one, other) =
@@ -161,6 +172,7 @@ mod tests {
     use std::fs::File;
     use std::io::{Read, Seek, Write};
     use std::thread;
+    use std::time::Instant;
 
     #[test]
     fn a_ring_brings_its_buffers() {
@@ -209,6 +221,11 @@ mod tests {
             assert!(waiting.len() < 16);
         };
         assert_eq!(refused.kind(), ErrorKind::WouldBlock);
+
+        let started = Instant::now();
+        let refused = FrameSocket::connect_now(&path, Duration::from_secs(60)).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(30), "or not at all");
         fs::remove_dir_all(folder).unwrap();
     }
 
