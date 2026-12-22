@@ -382,7 +382,7 @@ fn submit_create(app: &mut App) {
                 if !app.shell.keychain_save(
                     &keychain_service(app.custom_support_dir, Some(id)),
                     st.user.trim(),
-                    &format!("Guesthouse — {}", st.name.trim()),
+                    &format!("Guesthouse: {}", st.name.trim()),
                     &st.password,
                 ) {
                     app.set_toast(

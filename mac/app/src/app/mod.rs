@@ -636,7 +636,7 @@ impl App {
             AppMsg::UpdateInstalled(res) => match res {
                 Ok(outcome) => {
                     self.updates.installed(&outcome.version);
-                    self.set_toast(format!("Installing Guesthouse {} — restarting…", outcome.version), false);
+                    self.set_toast(format!("Installing Guesthouse {}. Restarting…", outcome.version), false);
                     if outcome.relaunching {
                         self.closing.store(true, Ordering::Relaxed);
                         return (false, true);
@@ -736,7 +736,7 @@ impl App {
                         self.tell_what_died(before.as_ref(), &st);
                     }
                     let id = st.machine.clone();
-                    // Windows needs the person to review the licence and complete OOBE.
+                    // Windows needs the person to review the license and complete OOBE.
                     // Open once as Setup starts, never on a background machine or a progress tick.
                     let show_setup = st.state == "running"
                         && prev.as_deref() != Some("running")
