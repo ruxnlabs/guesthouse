@@ -7,7 +7,10 @@ mod overlays;
 mod page;
 mod paths;
 mod render;
+pub(crate) mod reveal;
 
+use crate::areas::storage::StorageAsk;
+use crate::areas::storage_view::newly_asked;
 use crate::color_picker::Picker;
 use crate::fields;
 use crate::line_edit::LineEdit;
@@ -22,6 +25,8 @@ use crate::theme::{BackdropMode, CustomThemeColors};
 use crate::window_buttons::ButtonLayout;
 use gpui::{ClipboardItem, Context, FocusHandle, Focusable, Point, ScrollHandle, Window};
 use paths::parent_of;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The application id of the Linux screens' windows, which a token names.
@@ -62,6 +67,8 @@ pub struct GuesthouseView {
     bar_scroll: ScrollHandle,
     /// The machine the bar was last scrolled to, by its place there, and how wide the window was.
     bar_at: Option<(usize, f32)>,
+    /// A question has opened on the page that is not yet brought into sight (`reveal.rs`).
+    asked: Rc<Cell<bool>>,
     /// The screen previews drawn, let go of in GPUI when the host replaces them (`preview_release.rs`).
     previews: DrawnPreviews,
     /// Which machines All Machines shows.
@@ -116,6 +123,7 @@ impl GuesthouseView {
             menu_scroll: ScrollHandle::new(),
             bar_scroll: ScrollHandle::new(),
             bar_at: None,
+            asked: Rc::default(),
             previews: DrawnPreviews::default(),
             filter: Filter::default(),
             menu: None,
@@ -167,6 +175,12 @@ impl GuesthouseView {
         // The arrow keys can choose an entry that is out of sight.
         if next.palette.open && next.palette.selected != self.model.palette.selected {
             show_child(&self.palette_scroll, next.palette.selected, next.palette.entries.len());
+        }
+        let question = shown_question(&next);
+        if newly_asked(shown_question(&self.model), question) {
+            self.asked.set(true);
+        } else if question.is_none() {
+            self.asked.set(false);
         }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
@@ -534,6 +548,11 @@ fn its_sheet_open(model: &AppModel, field: TextFieldId) -> Option<bool> {
         TextFieldId::Dialogs(_) => Some(model.areas.dialogs.open.is_some()),
         _ => None,
     }
+}
+
+/// The question open about the shown machine's storage.
+fn shown_question(model: &AppModel) -> Option<&StorageAsk> {
+    model.current_machine()?.areas.storage.asking.as_ref()
 }
 
 /// Moves a list so that its child `n` of `count` is in sight. At an end the list's own space shows too.

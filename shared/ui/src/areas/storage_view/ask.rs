@@ -8,10 +8,11 @@ use super::{THROWAWAY_TEXT, act, button};
 use crate::areas::PageCx;
 use crate::areas::devices::QuestionVm;
 use crate::areas::rows::question;
-use crate::areas::storage::{OfferedDriveVm, SnapshotsVm, StorageAction, StorageField};
+use crate::areas::storage::{OfferedDriveVm, SnapshotsVm, StorageAction, StorageAsk, StorageField};
 use crate::components::{BtnKind, DivWhenExt, setting_row, toggle_switch};
 use crate::text_input::TextFieldId;
 use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use std::mem::discriminant;
 
 /// A size's field, and a name's.
 const SIZE_FIELD: f32 = 110.0;
@@ -25,10 +26,27 @@ enum Tone {
     Lasting,
 }
 
+/// Whether `now` is a question that has just opened, and not the one `before` as it is typed in. One
+/// whose drives or cost have come counts as new: it is taller than it was, and its buttons lower.
+pub(crate) fn newly_asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> bool {
+    use StorageAsk::{AddDrive, DeleteSnapshot, Duplicate, GoBack, Grow, RemoveDisk};
+    let (Some(before), Some(now)) = (before, now) else { return now.is_some() };
+    match (before, now) {
+        (Grow { path: a, .. }, Grow { path: b, .. }) => a != b,
+        (RemoveDisk { path: a }, RemoveDisk { path: b }) => a != b,
+        (GoBack { tag: a, .. }, GoBack { tag: b, .. }) => a != b,
+        (DeleteSnapshot { tag: a, .. }, DeleteSnapshot { tag: b, .. }) => a != b,
+        (AddDrive { offered: a }, AddDrive { offered: b }) => a.is_some() != b.is_some(),
+        (Duplicate { cost: a, .. }, Duplicate { cost: b, .. }) => a.is_some() != b.is_some(),
+        _ => discriminant(before) != discriminant(now),
+    }
+}
+
 /// A question that holds more than its words: the title, what it means, `rows`, and its buttons.
 fn frame(title: &str, body: &str, tone: Tone, cx: &PageCx) -> Div {
     let p = cx.p;
-    div()
+    let surface = cx.reveal.watch(div());
+    surface
         .w_full()
         .my(px(8.0))
         .rounded(px(14.0))
@@ -164,7 +182,7 @@ pub(super) fn drive_access(body: &str, command: &str, cx: &PageCx) -> Div {
         block: Some(command.to_owned()),
         confirm: None,
     };
-    question(cx, &vm, act(StorageAction::Cancel), act(StorageAction::Cancel), None)
+    cx.reveal.watch(question(cx, &vm, act(StorageAction::Cancel), act(StorageAction::Cancel), None))
 }
 
 pub(super) fn take_snapshot(name: &str, snaps: &SnapshotsVm, cx: &PageCx) -> Div {
@@ -187,7 +205,7 @@ pub(super) fn yes_no(title: &str, body: &str, yes: &str, cx: &PageCx) -> Div {
         block: None,
         confirm: Some((yes.to_owned(), true)),
     };
-    question(cx, &vm, act(StorageAction::Confirm), act(StorageAction::Cancel), None)
+    cx.reveal.watch(question(cx, &vm, act(StorageAction::Confirm), act(StorageAction::Cancel), None))
 }
 
 pub(super) fn duplicate(
@@ -228,4 +246,28 @@ pub(super) fn duplicate(
             cx,
             [button(cx, "st-ask-duplicate", "Duplicate", BtnKind::Primary, ok, StorageAction::Confirm)],
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_in_a_question_does_not_open_it_again() {
+        let add = |size: &str| StorageAsk::AddDisk { size: size.into(), folder: "/m".into() };
+        assert!(newly_asked(None, Some(&add("40"))));
+        assert!(!newly_asked(Some(&add("40")), Some(&add("50"))));
+        assert!(!newly_asked(Some(&add("40")), None));
+        let delete = |tag: &str| StorageAsk::DeleteSnapshot {
+            tag: tag.into(),
+            title: "Delete?".into(),
+            body: String::new(),
+        };
+        assert!(newly_asked(Some(&add("40")), Some(&delete("a"))));
+        assert!(!newly_asked(Some(&delete("a")), Some(&delete("a"))));
+        assert!(newly_asked(Some(&delete("a")), Some(&delete("b"))));
+        let drives = |offered| StorageAsk::AddDrive { offered };
+        assert!(newly_asked(Some(&drives(None)), Some(&drives(Some(Vec::new())))));
+        assert!(!newly_asked(Some(&drives(Some(Vec::new()))), Some(&drives(Some(Vec::new())))));
+    }
 }

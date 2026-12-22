@@ -24,6 +24,7 @@ use crate::local::{Act, Local, MenuKind, Room};
 use crate::model::{AppModel, MachineVm, TabId, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
+use crate::view::reveal::Reveal;
 use gpui::{AnyElement, App, ClickEvent, Div, ScrollHandle, SharedString, Stateful, Window};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -74,6 +75,8 @@ pub struct PageCx<'a> {
     pub(crate) palette_scroll: &'a ScrollHandle,
     pub(crate) menu_scroll: &'a ScrollHandle,
     pub(crate) bar_scroll: &'a ScrollHandle,
+    /// Brings a question that has just opened into sight.
+    pub(crate) reveal: Reveal,
 }
 
 impl PageCx<'_> {

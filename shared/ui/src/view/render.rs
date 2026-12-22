@@ -1,6 +1,7 @@
 //! One frame of the window: the title bar, the page under it, and what lies over the page.
 
 use super::GuesthouseView;
+use super::reveal::Reveal;
 use crate::areas::PageCx;
 #[cfg(target_os = "linux")]
 use crate::client_frame::framed;
@@ -116,6 +117,12 @@ impl Render for GuesthouseView {
             palette_scroll: &self.palette_scroll,
             menu_scroll: &self.menu_scroll,
             bar_scroll: &self.bar_scroll,
+            reveal: Reveal {
+                page: self.page_scroll.clone(),
+                asked: Rc::clone(&self.asked),
+                top: room.top(),
+                foot: room.end() + self.under_note(),
+            },
         };
 
         let no_buttons = ButtonLayout { left: Vec::new(), right: Vec::new() };
