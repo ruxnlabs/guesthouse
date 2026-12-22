@@ -153,7 +153,10 @@ impl AppWindowsHub {
 
         if let Some(slot) = self.gpu_socket.as_mut().and_then(FrameSource::newest_slot) {
             self.on_frame(HeldFrame::new(slot), Instant::now());
-        } else if self.left_out.as_ref().is_some_and(|(_, since)| since.elapsed() >= self.between.still_for())
+        } else if self
+            .left_out
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= self.between.still_for(Instant::now()))
             && let Some((frame, came)) = self.left_out.take()
         {
             self.on_frame(frame, came);
@@ -189,13 +192,15 @@ impl AppWindowsHub {
     }
 
     /// Shows the windows that wait for a picture of their own, once there is one, and any that has
-    /// waited too long as it is.
+    /// waited too long as it is. That is not between two modes: it would be empty until a frame is shown
+    /// again.
     pub(super) fn show_waiting(&mut self) {
+        let is_between = self.between.leaves_out(Instant::now());
         let waiting: Vec<(u32, bool)> = self
             .views
             .iter()
             .filter(|(_, view)| view.configured && !view.committed)
-            .map(|(&sid, view)| (sid, view.waited_too_long()))
+            .map(|(&sid, view)| (sid, view.waited_too_long() && !is_between))
             .collect();
         for (sid, too_long) in waiting {
             self.redraw_view(sid);
@@ -254,20 +259,21 @@ impl AppWindowsHub {
         }
         let (w, h) = frame.size();
         let screen = Size { w, h };
-        // One that isn't up yet comes up on the larger screen that is on its way, and not in the black before it.
+        // One that isn't up yet comes up on the screen that is on its way, and not in the black before it.
         // And not with a frame from before it was there. With no other window open that one is black, and a
         // Windows that has just started took a second to send the next (seen with the first program).
+        let now = Instant::now();
         if let Some(view) = self.views.get(&sid)
             && !view.committed
             && !view.cell.popup
             && !view.waited_too_long()
-            && (self.size_follow.is_growing(screen, Instant::now())
-                || view.is_new
-                    && waits_for_picture(
-                        view.opened_at.elapsed(),
-                        self.latest_frame_at > view.opened_at,
-                        self.between.may_be_black(),
-                    ))
+            && (self.size_follow.is_changing(screen, now)
+                || waits_for_picture(
+                    view.is_new,
+                    view.opened_at.elapsed(),
+                    view.opened_at.checked_duration_since(self.latest_frame_at),
+                    self.between.may_be_black(now),
+                ))
         {
             return;
         }

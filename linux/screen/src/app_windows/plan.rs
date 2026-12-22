@@ -321,12 +321,23 @@ pub struct BetweenModes {
     since: Option<Instant>,
     /// Since when they agree again.
     agreed: Option<Instant>,
+    /// Frames are shown although they still disagree, as that has lasted for `MODE_MOST`.
+    gave_up: bool,
     /// The layout the host had when it asked Windows for another scale with windows open. Until
     /// another comes the cells are those of the old scale, and the frames already of the new one:
     /// each window showed a part of some other for two seconds (measured, 125 to 150 %).
     scaling: Option<Option<u64>>,
-    /// The size of the newest frame, and when the first and the last of that size came.
-    same: Option<(Size, Instant, Instant)>,
+    /// The newest frame and those before it of the same size.
+    same: Option<SameSize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SameSize {
+    size: Size,
+    first: Instant,
+    last: Instant,
+    /// They follow a change of the screen, and are not what a viewer that has just started finds.
+    follows_change: bool,
 }
 
 impl BetweenModes {
@@ -339,9 +350,12 @@ impl BetweenModes {
     /// modes or scales, in which frames are left out. A cell of the new layout cuts that frame wrong
     /// (measured at a change of the monitor's scale: each window showed the end of itself and the
     /// start of its neighbour for a second), so its cut stays until a frame is shown again. Not
-    /// for longer than `MODE_MOST`, whether or not a frame comes to end that time.
+    /// for longer than `MODE_MOST`, whether or not a frame comes to end that time, unless one of the
+    /// new screen is there and has yet to be shown.
     pub fn leaves_out(&self, now: Instant) -> bool {
-        self.since.is_some_and(|since| now.duration_since(since) < MODE_MOST)
+        let is_held = self.agreed.is_some()
+            && self.same.is_some_and(|same| now.duration_since(same.last) < self.still_for(now));
+        self.since.is_some_and(|since| is_held || now.duration_since(since) < MODE_MOST)
     }
 
     /// Windows was asked for another scale while the host had this layout and windows to show.
@@ -374,18 +388,28 @@ impl BetweenModes {
 
     /// A frame of this size came then.
     pub fn frame_came(&mut self, size: Size, at: Instant) {
-        let first = self.same.filter(|(had, ..)| *had == size).map_or(at, |(_, first, _)| first);
-        self.same = Some((size, first, at));
+        self.same = Some(match self.same {
+            Some(same) if same.size == size => SameSize { last: at, ..same },
+            before => {
+                let follows_change = before.is_some() || self.since.is_some();
+                SameSize { size, first: at, last: at, follows_change }
+            }
+        });
     }
 
-    /// Whether the newest frame can be one of the black ones a mode begins with.
-    pub fn may_be_black(&self) -> bool {
-        self.same.is_none_or(|(_, first, last)| last.duration_since(first) < FIRST_FRAMES)
+    /// Whether the newest frame can be one of the black ones a mode begins with. One that has been the
+    /// newest for long enough is what the screen shows.
+    pub fn may_be_black(&self, now: Instant) -> bool {
+        self.same.is_none_or(|same| {
+            same.follows_change
+                && same.last.duration_since(same.first) < FIRST_FRAMES
+                && now.duration_since(same.last) < BLACK_STILL
+        })
     }
 
     /// How long a frame that was left out has to be the newest before it is shown.
-    pub fn still_for(&self) -> Duration {
-        if self.may_be_black() { BLACK_STILL } else { LEFT_OUT_STILL }
+    pub fn still_for(&self, now: Instant) -> Duration {
+        if self.may_be_black(now) { BLACK_STILL } else { LEFT_OUT_STILL }
     }
 
     /// Whether a frame of this size, with the helper's screen as it is, is left out.
@@ -396,12 +420,15 @@ impl BetweenModes {
             let held = now.duration_since(since) < MODE_MOST;
             if !held {
                 self.scaling = None;
+                self.gave_up = true;
             }
             return held;
         }
-        let Some(since) = self.since else { return false };
+        if self.since.is_none() {
+            return false;
+        }
         let agreed = *self.agreed.get_or_insert(now);
-        if now.duration_since(agreed) >= MODE_SETTLE || now.duration_since(since) >= MODE_MOST {
+        if self.gave_up || now.duration_since(agreed) >= MODE_SETTLE {
             *self = Self { same: self.same, ..Self::default() };
             return false;
         }
@@ -412,10 +439,20 @@ impl BetweenModes {
 /// How long a window that opened waits for a frame from after it was there, while Windows draws. One
 /// that is drawn once and then stands still is in the frame before, and no other comes for it.
 pub const OWN_PICTURE: Duration = Duration::from_millis(300);
+/// But not in a frame that came this long before the helper told of the window. A Windows that has just
+/// started can take a second to draw its first program.
+pub const DRAWN_BEFORE: Duration = Duration::from_secs(1);
 
-/// Whether a window that has been open this long waits on for a frame of its own.
-pub fn waits_for_picture(open_for: Duration, has_newer: bool, may_be_black: bool) -> bool {
-    !has_newer && (may_be_black || open_for < OWN_PICTURE)
+/// Whether a window waits on for a picture. `before` is how long before the window the newest frame
+/// came, and nothing when it came after it. One that was there when the viewer started is in any frame.
+pub fn waits_for_picture(
+    is_new: bool,
+    open_for: Duration,
+    before: Option<Duration>,
+    may_be_black: bool,
+) -> bool {
+    let Some(before) = before else { return false };
+    may_be_black || is_new && (open_for < OWN_PICTURE || before > DRAWN_BEFORE)
 }
 
 /// How long the screen the guest needs must stay the same before a larger one is set: a window being
@@ -430,8 +467,9 @@ pub const CALM: Duration = Duration::from_secs(1);
 pub const SHRINK_STILL: Duration = Duration::from_secs(5);
 /// A size asked for that the guest has not taken is asked for again after this.
 pub const SIZE_ASK_AGAIN: Duration = Duration::from_secs(15);
-/// The longest a window that opens waits for a larger screen.
-pub const GROWTH_MOST: Duration = Duration::from_millis(1500);
+/// The longest a window that opens waits for the screen that was asked for. Windows had most of them
+/// within two seconds (106 changes in one night's log).
+pub const CHANGE_MOST: Duration = Duration::from_millis(2500);
 
 /// Nobody picks the guest's screen: it is what the helper says its windows need, which it works out
 /// between the floor and the ceiling the host gave it.
@@ -441,6 +479,8 @@ pub struct SizeFollow {
     /// The need changed after it had been the same for a while.
     calm: bool,
     asked: Option<(Size, Instant)>,
+    /// The screen has been what the helper needs, so the time of the first size is over.
+    has_fitted: bool,
 }
 
 impl SizeFollow {
@@ -454,6 +494,7 @@ impl SizeFollow {
         }
         let (_, since) = self.seen?;
         if need == screen {
+            self.has_fitted = true;
             return None;
         }
         if self.asked.is_some_and(|(asked, at)| asked == need && now.duration_since(at) < SIZE_ASK_AGAIN) {
@@ -464,7 +505,7 @@ impl SizeFollow {
             true => GROW_STILL,
             // The first size is set before the first window is there, if it can be: Windows shows black
             // for a second after it, and with the longer wait that was under the window (seen).
-            false if self.asked.is_none() => GROW_OPENED,
+            false if self.is_first() && !sizing => GROW_OPENED,
             false => SHRINK_STILL,
         };
         if now.duration_since(since) < wait {
@@ -474,17 +515,23 @@ impl SizeFollow {
         Some(need)
     }
 
-    /// Whether a larger screen is on its way. Windows shows black from some moment before the frames
+    /// Whether no size was asked for yet, nor was the screen ever right without.
+    fn is_first(&self) -> bool {
+        self.asked.is_none() && !self.has_fitted
+    }
+
+    /// Whether another screen is on its way. Windows shows black from some moment before the frames
     /// have the new size, so a window that is about to come up waits: put up then, it was black for a
-    /// quarter of a second (seen with the first two programs after a start).
-    pub fn is_growing(&self, screen: Size, now: Instant) -> bool {
-        let larger = |need: Size| need.w > screen.w || need.h > screen.h;
-        let since = match (self.seen, self.asked) {
-            (Some((need, _)), Some((asked, at))) if need == asked && larger(need) => at,
-            (Some((need, at)), _) if larger(need) => at,
+    /// quarter of a second (seen with the first two programs after a start). A smaller one that has yet
+    /// to be asked for is seconds away, except the first.
+    pub fn is_changing(&self, screen: Size, now: Instant) -> bool {
+        let Some((need, seen)) = self.seen.filter(|(need, _)| *need != screen) else { return false };
+        let since = match self.asked {
+            Some((asked, at)) if asked == need => at,
+            _ if need.w > screen.w || need.h > screen.h || self.is_first() => seen,
             _ => return false,
         };
-        now.duration_since(since) < GROWTH_MOST
+        now.duration_since(since) < CHANGE_MOST
     }
 }
 

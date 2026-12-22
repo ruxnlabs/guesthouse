@@ -83,8 +83,6 @@ pub const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
 pub const STATE_SYSTEM_OFFSCREEN: u32 = 0x10000;
 pub const WTS_SESSION_LOCK: usize = 7;
 pub const WTS_SESSION_UNLOCK: usize = 8;
-pub const DESKTOP_READOBJECTS: u32 = 1;
-pub const UOI_NAME: i32 = 2;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 // what DWM has of the window, which a WinUI or Chromium window draws nowhere else
 pub const PW_RENDERFULLCONTENT: u32 = 2;

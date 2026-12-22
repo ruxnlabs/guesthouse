@@ -115,8 +115,8 @@ pub struct AppWindowsHub {
     pub latest_frame: Option<HeldFrame>,
     /// When that frame came.
     pub latest_frame_at: Instant,
-    /// When the helper first said what windows there are, since the link came up.
-    first_layout_at: Option<Instant>,
+    /// The helper has said what windows there are, since the link came up.
+    has_layout: bool,
     /// Whether the guest is between two modes of its screen, whose frames no window shows.
     pub(super) between: BetweenModes,
     /// The newest frame that was left out between two modes and since when, to show after all once the
@@ -248,7 +248,7 @@ impl AppWindowsHub {
             screen_size: Size { w: 1920, h: 1080 },
             latest_frame: None,
             latest_frame_at: Instant::now(),
-            first_layout_at: None,
+            has_layout: false,
             between: BetweenModes::default(),
             left_out: None,
             scale_follow: ScaleFollow::default(),
@@ -385,14 +385,13 @@ impl AppWindowsHub {
                     for step in plan_steps {
                         self.apply_step(step);
                     }
-                    self.first_layout_at.get_or_insert_with(Instant::now);
                 }
                 Update::Note(note) => self.log(&format!("app windows: {note}")),
                 Update::Status(status) => {
                     self.can_said = false;
                     self.screen_said = None;
                     self.link_up = matches!(status, Status::Up);
-                    self.first_layout_at = None;
+                    self.has_layout = false;
                     if self.link_up {
                         self.scale_follow.link_up();
                     }
@@ -409,6 +408,8 @@ impl AppWindowsHub {
                 Update::Answered { .. } => {}
             }
         }
+        // A layout with no window in it is no change, and the first program comes after that one.
+        self.has_layout |= self.link_up && self.link.client.model().seq().is_some();
         self.follow_screen();
     }
 
@@ -514,7 +515,7 @@ impl AppWindowsHub {
 
         let sid = view.surface_id;
         let mut view = view;
-        view.is_new = self.first_layout_at.is_some();
+        view.is_new = self.has_layout;
         if let (Some(mgr), Some(rs)) = (&self.syncobj_mgr, &self.ring_sync) {
             view.own.import_sync_timelines(mgr, rs, &qh);
         }

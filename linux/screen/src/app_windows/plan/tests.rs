@@ -46,15 +46,19 @@ fn a_window_that_opens_waits_for_a_larger_screen_and_not_for_ever() {
     let size = |w, h| Size { w, h };
     let (small, large) = (size(2560, 1488), size(3200, 1488));
     let mut follow = SizeFollow::default();
-    assert!(!follow.is_growing(small, at(0)), "nothing is known yet");
+    assert!(!follow.is_changing(small, at(0)), "nothing is known yet");
     assert_eq!(follow.look(Some(large), small, false, at(0)), None);
-    assert!(follow.is_growing(small, at(10)), "about to be asked for");
+    assert!(follow.is_changing(small, at(10)), "about to be asked for");
     assert_eq!(follow.look(Some(large), small, false, at(100)), Some(large));
-    assert!(follow.is_growing(small, at(900)));
-    assert!(!follow.is_growing(large, at(950)), "it is there");
-    assert!(!follow.is_growing(small, at(1600)), "Windows did not take it");
+    assert!(follow.is_changing(small, at(900)));
+    assert!(!follow.is_changing(large, at(950)), "it is there");
+    assert!(follow.is_changing(small, at(2500)));
+    assert!(!follow.is_changing(small, at(2600)), "Windows did not take it");
     assert_eq!(follow.look(Some(small), large, false, at(3000)), None);
-    assert!(!follow.is_growing(large, at(3100)), "a smaller one is not waited for");
+    assert!(!follow.is_changing(large, at(3100)), "a smaller one is seconds away");
+    assert_eq!(follow.look(Some(small), large, false, at(8000)), Some(small));
+    assert!(follow.is_changing(large, at(8900)), "and is waited for once it was asked for");
+    assert!(!follow.is_changing(small, at(9000)));
 }
 
 #[test]
@@ -108,33 +112,74 @@ fn a_mode_that_begins_with_two_frames_and_no_more_is_taken_for_black_longer() {
     for ms in [0, 7, 500] {
         between.frame_came(old, at(ms));
     }
-    assert_eq!(between.still_for(), LEFT_OUT_STILL);
+    assert_eq!(between.still_for(at(500)), LEFT_OUT_STILL);
     between.frame_came(new, at(1000));
-    assert_eq!(between.still_for(), BLACK_STILL, "one frame");
+    assert_eq!(between.still_for(at(1000)), BLACK_STILL, "one frame");
     between.frame_came(new, at(1004));
-    assert_eq!(between.still_for(), BLACK_STILL, "two at once");
+    assert_eq!(between.still_for(at(1004)), BLACK_STILL, "two at once");
     between.frame_came(new, at(1004));
-    assert_eq!(between.still_for(), BLACK_STILL, "looked at again, it is no later frame");
+    assert_eq!(between.still_for(at(1004)), BLACK_STILL, "looked at again, it is no later frame");
     between.frame_came(new, at(1099));
-    assert_eq!(between.still_for(), BLACK_STILL, "a slow card spreads them");
+    assert_eq!(between.still_for(at(1099)), BLACK_STILL, "a slow card spreads them");
     between.frame_came(new, at(1105));
-    assert_eq!(between.still_for(), LEFT_OUT_STILL, "Windows goes on drawing");
+    assert_eq!(between.still_for(at(1105)), LEFT_OUT_STILL, "Windows goes on drawing");
     // The end of the wait forgets the change and not the frames: a new scale has the same size.
     between.screen_changed(at(1100));
     assert!(between.holds(new, new, at(1110)));
     assert!(!between.holds(new, new, at(1300)));
     between.frame_came(new, at(5000));
-    assert_eq!(between.still_for(), LEFT_OUT_STILL);
+    assert_eq!(between.still_for(at(5000)), LEFT_OUT_STILL);
+}
+
+#[test]
+fn a_frame_that_stays_the_newest_is_not_taken_for_black_for_ever() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let (old, new) = (Size { w: 1920, h: 1080 }, Size { w: 2560, h: 1488 });
+    assert!(BetweenModes::default().may_be_black(at(0)), "no frame has come at all");
+    let mut between = BetweenModes::default();
+    between.frame_came(old, at(0));
+    assert!(!between.may_be_black(at(0)), "a viewer that starts finds what the screen shows");
+    between.frame_came(new, at(1000));
+    assert!(between.may_be_black(at(3190)));
+    assert!(!between.may_be_black(at(3200)), "nothing followed, so that is the screen");
+    let mut between = BetweenModes::default();
+    between.screen_changed(at(0));
+    between.frame_came(new, at(100));
+    assert!(between.may_be_black(at(100)), "the helper told of the change before any frame came");
+}
+
+#[test]
+fn a_late_frame_of_the_new_screen_is_not_cut_before_it_is_shown() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let (old, new) = (Size { w: 1920, h: 1080 }, Size { w: 2560, h: 1488 });
+    let mut between = BetweenModes::default();
+    between.frame_came(old, at(0));
+    between.screen_changed(at(0));
+    between.frame_came(new, at(3500));
+    assert!(between.holds(new, new, at(3500)));
+    assert!(between.leaves_out(at(5600)), "it may be black, and the windows have the one before");
+    assert!(!between.leaves_out(at(5700)));
+    assert!(!between.holds(new, new, at(5700)), "and then it is shown");
+    // One that comes after the longest wait is not shown at once either.
+    between.screen_changed(at(10_000));
+    between.frame_came(old, at(14_100));
+    assert!(between.holds(old, old, at(14_100)));
+    assert!(between.leaves_out(at(14_200)));
 }
 
 #[test]
 fn a_window_that_stands_still_is_not_waited_for_as_long_as_a_black_one() {
     let ms = Duration::from_millis;
-    assert!(!waits_for_picture(ms(0), true, true), "its picture has come");
-    assert!(waits_for_picture(ms(299), false, false));
-    assert!(!waits_for_picture(ms(300), false, false), "Character Map is drawn once");
-    assert!(waits_for_picture(ms(1700), false, true), "the frame there is may be black");
-    assert!(BetweenModes::default().may_be_black(), "no frame has come at all");
+    let (lately, long_ago) = (Some(ms(100)), Some(ms(1500)));
+    assert!(!waits_for_picture(true, ms(0), None, true), "its picture has come");
+    assert!(waits_for_picture(true, ms(299), lately, false));
+    assert!(!waits_for_picture(true, ms(300), lately, false), "Character Map is drawn once");
+    assert!(waits_for_picture(true, ms(2900), long_ago, false), "it cannot be in a frame that old");
+    assert!(waits_for_picture(true, ms(1700), lately, true), "the frame there is may be black");
+    assert!(!waits_for_picture(false, ms(0), long_ago, false), "it was there before the viewer");
+    assert!(waits_for_picture(false, ms(0), long_ago, true));
 }
 
 #[test]
@@ -254,6 +299,7 @@ fn the_first_size_is_set_at_once_when_it_is_smaller_too() {
     let need = Size { w: 2560, h: 1488 };
     let mut follow = SizeFollow::default();
     assert_eq!(follow.look(Some(need), machine, false, at(0)), None);
+    assert!(follow.is_changing(machine, at(50)), "a window that opens now waits for it");
     assert_eq!(follow.look(Some(need), machine, false, at(100)), Some(need), "no window is there yet");
     let large = Size { w: 5120, h: 1488 };
     assert_eq!(follow.look(Some(large), need, false, at(3000)), None);
@@ -261,6 +307,15 @@ fn the_first_size_is_set_at_once_when_it_is_smaller_too() {
     assert_eq!(follow.look(Some(need), large, false, at(9000)), None);
     assert_eq!(follow.look(Some(need), large, false, at(9100)), None, "later ones wait as ever");
     assert_eq!(follow.look(Some(need), large, false, at(14000)), Some(need));
+    // A viewer that starts with windows open and a screen that fits them has no first size to set.
+    let mut later = SizeFollow::default();
+    assert_eq!(later.look(Some(machine), machine, false, at(0)), None);
+    assert_eq!(later.look(Some(need), machine, false, at(60_000)), None);
+    assert_eq!(later.look(Some(need), machine, false, at(60_100)), None, "a window was closed");
+    assert_eq!(later.look(Some(need), machine, false, at(65_000)), Some(need));
+    let mut sized = SizeFollow::default();
+    assert_eq!(sized.look(Some(need), machine, true, at(0)), None);
+    assert_eq!(sized.look(Some(need), machine, true, at(100)), None, "the user holds its edge");
 }
 
 #[test]

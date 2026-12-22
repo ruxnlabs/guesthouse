@@ -73,7 +73,8 @@ impl Screen for Windows {
     /// with no panel: held back for it, the screen never grew for a program started beside it, which
     /// then was never seen (measured). And with no window in front there is no such app: after a start
     /// there is none until the first program, which then came up with the screen changing under it and
-    /// was black for a second (seen). One can also be missing for a moment while another takes its
+    /// was black for a second (seen). There is also none while Windows asks something on its secure
+    /// desktop, and then a game may well be behind it. One can also be missing for a moment while another takes its
     /// place, so it is looked for a few times.
     fn app_fullscreen(&mut self) -> bool {
         let mut state = 0;
@@ -89,7 +90,7 @@ impl Screen for Windows {
             if state != QUNS_BUSY {
                 return false;
             }
-            let Some(front) = front_window() else { return false };
+            let Some(front) = front_window() else { return !super::super::has_users_desktop() };
             let mut window = RECT::default();
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetWindowRect(front, &mut window) == 0
