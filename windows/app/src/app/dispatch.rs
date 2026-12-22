@@ -47,6 +47,7 @@ impl Main {
                 } else if let Some(making) = self.making.take() {
                     self.form = Form::default();
                     let name = making.name;
+                    self.went_well(&About::Making(name.clone()));
                     let exists =
                         self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
                     if exists {
@@ -421,7 +422,12 @@ impl Main {
             Message::HyperVDone(reason) => {
                 self.hyper_v_asking = false;
                 let (words, bad) = crate::hyper_v::ended_words(reason.as_deref());
-                self.tell(words, bad);
+                if bad {
+                    self.tell_failed(About::HyperV, words);
+                } else {
+                    self.went_well(&About::HyperV);
+                    self.tell(words, false);
+                }
             }
             Message::MakeMine => self.make_mine(),
             Message::MadeMine(name, ended) => {

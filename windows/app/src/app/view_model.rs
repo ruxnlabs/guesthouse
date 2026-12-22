@@ -155,7 +155,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
 
     let addr = super::address(m);
     let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running;
-    // Short enough to be read whole beside the button. The service keeps the last run's address, so
+    // Short, to leave it room beside the button. The service keeps the last run's address, so
     // one that's off can have an address too, and not be reached.
     let rdp_note = match addr.filter(|_| can_rdp) {
         Some(ip) => format!("{ip}, needs Pro"),

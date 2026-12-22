@@ -180,6 +180,9 @@ enum About {
     Owner(String),
     /// Setting up the system of a machine that starts from a drive.
     Drive(String),
+    /// Making the machine.
+    Making(String),
+    HyperV,
     Job(std::mem::Discriminant<Job>, String),
 }
 
@@ -414,8 +417,9 @@ pub fn address(machine: &Machine) -> Option<IpAddr> {
     machine.address.as_deref().and_then(|text| text.parse().ok())
 }
 
-/// How to reach a Linux machine by SSH, each with a title short enough that the smallest window has room
-/// for the command beside it: from this PC with no network needed, and at the machine's own address.
+/// How to reach a Linux machine by SSH, each with a short title, to leave the command room: from this PC
+/// with no network needed, and at the machine's own address. The smallest window still cuts the command,
+/// and shows the whole of it under the pointer.
 #[allow(dead_code)]
 pub fn ssh_lines(machine: &Machine, user: &str) -> Vec<(&'static str, String)> {
     let mut lines = Vec::new();

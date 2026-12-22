@@ -300,10 +300,10 @@ impl Main {
         }
         let Some(making) = self.making.as_mut().filter(|making| !making.told) else { return };
         let Some(Some(reason)) = &making.ended else { return };
-        let words = format!("{} couldn't be made: {reason}", making.name);
+        let (words, name) = (format!("{} couldn't be made: {reason}", making.name), making.name.clone());
         making.told = true;
         if !on_sheet {
-            self.tell(words, true);
+            self.tell_failed(About::Making(name), words);
         }
     }
 
@@ -509,6 +509,10 @@ impl Main {
             if let (Event::State(state), Some(name), Ok(status)) = (event, &self.selected, &mut self.seen)
                 && let Some(machine) = status.machines.iter_mut().find(|machine| &machine.name == name)
             {
+                if *state == State::Running && machine.state != State::Running {
+                    // The last boot's, until the next status says this one's (`stopping.rs`).
+                    machine.console_pipe = None;
+                }
                 machine.state = *state;
             }
         }

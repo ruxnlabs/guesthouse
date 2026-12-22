@@ -355,6 +355,25 @@ fn what_went_wrong_is_old_news_once_the_same_goes_well() {
 }
 
 #[test]
+fn a_making_or_hyper_v_that_works_the_second_time_leaves_no_word_of_the_first() {
+    let now = |main: &Main| said(&view_model::build(main)).map(str::to_owned);
+    let mut main = test_main(two());
+    main.update(Message::HyperVDone(Some("DISM failed.".into())));
+    assert!(now(&main).is_some_and(|words| words.contains("DISM failed.")));
+    main.update(Message::HyperVDone(None));
+    main.update(Message::NewsDone(main.news_id));
+    assert_eq!(now(&main), None);
+
+    let making = || Some(Making { name: "ubuntu".into(), lines: new_log(), ended: None, told: false });
+    main.making = making();
+    main.update(Message::Created(Some("disk full".into())));
+    assert_eq!(now(&main).as_deref(), Some("ubuntu couldn't be made: disk full"));
+    main.making = making();
+    main.update(Message::Created(None));
+    assert_eq!(now(&main), None);
+}
+
+#[test]
 fn putting_a_message_away_leaves_the_restart_line() {
     let mut main = test_main(two());
     if let Ok(status) = &mut main.seen {
