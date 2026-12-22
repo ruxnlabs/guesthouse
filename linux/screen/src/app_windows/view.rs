@@ -449,6 +449,10 @@ impl AppView {
             opaque.add(0, 0, w, h);
             self.surface.set_opaque_region(Some(&opaque));
             opaque.destroy();
+            // Without it the compositor takes what all its surfaces cover, and the picture's still has the
+            // size before: a window made smaller stayed as large as it was for the desktop, and jumped
+            // back to that when its corner was dragged next (GNOME, measured).
+            self.xdg_surface.set_window_geometry(0, 0, w, h);
             self.surface.attach(Some(buf), 0, 0);
             self.surface.damage_buffer(0, 0, 1, 1);
             self.surface.commit();
