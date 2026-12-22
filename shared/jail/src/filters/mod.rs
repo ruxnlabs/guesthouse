@@ -235,6 +235,7 @@ mod tests {
             ("shared/jail/src/filters/vmm/usbfs.rs", include_str!("vmm/usbfs.rs")),
             ("shared/jail/src/filters/vmm/virgl.rs", include_str!("vmm/virgl.rs")),
             ("shared/jail/src/filters/share_server.rs", include_str!("share_server.rs")),
+            ("shared/jail/src/filters/share_writes.rs", include_str!("share_writes.rs")),
         ] {
             audit_source_for_ungated_x86_syscalls(name, source);
         }
@@ -248,8 +249,10 @@ mod tests {
             ("qemu(true,true,true)", qemu(true, true, true)),
             ("tpm", tpm()),
             ("vmm_strict", vmm_strict()),
+            ("vmm_strict_with_drives", vmm_strict_with_drives()),
             ("kosm_net_helper", kosm_net_helper()),
             ("kosm_net_helper_with_guestfwd", kosm_net_helper_with_guestfwd()),
+            ("kosm_net_helper_only_through(false,true)", kosm_net_helper_only_through(false, true)),
             ("kosm_net_helper_bridged", kosm_net_helper_bridged()),
             ("kosm_audio_helper", kosm_audio_helper()),
             ("kosm_usb_helper", kosm_usb_helper()),

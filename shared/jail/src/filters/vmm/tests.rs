@@ -255,6 +255,32 @@ fn eval_filter(filter: &Filter, call: c_long, args: [u64; 6]) -> Action {
 }
 
 #[test]
+fn only_the_graphics_driver_places_threads_by_their_number() {
+    let on = |filter: &Filter, thread| eval_filter(filter, SYS_sched_setaffinity, [thread, 128, 0, 0, 0, 0]);
+    for filter in [vmm_strict(), vmm_strict_with_drives()] {
+        assert_eq!(on(&filter, 0), Action::Allow, "a vCPU's thread places itself");
+        assert_eq!(on(&filter, 1), Action::Fail(EPERM), "and no other");
+    }
+    for filter in [
+        kosm_net_helper(),
+        kosm_net_helper_with_guestfwd(),
+        kosm_net_helper_bridged(),
+        kosm_audio_helper(),
+        kosm_usb_helper(),
+        kosm_fs_supervisor(true),
+        kosm_swtpm(),
+        nvfwd_worker(false),
+        nvfwd_worker(true),
+        nvfwd_sensord(),
+        virgl_worker_software(),
+    ] {
+        assert_eq!(on(&filter, 0), Action::Fail(EPERM));
+        assert_eq!(on(&filter, 1), Action::Fail(EPERM));
+    }
+    assert_eq!(on(&virgl_worker(false), 1), Action::Allow);
+}
+
+#[test]
 fn drives_add_the_one_discard_ioctl_and_nothing_else() {
     let (plain, drives) = (vmm_strict(), vmm_strict_with_drives());
     assert_eq!(drives.otherwise, plain.otherwise);

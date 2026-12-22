@@ -144,12 +144,11 @@ const PREOPENED_SOCKET_OPS: &[c_long] = &[
     SYS_getpeername,
 ];
 
-/// Thread synchronization, affinity, signal handling, identity queries, entropy, and exit.
+/// Thread synchronization, signal handling, identity queries, entropy, and exit.
 const THREADS_SIGNALS: &[c_long] = &[
     SYS_futex,
     SYS_futex_waitv,
     SYS_sched_yield,
-    SYS_sched_setaffinity,
     SYS_sched_getaffinity,
     SYS_set_robust_list,
     SYS_get_robust_list,
@@ -252,6 +251,9 @@ pub fn vmm_strict() -> Filter {
     for calls in [VMM_IO_URING, VMM_FILE_IO, EVENTS_TIMERS, PREOPENED_SOCKET_OPS, THREADS_SIGNALS] {
         rules.extend(all(calls, Action::Allow));
     }
+
+    // A vCPU's thread puts itself on its CPU. By number it could do that to any process of the user.
+    rules.push(Rule::when(SYS_sched_setaffinity, Condition::Equals(0, 0), Action::Allow));
 
     push_wx_memory_rules(&mut rules);
     push_thread_and_prctl_rules(&mut rules);

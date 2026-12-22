@@ -117,7 +117,7 @@ const VIRGL_WORKER_FILES: &[c_long] = &[
     SYS_renameat2,
 ];
 
-/// Read-only system/scheduler queries and TLS startup used by Mesa/LLVM/libdrm in both
+/// System/scheduler queries, thread placement and TLS startup used by Mesa/LLVM/libdrm in both
 /// `virgl_worker(false)` (DRM native) and `virgl_worker(true)` (Venus).
 const VIRGL_WORKER_SYS_INFO: &[c_long] = &[
     #[cfg(target_arch = "x86_64")]
@@ -137,6 +137,8 @@ const VIRGL_WORKER_SYS_INFO: &[c_long] = &[
     SYS_get_mempolicy,
     SYS_sched_get_priority_max,
     SYS_sched_get_priority_min,
+    // Mesa puts its threads on CPUs by their numbers, which a filter can't tell from another process's.
+    SYS_sched_setaffinity,
 ];
 
 /// `kill(pid, SIGKILL)` for one process: a negative `pid` would name a group, or every process, and

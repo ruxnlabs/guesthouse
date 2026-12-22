@@ -425,10 +425,12 @@ mod tests {
 
         let production_filters = [
             ("vmm_strict", filters::vmm_strict()),
+            ("vmm_strict_with_drives", filters::vmm_strict_with_drives()),
             ("kosm_fs_supervisor(false)", filters::kosm_fs_supervisor(false)),
             ("kosm_fs_supervisor(true)", filters::kosm_fs_supervisor(true)),
             ("kosm_net_helper", filters::kosm_net_helper()),
             ("kosm_net_helper_with_guestfwd", filters::kosm_net_helper_with_guestfwd()),
+            ("kosm_net_helper_only_through(false,true)", filters::kosm_net_helper_only_through(false, true)),
             ("kosm_net_helper_bridged", filters::kosm_net_helper_bridged()),
             ("kosm_audio_helper", filters::kosm_audio_helper()),
             ("kosm_usb_helper", filters::kosm_usb_helper()),
@@ -443,6 +445,8 @@ mod tests {
             ("qemu(false,false,false)", filters::qemu(false, false, false)),
             ("qemu(true,true,true)", filters::qemu(true, true, true)),
             ("tpm", filters::tpm()),
+            ("share_server(false)", filters::share_server(false)),
+            ("share_server(true)", filters::share_server(true)),
         ];
 
         for (name, filter) in &production_filters {
