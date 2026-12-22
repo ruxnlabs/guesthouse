@@ -218,7 +218,7 @@ pub(crate) fn enter(cfg: &Config, node: Option<&Path>) -> io::Result<()> {
         None => Plan::default(),
     };
     let allow_exec = node.is_some() && cfg.mode == Mode::Venus;
-    if allow_exec && cfg.require_sandbox && landlock::abi() < 6 {
+    if allow_exec && landlock::abi() < 6 {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
             format!(
