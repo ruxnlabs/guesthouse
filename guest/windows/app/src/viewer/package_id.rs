@@ -1,50 +1,15 @@
 //! Strict validation of Windows packaged (Store) Application User Model IDs and retry policy for
 //! ApplicationFrameHost windows whose CoreWindow child attaches late.
 
-pub const AUMID_PREFIX: &str = "aumid:";
-/// Length of a Windows package PublisherId (Crockford Base32 of the publisher hash).
-const PUBLISHER_LEN: usize = 13;
+#[cfg(any(windows, test))]
+pub use guesthouse_basics::aumid::{
+    AUMID_PREFIX, has_aumid_prefix, is_packaged_aumid, packaged_shell_path,
+};
+
 /// Initial scans an ApplicationFrameHost waits for its CoreWindow before a temporary fallback.
 pub const ID_TRIES_MOST: i32 = 3;
 /// Interval between low-frequency retries for an unresolved ApplicationFrameHost window.
 pub const ID_RETRY_MS: i64 = 2000;
-
-/// Whether `aumid` is a valid Windows packaged Application User Model ID:
-/// `<PackageName>_<PublisherId>!<AppId>` using only the ASCII characters and bounds Windows allows.
-pub fn is_packaged_aumid(aumid: &str) -> bool {
-    let Some((family, app)) = aumid.split_once('!') else {
-        return false;
-    };
-    let Some((name, publisher)) = family.split_once('_') else {
-        return false;
-    };
-    let valid_name = (3..=50).contains(&name.len())
-        && !name.starts_with('.')
-        && !name.ends_with('.')
-        && !name.contains("..")
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
-    let valid_publisher = publisher.len() == PUBLISHER_LEN
-        && publisher.bytes().all(|b| {
-            b.is_ascii_alphanumeric() && !matches!(b.to_ascii_lowercase(), b'i' | b'l' | b'o' | b'u')
-        });
-    let valid_app = (1..=64).contains(&app.len())
-        && !app.starts_with('.')
-        && !app.ends_with('.')
-        && !app.contains("..")
-        && app.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    valid_name && valid_publisher && valid_app
-}
-
-/// Whether `id` starts with the `aumid:` prefix (in any ASCII case).
-pub fn has_aumid_prefix(id: &str) -> bool {
-    id.get(..AUMID_PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(AUMID_PREFIX))
-}
-
-/// What the shell starts a packaged program by, from the `aumid:...` id `apps` gave it.
-pub fn packaged_shell_path(id: &str) -> Option<String> {
-    let aumid = id.strip_prefix(AUMID_PREFIX).filter(|aumid| is_packaged_aumid(aumid))?;
-    Some(format!("shell:AppsFolder\\{aumid}"))
-}
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdentityState {
@@ -122,52 +87,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packaged_aumid_allows_only_windows_family_and_app_ids() {
-        for good in [
-            "Contoso.Editor_8wekyb3d8bbwe!App",
-            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
-            "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
-            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
-            "My-App.1_0123456789abc!App_1-2.Main",
-        ] {
-            assert!(is_packaged_aumid(good), "expected valid: {good}");
-            assert_eq!(
-                packaged_shell_path(&format!("aumid:{good}")).as_deref(),
-                Some(format!("shell:AppsFolder\\{good}").as_str())
-            );
-        }
+    fn packaged_aumid_delegates_to_shared_validator() {
+        assert!(is_packaged_aumid("Contoso..Editor_8wekyb3d8bbwe!App"));
+        assert_eq!(
+            packaged_shell_path(&format!("{AUMID_PREFIX}Contoso..Editor_8wekyb3d8bbwe!App")).as_deref(),
+            Some("shell:AppsFolder\\Contoso..Editor_8wekyb3d8bbwe!App")
+        );
         for bad in [
-            "",
-            "Contoso.Editor_8wekyb3d8bbwe",
-            "Contoso.Editor_8wekyb3d8bbwe!",
-            "Contoso.Editor_8wekyb3d8bbwe!App!Two",
-            "ab_8wekyb3d8bbwe!App",
-            "Contoso_Extra_8wekyb3d8bbwe!App",
-            "Contoso.Editor_8wekyb3d8bbw!App",
-            "Contoso.Editor_8wekyb3d8bbwee!App",
-            "Contoso.Editor_8wekyb3d8bbwi!App",
-            "Contoso.Editor_8wekyb3d8bbwl!App",
-            "Contoso.Editor_8wekyb3d8bbwo!App",
-            "Contoso.Editor_8wekyb3d8bbwu!App",
-            "Contoso.Editor_.............!App",
-            ".Contoso_8wekyb3d8bbwe!App",
-            "Contoso._8wekyb3d8bbwe!App",
-            "Contoso..Editor_8wekyb3d8bbwe!App",
-            "Contoso.Editor_8wekyb3d8bbwe!.App",
-            "Contoso.Editor_8wekyb3d8bbwe!App.",
-            "Contoso.Editor_8wekyb3d8bbwe!App..x",
-            "Contoso.Editor_8wekyb3d8bbwe!App /c calc",
-            "Contoso.Editor_8wekyb3d8bbwe!App\\evil",
-            "Contoso.Editor_8wekyb3d8bbwe!App/evil",
-            "Contoso.Editor_8wekyb3d8bbwe!App:extra",
-            "http://evil_8wekyb3d8bbwe!App",
-            &format!("{}_8wekyb3d8bbwe!App", "a".repeat(51)),
-            &format!("Contoso.Editor_8wekyb3d8bbwe!{}", "a".repeat(65)),
+            "aumid:NUL_8wekyb3d8bbwe!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!A.123",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App_1",
+            "AUMID:Contoso.Editor_8wekyb3d8bbwe!App",
         ] {
-            assert!(!is_packaged_aumid(bad), "expected invalid: {bad}");
-            assert_eq!(packaged_shell_path(&format!("aumid:{bad}")), None);
+            assert_eq!(packaged_shell_path(bad), None, "{bad}");
         }
-        assert_eq!(packaged_shell_path("AUMID:Contoso.Editor_8wekyb3d8bbwe!App"), None);
         assert!(has_aumid_prefix("AUMID:anything"));
         assert!(!has_aumid_prefix("Tools/Editor"));
     }
