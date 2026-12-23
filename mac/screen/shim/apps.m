@@ -40,6 +40,7 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) NSUInteger pendingKeysGen;
 @property(nonatomic) uint64_t windowSerial;
 - (BOOL)hasConfirmedFocus;
+- (void)handleKeyUp:(NSEvent *)event;
 - (void)clearPendingKeys;
 - (void)clearPendingDrop;
 - (void)clearHovered;
@@ -73,18 +74,24 @@ static BOOL suspended;
 static BOOL vmPaused;
 static BOOL altForwarded;
 static NSMutableSet<NSNumber *> *downKeys;
+static NSMutableSet<NSNumber *> *downModifiers;
 static NSMutableSet<NSNumber *> *freshKeys;
 static NSMutableSet<NSNumber *> *suppressedAfterWake;
 static NSMutableSet<NSNumber *> *suppressedButtonsAfterWake;
+static id keyUpMonitor;
 static NSString *connectionNotice;
 static NSWindow *waiting;
 static NSTextField *statusLabel;
 static __weak GHScreenView *cursorHost;
 static __weak GHCellView *hoveredCell;
 static __weak GHCellView *noteCell;
+static NSUInteger appsNoteGen;
 static NSUInteger blurGen;
 static BOOL errorSheetOpen;
 static __weak NSWindow *errorSheetOwner;
+
+static void showLocalNote(NSString *note);
+static BOOL cancelPendingDropsWithReason(GHCellView *origin, NSString *reason);
 
 void GHAppsSetCursorHost(GHScreenView *view) { cursorHost = view; }
 
@@ -129,6 +136,7 @@ static NSString *windowTitle(NSDictionary *cell, BOOL isPaused) {
 
 static void releaseGuestKeyboard(GHScreenCallbacks cb) {
     altForwarded = NO;
+    [downModifiers removeAllObjects];
     [freshKeys removeAllObjects];
     if (cb.on_key && downKeys.count) {
         NSArray<NSNumber *> *held = downKeys.allObjects;
@@ -138,6 +146,67 @@ static void releaseGuestKeyboard(GHScreenCallbacks cb) {
         [downKeys removeAllObjects];
     }
     if (cb.on_release_keyboard) cb.on_release_keyboard(cb.ctx, true);
+}
+
+static void recordSyncedModifiers(NSEventModifierFlags flags, BOOL includeOption) {
+    struct { NSEventModifierFlags fam, lm, rm; uint16_t l, r; BOOL inc; } fams[3] = {
+        { NSEventModifierFlagShift,   0x0002, 0x0004, 56, 60, YES },
+        { NSEventModifierFlagControl, 0x0001, 0x2000, 59, 62, YES },
+        { NSEventModifierFlagOption,  0x0020, 0x0040, 58, 61, includeOption },
+    };
+    for (int i = 0; i < 3; i++) {
+        BOOL want = fams[i].inc && ((flags & fams[i].fam) != 0);
+        if (!want) {
+            [downModifiers removeObject:@(fams[i].l)];
+            [downModifiers removeObject:@(fams[i].r)];
+            continue;
+        }
+        BOOL wl = (flags & fams[i].lm) != 0, wr = (flags & fams[i].rm) != 0;
+        if (wl || wr) {
+            if (wl) [downModifiers addObject:@(fams[i].l)]; else [downModifiers removeObject:@(fams[i].l)];
+            if (wr) [downModifiers addObject:@(fams[i].r)]; else [downModifiers removeObject:@(fams[i].r)];
+        } else if (![downModifiers containsObject:@(fams[i].l)] && ![downModifiers containsObject:@(fams[i].r)]) {
+            [downModifiers addObject:@(fams[i].l)];
+        }
+    }
+}
+
+static NSWindow *keyOsmoseWindow(void) {
+    if (!windows) return nil;
+    NSWindow *w = NSApp.keyWindow;
+    if (w && [windows.allValues containsObject:w]) return w;
+    for (NSWindow *cand in windows.allValues) {
+        if (cand.keyWindow) return cand;
+    }
+    return nil;
+}
+
+static void handleKeyUpFromMonitor(NSEvent *event) {
+    if (!windows) return;
+    // NSApplication swallows NSEventTypeKeyUp while Command is held before it reaches the key window.
+    if (!(event.modifierFlags & NSEventModifierFlagCommand)) return;
+    NSWindow *win = event.window ?: keyOsmoseWindow();
+    GHCellView *view = ([win.contentView isKindOfClass:GHCellView.class]) ? (GHCellView *)win.contentView : nil;
+    if (view) {
+        [view handleKeyUp:event];
+    } else if ([downKeys containsObject:@(event.keyCode)]) {
+        GHCellView *any = viewOf(windows.allValues.firstObject);
+        if (any) [any handleKeyUp:event];
+    }
+}
+
+static void installKeyUpMonitor(void) {
+    if (keyUpMonitor) return;
+    keyUpMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyUp handler:^NSEvent *(NSEvent *ev) {
+        handleKeyUpFromMonitor(ev);
+        return ev;
+    }];
+}
+
+static void removeKeyUpMonitor(void) {
+    if (!keyUpMonitor) return;
+    [NSEvent removeMonitor:keyUpMonitor];
+    keyUpMonitor = nil;
 }
 
 static void updatePausedState(BOOL isPaused) {
@@ -776,7 +845,9 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     (void)note;
     if (confirmedFocusView == self) clearConfirmedFocus();
     [self clearPendingKeys];
+    BOOL hadDrop = _pendingDrop != nil;
     [self clearPendingDrop];
+    if (hadDrop) showLocalNote(@"The drop target changed");
     [self discardMarked];
     if (lastFocus == self.window) lastFocus = nil;
     releaseGuestKeyboard(_cb);
@@ -917,6 +988,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
 - (void)syncModifiers:(NSEventModifierFlags)flags includeOption:(BOOL)includeOption {
     NSEventModifierFlags mask = NSEventModifierFlagShift | NSEventModifierFlagControl | 0x0007 | 0x2000;
     if (includeOption) mask |= NSEventModifierFlagOption | 0x0060;
+    recordSyncedModifiers(flags, includeOption);
     if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, 0xFFFF, (uint64_t)(flags & mask));
 }
 - (void)button:(NSEvent *)event down:(BOOL)down {
@@ -929,6 +1001,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
         self.window.miniaturized || self.window.attachedSheet) return;
     if (down) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         [suppressedButtonsAfterWake removeObject:btn];
         [self activateForInput];
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
@@ -1011,6 +1084,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     if (![self canType] || ![self hasConfirmedFocus]) return;
     uint16_t code = keyCodeForShortcutChar(ch, NULL);
     if (code == 0xFFFF) return;
+    cancelPendingDropsWithReason(self, @"The drop target changed");
     [self sendChordCtrl:YES shift:NO key:code restoreFlags:NSEvent.modifierFlags];
 }
 
@@ -1023,6 +1097,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     [self updateMarkedPill];
     if (![self canType] || ![self hasConfirmedFocus]) return;
     if ([text isKindOfClass:NSString.class] && isPrintableText(text)) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         _textInserted = YES;
         if (altForwarded) {
             altForwarded = NO;
@@ -1067,6 +1142,11 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     if (event.modifierFlags & NSEventModifierFlagCommand) return;
     if (wakeIfPaused(self, event)) return;
     if (shouldSuppressAfterWake(event)) return;
+    if (windows && _cell && !blocked && !suspended && !self.inLiveResize &&
+        !self.window.miniaturized && !self.window.attachedSheet) {
+        cancelPendingDropsWithReason(self,
+            event.keyCode == 53 ? @"File transfer cancelled" : @"The drop target changed");
+    }
     if ([self deferKey:event]) return;
     NSEventModifierFlags mods = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
@@ -1102,10 +1182,22 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         altForwarded = YES;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
+    BOOL alreadyDown = [downKeys containsObject:@(event.keyCode)];
     [downKeys addObject:@(event.keyCode)];
-    if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
+    // If Windows does not hold the key yet (e.g. Option+Left held, then Option released while Left
+    // stays down), send the first bare repeat as a press so input_bridge does not drop it.
+    if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat && alreadyDown);
 }
-- (void)keyUp:(NSEvent *)event {
+- (BOOL)hasQueuedKeyDown:(uint16_t)code {
+    BOOL down = NO;
+    for (NSEvent *ev in _pendingKeys) {
+        if (ev.keyCode != code) continue;
+        if (ev.type == NSEventTypeKeyDown && !(ev.modifierFlags & NSEventModifierFlagCommand)) down = YES;
+        else if (ev.type == NSEventTypeKeyUp) down = NO;
+    }
+    return down;
+}
+- (void)handleKeyUp:(NSEvent *)event {
     NSNumber *code = @(event.keyCode);
     [suppressedAfterWake removeObject:code];
     [freshKeys removeObject:code];
@@ -1117,11 +1209,17 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         }
         return;
     }
-    if (event.modifierFlags & NSEventModifierFlagCommand) return;
-    if (![self canType]) return;
-    if (![self hasConfirmedFocus] && _pendingKeys) {
-        [self deferKey:event];
+    // Queue releases that belong to a queued press while focus is pending, even if Command is held.
+    if (![self hasConfirmedFocus] && _pendingKeys && [self hasQueuedKeyDown:event.keyCode]) {
+        if (![_pendingKeys containsObject:event]) {
+            if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
+            else { _pendingKeys = nil; _pendingKeysOverflow = YES; }
+        }
+        return;
     }
+}
+- (void)keyUp:(NSEvent *)event {
+    [self handleKeyUp:event];
 }
 static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     if (code == 56) return !(flags & NSEventModifierFlagShift) || ((flags & 0x0006) && !(flags & 0x0002));
@@ -1132,26 +1230,42 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     if (code == 61) return !(flags & NSEventModifierFlagOption) || ((flags & 0x0060) && !(flags & 0x0040));
     return NO;
 }
+- (void)releaseDownModifier:(uint16_t)code flags:(NSEventModifierFlags)flags familyFlag:(NSEventModifierFlags)fam other:(uint16_t)other {
+    if (!windows || !_cell || blocked || suspended || !_cb.on_flags_changed) return;
+    if ([downModifiers containsObject:@(code)]) {
+        [downModifiers removeObject:@(code)];
+        _cb.on_flags_changed(_cb.ctx, code, flags);
+    }
+    if (!(flags & fam) && [downModifiers containsObject:@(other)]) {
+        [downModifiers removeObject:@(other)];
+        _cb.on_flags_changed(_cb.ctx, other, flags);
+    }
+}
 - (void)flagsChanged:(NSEvent *)event {
     uint16_t code = event.keyCode;
     if (code == 54 || code == 55) return;
     NSEventModifierFlags flags = event.modifierFlags;
+    if (code == 57) {
+        if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
+        return;
+    }
     BOOL releasing = modifierReleased(code, flags);
     if (code == 58 || code == 61) {
         if (!releasing) {
             if (!(flags & NSEventModifierFlagControl)) return;
             if (![self deferKey:event]) {
                 altForwarded = YES;
-                if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
+                if (![downModifiers containsObject:@(code)]) {
+                    [downModifiers addObject:@(code)];
+                    if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
+                }
             }
             return;
         }
         if (altForwarded) {
             if (!(flags & NSEventModifierFlagOption)) altForwarded = NO;
             // Never defer releasing a modifier that was already sent to Windows.
-            if (windows && _cell && !blocked && !suspended && _cb.on_flags_changed) {
-                _cb.on_flags_changed(_cb.ctx, code, flags);
-            }
+            [self releaseDownModifier:code flags:flags familyFlag:NSEventModifierFlagOption other:(code == 58 ? 61 : 58)];
         }
         if (_pendingKeys && !_pendingKeysOverflow) {
             if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
@@ -1160,8 +1274,10 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         return;
     }
     if (releasing) {
-        if (windows && _cell && !blocked && !suspended && _cb.on_flags_changed) {
-            _cb.on_flags_changed(_cb.ctx, code, flags);
+        if (code == 56 || code == 60) {
+            [self releaseDownModifier:code flags:flags familyFlag:NSEventModifierFlagShift other:(code == 56 ? 60 : 56)];
+        } else if (code == 59 || code == 62) {
+            [self releaseDownModifier:code flags:flags familyFlag:NSEventModifierFlagControl other:(code == 59 ? 62 : 59)];
         }
         if (_pendingKeys && !_pendingKeysOverflow) {
             if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
@@ -1169,7 +1285,12 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         }
         return;
     }
-    if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
+    if (![self deferKey:event]) {
+        if (![downModifiers containsObject:@(code)]) {
+            [downModifiers addObject:@(code)];
+            if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
+        }
+    }
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if (event.type != NSEventTypeKeyDown) return NO;
@@ -1195,6 +1316,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     }
     if (shouldSuppressAfterWake(event)) return YES;
     if (isClip) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         // Never defer a clipboard command for replay after a focus handoff.
         if ([self canType] && [self hasConfirmedFocus] && !event.isARepeat) {
             [self discardMarked];
@@ -1203,6 +1325,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         return YES;
     }
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'w') {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if (!event.isARepeat && windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue]) {
             [self discardMarked];
             [self.window performClose:nil];
@@ -1210,6 +1333,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         return YES;
     }
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'z') {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if ([self deferKey:event]) return YES;
         [self sendChordCtrl:YES shift:NO key:keyCodeForShortcutChar('y', NULL) restoreFlags:event.modifierFlags];
         return YES;
@@ -1219,6 +1343,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         BOOL hasShift = (mods & NSEventModifierFlagShift) != 0;
         uint16_t code = event.keyCode;
         if (code == 0x7B || code == 0x7C || code == 0x7D || code == 0x7E) {
+            cancelPendingDropsWithReason(self, @"The drop target changed");
             if ([self deferKey:event]) return YES;
             BOOL doc = (code == 0x7E || code == 0x7D);
             uint16_t target = (code == 0x7B || code == 0x7E) ? 0x73 : 0x77; // Home / End
@@ -1227,6 +1352,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         }
         if (!hasShift && code == 0x33) {
             // Command+Backspace deletes from the caret to the start of the line.
+            cancelPendingDropsWithReason(self, @"The drop target changed");
             if ([self deferKey:event]) return YES;
             [self sendChordCtrl:NO shift:YES key:0x73 restoreFlags:0];
             [self sendChordCtrl:NO shift:NO key:0x33 restoreFlags:event.modifierFlags];
@@ -1235,6 +1361,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     }
     // Common editing, tab and document shortcuts map Command to Control in Windows.
     if (mods == NSEventModifierFlagCommand && key.length == 1 && [@"acvxzsyfntwpro" containsString:key]) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if ([self deferKey:event]) return YES;
         if (event.isARepeat && [@"wntops" containsString:key]) return YES;
         [self sendChordCtrl:YES shift:NO key:event.keyCode restoreFlags:event.modifierFlags];
@@ -1242,6 +1369,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     }
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
         key.length == 1 && [@"acvxsfntpro" containsString:key]) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if ([self deferKey:event]) return YES;
         if (event.isARepeat && [@"ntops" containsString:key]) return YES;
         [self sendChordCtrl:YES shift:YES key:event.keyCode restoreFlags:event.modifierFlags];
@@ -1281,6 +1409,7 @@ static GHCellView *focusedOsmoseView(void) {
 }
 
 void GHAppsSetNote(NSString *note) {
+    appsNoteGen++;
     if (!note.length || !windows) {
         [noteCell setNote:nil];
         noteCell = nil;
@@ -1304,6 +1433,33 @@ void GHAppsSetNote(NSString *note) {
     if (noteCell && noteCell != target) [noteCell setNote:nil];
     noteCell = target;
     [target setNote:note];
+}
+
+static void showLocalNote(NSString *note) {
+    GHAppsSetNote(note);
+    NSUInteger gen = appsNoteGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (appsNoteGen == gen) GHAppsSetNote(nil);
+    });
+}
+
+static BOOL cancelPendingDropsWithReason(GHCellView *origin, NSString *reason) {
+    BOOL cancelled = NO;
+    if (origin.pendingDrop) {
+        [origin clearPendingDrop];
+        if (!noteCell) noteCell = origin;
+        cancelled = YES;
+    }
+    for (NSWindow *win in windows.allValues) {
+        GHCellView *v = viewOf(win);
+        if (v.pendingDrop) {
+            [v clearPendingDrop];
+            if (!noteCell) noteCell = v;
+            cancelled = YES;
+        }
+    }
+    if (cancelled && reason.length) showLocalNote(reason);
+    return cancelled;
 }
 
 static NSImage *menuIcon(NSImage *icon) {
@@ -1355,12 +1511,20 @@ static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *out
 @interface GHAppMenu : NSObject <NSMenuDelegate, NSMenuItemValidation>
 @end
 @implementation GHAppMenu
-- (void)desktop:(id)sender { (void)sender; ask(@"command", @"desktop"); }
-- (void)open:(NSMenuItem *)item { ask(@"command", item.representedObject); }
+- (void)desktop:(id)sender {
+    (void)sender;
+    cancelPendingDropsWithReason(nil, @"The drop target changed");
+    ask(@"command", @"desktop");
+}
+- (void)open:(NSMenuItem *)item {
+    cancelPendingDropsWithReason(nil, @"The drop target changed");
+    ask(@"command", item.representedObject);
+}
 - (void)raise:(NSMenuItem *)item {
     NSString *key = nil;
     BOOL isCovered = NO;
     if (!matchesLiveWindowItem(item, &key, &isCovered)) return;
+    cancelPendingDropsWithReason(nil, @"The drop target changed");
     if (isCovered) {
         clearConfirmedFocus();
         if (!NSApp.active) [NSApp activate];
@@ -2092,9 +2256,11 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         confirmedFocusView = nil;
         altForwarded = NO;
         downKeys = [NSMutableSet set];
+        downModifiers = [NSMutableSet set];
         freshKeys = [NSMutableSet set];
         suppressedAfterWake = [NSMutableSet set];
         suppressedButtonsAfterWake = [NSMutableSet set];
+        installKeyUpMonitor();
         errorSheetOpen = NO;
         errorSheetOwner = nil;
         vmPaused = NO;
@@ -2114,6 +2280,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         GHAppsSetNote(nil);
         showStatus(nil);
         if (windows) NSApp.applicationIconImage = originalIcon;
+        removeKeyUpMonitor();
         windows = nil;
         layingOut = NO;
         covered = nil;
@@ -2121,6 +2288,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         coveredSerials = nil;
         confirmedFocusView = nil;
         downKeys = nil;
+        downModifiers = nil;
         freshKeys = nil;
         suppressedAfterWake = nil;
         suppressedButtonsAfterWake = nil;
@@ -2140,7 +2308,10 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, true);
     } else if (msg[@"notice"] && windows) {
         connectionNotice = [msg[@"notice"] isKindOfClass:NSString.class] ? msg[@"notice"] : nil;
+        BOOL wasSuspended = suspended;
+        BOOL wasPaused = vmPaused;
         suspended = [msg[@"suspended"] boolValue];
+        if (msg[@"paused"]) updatePausedState([msg[@"paused"] boolValue]);
         if (suspended && !blocked) {
             clearConfirmedFocus();
             for (NSWindow *win in windows.allValues) {
@@ -2151,10 +2322,17 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
             }
             [hoveredCell clearHovered];
             releaseGuestKeyboard(ui->view.cb);
-        } else if (!suspended && !blocked && NSApp.keyWindow && [windows.allValues containsObject:NSApp.keyWindow]) {
-            if (ui->view.cb.on_capture_keyboard) ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
+        } else if (!suspended && !blocked) {
+            NSWindow *keyWin = keyOsmoseWindow();
+            if (keyWin && !keyWin.attachedSheet && !keyWin.miniaturized) {
+                GHCellView *keyView = viewOf(keyWin);
+                [keyWin makeFirstResponder:keyView];
+                if ([keyView canType]) {
+                    if (ui->view.cb.on_capture_keyboard) ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
+                    if ((wasSuspended || wasPaused) && ![keyView hasConfirmedFocus]) [keyView requestFocus];
+                }
+            }
         }
-        if (msg[@"paused"]) updatePausedState([msg[@"paused"] boolValue]);
         refreshStatus();
     } else if (msg[@"cells"]) {
         // Without a session there is no table to own a window. A late layout

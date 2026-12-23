@@ -1221,6 +1221,9 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 }
                 Some(Event::AskFocus(id, seq)) => {
                     seen_focus_seq = seq;
+                    if s.cells.lock().unwrap().cells().iter().find(|c| c.focus).is_some_and(|c| c.id != id) {
+                        s.input.lock().unwrap().transfers.input_may_change_target();
+                    }
                     if let Some(sess) = &mut session
                         && sess.ending.is_none()
                         && !paused
@@ -1241,6 +1244,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 }
                 Some(Event::AskBlur(seq)) => {
                     seen_focus_seq = seq;
+                    s.input.lock().unwrap().transfers.input_may_change_target();
                     if let Some(sess) = &mut session
                         && sess.ending.is_none()
                         && !paused
@@ -1252,6 +1256,9 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                     }
                 }
                 Some(Event::Ask(req)) => {
+                    if matches!(req, Request::Text { .. } | Request::Close { .. } | Request::Minimize { .. }) {
+                        s.input.lock().unwrap().transfers.input_may_change_target();
+                    }
                     if let Some(sess) = &mut session
                         && sess.ending.is_none()
                         && !paused

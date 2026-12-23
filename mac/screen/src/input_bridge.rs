@@ -354,6 +354,9 @@ impl InputState {
         if !self.captured {
             return;
         }
+        if down {
+            self.transfers.input_may_change_target();
+        }
         if let (Some(conn), Some(btn)) =
             (self.conn.as_mut(), u32::try_from(button_num).ok().and_then(Button::from_number))
         {
@@ -389,6 +392,9 @@ impl InputState {
             return;
         }
         if down {
+            if code != 53 {
+                self.transfers.input_may_change_target();
+            }
             if !self.apps_active {
                 self.release_chord.key_down();
             }
@@ -433,6 +439,7 @@ impl InputState {
         if !Self::shortcuts_on_focus() && !self.pointer_taken && (mods & MOD_COMMAND) != 0 {
             return false;
         }
+        self.transfers.input_may_change_target();
         if let Some(conn) = self.conn.as_mut() {
             conn.key(code, true);
             conn.key(code, false);
@@ -448,6 +455,7 @@ impl InputState {
         let Some(item) = items.get(uidx) else {
             return;
         };
+        self.transfers.input_may_change_target();
         let Some(conn) = self.conn.as_mut() else {
             return;
         };
@@ -681,5 +689,37 @@ mod tests {
         assert!(state.conn.as_ref().unwrap().input.is_key_held(0x38));
         state.on_flags_changed(std::ptr::null_mut(), 0x3C, 0);
         assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x38));
+    }
+
+    #[test]
+    fn user_click_key_or_shortcut_trips_unsettled_drop_watch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = InputState {
+            conn: Some(InputConn::open(tmp.path().join("input.sock"))),
+            apps_active: true,
+            captured: true,
+            machine_kind: "windows".into(),
+            ..Default::default()
+        };
+        // Mouse button down trips the drop target watch; button up does not.
+        state.transfers.arm_drop_watch_for_test();
+        state.on_button(0, false);
+        assert!(!state.transfers.target_changed_for_test());
+        state.on_button(0, true);
+        assert!(state.transfers.target_changed_for_test());
+        // Escape cancels normally without tripping the target-changed watch; other key-downs trip it.
+        state.transfers.arm_drop_watch_for_test();
+        state.on_key(53, true, false);
+        assert!(!state.transfers.target_changed_for_test());
+        state.on_key(0x30, true, false);
+        assert!(state.transfers.target_changed_for_test());
+        // Key equivalents and Send Keys menu items also trip the watch.
+        state.transfers.arm_drop_watch_for_test();
+        state.pointer_taken = true;
+        assert!(state.on_key_equivalent(0x0D, MOD_COMMAND, "w"));
+        assert!(state.transfers.target_changed_for_test());
+        state.transfers.arm_drop_watch_for_test();
+        state.on_send_keys_index(0);
+        assert!(state.transfers.target_changed_for_test());
     }
 }

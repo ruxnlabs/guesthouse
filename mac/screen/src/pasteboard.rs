@@ -8,7 +8,7 @@ use guesthouse_core::clipboard::{
 use guesthouse_core::guest_files::bundle::{self, Staged};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +17,32 @@ const REPLACED: &str = "Guest copy replaced the Mac clipboard";
 const REFUSED: &str = "Could not accept guest files. Check names, size and folder depth.";
 const FETCH_PAUSE: Duration = Duration::from_secs(1);
 const DROP_SETTLE_WAIT: Duration = Duration::from_secs(2);
+
+const WATCH_ARMED: u8 = 0;
+const WATCH_DISARMED: u8 = 1;
+const WATCH_CHANGED: u8 = 2;
+
+struct DropTargetWatch {
+    state: AtomicU8,
+}
+
+impl DropTargetWatch {
+    fn armed() -> Self {
+        Self { state: AtomicU8::new(WATCH_ARMED) }
+    }
+
+    fn trip(&self) -> bool {
+        self.state.compare_exchange(WATCH_ARMED, WATCH_CHANGED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn disarm(&self) -> bool {
+        self.state.compare_exchange(WATCH_ARMED, WATCH_DISARMED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn changed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == WATCH_CHANGED
+    }
+}
 
 struct DropReservation {
     port: Arc<Clipboard>,
@@ -183,10 +209,13 @@ impl Bridge {
         } else {
             "Copied to Windows"
         };
-        Ok(Job::new(transfer, move |transfer| {
+        let target_watch = copy.is_none().then(|| Arc::new(DropTargetWatch::armed()));
+        let watch_for_job = target_watch.clone();
+        Ok(Job::new_with_watch(transfer, target_watch, move |transfer| {
             let mut reservation =
                 DropReservation { port: Arc::clone(&port), transfer: Arc::clone(&transfer), id: reserved_id };
-            let target_changed = || !same_target();
+            let target_changed =
+                || !same_target() || watch_for_job.as_ref().is_some_and(|w| w.changed());
             let cancelled =
                 || transfer.cancelled() || !port.enabled() || copy.is_some_and(|count| change() != count);
             if target_changed() {
@@ -196,7 +225,16 @@ impl Bridge {
                 return Err("File transfer cancelled".into());
             }
             if let Some(id) = reservation.id {
-                port.wait_drop(id, &transfer, settle_wait)?;
+                let settled = port.wait_drop(id, &transfer, settle_wait);
+                if target_changed() {
+                    return Err("The drop target changed".into());
+                }
+                if let Some(w) = watch_for_job.as_ref()
+                    && !w.disarm()
+                {
+                    return Err("The drop target changed".into());
+                }
+                settled?;
             }
             if target_changed() {
                 return Err("The drop target changed".into());
@@ -215,12 +253,25 @@ impl Bridge {
                 return Err("File transfer cancelled".into());
             }
             let id = match reservation.id {
-                Some(id) => port.send_transfer_with_id(id, kind, data, transfer.clone())?,
-                None => port.send_transfer(kind, data, transfer.clone())?,
-            };
+                Some(id) => port.send_transfer_with_id(id, kind, data, transfer.clone()),
+                None => port.send_transfer(kind, data, transfer.clone()),
+            }
+            .map_err(|e| if target_changed() { "The drop target changed".into() } else { e })?;
             reservation.disarm();
-            transfer.wait(id, false, Duration::from_secs(30))?;
-            Ok(done.into())
+            let delivered = transfer.wait(id, false, Duration::from_secs(30));
+            if let Some(w) = watch_for_job.as_ref() {
+                w.disarm();
+            }
+            match delivered {
+                Ok(()) => Ok(done.into()),
+                Err(e) => {
+                    if target_changed() {
+                        Err("The drop target changed".into())
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
         }))
     }
 
@@ -479,6 +530,7 @@ impl Bridge {
 pub struct Job {
     desktop_stop: Option<Arc<AtomicBool>>,
     transfer: Option<Arc<Transfer>>,
+    target_watch: Option<Arc<DropTargetWatch>>,
     run: Box<dyn FnOnce() -> Result<String, String> + Send>,
 }
 
@@ -487,7 +539,20 @@ impl Job {
         transfer: Arc<Transfer>,
         run: impl FnOnce(Arc<Transfer>) -> Result<String, String> + Send + 'static,
     ) -> Self {
-        Self { desktop_stop: None, transfer: Some(transfer.clone()), run: Box::new(move || run(transfer)) }
+        Self::new_with_watch(transfer, None, run)
+    }
+
+    fn new_with_watch(
+        transfer: Arc<Transfer>,
+        target_watch: Option<Arc<DropTargetWatch>>,
+        run: impl FnOnce(Arc<Transfer>) -> Result<String, String> + Send + 'static,
+    ) -> Self {
+        Self {
+            desktop_stop: None,
+            transfer: Some(transfer.clone()),
+            target_watch,
+            run: Box::new(move || run(transfer)),
+        }
     }
 
     pub fn desktop(run: impl FnOnce(&dyn Fn() -> bool) -> Result<String, String> + Send + 'static) -> Self {
@@ -495,6 +560,7 @@ impl Job {
         Self {
             desktop_stop: Some(stop.clone()),
             transfer: None,
+            target_watch: None,
             run: Box::new(move || run(&|| stop.load(Ordering::Acquire))),
         }
     }
@@ -503,6 +569,7 @@ impl Job {
 struct Running {
     desktop_stop: Option<Arc<AtomicBool>>,
     transfer: Option<Arc<Transfer>>,
+    target_watch: Option<Arc<DropTargetWatch>>,
     result: Receiver<Result<String, String>>,
     shown: Option<u64>,
 }
@@ -532,11 +599,40 @@ impl TransferStatus {
         key_window && self.running.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_drop_watch_for_test(&mut self) {
+        let (_tx, rx) = mpsc::channel();
+        self.running = Some(Running {
+            desktop_stop: None,
+            transfer: None,
+            target_watch: Some(Arc::new(DropTargetWatch::armed())),
+            result: rx,
+            shown: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_changed_for_test(&self) -> bool {
+        self.running.as_ref().and_then(|r| r.target_watch.as_ref()).is_some_and(|w| w.changed())
+    }
+
     pub fn cancel(&self) {
         if let Some(stop) = self.running.as_ref().and_then(|r| r.desktop_stop.as_ref()) {
             stop.store(true, Ordering::Release);
         }
         if let Some(transfer) = self.running.as_ref().and_then(|r| r.transfer.as_ref()) {
+            transfer.cancel();
+        }
+    }
+
+    /// Cancels an active drop whose destination has not yet settled (or, with an older helper,
+    /// has not yet been packed and sent) when user input may switch Explorer tabs or folders.
+    pub fn input_may_change_target(&self) {
+        let Some(running) = self.running.as_ref() else { return };
+        let Some(watch) = running.target_watch.as_ref() else { return };
+        if watch.trip()
+            && let Some(transfer) = running.transfer.as_ref()
+        {
             transfer.cancel();
         }
     }
@@ -555,8 +651,13 @@ impl TransferStatus {
         };
         self.note(ui, note);
         self.clear_at = None;
-        self.running =
-            Some(Running { desktop_stop: job.desktop_stop, transfer: job.transfer, result, shown: None });
+        self.running = Some(Running {
+            desktop_stop: job.desktop_stop,
+            transfer: job.transfer,
+            target_watch: job.target_watch,
+            result,
+            shown: None,
+        });
         thread::spawn(move || {
             let _ = send.send((job.run)());
         });
@@ -606,7 +707,13 @@ fn only_the_focused_idle_viewer_accepts_a_send_command() {
     assert!(!status.can_start(false));
     assert!(status.can_start(true));
     let (send, result) = mpsc::channel();
-    status.running = Some(Running { desktop_stop: None, transfer: None, result, shown: None });
+    status.running = Some(Running {
+        desktop_stop: None,
+        transfer: None,
+        target_watch: None,
+        result,
+        shown: None,
+    });
     assert!(!status.can_start(true));
     assert!(!status.can_start(false));
     send.send(Ok("Done".into())).unwrap();
@@ -791,6 +898,85 @@ fn a_helper_that_settles_no_folder_gets_the_files_as_before() {
     reader.read_exact(&mut body).unwrap();
     peer.write_all(format!("{{\"took\":{}}}\n", header["data"]["id"]).as_bytes()).unwrap();
     assert_eq!(handle.join().unwrap().unwrap(), "Copied to Windows");
+    // With an older helper (no drop-target), user input before files are packed and sent cancels
+    // with "The drop target changed" and sends no data frame.
+    let job = bridge.prepare(vec![tmp.path().join("hello.txt")], None, false, || true).unwrap();
+    let mut status = TransferStatus::default();
+    let (tx, rx) = mpsc::channel();
+    status.running = Some(Running {
+        desktop_stop: None,
+        transfer: job.transfer.clone(),
+        target_watch: job.target_watch.clone(),
+        result: rx,
+        shown: None,
+    });
+    status.input_may_change_target();
+    let err = (job.run)().unwrap_err();
+    assert_eq!(err, "The drop target changed");
+    let _ = tx.send(Err(err));
+    status.tick(std::ptr::null_mut());
+    // With a settling helper, user input before the helper confirms the drop folder cancels
+    // immediately with "The drop target changed" and frees the reservation.
+    peer.write_all(
+        format!(
+            "{{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"{DROP}\",\"{}\"]}}\n",
+            guesthouse_core::clipboard::DROP_TARGET
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let job = bridge.prepare(vec![tmp.path().join("hello.txt")], None, false, || true).unwrap();
+    let settle_line = read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved =
+        serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
+    let (tx, rx) = mpsc::channel();
+    status.running = Some(Running {
+        desktop_stop: None,
+        transfer: job.transfer.clone(),
+        target_watch: job.target_watch.clone(),
+        result: rx,
+        shown: None,
+    });
+    let worker = thread::spawn(move || (job.run)());
+    // Give the worker a moment to enter wait_drop, then simulate a click/key switching tabs.
+    thread::sleep(Duration::from_millis(20));
+    status.input_may_change_target();
+    let err = worker.join().unwrap().unwrap_err();
+    assert_eq!(err, "The drop target changed");
+    let cancel_line = read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let cancel: serde_json::Value = serde_json::from_str(&cancel_line).unwrap();
+    assert_eq!(cancel["drop"]["id"].as_u64(), Some(reserved));
+    assert_eq!(cancel["drop"]["cancel"].as_bool(), Some(true));
+    let _ = tx.send(Err(err));
+    status.tick(std::ptr::null_mut());
+    // After a settling helper has confirmed the folder, input_may_change_target() does not cancel it.
+    let job = bridge.prepare(vec![tmp.path().join("hello.txt")], None, false, || true).unwrap();
+    let settle_line = read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved =
+        serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
+    let (tx, rx) = mpsc::channel();
+    status.running = Some(Running {
+        desktop_stop: None,
+        transfer: job.transfer.clone(),
+        target_watch: job.target_watch.clone(),
+        result: rx,
+        shown: None,
+    });
+    let worker = thread::spawn(move || (job.run)());
+    peer.write_all(format!("{{\"drop\":{{\"id\":{reserved},\"folder\":\"C:\\\\TabA\"}}}}\n").as_bytes())
+        .unwrap();
+    let line = read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let header: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(header["data"]["id"].as_u64(), Some(reserved));
+    // Now settled and already sending: late user input does not trip the disarmed watch.
+    status.input_may_change_target();
+    let mut body = vec![0u8; header["data"]["bytes"].as_u64().unwrap() as usize];
+    reader.read_exact(&mut body).unwrap();
+    peer.write_all(format!("{{\"took\":{reserved}}}\n").as_bytes()).unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), "Copied to Windows");
+    let _ = tx.send(Ok("Copied to Windows".into()));
+    status.tick(std::ptr::null_mut());
 }
 
 #[cfg(test)]
