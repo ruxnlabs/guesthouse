@@ -175,6 +175,7 @@ ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a);
 void kosm_helper_caps(const RUXNWDDM_ADAPTER *a, unsigned int *version, unsigned int *features);
 
 // vdec.c
+PDEVICE_OBJECT ruxnwddm_reference_display(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_video_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev,
 			       struct ruxnwddm_escape_header *header, UINT size);
 void ruxnwddm_video_exit(RUXNWDDM_DEVICE *dev);

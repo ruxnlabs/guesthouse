@@ -45,6 +45,7 @@ static DXGKDDI_SYSTEM_DISPLAY_ENABLE system_display_enable;
 static DXGKDDI_SYSTEM_DISPLAY_WRITE system_display_write;
 
 DRIVER_INITIALIZE DriverEntry;
+static PDRIVER_OBJECT display_driver;
 
 // The entries of this file; driver_full.c fills the rest of the table.
 #define FILL_COMMON(init)							\
@@ -99,11 +100,28 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
 		return status;
 
 	ruxnwddm_record_ulong(L"Model", 2);
+	display_driver = driver;
 	status = initialize_full(driver, registry_path);
 	ruxnwddm_record_ulong(L"InitializeStatus", (ULONG)status);
 	if (!NT_SUCCESS(status))
 		ruxnwddm_record_free();
 	return status;
+}
+
+// Declared in ntifs.h, which conflicts with the display headers.
+NTKERNELAPI PDEVICE_OBJECT IoGetLowerDeviceObject(PDEVICE_OBJECT device);
+
+// IoSetCompletionRoutineEx needs our device, even with a filter above it.
+PDEVICE_OBJECT ruxnwddm_reference_display(RUXNWDDM_ADAPTER *a)
+{
+	PDEVICE_OBJECT device = IoGetAttachedDeviceReference(a->pdo);
+
+	while (device && device->DriverObject != display_driver) {
+		PDEVICE_OBJECT next = IoGetLowerDeviceObject(device);
+		ObDereferenceObject(device);
+		device = next;
+	}
+	return device;
 }
 
 static void unload(void)

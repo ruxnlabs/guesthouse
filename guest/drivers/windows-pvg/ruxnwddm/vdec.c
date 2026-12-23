@@ -9,17 +9,17 @@
 #define VIDEO_MS 10000LL
 
 struct video_io {
-	IO_STATUS_BLOCK status;
+	LONG refs;
+	PFILE_OBJECT object;
 	UCHAR bytes[65536];
 };
 
 struct video_port {
 	struct video_mux mux;
 	HANDLE file;
-	PFILE_OBJECT object;
+	PDEVICE_OBJECT display;
 	struct video_io *io;
 	ULONGLONG deadline;
-	BOOLEAN pending;
 };
 
 static void *video_alloc(uint32_t size)
@@ -32,44 +32,96 @@ static void video_release(void *data)
 	ExFreePoolWithTag(data, VIDEO_TAG);
 }
 
-// KosmStream uses buffered overlapped I/O. The file object signals the
-// one outstanding request. Cancellation can complete after the timeout.
-static BOOLEAN completed(struct video_port *p)
-{
-	LARGE_INTEGER left;
-	LONGLONG remaining = (LONGLONG)(p->deadline - KeQueryInterruptTime());
+// A late completion owns only the operation and its nonpaged buffer.
+// The two references keep the IRP alive across a racing IoCancelIrp.
+struct video_operation {
+	LONG refs;
+	KEVENT done;
+	struct video_io *io;
+	PIRP irp;
+};
 
-	left.QuadPart = remaining > 0 ? -remaining : 0;
-	if (KeWaitForSingleObject(&p->object->Event, Executive, KernelMode, FALSE, &left) != STATUS_SUCCESS)
-		return FALSE;
-	if (p->io->status.Status == STATUS_PENDING) return FALSE;
-	p->pending = FALSE;
-	return TRUE;
+static void io_put(struct video_io *io, BOOLEAN closing)
+{
+	if (!InterlockedDecrement(&io->refs)) {
+		if (io->object) {
+			if (closing) ObDereferenceObject(io->object);
+			else ObDereferenceObjectDeferDelete(io->object);
+		}
+		video_release(io);
+	}
+}
+
+static void operation_put(struct video_operation *op)
+{
+	if (!InterlockedDecrement(&op->refs)) {
+		IoFreeIrp(op->irp);
+		io_put(op->io, FALSE);
+		video_release(op);
+	}
+}
+
+static IO_COMPLETION_ROUTINE video_complete;
+static NTSTATUS video_complete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+	struct video_operation *op = context;
+
+	UNREFERENCED_PARAMETER(device);
+	UNREFERENCED_PARAMETER(irp);
+	KeSetEvent(&op->done, IO_NO_INCREMENT, FALSE);
+	operation_put(op);
+	return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
 static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t len)
 {
 	struct video_io *io = p->io;
-	LARGE_INTEGER offset = {0};
-	ULONG take = min(len, sizeof(io->bytes));
-	NTSTATUS status;
+	PDEVICE_OBJECT target = IoGetRelatedDeviceObject(io->object);
+	ULONG take = min(len, sizeof(io->bytes)), transferred = 0;
+	struct video_operation *op;
+	PIO_STACK_LOCATION stack;
+	PIRP irp;
+	LARGE_INTEGER left;
+	LONGLONG remaining;
 
-	if (KeQueryInterruptTime() >= p->deadline) return 0;
-	io->status.Status = STATUS_PENDING;
-	io->status.Information = 0;
-	if (write) {
-		RtlCopyMemory(io->bytes, ptr, take);
-		status = ZwWriteFile(p->file, NULL, NULL, NULL, &io->status, io->bytes, take, &offset, NULL);
-	} else {
-		status = ZwReadFile(p->file, NULL, NULL, NULL, &io->status, io->bytes, take, &offset, NULL);
+	if (KeQueryInterruptTime() >= p->deadline || !(target->Flags & DO_BUFFERED_IO)) return 0;
+	op = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*op), VIDEO_TAG);
+	if (!op) return 0;
+	irp = IoAllocateIrp(target->StackSize, FALSE);
+	if (!irp) {
+		video_release(op);
+		return 0;
 	}
-	if (status == STATUS_PENDING) {
-		p->pending = TRUE;
-		if (!completed(p)) return 0;
+	op->refs = 1;
+	op->io = io;
+	op->irp = irp;
+	InterlockedIncrement(&io->refs);
+	KeInitializeEvent(&op->done, NotificationEvent, FALSE);
+	if (write) RtlCopyMemory(io->bytes, ptr, take);
+	irp->RequestorMode = KernelMode;
+	irp->AssociatedIrp.SystemBuffer = io->bytes;
+	irp->Flags = IRP_BUFFERED_IO | (write ? IRP_WRITE_OPERATION : IRP_READ_OPERATION);
+	stack = IoGetNextIrpStackLocation(irp);
+	RtlZeroMemory(stack, sizeof(*stack));
+	stack->FileObject = io->object;
+	stack->MajorFunction = write ? IRP_MJ_WRITE : IRP_MJ_READ;
+	if (write) stack->Parameters.Write.Length = take;
+	else stack->Parameters.Read.Length = take;
+	if (!NT_SUCCESS(IoSetCompletionRoutineEx(p->display, irp, video_complete, op, TRUE, TRUE, TRUE))) {
+		operation_put(op);
+		return 0;
 	}
-	if (!NT_SUCCESS(status) || !NT_SUCCESS(io->status.Status) ||
-	    !io->status.Information || io->status.Information > take) return 0;
-	return (uint32_t)io->status.Information;
+	InterlockedIncrement(&op->refs);
+	IoCallDriver(target, irp);
+	remaining = (LONGLONG)(p->deadline - KeQueryInterruptTime());
+	left.QuadPart = remaining > 0 ? -remaining : 0;
+	if (KeWaitForSingleObject(&op->done, Executive, KernelMode, FALSE, &left) != STATUS_SUCCESS) {
+		IoCancelIrp(irp);
+	} else if (NT_SUCCESS(irp->IoStatus.Status) && irp->IoStatus.Information <= take) {
+		transferred = (ULONG)irp->IoStatus.Information;
+	}
+	operation_put(op);
+	return transferred;
 }
 
 static uint32_t receive(void *ctx, const uint8_t **data)
@@ -99,29 +151,21 @@ static int transfer(void *ctx, int write, void *data, uint32_t len)
 static void disconnect(struct video_port *p)
 {
 	video_reset(&p->mux);
-	if (p->file) {
-		ZwClose(p->file);
-		p->file = NULL;
-		if (p->pending) p->deadline = KeQueryInterruptTime() + 250 * VIDEO_MS;
-	}
-	if (p->pending && !completed(p)) return;
-	if (p->object) {
-		ObDereferenceObject(p->object);
-		p->object = NULL;
-	}
+	if (p->file) ZwClose(p->file);
+	if (p->io) io_put(p->io, TRUE);
+	if (p->display) ObDereferenceObject(p->display);
+	p->file = NULL;
+	p->io = NULL;
+	p->display = NULL;
 }
 
-static NTSTATUS connect_port(struct video_port *p)
+static NTSTATUS connect_port(struct video_port *p, RUXNWDDM_ADAPTER *a)
 {
 	UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Device\\KosmVdec");
 	OBJECT_ATTRIBUTES attrs;
 	IO_STATUS_BLOCK iosb;
 	NTSTATUS status;
 
-	if (p->object) {
-		disconnect(p);
-		if (p->pending) return STATUS_IO_TIMEOUT;
-	}
 	if (!NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&p->mux.stamp, sizeof(p->mux.stamp),
 				       BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
 		return STATUS_UNSUCCESSFUL;
@@ -134,8 +178,15 @@ static NTSTATUS connect_port(struct video_port *p)
 		p->file = NULL;
 		return status;
 	}
+	p->io = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p->io), VIDEO_TAG);
+	if (p->io) p->io->refs = 1;
+	p->display = ruxnwddm_reference_display(a);
+	if (!p->io || !p->display) {
+		disconnect(p);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
 	status = ObReferenceObjectByHandle(p->file, SYNCHRONIZE, *IoFileObjectType, KernelMode,
-					   (void **)&p->object, NULL);
+					   (void **)&p->io->object, NULL);
 	if (!NT_SUCCESS(status) || video_probe(&p->mux) != VIDEO_OK) {
 		disconnect(p);
 		return STATUS_DEVICE_NOT_READY;
@@ -147,11 +198,6 @@ static struct video_port *make_port(void)
 {
 	struct video_port *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), VIDEO_TAG);
 	if (!p) return NULL;
-	p->io = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p->io), VIDEO_TAG);
-	if (!p->io) {
-		video_release(p);
-		return NULL;
-	}
 	p->mux.io = p;
 	p->mux.transfer = transfer;
 	p->mux.receive = receive;
@@ -175,7 +221,7 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 			if (!p) return STATUS_NO_MEMORY;
 		}
 		p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
-		status = connect_port(p);
+		status = connect_port(p, a);
 		if (!NT_SUCCESS(status)) return status;
 	}
 	p->deadline = KeQueryInterruptTime() + (q->op == VIDEO_PUT ? 5000 : 500) * VIDEO_MS;
@@ -247,11 +293,6 @@ void ruxnwddm_video_stop(RUXNWDDM_ADAPTER *a, BOOLEAN removing)
 		}
 		disconnect(p);
 		if (removing) {
-			// Give cancellation its own budget on removal. Never reuse
-			// memory a broken lower driver could still complete into.
-			p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
-			if (!p->pending || completed(p)) video_release(p->io);
-			if (p->object) ObDereferenceObject(p->object);
 			video_release(p);
 			a->video = NULL;
 		}
