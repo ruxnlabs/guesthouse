@@ -126,6 +126,12 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
         b"command" => Event::Command(id),
         b"focus" => Event::Ask(Request::Focus { id }),
         b"blur" => Event::Ask(Request::Blur),
+        b"text" => {
+            if id.is_empty() || id.encode_utf16().count() > 128 || id.chars().any(char::is_control) {
+                return;
+            }
+            Event::Ask(Request::Text { text: id })
+        }
         b"minimize" => Event::Ask(Request::Minimize { id }),
         b"restore" => Event::Ask(Request::Restore { id }),
         b"close" => Event::Ask(Request::Close { id }),
@@ -924,5 +930,27 @@ mod tests {
         let msg = session.connection.receive(&refusal, now).unwrap().unwrap();
         let GuestMessage::Answer(a) = msg else { panic!("expected answer") };
         assert!(!a.ok && !session.catalog.contains_key(&a.re) && !session.icons.contains_key(&a.re) && !session.launches.contains(&a.re));
+    }
+
+    #[test]
+    fn app_windows_text_serializes_unicode_and_older_helper_refusal_is_harmless() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let mut session = Session::new(socket, program("notepad.exe").unwrap());
+        session.ask(Request::Text { text: "@é€😀".into() }).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"t":"text","n":1,"text":"@é€😀"})
+        );
+        let now = Instant::now();
+        assert!(session.connection.receive("ready", now).unwrap().is_none());
+        let hello = cells::hello_line("s1", Size { w: 1920, h: 1080 }, 150);
+        assert!(matches!(session.connection.receive(&hello, now), Ok(Some(GuestMessage::Hello(_)))));
+        let refusal = cells::answer_line(1, false, "this helper does not know the request text");
+        let GuestMessage::Answer(a) = session.connection.receive(&refusal, now).unwrap().unwrap() else {
+            panic!("expected answer")
+        };
+        assert!(!a.ok && !session.launches.contains(&a.re));
     }
 }

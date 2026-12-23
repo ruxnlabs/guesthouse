@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #import "screen_objc.h"
 #import "osmose_icon.h"
+#import <Carbon/Carbon.h>
 
 // One viewer per machine. This state and all AppKit objects belong to the main thread.
 extern void gh_apps_action(const char *, const char *, int32_t, int32_t);
 extern void gh_apps_point(void *, const char *, double, double, double, double);
 
-@interface GHCellView : NSView <NSWindowDelegate>
+@interface GHCellView : NSView <NSWindowDelegate, NSTextInputClient>
 @property(nonatomic) GHScreenCallbacks cb;
 @property(nonatomic,copy) NSDictionary *cell;
 @property(nonatomic,strong) CAMetalLayer *picture;
@@ -14,11 +15,17 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) double ratio;
 @property(nonatomic) BOOL syncing;
 @property(nonatomic) double pinchRemainder;
+@property(nonatomic,copy) NSString *markedText;
+@property(nonatomic) NSRange markedSelectedRange;
+@property(nonatomic) BOOL textInserted;
+@property(nonatomic) BOOL altForwarded;
+@property(nonatomic,strong) NSTextField *markedPill;
 @property(nonatomic,strong) NSMutableArray<NSEvent *> *pendingKeys;
 @property(nonatomic) BOOL pendingKeysOverflow;
 @property(nonatomic) NSUInteger pendingKeysGen;
 - (void)clearPendingKeys;
 - (void)clearHovered;
+- (void)discardMarked;
 - (void)requestFocus;
 - (void)activateForInput;
 - (void)acceptFocus;
@@ -87,7 +94,12 @@ static void scheduleBlur(void) {
 void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
     if (!windows) return;
     if (!active) {
-        for (NSWindow *win in windows.allValues) [viewOf(win) clearPendingKeys];
+        for (NSWindow *win in windows.allValues) {
+            GHCellView *v = viewOf(win);
+            [v clearPendingKeys];
+            [v discardMarked];
+            v.altForwarded = NO;
+        }
         [hoveredCell clearHovered];
         if (cb.on_release_keyboard) cb.on_release_keyboard(cb.ctx, true);
         scheduleBlur();
@@ -125,6 +137,74 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
     }
     if (phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) *rem = 0;
     return steps;
+}
+
+static unichar translateKeyCode(uint16_t keyCode, UInt32 mods, const UCKeyboardLayout *layout) {
+    if (!layout) return 0;
+    UInt32 dead = 0;
+    UniChar buf[4] = {0};
+    UniCharCount len = 0;
+    OSStatus st = UCKeyTranslate(layout, keyCode, kUCKeyActionDown, mods, LMGetKbdType(),
+                                 kUCKeyTranslateNoDeadKeysMask, &dead, 4, &len, buf);
+    if (st != noErr || len != 1) return 0;
+    return buf[0];
+}
+
+static const UCKeyboardLayout *layoutDataOf(TISInputSourceRef source) {
+    if (!source) return NULL;
+    CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    return data ? (const UCKeyboardLayout *)CFDataGetBytePtr(data) : NULL;
+}
+
+static unichar ansiFallbackChar(uint16_t keyCode) {
+    static const struct { uint16_t code; unichar ch; } table[] = {
+        {0x00,'a'},{0x01,'s'},{0x02,'d'},{0x03,'f'},{0x04,'h'},{0x05,'g'},{0x06,'z'},
+        {0x07,'x'},{0x08,'c'},{0x09,'v'},{0x0B,'b'},{0x0C,'q'},{0x0D,'w'},{0x0E,'e'},
+        {0x0F,'r'},{0x10,'y'},{0x11,'t'},{0x1F,'o'},{0x20,'u'},{0x22,'i'},{0x23,'p'},
+        {0x25,'l'},{0x26,'j'},{0x28,'k'},{0x2B,','},{0x2D,'n'},{0x2E,'m'},{0x30,'\t'},
+        {0x32,'`'},
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (table[i].code == keyCode) return table[i].ch;
+    }
+    return 0;
+}
+
+static unichar shortcutChar(NSEvent *event, const UCKeyboardLayout *asciiLayoutOverride) {
+    NSString *ign = event.charactersIgnoringModifiers.lowercaseString;
+    if (ign.length == 1) {
+        unichar c = [ign characterAtIndex:0];
+        if ((c >= 'a' && c <= 'z') || c == ',' || c == '`' || c == '\t') return c;
+    }
+    const UCKeyboardLayout *layout = asciiLayoutOverride;
+    TISInputSourceRef owned = NULL;
+    if (!layout) {
+        owned = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        layout = layoutDataOf(owned);
+    }
+    unichar c = translateKeyCode(event.keyCode, 0, layout);
+    if (owned) CFRelease(owned);
+    if (c >= 'A' && c <= 'Z') c = (unichar)(c + ('a' - 'A'));
+    if ((c >= 'a' && c <= 'z') || c == ',' || c == '`' || c == '\t') return c;
+    return ansiFallbackChar(event.keyCode);
+}
+
+static BOOL isInputMethodActive(void) {
+    TISInputSourceRef src = TISCopyCurrentKeyboardInputSource();
+    if (!src) return NO;
+    CFStringRef type = TISGetInputSourceProperty(src, kTISPropertyInputSourceType);
+    BOOL ime = type && CFEqual(type, kTISTypeKeyboardInputMode);
+    CFRelease(src);
+    return ime;
+}
+
+static BOOL isPrintableText(NSString *text) {
+    if (!text.length || text.length > 128) return NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)) return NO;
+    }
+    return YES;
 }
 
 @implementation GHCellView
@@ -181,8 +261,38 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
     _cell = [cell copy];
     if (!_cell) {
         _pinchRemainder = 0;
+        _altForwarded = NO;
+        [self discardMarked];
         [self clearHovered];
     }
+}
+
+- (void)discardMarked {
+    if (_markedText.length) [self.inputContext discardMarkedText];
+    [self unmarkText];
+}
+
+- (void)updateMarkedPill {
+    if (!_markedText.length) {
+        _markedPill.hidden = YES;
+        return;
+    }
+    if (!_markedPill) {
+        _markedPill = [NSTextField labelWithString:@""];
+        _markedPill.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        _markedPill.textColor = NSColor.whiteColor;
+        _markedPill.backgroundColor = [NSColor colorWithWhite:0 alpha:0.78];
+        _markedPill.drawsBackground = YES;
+        _markedPill.wantsLayer = YES;
+        _markedPill.layer.cornerRadius = 6;
+        _markedPill.layer.masksToBounds = YES;
+        [self addSubview:_markedPill];
+    }
+    _markedPill.stringValue = [NSString stringWithFormat:@" %@ ", _markedText];
+    [_markedPill sizeToFit];
+    NSSize sz = _markedPill.frame.size;
+    _markedPill.frame = NSMakeRect(12, MAX(8, self.bounds.size.height - sz.height - 12), sz.width, sz.height);
+    _markedPill.hidden = NO;
 }
 
 - (void)viewWillMoveToWindow:(NSWindow *)newWindow {
@@ -275,6 +385,8 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
 }
 - (BOOL)resignFirstResponder {
     [self clearPendingKeys];
+    [self discardMarked];
+    _altForwarded = NO;
     if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
     return YES;
 }
@@ -291,6 +403,8 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
     [self clearPendingKeys];
+    [self discardMarked];
+    _altForwarded = NO;
     if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
     if (windows && _cell) scheduleBlur();
@@ -298,6 +412,8 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
 - (void)windowWillBeginSheet:(NSNotification *)note {
     (void)note;
     [self clearPendingKeys];
+    [self discardMarked];
+    _altForwarded = NO;
     [self clearHovered];
     if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
@@ -363,6 +479,7 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
     if (down) {
         [self activateForInput];
         _cb.on_capture_keyboard(_cb.ctx);
+        if (event.modifierFlags & NSEventModifierFlagOption) _altForwarded = YES;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
     [self point:event];
@@ -420,8 +537,86 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
         else if (![self performKeyEquivalent:event]) [self keyDown:event];
     }
 }
+- (void)sendChordCtrl:(BOOL)ctrl shift:(BOOL)shift key:(uint16_t)code restoreFlags:(NSEventModifierFlags)flags {
+    if (code == 0xFFFF) return;
+    NSEventModifierFlags want = (ctrl ? NSEventModifierFlagControl : 0) | (shift ? NSEventModifierFlagShift : 0);
+    [self syncModifiers:want includeOption:NO];
+    _cb.on_key(_cb.ctx, code, true, false);
+    _cb.on_key(_cb.ctx, code, false, false);
+    [self syncModifiers:flags includeOption:_altForwarded];
+}
+
+// NSTextInputClient: handles Mac Option characters, dead keys and macOS input methods.
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    NSString *text = [string isKindOfClass:NSAttributedString.class] ? [(NSAttributedString *)string string] : string;
+    _markedText = nil;
+    _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+    [self updateMarkedPill];
+    if (![self canType] || ![_cell[@"focus"] boolValue]) return;
+    if ([text isKindOfClass:NSString.class] && isPrintableText(text)) {
+        _textInserted = YES;
+        if (_altForwarded) {
+            _altForwarded = NO;
+            [self syncModifiers:NSEvent.modifierFlags includeOption:NO];
+        }
+        gh_apps_action("text", text.UTF8String, 0, 0);
+    }
+}
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    NSString *text = [string isKindOfClass:NSAttributedString.class] ? [(NSAttributedString *)string string] : string;
+    _markedText = ([text isKindOfClass:NSString.class] && text.length) ? [text copy] : nil;
+    _markedSelectedRange = _markedText ? selectedRange : NSMakeRange(NSNotFound, 0);
+    [self updateMarkedPill];
+}
+- (void)unmarkText {
+    _markedText = nil;
+    _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+    [self updateMarkedPill];
+}
+- (NSRange)selectedRange { return NSMakeRange(0, 0); }
+- (NSRange)markedRange {
+    return _markedText.length ? NSMakeRange(0, _markedText.length) : NSMakeRange(NSNotFound, 0);
+}
+- (BOOL)hasMarkedText { return _markedText.length > 0; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    (void)range; (void)actualRange; return nil;
+}
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    (void)range;
+    if (actualRange) *actualRange = NSMakeRange(0, 0);
+    NSRect local = NSMakeRect(16, MAX(0, self.bounds.size.height - 32), 1, 20);
+    return [self.window convertRectToScreen:[self convertRect:local toView:nil]];
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)point { (void)point; return NSNotFound; }
+- (void)doCommandBySelector:(SEL)selector { (void)selector; }
+
 - (void)keyDown:(NSEvent *)event {
-    if (![self deferKey:event]) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
+    if ([self deferKey:event]) return;
+    NSEventModifierFlags mods = event.modifierFlags &
+        (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    BOOL optOnly = (mods & NSEventModifierFlagOption) &&
+        !(mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl));
+    BOOL deadKey = !(mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) &&
+        event.characters.length == 0;
+    BOOL hadMarked = _markedText.length > 0;
+    BOOL useText = optOnly || deadKey || hadMarked ||
+        (!(mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) && isInputMethodActive());
+    if (useText) {
+        _textInserted = NO;
+        [self interpretKeyEvents:@[event]];
+        if (_textInserted || _markedText.length > 0 || hadMarked) return;
+        if (optOnly) {
+            _altForwarded = YES;
+            [self syncModifiers:event.modifierFlags includeOption:YES];
+        }
+    } else if ((mods & NSEventModifierFlagOption) && (mods & NSEventModifierFlagControl) && !_altForwarded) {
+        _altForwarded = YES;
+        [self syncModifiers:event.modifierFlags includeOption:YES];
+    }
+    _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
 }
 - (void)keyUp:(NSEvent *)event {
     if (![self canType]) return;
@@ -432,30 +627,45 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
     _cb.on_key(_cb.ctx, event.keyCode, false, false);
 }
 - (void)flagsChanged:(NSEvent *)event {
-    if (event.keyCode != 54 && event.keyCode != 55 && ![self deferKey:event])
-        _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+    if (event.keyCode == 54 || event.keyCode == 55) return;
+    if (event.keyCode == 58 || event.keyCode == 61) {
+        if (event.modifierFlags & NSEventModifierFlagOption) {
+            if (!(event.modifierFlags & NSEventModifierFlagControl)) return;
+            _altForwarded = YES;
+            if (![self deferKey:event]) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+            return;
+        }
+        if (!_altForwarded) return;
+        _altForwarded = NO;
+        if (![self deferKey:event]) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+        return;
+    }
+    if (![self deferKey:event]) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
-    if (event.type == NSEventTypeKeyDown &&
-        GHClipboardShortcut(event.modifierFlags, event.charactersIgnoringModifiers)) {
+    if (event.type != NSEventTypeKeyDown) return NO;
+    unichar ch = shortcutChar(event, NULL);
+    NSString *key = ch ? [NSString stringWithCharacters:&ch length:1] : @"";
+    if (GHClipboardShortcut(event.modifierFlags, key)) {
         // Never defer a clipboard command for replay after a focus handoff.
         if (!blocked && !event.isARepeat && [_cell[@"focus"] boolValue] && self.window.firstResponder == self)
             GHSendClipboard(self.window, _cb);
         return YES;
     }
+    NSEventModifierFlags mods = event.modifierFlags &
+        (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'w') {
+        if (!event.isARepeat && windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue])
+            [self.window performClose:nil];
+        return YES;
+    }
     // Let macOS keep its window and application shortcuts. The common editing
     // shortcuts use Control in a Windows application.
-    if ((event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
-                                NSEventModifierFlagOption)) == NSEventModifierFlagCommand) {
-        NSString *key = event.charactersIgnoringModifiers.lowercaseString;
-        if (key.length == 1 && [@"acvxzsyf" containsString:key]) {
-            if ([self deferKey:event]) return YES;
-            _cb.on_flags_changed(_cb.ctx, 59, event.modifierFlags | NSEventModifierFlagControl);
-            _cb.on_key(_cb.ctx, event.keyCode, true, false);
-            _cb.on_key(_cb.ctx, event.keyCode, false, false);
-            _cb.on_flags_changed(_cb.ctx, 59, event.modifierFlags);
-            return YES;
-        }
+    if (mods == NSEventModifierFlagCommand && key.length == 1 && [@"acvxzsyfw" containsString:key]) {
+        if ([self deferKey:event]) return YES;
+        if (event.isARepeat && ch == 'w') return YES;
+        [self sendChordCtrl:YES shift:NO key:event.keyCode restoreFlags:event.modifierFlags];
+        return YES;
     }
     return NO;
 }

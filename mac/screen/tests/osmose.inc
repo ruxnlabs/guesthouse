@@ -185,3 +185,91 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"desktop":@YES});
     puts("Osmose sheet/focus release, blur scheduling and click-to-focus modifiers OK");
 }
+
+// Cmd+W vs Cmd+Shift+W, US/German/Russian shortcut resolution, Option chars and dead keys.
+{
+    TISInputSourceRef (^findLayout)(NSString *) = ^TISInputSourceRef(NSString *sourceId) {
+        NSDictionary *filter = @{(__bridge NSString *)kTISPropertyInputSourceID: sourceId};
+        CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, true);
+        TISInputSourceRef found = (list && CFArrayGetCount(list) > 0) ? (TISInputSourceRef)CFRetain(CFArrayGetValueAtIndex(list, 0)) : NULL;
+        if (list) CFRelease(list);
+        return found;
+    };
+    TISInputSourceRef usSrc = findLayout(@"com.apple.keylayout.ABC") ?: findLayout(@"com.apple.keylayout.US");
+    TISInputSourceRef deSrc = findLayout(@"com.apple.keylayout.German");
+    TISInputSourceRef ruSrc = findLayout(@"com.apple.keylayout.Russian");
+    const UCKeyboardLayout *us = layoutDataOf(usSrc);
+    const UCKeyboardLayout *de = layoutDataOf(deSrc);
+    const UCKeyboardLayout *ru = layoutDataOf(ruSrc);
+    assert(us && de && ru);
+    // Verify real macOS uchr Option characters and dead-key composition on US and German layouts.
+    assert(translateKeyCode(0x25, (optionKey >> 8) & 0xFF, de) == '@');
+    assert(translateKeyCode(0x17, (optionKey >> 8) & 0xFF, de) == '[');
+    assert(translateKeyCode(0x0E, (optionKey >> 8) & 0xFF, de) == 0x20AC); // €
+    assert(translateKeyCode(0x05, (optionKey >> 8) & 0xFF, us) == 0x00A9); // ©
+    {
+        // US Option+E (dead acute) then E -> é; German dead acute (0x18) then E -> é.
+        UInt32 dead = 0; UniChar out[4] = {0}; UniCharCount n = 0;
+        assert(UCKeyTranslate(us, 0x0E, kUCKeyActionDown, (optionKey >> 8) & 0xFF, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && dead != 0);
+        assert(UCKeyTranslate(us, 0x0E, kUCKeyActionDown, 0, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && n == 1 && out[0] == 0x00E9);
+        dead = 0; n = 0;
+        assert(UCKeyTranslate(de, 0x18, kUCKeyActionDown, 0, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && dead != 0);
+        assert(UCKeyTranslate(de, 0x0E, kUCKeyActionDown, 0, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && n == 1 && out[0] == 0x00E9);
+        // Russian physical keys produce Cyrillic without modifiers, yet resolve to Latin shortcuts.
+        assert(translateKeyCode(0x08, 0, ru) == 0x0441); // Cyrillic с
+    }
+    // Non-Latin Russian Cmd events resolve through the ASCII-capable layout.
+    NSEvent *ruC = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"с" charactersIgnoringModifiers:@"с" isARepeat:NO keyCode:0x08];
+    NSEvent *ruW = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"ц" charactersIgnoringModifiers:@"ц" isARepeat:NO keyCode:0x0D];
+    NSEvent *ruQ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"й" charactersIgnoringModifiers:@"й" isARepeat:NO keyCode:0x0C];
+    NSEvent *ruShiftW = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift timestamp:0
+        windowNumber:fixture.windowNumber context:nil
+        characters:@"Ц" charactersIgnoringModifiers:@"Ц" isARepeat:NO keyCode:0x0D];
+    NSEvent *deZ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"z" charactersIgnoringModifiers:@"z" isARepeat:NO keyCode:0x10];
+    assert(shortcutChar(ruC, us) == 'c' && shortcutChar(ruW, us) == 'w' && shortcutChar(ruQ, us) == 'q');
+    assert(shortcutChar(deZ, de) == 'z');
+
+    update(&ui, @{@"begin":@YES});
+    input.cell = editor;
+    int k0 = keys, u0 = ups, c0 = closed;
+    // Cmd+W sends Ctrl+W (close tab) rather than closing the window.
+    NSEvent *usW = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"w" charactersIgnoringModifiers:@"w" isARepeat:NO keyCode:0x0D];
+    assert([input performKeyEquivalent:usW] && keys == k0 + 1 && ups == u0 + 1 && closed == c0);
+    // Russian Cmd+C and Cmd+W also reach Windows; Russian Cmd+Q stays with macOS.
+    assert([input performKeyEquivalent:ruC] && keys == k0 + 2 && ups == u0 + 2);
+    assert([input performKeyEquivalent:ruW] && keys == k0 + 3 && ups == u0 + 3 && closed == c0);
+    assert(![input performKeyEquivalent:ruQ]);
+    // German Cmd+Z reaches Windows.
+    assert([input performKeyEquivalent:deZ] && keys == k0 + 4 && ups == u0 + 4);
+    // Cmd+Shift+W closes the window (even on Russian layout).
+    assert([input performKeyEquivalent:ruShiftW]);
+    // NSTextInputClient dead-key marked state and Unicode commit.
+    [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.hasMarkedText && input.markedRange.length == 1 && !input.markedPill.hidden);
+    input.textInserted = NO;
+    [input insertText:@"é" replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(!input.hasMarkedText && input.markedPill.hidden && input.textInserted);
+    input.textInserted = NO;
+    [input insertText:@"\n" replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(!input.textInserted);
+    // Option press alone does not forward LeftAlt to Windows.
+    NSEvent *optDown = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:0x3A];
+    [input flagsChanged:optDown];
+    assert(!input.altForwarded);
+    update(&ui, @{@"desktop":@YES});
+    CFRelease(usSrc); CFRelease(deSrc); CFRelease(ruSrc);
+    puts("Osmose layout shortcuts (US/German/Russian), Cmd+W, Option chars and dead keys OK");
+}
