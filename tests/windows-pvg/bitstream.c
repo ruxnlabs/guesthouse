@@ -26,6 +26,11 @@ static void vp9(void)
 	assert(vp9_sample(&s, clip, 54, &u) && u.clean && u.show);
 	assert(s.width == 128 && s.height == 96 && s.bits == 8);
 	assert(vp9_unit_read(u.data, u.len, &fmt, &have, &shown) && shown);
+	uint8_t two[112] = {[108] = 0xc1, 54, 54, 0xc1};
+	memcpy(two, clip, 54);
+	memcpy(two + 54, clip, 54);
+	assert(!vp9_sample(&s, two, sizeof(two), &u));
+	assert(!vp9_unit_read(two, sizeof(two), &fmt, &have, &shown));
 	assert(vp9_sample(&s, clip + 54, 49, &u) && !u.clean && u.show);
 	assert(vp9_unit_read(u.data, u.len, &fmt, &have, &shown) && shown);
 	assert(vp9_sample(&s, clip + 54, 27, &u) && !u.clean && !u.show);
@@ -94,6 +99,26 @@ static void av1(void)
 		assert(!av1_sample(&s, extended, sizeof(extended), &u, wire, sizeof(wire)));
 	}
 	assert(!av1_header(&s, extended, 1));
+	// 1001/60000 seconds per tick, two ticks per picture. Only the player needs this timing.
+	uint8_t timed[] = {0x0a, 19, 4, 0, 0, 15, 0xa4, 0, 3, 0xa9, 0x82, 0x80, 0, 4, 0xcc,
+			   0xdf, 0xef, 0x9b, 0x5f, 0x70, 0x28};
+	assert(av1_header(&s, timed, sizeof(timed)));
+	assert(s.av1_len == 12 && !memcmp(s.av1, clip, 12));
+	timed[11] |= 0x20; // decoder model present
+	assert(!av1_header(&s, timed, sizeof(timed)));
+	timed[11] &= ~0x20;
+	memset(timed + 2, 0, 5);
+	timed[2] = 4;
+	assert(!av1_header(&s, timed, sizeof(timed))); // zero tick length
+	// Either the last configuration OBU or the last frame can omit its size.
+	uint8_t header[11] = {0x08}, frame[44] = {0x30};
+	memcpy(header + 1, clip + 2, 10);
+	memcpy(frame + 1, clip + 14, 43);
+	assert(av1_header(&s, header, sizeof(header)));
+	assert(av1_sample(&s, frame, sizeof(frame), &u, wire, 57) && u.show && u.clean);
+	assert(u.len == 57 && !memcmp(wire, clip, 57));
+	assert(!av1_sample(&s, frame, sizeof(frame), &u, wire, 56));
+	assert(!av1_sample(&s, frame, 1, &u, wire, sizeof(wire)));
 	assert(av1_sample(&s, clip, 57, &u, wire, sizeof(wire)) && s.av1_separate);
 	assert(av1_sample(&s, clip + 223, 42, &u, wire, sizeof(wire)) && !s.av1_separate);
 	assert(av1_sample(&s, clip + 235, 30, &u, wire, sizeof(wire)) && !u.clean);

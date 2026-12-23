@@ -300,6 +300,78 @@ fn temporal_units_return_only_shown_pictures_and_flush_forgets_slots() {
 }
 
 #[test]
+fn temporal_vp9_refuses_two_shown_frames_in_a_superframe() {
+    let mut decoder = Decoder::start("vp9-two");
+    decoder.send(OPEN, TEMPORAL, 0, 3, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, TEMPORAL));
+    let key = &VP9[..54];
+    let two = [key, key, &[0xc1, 54, 54, 0xc1]].concat();
+    assert_eq!(one(&mut decoder, h[2], 0, &two), (0x84, vec![]));
+    assert_eq!(one(&mut decoder, h[2], 1, key).1.len(), 1);
+    assert!(decoder.command(h[2], CLOSE).is_empty());
+}
+
+#[test]
+fn temporal_av1_reads_multiple_tile_groups_and_shows_a_hidden_key_once() {
+    let mut decoder = Decoder::start("av1-refs");
+    if !decoder.has_av1() {
+        return;
+    }
+    decoder.send(OPEN, TEMPORAL, 0, 4, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, TEMPORAL));
+    let id = h[2];
+
+    // libaom, 256x128, two tiles in separate groups, grey on the left and white on the right.
+    // The hidden key refreshes every slot. The two inter headers use the same tile data.
+    let seq = &[0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0xb7, 0xff, 0xf3, 0x6b, 0xe4, 0x01];
+    let key_tiles = &[
+        0x22, 0x06, 0x80, 0x01, 0xb5, 0x34, 0xcc, 0x0a, 0x22, 0x09, 0xe0, 0x01, 0xc4, 0xc7, 0xc0, 0xa9, 0xbe,
+        0x9c, 0xa0,
+    ];
+    let inter_tiles = &[0x22, 0x04, 0x80, 0x99, 0x23, 0x60, 0x22, 0x04, 0xe0, 0x99, 0x23, 0x60];
+    let hidden = [
+        seq.as_slice(),
+        &[0x1a, 0x0b, 0x0c, 0x00, 0xff, 0x33, 0xc0, 0x00, 0x00, 0x02, 0x80, 0x00, 0xa0],
+        key_tiles,
+    ]
+    .concat();
+    let show = [seq.as_slice(), &[0x1a, 1, 0x88]].concat();
+    // Short signalling names only LAST and GOLDEN (slots 0 and 1).
+    let short = [
+        seq.as_slice(),
+        &[0x1a, 0x0e, 0x30, 0x03, 0xc0, 0xa0, 0x83, 0x63, 0x80, 0x00, 0x00, 0x05, 0x00, 0x00, 0x40, 0x20],
+        inter_tiles,
+    ]
+    .concat();
+    // frame_size_override_flag and found_ref[0] take the size from slot 0.
+    let size = [
+        seq.as_slice(),
+        &[
+            0x1a, 0x10, 0x31, 0x03, 0xc0, 0x80, 0x00, 0x00, 0x86, 0xc7, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00,
+            0x80, 0x40,
+        ],
+        inter_tiles,
+    ]
+    .concat();
+    assert_eq!(one(&mut decoder, id, 0, &short), (0x84, vec![]));
+    assert_eq!(one(&mut decoder, id, 1, &hidden), (0x83, vec![]));
+    let mut pictures = vec![];
+    for (time, unit) in [(2, &show), (3, &short), (4, &size)] {
+        let (end, mut frames) = one(&mut decoder, id, time, unit);
+        assert_eq!((end, frames.len()), (0x83, 1));
+        let (w, h, nv12) = frames.remove(0);
+        assert_eq!((w, h), (256, 128));
+        assert_eq!((nv12[64], nv12[192]), (126, 235));
+        pictures.push(nv12);
+    }
+    assert!(pictures[0] == pictures[1] && pictures[1] == pictures[2]);
+    assert_eq!(one(&mut decoder, id, 5, &show), (0x84, vec![]));
+    assert!(decoder.command(id, CLOSE).is_empty());
+}
+
+#[test]
 fn vp9_gives_a_picture_for_every_unit_and_takes_a_new_size_at_a_key_frame() {
     let mut decoder = Decoder::start("vp9");
     let id = decoder.open(3);
