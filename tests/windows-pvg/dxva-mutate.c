@@ -6,6 +6,7 @@
 #include "dxva-types.h"
 #include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_vp9.h"
 #include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_av1.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_nal.h"
 
 static uint32_t seed = 0x34654387u;
 static uint32_t random_word(void)
@@ -73,8 +74,22 @@ int main(void)
 			written++;
 		else av1_forget(&a.state);
 		bs_free(&au);
+		DXVA_PicParams_H264 h264 = {0};
+		DXVA_Qmatrix_H264 m;
+		DXVA_Slice_H264_Short slice = { .SliceBytesInBuffer = sizeof(bits) };
+		memset(&m, 16, sizeof(m));
+		h264.frame_mbs_only_flag = h264.chroma_format_idc = 1;
+		h264.wFrameWidthInMbsMinus1 = 7;
+		h264.wFrameHeightInMbsMinus1 = 5;
+		mutate(&m, sizeof(m));
+		mutate(&h264, offsetof(DXVA_PicParams_H264, SliceGroupMap));
+		if (i & 1) mutate(&slice, sizeof(slice));
+		bits[0] = (i & 2) ? 0x65 : 0x41;
+		dxva_h264_build(&au, &h264, &m, &slice, 1, bits, sizeof(bits), 128, 96);
+		bs_free(&au);
+		bits[0] = 0x82;
 	}
 	av1_forget(&a.state);
 	assert(written > 1000);
-	printf("250000 VP9 and AV1 mutations, %u AV1 units written\n", written);
+	printf("250000 VP9, AV1 and H.264 mutations, %u AV1 units written\n", written);
 }

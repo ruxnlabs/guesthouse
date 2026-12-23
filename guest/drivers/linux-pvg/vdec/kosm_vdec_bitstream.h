@@ -83,7 +83,8 @@ static bool bytes_are(const uint8_t *p, size_t n, uint8_t value) {
 
 static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAProfile profile,
 			       const VAPictureParameterBufferH264 *p,
-			       const VAIQMatrixBufferH264 *iq, uint32_t pps_id) {
+			       const VAIQMatrixBufferH264 *iq, uint32_t pps_id,
+			       uint32_t l0_minus1, uint32_t l1_minus1) {
 	uint8_t profile_idc = 100; /* High */
 	uint8_t constraint = 0;
 	if (profile == VAProfileH264ConstrainedBaseline) {
@@ -138,6 +139,7 @@ static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAP
 	bs_put_bit(&rbsp, 0); /* vui_parameters_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t sps_hdr = 0x67; /* nal_ref_idc=3, type=7 */
+	if (rbsp.oom) sps->oom = true;
 	bs_emit_nal(sps, &sps_hdr, 1, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
@@ -148,9 +150,9 @@ static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAP
 	bs_put_bit(&rbsp, p->pic_fields.bits.entropy_coding_mode_flag);
 	bs_put_bit(&rbsp, p->pic_fields.bits.pic_order_present_flag);
 	bs_put_ue(&rbsp, 0); /* num_slice_groups_minus1 */
-	/* One each: a slice that relied on more is rewritten (kosm_vdec_slice.h). */
-	bs_put_ue(&rbsp, 0); /* num_ref_idx_l0_default_active_minus1 */
-	bs_put_ue(&rbsp, 0); /* num_ref_idx_l1_default_active_minus1 */
+	/* DXVA supplies the defaults. VA-API writes one each and adjusts slices. */
+	bs_put_ue(&rbsp, l0_minus1);
+	bs_put_ue(&rbsp, l1_minus1);
 	bs_put_bit(&rbsp, p->pic_fields.bits.weighted_pred_flag);
 	bs_put_bits(&rbsp, 2, p->pic_fields.bits.weighted_bipred_idc);
 	bs_put_se(&rbsp, p->pic_init_qp_minus26);
@@ -180,6 +182,7 @@ static void synth_h264_sps_pps(struct bs_writer *sps, struct bs_writer *pps, VAP
 	}
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t pps_hdr = 0x68; /* nal_ref_idc=3, type=8 */
+	if (rbsp.oom) pps->oom = true;
 	bs_emit_nal(pps, &pps_hdr, 1, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 }
@@ -230,7 +233,7 @@ static void synth_hevc_scaling_lists(struct bs_writer *w, const VAIQMatrixBuffer
 }
 
 /* sets gets VPS and SPS, pps the PPS under the id the slices name. */
-static void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps, VAProfile profile,
+static inline void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writer *pps, VAProfile profile,
 				   const VAPictureParameterBufferHEVC *p,
 				   const VAIQMatrixBufferHEVC *iq, uint32_t pps_id) {
 	/* Level 5.1 covers up to 4096x2176, 6.2 every size there is. */

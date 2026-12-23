@@ -142,10 +142,10 @@ static bool h264_slice_look(const uint8_t *nal, size_t len, const VAPictureParam
 }
 
 /* The slice with its own reference index counts, as a whole NAL. */
-static bool h264_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t len, bool cabac,
+static inline bool h264_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t len, bool cabac,
 			       uint32_t l0_minus1, uint32_t l1_minus1, size_t data_bit,
 			       const struct slice_fix *fix) {
-	uint8_t *plain = malloc(len);
+	uint8_t *plain = BS_REALLOC(NULL, len);
 	if (!plain) return false;
 	size_t n = nal_unescape(plain, len, nal, len);
 	while (n > 1 && plain[n - 1] == 0) n--;			/* cabac_zero_words, padding */
@@ -176,7 +176,7 @@ static bool h264_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t 
 	}
 	if (ok) bs_emit_nal(au, w.buf, 1, w.buf + 1, w.len - 1);
 	bs_free(&w);
-	free(plain);
+	BS_FREE(plain);
 	return ok;
 }
 
@@ -188,7 +188,7 @@ static unsigned ceil_log2(uint32_t v) {
 
 /* Reads an HEVC slice segment header as far as its short-term reference
  * picture set. */
-static bool hevc_slice_look(const uint8_t *nal, size_t len, const VAPictureParameterBufferHEVC *p,
+static inline bool hevc_slice_look(const uint8_t *nal, size_t len, const VAPictureParameterBufferHEVC *p,
 			    struct slice_fix *fix) {
 	uint8_t head[KOSM_SLICE_PEEK];
 	struct bs_reader r = { .buf = head, .bits = nal_unescape(head, sizeof(head), nal, len) * 8u };
@@ -271,10 +271,10 @@ static void hevc_put_ref_pic_set(struct bs_writer *w, const VAPictureParameterBu
 }
 
 /* The slice with its reference picture set written out, as a whole NAL. */
-static bool hevc_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t len,
+static inline bool hevc_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t len,
 			       const VAPictureParameterBufferHEVC *p, size_t data_byte,
 			       const struct slice_fix *fix) {
-	uint8_t *plain = malloc(len);
+	uint8_t *plain = BS_REALLOC(NULL, len);
 	if (!plain) return false;
 	size_t n = nal_unescape(plain, len, nal, len);
 	struct bs_reader r = { .buf = plain, .bits = n * 8u };
@@ -299,7 +299,7 @@ static bool hevc_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t 
 	}
 	if (ok) bs_emit_nal(au, w.buf, 2, w.buf + 2, w.len - 2);
 	bs_free(&w);
-	free(plain);
+	BS_FREE(plain);
 	return ok;
 }
 

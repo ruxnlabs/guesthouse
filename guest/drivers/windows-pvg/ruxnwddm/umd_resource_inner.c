@@ -286,8 +286,9 @@ static void nv12_upload_slice(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, cons
 void umd_nv12_decoded(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const BYTE *data, UINT w, UINT h)
 {
 	D3D10_DDI_BOX box = {0};
-	box.right = w;
-	box.bottom = h;
+	// A progressive H.264 picture can include macroblock padding.
+	box.right = min(w, dst->width);
+	box.bottom = min(h, dst->height);
 	box.back = 1;
 	umd_lock(dev);
 	nv12_upload_planes(dev, dst, sub, &box, data, w, data + (SIZE_T)w * h, (w + 1) & ~1u, 0);

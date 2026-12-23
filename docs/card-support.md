@@ -161,4 +161,4 @@ Reported testing: Arc B580 (unstable; intermittent host freezes).
 
 Mac hosts are a nightly preview requiring Apple silicon and macOS 27. Windows 11 ARM guests use Guesthouse's Metal-backed display driver; Linux guests use Kosmodrom (Vulkan and OpenGL via Zink). Packages download automatically during setup. See [the Mac host](mac-host.md).
 
-Windows 11 ARM status: Desktop, Direct3D 9, Direct3D 11, Direct3D 12, Vulkan, and OpenGL work; OpenCL is unknown; the graphics sources include [Direct3D 11 video decode](../guest/drivers/windows-pvg/DXVA.md) for 8-bit VP9 and AV1 on supporting Macs and Media Foundation decode for H.264 and HEVC; hardware video encode is not yet implemented. Tested on Mac mini (M4).
+Windows 11 ARM status: Desktop, Direct3D 9, Direct3D 11, Direct3D 12, Vulkan, and OpenGL work; OpenCL is unknown; the graphics sources include [Direct3D 11 video decode](../guest/drivers/windows-pvg/DXVA.md) for 8-bit progressive H.264, VP9 and AV1 on supporting Macs and Media Foundation decode for H.264 and HEVC; hardware video encode is not yet implemented. Tested on Mac mini (M4).

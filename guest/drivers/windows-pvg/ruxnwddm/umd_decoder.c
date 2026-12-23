@@ -14,22 +14,31 @@ static void *resize_bytes(void *buf, size_t size)
 #define BS_REALLOC resize_bytes
 #define BS_FREE umd_free
 #include "dxva_av1.h"
+#include "dxva_nal.h"
 
 struct decoder_profile {
 	const GUID *guid;
-	UINT codec, picture_bytes, slice_bytes;
+	UINT codec, picture_bytes, slice_bytes, matrix_bytes;
 };
 
 static const struct decoder_profile profiles[] = {
-	{ &DXVA_ModeAV1_VLD_Profile0, VDEC_CODEC_AV1, sizeof(DXVA_PicParams_AV1), DXVA_AV1_TILES * sizeof(DXVA_Tile_AV1) },
-	{ &DXVA_ModeVP9_VLD_Profile0, VDEC_CODEC_VP9, sizeof(DXVA_PicParams_VP9), sizeof(DXVA_Slice_VPx_Short) },
+	{ &DXVA_ModeAV1_VLD_Profile0, VDEC_CODEC_AV1, sizeof(DXVA_PicParams_AV1), DXVA_AV1_TILES * sizeof(DXVA_Tile_AV1), 0 },
+	{ &DXVA_ModeVP9_VLD_Profile0, VDEC_CODEC_VP9, sizeof(DXVA_PicParams_VP9), sizeof(DXVA_Slice_VPx_Short), 0 },
+	{ &DXVA_ModeH264_E, VDEC_CODEC_H264, sizeof(DXVA_PicParams_H264),
+	  DXVA_MAX_SLICES * sizeof(DXVA_Slice_H264_Short), sizeof(DXVA_Qmatrix_H264) },
 };
 
 static const D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE types[] = {
 	D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,
 	D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL,
 	D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM,
+	D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX,
 };
+
+static UINT buffer_count(const struct decoder_profile *p)
+{
+	return p ? (p->matrix_bytes ? 4 : 3) : 0;
+}
 
 struct message {
 	struct ruxnwddm_escape_header header;
@@ -49,7 +58,7 @@ struct decoder_buffer {
 struct decoder {
 	UMD_DEVICE *dev;
 	const struct decoder_profile *profile;
-	UINT w, h, token;
+	UINT w, h, coded_w, coded_h, token;
 	struct message *msg;
 	struct decoder_buffer buffers[ARRAYSIZE(types)];
 	UMD_RESOURCE target;
@@ -105,10 +114,21 @@ static const struct decoder_profile *lookup(UMD_DEVICE *dev, const GUID *guid)
 	return NULL;
 }
 
+static UINT coded_size(const struct decoder_profile *p, UINT dimension)
+{
+	return p->codec == VDEC_CODEC_H264 ? (dimension + 15u) & ~15u : dimension;
+}
+
+static BOOL supports_size(const struct decoder_profile *p, UINT w, UINT h)
+{
+	return p && video_size(w, h) && video_size(coded_size(p, w), coded_size(p, h));
+}
+
 static const struct decoder_profile *configuration(UMD_DEVICE *dev, const D3D11_1DDI_VIDEO_DECODER_DESC *d)
 {
-	return d && d->OutputFormat == DXGI_FORMAT_NV12 && video_size(d->SampleWidth, d->SampleHeight)
-		? lookup(dev, &d->Guid) : NULL;
+	if (!d || d->OutputFormat != DXGI_FORMAT_NV12) return NULL;
+	const struct decoder_profile *p = lookup(dev, &d->Guid);
+	return supports_size(p, d->SampleWidth, d->SampleHeight) ? p : NULL;
 }
 
 static void APIENTRY profile_count(D3D10DDI_HDEVICE h, UINT *count)
@@ -150,7 +170,7 @@ static void APIENTRY get_config(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECOD
 	cfg->guidConfigBitstreamEncryption = DXVA_NoEncrypt;
 	cfg->guidConfigMBcontrolEncryption = DXVA_NoEncrypt;
 	cfg->guidConfigResidDiffEncryption = DXVA_NoEncrypt;
-	cfg->ConfigBitstreamRaw = 1;
+	cfg->ConfigBitstreamRaw = same(&d->Guid, &DXVA_ModeH264_E) ? 2 : 1;
 	cfg->ConfigMinRenderTargetBuffCount = 16;
 }
 
@@ -161,7 +181,7 @@ static void APIENTRY query_caps(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILI
 	if (query == D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_CAPS) {
 		D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS *c = data;
 		if (size < sizeof(*c)) return;
-		c->Caps = video_size(c->SampleWidth, c->SampleHeight) && lookup(umd_device(h), &c->DecodeProfile) &&
+		c->Caps = supports_size(lookup(umd_device(h), &c->DecodeProfile), c->SampleWidth, c->SampleHeight) &&
 			  (!c->pCryptoType || same(c->pCryptoType, &DXVA_NoEncrypt))
 			? 0 : D3DWDDM2_0DDI_VIDEO_DECODER_CAP_UNSUPPORTED;
 	} else if (query == D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_DOWNSAMPLING &&
@@ -173,12 +193,12 @@ static void APIENTRY query_caps(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILI
 
 static void APIENTRY type_count(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODER_DESC *d, UINT *count)
 {
-	if (count) *count = configuration(umd_device(h), d) ? ARRAYSIZE(types) : 0;
+	if (count) *count = buffer_count(configuration(umd_device(h), d));
 }
 
 static UINT buffer_size(const struct decoder_profile *p, UINT idx)
 {
-	return idx == 0 ? p->picture_bytes : idx == 1 ? p->slice_bytes : VDEC_MAX_AU;
+	return idx == 0 ? p->picture_bytes : idx == 1 ? p->slice_bytes : idx == 2 ? VDEC_MAX_AU : p->matrix_bytes;
 }
 
 static void APIENTRY buffer_info(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODER_DESC *d, UINT idx,
@@ -187,7 +207,7 @@ static void APIENTRY buffer_info(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECO
 	const struct decoder_profile *p = configuration(umd_device(h), d);
 	if (!info) return;
 	umd_zero(info, sizeof(*info));
-	if (!p || idx >= ARRAYSIZE(types)) return;
+	if (idx >= buffer_count(p)) return;
 	info->Type = types[idx];
 	info->Size = buffer_size(p, idx);
 	info->Usage = D3D11_1DDI_VIDEO_USAGE_PLAYBACK_NORMAL;
@@ -222,7 +242,7 @@ static void APIENTRY destroy_view(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEODECODEROU
 static BOOL start(struct decoder *d)
 {
 	d->msg->q = (struct video_request){ .op = VIDEO_OPEN, .codec = d->profile->codec,
-					   .width = d->w, .height = d->h };
+					   .width = d->coded_w, .height = d->coded_h };
 	if (!send_request(d->dev, d->msg, 0)) return FALSE;
 	d->token = d->msg->q.token;
 	return d->token != 0;
@@ -257,6 +277,8 @@ static HRESULT APIENTRY create_decoder(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_C
 	if (!d->profile || __builtin_memcmp(&cfg, &args->Config, sizeof(cfg))) return E_INVALIDARG;
 	d->w = args->Desc.SampleWidth;
 	d->h = args->Desc.SampleHeight;
+	d->coded_w = coded_size(d->profile, d->w);
+	d->coded_h = coded_size(d->profile, d->h);
 	d->msg = umd_alloc(sizeof(*d->msg) + VIDEO_CHUNK);
 	if (!d->msg) return E_OUTOFMEMORY;
 	if (start(d)) return S_OK;
@@ -301,6 +323,8 @@ static HRESULT APIENTRY begin_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd,
 	    v->res->width < d->w || v->res->height < d->h) return E_INVALIDARG;
 	if (!d->token && !start(d)) return E_FAIL;
 	d->slice = v->slice;
+	d->target.width = v->res->width;
+	d->target.height = v->res->height;
 	d->target.inner = v->res->inner;
 	d->target.inner_uv = v->res->inner_uv;
 	ID3D11Resource_AddRef(d->target.inner);
@@ -321,7 +345,7 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 	struct message *m = d->msg;
 	UINT w, h, bytes;
 	if (!len || len > VDEC_MAX_AU) return FALSE;
-	if (!d->frame) d->frame = umd_alloc(video_bytes(d->w, d->h));
+	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h));
 	if (!d->frame) return FALSE;
 	for (UINT at = 0; at < len;) {
 		UINT take = min(VIDEO_CHUNK, len - at);
@@ -333,7 +357,7 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 	w = m->q.width;
 	h = m->q.height;
 	bytes = m->q.total;
-	if (!w || !h || w > d->w || h > d->h || bytes != video_bytes(w, h)) return FALSE;
+	if (!w || !h || w > d->coded_w || h > d->coded_h || bytes != video_bytes(w, h)) return FALSE;
 	for (UINT at = 0; at < bytes;) {
 		UINT take = min(VIDEO_CHUNK, bytes - at);
 		m->q = (struct video_request){ .op = VIDEO_GET, .token = d->token, .total = bytes, .offset = at };
@@ -354,6 +378,15 @@ static BOOL picture(struct decoder *d)
 		return b[0].size == sizeof(DXVA_PicParams_VP9) && b[1].size == sizeof(DXVA_Slice_VPx_Short) &&
 		       dxva_vp9((void *)b[0].data, (void *)b[1].data, b[2].data, b[2].size, d->w, d->h, &unit, &len) &&
 		       decode(d, unit, len);
+	if (d->profile->codec == VDEC_CODEC_H264 && b[0].size == sizeof(DXVA_PicParams_H264) &&
+	    b[3].size == sizeof(DXVA_Qmatrix_H264) && b[1].size % sizeof(DXVA_Slice_H264_Short) == 0) {
+		struct bs_writer au = {0};
+		BOOL ok = dxva_h264_build(&au, (void *)b[0].data, (void *)b[3].data, (void *)b[1].data,
+					   b[1].size / sizeof(DXVA_Slice_H264_Short), b[2].data, b[2].size,
+					   d->coded_w, d->coded_h) && decode(d, au.buf, (UINT)au.len);
+		bs_free(&au);
+		return ok;
+	}
 	if (d->profile->codec == VDEC_CODEC_AV1 && b[0].size == sizeof(DXVA_PicParams_AV1) &&
 	    b[1].size % sizeof(DXVA_Tile_AV1) == 0) {
 		struct bs_writer au = {0};
@@ -374,7 +407,7 @@ static HRESULT submit(UMD_DEVICE *dev, struct decoder *d, UINT n,
 		      const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *old,
 		      const D3DWDDM2_0DDI_VIDEO_DECODER_BUFFER_DESC1 *newer)
 {
-	if (!d || dev != d->dev || !d->target.inner || d->submitted || !n || n > ARRAYSIZE(types) ||
+	if (!d || dev != d->dev || !d->target.inner || d->submitted || !n || n > buffer_count(d->profile) ||
 	    (!old && !newer)) return E_INVALIDARG;
 	for (UINT i = 0; i < n; i++) {
 		UMD_RESOURCE *r = old ? old[i].hResource.pDrvPrivate : newer[i].hResource.pDrvPrivate;
@@ -383,7 +416,7 @@ static HRESULT submit(UMD_DEVICE *dev, struct decoder *d, UINT n,
 		UINT type = old ? old[i].BufferType : newer[i].BufferType;
 		UINT idx = 0;
 		while (idx < ARRAYSIZE(types) && (UINT)types[idx] != type) ++idx;
-		if (idx == ARRAYSIZE(types) || !r || !r->cpu || r->inner || !(r->bind & D3D11_DDI_BIND_DECODER) ||
+		if (idx >= buffer_count(d->profile) || !r || !r->cpu || r->inner || !(r->bind & D3D11_DDI_BIND_DECODER) ||
 		    (r->decoder_type && r->decoder_type != type) || !size || size > r->bytes ||
 		    offset > r->bytes - size || size > buffer_size(d->profile, idx) || d->buffers[idx].data ||
 		    (old ? old[i].IVSize || old[i].PartialEncryption : newer[i].IVSize || newer[i].SubSampleMappingCount))
@@ -393,7 +426,7 @@ static HRESULT submit(UMD_DEVICE *dev, struct decoder *d, UINT n,
 		d->buffers[idx].size = size;
 		umd_copy(d->buffers[idx].data, (BYTE *)r->cpu + offset, size);
 	}
-	for (UINT i = 0; i < ARRAYSIZE(types); i++)
+	for (UINT i = 0; i < buffer_count(d->profile); i++)
 		if (!d->buffers[i].data) return S_OK;
 	if (!picture(d)) {
 		stop(d);

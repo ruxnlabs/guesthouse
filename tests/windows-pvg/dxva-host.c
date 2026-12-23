@@ -102,3 +102,27 @@ uint64_t reference_hash(const uint8_t *bytes, uint32_t len)
 	for (uint32_t i = 0; i < len; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
 	return hash;
 }
+
+#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_nal.h"
+// SPS and PPS of the progressive High test stream made in dxva-nal.py.
+int h264(const DXVA_Slice_H264_Short *s, uint32_t count, const uint8_t *bits, uint32_t size, uint8_t *nv12)
+{
+	DXVA_PicParams_H264 d = {0};
+	DXVA_Qmatrix_H264 q;
+	memset(&q, 16, sizeof(q));
+	d.wFrameWidthInMbsMinus1 = w / 16 - 1;
+	d.wFrameHeightInMbsMinus1 = h / 16 - 1;
+	d.chroma_format_idc = d.frame_mbs_only_flag = d.direct_8x8_inference_flag = 1;
+	d.num_ref_frames = 4;
+	d.log2_max_pic_order_cnt_lsb_minus4 = 2;
+	d.entropy_coding_mode_flag = d.weighted_pred_flag = d.transform_8x8_mode_flag = 1;
+	d.num_ref_idx_l0_active_minus1 = 3;
+	d.weighted_bipred_idc = 2;
+	d.pic_init_qp_minus26 = -3;
+	d.chroma_qp_index_offset = d.second_chroma_qp_index_offset = -2;
+	d.deblocking_filter_control_present_flag = 1;
+	struct bs_writer au = {0};
+	int ok = dxva_h264_build(&au, &d, &q, s, count, bits, size, w, h) && picture(au.buf, au.len, nv12);
+	bs_free(&au);
+	return ok;
+}
