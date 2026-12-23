@@ -232,6 +232,7 @@ static inline bool av1_obu(const uint8_t **data, size_t *left, unsigned *type, c
 	return true;
 }
 
+/* With no destination, check the sample and count its bytes without writing them. */
 static inline bool av1_sample(struct video_sequence *s, const uint8_t *p, size_t len, struct video_unit *u,
 			      uint8_t *dst, size_t capacity)
 {
@@ -263,10 +264,10 @@ static inline bool av1_sample(struct video_sequence *s, const uint8_t *p, size_t
 			continue;
 		case 3: /* frame header */
 		case 6: /* frame */
-			if (!dst || !size || !s->av1_len || u->show || (tiles && !groups) || ++frames > 8) return false;
+			if (!size || !s->av1_len || u->show || (tiles && !groups) || ++frames > 8) return false;
 			if (frames == 1) {
 				if (s->av1_len > capacity) return false;
-				memcpy(dst, s->av1, s->av1_len);
+				if (dst) memcpy(dst, s->av1, s->av1_len);
 				u->len = s->av1_len;
 				u->clean = (sequence || s->av1_separate) && (payload[0] >> 4) == 1;
 			}
@@ -287,15 +288,17 @@ static inline bool av1_sample(struct video_sequence *s, const uint8_t *p, size_t
 			return false;
 		}
 		if (u->len == capacity) return false;
-		dst[u->len++] = (uint8_t)((type << 3) | 2);
+		if (dst) dst[u->len] = (uint8_t)((type << 3) | 2);
+		++u->len;
 		size_t n = size;
 		do {
 			if (u->len == capacity) return false;
-			dst[u->len++] = (uint8_t)((n & 127) | (n > 127 ? 128 : 0));
+			if (dst) dst[u->len] = (uint8_t)((n & 127) | (n > 127 ? 128 : 0));
+			++u->len;
 			n >>= 7;
 		} while (n);
 		if (size > capacity - u->len) return false;
-		memcpy(dst + u->len, payload, size);
+		if (dst) memcpy(dst + u->len, payload, size);
 		u->len += size;
 	}
 	if (sequence && !frames) s->av1_separate = true;

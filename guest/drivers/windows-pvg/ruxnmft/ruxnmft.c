@@ -661,6 +661,19 @@ static HRESULT submit(struct ruxn_mft *m, IMFSample *sample, BYTE *ptr, DWORD le
 	return MF_E_HW_MFT_FAILED_START_STREAMING;
 }
 
+/* A player can retry a shown sample. Check a copy before touching the decoder,
+ * even when the sample also carries a discontinuity or a new sequence. */
+static HRESULT untimed_sample(const struct ruxn_mft *m, const BYTE *ptr, DWORD len)
+{
+	if (!temporal(m->codec)) return MF_E_NO_SAMPLE_TIMESTAMP;
+	struct video_sequence seq = m->sequence;
+	struct video_unit u;
+	bool valid = m->codec == VDEC_CODEC_AV1 ? av1_sample(&seq, ptr, len, &u, NULL, VDEC_MAX_AU)
+					       : vp9_sample(&seq, ptr, len, &u);
+	if (!valid) return MF_E_INVALID_STREAM_DATA;
+	return u.show ? MF_E_NO_SAMPLE_TIMESTAMP : S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSample *sample, DWORD flags)
 {
 	struct ruxn_mft *m = mft_of(T);
@@ -676,7 +689,6 @@ static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSa
 		LeaveCriticalSection(&m->lock);
 		return MF_E_NOTACCEPTING;
 	}
-	m->draining = FALSE;
 	IMFMediaBuffer *buf = NULL;
 	HRESULT hr = IMFSample_ConvertToContiguousBuffer(sample, &buf);
 	if (FAILED(hr)) { LeaveCriticalSection(&m->lock); return hr; }
@@ -685,14 +697,14 @@ static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSa
 	if (SUCCEEDED(hr)) {
 		LONGLONG pts = 0, dur = 0;
 		if (FAILED(IMFSample_GetSampleTime(sample, &pts))) {
-			IMFMediaBuffer_Unlock(buf);
-			IMFMediaBuffer_Release(buf);
-			LeaveCriticalSection(&m->lock);
-			return MF_E_NO_SAMPLE_TIMESTAMP;
+			hr = untimed_sample(m, ptr, cur_len);
+			pts = 0;
 		}
-		if (FAILED(IMFSample_GetSampleDuration(sample, &dur)) || dur < 0)
-			dur = 0;
-		hr = submit(m, sample, ptr, cur_len, pts, dur);
+		if (SUCCEEDED(hr)) {
+			m->draining = FALSE;
+			if (FAILED(IMFSample_GetSampleDuration(sample, &dur)) || dur < 0) dur = 0;
+			hr = submit(m, sample, ptr, cur_len, pts, dur);
+		}
 		IMFMediaBuffer_Unlock(buf);
 	}
 	IMFMediaBuffer_Release(buf);

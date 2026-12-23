@@ -646,7 +646,9 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 	int last_change = -1;
 	IMFSample *in_samp = NULL, *out_samp = NULL;
 	IMFMediaBuffer *in_buf = NULL, *out_buf = NULL;
+	IMFSample *untimed = NULL;
 	MFCreateSample(&in_samp); MFCreateMemoryBuffer(largest, &in_buf); in_samp->AddBuffer(in_buf);
+	MFCreateSample(&untimed); untimed->AddBuffer(in_buf);
 	MFCreateSample(&out_samp); MFCreateMemoryBuffer(out_bytes, &out_buf); out_samp->AddBuffer(out_buf);
 
 
@@ -751,19 +753,22 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 		memcpy(p, bs + off[i], len[i]);
 		in_buf->Unlock();
 		in_buf->SetCurrentLength(len[i]);
-		in_samp->SetSampleTime(pts[i] == hidden ? -1 : (LONGLONG)pts[i] * 10000000LL / 60);
-		in_samp->SetSampleDuration(pts[i] == hidden ? 0 : step);
+		IMFSample *sample = pts[i] == hidden ? untimed : in_samp;
+		if (pts[i] != hidden) {
+			sample->SetSampleTime((LONGLONG)pts[i] * 10000000LL / 60);
+			sample->SetSampleDuration(step);
+		}
 		if (restart >= 0 && i == 15) {
 			printf("  restart the lane decoder now (10 seconds)\n");
 			fflush(stdout);
 			Sleep(10000);
 		}
 		ULONGLONG start = restart >= 0 ? GetTickCount64() : 0;
-		hr = mft->ProcessInput(0, in_samp, 0);
+		hr = mft->ProcessInput(0, sample, 0);
 		if (hr == MF_E_NOTACCEPTING) {
 			pull();
 			if (FAILED(err)) break;
-			hr = mft->ProcessInput(0, in_samp, 0);
+			hr = mft->ProcessInput(0, sample, 0);
 		}
 		ULONGLONG elapsed_ms = restart >= 0 ? GetTickCount64() - start : 0;
 		if (elapsed_ms > longest) longest = elapsed_ms;
@@ -786,7 +791,7 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 	int missing = 0;
 	for (int i = 0; i < n; i++)
 		if (pts[i] != hidden && !seen[pts[i]]) missing++;
-	in_buf->Release(); in_samp->Release(); out_buf->Release(); out_samp->Release(); mft->Release(); free(bs);
+	untimed->Release(); in_buf->Release(); in_samp->Release(); out_buf->Release(); out_samp->Release(); mft->Release(); free(bs);
 	bool pass = err == S_OK && got == pictures && !backwards && !missing && !doubled && !foreign && !bad_duration && !bad_size;
 	if (restart >= 0) {
 		printf("  discontinuities=%d resumed=%d longest_input_ms=%llu\n", gaps, resumed, longest);

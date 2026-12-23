@@ -101,6 +101,9 @@ static void av1(void)
 	memcpy(group, clip + 69, 23);
 	memcpy(group + 23, clip + 104, 22);
 	memcpy(group + 45, clip + 138, 20);
+	assert(av1_sample(&s, group, 45, &u, NULL, VDEC_MAX_AU) && !u.show && u.len == 57);
+	assert(av1_sample(&s, group, sizeof(group), &u, NULL, VDEC_MAX_AU) && u.show && u.len == 77);
+	assert(!av1_header(&s, group, sizeof(group)));
 	assert(av1_sample(&s, group, 45, &u, wire, sizeof(wire)) && !u.show && !u.clean);
 	host_av1(&u, &slots, 2);
 	assert(av1_sample(&s, group, sizeof(group), &u, wire, sizeof(wire)) && u.show && !u.clean);
