@@ -149,8 +149,8 @@ pub struct Transfer {
     policy: Policy,
     automatic: Option<Announcement>,
     cancelled: Arc<AtomicBool>,
-    /// The guest is about to have all of it, so it can no longer be taken back. Set and read against
-    /// `cancel` under the session's lock.
+    /// The guest is about to have all of it, so it can no longer be taken back. Set and read under the
+    /// session's lock.
     committed: AtomicBool,
     sent: AtomicU64,
     total: AtomicU64,
@@ -177,32 +177,35 @@ impl Transfer {
         Some(kind)
     }
 
-    /// Stops it, unless the guest may have all of it already: then `wait` still says what became of it.
-    /// Whether it was stopped.
-    pub fn cancel(&self) -> bool {
-        let mut session = locked(&self.shared);
+    pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        let mut session = locked(&self.shared);
         if let Some(a) = &self.automatic {
             session.withdraw(a.id);
         }
         self.shared.changed.notify_all();
-        self.cancelled()
+    }
+
+    /// Cancels it if the guest does not have all of it yet and `also` agrees. Otherwise it goes its
+    /// way, and `wait` says what became of it.
+    pub fn cancel_in_time(&self, also: impl FnOnce() -> bool) {
+        let _session = locked(&self.shared);
+        if !self.committed.load(Ordering::Acquire) && also() {
+            self.cancelled.store(true, Ordering::Release);
+            self.shared.changed.notify_all();
+        }
     }
 
     pub fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) && !self.committed.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
 
-    /// Before the last bytes of a file or drop: from here on it counts as handed over. Whether it may go.
+    /// Before the last bytes go: from here on the guest may have it. Whether they may go.
     fn commit(&self) -> bool {
         let _session = locked(&self.shared);
-        if self.cancelled() {
-            return false;
-        }
-        if self.automatic.is_none() {
-            self.committed.store(true, Ordering::Release);
-        }
-        true
+        let go = !self.cancelled();
+        self.committed.store(go, Ordering::Release);
+        go
     }
 
     pub fn progress(&self) -> (u64, u64) {
@@ -212,18 +215,23 @@ impl Transfer {
     /// Text has no receipt in v1 or v2. For text only, wait for the local write.
     pub fn wait(&self, id: u64, text: bool, wait: Duration) -> Result<(), String> {
         let result = |session: &Session| {
-            // What the guest said counts, also when the connection ended after it.
-            if !text && let Some(said) = session.delivery(id) {
-                return Some(said);
+            let said = if text { None } else { session.delivery(id) };
+            // The guest took it, also when it was cancelled or the connection ended after that.
+            if let Some(Ok(())) = said {
+                return said;
             }
             if self.epoch != session.epoch() || self.cancelled() {
-                return Some(Err("Clipboard transfer interrupted".into()));
+                return Some(Err(if self.committed.load(Ordering::Acquire) {
+                    "Not confirmed. Windows may have it already.".into()
+                } else {
+                    "Clipboard transfer interrupted".into()
+                }));
             }
             if text {
                 let (sent, total) = self.progress();
                 (total != 0 && sent == total).then_some(Ok(()))
             } else {
-                None
+                said
             }
         };
         let (session, _) = self

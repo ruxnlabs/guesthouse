@@ -263,8 +263,10 @@ impl Bridge {
             }
             match delivered {
                 Ok(()) => Ok(done.into()),
-                // Only a drop that was stopped in time did not arrive.
-                Err(_) if transfer.cancelled() && target_changed() => Err("The drop target changed".into()),
+                // The watch trips only while the drop can still be stopped.
+                Err(_) if watch_for_job.as_ref().is_some_and(|w| w.changed()) => {
+                    Err("The drop target changed".into())
+                }
                 Err(e) => Err(e),
             }
         }))
@@ -625,10 +627,10 @@ impl TransferStatus {
     pub fn input_may_change_target(&self) {
         let Some(running) = self.running.as_ref() else { return };
         let Some(watch) = running.target_watch.as_ref() else { return };
-        if watch.trip()
-            && let Some(transfer) = running.transfer.as_ref()
-        {
-            transfer.cancel();
+        if let Some(transfer) = running.transfer.as_ref() {
+            transfer.cancel_in_time(|| watch.trip());
+        } else {
+            watch.trip();
         }
     }
 
@@ -925,7 +927,6 @@ fn a_helper_that_settles_no_folder_gets_the_files_as_before() {
         let mut body = vec![0u8; header["data"]["bytes"].as_u64().unwrap() as usize];
         reader.read_exact(&mut body).unwrap();
         status.input_may_change_target();
-        status.cancel();
         peer.write_all(said.replace("ID", &header["data"]["id"].to_string()).as_bytes()).unwrap();
         assert_eq!(worker.join().unwrap(), shown);
     }

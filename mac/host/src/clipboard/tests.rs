@@ -597,7 +597,7 @@ fn cancelled_drop_cannot_complete_or_replay_and_new_drop_is_acked() {
 }
 
 #[test]
-fn a_drop_the_guest_has_whole_is_no_longer_cancelled_and_its_receipt_counts() {
+fn a_drop_the_guest_has_whole_ignores_a_new_target_but_not_the_person() {
     let (root, listener, settings) = a_port(true);
     let clipboard = Clipboard::open(root.join("clip.sock"), settings);
     let hello = wire::extended_hello();
@@ -610,7 +610,7 @@ fn a_drop_the_guest_has_whole_is_no_longer_cancelled_and_its_receipt_counts() {
         (transfer, id)
     };
     let (transfer, id) = drop_it(&mut guest);
-    assert!(!transfer.cancel(), "too late");
+    transfer.cancel_in_time(|| panic!("too late"));
     assert!(!transfer.cancelled());
     guest.send(format!("{{\"took\":{id}}}\n").as_bytes());
     assert_eq!(transfer.wait(id, false, Duration::from_secs(2)), Ok(()));
@@ -622,9 +622,31 @@ fn a_drop_the_guest_has_whole_is_no_longer_cancelled_and_its_receipt_counts() {
     let mut guest = Guest::accept(&listener, hello.as_bytes());
     assert_eq!(guest.line(), hello);
     assert_eq!(transfer.wait(id, false, Duration::ZERO), Ok(()));
-    // Before anything went, it is.
+    // Esc, or sharing switched off, ends the wait for a guest that says nothing.
+    let (transfer, id) = drop_it(&mut guest);
+    let waiting = transfer.clone();
+    let waiter =
+        std::thread::spawn(move || (waiting.wait(id, false, Duration::from_secs(20)), Instant::now()));
+    std::thread::sleep(Duration::from_millis(50));
+    let pressed = Instant::now();
+    transfer.cancel();
+    let (said, ended) = waiter.join().unwrap();
+    assert!(said.unwrap_err().contains("may have it"));
+    assert!(ended - pressed < Duration::from_secs(5));
+    // Before anything went, a new target stops it, and the end of the connection is not blamed.
     let transfer = clipboard.begin_transfer(Arc::default()).unwrap();
-    assert!(transfer.cancel());
+    transfer.cancel_in_time(|| false);
+    assert!(!transfer.cancelled());
+    transfer.cancel_in_time(|| true);
+    assert!(transfer.cancelled());
+    let transfer = clipboard.begin_transfer(Arc::default()).unwrap();
+    let id = clipboard.send_transfer(DROP, vec![1; 8 << 20], transfer.clone()).unwrap();
+    assert!(matches!(wire::word(&guest.line()), wire::Word::Data { .. }));
+    transfer.cancel();
+    guest.lines.read_to_end(&mut Vec::new()).unwrap();
+    let mut guest = Guest::accept(&listener, hello.as_bytes());
+    assert_eq!(guest.line(), hello);
+    assert_eq!(transfer.wait(id, false, Duration::ZERO), Err("Clipboard transfer interrupted".into()));
     drop(clipboard);
     let _ = std::fs::remove_dir_all(&root);
 }
