@@ -96,3 +96,35 @@ layout(@[editor, explorer]);
 assert([GHAppsDockMenu() indexOfItemWithRepresentedObject:@"8"] == -1);
 update(&ui,@{@"desktop":@YES});
 puts("Third program selectable in Dock before its first picture, then visible and removed OK");
+{
+    update(&ui, @{@"begin":@YES});
+    layout(@[editor]);
+    NSWindow *win = windows[@"2"];
+    NSMutableDictionary *iconic = [editor mutableCopy];
+    iconic[@"state"] = @"minimized";
+    iconic[@"focus"] = @NO;
+    iconic[@"cell"] = @{@"x":@0,@"y":@0,@"w":@0,@"h":@0};
+    void (^waitForDock)(BOOL) = ^(BOOL minimized) {
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:2];
+        while (win.miniaturized != minimized && limit.timeIntervalSinceNow > 0)
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        assert(win.miniaturized == minimized);
+    };
+    [win miniaturize:nil];
+    waitForDock(YES);
+    layout(@[editor]);
+    assert(win.miniaturized && !ui.presenter.appTargets.count);
+    layout(@[iconic]);
+    [win deminiaturize:nil];
+    waitForDock(NO);
+    int before = minimized;
+    layout(@[iconic]);
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+    assert(!win.miniaturized && minimized == before);
+    layout(@[editor]);
+    assert(!win.miniaturized && win.visible);
+    layout(@[iconic]);
+    waitForDock(YES);
+    update(&ui, @{@"desktop":@YES});
+    puts("A stale layout during minimize or restore leaves the Dock alone");
+}

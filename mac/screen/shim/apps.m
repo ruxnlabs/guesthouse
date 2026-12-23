@@ -524,8 +524,11 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
             [win makeFirstResponder:view];
         }
         win.title = title;
-        if (minimized && !win.miniaturized) [win miniaturize:nil];
-        if (!minimized && win.miniaturized && [old[@"state"] isEqual:@"minimized"]) [win deminiaturize:nil];
+        // A layout can still carry the old state while Windows acts on a Dock click.
+        if (minimized != [old[@"state"] isEqual:@"minimized"]) {
+            if (minimized && !win.miniaturized) [win miniaturize:nil];
+            if (!minimized && win.miniaturized) [win deminiaturize:nil];
+        }
         if (hidden) [win orderOut:nil];
         if (!hidden && !minimized) {
             if (!view.inLiveResize && (view.ratio != ratio || ![old[@"cell"][@"w"] isEqual:r[@"w"]] ||
@@ -536,9 +539,8 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
             }
             view.ratio = ratio;
             if (!win.visible && !win.miniaturized) [win orderFront:nil];
-            if (fresh && !popup && !focus) focus = key;
-            if (!popup && [cell[@"focus"] boolValue]) focus = key;
-            if (!fresh && [cell[@"maximized"] unsignedIntValue] > [old[@"maximized"] unsignedIntValue]) {
+            if (!popup && !win.miniaturized && ((fresh && !focus) || [cell[@"focus"] boolValue])) focus = key;
+            if (!fresh && !win.miniaturized && [cell[@"maximized"] unsignedIntValue] > [old[@"maximized"] unsignedIntValue]) {
                 view.syncing = NO;
                 [win performZoom:nil];
             }
