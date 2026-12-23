@@ -53,7 +53,7 @@ fn b(value: bool) -> &'static str {
 pub fn state_of(c: &Cell) -> &'static str {
     if c.iconic {
         "minimized"
-    } else if c.hidden || (!c.popup && !c.placed) {
+    } else if !c.shown() {
         "covered"
     } else {
         "shown"
@@ -75,18 +75,21 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     out.push_str(",\"title\":");
     js(out, &c.title);
     // cell: screen coordinates of the picture's top-left; w,h = size shown, 0 when not placed
-    let w = if c.placed { c.cell_w.min(c.src_w - c.in_l - c.in_r) } else { 0 };
-    let h = if c.placed { c.cell_h.min(c.src_h - c.in_t - c.in_b) } else { 0 };
+    let (w, h) = if c.placed { c.picture_size() } else { (0, 0) };
     rc(out, "cell", if c.placed { vx + c.x } else { 0 }, if c.placed { vy + c.y } else { 0 }, w, h);
     // where the window really is: where input goes
-    rc(
-        out,
-        "frame",
-        c.frame.l + c.in_l,
-        c.frame.t + c.in_t,
-        c.frame.r - c.frame.l - c.in_l - c.in_r,
-        c.frame.b - c.frame.t - c.in_t - c.in_b,
-    );
+    if c.full_screen && c.placed {
+        rc(out, "frame", 0, 0, w, h);
+    } else {
+        rc(
+            out,
+            "frame",
+            c.frame.l + c.in_l,
+            c.frame.t + c.in_t,
+            c.frame.r - c.frame.l - c.in_l - c.in_r,
+            c.frame.b - c.frame.t - c.in_t - c.in_b,
+        );
+    }
     out.push_str(&format!(",\"popup\":{}", b(c.popup)));
     let parent = if c.parent == 0 { String::new() } else { c.parent.to_string() };
     out.push_str(&format!(",\"parent\":\"{parent}\""));
@@ -98,7 +101,10 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     out.push_str(&format!(",\"overflow\":{}", b(c.overflow)));
     out.push_str(&format!(",\"focus\":{}", b(c.fg)));
     out.push_str(&format!(",\"caption\":{{\"h\":{},\"buttons_w\":{}}}", c.caption_h, c.buttons_w));
-    out.push_str(&format!(",\"resizable\":{}", b(!c.popup && (c.style & WS_THICKFRAME) != 0)));
+    out.push_str(&format!(
+        ",\"resizable\":{}",
+        b(!c.popup && !c.full_screen && (c.style & WS_THICKFRAME) != 0)
+    ));
     out.push_str(&format!(",\"corner\":{corner}"));
     out.push_str(&format!(",\"maximized\":{}}}", c.maximized));
 }
@@ -106,6 +112,9 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
 // The radius of the rounded corners Windows 11 draws on a window, in pixels: 8 at 100 %, scaled with the window's dpi,
 // 4 for the small preference, none when maximized, when the program opts out, for a popup, or on a system that does not round.
 fn corner_of(c: &Cell) -> i32 {
+    if c.full_screen {
+        return 0;
+    }
     if c.popup || c.iconic {
         return if c.popup { 0 } else { 8 };
     }
@@ -152,7 +161,8 @@ pub fn answer(link: &Link, n: i64, ok: bool, error: &str) {
 }
 
 pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
-    if c.told {
+    if c.told || c.full_screen {
+        c.told = true;
         return true;
     }
     if c.src_w != c.still_w || c.src_h != c.still_h {
@@ -171,29 +181,48 @@ pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
 }
 
 /// The cells the layout tells of, in their order of coming.
-// A popup waits until its margins are known, and a window until it has had a place (see Waiting): one the host heard of
-// first with no place opened as a 1x1 host window, and stayed so (measured with Word).
-pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32) -> Vec<Hwnd> {
+// Linux needs a first spot or it can open a 1x1 window. The Mac can already fit a
+// covered window by its frame, while the other pictures are still in place.
+pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32, screen_grows: bool) -> Vec<Hwnd> {
     let mut list: Vec<(i32, Hwnd)> = Vec::new();
     for c in cells.values_mut() {
-        if c.active && c.in_done && c.id_settled && (c.popup || (c.ever_placed && still(c, now, ov_w, ov_h)))
+        if c.active
+            && c.in_done
+            && c.id_settled
+            && (c.popup || ((c.ever_placed || !screen_grows) && still(c, now, ov_w, ov_h)))
         {
             list.push((c.order, c.src));
         }
     }
-    // A popup goes only with the window it belongs to, directly or through other popups: one of a program with no
-    // app window here (the shell's own tips and menus) would be a host popup with no window to hang on.
-    loop {
-        let ids: std::collections::HashSet<Hwnd> = list.iter().map(|&(_, h)| h).collect();
-        let before = list.len();
-        list.retain(|&(_, h)| {
-            let c = &cells[h];
-            !(c.popup && (c.parent == 0 || !ids.contains(&c.parent)))
-        });
-        if list.len() == before {
-            break;
+    // A menu can lose its spot after its margins were measured. Its children
+    // must wait too, even when they come before it in this snapshot.
+    let ids: std::collections::HashSet<Hwnd> = list.iter().map(|&(_, h)| h).collect();
+    list.retain(|&(_, h)| {
+        let mut c = &cells[h];
+        if !c.popup {
+            return true;
         }
-    }
+        for _ in 0..8 {
+            let (w, height) = c.picture_size();
+            if !c.shown() || w <= 0 || height <= 0 || !ids.contains(&c.parent) {
+                return false;
+            }
+            // The serial viewer can only send input to the primary monitor.
+            if !screen_grows
+                && (c.frame.l + c.in_l >= ov_w
+                    || c.frame.t + c.in_t >= ov_h
+                    || c.frame.r <= c.in_r
+                    || c.frame.b <= c.in_b)
+            {
+                return false;
+            }
+            c = &cells[c.parent];
+            if !c.popup {
+                return c.shown();
+            }
+        }
+        false
+    });
     list.sort_by_key(|&(order, _)| order);
     list.into_iter().map(|(_, h)| h).collect()
 }
@@ -205,7 +234,7 @@ impl Helper {
 
     // Builds the layout from the current cells and, when something in it changed, sends the whole of it again.
     pub fn layout_step(&mut self) {
-        let list = layout_cells(&mut self.cells, now(), self.ov_w, self.ov_h);
+        let list = layout_cells(&mut self.cells, now(), self.ov_w, self.ov_h, self.screen_grows);
         let mut core = format!("\"screen\":{},\"cells\":[", screen_json(self.ov_w, self.ov_h));
         for (i, &h) in list.iter().enumerate() {
             if i > 0 {
@@ -415,7 +444,7 @@ impl Helper {
                 p.w = num(r, "w", 0) as i32;
                 p.h = num(r, "h", 0) as i32;
                 let c = &self.cells[h];
-                if c.popup || (c.style & WS_THICKFRAME) == 0 {
+                if c.popup || c.full_screen || (c.style & WS_THICKFRAME) == 0 {
                     answer(link, n, false, "this window cannot be resized");
                     return;
                 }
@@ -454,8 +483,9 @@ impl Helper {
                 // the host's size stands, not one owed from before the screen changed
                 c.away_w = 0;
                 c.away_h = 0;
-                // Its cell is placed anew at once, not after the wait a user's drag gets.
+                c.loc_dirty = true;
                 c.move_at = now + 1;
+                self.kick();
             }
             _ => {}
         }
@@ -517,6 +547,13 @@ impl Helper {
                         {
                             done = true;
                             ok = true;
+                        }
+                        if (done || now >= p.deadline)
+                            && let Some(c) = self.cells.get_mut(h)
+                        {
+                            c.loc_dirty = true;
+                            c.move_at = now + 1;
+                            self.kick();
                         }
                         failure = "the window did not take the size";
                     }
