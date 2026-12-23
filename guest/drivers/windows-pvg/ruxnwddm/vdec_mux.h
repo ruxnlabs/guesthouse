@@ -64,7 +64,7 @@ static int video_close(struct video_mux *m, uint32_t host)
 	struct vdec_msg_hdr q = { .magic = VDEC_MAGIC, .cmd = VDEC_CMD_CLOSE, .session_id = host }, r;
 
 	return m->transfer(m->io, 1, &q, sizeof(q)) && video_read(m, &r) &&
-	       r.session_id == host && !r.payload_len && (r.cmd == VDEC_RSP_DONE || r.cmd == VDEC_RSP_ERR);
+	       r.session_id == host && !r.payload_len && r.cmd == VDEC_RSP_DONE;
 }
 
 static enum video_result video_drop(struct video_mux *m, struct video_session *s)
@@ -230,6 +230,8 @@ static enum video_result video_decode(struct video_mux *m, struct video_session 
 		if (!video_read(m, &r) || r.session_id != s->host) return VIDEO_LOST;
 	}
 	if (r.payload_len || (r.cmd != VDEC_RSP_DONE && r.cmd != VDEC_RSP_ERR)) return VIDEO_LOST;
+	// Unknown session after a helper restart. All host ids can be reused.
+	if (r.cmd == VDEC_RSP_ERR && r.extra == 2) return VIDEO_LOST;
 	if (r.cmd == VDEC_RSP_ERR || !s->ready)
 		return video_drop(m, s) == VIDEO_OK ? VIDEO_REJECTED : VIDEO_LOST;
 	s->used = s->total = 0;

@@ -17,8 +17,9 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 	struct vdec_msg_hdr *r = &h->reply;
 	if (write && r->cmd == VDEC_CMD_DECODE) {
 		assert(n == r->payload_len);
-		if (h->reject) {
+		if (!h->count || h->reject) {
 			r->cmd = VDEC_RSP_ERR;
+			r->extra = h->count ? 3 : 2;
 			r->payload_len = 0;
 		} else {
 			r->cmd = VDEC_RSP_FRAME;
@@ -43,7 +44,11 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 			h->count++;
 			r->cmd = VDEC_RSP_OK;
 		} else if (r->cmd == VDEC_CMD_CLOSE) {
-			assert(h->count);
+			if (!h->count) {
+				r->cmd = VDEC_RSP_ERR;
+				r->extra = 2;
+				return 1;
+			}
 			h->count--;
 			r->cmd = VDEC_RSP_DONE;
 		} else assert(r->cmd == VDEC_CMD_DECODE);
@@ -143,6 +148,27 @@ int main(void)
 	assert(video_call(&m, devices, procs, &q, bytes, 1) == VIDEO_INVALID);
 	for (int i = 4; i < 16; ++i) assert(video_exit(&m, devices+i) == VIDEO_OK);
 	assert(!h.count && !video_active(&m));
+	for (int closing = 0; closing < 2; closing++) {
+		h.serial = 0;
+		for (int i = 0; i < 2; i++) {
+			assert(video_call(&m, devices + i, procs, &open, NULL, 0) == VIDEO_OK);
+			tokens[i] = open.token;
+		}
+		// One partial unit is still charged to the other session.
+		q = (struct video_request){ .op = VIDEO_PUT, .total = 2, .token = tokens[1] };
+		assert(video_call(&m, devices + 1, procs, &q, bytes, 1) == VIDEO_OK);
+		h.count = h.serial = 0;
+		q = (struct video_request){ .op = closing ? VIDEO_CLOSE : VIDEO_PUT, .total = 1, .token = tokens[0] };
+		assert(video_call(&m, devices, procs, &q, bytes, !closing) == VIDEO_LOST);
+		video_reset(&m); // disconnect on VIDEO_LOST
+		assert(!video_active(&m) && video_probe(&m) == VIDEO_OK);
+		h.serial = 0;
+		assert(video_call(&m, devices, procs, &open, NULL, 0) == VIDEO_OK);
+		assert(open.token != tokens[0] && open.token != tokens[1]);
+		q = (struct video_request){ .op = VIDEO_GET, .token = tokens[1] };
+		assert(video_call(&m, devices + 1, procs, &q, bytes, 1) == VIDEO_INVALID);
+		assert(video_exit(&m, devices) == VIDEO_OK && !h.count);
+	}
 	video_reset(&m);
 	puts("Video sessions, ownership, limits, short transfers and cleanup passed");
 }
