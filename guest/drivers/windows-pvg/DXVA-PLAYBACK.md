@@ -84,12 +84,16 @@ $page = ([uri](Resolve-Path .\dxva-playback.html).Path).AbsoluteUri + '#vp720'
 $opts = @("--user-data-dir=$profile", '--no-first-run', '--no-default-browser-check',
           '--disable-sync', '--disable-background-networking', '--disable-component-update',
           '--window-size=1200,820', '--window-position=20,20', '--new-window')
+# For packed NV12 only, uncomment the following line in a fresh shell.
+# $env:RUXNUMD_DXVA_BYTES = "1"
 # For software decode only, uncomment the following line.
 # $opts += '--disable-accelerated-video-decode'
 & $edge @opts $page
 ```
 
 The measured runs used loopback DevTools to start playback after launching Edge and to collect page counters and Media events. They used the same sampling scheme as this page, with the controls and printed report added afterwards. The video occupied 960 × 540 CSS pixels. Windows selected 150% scaling at 1080p and 450% at 5K, so the two desktops also differ in composition work. The animation uses the same area. `requestAnimationFrame` describes the browser's opportunity to draw. It cannot verify the pixels that reached the physical Mac display. The drop counter comes from `getVideoPlaybackQuality()`. A player with an empty buffer can stop advancing without adding any drops.
+
+Each row of the playback page's CSV includes the sum of per-frame processing times for that second, rounded to milliseconds. Divide the sum of this column by the number of video callbacks for the mean. It also reports how many callbacks exceeded 16.67 ms of processing, the count of animation gaps over 25 ms and the longest gap. Media time and the list of waiting and playing events help distinguish a stalled player from a smooth one.
 
 ## Windows IOSurface import design
 

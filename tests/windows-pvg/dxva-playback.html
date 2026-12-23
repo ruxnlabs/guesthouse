@@ -57,10 +57,11 @@ function sample() {
         const next = start + (stats.second.length + 1) * 1000;
         setTimeout(sample, Math.max(1, next - performance.now()));
     } else {
-        const lines = ["second,elapsed_ms,media_ms,frames,dropped,raf,video_callbacks"];
+        const lines = ["second,elapsed_ms,media_ms,frames,dropped,raf,video_callbacks,processing_ms,over_16_67ms,raf_gaps,max_gap_ms"];
         let last = [0, 0, 0, 0, 0, 0];
         stats.second.forEach((s, i) => {
-            lines.push([i + 1, s[0], s[1], ...s.slice(2, 6).map((v, j) => v - last[j + 2])].join(","));
+            const delta = s.slice(2, 6).map((v, j) => v - last[j + 2]);
+            lines.push([i + 1, s[0], s[1], ...delta, ...s.slice(6)].join(","));
             last = s;
         });
         report.textContent = lines.join("\n") + "\n" + JSON.stringify(stats.dates);
