@@ -120,6 +120,8 @@ verifier /query
 
 Run `verifier /reset`, reboot and check `verifier /query` again. On the 0.4.5.7 test package the regression matched all 2,360 displayed pictures. In both interruption tests the two affected programs exited after a failed submit and each new process matched 20 pictures. The miniport's tracked pool usage after recovery matched its starting values in that run. No verifier stop, bugcheck, display reset or unexpected shutdown was observed. This did not test a hot unload or system sleep.
 
+The same one-boot check with 0.4.5.12 and IOSurface import matched all 2,360 pictures. Two AV1 clients were decoding when the helper exited. Two more were decoding when it was stopped for seven seconds. All four failed the pending submission with E_FAIL. After each interruption, both fresh clients matched their first 20 pictures. The miniport's tracked allocations went from 211 paged and one nonpaged to 194 and one, respectively. After shutdown the next boot reported no driver under verification and no bugcheck or unexpected shutdown event for the test interval.
+
 ## Identify the decoder in Windows
 
 With the Graphics Tools feature installed, `d3d11vdec.exe --debug` enables the D3D11 debug layer and includes its last messages on a failed HRESULT. For a trace without that feature set `RUXNUMD_LOG` to a fresh writable file before starting the process. Leave it unset for timing runs. The log shows `DXVA negotiated IOSurface` on open and `DXVA GPU copy` for each mapped picture (1 for success). A staging refusal reads back that same picture through the decoder port. To force the packed path for a comparison, set `$env:RUXNUMD_DXVA_BYTES = "1"` before launching a fresh process and use `Remove-Item Env:RUXNUMD_DXVA_BYTES` afterwards.
