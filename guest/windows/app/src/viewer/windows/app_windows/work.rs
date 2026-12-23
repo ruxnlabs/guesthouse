@@ -173,17 +173,16 @@ impl Helper {
         next
     }
 
+    pub fn owners(&self, c: &Cell) -> impl Iterator<Item = Hwnd> + '_ {
+        std::iter::successors((c.owner != 0).then_some(c.owner), |&h| {
+            let owner = self.cells.get(h).map_or_else(|| get_window(h, GW_OWNER), |o| o.owner);
+            (owner != 0).then_some(owner)
+        })
+        .take(8)
+    }
+
     // The nearest owner of a window that is an app window here: the host keeps a dialog over its program's window.
     pub fn owner_cell_of(&self, c: &Cell) -> Hwnd {
-        let mut o = c.owner;
-        let mut depth = 0;
-        while o != 0 && depth < 8 {
-            if self.cells.get(o).is_some_and(|oc| oc.active && !oc.popup) {
-                return o;
-            }
-            o = get_window(o, GW_OWNER);
-            depth += 1;
-        }
-        0
+        self.owners(c).find(|&h| self.cells.get(h).is_some_and(|o| o.active && !o.popup)).unwrap_or(0)
     }
 }

@@ -32,12 +32,9 @@ fn above(a: &Cell, b: &Cell) -> bool {
 pub fn site_window(c: &Cell, b: &Cell) -> bool {
     b.src != c.src
         && (b.pid == c.pid || b.app_pid == c.pid)
-        && b.active
         && !b.popup
-        && b.placed
-        && !b.hidden
-        && !b.iconic
-        && !b.on_site
+        && b.shown()
+        && (c.popup || !b.on_site)
 }
 
 pub fn in_move_size(h: Hwnd) -> bool {
@@ -300,14 +297,14 @@ impl Helper {
     // The window of its own program a popup belongs to: the one its owners lead to, else the one it lies over the most.
     pub fn site_cell(&self, h: Hwnd) -> Option<Hwnd> {
         let c = &self.cells[h];
-        let mut o = c.owner;
-        while o != 0 {
-            if let Some(oc) = self.cells.get(o)
-                && site_window(c, oc)
-            {
+        for o in self.owners(c) {
+            let Some(oc) = self.cells.get(o) else { continue };
+            if site_window(c, oc) {
                 return Some(o);
             }
-            o = get_window(o, GW_OWNER);
+            if c.popup && oc.active && !oc.popup && !oc.shown() {
+                return None;
+            }
         }
         let mut under = None;
         let mut best = 0i64;
@@ -518,6 +515,9 @@ impl Helper {
     pub fn update_hidden(&mut self) {
         for h in self.cells.keys() {
             let a = &self.cells[h];
+            if a.popup && a.on_site {
+                continue;
+            }
             let mut hid = false;
             // one on site lies over its own window by design
             if a.active && a.placed && !a.iconic && !a.on_site {
@@ -539,6 +539,16 @@ impl Helper {
                 a.thumb_dirty = true;
             }
         }
+        // A menu already on site must not paint over a newly raised window.
+        for h in self.cells.keys() {
+            let c = &self.cells[h];
+            if c.popup && c.on_site {
+                let hide = !self.cells.get(c.site_under).is_some_and(Cell::shown);
+                let c = &mut self.cells[h];
+                c.thumb_dirty |= c.hidden != hide;
+                c.hidden = hide;
+            }
+        }
     }
 
     // Writes the thumbnail properties of cells that changed. Destination = source size = cell size, so nothing is scaled.
@@ -548,8 +558,7 @@ impl Helper {
             if !c.active || c.thumb == 0 || !c.thumb_dirty {
                 continue;
             }
-            let w = c.cell_w.min(c.src_w - c.in_l - c.in_r);
-            let height = c.cell_h.min(c.src_h - c.in_t - c.in_b);
+            let (w, height) = c.picture_size();
             // The source rectangle is measured from the window rectangle's corner, which on Windows 10 and 11 lies in the
             // invisible resize border, about 7 px left of what DWM calls the frame. Start at the frame, or the picture
             // sits that much to the right with the border's emptiness on its left (seen on a GPU guest).
@@ -568,7 +577,7 @@ impl Helper {
             }
             let dest = Rect { l: c.x - ml, t: c.y - mt, r: c.x + w + mr, b: c.y + height + mb };
             let source = Rect { l: ox - ml, t: oy - mt, r: ox + w + mr, b: oy + height + mb };
-            let properties = thumbnail_properties(dest, source, c.placed && !c.hidden && !c.iconic);
+            let properties = thumbnail_properties(dest, source, c.shown());
             if update_thumbnail(c.thumb, &properties) {
                 self.cells[h].thumb_dirty = false;
             }

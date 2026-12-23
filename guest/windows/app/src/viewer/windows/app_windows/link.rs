@@ -53,7 +53,7 @@ fn b(value: bool) -> &'static str {
 pub fn state_of(c: &Cell) -> &'static str {
     if c.iconic {
         "minimized"
-    } else if c.hidden || (!c.popup && !c.placed) {
+    } else if !c.shown() {
         "covered"
     } else {
         "shown"
@@ -75,8 +75,7 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     out.push_str(",\"title\":");
     js(out, &c.title);
     // cell: screen coordinates of the picture's top-left; w,h = size shown, 0 when not placed
-    let w = if c.placed { c.cell_w.min(c.src_w - c.in_l - c.in_r) } else { 0 };
-    let h = if c.placed { c.cell_h.min(c.src_h - c.in_t - c.in_b) } else { 0 };
+    let (w, h) = if c.placed { c.picture_size() } else { (0, 0) };
     rc(out, "cell", if c.placed { vx + c.x } else { 0 }, if c.placed { vy + c.y } else { 0 }, w, h);
     // where the window really is: where input goes
     rc(
@@ -184,19 +183,26 @@ pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32, screen_gr
             list.push((c.order, c.src));
         }
     }
-    // A popup goes only with the window it belongs to, directly or through other popups: one of a program with no
-    // app window here (the shell's own tips and menus) would be a host popup with no window to hang on.
-    loop {
-        let ids: std::collections::HashSet<Hwnd> = list.iter().map(|&(_, h)| h).collect();
-        let before = list.len();
-        list.retain(|&(_, h)| {
-            let c = &cells[h];
-            !(c.popup && (c.parent == 0 || !ids.contains(&c.parent)))
-        });
-        if list.len() == before {
-            break;
+    // A menu can lose its spot after its margins were measured. Its children
+    // must wait too, even when they come before it in this snapshot.
+    let ids: std::collections::HashSet<Hwnd> = list.iter().map(|&(_, h)| h).collect();
+    list.retain(|&(_, h)| {
+        let mut c = &cells[h];
+        if !c.popup {
+            return true;
         }
-    }
+        for _ in 0..8 {
+            let (w, height) = c.picture_size();
+            if !c.shown() || w <= 0 || height <= 0 || !ids.contains(&c.parent) {
+                return false;
+            }
+            c = &cells[c.parent];
+            if !c.popup {
+                return c.shown();
+            }
+        }
+        false
+    });
     list.sort_by_key(|&(order, _)| order);
     list.into_iter().map(|(_, h)| h).collect()
 }

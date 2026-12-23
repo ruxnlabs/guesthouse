@@ -139,7 +139,7 @@ pub struct Cell {
     pub popup: bool,
     // an unowned tool window taken as a popup: only a window of its own program takes it
     pub stray: bool,
-    // for popups: owner root, else window it sits over (0 = none)
+    // for popups: nearest owner, else the window it sits over (0 = none)
     pub parent: Hwnd,
     // for windows: the nearest owner that is an app window here (a dialog's program window)
     pub owner_cell: Hwnd,
@@ -245,6 +245,19 @@ pub struct Cell {
     pub backed: Rect,
     // its corners were asked to be square (Square)
     pub squared: bool,
+}
+
+impl Cell {
+    pub fn shown(&self) -> bool {
+        self.active && self.placed && !self.iconic && !self.hidden
+    }
+
+    pub fn picture_size(&self) -> (i32, i32) {
+        (
+            self.cell_w.min(self.src_w - self.in_l - self.in_r),
+            self.cell_h.min(self.src_h - self.in_t - self.in_b),
+        )
+    }
 }
 
 pub struct Probe {

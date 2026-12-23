@@ -163,7 +163,7 @@ fn the_state_of_a_cell() {
     assert_eq!(state_of(&c), "minimized");
     let mut popup = cell(2, 10, 10);
     popup.popup = true;
-    assert_eq!(state_of(&popup), "shown");
+    assert_eq!(state_of(&popup), "covered");
 }
 
 // ================================================================ What the layout tells
@@ -250,12 +250,14 @@ fn the_layout_takes_popups_only_with_their_windows() {
     window.in_done = true;
     window.id_settled = true;
     window.ever_placed = true;
+    window.placed = true;
     window.told = true;
     window.order = 2;
     let mut popup = cell(11, 50, 50);
     popup.popup = true;
     popup.in_done = true;
     popup.id_settled = true;
+    popup.placed = true;
     popup.parent = 10;
     popup.order = 3;
     let mut popup_of_popup = popup.clone();
@@ -272,9 +274,69 @@ fn the_layout_takes_popups_only_with_their_windows() {
         cells.insert(c);
     }
     assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), vec![12, 10, 11]);
+    cells[10].hidden = true;
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [10]);
+    cells[10].hidden = false;
+    cells[11].placed = false;
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [10]);
+    cells[11].placed = true;
+    cells[11].parent = 12;
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [10]);
+    cells[11].parent = 10;
     // the window goes, and its popups with it
     cells[10].active = false;
     assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), Vec::<Hwnd>::new());
+}
+
+#[test]
+fn a_measured_menu_that_loses_its_spot_can_come_back() {
+    let mut helper = helper();
+    helper.ov_w = 1100;
+    helper.pack_r = 1100;
+    let mut parent = cell(1, 800, 760);
+    parent.frame = Rect { l: 0, t: 0, r: 800, b: 760 };
+    parent.in_done = true;
+    parent.id_settled = true;
+    parent.told = true;
+    helper.cells.insert(parent);
+    let mut menu = cell(2, 200, 200);
+    menu.frame = Rect { l: 800, t: 0, r: 1000, b: 200 };
+    menu.popup = true;
+    menu.owner = 1;
+    menu.in_done = true;
+    menu.id_settled = true;
+    helper.cells.insert(menu);
+    for (width, ids) in [(1100, vec![1, 2]), (1000, vec![1]), (1100, vec![1, 2])] {
+        helper.pack_r = width;
+        helper.cells[2].placed = false;
+        helper.place_all(100);
+        helper.compute_parents();
+        assert_eq!(layout_cells(&mut helper.cells, 100, 1100, 800, false), ids);
+    }
+}
+
+#[test]
+fn the_menu_and_its_picture_follow_the_dialog_and_subtract_both_margins() {
+    let mut helper = helper();
+    for (h, x, width) in [(1, 0, 450), (2, 452, 450), (3, 472, 120), (4, 500, 60)] {
+        let mut c = cell(h, width, if h < 3 { 400 } else { 100 });
+        c.frame = Rect { l: x, t: 0, r: x + width, b: c.cell_h };
+        c.owner = h - 1;
+        c.popup = h >= 3;
+        c.in_done = true;
+        c.order = h as i32;
+        helper.cells.insert(c);
+    }
+    helper.cells[3].in_l = 5;
+    helper.cells[3].in_t = 3;
+    helper.cells[4].in_l = 2;
+    helper.place_all(100);
+    helper.compute_parents();
+    let menu = &helper.cells[3];
+    assert!(menu.on_site);
+    assert_eq!((menu.site_under, menu.parent, menu.rel_x), (2, 2, 25));
+    let sub = &helper.cells[4];
+    assert_eq!((sub.parent, sub.rel_x, sub.rel_y), (3, 25, -3));
 }
 
 // ================================================================ The cells' order
