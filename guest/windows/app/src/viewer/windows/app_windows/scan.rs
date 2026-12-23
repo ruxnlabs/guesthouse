@@ -86,6 +86,7 @@ impl Cell {
             id_tries: old.id_tries,
             id_settled: old.id_settled,
             id_state: old.id_state,
+            dormant_at: old.dormant_at,
             src_w: old.src_w,
             src_h: old.src_h,
             cell_w: old.src_w.min(ov_w),

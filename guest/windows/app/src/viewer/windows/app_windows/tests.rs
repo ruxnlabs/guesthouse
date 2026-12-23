@@ -345,6 +345,20 @@ fn a_window_that_was_a_popup_does_not_wait_for_menu_margins() {
 }
 
 #[test]
+fn a_frame_host_that_changes_role_on_wake_is_identified_once() {
+    let mut c = cell(7, 400, 300);
+    c.popup = true;
+    c.id_settled = true;
+    c.id_state.settled = true;
+    c.dormant_at = 100;
+    c.start_role(false, 130, 1000, 800);
+    assert!(c.id_state.should_identify(true, c.dormant_at, 130));
+    assert!(!c.id_state.should_identify(true, c.dormant_at, 150));
+    c.start_role(true, 180, 1000, 800);
+    assert!(!c.id_state.should_identify(true, c.dormant_at, 180));
+}
+
+#[test]
 fn a_measured_menu_that_loses_its_spot_can_come_back() {
     let mut helper = helper();
     helper.ov_w = 1100;
