@@ -149,6 +149,9 @@ pub struct Transfer {
     policy: Policy,
     automatic: Option<Announcement>,
     cancelled: Arc<AtomicBool>,
+    /// The guest is about to have all of it, so it can no longer be taken back. Set and read against
+    /// `cancel` under the session's lock.
+    committed: AtomicBool,
     sent: AtomicU64,
     total: AtomicU64,
 }
@@ -174,17 +177,32 @@ impl Transfer {
         Some(kind)
     }
 
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+    /// Stops it, unless the guest may have all of it already: then `wait` still says what became of it.
+    /// Whether it was stopped.
+    pub fn cancel(&self) -> bool {
         let mut session = locked(&self.shared);
+        self.cancelled.store(true, Ordering::Release);
         if let Some(a) = &self.automatic {
             session.withdraw(a.id);
         }
         self.shared.changed.notify_all();
+        self.cancelled()
     }
 
     pub fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire) && !self.committed.load(Ordering::Acquire)
+    }
+
+    /// Before the last bytes of a file or drop: from here on it counts as handed over. Whether it may go.
+    fn commit(&self) -> bool {
+        let _session = locked(&self.shared);
+        if self.cancelled() {
+            return false;
+        }
+        if self.automatic.is_none() {
+            self.committed.store(true, Ordering::Release);
+        }
+        true
     }
 
     pub fn progress(&self) -> (u64, u64) {
@@ -194,6 +212,10 @@ impl Transfer {
     /// Text has no receipt in v1 or v2. For text only, wait for the local write.
     pub fn wait(&self, id: u64, text: bool, wait: Duration) -> Result<(), String> {
         let result = |session: &Session| {
+            // What the guest said counts, also when the connection ended after it.
+            if !text && let Some(said) = session.delivery(id) {
+                return Some(said);
+            }
             if self.epoch != session.epoch() || self.cancelled() {
                 return Some(Err("Clipboard transfer interrupted".into()));
             }
@@ -201,7 +223,7 @@ impl Transfer {
                 let (sent, total) = self.progress();
                 (total != 0 && sent == total).then_some(Ok(()))
             } else {
-                session.delivery(id)
+                None
             }
         };
         let (session, _) = self
@@ -346,6 +368,7 @@ impl Clipboard {
             policy: policy(&self.settings),
             automatic,
             cancelled,
+            committed: AtomicBool::default(),
             sent: AtomicU64::default(),
             total: AtomicU64::default(),
         }))
@@ -735,8 +758,9 @@ fn write_out(
             stream.write_all(header.as_bytes())?;
             // Never append another header to a cancelled frame. The receiver
             // publishes only after reading and verifying the entire body.
-            for chunk in body.chunks(256 * 1024) {
-                if stopped() {
+            let mut chunks = body.chunks(256 * 1024).peekable();
+            while let Some(chunk) = chunks.next() {
+                if stopped() || (chunks.peek().is_none() && transfer.is_some_and(|t| !t.commit())) {
                     return Err(std::io::Error::other("Transfer cancelled"));
                 }
                 stream.write_all(chunk)?;

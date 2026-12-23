@@ -597,6 +597,39 @@ fn cancelled_drop_cannot_complete_or_replay_and_new_drop_is_acked() {
 }
 
 #[test]
+fn a_drop_the_guest_has_whole_is_no_longer_cancelled_and_its_receipt_counts() {
+    let (root, listener, settings) = a_port(true);
+    let clipboard = Clipboard::open(root.join("clip.sock"), settings);
+    let hello = wire::extended_hello();
+    let mut guest = Guest::accept(&listener, hello.as_bytes());
+    assert_eq!(guest.line(), hello);
+    let drop_it = |guest: &mut Guest| {
+        let transfer = clipboard.begin_transfer(Arc::default()).unwrap();
+        let id = clipboard.send_transfer(DROP, vec![1; 300_000], transfer.clone()).unwrap();
+        assert_eq!(guest.data(), (id, vec![1; 300_000]));
+        (transfer, id)
+    };
+    let (transfer, id) = drop_it(&mut guest);
+    assert!(!transfer.cancel(), "too late");
+    assert!(!transfer.cancelled());
+    guest.send(format!("{{\"took\":{id}}}\n").as_bytes());
+    assert_eq!(transfer.wait(id, false, Duration::from_secs(2)), Ok(()));
+    // The connection ends right after the receipt.
+    let (transfer, id) = drop_it(&mut guest);
+    guest.send(format!("{{\"took\":{id}}}\n").as_bytes());
+    assert_eq!(clipboard.wait_delivery(id, Duration::from_secs(2)), Ok(()));
+    drop(guest);
+    let mut guest = Guest::accept(&listener, hello.as_bytes());
+    assert_eq!(guest.line(), hello);
+    assert_eq!(transfer.wait(id, false, Duration::ZERO), Ok(()));
+    // Before anything went, it is.
+    let transfer = clipboard.begin_transfer(Arc::default()).unwrap();
+    assert!(transfer.cancel());
+    drop(clipboard);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn drop_reservation_waits_for_folder_refuses_timeout_and_cancels() {
     let (root, listener, settings) = a_port(true);
     let clipboard = Clipboard::open(root.join("clip.sock"), settings);

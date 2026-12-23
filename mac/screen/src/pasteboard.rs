@@ -214,8 +214,7 @@ impl Bridge {
         Ok(Job::new_with_watch(transfer, target_watch, move |transfer| {
             let mut reservation =
                 DropReservation { port: Arc::clone(&port), transfer: Arc::clone(&transfer), id: reserved_id };
-            let target_changed =
-                || !same_target() || watch_for_job.as_ref().is_some_and(|w| w.changed());
+            let target_changed = || !same_target() || watch_for_job.as_ref().is_some_and(|w| w.changed());
             let cancelled =
                 || transfer.cancelled() || !port.enabled() || copy.is_some_and(|count| change() != count);
             if target_changed() {
@@ -264,13 +263,9 @@ impl Bridge {
             }
             match delivered {
                 Ok(()) => Ok(done.into()),
-                Err(e) => {
-                    if target_changed() {
-                        Err("The drop target changed".into())
-                    } else {
-                        Err(e)
-                    }
-                }
+                // Only a drop that was stopped in time did not arrive.
+                Err(_) if transfer.cancelled() && target_changed() => Err("The drop target changed".into()),
+                Err(e) => Err(e),
             }
         }))
     }
@@ -707,13 +702,8 @@ fn only_the_focused_idle_viewer_accepts_a_send_command() {
     assert!(!status.can_start(false));
     assert!(status.can_start(true));
     let (send, result) = mpsc::channel();
-    status.running = Some(Running {
-        desktop_stop: None,
-        transfer: None,
-        target_watch: None,
-        result,
-        shown: None,
-    });
+    status.running =
+        Some(Running { desktop_stop: None, transfer: None, target_watch: None, result, shown: None });
     assert!(!status.can_start(true));
     assert!(!status.can_start(false));
     send.send(Ok("Done".into())).unwrap();
@@ -915,6 +905,30 @@ fn a_helper_that_settles_no_folder_gets_the_files_as_before() {
     assert_eq!(err, "The drop target changed");
     let _ = tx.send(Err(err));
     status.tick(std::ptr::null_mut());
+    // Once Windows has every byte it takes the files, whatever is clicked then. What it says counts:
+    // that it took them, or why it did not.
+    for (said, shown) in [
+        ("{\"took\":ID}\n", Ok("Copied to Windows".to_owned())),
+        ("{\"refuse\":{\"id\":ID,\"why\":\"No room\"}}\n", Err("No room".to_owned())),
+    ] {
+        let job = bridge.prepare(vec![tmp.path().join("hello.txt")], None, false, || true).unwrap();
+        status.running = Some(Running {
+            desktop_stop: None,
+            transfer: job.transfer.clone(),
+            target_watch: job.target_watch.clone(),
+            result: mpsc::channel().1,
+            shown: None,
+        });
+        let worker = thread::spawn(move || (job.run)());
+        let line = read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+        let header: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let mut body = vec![0u8; header["data"]["bytes"].as_u64().unwrap() as usize];
+        reader.read_exact(&mut body).unwrap();
+        status.input_may_change_target();
+        status.cancel();
+        peer.write_all(said.replace("ID", &header["data"]["id"].to_string()).as_bytes()).unwrap();
+        assert_eq!(worker.join().unwrap(), shown);
+    }
     // With a settling helper, user input before the helper confirms the drop folder cancels
     // immediately with "The drop target changed" and frees the reservation.
     peer.write_all(
