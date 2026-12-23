@@ -50,8 +50,18 @@
     CGSize h_draw = viewOf(windows[@"14"]).picture.drawableSize;
     printf("largest window %.0fx%.0f points, drawable %.0fx%.0f\n", windows[@"14"].contentView.bounds.size.width,
         windows[@"14"].contentView.bounds.size.height, h_draw.width, h_draw.height);
-    H_CHECK(h_draw.width <= 4096 && h_draw.height <= 4096 && h_draw.width * h_draw.height <= 4096.0 * 2160,
-        "largest window keeps one 4K drawable");
+    GHCellView *large = viewOf(windows[@"14"]);
+    CGFloat backing = large.window.backingScaleFactor ?: 1;
+    [large setBoundsSize:NSMakeSize(8192 / backing, 8192 / backing)];
+    [large layout];
+    h_draw = large.picture.drawableSize;
+    H_CHECK(h_draw.width <= 8192 && h_draw.height <= 8192 && h_draw.width * h_draw.height <= 5120.0 * 2880,
+        "an oversized crop gets at most one desktop of drawable pixels");
+    large.cell = h_cell(14, 1, @{@"cell":@{@"x":@0,@"y":@0,@"w":@5120,@"h":@2880}});
+    [large setBoundsSize:NSMakeSize(5120 / backing, 2880 / backing)];
+    [large layout];
+    H_CHECK(CGSizeEqualToSize(large.picture.drawableSize, CGSizeMake(5120, 2880)) &&
+        large.picture.contentsScale == backing, "one Mac pixel for each pixel of a 5K guest desktop");
 
     // A window widened during a live resize, before Windows supplies more
     // pixels. On a 1x display double the bounds to request the same number
@@ -60,6 +70,10 @@
         h_cell(15, 1, @{@"cell":@{@"x":@0,@"y":@0,@"w":@800,@"h":@450}})]});
     GHCellView *h_probe = viewOf(windows[@"15"]);
     CGFloat h_scale = h_probe.window.backingScaleFactor ?: 1;
+    [h_probe setBoundsSize:NSMakeSize(400 / h_scale, 700 / h_scale)];
+    [h_probe layout];
+    H_CHECK(CGSizeEqualToSize(h_probe.picture.drawableSize, CGSizeMake(400, 225)) &&
+        [h_probe.picture.contentsGravity isEqual:kCAGravityResizeAspect], "a narrow resize keeps the crop's proportions");
     [h_probe setBoundsSize:NSMakeSize(1600 / h_scale, 900 / h_scale)];
     [h_probe layout];
     [CATransaction flush];

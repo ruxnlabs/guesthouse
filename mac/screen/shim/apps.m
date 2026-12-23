@@ -14,6 +14,7 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic,strong) GHAppTarget *target;
 @property(nonatomic,strong) NSImage *icon;
 @property(nonatomic) double ratio;
+@property(nonatomic,strong) NSTimer *resizeTimer;
 @property(nonatomic) BOOL syncing;
 @property(nonatomic,strong) NSEvent *captionDown;
 @property(nonatomic) BOOL draggingCaption;
@@ -111,18 +112,22 @@ static void watchVisibility(void) {
     [self sizePicture];
 }
 
-// The layer fills the view, including during live resize. Metal never has
-// to draw a larger picture than the crop Windows supplied for this view.
+// Keep the crop's proportions until Windows sends a picture of the new size.
 - (void)sizePicture {
     NSDictionary *crop = _cell[@"cell"];
     CGSize size = self.bounds.size;
     CGFloat backing = self.window.backingScaleFactor ?: 1;
-    CGFloat w = MAX(1, MIN([crop[@"w"] doubleValue], round(size.width * backing)));
-    CGFloat h = MAX(1, MIN([crop[@"h"] doubleValue], round(size.height * backing)));
-    CGFloat scale = MIN(1, MIN(4096 / w, 4096 / h));
-    scale = MIN(scale, sqrt((4096.0 * 2160) / (w * h)));
+    CGFloat w = MAX(1, [crop[@"w"] doubleValue]), h = MAX(1, [crop[@"h"] doubleValue]);
+    CGFloat scale = MIN(1, MIN(round(size.width * backing) / w, round(size.height * backing) / h));
+    scale = MIN(scale, MIN(8192 / w, 8192 / h));
+    scale = MIN(scale, sqrt((5120.0 * 2880) / (w * h)));
+    CGSize draw = CGSizeMake(MAX(1, floor(w * scale)), MAX(1, floor(h * scale)));
+    BOOL changed = !CGSizeEqualToSize(_picture.drawableSize, draw) || _picture.contentsScale != backing;
+    _picture.contentsScale = backing;
     _picture.frame = self.bounds;
-    _picture.drawableSize = CGSizeMake(MAX(1, floor(w * scale)), MAX(1, floor(h * scale)));
+    _picture.drawableSize = draw;
+    if (changed && !layingOut && _target && _cb.on_app_targets && [_presenter.appTargets containsObject:_target])
+        _cb.on_app_targets(_cb.ctx, true);
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -204,9 +209,33 @@ static void watchVisibility(void) {
     [super viewDidEndLiveResize];
     [self sendSize];
 }
+- (void)fitGuestSize {
+    if (self.inLiveResize || _ratio < 1 || !_cell || _resizeTimer.valid) return;
+    NSDictionary *crop = _cell[@"cell"];
+    NSSize size = NSMakeSize([crop[@"w"] doubleValue] / _ratio, [crop[@"h"] doubleValue] / _ratio);
+    if (size.width < 1 || size.height < 1 || size.width > 8192 || size.height > 8192) return;
+    if (fabs(size.width - self.bounds.size.width) < 1 && fabs(size.height - self.bounds.size.height) < 1) return;
+    NSWindow *win = self.window;
+    NSPoint top = NSMakePoint(NSMinX(win.frame), NSMaxY(win.frame));
+    BOOL syncing = _syncing;
+    _syncing = YES;
+    [win setContentSize:size];
+    [win setFrameTopLeftPoint:top];
+    [self sizePicture];
+    _syncing = syncing;
+}
 - (void)sendSize {
-    if (![_cell[@"resizable"] boolValue] || !_cell || _syncing) return;
+    if (_syncing || _ratio < 1 || ![_cell[@"resizable"] boolValue] || [_cell[@"popup"] boolValue]) return;
     CGSize size = self.bounds.size;
+    [_resizeTimer invalidate];
+    // The helper waits one second. Refusing the size need not produce another layout.
+    __weak GHCellView *view = self;
+    _resizeTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 repeats:NO block:^(NSTimer *timer) {
+        GHCellView *current = view;
+        if (current.resizeTimer != timer) return;
+        current.resizeTimer = nil;
+        [current fitGuestSize];
+    }];
     gh_apps_action("resize", [_cell[@"id"] UTF8String], round(size.width * _ratio), round(size.height * _ratio));
 }
 
@@ -441,7 +470,7 @@ static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
     view.wantsLayer = YES;
     view.picture = [CAMetalLayer layer];
     [GHMetalPresenter configureMetalLayer:view.picture device:ui->presenter.metalLayer.device format:GH_FMT_BGRA8];
-    view.picture.contentsGravity = kCAGravityResize;
+    view.picture.contentsGravity = kCAGravityResizeAspect;
     [view.layer addSublayer:view.picture];
     // A menu, tooltip or other borderless piece has no title bar to say where it is from.
     // The Mac draws this line over the guest's picture, so the guest cannot paint it away.
@@ -463,6 +492,7 @@ static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
 static void removeWindow(NSString *key) {
     NSWindow *win = windows[key];
     [viewOf(win) clearPendingKeys];
+    [viewOf(win).resizeTimer invalidate];
     viewOf(win).target = nil;
     viewOf(win).cell = nil;
     [win.parentWindow removeChildWindow:win];
@@ -530,14 +560,12 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
             if (!minimized && win.miniaturized) [win deminiaturize:nil];
         }
         if (hidden) [win orderOut:nil];
+        BOOL changed = view.ratio != ratio || ![old[@"cell"][@"w"] isEqual:r[@"w"]] ||
+            ![old[@"cell"][@"h"] isEqual:r[@"h"]];
+        if (hidden || minimized || changed) [view.resizeTimer invalidate];
         if (!hidden && !minimized) {
-            if (!view.inLiveResize && (view.ratio != ratio || ![old[@"cell"][@"w"] isEqual:r[@"w"]] ||
-                ![old[@"cell"][@"h"] isEqual:r[@"h"]])) {
-                NSPoint top = NSMakePoint(NSMinX(win.frame), NSMaxY(win.frame));
-                [win setContentSize:size];
-                [win setFrameTopLeftPoint:top];
-            }
             view.ratio = ratio;
+            [view fitGuestSize];
             if (!win.visible && !win.miniaturized) [win orderFront:nil];
             if (!popup && !win.miniaturized && ((fresh && !focus) || [cell[@"focus"] boolValue])) focus = key;
             if (!fresh && !win.miniaturized && [cell[@"maximized"] unsignedIntValue] > [old[@"maximized"] unsignedIntValue]) {
@@ -545,8 +573,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
                 [win performZoom:nil];
             }
             // The crop can shrink while AppKit keeps the same point size.
-            if (fresh || ![old[@"cell"][@"w"] isEqual:r[@"w"]] || ![old[@"cell"][@"h"] isEqual:r[@"h"]])
-                [view sizePicture];
+            if (changed) [view sizePicture];
             GHAppTarget *target = [[GHAppTarget alloc] init];
             target.layer = view.picture;
             target.screen = CGSizeMake([layout[@"screen"][@"w"] doubleValue], [layout[@"screen"][@"h"] doubleValue]);

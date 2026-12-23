@@ -128,3 +128,26 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"desktop":@YES});
     puts("A stale layout during minimize or restore leaves the Dock alone");
 }
+{
+    update(&ui, @{@"begin":@YES});
+    layout(@[editor]);
+    NSWindow *win = windows[@"2"];
+    GHCellView *view = viewOf(win);
+    NSSize original = view.bounds.size;
+    [win setContentSize:NSMakeSize(original.width + 80, original.height - 30)];
+    [view viewDidEndLiveResize];
+    assert(view.resizeTimer.valid);
+    layout(@[editor]);
+    assert(view.bounds.size.width > original.width);
+    int sent = resized;
+    [view.resizeTimer fire];
+    assert(NSEqualSizes(view.bounds.size, original) && resized == sent);
+    [win setContentSize:NSMakeSize(original.width + 60, original.height)];
+    [view viewDidEndLiveResize];
+    NSMutableDictionary *accepted = [editor mutableCopy];
+    accepted[@"cell"] = @{@"x":@0,@"y":@0,@"w":@600,@"h":@390};
+    layout(@[accepted]);
+    assert(!view.resizeTimer.valid && NSEqualSizes(view.bounds.size, NSMakeSize(400, 260)));
+    update(&ui, @{@"desktop":@YES});
+    puts("A refused size snaps back without a layout, a changed crop settles immediately");
+}
