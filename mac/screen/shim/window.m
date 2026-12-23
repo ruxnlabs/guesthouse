@@ -637,15 +637,22 @@ bool gh_screen_test_drag_boundary(void) {
     [self beginDraggingSessionWithItems:items event:event source:self];
 }
 
-- (NSArray<NSURL *> *)droppedURLs:(id<NSDraggingInfo>)sender {
-    NSInteger change = sender.draggingPasteboard.changeCount;
-    if (!GHShareableBoard(sender.draggingPasteboard)) return @[];
-    NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-    if (change != sender.draggingPasteboard.changeCount) return @[];
+NSArray<NSURL *> *GHDroppedFileURLsFromPasteboard(NSPasteboard *board) {
+    if (!board) return @[];
+    NSInteger change = board.changeCount;
+    if (!GHShareableBoard(board)) return @[];
+    NSArray *urls = [board readObjectsForClasses:@[[NSURL class]]
+                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (change != board.changeCount) return @[];
     NSMutableArray<NSURL *> *out = [[NSMutableArray alloc] init];
     for (NSURL *u in urls) if (u.isFileURL) [out addObject:u];
     return out;
 }
+
+NSArray<NSURL *> *GHDroppedFileURLs(id<NSDraggingInfo> sender) {
+    return GHDroppedFileURLsFromPasteboard(sender.draggingPasteboard);
+}
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
         !_cb.on_drop_files || ![sender.draggingPasteboard.types containsObject:NSPasteboardTypeFileURL])
@@ -653,7 +660,7 @@ bool gh_screen_test_drag_boundary(void) {
     return NSDragOperationCopy;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    NSArray<NSURL *> *urls = [self droppedURLs:sender];
+    NSArray<NSURL *> *urls = GHDroppedFileURLs(sender);
     if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
         !urls.count || !_cb.on_drop_files) return NO;
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];

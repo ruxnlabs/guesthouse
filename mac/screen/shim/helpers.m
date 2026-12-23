@@ -196,6 +196,7 @@ void gh_screen_ui_set_pointer_note(GHScreenUI *ui, const char *note_or_null) {
             v.notePill.hidden = YES;
         }
         [v refreshDirectDisplaySnapshot];
+        GHAppsSetNote(GHAppsActive() ? note : nil);
     });
 }
 

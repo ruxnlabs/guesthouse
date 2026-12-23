@@ -416,3 +416,84 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert([winMenu itemWithTag:201].hidden);
     puts("Osmose shortcuts (arrows, Backspace, Redo, kept Mac keys) and menu bar OK");
 }
+
+// Finder file drops on Osmose windows wait for Windows focus, respect pasteboard rules and show note pills.
+{
+    update(&ui, @{@"begin":@YES});
+    NSMutableDictionary *unfocusedWin = [explorer mutableCopy];
+    unfocusedWin[@"focus"] = @NO;
+    NSMutableDictionary *popupCell = [editor mutableCopy];
+    popupCell[@"id"] = @"12";
+    popupCell[@"popup"] = @YES;
+    popupCell[@"owner"] = @"1";
+    popupCell[@"focus"] = @NO;
+    layout(@[unfocusedWin, popupCell]);
+    GHCellView *v = viewOf(windows[@"1"]);
+    GHCellView *pv = viewOf(windows[@"12"]);
+    char *recordedDrop = NULL;
+    GHScreenCallbacks savedCb = v.cb;
+    GHScreenCallbacks dropCb = savedCb;
+    dropCb.ctx = &recordedDrop;
+    dropCb.on_drop_files = gh_screen_test_record_drop;
+    v.cb = dropCb;
+    assert([v.registeredDraggedTypes containsObject:NSPasteboardTypeFileURL]);
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    [board clearContents];
+    [board writeObjects:@[
+        [NSURL fileURLWithPath:@"/tmp/gh-osmose-drop-a.txt"],
+        [NSURL fileURLWithPath:@"/tmp/gh-osmose-drop-b.txt"],
+    ]];
+    // Normal Osmose cell accepts file URLs; popups, self-source, wrong mask and text-only boards do not.
+    assert([v canAcceptDropBoard:board source:nil mask:NSDragOperationCopy]);
+    assert(![v canAcceptDropBoard:board source:v mask:NSDragOperationCopy]);
+    assert(![v canAcceptDropBoard:board source:nil mask:NSDragOperationMove]);
+    assert(![pv canAcceptDropBoard:board source:nil mask:NSDragOperationCopy]);
+    NSPasteboard *textBoard = [NSPasteboard pasteboardWithUniqueName];
+    [textBoard clearContents];
+    [textBoard setString:@"plain" forType:NSPasteboardTypeString];
+    assert(![v canAcceptDropBoard:textBoard source:nil mask:NSDragOperationCopy]);
+    // Concealed pasteboards are rejected by GHShareableBoard.
+    NSPasteboard *secret = [NSPasteboard pasteboardWithUniqueName];
+    [secret clearContents];
+    NSPasteboardItem *secretItem = [NSPasteboardItem new];
+    [secretItem setString:[NSURL fileURLWithPath:@"/tmp/secret.txt"].absoluteString forType:NSPasteboardTypeFileURL];
+    [secretItem setData:[NSData data] forType:@"org.nspasteboard.ConcealedType"];
+    [secret writeObjects:@[secretItem]];
+    assert(![v dropFromBoard:secret source:nil mask:NSDragOperationCopy] && !v.pendingDrop);
+    // Drop on unfocused cell requests Windows focus and holds delivery until both host and guest focus confirm.
+    int focBefore = focused;
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy]);
+    assert(v.pendingDrop && [v.pendingDrop containsString:@"gh-osmose-drop-a.txt"]);
+    assert(focused == focBefore + 1 && recordedDrop == NULL);
+    assert(![v deliverPendingDropWhenReady:YES] && recordedDrop == NULL);
+    assert(v.pendingDrop != nil);
+    NSMutableDictionary *focusedWin = [unfocusedWin mutableCopy];
+    focusedWin[@"focus"] = @YES;
+    layout(@[focusedWin, popupCell]);
+    assert(![v deliverPendingDropWhenReady:NO] && recordedDrop == NULL);
+    assert(v.pendingDrop != nil);
+    assert([v deliverPendingDropWhenReady:YES]);
+    assert(v.pendingDrop == nil && recordedDrop != NULL);
+    assert(strstr(recordedDrop, "gh-osmose-drop-a.txt") && strstr(recordedDrop, "gh-osmose-drop-b.txt"));
+    free(recordedDrop);
+    recordedDrop = NULL;
+    // Osmose note pill displays progress/completion notices without capturing clicks, and clears cleanly.
+    GHAppsSetNote(@"Copied to Windows Desktop");
+    assert(v.notePill && !v.notePill.hidden && [v.noteLabel.stringValue isEqual:@"Copied to Windows Desktop"]);
+    assert([v.notePill hitTest:NSMakePoint(4, 4)] == nil);
+    GHAppsSetNote(nil);
+    assert(v.notePill.hidden && noteCell == nil);
+    // Covered/removed window clears any pending drop.
+    layout(@[unfocusedWin]);
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    NSMutableDictionary *cov = [unfocusedWin mutableCopy];
+    cov[@"state"] = @"covered";
+    layout(@[cov]);
+    assert(v.pendingDrop == nil && recordedDrop == NULL);
+    v.cb = savedCb;
+    [board releaseGlobally];
+    [textBoard releaseGlobally];
+    [secret releaseGlobally];
+    update(&ui, @{@"desktop":@YES});
+    puts("Osmose Finder file drops, Windows focus handoff and note pill OK");
+}

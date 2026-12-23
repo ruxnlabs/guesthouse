@@ -739,6 +739,20 @@ pub unsafe extern "C" fn cb_send_clipboard(ctx: *mut c_void) {
     }
 }
 
+pub(crate) fn osmose_drop_uses_desktop(
+    apps: bool,
+    copy: bool,
+    cells: &[guesthouse_window_cells_core::Cell],
+) -> bool {
+    if !apps || copy {
+        return false;
+    }
+    cells
+        .iter()
+        .find(|c| c.focus)
+        .is_some_and(|c| c.cls != "CabinetWClass" && c.cls != "ExploreWClass")
+}
+
 pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_char) {
     let Some(s) = (unsafe { input_session(ctx) }) else { return };
     if paths_json.is_null() {
@@ -755,6 +769,10 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
     let (paths, copy) = match selection {
         Selection::Drop(paths) => (paths, None),
         Selection::Copy { clipboard, change } => (clipboard, Some(change)),
+    };
+    let to_desktop = {
+        let model = s.cells.lock().unwrap();
+        osmose_drop_uses_desktop(s.apps.load(Ordering::Acquire), copy.is_some(), model.cells())
     };
     let mut input = s.input.lock().unwrap();
     if !input.transfers.can_start(input.key_window) {
@@ -776,7 +794,7 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
         Some(b) if windows && b.negotiating() => {
             Err("Clipboard is connecting. Drop the files again when ready.".into())
         }
-        Some(b) if copy.is_some() || b.supports_drop() => b.prepare(paths, copy),
+        Some(b) if copy.is_some() || b.supports_drop() => b.prepare(paths, copy, to_desktop),
         _ if copy.is_some() => Err("Clipboard sharing unavailable".into()),
         _ => {
             let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);
@@ -906,5 +924,50 @@ pub unsafe extern "C" fn cb_will_terminate(ctx: *mut c_void) {
     if let Some(s) = unsafe { weak_session(ctx) } {
         s.shutdown();
         unsafe { gh_screen_ui_destroy(s.ui) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::osmose_drop_uses_desktop;
+    use guesthouse_window_cells_core::{Caption, Cell, Point, Rect, State};
+
+    fn cell(cls: &str, focus: bool) -> Cell {
+        Cell {
+            id: "1".into(),
+            pid: 1,
+            exe: "app.exe".into(),
+            app: String::new(),
+            name: String::new(),
+            cls: cls.into(),
+            title: String::new(),
+            cell: Rect { x: 0, y: 0, w: 400, h: 300 },
+            frame: Rect { x: 0, y: 0, w: 400, h: 300 },
+            popup: false,
+            parent: String::new(),
+            owner: String::new(),
+            rel: Point { x: 0, y: 0 },
+            state: State::Shown,
+            overflow: false,
+            focus,
+            caption: Caption::default(),
+            resizable: true,
+            corner: 0,
+            maximized: 0,
+        }
+    }
+
+    #[test]
+    fn osmose_drop_targets_desktop_only_for_non_explorer_windows() {
+        let explorer = [cell("CabinetWClass", true)];
+        let legacy_explorer = [cell("ExploreWClass", true)];
+        let notepad = [cell("Notepad", true)];
+        let unfocused = [cell("Notepad", false)];
+        assert!(!osmose_drop_uses_desktop(false, false, &notepad));
+        assert!(!osmose_drop_uses_desktop(true, true, &notepad));
+        assert!(!osmose_drop_uses_desktop(true, false, &explorer));
+        assert!(!osmose_drop_uses_desktop(true, false, &legacy_explorer));
+        assert!(!osmose_drop_uses_desktop(true, false, &unfocused));
+        assert!(osmose_drop_uses_desktop(true, false, &notepad));
     }
 }

@@ -7,6 +7,12 @@
 extern void gh_apps_action(const char *, const char *, int32_t, int32_t);
 extern void gh_apps_point(void *, const char *, double, double, double, double);
 
+@interface GHNotePillView : NSView
+@end
+@implementation GHNotePillView
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
 @interface GHCellView : NSView <NSWindowDelegate, NSTextInputClient>
 @property(nonatomic) GHScreenCallbacks cb;
 @property(nonatomic,copy) NSDictionary *cell;
@@ -20,15 +26,25 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) BOOL textInserted;
 @property(nonatomic) BOOL altForwarded;
 @property(nonatomic,strong) NSTextField *markedPill;
+@property(nonatomic,strong) GHNotePillView *notePill;
+@property(nonatomic,strong) NSTextField *noteLabel;
+@property(nonatomic,copy) NSString *pendingDrop;
+@property(nonatomic) NSUInteger pendingDropGen;
 @property(nonatomic,strong) NSMutableArray<NSEvent *> *pendingKeys;
 @property(nonatomic) BOOL pendingKeysOverflow;
 @property(nonatomic) NSUInteger pendingKeysGen;
 - (void)clearPendingKeys;
+- (void)clearPendingDrop;
 - (void)clearHovered;
 - (void)discardMarked;
+- (void)setNote:(NSString *)note;
 - (void)requestFocus;
 - (void)activateForInput;
 - (void)acceptFocus;
+- (void)tryDeliverPendingDrop;
+- (BOOL)deliverPendingDropWhenReady:(BOOL)hostFocused;
+- (BOOL)canAcceptDropBoard:(NSPasteboard *)board source:(id)source mask:(NSDragOperation)mask;
+- (BOOL)dropFromBoard:(NSPasteboard *)board source:(id)source mask:(NSDragOperation)mask;
 - (void)sendMenuShortcut:(unichar)ch;
 @end
 
@@ -46,6 +62,7 @@ static NSWindow *waiting;
 static NSTextField *statusLabel;
 static __weak GHScreenView *cursorHost;
 static __weak GHCellView *hoveredCell;
+static __weak GHCellView *noteCell;
 static NSUInteger blurGen;
 
 void GHAppsSetCursorHost(GHScreenView *view) { cursorHost = view; }
@@ -98,6 +115,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
         for (NSWindow *win in windows.allValues) {
             GHCellView *v = viewOf(win);
             [v clearPendingKeys];
+            [v clearPendingDrop];
             [v discardMarked];
             v.altForwarded = NO;
         }
@@ -112,6 +130,8 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
         [NSApp.keyWindow makeFirstResponder:v];
         if (cb.on_capture_keyboard) cb.on_capture_keyboard(cb.ctx);
         if (![v.cell[@"focus"] boolValue]) [v requestFocus];
+        __weak GHCellView *weakV = v;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakV tryDeliverPendingDrop]; });
     }
 }
 
@@ -235,8 +255,45 @@ static BOOL isPrintableText(NSString *text) {
 @implementation GHCellView
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
-    if (self) [self updateTrackingAreas];
+    if (self) {
+        [self updateTrackingAreas];
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    }
     return self;
+}
+- (void)setNote:(NSString *)note {
+    if (!note.length) {
+        _notePill.hidden = YES;
+        if (noteCell == self) noteCell = nil;
+        return;
+    }
+    if (!_notePill) {
+        _notePill = [[GHNotePillView alloc] initWithFrame:NSZeroRect];
+        _notePill.translatesAutoresizingMaskIntoConstraints = NO;
+        _notePill.wantsLayer = YES;
+        _notePill.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.82].CGColor;
+        _notePill.layer.cornerRadius = 15;
+        _notePill.layer.zPosition = 2;
+        _noteLabel = [NSTextField labelWithString:@""];
+        _noteLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        _noteLabel.textColor = NSColor.whiteColor;
+        _noteLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        _noteLabel.maximumNumberOfLines = 0;
+        _noteLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [_notePill addSubview:_noteLabel];
+        [self addSubview:_notePill];
+        [NSLayoutConstraint activateConstraints:@[
+            [_noteLabel.topAnchor constraintEqualToAnchor:_notePill.topAnchor constant:6],
+            [_noteLabel.bottomAnchor constraintEqualToAnchor:_notePill.bottomAnchor constant:-6],
+            [_noteLabel.leadingAnchor constraintEqualToAnchor:_notePill.leadingAnchor constant:14],
+            [_noteLabel.trailingAnchor constraintEqualToAnchor:_notePill.trailingAnchor constant:-14],
+            [_notePill.topAnchor constraintEqualToAnchor:self.topAnchor constant:14],
+            [_notePill.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [_notePill.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-24],
+        ]];
+    }
+    _noteLabel.stringValue = note;
+    _notePill.hidden = NO;
 }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -284,11 +341,16 @@ static BOOL isPrintableText(NSString *text) {
 
 - (void)setCell:(NSDictionary *)cell {
     _cell = [cell copy];
+    if (!_cell || [_cell[@"popup"] boolValue] ||
+        [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) {
+        [self clearPendingDrop];
+    }
     if (!_cell) {
         _pinchRemainder = 0;
         _altForwarded = NO;
         [self discardMarked];
         [self clearHovered];
+        [self setNote:nil];
     }
 }
 
@@ -311,6 +373,7 @@ static BOOL isPrintableText(NSString *text) {
         _markedPill.wantsLayer = YES;
         _markedPill.layer.cornerRadius = 6;
         _markedPill.layer.masksToBounds = YES;
+        _markedPill.layer.zPosition = 2;
         [self addSubview:_markedPill];
     }
     _markedPill.stringValue = [NSString stringWithFormat:@" %@ ", _markedText];
@@ -382,6 +445,69 @@ static BOOL isPrintableText(NSString *text) {
     _pendingKeysOverflow = NO;
     _pendingKeysGen++;
 }
+- (void)clearPendingDrop {
+    _pendingDrop = nil;
+    _pendingDropGen++;
+}
+- (BOOL)canAcceptDropBoard:(NSPasteboard *)board source:(id)source mask:(NSDragOperation)mask {
+    if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] ||
+        [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"] ||
+        self.window.attachedSheet) return NO;
+    if (source == self || !(mask & NSDragOperationCopy) || !_cb.on_drop_files ||
+        ![board.types containsObject:NSPasteboardTypeFileURL]) return NO;
+    return YES;
+}
+- (BOOL)deliverPendingDropWhenReady:(BOOL)hostFocused {
+    if (!_pendingDrop) return NO;
+    if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] ||
+        [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"] ||
+        self.window.attachedSheet) {
+        [self clearPendingDrop];
+        return NO;
+    }
+    if (!hostFocused || ![_cell[@"focus"] boolValue]) return NO;
+    NSString *json = _pendingDrop;
+    [self clearPendingDrop];
+    if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, true);
+    noteCell = self;
+    if (_cb.on_drop_files) _cb.on_drop_files(_cb.ctx, json.UTF8String);
+    return YES;
+}
+- (void)tryDeliverPendingDrop {
+    [self deliverPendingDropWhenReady:(NSApp.active && self.window.keyWindow)];
+}
+- (BOOL)dropFromBoard:(NSPasteboard *)board source:(id)source mask:(NSDragOperation)mask {
+    if (![self canAcceptDropBoard:board source:source mask:mask]) return NO;
+    NSArray<NSURL *> *urls = GHDroppedFileURLsFromPasteboard(board);
+    if (!urls.count) return NO;
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL *u in urls) [paths addObject:u.path];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:paths options:0 error:nil];
+    if (!json) return NO;
+    NSString *s = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    if (!s) return NO;
+    cancelBlur();
+    _pendingDrop = s;
+    NSUInteger gen = ++_pendingDropGen;
+    __weak GHCellView *weakSelf = self;
+    // Wait for macOS activation and Windows focus confirmation; never fire a stale drop later.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        GHCellView *v = weakSelf;
+        if (v && v.pendingDropGen == gen) [v clearPendingDrop];
+    });
+    [self activateForInput];
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf tryDeliverPendingDrop]; });
+    return YES;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return [self canAcceptDropBoard:sender.draggingPasteboard source:sender.draggingSource
+                               mask:sender.draggingSourceOperationMask]
+        ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    return [self dropFromBoard:sender.draggingPasteboard source:sender.draggingSource
+                          mask:sender.draggingSourceOperationMask];
+}
 
 // AppKit can already have made this window key while another Windows app
 // still owns the keyboard. A click or Dock selection must also cover that case.
@@ -422,12 +548,14 @@ static BOOL isPrintableText(NSString *text) {
     [self.window makeFirstResponder:self];
     if (!_syncing) [self requestFocus];
     NSApp.applicationIconImage = dockIcon(_icon);
-    _cb.on_window_key_changed(_cb.ctx, NSApp.active && self.window.keyWindow && !self.window.attachedSheet);
-    _cb.on_capture_keyboard(_cb.ctx);
+    if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, NSApp.active && self.window.keyWindow && !self.window.attachedSheet);
+    if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+    [self tryDeliverPendingDrop];
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
     [self clearPendingKeys];
+    [self clearPendingDrop];
     [self discardMarked];
     _altForwarded = NO;
     if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
@@ -437,6 +565,7 @@ static BOOL isPrintableText(NSString *text) {
 - (void)windowWillBeginSheet:(NSNotification *)note {
     (void)note;
     [self clearPendingKeys];
+    [self clearPendingDrop];
     [self discardMarked];
     _altForwarded = NO;
     [self clearHovered];
@@ -503,12 +632,12 @@ static BOOL isPrintableText(NSString *text) {
     if (!windows || !_cell || blocked || suspended || self.window.attachedSheet) return;
     if (down) {
         [self activateForInput];
-        _cb.on_capture_keyboard(_cb.ctx);
+        if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
         if (event.modifierFlags & NSEventModifierFlagOption) _altForwarded = YES;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
     [self point:event];
-    _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, down);
+    if (_cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, down);
 }
 - (void)mouseDown:(NSEvent *)event { [self button:event down:YES]; }
 - (void)mouseUp:(NSEvent *)event { [self button:event down:NO]; }
@@ -520,7 +649,7 @@ static BOOL isPrintableText(NSString *text) {
     if (!windows || !_cell || blocked || suspended || self.window.attachedSheet ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) return;
     [self point:event];
-    _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas,
+    if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas,
         scrollGesturePhases(event.phase, event.momentumPhase));
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
@@ -531,7 +660,7 @@ static BOOL isPrintableText(NSString *text) {
     _pinchRemainder = rem;
     if (steps != 0) {
         [self point:event];
-        _cb.on_scroll(_cb.ctx, 0, steps, false, 3);
+        if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, 0, steps, false, 3);
     }
 }
 - (BOOL)canType {
@@ -553,6 +682,7 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)acceptFocus {
     if (![_cell[@"focus"] boolValue]) return;
+    [self tryDeliverPendingDrop];
     NSArray<NSEvent *> *keys = _pendingKeys;
     [self clearPendingKeys];
     if (!keys || !self.window.keyWindow || self.window.firstResponder != self) return;
@@ -566,8 +696,10 @@ static BOOL isPrintableText(NSString *text) {
     if (code == 0xFFFF) return;
     NSEventModifierFlags want = (ctrl ? NSEventModifierFlagControl : 0) | (shift ? NSEventModifierFlagShift : 0);
     [self syncModifiers:want includeOption:NO];
-    _cb.on_key(_cb.ctx, code, true, false);
-    _cb.on_key(_cb.ctx, code, false, false);
+    if (_cb.on_key) {
+        _cb.on_key(_cb.ctx, code, true, false);
+        _cb.on_key(_cb.ctx, code, false, false);
+    }
     [self syncModifiers:flags includeOption:_altForwarded];
 }
 
@@ -662,7 +794,7 @@ static BOOL isPrintableText(NSString *text) {
         _altForwarded = YES;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
-    _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
+    if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
 }
 - (void)keyUp:(NSEvent *)event {
     if (![self canType]) return;
@@ -670,7 +802,7 @@ static BOOL isPrintableText(NSString *text) {
         if (_pendingKeys) [self deferKey:event];
         return;
     }
-    _cb.on_key(_cb.ctx, event.keyCode, false, false);
+    if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, false, false);
 }
 - (void)flagsChanged:(NSEvent *)event {
     if (event.keyCode == 54 || event.keyCode == 55) return;
@@ -678,15 +810,15 @@ static BOOL isPrintableText(NSString *text) {
         if (event.modifierFlags & NSEventModifierFlagOption) {
             if (!(event.modifierFlags & NSEventModifierFlagControl)) return;
             _altForwarded = YES;
-            if (![self deferKey:event]) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+            if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
             return;
         }
         if (!_altForwarded) return;
         _altForwarded = NO;
-        if (![self deferKey:event]) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+        if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
         return;
     }
-    if (![self deferKey:event]) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+    if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if (event.type != NSEventTypeKeyDown) return NO;
@@ -760,6 +892,29 @@ static GHCellView *frontOsmoseView(void) {
         return nil;
     }
     return v;
+}
+
+void GHAppsSetNote(NSString *note) {
+    if (!note.length || !windows) {
+        [noteCell setNote:nil];
+        noteCell = nil;
+        return;
+    }
+    GHCellView *target = frontOsmoseView();
+    if (!target && noteCell && noteCell.cell && ![noteCell.cell[@"popup"] boolValue]) target = noteCell;
+    if (!target) {
+        for (NSWindow *win in windows.allValues) {
+            GHCellView *v = viewOf(win);
+            if (v.cell && ![v.cell[@"popup"] boolValue] &&
+                ![v.cell[@"state"] isEqual:@"covered"] && ![v.cell[@"state"] isEqual:@"minimized"]) {
+                target = v;
+                break;
+            }
+        }
+    }
+    if (noteCell && noteCell != target) [noteCell setNote:nil];
+    noteCell = target;
+    [target setNote:note];
 }
 
 static NSImage *menuIcon(NSImage *icon) {

@@ -271,8 +271,15 @@
         (unsigned long)windows[@"2"].title.length);
     H_CHECK(h_widest <= 90, "Dock menu titles are short");
 
+    // 11. Note pill stays inside the cell view and clears when returning to the desktop.
+    NSUInteger h_before_note = h_visible();
+    GHAppsSetNote(@"Copied to Windows Desktop");
+    H_CHECK(h_visible() == h_before_note && noteCell != nil && !noteCell.notePill.hidden,
+        "Osmose note pill opens no extra window");
+
     update(&ui, @{@"desktop":@YES});
-    H_CHECK(!GHAppsActive() && ui.window.visible && h_visible() == h_before, "the desktop returns with no window left");
+    H_CHECK(!GHAppsActive() && noteCell == nil && ui.window.visible && h_visible() == h_before,
+        "the desktop returns with no window left");
     printf("hostile layouts: %d failed\n", h_failed);
     assert(h_failed == 0);
 #undef H_CHECK
