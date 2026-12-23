@@ -9,7 +9,7 @@ use super::display::{display_line, need_of, offered_from};
 use super::json::{Value, num, parse_object, text};
 use super::link::{
     Lines, answer_caller, answer_line, answer_with_target_line, cell_json, hello_line, js, layout_cells,
-    state_of, still,
+    layout_focus, state_of, still,
 };
 use super::native::{Hwnd, Rect, WS_THICKFRAME};
 use super::place::{hit, packs_into};
@@ -148,7 +148,7 @@ fn a_cell_in_the_layout() {
     c.owner_cell = 7;
     c.maximized = 2;
     let mut out = String::new();
-    cell_json(&mut out, &c, 1, 2, 8);
+    cell_json(&mut out, &c, 1, 2, 8, Some(42));
     assert_eq!(
         out,
         concat!(
@@ -164,7 +164,7 @@ fn a_cell_in_the_layout() {
 fn a_cell_not_placed_has_no_size() {
     let c = cell(5, 300, 200);
     let mut out = String::new();
-    cell_json(&mut out, &c, 1, 2, 0);
+    cell_json(&mut out, &c, 1, 2, 0, None);
     assert!(out.contains(r#""cell":{"x":0,"y":0,"w":0,"h":0}"#), "{out}");
     assert!(out.contains(r#""state":"covered""#), "{out}");
 }
@@ -652,7 +652,8 @@ fn full_screen_takes_the_monitor_and_gives_the_other_windows_back() {
         assert_eq!(helper.cells.values().filter(|c| c.shown()).count(), 1);
         assert_eq!(state_of(&helper.cells[1]), "covered");
         let mut json = String::new();
-        cell_json(&mut json, &helper.cells[2], 0, 0, 0);
+        cell_json(&mut json, &helper.cells[2], 0, 0, 0, layout_focus(&helper.cells));
+        assert!(json.contains(r#""focus":true"#));
         assert!(json.contains(r#""cell":{"x":0,"y":0,"w":1000,"h":800}"#));
         assert!(json.contains(r#""frame":{"x":0,"y":0,"w":1000,"h":800}"#));
         assert!(json.contains(r#""resizable":false"#));
@@ -711,10 +712,26 @@ fn closing_an_owned_full_screen_video_reveals_its_player() {
     helper.compute_parents();
     assert!(helper.cells[2].shown() && !helper.cells[1].shown());
     assert_eq!(helper.cells[2].owner_cell, 0);
+    let focus = layout_focus(&helper.cells);
+    assert_eq!(focus, Some(2));
+    let mut json = String::new();
+    cell_json(&mut json, &helper.cells[1], 0, 0, 0, focus);
+    assert!(json.contains(r#""focus":false"#));
+    json.clear();
+    cell_json(&mut json, &helper.cells[2], 0, 0, 0, focus);
+    assert!(json.contains(r#""focus":true"#));
+    // A blur keeps the picture but must no longer accept keys.
+    helper.cells[2].told_at = Some(100);
+    helper.cells[1].fg = false;
+    helper.update_hidden();
+    assert!(helper.cells[2].shown());
+    assert_eq!(layout_focus(&helper.cells), None);
+    helper.cells[1].fg = true;
     helper.cells.remove(2);
     helper.place_all(150, &[]);
     helper.update_hidden();
     assert!(helper.cells[1].shown());
+    assert_eq!(layout_focus(&helper.cells), Some(1));
 }
 
 #[test]
@@ -829,7 +846,7 @@ fn moving_or_refusing_to_move_does_not_close_either_host_window() {
             helper.update_hidden();
             assert!(helper.cells[1].shown() && helper.cells[2].shown());
             let mut out = String::new();
-            cell_json(&mut out, &helper.cells[2], 0, 0, 0);
+            cell_json(&mut out, &helper.cells[2], 0, 0, 0, layout_focus(&helper.cells));
             assert!(out.contains(r#""frame":{"x":50,"y":0,"w":400,"h":300}"#));
         }
     }
