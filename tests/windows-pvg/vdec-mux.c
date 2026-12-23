@@ -27,7 +27,7 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 			r->payload_len = 0;
 		} else if (h->surface) {
 			r->cmd = VDEC_RSP_SURFACE;
-			r->extra = 0x80003e80;
+			r->extra = VIDEO_SURFACE_BASE;
 			r->w = 32;
 			r->h = 16;
 			r->payload_len = sizeof(h->meta);
@@ -138,6 +138,37 @@ static enum video_copy copy(void *io, const struct video_target *target, const s
 	return h->result;
 }
 
+static void test_surface_metadata(void)
+{
+	struct video_session s = { .width = 32, .height = 16, .frame_id = 17, .surface = 1 };
+	struct vdec_msg_hdr r = { .w = 31, .h = 15, .extra = VIDEO_SURFACE_BASE + VIDEO_SURFACE_SLOTS - 1 };
+	struct vdec_surface_meta v = { .frame_id = 18, .pts = 44, .iosurface_id = 7, .surface_handle = r.extra,
+		.width = 31, .height = 15, .fourcc = VDEC_FOURCC_NV12, .flags = 1,
+		.crop_w = 31, .crop_h = 15, .y_stride = 31, .uv_stride = 32 };
+	assert(video_surface_valid(&s, &r, &v, 44));
+	assert(!video_surface_valid(&s, &r, &v, 45));
+	for (int i = 0; i < 10; ++i) {
+		struct vdec_surface_meta bad = v;
+		switch (i) {
+		case 0: bad.uv_stride--; break;
+		case 1: bad.y_stride = UINT32_MAX; break;
+		case 2: bad.flags = 2; break;
+		case 3: bad.fourcc = VDEC_FOURCC_P010; break;
+		case 4: bad.frame_id = s.frame_id; break;
+		case 5: bad.crop_h++; break;
+		case 6: bad.iosurface_id = 0; break;
+		case 7: bad.surface_handle--; break;
+		case 8: bad.reserved = 1; break;
+		case 9: bad.status = 1; break;
+		}
+		assert(!video_surface_valid(&s, &r, &bad, 44));
+	}
+	v.surface_handle = ++r.extra;
+	assert(!video_surface_valid(&s, &r, &v, 44));
+	v.surface_handle = r.extra = VIDEO_SURFACE_BASE - 1;
+	assert(!video_surface_valid(&s, &r, &v, 44));
+}
+
 static void test_import(void)
 {
 	struct host h = {0};
@@ -196,6 +227,7 @@ static void test_import(void)
 
 int main(void)
 {
+	test_surface_metadata();
 	test_import();
 	struct host h = { .old = 1 };
 	struct video_mux m = { .io = &h, .transfer = simulate, .receive = receive, .alloc = allocate, .release = free };
