@@ -194,6 +194,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [NSUserDefaults.standardUserDefaults removeObjectForKey:positionsKey()];
     machineFolder = oldFolder;
     puts("A dialog follows its owner, only the program's Mac frame returns on this machine");
+}
 
 // Cursor tracking inside Osmose cells, at 1/ratio scale, leaving nothing behind on exit or removal.
 {
@@ -310,6 +311,31 @@ puts("Third program selectable in Dock before its first picture, then visible an
         context:nil eventNumber:1 clickCount:1 pressure:1];
     [v1 mouseDown:shiftClick];
     assert(clicked == beforeClick + 1);
+    // While layingOut is YES, transient key/resign notifications neither request focus nor schedule blur.
+    int focBeforeLayout = focused;
+    NSUInteger blurBeforeLayout = blurGen;
+    wantedFocus = windows[@"2"];
+    lastFocus = windows[@"2"];
+    layingOut = YES;
+    [v1 windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:windows[@"1"]]];
+    [v2 windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:windows[@"2"]]];
+    layingOut = NO;
+    assert(focused == focBeforeLayout && blurGen == blurBeforeLayout && wantedFocus == windows[@"2"] && lastFocus == nil);
+    // Activating W1 updates wantedFocus so a following applyFocus cannot yank focus back to W2.
+    [v1 activateForInput];
+    assert(wantedFocus == windows[@"1"]);
+    // Refused or redirected focus and suspended notices clear pending drops and update wantedFocus.
+    v1.pendingDrop = @"[\"/tmp/drop.txt\"]";
+    update(&ui, @{@"refused":@"focus", @"id":@"1", @"pid":@1});
+    assert(v1.pendingDrop == nil);
+    v1.pendingDrop = @"[\"/tmp/drop.txt\"]";
+    update(&ui, @{@"redirected":@{@"from":@"1", @"to":@"2", @"pid":@1}});
+    assert(v1.pendingDrop == nil && wantedFocus == windows[@"2"]);
+    v2.pendingDrop = @"[\"/tmp/drop.txt\"]";
+    [v2 updateHoveredAtPoint:NSMakePoint(40, 40)];
+    update(&ui, @{@"notice":@"Paused", @"suspended":@YES});
+    assert(v2.pendingDrop == nil && hoveredCell == nil);
+    update(&ui, @{@"notice":NSNull.null, @"suspended":@NO});
     update(&ui, @{@"desktop":@YES});
     puts("Osmose sheet/focus release, blur scheduling and click-to-focus modifiers OK");
 }
@@ -611,13 +637,36 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert([v.notePill hitTest:NSMakePoint(4, 4)] == nil);
     GHAppsSetNote(nil);
     assert(v.notePill.hidden && noteCell == nil);
-    // Covered/removed window clears any pending drop.
+    // Covered/removed/minimizing/resizing window clears hover, note, drop and marked text.
     layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before resize");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    v.markedText = @"´";
+    [v windowWillStartLiveResize:[NSNotification notificationWithName:NSWindowWillStartLiveResizeNotification object:windows[@"1"]]];
+    assert(hoveredCell == nil && v.pendingDrop == nil && !v.hasMarkedText);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before minimize");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    v.markedText = @"´";
+    [v windowWillMiniaturize:[NSNotification notificationWithName:NSWindowWillMiniaturizeNotification object:windows[@"1"]]];
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && !v.hasMarkedText);
+    // Covered cell clears hover, note and pending drop.
+    layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before covered");
     assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
     NSMutableDictionary *cov = [unfocusedWin mutableCopy];
     cov[@"state"] = @"covered";
     layout(@[cov]);
-    assert(v.pendingDrop == nil && recordedDrop == NULL);
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && recordedDrop == NULL);
+    // Removing a window clears hoveredCell, noteCell, pendingDrop, wantedFocus and lastFocus.
+    layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before remove");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    layout(@[]);
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && wantedFocus == nil && lastFocus == nil);
     v.cb = savedCb;
     [board releaseGlobally];
     [textBoard releaseGlobally];

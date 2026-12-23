@@ -332,14 +332,38 @@
     [defaults removeObjectForKey:key];
     machineFolder = oldFolder;
     // 12. Note pill stays inside the cell view and clears when returning to the desktop.
+    layout(@[h_cell(2, 2, @{})]);
     NSUInteger h_before_note = h_visible();
     GHAppsSetNote(@"Copied to Windows Desktop");
     H_CHECK(h_visible() == h_before_note && noteCell != nil && !noteCell.notePill.hidden,
         "Osmose note pill opens no extra window");
 
+    // 13. Menus skip hidden/removed windows and ignore stale menu items cleanly.
+    NSMenu *h_bar = GHAppsBuildMainMenu();
+    NSMenu *h_winMenu = [h_bar itemAtIndex:3].submenu;
+    [h_winMenu.delegate menuNeedsUpdate:h_winMenu];
+    NSMenuItem *h_stale = [h_winMenu itemAtIndex:[h_winMenu indexOfItemWithRepresentedObject:@"2"]];
+    assert(h_stale != nil);
+    [windows[@"2"] orderOut:nil];
+    [h_winMenu.delegate menuNeedsUpdate:h_winMenu];
+    H_CHECK([h_winMenu indexOfItemWithRepresentedObject:@"2"] == -1 &&
+            [GHAppsDockMenu() indexOfItemWithRepresentedObject:@"2"] == -1,
+        "hidden windows stay out of Window and Dock menus");
+    int h_menuActions = h_actions();
+    layout(@[]);
+    H_CHECK(![menuTarget validateMenuItem:h_stale] && [menuTitle(nil) isEqual:@"Windows"],
+        "stale menu items are invalid and untitled windows get a fallback title");
+    [menuTarget raise:h_stale];
+    H_CHECK(h_actions() == h_menuActions, "activating a stale Osmose menu item sends nothing");
+
     update(&ui, @{@"desktop":@YES});
     H_CHECK(!GHAppsActive() && noteCell == nil && ui.window.visible && h_visible() == h_before,
         "the desktop returns with no window left");
+    [h_winMenu.delegate menuNeedsUpdate:h_winMenu];
+    NSMenuItem *h_deskItem = nil;
+    for (NSMenuItem *it in h_winMenu.itemArray) if (it.action == @selector(raiseWindow:)) h_deskItem = it;
+    H_CHECK(h_deskItem && [h_deskItem.representedObject isKindOfClass:NSNumber.class],
+        "Show Screen Window menu item stores windowNumber rather than retaining NSWindow");
     printf("hostile layouts: %d failed\n", h_failed);
     assert(h_failed == 0);
 #undef H_CHECK

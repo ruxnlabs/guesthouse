@@ -126,15 +126,28 @@ static void publishTargets(GHMetalPresenter *presenter, GHScreenCallbacks cb) {
 static void placeWindows(NSArray<NSWindow *> *ordered);
 static void rememberWindow(NSWindow *win);
 static NSRect insideScreen(NSRect frame, NSRect area);
+static void cancelBlur(void);
 
 static void applyFocus(void) {
     NSWindow *win = wantedFocus;
     if (!win || win == lastFocus || !NSApp.active || suspended || blocked || layingOut ||
         !win.visible || win.miniaturized || !viewOf(win).target) return;
-    viewOf(win).syncing = YES;
+    GHCellView *view = viewOf(win);
+    BOOL alreadyKey = win.keyWindow;
+    view.syncing = YES;
     [win makeKeyAndOrderFront:nil];
-    viewOf(win).syncing = NO;
-    if (win.keyWindow) lastFocus = win;
+    view.syncing = NO;
+    if (win.keyWindow) {
+        lastFocus = win;
+        if (alreadyKey) {
+            cancelBlur();
+            [win makeFirstResponder:view];
+            NSApp.applicationIconImage = dockIcon(view.icon);
+            if (view.cb.on_window_key_changed) view.cb.on_window_key_changed(view.cb.ctx, !win.attachedSheet);
+            if (view.cb.on_capture_keyboard) view.cb.on_capture_keyboard(view.cb.ctx);
+            [view tryDeliverPendingDrop];
+        }
+    }
 }
 
 static void watchVisibility(void) {
@@ -192,6 +205,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
         return;
     }
     cancelBlur();
+    if (!blocked && !suspended) applyFocus();
     if (!blocked && !suspended && GHAppWindowFocused()) {
         GHCellView *v = viewOf(NSApp.keyWindow);
         [NSApp.keyWindow makeFirstResponder:v];
@@ -371,7 +385,8 @@ static BOOL isPrintableText(NSString *text) {
 }
 
 - (BOOL)cursorInsideAtPoint:(NSPoint)p {
-    if (!windows || !_cell || blocked || suspended || self.inLiveResize || self.window.attachedSheet) return NO;
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || !self.window.visible || self.window.attachedSheet) return NO;
     NSRect b = self.bounds;
     if (!NSPointInRect(p, b)) return NO;
     if (![_cell[@"popup"] boolValue] && [_cell[@"resizable"] boolValue]) {
@@ -411,13 +426,13 @@ static BOOL isPrintableText(NSString *text) {
     if (!_cell || [_cell[@"popup"] boolValue] ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) {
         [self clearPendingDrop];
+        [self discardMarked];
+        [self clearHovered];
+        [self setNote:nil];
     }
     if (!_cell) {
         _pinchRemainder = 0;
         _altForwarded = NO;
-        [self discardMarked];
-        [self clearHovered];
-        [self setNote:nil];
     }
 }
 
@@ -486,6 +501,7 @@ static BOOL isPrintableText(NSString *text) {
 - (void)layout {
     [super layout];
     [self sizePicture];
+    if (_markedPill && !_markedPill.hidden) [self updateMarkedPill];
 }
 
 // Keep the crop's proportions until Windows sends a picture of the new size.
@@ -523,7 +539,7 @@ static BOOL isPrintableText(NSString *text) {
 - (BOOL)canAcceptDropBoard:(NSPasteboard *)board source:(id)source mask:(NSDragOperation)mask {
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"] ||
-        self.window.attachedSheet) return NO;
+        self.inLiveResize || self.window.miniaturized || !self.window.visible || self.window.attachedSheet) return NO;
     if (source == self || !(mask & NSDragOperationCopy) || !_cb.on_drop_files ||
         ![board.types containsObject:NSPasteboardTypeFileURL]) return NO;
     return YES;
@@ -532,7 +548,7 @@ static BOOL isPrintableText(NSString *text) {
     if (!_pendingDrop) return NO;
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"] ||
-        self.window.attachedSheet) {
+        self.inLiveResize || self.window.miniaturized || !self.window.visible || self.window.attachedSheet) {
         [self clearPendingDrop];
         return NO;
     }
@@ -599,9 +615,11 @@ static BOOL isPrintableText(NSString *text) {
 - (void)activateForInput {
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue]) return;
     NSWindow *win = self.window;
+    wantedFocus = win;
     if (!NSApp.active) [NSApp activate];
     if (win.miniaturized) [win deminiaturize:nil];
     [win makeKeyAndOrderFront:nil];
+    if (win.keyWindow) lastFocus = win;
     [win makeFirstResponder:self];
     if (![_cell[@"focus"] boolValue] || [_cell[@"state"] isEqual:@"covered"]) [self requestFocus];
 }
@@ -614,8 +632,12 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
     (void)note;
-    if (!windows || !_cell || blocked || suspended) return;
+    if (!windows || !_cell || blocked || suspended || layingOut) return;
     cancelBlur();
+    if (!_syncing) {
+        wantedFocus = self.window;
+        lastFocus = self.window;
+    }
     [self.window makeFirstResponder:self];
     if (!_syncing) [self requestFocus];
     NSApp.applicationIconImage = dockIcon(_icon);
@@ -629,9 +651,10 @@ static BOOL isPrintableText(NSString *text) {
     [self clearPendingDrop];
     [self discardMarked];
     _altForwarded = NO;
+    if (lastFocus == self.window) lastFocus = nil;
     if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
-    if (windows && _cell) scheduleBlur();
+    if (windows && _cell && !layingOut) scheduleBlur();
 }
 - (void)windowWillBeginSheet:(NSNotification *)note {
     (void)note;
@@ -662,7 +685,18 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)windowWillMiniaturize:(NSNotification *)note {
     (void)note;
+    [self clearPendingDrop];
+    [self discardMarked];
+    [self clearHovered];
+    [self setNote:nil];
+    if (lastFocus == self.window) lastFocus = nil;
     if (!_syncing) ask(@"minimize", _cell[@"id"]);
+}
+- (void)windowWillStartLiveResize:(NSNotification *)note {
+    (void)note;
+    [self clearHovered];
+    [self clearPendingDrop];
+    [self discardMarked];
 }
 - (void)windowDidChangeOcclusionState:(NSNotification *)note {
     (void)note;
@@ -740,7 +774,8 @@ static BOOL isPrintableText(NSString *text) {
     if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, 0xFFFF, (uint64_t)(flags & mask));
 }
 - (void)button:(NSEvent *)event down:(BOOL)down {
-    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet) return;
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || self.window.attachedSheet) return;
     if (down) {
         [self activateForInput];
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
@@ -757,14 +792,16 @@ static BOOL isPrintableText(NSString *text) {
 - (void)otherMouseDown:(NSEvent *)event { [self button:event down:YES]; }
 - (void)otherMouseUp:(NSEvent *)event { [self button:event down:NO]; }
 - (void)scrollWheel:(NSEvent *)event {
-    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet ||
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || self.window.attachedSheet ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) return;
     [self point:event];
     if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas,
         scrollGesturePhases(event.phase, event.momentumPhase));
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
-    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet ||
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || self.window.attachedSheet ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) return;
     double rem = _pinchRemainder;
     int steps = pinchSteps(&rem, event.phase, event.magnification);
@@ -776,6 +813,7 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (BOOL)canType {
     return windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue] &&
+        !self.inLiveResize && !self.window.miniaturized && !self.window.attachedSheet &&
         self.window.keyWindow && self.window.firstResponder == self &&
         ![_cell[@"state"] isEqual:@"covered"] && ![_cell[@"state"] isEqual:@"minimized"];
 }
@@ -841,6 +879,7 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
+    if (![self canType]) { [self unmarkText]; return; }
     NSString *text = [string isKindOfClass:NSAttributedString.class] ? [(NSAttributedString *)string string] : string;
     _markedText = ([text isKindOfClass:NSString.class] && text.length) ? [text copy] : nil;
     _markedSelectedRange = _markedText ? selectedRange : NSMakeRange(NSNotFound, 0);
@@ -993,12 +1032,18 @@ static BOOL isPrintableText(NSString *text) {
 }
 @end
 
+static BOOL isMenuWindow(NSWindow *win) {
+    if (!win || (!win.visible && !win.miniaturized)) return NO;
+    GHCellView *v = viewOf(win);
+    return v.cell != nil && ![v.cell[@"popup"] boolValue];
+}
+
 static GHCellView *frontOsmoseView(void) {
     if (!windows || blocked || suspended) return nil;
     NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
-    if (!w || w.attachedSheet || ![windows.allValues containsObject:w]) return nil;
+    if (!w || !w.visible || w.miniaturized || w.attachedSheet || ![windows.allValues containsObject:w]) return nil;
     GHCellView *v = viewOf(w);
-    if (!v.cell || [v.cell[@"popup"] boolValue] ||
+    if (!v.cell || v.inLiveResize || [v.cell[@"popup"] boolValue] ||
         [v.cell[@"state"] isEqual:@"covered"] || [v.cell[@"state"] isEqual:@"minimized"]) {
         return nil;
     }
@@ -1012,11 +1057,14 @@ void GHAppsSetNote(NSString *note) {
         return;
     }
     GHCellView *target = frontOsmoseView();
-    if (!target && noteCell && noteCell.cell && ![noteCell.cell[@"popup"] boolValue]) target = noteCell;
+    if (!target && noteCell && noteCell.cell && noteCell.window &&
+        [windows.allValues containsObject:noteCell.window] &&
+        noteCell.window.visible && !noteCell.window.miniaturized &&
+        ![noteCell.cell[@"popup"] boolValue]) target = noteCell;
     if (!target) {
         for (NSWindow *win in windows.allValues) {
             GHCellView *v = viewOf(win);
-            if (v.cell && ![v.cell[@"popup"] boolValue] &&
+            if (v.cell && win.visible && !win.miniaturized && ![v.cell[@"popup"] boolValue] &&
                 ![v.cell[@"state"] isEqual:@"covered"] && ![v.cell[@"state"] isEqual:@"minimized"]) {
                 target = v;
                 break;
@@ -1043,18 +1091,23 @@ static NSString *menuTitle(NSString *title);
 - (void)desktop:(id)sender { (void)sender; ask(@"command", @"desktop"); }
 - (void)open:(NSMenuItem *)item { ask(@"command", item.representedObject); }
 - (void)raise:(NSMenuItem *)item {
-    if (blocked || suspended) return;
+    if (!windows || blocked || suspended) return;
     NSString *key = item.representedObject;
+    if (![key isKindOfClass:NSString.class] || !key.length) return;
     if (covered[key]) {
         if (!NSApp.active) [NSApp activate];
         ask(@"focus", key);
     } else {
-        [viewOf(windows[key]) activateForInput];
+        NSWindow *win = windows[key];
+        if (isMenuWindow(win)) [viewOf(win) activateForInput];
     }
 }
 - (void)raiseWindow:(NSMenuItem *)item {
-    NSWindow *win = item.representedObject;
-    if ([win isKindOfClass:NSWindow.class]) {
+    if (GHAppsActive()) return;
+    NSNumber *num = item.representedObject;
+    if (![num isKindOfClass:NSNumber.class]) return;
+    NSWindow *win = [NSApp windowWithWindowNumber:num.integerValue];
+    if (win && (win.visible || win.miniaturized) && (win.styleMask & NSWindowStyleMaskTitled)) {
         if (win.miniaturized) [win deminiaturize:nil];
         [win makeKeyAndOrderFront:nil];
     }
@@ -1084,7 +1137,19 @@ static NSString *menuTitle(NSString *title);
                (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet);
     }
     if (item.action == @selector(desktop:)) return GHAppsActive();
-    if (item.action == @selector(raise:)) return !blocked && !suspended;
+    if (item.action == @selector(raise:)) {
+        if (!windows || blocked || suspended) return NO;
+        NSString *key = item.representedObject;
+        if (![key isKindOfClass:NSString.class] || !key.length) return NO;
+        return covered[key] != nil || isMenuWindow(windows[key]);
+    }
+    if (item.action == @selector(raiseWindow:)) {
+        if (GHAppsActive()) return NO;
+        NSNumber *num = item.representedObject;
+        if (![num isKindOfClass:NSNumber.class]) return NO;
+        NSWindow *win = [NSApp windowWithWindowNumber:num.integerValue];
+        return win && (win.visible || win.miniaturized);
+    }
     return YES;
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
@@ -1104,14 +1169,14 @@ static NSString *menuTitle(NSString *title);
     if (osmose) {
         NSMutableArray<NSString *> *shown = [NSMutableArray array];
         for (NSString *key in windows) {
-            if (!covered[key] && ![viewOf(windows[key]).cell[@"popup"] boolValue]) [shown addObject:key];
+            if (!covered[key] && isMenuWindow(windows[key])) [shown addObject:key];
         }
         [shown sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            NSComparisonResult r = [windows[a].title localizedCaseInsensitiveCompare:windows[b].title];
+            NSComparisonResult r = [menuTitle(windows[a].title) localizedCaseInsensitiveCompare:menuTitle(windows[b].title)];
             return r != NSOrderedSame ? r : [a compare:b];
         }];
         NSArray<NSString *> *hidden = [covered.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            NSComparisonResult r = [covered[a] localizedCaseInsensitiveCompare:covered[b]];
+            NSComparisonResult r = [menuTitle(covered[a]) localizedCaseInsensitiveCompare:menuTitle(covered[b])];
             return r != NSOrderedSame ? r : [a compare:b];
         }];
         if (shown.count || hidden.count) {
@@ -1138,7 +1203,8 @@ static NSString *menuTitle(NSString *title);
     } else {
         NSMutableArray<NSWindow *> *open = [NSMutableArray array];
         for (NSWindow *w in NSApp.windows) {
-            if (w.visible && (w.styleMask & NSWindowStyleMaskTitled)) [open addObject:w];
+            if (w != waiting && (w.visible || w.miniaturized) && w.windowNumber > 0 &&
+                (w.styleMask & NSWindowStyleMaskTitled)) [open addObject:w];
         }
         if (open.count) {
             NSMenuItem *sep = [NSMenuItem separatorItem];
@@ -1148,7 +1214,7 @@ static NSString *menuTitle(NSString *title);
                 NSString *t = w.title.length ? w.title : @"Guesthouse Screen";
                 NSMenuItem *it = [menu addItemWithTitle:menuTitle(t) action:@selector(raiseWindow:) keyEquivalent:@""];
                 it.target = self;
-                it.representedObject = w;
+                it.representedObject = @(w.windowNumber);
                 it.state = (w == NSApp.keyWindow) ? NSControlStateValueOn : NSControlStateValueOff;
                 it.tag = 202;
             }
@@ -1281,6 +1347,7 @@ static void refreshStatus(void) {
 
 // A title bar shortens its text itself. A menu grows to the width of the screen.
 static NSString *menuTitle(NSString *title) {
+    if (![title isKindOfClass:NSString.class] || !title.length) return @"Windows";
     if (title.length <= 80) return title;
     NSRange whole = [title rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 79)];
     return [[title substringWithRange:whole] stringByAppendingString:@"…"];
@@ -1301,7 +1368,7 @@ NSMenu *GHAppsDockMenu(void) {
     NSMenu *menu = [[NSMenu alloc] init];
     for (NSString *key in windows) {
         NSWindow *win = windows[key];
-        if (!covered[key] && ![viewOf(win).cell[@"popup"] boolValue]) append(menu, win.title, key, win);
+        if (!covered[key] && isMenuWindow(win)) append(menu, win.title, key, win);
     }
     for (NSString *key in covered) {
         NSMenuItem *item = [menu addItemWithTitle:menuTitle(covered[key]) action:@selector(raise:) keyEquivalent:@""];
@@ -1399,6 +1466,8 @@ static NSRect savedFrame(NSString *program) {
 static void removeWindow(NSString *key) {
     NSWindow *win = windows[key];
     rememberWindow(win);
+    if (lastFocus == win) lastFocus = nil;
+    if (wantedFocus == win) wantedFocus = nil;
     [viewOf(win) clearPendingKeys];
     [viewOf(win).resizeTimer invalidate];
     viewOf(win).target = nil;
@@ -1574,7 +1643,13 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
             view.cb.on_release_keyboard(view.cb.ctx, true);
             if (!blocked && !suspended && !hidden && !minimized) view.cb.on_capture_keyboard(view.cb.ctx);
         }
-        if (hidden || minimized) [view clearPendingKeys];
+        if (hidden || minimized) {
+            [view clearPendingKeys];
+            [view clearPendingDrop];
+            [view discardMarked];
+            [view clearHovered];
+            [view setNote:nil];
+        }
         // A WinUI modal prompt can take away WS_THICKFRAME temporarily.
         if (!popup && [cell[@"resizable"] boolValue] != !!(win.styleMask & NSWindowStyleMaskResizable)) {
             win.styleMask ^= NSWindowStyleMaskResizable;
@@ -1624,6 +1699,14 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     wantedFocus = windows[focus];
     if (!wantedFocus) lastFocus = nil;
     applyFocus();
+    if (!wantedFocus && !blocked && !suspended && GHAppWindowFocused()) {
+        NSWindow *keyWin = NSApp.keyWindow;
+        GHCellView *keyView = viewOf(keyWin);
+        [keyWin makeFirstResponder:keyView];
+        NSApp.applicationIconImage = dockIcon(keyView.icon);
+        if (keyView.cb.on_window_key_changed) keyView.cb.on_window_key_changed(keyView.cb.ctx, true);
+        if (keyView.cb.on_capture_keyboard) keyView.cb.on_capture_keyboard(keyView.cb.ctx);
+    }
     if (focus && !blocked) [viewOf(windows[focus]) acceptFocus];
 }
 
@@ -1653,11 +1736,13 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, false);
     } else if (msg[@"desktop"]) {
         layingOut = YES;
-        if (windows) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+        if (windows && ui->view.cb.on_release_keyboard) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
         // Make the desktop drawable before the presenter can take the last frame again.
         // A cancelled launch can still have the ordinary layer's original picture.
         if (windows && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
         for (NSString *key in windows.allKeys) removeWindow(key);
+        [hoveredCell clearHovered];
+        GHAppsSetNote(nil);
         showStatus(nil);
         if (windows) NSApp.applicationIconImage = originalIcon;
         windows = nil;
@@ -1672,15 +1757,22 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         GHScreenCallbacks cb = ui->view.cb;
         if (cb.on_app_targets) cb.on_app_targets(cb.ctx, false);
         [ui->window makeKeyAndOrderFront:nil];
-        ui->view.cb.on_visible(ui->view.cb.ctx, true);
+        if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, true);
     } else if (msg[@"notice"] && windows) {
         connectionNotice = [msg[@"notice"] isKindOfClass:NSString.class] ? msg[@"notice"] : nil;
         suspended = [msg[@"suspended"] boolValue];
         if (suspended && !blocked) {
-            for (NSWindow *win in windows.allValues) [viewOf(win) clearPendingKeys];
-            ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+            for (NSWindow *win in windows.allValues) {
+                GHCellView *v = viewOf(win);
+                [v clearPendingKeys];
+                [v clearPendingDrop];
+                [v discardMarked];
+                v.altForwarded = NO;
+            }
+            [hoveredCell clearHovered];
+            if (ui->view.cb.on_release_keyboard) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
         } else if (!suspended && !blocked && NSApp.keyWindow && [windows.allValues containsObject:NSApp.keyWindow]) {
-            ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
+            if (ui->view.cb.on_capture_keyboard) ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
         }
         refreshStatus();
     } else if (msg[@"cells"]) {
@@ -1709,6 +1801,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         if (view && [view.cell[@"pid"] isEqual:msg[@"pid"]]) {
             if ([kind isEqual:@"focus"]) {
                 [view clearPendingKeys];
+                [view clearPendingDrop];
             } else if ([kind isEqual:@"resize"]) {
                 [view.resizeTimer invalidate];
                 [view fitGuestSize];
@@ -1730,14 +1823,18 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         GHCellView *fromView = viewOf(fromWin);
         if (fromView && [fromView.cell[@"pid"] isEqual:redir[@"pid"]]) {
             [fromView clearPendingKeys];
+            [fromView clearPendingDrop];
         }
         NSString *to = [redir[@"to"] isKindOfClass:NSString.class] ? redir[@"to"] : nil;
         NSWindow *toWin = to ? windows[to] : nil;
-        if (toWin && toWin.visible && !blocked && !suspended && NSApp.active) {
-            viewOf(toWin).syncing = YES;
-            [toWin makeKeyAndOrderFront:nil];
-            viewOf(toWin).syncing = NO;
-            lastFocus = toWin;
+        if (toWin && toWin.visible && !blocked && !suspended) {
+            wantedFocus = toWin;
+            if (NSApp.active) {
+                viewOf(toWin).syncing = YES;
+                [toWin makeKeyAndOrderFront:nil];
+                viewOf(toWin).syncing = NO;
+                if (toWin.keyWindow) lastFocus = toWin;
+            }
         }
     }
     if ([msg[@"error"] isKindOfClass:NSString.class]) {
