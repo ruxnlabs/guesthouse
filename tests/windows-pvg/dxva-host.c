@@ -24,9 +24,17 @@ static int transfer(void *ctx, int writing, void *data, uint32_t len)
 	return 1;
 }
 
+static uint32_t receive(void *ctx, const uint8_t **data)
+{
+	static uint8_t reply[4096];
+	*data = reply;
+	ssize_t n = read(*(int *)ctx, reply, sizeof(reply));
+	return n > 0 ? (uint32_t)n : 0;
+}
+
 static void *allocate(uint32_t n) { return malloc(n); }
 static int fd;
-static struct video_mux m = { .io = &fd, .transfer = transfer, .alloc = allocate, .release = free };
+static struct video_mux m = { .io = &fd, .transfer = transfer, .receive = receive, .alloc = allocate, .release = free };
 static uint32_t w, h, token;
 
 int begin(int socket, uint32_t codec, uint32_t width, uint32_t height)

@@ -46,33 +46,46 @@ static BOOLEAN completed(struct video_port *p)
 	return TRUE;
 }
 
+static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t len)
+{
+	struct video_io *io = p->io;
+	LARGE_INTEGER offset = {0};
+	ULONG take = min(len, sizeof(io->bytes));
+	NTSTATUS status;
+
+	if (KeQueryInterruptTime() >= p->deadline) return 0;
+	if (write) {
+		RtlCopyMemory(io->bytes, ptr, take);
+		status = ZwWriteFile(p->file, NULL, NULL, NULL, &io->status, io->bytes, take, &offset, NULL);
+	} else {
+		status = ZwReadFile(p->file, NULL, NULL, NULL, &io->status, io->bytes, take, &offset, NULL);
+	}
+	if (status == STATUS_PENDING) {
+		p->pending = TRUE;
+		if (!completed(p)) return 0;
+	}
+	if (!NT_SUCCESS(status) || !NT_SUCCESS(io->status.Status) ||
+	    !io->status.Information || io->status.Information > take) return 0;
+	return (uint32_t)io->status.Information;
+}
+
+static uint32_t receive(void *ctx, const uint8_t **data)
+{
+	struct video_port *p = ctx;
+	*data = p->io->bytes;
+	return exchange(p, 0, NULL, sizeof(p->io->bytes));
+}
+
 static int transfer(void *ctx, int write, void *data, uint32_t len)
 {
 	struct video_port *p = ctx;
-	struct video_io *io = p->io;
 	UCHAR *ptr = data;
-	LARGE_INTEGER offset = {0};
 
 	while (len) {
-		ULONG take = min(len, sizeof(io->bytes));
-		NTSTATUS status;
-
-		if (KeQueryInterruptTime() >= p->deadline) return 0;
-		if (write) {
-			RtlCopyMemory(io->bytes, ptr, take);
-			status = ZwWriteFile(p->file, NULL, NULL, NULL, &io->status, io->bytes, take, &offset, NULL);
-		} else {
-			status = ZwReadFile(p->file, NULL, NULL, NULL, &io->status, io->bytes, take, &offset, NULL);
-		}
-		if (status == STATUS_PENDING) {
-			p->pending = TRUE;
-			if (!completed(p)) return 0;
-		}
-		if (!NT_SUCCESS(status) || !NT_SUCCESS(io->status.Status) ||
-		    !io->status.Information || io->status.Information > take) return 0;
-		take = (ULONG)io->status.Information;
+		uint32_t take = exchange(p, write, ptr, len);
+		if (!take) return 0;
 		if (ptr) {
-			if (!write) RtlCopyMemory(ptr, io->bytes, take);
+			if (!write) RtlCopyMemory(ptr, p->io->bytes, take);
 			ptr += take;
 		}
 		len -= take;
@@ -86,6 +99,7 @@ static void disconnect(struct video_port *p)
 	if (p->file) {
 		ZwClose(p->file);
 		p->file = NULL;
+		if (p->pending) p->deadline = KeQueryInterruptTime() + 250 * VIDEO_MS;
 	}
 	if (p->pending && !completed(p)) return;
 	if (p->object) {
@@ -137,6 +151,7 @@ static struct video_port *make_port(void)
 	}
 	p->mux.io = p;
 	p->mux.transfer = transfer;
+	p->mux.receive = receive;
 	p->mux.alloc = video_alloc;
 	p->mux.release = video_release;
 	return p;

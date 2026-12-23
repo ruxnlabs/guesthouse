@@ -24,6 +24,7 @@ struct video_mux {
 	uint64_t stamp;
 	void *io;
 	int (*transfer)(void *io, int write, void *data, uint32_t len);
+	uint32_t (*receive)(void *io, const uint8_t **data);
 	void *(*alloc)(uint32_t len);
 	void (*release)(void *data);
 };
@@ -82,6 +83,39 @@ static enum video_result video_exit(struct video_mux *m, const void *device)
 	return VIDEO_OK;
 }
 
+// A previous owner may have left even part of a raw picture in the
+// ring. We have asked for nothing else, so the reply ends the last read.
+static int video_greeting(struct video_mux *m, struct vdec_msg_hdr *r, uint64_t stamp)
+{
+	uint8_t *tail = (uint8_t *)r;
+	uint32_t total = 0, have = 0;
+	while (total < (320u << 20)) {
+		const uint8_t *bytes;
+		uint32_t n = m->receive(m->io, &bytes);
+		if (!n || n > 65536) return 0;
+		total += n;
+		if (n >= sizeof(*r)) {
+			memcpy(tail, bytes + n - sizeof(*r), sizeof(*r));
+			have = sizeof(*r);
+		} else {
+			if (have + n > sizeof(*r)) {
+				uint32_t skip = have + n - sizeof(*r);
+				have -= skip;
+				for (uint32_t i = 0; i < have; ++i) tail[i] = tail[i + skip];
+			}
+			memcpy(tail + have, bytes, n);
+			have += n;
+		}
+		if (have < sizeof(*r) || r->magic != VDEC_MAGIC || r->payload_len) continue;
+		if (r->cmd == VDEC_RSP_OK && r->pts_lo == (uint32_t)stamp && r->pts_hi == (uint32_t)(stamp >> 32))
+			return 1;
+		// Let video_open close a session opened by an older helper.
+		if (total == sizeof(*r) && (r->cmd == VDEC_RSP_ERR ||
+		    (r->cmd == VDEC_RSP_OK && !(r->extra & VDEC_FEAT_RESET)))) return 1;
+	}
+	return 0;
+}
+
 // Only the first OPEN after acquiring the exclusive handle may reset
 // orphaned sessions. Its echoed nonce separates the previous owner's data.
 static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_t w, uint32_t h,
@@ -93,7 +127,8 @@ static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_
 		.pts_lo = (uint32_t)stamp, .pts_hi = (uint32_t)(stamp >> 32), .w = w, .h = h, .extra = codec,
 	}, r;
 
-	if (!m->transfer(m->io, 1, &q, sizeof(q)) || !video_read(m, &r) || r.payload_len)
+	if (!m->transfer(m->io, 1, &q, sizeof(q)) ||
+	    !(reset ? video_greeting(m, &r, stamp) : video_read(m, &r)) || r.payload_len)
 		return VIDEO_LOST;
 	if (r.cmd == VDEC_RSP_ERR && !r.session_id) return VIDEO_REJECTED;
 	if (r.cmd != VDEC_RSP_OK || !r.session_id || r.w != w || r.h != h) return VIDEO_LOST;
@@ -111,9 +146,13 @@ static enum video_result video_probe(struct video_mux *m)
 {
 	static const uint32_t codecs[] = { VDEC_CODEC_VP9, VDEC_CODEC_AV1 };
 
+	// H.264 is a mandatory codec. An unsupported optional codec replies
+	// with an unstamped ERR, which cannot identify the new owner.
+	uint32_t host;
+	if (video_open(m, VDEC_CODEC_H264, 1280, 720, 1, &host) != VIDEO_OK || !video_close(m, host))
+		return VIDEO_LOST;
 	for (unsigned i = 0; i < sizeof(codecs) / sizeof(*codecs); ++i) {
-		uint32_t host;
-		enum video_result rc = video_open(m, codecs[i], 1280, 720, !m->profiles, &host);
+		enum video_result rc = video_open(m, codecs[i], 1280, 720, 0, &host);
 		if (rc == VIDEO_REJECTED) continue;
 		if (rc != VIDEO_OK || !video_close(m, host)) return VIDEO_LOST;
 		m->profiles |= VIDEO_BIT(codecs[i]);
@@ -138,7 +177,13 @@ static enum video_result video_create(struct video_mux *m, const void *device, c
 	if (!slot || count >= VIDEO_PER_PROCESS) return VIDEO_BUSY;
 	enum video_result rc = video_open(m, q->codec, q->width, q->height, 0, &host);
 	if (rc != VIDEO_OK) return rc;
-	if (!++m->serial) ++m->serial;
+	for (;;) {
+		if (!++m->serial) continue;
+		int used = 0;
+		for (int i = 0; i < VIDEO_SESSIONS; ++i)
+			if (m->sessions[i].token == m->serial) used = 1;
+		if (!used) break;
+	}
 	*slot = (struct video_session){ .device = device, .process = process, .token = m->serial,
 					.host = host, .width = q->width, .height = q->height };
 	q->token = slot->token;

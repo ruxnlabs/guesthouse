@@ -7,7 +7,7 @@
 
 struct host {
 	uint32_t serial, count;
-	int old, wrong, reject, large;
+	int old, wrong, reject, large, prefix, av1_missing;
 	struct vdec_msg_hdr reply;
 };
 
@@ -31,6 +31,10 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 		assert(!r->cmd && n == sizeof(*r));
 		memcpy(r, data, n);
 		if (r->cmd == VDEC_CMD_OPEN) {
+			if (h->av1_missing && r->extra == VDEC_CODEC_AV1) {
+				r->cmd = VDEC_RSP_ERR;
+				return 1;
+			}
 			if (r->session_id & VDEC_OPEN_RESET) {
 				assert(!h->count);
 				r->extra = h->old ? 0 : VDEC_FEAT_RESET;
@@ -56,12 +60,34 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 	return 1;
 }
 
+static uint32_t receive(void *ctx, const uint8_t **data)
+{
+	static uint8_t bytes[128];
+	struct host *h = ctx;
+	*data = bytes;
+	if (h->prefix == 2) {
+		// Simulate a previous owner, then an ACK split across reads.
+		memset(bytes, 0x7f, sizeof(bytes));
+		memcpy(bytes + sizeof(bytes) - 7, &h->reply, 7);
+		h->prefix--;
+		return sizeof(bytes);
+	}
+	if (h->prefix) {
+		memcpy(bytes, (uint8_t *)&h->reply + 7, sizeof(h->reply) - 7);
+		h->prefix--;
+		h->reply.cmd = 0;
+		return sizeof(h->reply) - 7;
+	}
+	assert(simulate(ctx, 0, bytes, sizeof(h->reply)));
+	return sizeof(h->reply);
+}
+
 static void *allocate(uint32_t n) { return malloc(n); }
 
 int main(void)
 {
 	struct host h = { .old = 1 };
-	struct video_mux m = { .io = &h, .transfer = simulate, .alloc = allocate, .release = free };
+	struct video_mux m = { .io = &h, .transfer = simulate, .receive = receive, .alloc = allocate, .release = free };
 	struct video_request open = { .op = VIDEO_OPEN, .codec = VDEC_CODEC_VP9, .width = 32, .height = 16 };
 	int devices[17], procs[5];
 	uint32_t tokens[16];
@@ -69,11 +95,18 @@ int main(void)
 
 	assert(video_probe(&m) == VIDEO_LOST && !m.profiles && !h.count);
 	h.old = 0;
-	assert(video_probe(&m) == VIDEO_OK && !h.count);
+	h.prefix = 2;
+	h.av1_missing = 1;
+	assert(video_probe(&m) == VIDEO_OK && !h.count && m.profiles == VIDEO_BIT(VDEC_CODEC_VP9));
+	video_reset(&m);
+	h.av1_missing = 0;
+	assert(video_probe(&m) == VIDEO_OK && !h.count && (m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
 	assert(video_size(8192, 4352) && !video_size(8192, 4353) && !video_size(UINT32_MAX, 1));
 	for (int i = 0; i < 16; ++i) {
 		assert(video_call(&m, devices + i, procs + i/4, &open, NULL, 0) == VIDEO_OK);
 		tokens[i] = open.token;
+		if (!i) m.serial = UINT32_MAX;
+		else assert(tokens[i] != tokens[0]);
 		if (i == 3) assert(video_call(&m, devices + 4, procs, &open, NULL, 0) == VIDEO_BUSY);
 	}
 	assert(h.count == 16 && video_call(&m, devices + 16, procs + 4, &open, NULL, 0) == VIDEO_BUSY);
