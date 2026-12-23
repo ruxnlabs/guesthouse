@@ -1302,7 +1302,9 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 Some(Event::Line(seq, line, done)) if seq == epoch => {
                     let _ = done.send(());
                     if let Some(sess) = &mut session {
-                        if line == "stopped" {
+                        if sess.connection.is_leftover(&line) {
+                            // Still the last viewer's.
+                        } else if line == "stopped" {
                             finished = true;
                         } else {
                             sess.line(&s, &desktop, &line, seen_focus_seq)?;
