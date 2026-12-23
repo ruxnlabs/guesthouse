@@ -109,9 +109,7 @@ fn parse_guest_idle(socket: &Path) -> GuestSignals {
     (input, sessions, power, Some(network))
 }
 
-fn parse_guest_reply(
-    reply: &Value,
-) -> (Signal<Input>, Signal<u32>, Signal<Vec<PowerRequest>>, Option<Signal<u64>>) {
+fn parse_guest_reply(reply: &Value) -> GuestSignals {
     let input = if reply.get("nobody_logged_in").and_then(Value::as_bool) == Some(true) {
         Ok(Input::NobodyLoggedIn)
     } else if let Some(secs) = reply.get("input_seconds").and_then(Value::as_i64) {

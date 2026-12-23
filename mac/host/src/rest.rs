@@ -247,10 +247,7 @@ impl Tracker {
             self.clear();
             return false;
         }
-        if self.last_opening.is_some_and(|at| now.saturating_duration_since(at) < wait) {
-            return false;
-        }
-        true
+        self.last_opening.is_none_or(|at| now.saturating_duration_since(at) >= wait)
     }
 
     #[cfg(test)]
