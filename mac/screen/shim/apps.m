@@ -10,6 +10,8 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) GHScreenCallbacks cb;
 @property(nonatomic,copy) NSDictionary *cell;
 @property(nonatomic,strong) CAMetalLayer *picture;
+@property(nonatomic,weak) GHMetalPresenter *presenter;
+@property(nonatomic,strong) GHAppTarget *target;
 @property(nonatomic,strong) NSImage *icon;
 @property(nonatomic) double ratio;
 @property(nonatomic) BOOL syncing;
@@ -31,6 +33,7 @@ static char *(*appPins)(const char *);
 static NSImage *originalIcon;
 static NSString *lastFocus;
 static BOOL blocked;
+static BOOL layingOut;
 static BOOL suspended;
 static NSString *connectionNotice;
 static NSWindow *waiting;
@@ -65,6 +68,37 @@ static NSImage *dockIcon(NSImage *icon) {
 
 static GHCellView *viewOf(NSWindow *window) {
     return (GHCellView *)window.contentView;
+}
+
+// An occluded layer can wait a second for a drawable on the one thread all windows share.
+static void publishTargets(GHMetalPresenter *presenter, GHScreenCallbacks cb) {
+    if (!windows || layingOut) return;
+    NSMutableArray *targets = [NSMutableArray array];
+    if (!blocked && !NSApp.hidden) {
+        for (NSWindow *win in windows.allValues) {
+            GHAppTarget *target = viewOf(win).target;
+            if (target && win.visible && !win.miniaturized && win.onActiveSpace &&
+                (win.occlusionState & NSWindowOcclusionStateVisible)) [targets addObject:target];
+        }
+    }
+    presenter.appTargets = blocked ? nil : targets;
+    if (cb.on_app_targets) cb.on_app_targets(cb.ctx, targets.count > 0);
+}
+
+static void watchVisibility(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void (^changed)(NSNotification *) = ^(NSNotification *note) {
+            (void)note;
+            GHCellView *view = viewOf(windows.allValues.firstObject);
+            if (view) publishTargets(view.presenter, view.cb);
+        };
+        for (NSNotificationName name in @[NSApplicationDidHideNotification, NSApplicationDidUnhideNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:NSApp
+                queue:NSOperationQueue.mainQueue usingBlock:changed];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:changed];
+    });
 }
 
 @implementation GHCellView
@@ -151,8 +185,15 @@ static GHCellView *viewOf(NSWindow *window) {
     (void)note;
     if (!_syncing) ask(@"minimize", _cell[@"id"]);
 }
-- (void)windowDidDeminiaturize:(NSNotification *)note {
+- (void)windowDidChangeOcclusionState:(NSNotification *)note {
     (void)note;
+    if (_cell) publishTargets(_presenter, _cb);
+}
+- (void)windowDidMiniaturize:(NSNotification *)note {
+    [self windowDidChangeOcclusionState:note];
+}
+- (void)windowDidDeminiaturize:(NSNotification *)note {
+    [self windowDidChangeOcclusionState:note];
     if (!_syncing) ask(@"restore", _cell[@"id"]);
 }
 - (void)windowDidResize:(NSNotification *)note {
@@ -396,6 +437,7 @@ static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
     win.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
     GHCellView *view = [[GHCellView alloc] initWithFrame:(NSRect){NSZeroPoint,size}];
     view.cb = ui->view.cb;
+    view.presenter = ui->presenter;
     view.wantsLayer = YES;
     view.picture = [CAMetalLayer layer];
     [GHMetalPresenter configureMetalLayer:view.picture device:ui->presenter.metalLayer.device format:GH_FMT_BGRA8];
@@ -421,6 +463,7 @@ static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
 static void removeWindow(NSString *key) {
     NSWindow *win = windows[key];
     [viewOf(win) clearPendingKeys];
+    viewOf(win).target = nil;
     viewOf(win).cell = nil;
     [win.parentWindow removeChildWindow:win];
     // AppKit hides a child with its parent and shows the parent again with the
@@ -431,6 +474,7 @@ static void removeWindow(NSString *key) {
 }
 
 static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
+    layingOut = YES;
     blocked = [layout[@"blocked"] boolValue];
     [covered removeAllObjects];
     NSArray *cells = layout[@"cells"];
@@ -439,7 +483,6 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     if (!(ratio >= 1 && ratio <= 5)) ratio = 1;
     NSSet *present = [NSSet setWithArray:[cells valueForKey:@"id"]];
     for (NSString *key in windows.allKeys) if (![present containsObject:key]) removeWindow(key);
-    NSMutableArray *targets = [NSMutableArray array];
     NSString *focus = nil;
     for (NSDictionary *cell in cells) {
         NSString *key = cell[@"id"];
@@ -467,6 +510,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         if (!win) windows[key] = win = createWindow(ui, cell, size);
         GHCellView *view = viewOf(win);
         view.syncing = YES;
+        view.target = nil;
         NSDictionary *old = view.cell;
         view.cell = cell;
         if (win.keyWindow && [old[@"focus"] boolValue] && ![cell[@"focus"] boolValue]) {
@@ -505,7 +549,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
             target.layer = view.picture;
             target.screen = CGSizeMake([layout[@"screen"][@"w"] doubleValue], [layout[@"screen"][@"h"] doubleValue]);
             target.crop = CGRectMake([r[@"x"] doubleValue], [r[@"y"] doubleValue], [r[@"w"] doubleValue], [r[@"h"] doubleValue]);
-            [targets addObject:target];
+            view.target = target;
         }
         view.syncing = NO;
     }
@@ -529,7 +573,8 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     }
     refreshStatus();
     if (blocked && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
-    ui->presenter.appTargets = blocked ? nil : targets;
+    layingOut = NO;
+    publishTargets(ui->presenter, ui->view.cb);
     if (blocked) [ui->window makeKeyAndOrderFront:nil];
     else if (ui->window.visible) [ui->window orderOut:nil];
     if (focus && !suspended && ![focus isEqual:lastFocus] && NSApp.active) {
@@ -550,6 +595,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         appPins = ui->view.cb.app_pins;
     }
     if (msg[@"begin"]) {
+        watchVisibility();
         originalIcon = NSApp.applicationIconImage;
         windows = [NSMutableDictionary dictionary];
         covered = [NSMutableDictionary dictionary];
@@ -558,6 +604,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         refreshStatus();
         [ui->window orderOut:nil];
     } else if (msg[@"desktop"]) {
+        layingOut = YES;
         if (windows) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
         // Make the desktop drawable before the presenter can take the last frame again.
         // A cancelled launch can still have the ordinary layer's original picture.
@@ -566,12 +613,15 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         showStatus(nil);
         if (windows) NSApp.applicationIconImage = originalIcon;
         windows = nil;
+        layingOut = NO;
         covered = nil;
         blocked = NO;
         suspended = NO;
         connectionNotice = nil;
         lastFocus = nil;
         ui->presenter.appTargets = nil;
+        GHScreenCallbacks cb = ui->view.cb;
+        if (cb.on_app_targets) cb.on_app_targets(cb.ctx, false);
         [ui->window makeKeyAndOrderFront:nil];
         ui->view.cb.on_visible(ui->view.cb.ctx, true);
     } else if (msg[@"notice"] && windows) {

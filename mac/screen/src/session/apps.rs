@@ -116,6 +116,23 @@ pub(super) unsafe extern "C" fn pins(folder: *const c_char) -> *mut c_char {
     unsafe { libc::strdup(cstr(&data).as_ptr()) }
 }
 
+pub(super) unsafe extern "C" fn targets(ctx: *mut c_void, visible: bool) {
+    let Some(s) = (unsafe { callbacks::weak_session(ctx) }) else { return };
+    let drawing = s.apps_visible.swap(visible, Ordering::AcqRel);
+    let mut m = s.metal.0.lock().unwrap();
+    if visible {
+        // Even when another window kept drawing, this one needs the last frame again.
+        if drawing {
+            m.redraw = true;
+        } else {
+            m.uncover(true);
+        }
+        s.metal.1.notify_one();
+    } else if s.covered() {
+        m.was_covered = true;
+    }
+}
+
 fn program(key: &str) -> Option<Request> {
     if !control::program_key(key) {
         return None;
@@ -182,7 +199,7 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
         }
         // The layout can follow the last frame of an idle desktop. Replay the
         // still-held slot in order on the same queue, without copying its pixels.
-        if s.use_metal.load(Ordering::Acquire) {
+        if s.use_metal.load(Ordering::Acquire) && !s.apps_visible.load(Ordering::Acquire) {
             s.metal.0.lock().unwrap().redraw = true;
             s.metal.1.notify_one();
         }

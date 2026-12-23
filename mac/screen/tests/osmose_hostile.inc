@@ -174,7 +174,8 @@
     }
     printf("churn: 6 layouts of 32 rebuilt windows %.0f ms, worst %.0f ms\n",
         (CACurrentMediaTime() - h_start) * 1e3, h_worst * 1e3);
-    H_CHECK(windows.count == 32 && ui.presenter.appTargets.count == 32, "32 windows rebuilt six times");
+    checkTargets(32);
+    H_CHECK(windows.count == 32, "32 windows rebuilt six times");
 
     // 8. Frames on another thread while the guest adds, removes and renumbers windows.
     NSDictionary *h_left = h_cell(1, 1, @{@"cell":@{@"x":@0,@"y":@0,@"w":@478,@"h":@591}});

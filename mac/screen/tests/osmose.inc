@@ -56,14 +56,41 @@ third[@"focus"] = @NO;
 layout(@[editor, explorer, third]);
 NSMenu *dock = GHAppsDockMenu();
 NSInteger pos = [dock indexOfItemWithRepresentedObject:@"8"];
-assert(pos >= 0 && !windows[@"8"] && ui.presenter.appTargets.count == 2);
+// The replay can run behind another app. Even then every shown cell has a crop.
+GHMetalPresenter *cellPresenter = ui.presenter;
+void (^checkTargets)(NSUInteger) = ^(NSUInteger expected) {
+    NSUInteger crops = 0, visible = 0;
+    for (NSWindow *win in windows.allValues) {
+        GHAppTarget *crop = viewOf(win).target;
+        if (!crop) continue;
+        crops++;
+        BOOL seen = win.visible && !win.miniaturized && win.onActiveSpace && !NSApp.hidden &&
+            (win.occlusionState & NSWindowOcclusionStateVisible);
+        assert([cellPresenter.appTargets containsObject:crop] == seen);
+        visible += seen;
+    }
+    assert(crops == expected && cellPresenter.appTargets.count == visible);
+};
+assert(pos >= 0 && !windows[@"8"]);
+checkTargets(2);
 int previous = focused;
 [dock performActionForItemAtIndex:pos];
 assert(focused == previous + 1 && !windows[@"8"]);
 third[@"state"] = @"shown";
 third[@"cell"] = @{@"x":@0,@"y":@800,@"w":@360,@"h":@250};
 layout(@[editor, explorer, third]);
-assert(windows[@"8"].visible && ui.presenter.appTargets.count == 3 && !covered.count);
+assert(windows[@"8"].visible && !covered.count);
+checkTargets(3);
+NSWindow *hiddenCell = windows[@"8"];
+[hiddenCell orderOut:nil];
+[viewOf(hiddenCell) windowDidChangeOcclusionState:
+    [NSNotification notificationWithName:NSWindowDidChangeOcclusionStateNotification object:hiddenCell]];
+checkTargets(3);
+assert(![cellPresenter.appTargets containsObject:viewOf(hiddenCell).target]);
+[hiddenCell orderFront:nil];
+[viewOf(hiddenCell) windowDidChangeOcclusionState:
+    [NSNotification notificationWithName:NSWindowDidChangeOcclusionStateNotification object:hiddenCell]];
+checkTargets(3);
 assert(GHAppsDockMenu().numberOfItems == 5);
 layout(@[editor, explorer]);
 assert([GHAppsDockMenu() indexOfItemWithRepresentedObject:@"8"] == -1);

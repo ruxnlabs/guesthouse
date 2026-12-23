@@ -95,6 +95,7 @@ pub struct ScreenSession {
     frames: Mutex<FrameState>,
     layer_idle: Condvar,
     visible: AtomicBool,
+    apps_visible: AtomicBool,
     fullscreen: AtomicBool,
     apps: AtomicBool,
     route_override: RouteOverride,
@@ -194,6 +195,7 @@ impl ScreenSession {
                 on_output_retry: Some(cb_output_retry),
                 on_will_terminate: Some(cb_will_terminate),
                 app_pins: Some(apps::pins),
+                on_app_targets: Some(apps::targets),
             };
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let ui = unsafe {
@@ -226,6 +228,7 @@ impl ScreenSession {
                 sub: Mutex::new(0),
                 layer_idle: Condvar::new(),
                 visible: AtomicBool::new(false),
+                apps_visible: AtomicBool::new(false),
                 fullscreen: AtomicBool::new(false),
                 route_override,
                 metal_cursor_env: metal_cfg.metal_cursor,
@@ -299,9 +302,9 @@ impl ScreenSession {
         }
     }
 
-    /// Nobody can see the machine's window. App windows are other windows, so with them it draws.
+    /// The desktop and its app windows report occlusion independently.
     fn covered(&self) -> bool {
-        !self.visible.load(Ordering::Acquire) && !self.apps.load(Ordering::Acquire)
+        !self.visible.load(Ordering::Acquire) && !self.apps_visible.load(Ordering::Acquire)
     }
 
     fn present_loop(self: &Arc<Self>) {

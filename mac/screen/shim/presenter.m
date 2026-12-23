@@ -429,6 +429,7 @@ static id<MTLRenderPipelineState> make_pipeline(
             if (!batch) return NO;
             if (event) [batch encodeWaitForEvent:event value:waitValue];
             for (GHAppTarget *target in targets) {
+                if (targets != self.appTargets) break;
                 CGRect rect = target.crop;
                 if (target.screen.width != tex.width || target.screen.height != tex.height ||
                     rect.origin.x < 0 || rect.origin.y < 0 || rect.size.width < 1 || rect.size.height < 1 ||
