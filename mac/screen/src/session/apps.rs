@@ -170,6 +170,36 @@ fn program(key: &str) -> Option<Request> {
     Some(Request::Launch(launch))
 }
 
+fn text_requests(payload: &str) -> Vec<Request> {
+    let (cell_id, text) = match payload.split_once('\n') {
+        Some((cell_id, text)) => (cell_id, text),
+        None => ("", payload),
+    };
+    if text.is_empty()
+        || text.chars().any(char::is_control)
+        || text.encode_utf16().count() > 4096
+        || (!cell_id.is_empty() && !cell_id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut chunk = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let need = ch.len_utf16();
+        if units + need > 128 && !chunk.is_empty() {
+            out.push(Request::Text { id: cell_id.to_owned(), text: std::mem::take(&mut chunk) });
+            units = 0;
+        }
+        chunk.push(ch);
+        units += need;
+    }
+    if !chunk.is_empty() {
+        out.push(Request::Text { id: cell_id.to_owned(), text: chunk });
+    }
+    out
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w: i32, h: i32) {
     let Some(tx) = EVENTS.get() else { return };
@@ -192,10 +222,12 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
             return;
         }
         b"text" => {
-            if id.is_empty() || id.encode_utf16().count() > 128 || id.chars().any(char::is_control) {
-                return;
+            for req in text_requests(&id) {
+                if tx.try_send(Event::Ask(req)).is_err() {
+                    break;
+                }
             }
-            Event::Ask(Request::Text { text: id })
+            return;
         }
         b"minimize" => Event::Ask(Request::Minimize { id }),
         b"restore" => Event::Ask(Request::Restore { id }),
@@ -1858,11 +1890,17 @@ mod tests {
         let (socket, peer) = UnixStream::pair().unwrap();
         let mut reader = BufReader::new(peer);
         let mut session = Session::new(socket, program("notepad.exe").unwrap());
-        session.ask(Request::Text { text: "@é€😀".into() }).unwrap();
+        session.ask(Request::Text { id: "65814".into(), text: "@é€😀".into() }).unwrap();
         let line = control::record(&mut reader, 1024).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-            json!({"t":"text","n":1,"text":"@é€😀"})
+            json!({"id":"65814","t":"text","n":1,"text":"@é€😀"})
+        );
+        session.ask(Request::Text { id: String::new(), text: "ok".into() }).unwrap();
+        let legacy = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&legacy).unwrap(),
+            json!({"t":"text","n":2,"text":"ok"})
         );
         let now = Instant::now();
         assert!(session.connection.receive("ready", now).unwrap().is_none());
@@ -1873,6 +1911,37 @@ mod tests {
             panic!("expected answer")
         };
         assert!(!a.ok && !session.launches.contains(&a.re));
+    }
+
+    #[test]
+    fn app_windows_text_action_splits_long_unicode_at_scalar_boundaries() {
+        let emoji65 = "😀".repeat(65);
+        let reqs = text_requests(&format!("65814\n{emoji65}"));
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0],
+            Request::Text { id: "65814".into(), text: "😀".repeat(64) }
+        );
+        assert_eq!(reqs[1], Request::Text { id: "65814".into(), text: "😀".into() });
+
+        let shifted = format!("a{}", "😀".repeat(65));
+        let reqs = text_requests(&format!("65814\n{shifted}"));
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0],
+            Request::Text { id: "65814".into(), text: format!("a{}", "😀".repeat(63)) }
+        );
+        assert_eq!(reqs[1], Request::Text { id: "65814".into(), text: "😀😀".into() });
+        for req in &reqs {
+            let Request::Text { text, .. } = req else { panic!() };
+            assert!(text.encode_utf16().count() <= 128);
+        }
+        assert!(text_requests("bad\nabc").is_empty());
+        assert!(text_requests("65814\nab\nc").is_empty());
+        assert_eq!(
+            text_requests("legacy"),
+            vec![Request::Text { id: String::new(), text: "legacy".into() }]
+        );
     }
 
     #[test]

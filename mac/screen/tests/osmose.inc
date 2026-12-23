@@ -473,15 +473,34 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert([input performKeyEquivalent:deZ] && keys == k0 + 4 && ups == u0 + 4);
     // Cmd+Shift+W closes the window (even on Russian layout).
     assert([input performKeyEquivalent:ruShiftW]);
-    // NSTextInputClient dead-key marked state and Unicode commit.
+    // NSTextInputClient dead-key marked state and Unicode commit (carries target window id).
+    [textActions removeAllObjects];
     [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
     assert(input.hasMarkedText && input.markedRange.length == 1 && !input.markedPill.hidden);
     input.textInserted = NO;
     [input insertText:@"é" replacementRange:NSMakeRange(NSNotFound, 0)];
     assert(!input.hasMarkedText && input.markedPill.hidden && input.textInserted);
+    assert(textActions.count == 1 && [textActions[0] isEqual:@"2\né"]);
     input.textInserted = NO;
     [input insertText:@"\n" replacementRange:NSMakeRange(NSNotFound, 0)];
-    assert(!input.textInserted);
+    assert(!input.textInserted && textActions.count == 1);
+    // Reviewer #7: >128 UTF-16 units (65 emoji = 130 units, and "a"+65 emoji = 131 units) split at scalar boundaries.
+    NSMutableString *emoji65 = [NSMutableString string];
+    for (int i = 0; i < 65; i++) [emoji65 appendString:@"😀"];
+    [textActions removeAllObjects];
+    input.textInserted = NO;
+    [input insertText:emoji65 replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.textInserted && textActions.count == 2);
+    assert([textActions[0] hasPrefix:@"2\n"] && [textActions[1] hasPrefix:@"2\n"]);
+    NSString *ch0 = [textActions[0] substringFromIndex:2], *ch1 = [textActions[1] substringFromIndex:2];
+    assert(ch0.length == 128 && ch1.length == 2 && [[ch0 stringByAppendingString:ch1] isEqual:emoji65]);
+    NSString *shifted65 = [@"a" stringByAppendingString:emoji65];
+    [textActions removeAllObjects];
+    input.textInserted = NO;
+    [input insertText:shifted65 replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.textInserted && textActions.count == 2);
+    NSString *s0 = [textActions[0] substringFromIndex:2], *s1 = [textActions[1] substringFromIndex:2];
+    assert(s0.length == 127 && s1.length == 4 && [[s0 stringByAppendingString:s1] isEqual:shifted65]);
     // Option press alone does not forward LeftAlt to Windows.
     NSEvent *optDown = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber context:nil

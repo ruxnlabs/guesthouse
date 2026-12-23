@@ -372,12 +372,38 @@ static BOOL isInputMethodActive(void) {
 }
 
 static BOOL isPrintableText(NSString *text) {
-    if (!text.length || text.length > 128) return NO;
+    if (!text.length || text.length > 4096) return NO;
     for (NSUInteger i = 0; i < text.length; i++) {
         unichar c = [text characterAtIndex:i];
         if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)) return NO;
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= text.length) return NO;
+            unichar lo = [text characterAtIndex:i + 1];
+            if (lo < 0xDC00 || lo > 0xDFFF) return NO;
+            i++;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return NO;
+        }
     }
     return YES;
+}
+
+static void sendTextChunks(NSString *cellId, NSString *text) {
+    NSString *prefix = cellId.length ? [cellId stringByAppendingString:@"\n"] : @"\n";
+    NSUInteger offset = 0, total = text.length;
+    while (offset < total) {
+        NSUInteger len = MIN((NSUInteger)128, total - offset);
+        // Never split a UTF-16 surrogate pair across chunks.
+        if (len < total - offset) {
+            unichar last = [text characterAtIndex:offset + len - 1];
+            if (last >= 0xD800 && last <= 0xDBFF) len--;
+        }
+        if (len == 0) break;
+        NSString *chunk = [text substringWithRange:NSMakeRange(offset, len)];
+        NSString *payload = [prefix stringByAppendingString:chunk];
+        if (payload.UTF8String) gh_apps_action("text", payload.UTF8String, 0, 0);
+        offset += len;
+    }
 }
 
 @implementation GHCellView
@@ -926,7 +952,7 @@ static BOOL isPrintableText(NSString *text) {
             _altForwarded = NO;
             [self syncModifiers:NSEvent.modifierFlags includeOption:NO];
         }
-        gh_apps_action("text", text.UTF8String, 0, 0);
+        sendTextChunks(_cell[@"id"], text);
     }
 }
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
