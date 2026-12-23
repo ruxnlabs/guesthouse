@@ -50,8 +50,7 @@ fn is_package_name(name: &str) -> bool {
 fn is_publisher_id(publisher: &str) -> bool {
     publisher.len() == PUBLISHER_LEN
         && publisher.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                && !matches!(b.to_ascii_lowercase(), b'i' | b'l' | b'o' | b'u')
+            b.is_ascii_alphanumeric() && !matches!(b.to_ascii_lowercase(), b'i' | b'l' | b'o' | b'u')
         })
 }
 

@@ -2,9 +2,7 @@
 //! ApplicationFrameHost windows whose CoreWindow child attaches late.
 
 #[cfg(any(windows, test))]
-pub use guesthouse_basics::aumid::{
-    AUMID_PREFIX, has_aumid_prefix, is_packaged_aumid, packaged_shell_path,
-};
+pub use guesthouse_basics::aumid::{AUMID_PREFIX, has_aumid_prefix, is_packaged_aumid, packaged_shell_path};
 
 /// Initial scans an ApplicationFrameHost waits for its CoreWindow before a temporary fallback.
 pub const ID_TRIES_MOST: i32 = 3;
