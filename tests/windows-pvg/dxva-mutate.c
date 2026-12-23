@@ -24,6 +24,37 @@ static void mutate(void *data, size_t size)
 		bytes[random_word() % size] ^= (uint8_t)random_word();
 }
 
+static void test_av1_grid(DXVA_PicParams_AV1 d)
+{
+	static struct dxva_av1 a;
+	struct bs_writer au = {0};
+	uint8_t data[4] = {0};
+	DXVA_Tile_AV1 tiles[4];
+	for (int i = 0; i < 4; i++)
+		tiles[i] = (DXVA_Tile_AV1){ .row = i / 2, .column = i % 2, .DataOffset = i, .DataSize = 1 };
+	d.width = d.max_width = 7680;
+	d.height = d.max_height = 4320;
+	d.tiles.cols = d.tiles.rows = 2;
+	for (int large = 0; large < 2; large++) {
+		d.coding.use_128x128_superblock = large;
+		d.tiles.widths[0] = 60 >> large;
+		d.tiles.heights[0] = 34 >> large;
+		assert(dxva_av1_build(&a, &au, &d, tiles, 4, data, sizeof(data), 7680, 4320));
+		assert(a.params.pic_info_fields.bits.uniform_tile_spacing_flag);
+		bs_free(&au);
+		av1_forget(&a.state);
+	}
+	d.coding.superres = 1;
+	d.superres_denom = 16;
+	d.tiles.widths[0] = 15;
+	assert(dxva_av1_params(&a.params, &d) && a.params.pic_info_fields.bits.uniform_tile_spacing_flag);
+	d.tiles.heights[0]--;
+	assert(dxva_av1_params(&a.params, &d) && !a.params.pic_info_fields.bits.uniform_tile_spacing_flag);
+	// Five superblocks split into 2, 2 and 1.
+	assert(dxva_uniform_tiles(5, 3, (uint16_t[]){1, 1}));
+	assert(!dxva_uniform_tiles(5, 3, (uint16_t[]){1, 0}));
+}
+
 int main(void)
 {
 	static struct dxva_av1 a;
@@ -41,6 +72,7 @@ int main(void)
 	key.quantization.qm_y = 255;
 	key.coding.tx_mode = 2;
 	key.superres_denom = 8;
+	test_av1_grid(key);
 	unsigned written = 0;
 	for (int i = 0; i < 250000; i++) {
 		DXVA_PicParams_VP9 p = { .width = 128, .height = 96 };

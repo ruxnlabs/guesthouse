@@ -60,6 +60,19 @@ static void dxva_grain(VAFilmGrainStructAV1 *g, const DXVA_PicParams_AV1 *d)
 #undef F
 }
 
+// DXVA gives the superblock spans, but no uniform_tile_spacing_flag.
+// AV1 divides by a power of two, rounding up and shortening the last
+// tile. A short last tile may even reduce the number of tiles.
+static bool dxva_uniform_tiles(uint32_t sbs, uint32_t count, const uint16_t *minus_1)
+{
+	uint32_t log2 = av1_log2_up(1, count);
+	uint32_t span = (sbs + (1u << log2) - 1) >> log2;
+	if ((sbs + span - 1) / span != count) return false;
+	for (uint32_t i = 0; i + 1 < count; i++)
+		if (minus_1[i] + 1u != span) return false;
+	return true;
+}
+
 static bool dxva_av1_params(VADecPictureParameterBufferAV1 *p, const DXVA_PicParams_AV1 *d)
 {
 	if (d->seq_profile || d->bitdepth != 8 || d->format.mono_chrome ||
@@ -77,7 +90,7 @@ static bool dxva_av1_params(VADecPictureParameterBufferAV1 *p, const DXVA_PicPar
 	p->tile_cols = d->tiles.cols;
 	p->tile_rows = d->tiles.rows;
 	p->context_update_tile_id = d->tiles.context_update_id;
-	// Explicit spacing. The writer derives the last size from the frame.
+	// The writer derives the last size from the frame.
 	for (int i = 0; i + 1 < p->tile_cols; i++) {
 		if (!d->tiles.widths[i]) return false;
 		p->width_in_sbs_minus_1[i] = d->tiles.widths[i] - 1;
@@ -108,6 +121,14 @@ static bool dxva_av1_params(VADecPictureParameterBufferAV1 *p, const DXVA_PicPar
 	P(force_integer_mv) = d->coding.integer_mv;
 	P(allow_intrabc) = d->coding.intrabc;
 	P(use_superres) = d->coding.superres;
+	uint32_t width = d->width, sb = S(use_128x128_superblock) ? 128 : 64;
+	if (P(use_superres)) {
+		if (d->superres_denom < 9 || d->superres_denom > 16) return false;
+		width = (width * 8 + d->superres_denom / 2) / d->superres_denom;
+	}
+	P(uniform_tile_spacing_flag) =
+		dxva_uniform_tiles((width + sb - 1) / sb, p->tile_cols, p->width_in_sbs_minus_1) &&
+		dxva_uniform_tiles((d->height + sb - 1) / sb, p->tile_rows, p->height_in_sbs_minus_1);
 	P(allow_high_precision_mv) = d->coding.high_precision_mv;
 	P(is_motion_mode_switchable) = d->coding.switchable_motion_mode;
 	P(use_ref_frame_mvs) = d->coding.use_ref_frame_mvs;
