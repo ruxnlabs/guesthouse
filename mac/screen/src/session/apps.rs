@@ -372,15 +372,14 @@ fn wait_for_ui(s: &ScreenSession, applied: mpsc::Receiver<()>) {
 fn reader(stream: UnixStream, seq: u64, tx: mpsc::SyncSender<Event>) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stream);
-        let mut ready = control::wait_ready(&mut reader).is_ok().then(|| "ready".to_owned());
-        while let Some(line) =
-            ready.take().or_else(|| control::record(&mut reader, cells::MOST_LINE_BYTES).ok())
-        {
+        let mut next = control::wait_ready(&mut reader).map(|()| "ready".to_owned());
+        while let Ok(line) = next {
             // Only one record from this reader may occupy the event queue.
             let (done, consumed) = mpsc::channel();
             if tx.send(Event::Line(seq, line, done)).is_err() || consumed.recv().is_err() {
                 return;
             }
+            next = control::record(&mut reader, cells::MOST_LINE_BYTES);
         }
         let _ = tx.send(Event::Gone(seq));
     });

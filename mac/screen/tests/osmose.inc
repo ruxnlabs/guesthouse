@@ -1513,6 +1513,23 @@ puts("Third program selectable in Dock before its first picture, then visible an
     drain();
     assert(bridgeCaptured && GHAppsOwnKeyboard());
 
+    // While the prompt shows, the desktop has the keyboard. Nothing of Osmose takes it away: not a
+    // window that hears late that it is no longer key, nor Command+Tab.
+    update(bridgeUI, @{@"blocked":@YES, @"cells":@[editor]});
+    captureKeyboard(NULL);
+    drain();
+    GHAppsSetCursorHost(screen);
+    bridgeKey = true;
+    [input windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:fixture]];
+    assert(bridgeCaptured && bridgeKey && !GHAppsOwnKeyboard());
+    GHAppsApplicationActiveChanged(NO, tv.cb);
+    assert(bridgeCaptured && desktop.firstResponder == screen);
+    GHAppsApplicationActiveChanged(YES, tv.cb);
+    update(bridgeUI, @{@"blocked":@NO, @"cells":@[editor]});
+    drain();
+    assert(bridgeCaptured && GHAppsOwnKeyboard());
+    GHAppsSetCursorHost(nil);
+
     // A short pause releases the bridge before a suspended notice reaches the viewer.
     [input mouseDown:mouse(NSEventTypeLeftMouseDown, shift)];
     [input keyDown:mkKey(NSEventTypeKeyDown, 123, shift, @"\uf702", NO)];
@@ -1598,6 +1615,17 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert(activationRequests == beforeClick + 1);
     assert(guest.count == 2 && guest.events[0].flags == leftAlt);
     assert(!guest.buttons && !guest.flags);
+
+    // Such a click takes the keyboard although no window of Osmose is key. A prompt has to get it back.
+    fixtureNotKey = YES;
+    [menu mouseDown:mouse(NSEventTypeLeftMouseDown, 0)];
+    [menu mouseUp:mouse(NSEventTypeLeftMouseUp, 0)];
+    assert(!keyOsmoseWindow() && GHAppsOwnKeyboard());
+    update(bridgeUI, @{@"blocked":@YES, @"cells":@[editor, popup]});
+    assert(!GHAppsOwnKeyboard());
+    update(bridgeUI, @{@"blocked":@NO, @"cells":@[editor, popup]});
+    fixtureNotKey = NO;
+    drain();
     fixtureActive = @YES;
     GHAppsApplicationActiveChanged(YES, tv.cb);
     layout(@[editor]);

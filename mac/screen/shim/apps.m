@@ -171,7 +171,9 @@ static BOOL captureGuestKeyboard(GHScreenCallbacks cb) {
 
 static void releaseGuestKeyboard(GHScreenCallbacks cb) {
     physicalModifiers = 0;
-    if (appsCaptured && cb.on_key) {
+    // The desktop window has it, as during a UAC prompt, and gives it up by itself.
+    if (!appsCaptured) return;
+    if (cb.on_key) {
         for (NSNumber *n in downKeys.allObjects) cb.on_key(cb.ctx, n.unsignedShortValue, false, false);
     }
     if (cb.on_release_keyboard) cb.on_release_keyboard(cb.ctx, true);
@@ -902,7 +904,8 @@ static BOOL buttonUp(NSEventType type) {
     [self discardMarked];
     if (lastFocus == self.window) lastFocus = nil;
     releaseGuestKeyboard(_cb);
-    if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
+    // This can come after the desktop window has become key.
+    if (_cb.on_window_key_changed && !cursorHost.window.keyWindow) _cb.on_window_key_changed(_cb.ctx, false);
     if (windows && _cell && !layingOut) scheduleBlur();
 }
 - (void)windowWillBeginSheet:(NSNotification *)note {
@@ -2254,8 +2257,11 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     }
     layingOut = NO;
     publishTargets(ui->presenter, ui->view.cb);
-    if (blocked) [ui->window makeKeyAndOrderFront:nil];
-    else if (ui->window.visible) [ui->window orderOut:nil];
+    if (blocked) {
+        // A click on a popup can have it without any window being key.
+        releaseGuestKeyboard(ui->view.cb);
+        [ui->window makeKeyAndOrderFront:nil];
+    } else if (ui->window.visible) [ui->window orderOut:nil];
     wantedFocus = windows[focus];
     if (!wantedFocus) lastFocus = nil;
     applyFocus();

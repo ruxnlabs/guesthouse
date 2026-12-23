@@ -47,10 +47,11 @@ static int activationRequests;
 @end
 
 static int fixtureSendKeyUps;
+static BOOL fixtureNotKey;
 @interface GHFixtureWindow : NSPanel
 @end
 @implementation GHFixtureWindow
-- (BOOL)isKeyWindow { return YES; }
+- (BOOL)isKeyWindow { return !fixtureNotKey; }
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (void)sendEvent:(NSEvent *)event {
     if (event.type == NSEventTypeKeyUp) fixtureSendKeyUps++;
@@ -88,7 +89,7 @@ static struct {
 } guest;
 static bool recording;
 static GHScreenUI *bridgeUI;
-static bool bridgeCaptured, bridgePaused;
+static bool bridgeCaptured, bridgePaused, bridgeKey;
 
 static void recordStroke(int code, bool down, bool repeat) {
     if (!recording) return;
@@ -167,6 +168,7 @@ static void done(void *ctx, uint32_t gen, uint32_t slot) {
 }
 
 static void flag(void *ctx, bool value) { (void)ctx; (void)value; }
+static void keyChanged(void *ctx, bool value) { (void)ctx; bridgeKey = value; }
 static void on_flags(void *ctx, uint16_t code, uint64_t flags) {
     (void)ctx;
     if (!bridgeCaptured || bridgePaused) return;
@@ -213,7 +215,7 @@ int main(void) {
         TestView *tv = [[TestView alloc] initWithFrame:NSMakeRect(0, 0, 500, 380)];
         tv.wantsLayer = YES;
         tv.cb = (GHScreenCallbacks){
-            .on_window_key_changed = flag,
+            .on_window_key_changed = keyChanged,
             .on_capture_keyboard = captureKeyboard,
             .on_release_keyboard = releaseKeyboard,
             .on_key = key,
