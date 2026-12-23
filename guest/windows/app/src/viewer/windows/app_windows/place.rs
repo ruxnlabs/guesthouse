@@ -133,18 +133,15 @@ impl Helper {
                 c.in_at = now + INSET_FIRST_MS;
             }
         }
-        let (ov_w, ov_h) = (self.ov_w, self.ov_h);
+        self.size_cell(h, now);
+    }
+
+    pub fn size_cell(&mut self, h: Hwnd, now: i64) {
         let c = &mut self.cells[h];
-        let want_w = (sw - c.in_l - c.in_r).min(ov_w);
-        let want_h = (sh - c.in_t - c.in_b).min(ov_h);
+        let want_w = (c.src_w - c.in_l - c.in_r).min(self.ov_w);
+        let want_h = (c.src_h - c.in_t - c.in_b).min(self.ov_h);
         c.thumb_dirty = true;
-        if !c.placed {
-            c.cell_w = want_w;
-            c.cell_h = want_h;
-            return;
-        }
-        // it never fits "in place": it lies over its window
-        if c.on_site {
+        if !c.placed || c.on_site {
             c.cell_w = want_w;
             c.cell_h = want_h;
             c.move_at = 0;
@@ -159,11 +156,8 @@ impl Helper {
             let c = &mut self.cells[h];
             c.cell_w = c.cell_w.min(want_w);
             c.cell_h = c.cell_h.min(want_h);
-            c.want_w = want_w;
-            c.want_h = want_h;
-            c.move_at = now + SETTLE_MS;
-            if c.move_at == 0 {
-                c.move_at = 1;
+            if c.move_at == 0 || c.move_at > now {
+                c.move_at = now + SETTLE_MS;
             }
         } else {
             let c = &mut self.cells[h];
@@ -183,35 +177,21 @@ impl Helper {
 
     // Moves cells whose resize settled. This is the only time a cell moves because of its own size.
     pub fn settle(&mut self, now: i64) {
-        let (ov_w, ov_h) = (self.ov_w, self.ov_h);
         for h in self.cells.keys() {
-            {
-                let c = &mut self.cells[h];
-                if c.move_at == 0 || now < c.move_at {
-                    continue;
-                }
-                c.move_at = 0;
-                c.thumb_dirty = true;
-                // Unmaximize and HoldZoomed ask for a move with no size of their own: the window's picture is the size. A size wanted
-                // before and left over made the cell that size for good, as the picture's size did not change again (the cell of
-                // Word at 0x0, measured; a left-over size is the inferred cause of Word left an overflow cell once).
-                if c.want_w <= 0 || c.want_h <= 0 {
-                    c.want_w = (c.src_w - c.in_l - c.in_r).min(ov_w);
-                    c.want_h = (c.src_h - c.in_t - c.in_b).min(ov_h);
-                }
+            let c = &self.cells[h];
+            if c.move_at == 0 || now < c.move_at {
+                continue;
             }
-            let (overflow, want_w, want_h) = {
-                let c = &self.cells[h];
-                (c.overflow, c.want_w, c.want_h)
-            };
-            let c_fits = !overflow && self.fits_in_place(h, want_w, want_h);
+            // Only the latest measured picture counts, also after a refused resize.
+            let w = (c.src_w - c.in_l - c.in_r).min(self.ov_w);
+            let height = (c.src_h - c.in_t - c.in_b).min(self.ov_h);
+            let fits = c.placed && !c.overflow && self.fits_in_place(h, w, height);
             let c = &mut self.cells[h];
-            c.cell_w = want_w;
-            c.cell_h = want_h;
-            if !c_fits {
-                // PlaceAll finds a new spot
-                c.placed = false;
-            }
+            c.move_at = 0;
+            c.thumb_dirty = true;
+            c.cell_w = w;
+            c.cell_h = height;
+            c.placed = fits;
         }
     }
 
@@ -511,28 +491,45 @@ impl Helper {
         true
     }
 
+    // SetWindowPos posts a request to the other thread. A frame off screen
+    // or still on its way to the cell cannot take the clicks there yet.
+    fn ready_for_input(&self, c: &Cell) -> bool {
+        let (w, h) = c.picture_size();
+        c.park_after == 0
+            && c.frame.l >= self.vx
+            && c.frame.t >= self.vy
+            && c.frame.l <= self.vx + self.ov_w - w
+            && c.frame.t <= self.vy + self.ov_h - h
+            && c.frame.r > c.frame.l
+            && c.frame.b > c.frame.t
+    }
+
     // Either window of an overlapping pair can be raised, including one in a regular spot.
+    fn covered_by(&self, a: &Cell, b: &Cell) -> bool {
+        if a.src == b.src || !b.active || !b.placed || b.iconic || b.popup || b.on_site {
+            return false;
+        }
+        let spot = (a.x, a.y, a.cell_w, a.cell_h);
+        if b.park_after != 0 {
+            let f = b.frame;
+            return !a.popup
+                && above(b, a)
+                && hit(spot, (f.l - self.vx, f.t - self.vy, f.r - f.l, f.b - f.t));
+        }
+        (a.overflow || b.overflow) && (a.popup || above(b, a)) && hit(spot, (b.x, b.y, b.cell_w, b.cell_h))
+    }
+
     pub fn update_hidden(&mut self) {
         for h in self.cells.keys() {
             let a = &self.cells[h];
             if a.popup && a.on_site {
                 continue;
             }
-            let mut hid = false;
-            // one on site lies over its own window by design
-            if a.active && a.placed && !a.iconic && !a.on_site {
-                hid = self.cells.values().any(|b| {
-                    b.src != a.src
-                        && b.active
-                        && b.placed
-                        && !b.iconic
-                        && !b.popup
-                        && !b.on_site
-                        && (a.overflow || b.overflow)
-                        && (a.popup || above(b, a))
-                        && hit((a.x, a.y, a.cell_w, a.cell_h), (b.x, b.y, b.cell_w, b.cell_h))
-                });
-            }
+            let hid = a.active
+                && a.placed
+                && !a.iconic
+                && ((!a.popup && !self.ready_for_input(a))
+                    || (!a.on_site && self.cells.values().any(|b| self.covered_by(a, b))));
             let a = &mut self.cells[h];
             if hid != a.hidden {
                 a.hidden = hid;

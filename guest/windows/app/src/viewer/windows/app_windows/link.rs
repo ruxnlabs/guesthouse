@@ -463,8 +463,9 @@ impl Helper {
                 // the host's size stands, not one owed from before the screen changed
                 c.away_w = 0;
                 c.away_h = 0;
-                // Its cell is placed anew at once, not after the wait a user's drag gets.
+                c.loc_dirty = true;
                 c.move_at = now + 1;
+                self.kick();
             }
             _ => {}
         }
@@ -526,6 +527,13 @@ impl Helper {
                         {
                             done = true;
                             ok = true;
+                        }
+                        if (done || now >= p.deadline)
+                            && let Some(c) = self.cells.get_mut(h)
+                        {
+                            c.loc_dirty = true;
+                            c.move_at = now + 1;
+                            self.kick();
                         }
                         failure = "the window did not take the size";
                     }

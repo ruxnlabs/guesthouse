@@ -435,6 +435,7 @@ impl Helper {
             // A larger screen may have room for an overflow cell, and a window cut to the old screen gets its whole size back.
             c.cell_w = (if c.src_w > 0 { c.src_w - c.in_l - c.in_r } else { c.cell_w }).min(ov_w);
             c.cell_h = (if c.src_h > 0 { c.src_h - c.in_t - c.in_b } else { c.cell_h }).min(ov_h);
+            c.move_at = 0;
             // Every window is placed again, in order, so the packing is the one the need was worked out for.
             if !c.popup {
                 c.placed = false;

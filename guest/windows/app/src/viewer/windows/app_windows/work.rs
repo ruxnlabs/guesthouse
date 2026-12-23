@@ -71,13 +71,15 @@ impl Helper {
             self.keep_scale();
             self.hold(now + SCALE_SETTLE_MS);
         }
-        if self.scan_due {
+        let scanned = self.scan_due;
+        if scanned {
             self.scan_due = false;
             self.scan(now);
         }
-        let mut next = self.fast_pass(now);
+        let mut next = self.fast_pass(now, scanned);
         self.settle(now);
         self.place_all(now);
+        self.park_all(now);
         self.update_hidden();
         self.apply_thumbs();
         self.measure_insets(now);
@@ -88,7 +90,6 @@ impl Helper {
             }
         }
         self.compute_parents();
-        self.park_all(now);
         self.layout_step();
         self.release_held(now);
         if self.held_back {
@@ -132,7 +133,7 @@ impl Helper {
     }
 
     // Handles cells flagged by location and name events without a full scan. Returns ms until a deferred title is due.
-    fn fast_pass(&mut self, now: i64) -> i64 {
+    fn fast_pass(&mut self, now: i64, scanned: bool) -> i64 {
         let mut next = i64::from(i32::MAX);
         let fg = foreground_window();
         for h in self.cells.keys() {
@@ -156,6 +157,10 @@ impl Helper {
                 if !self.cells[h].popup {
                     self.unzoom(h);
                 }
+            } else if !scanned && !c.popup && !c.iconic && !c.cloaked && now >= c.park_after {
+                // A move need not send a location event. Read before placing, so that
+                // the picture and the input frame come from the same observation.
+                self.read_state(h, now);
             }
             let c = &mut self.cells[h];
             if c.name_dirty {

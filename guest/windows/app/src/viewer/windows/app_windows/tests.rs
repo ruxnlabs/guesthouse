@@ -41,7 +41,16 @@ fn helper() -> Helper {
 }
 
 fn cell(src: Hwnd, w: i32, h: i32) -> Cell {
-    Cell { src, active: true, cell_w: w, cell_h: h, src_w: w, src_h: h, ..Cell::default() }
+    Cell {
+        src,
+        active: true,
+        frame: Rect { l: 0, t: 0, r: w, b: h },
+        cell_w: w,
+        cell_h: h,
+        src_w: w,
+        src_h: h,
+        ..Cell::default()
+    }
 }
 
 // ================================================================ JSON
@@ -480,8 +489,7 @@ fn a_settled_resize_keeps_its_place_when_it_fits() {
     let mut a = cell(1, 400, 300);
     a.placed = true;
     a.move_at = 5;
-    a.want_w = 450;
-    a.want_h = 300;
+    a.src_w = 450;
     helper.cells.insert(a);
     let mut b = cell(2, 400, 300);
     b.placed = true;
@@ -492,10 +500,70 @@ fn a_settled_resize_keeps_its_place_when_it_fits() {
     assert_eq!(helper.cells[1].cell_w, 450);
     // grown into its neighbour, it gives its place up
     helper.cells[1].move_at = 5;
-    helper.cells[1].want_w = 700;
+    helper.cells[1].src_w = 700;
     helper.settle(10);
     assert!(!helper.cells[1].placed);
     assert_eq!(helper.cells[1].cell_w, 700);
+}
+
+#[test]
+fn a_host_resize_uses_the_last_source_size_even_when_windows_refuses_it() {
+    let mut helper = helper();
+    let mut a = cell(1, 400, 300);
+    a.placed = true;
+    helper.cells.insert(a);
+    let mut b = cell(2, 400, 300);
+    b.placed = true;
+    b.x = 600;
+    helper.cells.insert(b);
+    helper.cells[1].src_w = 700;
+    helper.size_cell(1, 100);
+    helper.settle(100 + SETTLE_MS);
+    assert!(!helper.cells[1].placed);
+    helper.cells.remove(2);
+    helper.place_all(600);
+    helper.cells[1].src_w = 800;
+    helper.size_cell(1, 700);
+    helper.cells[1].move_at = 801;
+    helper.settle(810);
+    assert_eq!(helper.cells[1].picture_size(), (800, 300));
+    // Another change between losing a spot and being placed again.
+    helper.cells[1].placed = false;
+    helper.cells[1].move_at = 900;
+    helper.cells[1].src_w = 850;
+    helper.size_cell(1, 850);
+    helper.place_all(870);
+    helper.settle(900);
+    assert_eq!(helper.cells[1].picture_size(), (850, 300));
+    assert_eq!(helper.cells[1].move_at, 0);
+}
+
+#[test]
+fn parking_waits_for_the_frame_and_keeps_popup_input_separate() {
+    let mut helper = helper();
+    let mut a = cell(1, 400, 300);
+    a.placed = true;
+    a.frame = Rect { l: -500, t: 0, r: -100, b: 300 };
+    helper.cells.insert(a);
+    helper.update_hidden();
+    assert_eq!(state_of(&helper.cells[1]), "covered");
+    helper.cells[1].frame = Rect { l: 50, t: 0, r: 450, b: 300 };
+    helper.cells[1].park_after = 120;
+    helper.update_hidden();
+    assert_eq!(state_of(&helper.cells[1]), "covered");
+    helper.cells[1].frame = Rect { l: 0, t: 0, r: 400, b: 300 };
+    helper.cells[1].park_after = 0;
+    helper.cells[1].thumb_dirty = false;
+    let mut menu = cell(2, 100, 100);
+    menu.popup = true;
+    menu.placed = true;
+    menu.x = 500;
+    menu.frame = Rect { l: -5, t: 30, r: 95, b: 130 };
+    helper.cells.insert(menu);
+    helper.update_hidden();
+    assert!(helper.cells[1].thumb_dirty);
+    assert_eq!(state_of(&helper.cells[1]), "shown");
+    assert_eq!(state_of(&helper.cells[2]), "shown");
 }
 
 #[test]
@@ -504,8 +572,7 @@ fn a_move_not_due_waits() {
     let mut a = cell(1, 400, 300);
     a.placed = true;
     a.move_at = 50;
-    a.want_w = 2000;
-    a.want_h = 300;
+    a.src_w = 2000;
     helper.cells.insert(a);
     helper.settle(10);
     assert_eq!(helper.cells[1].cell_w, 400);

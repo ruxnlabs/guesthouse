@@ -158,9 +158,6 @@ pub struct Cell {
     // size of the window's picture (what DWM thumbnails)
     pub src_w: i32,
     pub src_h: i32,
-    // size it should have once it is moved (during settle)
-    pub want_w: i32,
-    pub want_h: i32,
     // size of the cell as shown (never more than the source)
     pub cell_w: i32,
     pub cell_h: i32,
@@ -220,6 +217,7 @@ pub struct Cell {
     pub caption_h: i32,
     pub buttons_w: i32,
     pub park_tries: i32,
+    // A move is outstanding. Read back the real frame before showing the picture.
     pub park_after: i64,
     // A popup's window has an invisible margin around the menu for its shadow, which DWM thumbnails as a dark band.
     // The insets say how much of each side is shadow; the cell and the frame we report are the menu alone.
