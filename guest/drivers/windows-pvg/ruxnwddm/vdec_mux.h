@@ -151,13 +151,16 @@ static enum video_result video_probe(struct video_mux *m)
 	uint32_t host;
 	if (video_open(m, VDEC_CODEC_H264, 1280, 720, 1, &host) != VIDEO_OK || !video_close(m, host))
 		return VIDEO_LOST;
-	m->profiles |= VIDEO_BIT(VDEC_CODEC_H264);
+	// Even with cached capabilities every new owner needs a stamped RESET.
+	if (m->profiles) return VIDEO_OK;
+	uint32_t profiles = VIDEO_BIT(VDEC_CODEC_H264);
 	for (unsigned i = 0; i < sizeof(codecs) / sizeof(*codecs); ++i) {
 		enum video_result rc = video_open(m, codecs[i], 1280, 720, 0, &host);
 		if (rc == VIDEO_REJECTED) continue;
 		if (rc != VIDEO_OK || !video_close(m, host)) return VIDEO_LOST;
-		m->profiles |= VIDEO_BIT(codecs[i]);
+		profiles |= VIDEO_BIT(codecs[i]);
 	}
+	m->profiles = profiles;
 	return VIDEO_OK;
 }
 
@@ -177,6 +180,7 @@ static enum video_result video_create(struct video_mux *m, const void *device, c
 	}
 	if (!slot || count >= VIDEO_PER_PROCESS) return VIDEO_BUSY;
 	enum video_result rc = video_open(m, q->codec, q->width, q->height, 0, &host);
+	if (rc == VIDEO_REJECTED) m->profiles &= ~VIDEO_BIT(q->codec);
 	if (rc != VIDEO_OK) return rc;
 	for (;;) {
 		if (!++m->serial) continue;

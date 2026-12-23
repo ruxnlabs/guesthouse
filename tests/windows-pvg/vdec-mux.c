@@ -104,8 +104,18 @@ int main(void)
 	h.av1_missing = 1;
 	assert(video_probe(&m) == VIDEO_OK && !h.count);
 	assert(m.profiles == (VIDEO_BIT(VDEC_CODEC_VP9) | VIDEO_BIT(VDEC_CODEC_H264) | VIDEO_BIT(VDEC_CODEC_HEVC)));
-	video_reset(&m);
+	uint32_t initial = h.serial;
+	for (int i = 0; i < 17; ++i) {
+		struct video_request probe = { .op = VIDEO_PROBE };
+		assert(video_call(&m, devices + i, procs, &probe, NULL, 0) == VIDEO_OK);
+		assert(probe.codec == m.profiles && h.serial == initial);
+	}
+	// Reacquiring the exclusive handle still resets the previous owner.
 	h.av1_missing = 0;
+	assert(video_probe(&m) == VIDEO_OK && !h.count && h.serial == initial + 1);
+	assert(!(m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
+	video_reset(&m);
+	assert(!m.profiles);
 	assert(video_probe(&m) == VIDEO_OK && !h.count && (m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
 	assert(video_size(8192, 4352) && !video_size(8192, 4353) && !video_size(UINT32_MAX, 1));
 	for (int i = 0; i < 16; ++i) {

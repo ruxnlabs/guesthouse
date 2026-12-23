@@ -148,15 +148,20 @@ static int transfer(void *ctx, int write, void *data, uint32_t len)
 	return 1;
 }
 
-static void disconnect(struct video_port *p)
+static void release_port(struct video_port *p)
 {
-	video_reset(&p->mux);
 	if (p->file) ZwClose(p->file);
 	if (p->io) io_put(p->io, TRUE);
 	if (p->display) ObDereferenceObject(p->display);
 	p->file = NULL;
 	p->io = NULL;
 	p->display = NULL;
+}
+
+static void disconnect(struct video_port *p)
+{
+	video_reset(&p->mux);
+	release_port(p);
 }
 
 static NTSTATUS connect_port(struct video_port *p, RUXNWDDM_ADAPTER *a)
@@ -214,6 +219,11 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 	NTSTATUS status;
 
 	if (!a->video_online) return STATUS_DEVICE_NOT_READY;
+	// Format checks on new devices need no ownership of KosmVdec.
+	if (p && p->mux.profiles && q->op == VIDEO_PROBE && !n) {
+		q->codec = p->mux.profiles;
+		return STATUS_SUCCESS;
+	}
 	if (!p || !p->file) {
 		if (n || (q->op != VIDEO_PROBE && q->op != VIDEO_OPEN)) return STATUS_INVALID_PARAMETER;
 		if (!p) {
@@ -228,7 +238,8 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 	rc = video_call(&p->mux, dev, PsGetCurrentProcess(), q, bytes, n);
 	if (rc == VIDEO_OK && q->op == VIDEO_OPEN) dev->video_used = TRUE;
 	// A probe does not keep the exclusive port away from ruxnmft.
-	if (rc == VIDEO_LOST || !video_active(&p->mux)) disconnect(p);
+	if (rc == VIDEO_LOST) disconnect(p);
+	else if (!video_active(&p->mux)) release_port(p);
 	switch (rc) {
 	case VIDEO_OK: return STATUS_SUCCESS;
 	case VIDEO_BUSY: return STATUS_DEVICE_BUSY;
@@ -271,7 +282,8 @@ void ruxnwddm_video_exit(RUXNWDDM_DEVICE *dev)
 	p = a->video;
 	if (p && p->file) {
 		p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
-		if (video_exit(&p->mux, dev) == VIDEO_LOST || !video_active(&p->mux)) disconnect(p);
+		if (video_exit(&p->mux, dev) == VIDEO_LOST) disconnect(p);
+		else if (!video_active(&p->mux)) release_port(p);
 	}
 	KeSetEvent(&a->video_gate, IO_NO_INCREMENT, FALSE);
 }
