@@ -185,13 +185,18 @@ pub fn make_room(machine: &crate::store::Machine) -> Result<Told, String> {
     send(&machine.id, &launch.host_control, &modes)
 }
 
-/// Gives the guest the screen it would start with again. `machine` has to be read anew: the
-/// screen's window may have kept another size since the viewer began.
+/// Gives the guest back the size its screen's window had last, also when the machine names its
+/// modes. `machine` has to be read anew: that size may have changed since the viewer began.
 pub fn put_back(machine: &crate::store::Machine) -> Result<Told, String> {
-    match &machine.launch {
-        Some(launch) => send(&machine.id, &launch.host_control, &launch.modes),
-        None => Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into())),
-    }
+    let Some(launch) = &machine.launch else {
+        return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
+    };
+    let folder = Path::new(&machine.folder);
+    let modes = match crate::store::last_screen_mode(folder) {
+        Some(mode) => crate::store::modes_for_window(folder, &mode),
+        None => launch.modes.clone(),
+    };
+    send(&machine.id, &launch.host_control, &modes)
 }
 
 /// The longest answer taken from the graphics process. Its answers are a few numbers.

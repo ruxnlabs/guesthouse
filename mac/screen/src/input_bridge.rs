@@ -4,7 +4,7 @@
 use crate::chord::{
     MOD_COMMAND, MOD_CONTROL, MOD_OPTION, ReleaseChord, modifier_flag_for_key, send_keys_for_kind,
 };
-use crate::cursor::{CursorAppearance, GuestCursorGlyph, appearance};
+use crate::cursor::{CursorAppearance, GuestCursorGlyph, appearance, apps_appearance};
 use crate::ffi::{
     GHScreenUIPtr, cstr, gh_screen_prefs_bool, gh_screen_ui_capture_pointer,
     gh_screen_ui_make_first_responder, gh_screen_ui_query_view_metrics, gh_screen_ui_set_capture_badge,
@@ -14,7 +14,7 @@ use crate::pasteboard::Bridge;
 use crate::sizing::ScreenPrefs;
 use guesthouse_core::input::{Button, Fit, Input, ModifierChange, Pointer};
 use guesthouse_core::link::Link;
-use guesthouse_core::scroll::Gesture;
+use guesthouse_core::scroll::{Gesture, Notches};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,6 +152,20 @@ impl FastInputPath {
     }
 }
 
+const SYNC_MODIFIERS_CODE: u16 = 0xFFFF;
+
+fn paired_modifier(code: u16) -> Option<u16> {
+    match code {
+        0x38 => Some(0x3C),
+        0x3C => Some(0x38),
+        0x3B => Some(0x3E),
+        0x3E => Some(0x3B),
+        0x3A => Some(0x3D),
+        0x3D => Some(0x3A),
+        _ => None,
+    }
+}
+
 pub struct InputConn {
     pub input: Input,
     pub link: Arc<Link>,
@@ -185,6 +199,20 @@ impl InputConn {
         self.link.send_wheel(notches);
     }
 
+    pub fn pinch(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        let had_ctrl = self.input.is_key_held(0x3B) || self.input.is_key_held(0x3E);
+        if !had_ctrl {
+            self.key(0x3B, true);
+        }
+        self.link.send_wheel(Notches { up: steps, left: 0 });
+        if !had_ctrl {
+            self.key(0x3B, false);
+        }
+    }
+
     pub fn key(&mut self, code: u16, down: bool) {
         if let Some((qcode, linux)) = self.input.key_change(code, down) {
             self.link.send_key(qcode, linux, down);
@@ -196,6 +224,17 @@ impl InputConn {
             ModifierChange::None => {}
             ModifierChange::Key { qcode, linux, down } => self.link.send_key(qcode, linux, down),
             ModifierChange::Tap { qcode, linux } => self.link.send_key_tap(qcode, linux),
+        }
+        // When the whole modifier family is up, release the paired key too in case sync_modifiers
+        // pressed the opposite side from generic modifierFlags without device masks.
+        if !flag_on && let Some(peer) = paired_modifier(code) {
+            self.key(peer, false);
+        }
+    }
+
+    pub fn sync_modifiers(&mut self, flags: u64) {
+        for (qcode, linux, down) in self.input.sync_modifiers_raw(flags) {
+            self.link.send_key(qcode, linux, down);
         }
     }
 
@@ -224,6 +263,9 @@ pub struct InputState {
     pub captured: bool,
     pub pointer_taken: bool,
     pub pointer_inside: bool,
+    pub apps_active: bool,
+    pub apps_cursor_inside: bool,
+    pub apps_cursor_scale: f64,
     pub live_resizing: bool,
     pub key_window: bool,
     pub fullscreen: bool,
@@ -320,7 +362,14 @@ impl InputState {
     }
 
     pub fn on_scroll(&mut self, dx: f64, dy: f64, precise: bool, gesture: u32) {
-        if !self.captured {
+        if !self.captured && !self.apps_active {
+            return;
+        }
+        if gesture == 3 {
+            let steps = (dy.trunc() as i32).clamp(-10, 10);
+            if let Some(conn) = self.conn.as_mut() {
+                conn.pinch(steps);
+            }
             return;
         }
         let g = Gesture::from_code(gesture);
@@ -340,7 +389,9 @@ impl InputState {
             return;
         }
         if down {
-            self.release_chord.key_down();
+            if !self.apps_active {
+                self.release_chord.key_down();
+            }
             if is_repeat {
                 return;
             }
@@ -354,7 +405,13 @@ impl InputState {
         if !self.captured {
             return;
         }
-        if self.release_chord.modifiers_changed(flags) {
+        if code == SYNC_MODIFIERS_CODE {
+            if let Some(conn) = self.conn.as_mut() {
+                conn.sync_modifiers(flags);
+            }
+            return;
+        }
+        if !self.apps_active && self.release_chord.modifiers_changed(flags) {
             self.handle_release(ui, false);
             return;
         }
@@ -405,6 +462,43 @@ impl InputState {
     }
 
     pub fn update_cursor(&self, ui: GHScreenUIPtr, showing: bool, picture_size: Option<(i32, i32)>) {
+        if self.apps_active {
+            let app = apps_appearance(
+                self.cursor_glyph.is_some(),
+                self.cursor_shown,
+                showing,
+                self.key_window,
+                self.live_resizing,
+                self.apps_cursor_inside,
+            );
+            if app == CursorAppearance::GuestHardware
+                && let Some(glyph) = &self.cursor_glyph
+            {
+                let pt_scale = if self.apps_cursor_scale.is_finite() && self.apps_cursor_scale > 0.0 {
+                    self.apps_cursor_scale
+                } else {
+                    1.0
+                };
+                unsafe {
+                    gh_screen_ui_set_cursor(
+                        ui,
+                        app as libc::c_int,
+                        glyph.width as u32,
+                        glyph.height as u32,
+                        glyph.hot_x as u32,
+                        glyph.hot_y as u32,
+                        pt_scale,
+                        glyph.bgra.as_ptr(),
+                        glyph.bgra.len(),
+                    );
+                }
+            } else {
+                unsafe {
+                    gh_screen_ui_set_cursor(ui, app as libc::c_int, 0, 0, 0, 0, 1.0, std::ptr::null(), 0)
+                };
+            }
+            return;
+        }
         let (mut vw, mut vh, mut _hz, mut _scale) = (0.0, 0.0, 60, 2.0);
         unsafe { gh_screen_ui_query_view_metrics(ui, &mut vw, &mut vh, &mut _hz, &mut _scale) };
         let app = appearance(
@@ -540,5 +634,52 @@ mod tests {
         fast.set_paused(true);
         fast.send_motion(1.5, -2.5);
         fast.set_pointer_taken(false);
+    }
+
+    #[test]
+    fn osmose_allows_unfocused_scroll_and_pinch_preserves_ctrl_and_remainder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = InputState {
+            conn: Some(InputConn::open(tmp.path().join("input.sock"))),
+            apps_active: true,
+            captured: false,
+            ..Default::default()
+        };
+        // Unfocused scroll accumulates trackpad remainder across finger lift (gesture 0)
+        // and delivers notches once a full notch builds up.
+        state.on_scroll(0.0, 20.0, true, 1);
+        state.on_scroll(0.0, 0.0, true, 0);
+        // Pinch zoom while unfocused sends Ctrl+wheel without wiping scroll remainder or leaking Ctrl.
+        state.on_scroll(0.0, 2.0, false, 3);
+        let conn = state.conn.as_mut().unwrap();
+        assert!(!conn.input.is_key_held(0x3B));
+        // The 20 pt remainder is still intact, so 10 more points finishes the notch.
+        assert_eq!(conn.input.scroll_notches(0.0, 10.0, true, Gesture::During).up, 1);
+        // If Ctrl was already held by the user, pinch leaves it held.
+        conn.key(0x3B, true);
+        state.on_scroll(0.0, -1.0, false, 3);
+        assert!(state.conn.as_ref().unwrap().input.is_key_held(0x3B));
+    }
+
+    #[test]
+    fn osmose_ignores_ctrl_option_release_chord_and_syncs_modifiers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = InputState {
+            conn: Some(InputConn::open(tmp.path().join("input.sock"))),
+            apps_active: true,
+            captured: true,
+            ..Default::default()
+        };
+        // Tapping Control+Option in Osmose must never silently drop keyboard capture.
+        state.on_flags_changed(std::ptr::null_mut(), 0x3B, MOD_CONTROL);
+        state.on_flags_changed(std::ptr::null_mut(), 0x3A, MOD_CONTROL | MOD_OPTION);
+        state.on_flags_changed(std::ptr::null_mut(), 0x3B, MOD_OPTION);
+        state.on_flags_changed(std::ptr::null_mut(), 0x3A, 0);
+        assert!(state.captured);
+        // Syncing Shift on click-to-focus presses Shift and releasing Right Shift clears Left Shift too.
+        state.on_flags_changed(std::ptr::null_mut(), SYNC_MODIFIERS_CODE, crate::chord::MOD_SHIFT);
+        assert!(state.conn.as_ref().unwrap().input.is_key_held(0x38));
+        state.on_flags_changed(std::ptr::null_mut(), 0x3C, 0);
+        assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x38));
     }
 }

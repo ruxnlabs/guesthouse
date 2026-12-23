@@ -310,6 +310,12 @@ pub enum Request {
     /// a click on Windows' desktop does, so that an open menu closes. A helper that does not know the
     /// request refuses it and goes on as before.
     Blur,
+    /// Type Unicode text into the foreground app window (for Option characters, dead keys and input
+    /// methods that physical key codes cannot express). A helper that does not know the request
+    /// refuses it and goes on as before.
+    Text {
+        text: String,
+    },
     Minimize {
         id: String,
     },
@@ -366,6 +372,7 @@ impl Request {
         match self {
             Self::Focus { .. } => "focus",
             Self::Blur => "blur",
+            Self::Text { .. } => "text",
             Self::Minimize { .. } => "minimize",
             Self::Restore { .. } => "restore",
             Self::Close { .. } => "close",
@@ -398,6 +405,7 @@ impl Request {
             Self::Apps { icons } => json!({"t": t, "n": n, "icons": icons}),
             Self::Icon { id, size } => json!({"t": t, "n": n, "id": id, "size": size}),
             Self::Layout | Self::Blur => json!({"t": t, "n": n}),
+            Self::Text { text } => json!({"t": t, "n": n, "text": text}),
             Self::Scale { percent } => json!({"t": t, "n": n, "percent": percent}),
             Self::Screen { floor, ceiling } => json!({"t": t, "n": n, "floor": floor, "ceiling": ceiling}),
             Self::Can { maximize } => json!({"t": t, "n": n, "maximize": maximize}),

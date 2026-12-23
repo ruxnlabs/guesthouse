@@ -101,7 +101,8 @@ pub(super) fn stop(s: &ScreenSession) {
         let _ = tx.try_send(Event::Quit);
         // Let the controller send "end" before process exit, even on a busy port.
         if let Some(done) = STOPPED.lock().unwrap().take() {
-            let _ = done.recv_timeout(Duration::from_secs(1));
+            // Two sizes for one machine are a second apart (screen_size::PACE).
+            let _ = done.recv_timeout(Duration::from_millis(1500));
         }
         if let Some(l) = &s.machine.launch {
             let _ = std::fs::remove_file(l.run_dir.join(control::CONTROL));
@@ -153,6 +154,12 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
         b"command" => Event::Command(id),
         b"focus" => Event::Ask(Request::Focus { id }),
         b"blur" => Event::Ask(Request::Blur),
+        b"text" => {
+            if id.is_empty() || id.encode_utf16().count() > 128 || id.chars().any(char::is_control) {
+                return;
+            }
+            Event::Ask(Request::Text { text: id })
+        }
         b"minimize" => Event::Ask(Request::Minimize { id }),
         b"restore" => Event::Ask(Request::Restore { id }),
         b"close" => Event::Ask(Request::Close { id }),
@@ -170,13 +177,24 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gh_apps_point(ctx: *mut c_void, id: *const c_char, x: f64, y: f64, w: f64, h: f64) {
     let Some(s) = (unsafe { callbacks::weak_session(ctx) }) else { return };
+    if s.status.lock().unwrap().state == "paused" {
+        return;
+    }
     let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
     let model = s.cells.lock().unwrap();
     let Some(cell) = model.get(&id) else { return };
     let screen = model.screen();
     let p = cells::guest_point(cell, Surface { w, h }, x, y, screen);
     drop(model);
-    unsafe { cb_mouse_move(ctx, p.x.into(), p.y.into(), screen.w.into(), screen.h.into()) }
+    let pic = s.frames.lock().unwrap().picture_size;
+    let mut inp = s.input.lock().unwrap();
+    if !inp.pointer_taken
+        && let Some((pw, ph)) = pic
+        && let Some(conn) = inp.conn.as_mut()
+        && let Some((px, py)) = conn.pointer(p.x.into(), p.y.into(), screen.w.into(), screen.h.into(), pw, ph)
+    {
+        s.fast_input.record_appkit_abs(px, py);
+    }
 }
 
 struct Update(Arc<ScreenSession>, String, Option<Model>, mpsc::Sender<()>);
@@ -186,7 +204,28 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
         if let Some(model) = model {
             *s.cells.lock().unwrap() = model;
         }
+        let active =
+            s.apps.load(Ordering::Acquire) && s.cells.lock().unwrap().desktop_now() == Desktop::Normal;
+        let switched = {
+            let mut inp = s.input.lock().unwrap();
+            let changed = inp.apps_active != active;
+            if changed {
+                inp.apps_active = active;
+                inp.pointer_inside = false;
+                inp.apps_cursor_inside = false;
+                inp.live_resizing = false;
+                inp.release_chord = crate::chord::ReleaseChord::default();
+                if active {
+                    inp.give_pointer_back(s.ui);
+                    s.fast_input.set_pointer_taken(false);
+                }
+            }
+            changed
+        };
         unsafe { gh_apps_update(s.ui, cstr(&body).as_ptr()) }
+        if switched {
+            s.sync_metal_cursor();
+        }
         if !s.apps.load(Ordering::Acquire) {
             // A new pool can arrive just before Show Screen, without its first frame.
             {
@@ -243,20 +282,34 @@ fn reader(stream: UnixStream, seq: u64, tx: mpsc::SyncSender<Event>) {
     });
 }
 
-// Off this thread: the graphics process may take seconds to answer. Without an answer the
+type SizeChange = fn(&store::Machine) -> Result<Told, String>;
+
+// The graphics process may take seconds to answer, so not on the controller's thread. One thread
+// for all changes: the one asked for last has to be the one that stays. Without an answer the
 // windows share the desktop there is.
-fn desktop_size(
-    s: &Arc<ScreenSession>,
-    change: fn(&store::Machine) -> Result<Told, String>,
-) -> thread::JoinHandle<()> {
-    let id = s.machine.id.clone();
-    thread::spawn(move || {
-        if let Some(machine) = store::default_folder().and_then(|m| store::find(&m, &id).ok())
-            && let Err(e) = change(&machine)
-        {
-            eprintln!("guesthouse-screen: Osmose could not change the desktop's size: {e}");
-        }
-    })
+struct DesktopSize(mpsc::Sender<(SizeChange, mpsc::Sender<()>)>);
+
+impl DesktopSize {
+    fn new(id: String) -> Self {
+        let (tx, rx) = mpsc::channel::<(SizeChange, mpsc::Sender<()>)>();
+        thread::spawn(move || {
+            while let Ok((change, done)) = rx.recv() {
+                if let Some(machine) = store::default_folder().and_then(|m| store::find(&m, &id).ok())
+                    && let Err(e) = change(&machine)
+                {
+                    eprintln!("guesthouse-screen: Osmose could not change the desktop's size: {e}");
+                }
+                let _ = done.send(());
+            }
+        });
+        Self(tx)
+    }
+
+    fn set(&self, change: SizeChange) -> mpsc::Receiver<()> {
+        let (done, applied) = mpsc::channel();
+        let _ = self.0.send((change, done));
+        applied
+    }
 }
 
 fn roomy(screen: Size) -> bool {
@@ -433,13 +486,20 @@ fn answer_target(line: &str) -> Option<String> {
     serde_json::from_str::<FocusTarget>(line).ok()?.target
 }
 
+#[derive(Default)]
+struct ScaleAsk {
+    asked: Option<u64>,
+    refused: u32,
+}
+
 struct Session {
     socket: UnixStream,
     model: Model,
     pending: Vec<Request>,
     room: Option<Instant>,
     percent: u32,
-    scaled: bool,
+    scale: ScaleAsk,
+    fits: Fits,
     number: u64,
     icons: HashMap<u64, (String, u32)>,
     controls: Controls,
@@ -458,7 +518,8 @@ impl Session {
             pending: vec![req],
             room: None,
             percent: 0,
-            scaled: false,
+            scale: ScaleAsk::default(),
+            fits: Fits::new(Instant::now()),
             number: 0,
             icons: HashMap::new(),
             controls: Controls::default(),
@@ -486,11 +547,12 @@ impl Session {
     // before. At the Mac's own scaling a guest pixel is a Mac pixel. The helper keeps it and gives
     // the former one back at the end.
     fn fit_scale(&mut self) -> std::io::Result<()> {
-        if self.scaled || !roomy(self.model.screen()) {
+        if self.scale.asked.is_some() || self.scale.refused > 5 || !roomy(self.model.screen()) {
             return Ok(());
         }
-        self.scaled = true;
-        self.ask(Request::Scale { percent: self.percent })
+        self.ask(Request::Scale { percent: self.percent })?;
+        self.scale.asked = Some(self.number);
+        Ok(())
     }
 
     // Once the desktop has its size and scaling, or has not in time.
@@ -553,7 +615,7 @@ impl Session {
         writeln!(self.socket, "{}", req.line(self.number))
     }
 
-    fn line(&mut self, s: &Arc<ScreenSession>, line: &str) -> std::io::Result<()> {
+    fn line(&mut self, s: &Arc<ScreenSession>, desktop: &DesktopSize, line: &str) -> std::io::Result<()> {
         if self.ending.is_some() {
             return Ok(());
         }
@@ -567,7 +629,7 @@ impl Session {
                 self.ask(Request::Layout)?;
                 self.percent = unsafe { gh_apps_backing_percent() } as u32;
                 self.room = Some(Instant::now() + ROOM_WAIT);
-                desktop_size(s, screen_size::make_room);
+                let _ = desktop.set(screen_size::make_room);
                 self.fit_scale()?;
             }
             GuestMessage::Display(display) => {
@@ -585,13 +647,16 @@ impl Session {
                 self.icons
                     .retain(|_, (id, pid)| self.model.get(id).is_some_and(|c| !c.popup && c.pid == *pid));
                 self.controls.prune(&self.model);
-                if changes
+                let came: Vec<_> = changes
                     .iter()
-                    .any(|c| matches!(c,cells::Change::Added(w) if !w.popup && w.owner.is_empty()))
-                {
-                    for request in
-                        fit_row(self.model.screen(), self.model.cells(), self.model.scale_percent())
-                    {
+                    .filter_map(|c| match c {
+                        cells::Change::Added(w) if !w.popup && w.owner.is_empty() => Some(w.id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if !came.is_empty() && self.fits.allow(Instant::now()) {
+                    let (screen, scale) = (self.model.screen(), self.model.scale_percent());
+                    for request in fit_row(screen, self.model.cells(), scale, &came) {
                         self.ask(request)?;
                     }
                 }
@@ -608,6 +673,14 @@ impl Session {
             }
             GuestMessage::Desktop(kind) => {
                 self.model.desktop(kind);
+            }
+            GuestMessage::Answer(a) if self.scale.asked == Some(a.re) => {
+                // Refused while Windows shows on another monitor for a moment. Asked again on a later tick.
+                if !a.ok {
+                    self.scale.asked = None;
+                    self.scale.refused += 1;
+                }
+                return Ok(());
             }
             GuestMessage::Answer(a) => {
                 if let Some(id) = self.catalog.remove(&a.re) {
@@ -682,7 +755,31 @@ impl Session {
 // change Windows' DPI and the requested packing size yet again. Only fit
 // on arrival or make room when the user explicitly selects a covered
 // window. Never constrain a manual resize or resize a dialog, popup or minimized window.
-fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32) -> Vec<Request> {
+// A helper that renames its windows with every line would have them fitted each time.
+struct Fits {
+    left: f64,
+    at: Instant,
+}
+
+impl Fits {
+    const AT_ONCE: f64 = 8.0;
+    const A_SECOND: f64 = 2.0;
+
+    fn new(now: Instant) -> Self {
+        Self { left: Self::AT_ONCE, at: now }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let more = now.saturating_duration_since(self.at).as_secs_f64() * Self::A_SECOND;
+        self.left = (self.left + more).min(Self::AT_ONCE);
+        self.at = now;
+        let allowed = self.left >= 1.0;
+        self.left -= f64::from(allowed);
+        allowed
+    }
+}
+
+fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32, came: &[&str]) -> Vec<Request> {
     let mut main: Vec<_> = cells
         .iter()
         .filter(|c| !c.popup && c.owner.is_empty() && c.state != cells::State::Minimized)
@@ -726,14 +823,16 @@ fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32) -> Vec<Request> {
     };
     // The window that came last gives way, and those already open stay as they are. When it would
     // become too small for that, all of them share.
-    let last = largest(&|c| c.resizable && c.overflow, points(640));
+    // The helper may call a new window covered at first, and only later the one without room.
+    let newest = |c: &cells::Cell| c.overflow || came.contains(&c.id.as_str());
+    let last = largest(&|c| c.resizable && newest(c), points(640));
     let size = last.or_else(|| {
         let row = (row >= minimum).then_some((row, screen.h));
         largest(&|c| c.resizable, minimum).filter(|size| row.is_none_or(|row| size.0 > row.0)).or(row)
     });
     let Some((w, h)) = size else { return vec![] };
     main.iter()
-        .filter(|c| c.resizable && (c.overflow || last.is_none()) && (c.frame.w > w || c.frame.h > h))
+        .filter(|c| c.resizable && (newest(c) || last.is_none()) && (c.frame.w > w || c.frame.h > h))
         .map(|c| Request::Resize { id: c.id.clone(), w: c.frame.w.min(w), h: c.frame.h.min(h) })
         .collect()
 }
@@ -741,13 +840,14 @@ fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32) -> Vec<Request> {
 fn reveal_for_focus(screen: Size, cells: &[cells::Cell], scale: u32, id: &str) -> Vec<Request> {
     if cells.iter().any(|c| c.id == id && !c.popup && c.owner.is_empty() && c.state == cells::State::Covered)
     {
-        fit_row(screen, cells, scale)
+        fit_row(screen, cells, scale, &[id])
     } else {
         vec![]
     }
 }
 
 fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx: mpsc::SyncSender<Event>) {
+    let desktop = DesktopSize::new(s.machine.id.clone());
     let mut epoch = 0;
     let mut reopen = None;
     let mut next = None;
@@ -766,12 +866,12 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             rx.recv().ok()
         };
         if matches!(event, Some(Event::Quit)) || s.stopping.load(Ordering::Acquire) {
-            if let Some(mut old) = session.take()
-                && old.ending.is_none()
-            {
-                old.end();
-                // `stop` waits a second for this at most.
-                let _ = desktop_size(&s, screen_size::put_back).join();
+            if let Some(mut old) = session.take() {
+                if old.ending.is_none() {
+                    old.end();
+                }
+                // `stop` waits for this, but not for long.
+                let _ = desktop.set(screen_size::put_back).recv();
             }
             break;
         }
@@ -849,7 +949,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         if line == "stopped" {
                             finished = true;
                         } else {
-                            sess.line(&s, &line)?;
+                            sess.line(&s, &desktop, &line)?;
                         }
                     }
                 }
@@ -869,7 +969,13 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                     update(&s, json!({"notice":notice.text(),"suspended":notice.suspended()}));
                 }
                 if sess.connection.phase == Phase::Running {
-                    sess.start_pending(now)?;
+                    if paused {
+                        // Windows stands still too, and its answer is still to come.
+                        sess.room = sess.room.map(|_| now + ROOM_WAIT);
+                    } else {
+                        sess.fit_scale()?;
+                        sess.start_pending(now)?;
+                    }
                 }
                 if sess.connection.ping_due(now) {
                     writeln!(sess.socket, "ping")?;
@@ -901,7 +1007,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             }
             let _ = std::fs::remove_file(&active);
             s.apps.store(false, Ordering::Release);
-            desktop_size(&s, screen_size::put_back);
+            let _ = desktop.set(screen_size::put_back);
             let applied = post(&s, json!({"desktop":true,"error":error.take()}), Some(Model::new()));
             wait_for_ui(&s, applied);
             next = reopen.take().map(Event::Command);
@@ -1068,16 +1174,16 @@ mod tests {
         let mut b = a.clone();
         b.id = "2".into();
         let size = Size { w: 1920, h: 1080 };
-        assert!(fit_row(size, &[a.clone(), b.clone()], 150).is_empty());
+        assert!(fit_row(size, &[a.clone(), b.clone()], 150, &[]).is_empty());
         b.state = cells::State::Covered;
-        let fit = fit_row(size, &[a.clone(), b.clone()], 150);
+        let fit = fit_row(size, &[a.clone(), b.clone()], 150, &[]);
         assert_eq!(fit.len(), 2);
         assert!(fit.iter().all(|r| matches!(r, Request::Resize { w: 952, .. })));
         b.owner = a.id.clone();
-        assert!(fit_row(size, &[a.clone(), b.clone()], 150).is_empty());
+        assert!(fit_row(size, &[a.clone(), b.clone()], 150, &[]).is_empty());
         b.owner.clear();
         b.state = cells::State::Minimized;
-        assert!(fit_row(size, &[a, b], 150).is_empty());
+        assert!(fit_row(size, &[a, b], 150, &[]).is_empty());
     }
 
     #[test]
@@ -1101,12 +1207,12 @@ mod tests {
         screen.h = 1440;
         assert!(reveal_for_focus(screen, &row, 150, "3").is_empty());
         screen.h = 1080;
-        assert!(fit_row(screen, &row, 250).is_empty());
+        assert!(fit_row(screen, &row, 250, &[]).is_empty());
         row[2].state = cells::State::Shown;
-        assert!(fit_row(screen, &row, 150).is_empty());
+        assert!(fit_row(screen, &row, 150, &[]).is_empty());
         row[2].overflow = true;
         row[1].frame.w = 2200;
-        assert!(fit_row(screen, &row, 150).is_empty());
+        assert!(fit_row(screen, &row, 150, &[]).is_empty());
     }
 
     #[test]
@@ -1120,12 +1226,47 @@ mod tests {
         let mut row = [window("1", 2978, 1500), window("2", 1272, 1856), window("3", 5120, 2664)];
         row[0].state = cells::State::Covered;
         row[2].overflow = true;
-        let [Request::Resize { id, w, h }] = &fit_row(screen, &row, 200)[..] else { panic!() };
+        let [Request::Resize { id, w, h }] = &fit_row(screen, &row, 200, &[])[..] else { panic!() };
         assert!(id == "3" && *w >= 2000 && (960..1392).contains(h), "{id} {w}x{h}");
         // Three as large as that have to share.
         row[0].frame.h = 2664;
         row[1].frame = cells::Rect { w: 1900, h: 2664, ..row[1].frame };
-        assert!(fit_row(screen, &row, 200).len() > 1);
+        assert!(fit_row(screen, &row, 200, &[]).len() > 1);
+    }
+
+    #[test]
+    fn app_windows_newcomer_reported_as_covered_spares_the_open_window() {
+        let screen = Size { w: 5120, h: 2880 };
+        let mut row = [notepad(), notepad()];
+        (row[0].id, row[0].frame.w, row[0].frame.h, row[0].resizable) = ("1".into(), 3000, 1800, true);
+        (row[1].id, row[1].frame.w, row[1].frame.h, row[1].resizable) = ("2".into(), 2600, 1800, true);
+        row[1].state = cells::State::Covered;
+        let fit = fit_row(screen, &row, 200, &["2"]);
+        assert!(matches!(&fit[..], [Request::Resize { id, w, .. }] if id == "2" && *w > 2000), "{fit:?}");
+    }
+
+    #[test]
+    fn app_windows_fits_are_few_for_a_helper_that_renames_its_windows() {
+        let now = Instant::now();
+        let mut fits = Fits::new(now);
+        assert_eq!((0..100).filter(|_| fits.allow(now)).count(), 8);
+        assert!(fits.allow(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn app_windows_a_refused_scale_is_asked_for_again_but_not_forever() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut session = Session::new(socket, program("calc.exe").unwrap());
+        let screen = Size { w: 5120, h: 2880 };
+        session.model.hello(&cells::Hello { session: "1".into(), screen, scale: 450 });
+        session.percent = 200;
+        for _ in 0..20 {
+            session.fit_scale().unwrap();
+            if session.scale.asked.take().is_some() {
+                session.scale.refused += 1;
+            }
+        }
+        assert_eq!(session.number, 6);
     }
 
     #[test]
@@ -1135,13 +1276,13 @@ mod tests {
         row[0].overflow = true;
         row[3].owner = "2".into();
         row[4].state = cells::State::Minimized;
-        let requests = fit_row(screen, &row, 150);
+        let requests = fit_row(screen, &row, 150, &[]);
         assert_eq!(requests.len(), 3);
         for (c, req) in row.iter_mut().zip(requests) {
             assert_eq!(req, Request::Resize { id: c.id.clone(), w: 632, h: 593 });
             c.frame.w = 632;
         }
-        assert!(fit_row(screen, &row, 150).is_empty());
+        assert!(fit_row(screen, &row, 150, &[]).is_empty());
     }
     #[test]
     fn app_windows_selecting_a_covered_modal_editor_only_shrinks_the_explorer() {
@@ -1363,5 +1504,51 @@ mod tests {
                 show_screen: false,
             }
         );
+    }
+
+    #[test]
+    fn app_windows_blur_serializes_and_older_helper_refusal_is_harmless() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let mut session = Session::new(socket, program("notepad.exe").unwrap());
+        session.ask(Request::Blur).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), json!({"t":"blur","n":1}));
+        // An older helper that does not know "blur" answers ok:false; the session continues cleanly.
+        let now = Instant::now();
+        assert!(session.connection.receive("ready", now).unwrap().is_none());
+        let hello = cells::hello_line("s1", Size { w: 1920, h: 1080 }, 150);
+        assert!(matches!(session.connection.receive(&hello, now), Ok(Some(GuestMessage::Hello(_)))));
+        let refusal = cells::answer_line(1, false, "this helper does not know the request blur");
+        let msg = session.connection.receive(&refusal, now).unwrap().unwrap();
+        let GuestMessage::Answer(a) = msg else { panic!("expected answer") };
+        assert!(
+            !a.ok
+                && !session.catalog.contains_key(&a.re)
+                && !session.icons.contains_key(&a.re)
+                && !session.launches.contains(&a.re)
+        );
+    }
+
+    #[test]
+    fn app_windows_text_serializes_unicode_and_older_helper_refusal_is_harmless() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let mut session = Session::new(socket, program("notepad.exe").unwrap());
+        session.ask(Request::Text { text: "@é€😀".into() }).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"t":"text","n":1,"text":"@é€😀"})
+        );
+        let now = Instant::now();
+        assert!(session.connection.receive("ready", now).unwrap().is_none());
+        let hello = cells::hello_line("s1", Size { w: 1920, h: 1080 }, 150);
+        assert!(matches!(session.connection.receive(&hello, now), Ok(Some(GuestMessage::Hello(_)))));
+        let refusal = cells::answer_line(1, false, "this helper does not know the request text");
+        let GuestMessage::Answer(a) = session.connection.receive(&refusal, now).unwrap().unwrap() else {
+            panic!("expected answer")
+        };
+        assert!(!a.ok && !session.launches.contains(&a.re));
     }
 }

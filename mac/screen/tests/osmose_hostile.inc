@@ -117,6 +117,7 @@
     [h_gone rightMouseDown:h_click]; [h_gone rightMouseUp:h_click]; [h_gone mouseMoved:h_click];
     [h_gone keyDown:late]; [h_gone keyUp:late]; [h_gone performKeyEquivalent:late];
     [h_gone windowDidBecomeKey:h_note]; [h_gone windowDidResignKey:h_note]; [h_gone windowDidResize:h_note];
+    [h_gone windowWillBeginSheet:h_note]; [h_gone windowDidEndSheet:h_note];
     [h_gone windowWillMiniaturize:h_note]; [h_gone windowDidDeminiaturize:h_note];
     [h_gone viewDidEndLiveResize]; [h_gone windowShouldClose:h_gone_window]; [h_gone acceptFocus];
     H_CHECK(h_actions() == h_calls && keys + ups == h_keys && !h_gone.pendingKeys,
@@ -330,9 +331,15 @@
     layout(@[]);
     [defaults removeObjectForKey:key];
     machineFolder = oldFolder;
+    // 12. Note pill stays inside the cell view and clears when returning to the desktop.
+    NSUInteger h_before_note = h_visible();
+    GHAppsSetNote(@"Copied to Windows Desktop");
+    H_CHECK(h_visible() == h_before_note && noteCell != nil && !noteCell.notePill.hidden,
+        "Osmose note pill opens no extra window");
 
     update(&ui, @{@"desktop":@YES});
-    H_CHECK(!GHAppsActive() && ui.window.visible && h_visible() == h_before, "the desktop returns with no window left");
+    H_CHECK(!GHAppsActive() && noteCell == nil && ui.window.visible && h_visible() == h_before,
+        "the desktop returns with no window left");
     printf("hostile layouts: %d failed\n", h_failed);
     assert(h_failed == 0);
 #undef H_CHECK
