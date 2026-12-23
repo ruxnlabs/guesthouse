@@ -231,7 +231,7 @@ static inline bool hevc_slice_look(const uint8_t *nal, size_t len, const VAPictu
 
 /* short_term_ref_pic_set_sps_flag = 0 and the set, from the picture's
  * references. In an SPS without sets nothing says that one is predicted. */
-static void hevc_put_ref_pic_set(struct bs_writer *w, const VAPictureParameterBufferHEVC *p) {
+static bool hevc_put_ref_pic_set(struct bs_writer *w, const VAPictureParameterBufferHEVC *p) {
 	struct {
 		int32_t delta;
 		bool used;
@@ -253,6 +253,8 @@ static void hevc_put_ref_pic_set(struct bs_writer *w, const VAPictureParameterBu
 			set[side][at] = set[side][at - 1];
 			at--;
 		}
+		/* delta_poc_s{0,1}_minus1 requires strictly increasing distances. */
+		if (at && set[side][at - 1].delta == dist) return false;
 		set[side][at].delta = dist;
 		set[side][at].used = (ref->flags & (VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE |
 						    VA_PICTURE_HEVC_RPS_ST_CURR_AFTER)) != 0;
@@ -269,6 +271,7 @@ static void hevc_put_ref_pic_set(struct bs_writer *w, const VAPictureParameterBu
 			last = set[side][i].delta;
 		}
 	}
+	return true;
 }
 
 /* The slice with its reference picture set written out, as a whole NAL. */
@@ -287,7 +290,9 @@ static bool hevc_rewrite_plain(struct bs_writer *au, const uint8_t *plain, size_
 	}
 	if (ok) {
 		bs_copy_bits(&w, &r, fix->cut_at);
-		hevc_put_ref_pic_set(&w, p);
+		ok = hevc_put_ref_pic_set(&w, p);
+	}
+	if (ok) {
 		r.pos = fix->cut_end;
 		bs_copy_bits(&w, &r, end - r.pos);
 		while (w.bit_pos != 0) bs_put_bit(&w, 0);

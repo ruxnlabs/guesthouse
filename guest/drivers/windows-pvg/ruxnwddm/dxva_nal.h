@@ -34,6 +34,28 @@ static void dxva_append(struct bs_writer *au, const uint8_t *nal, size_t len)
 	bs_put_raw_bytes(au, nal, len);
 }
 
+// In H.264 nextScale == 0 ends a scaling list. Sending the remaining
+// deltas would make them part of the next PPS field. Only inspect the
+// lists in use. DXVA gives scan order and the writer takes raster order.
+static bool dxva_h264_matrix(VAIQMatrixBufferH264 *iq, const DXVA_Qmatrix_H264 *q, bool transform_8x8)
+{
+	if (!q) return false;
+	for (unsigned i = 0; i < 6; ++i) {
+		for (unsigned j = 0; j < 16; ++j) {
+			if (!q->bScalingLists4x4[i][j]) return false;
+			iq->ScalingList4x4[i][kZigzag4x4[j]] = q->bScalingLists4x4[i][j];
+		}
+	}
+	for (unsigned i = 0; i < 2; ++i) {
+		for (unsigned j = 0; j < 64; ++j) {
+			uint8_t scale = transform_8x8 ? q->bScalingLists8x8[i][j] : 16;
+			if (!scale) return false;
+			iq->ScalingList8x8[i][kZigzag8x8[j]] = scale;
+		}
+	}
+	return true;
+}
+
 static bool dxva_h264_build(struct bs_writer *au, const DXVA_PicParams_H264 *d, const DXVA_Qmatrix_H264 *q,
 			    const DXVA_Slice_H264_Short *slices, uint32_t count,
 			    const uint8_t *bits, uint32_t size, uint32_t w, uint32_t h)
@@ -73,14 +95,8 @@ static bool dxva_h264_build(struct bs_writer *au, const DXVA_PicParams_H264 *d, 
 	PIC(transform_8x8_mode_flag);
 #undef PIC
 
-	// DXVA gives scan order. The shared writer takes raster order.
-	VAIQMatrixBufferH264 iq = {0};
-	for (unsigned i = 0; i < 6; ++i)
-		for (unsigned j = 0; j < 16; ++j)
-			iq.ScalingList4x4[i][kZigzag4x4[j]] = q->bScalingLists4x4[i][j];
-	for (unsigned i = 0; i < 2; ++i)
-		for (unsigned j = 0; j < 64; ++j)
-			iq.ScalingList8x8[i][kZigzag8x8[j]] = q->bScalingLists8x8[i][j];
+	VAIQMatrixBufferH264 iq;
+	if (!dxva_h264_matrix(&iq, q, d->transform_8x8_mode_flag)) return false;
 
 	uint32_t end = 0, pps = 0;
 	for (uint32_t i = 0; i < count; ++i) {

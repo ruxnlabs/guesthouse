@@ -174,8 +174,6 @@ static NTSTATUS connect_port(struct video_port *p, RUXNWDDM_ADAPTER *a)
 	if (!NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&p->mux.stamp, sizeof(p->mux.stamp),
 				       BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
 		return STATUS_UNSUCCESSFUL;
-	// Keep the PTS positive: the helper round-trips it through CMTime.
-	p->mux.stamp >>= 1;
 	InitializeObjectAttributes(&attrs, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
 	status = ZwCreateFile(&p->file, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &attrs, &iosb,
 			      NULL, 0, 0, FILE_OPEN, FILE_NON_DIRECTORY_FILE, NULL, 0);

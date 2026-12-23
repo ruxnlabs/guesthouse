@@ -116,12 +116,20 @@ static int video_greeting(struct video_mux *m, struct vdec_msg_hdr *r, uint64_t 
 	return 0;
 }
 
+// The host converts the stamp to signed CMTime. Zero means no stamp.
+static uint64_t video_stamp(struct video_mux *m)
+{
+	m->stamp = (m->stamp + 1) & UINT64_C(0x7fffffffffffffff);
+	if (!m->stamp) m->stamp = 1;
+	return m->stamp;
+}
+
 // Only the first OPEN after acquiring the exclusive handle may reset
 // orphaned sessions. Its echoed nonce separates the previous owner's data.
 static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_t w, uint32_t h,
 				    int reset, uint32_t *host)
 {
-	uint64_t stamp = ++m->stamp;
+	uint64_t stamp = video_stamp(m);
 	struct vdec_msg_hdr q = {
 		.magic = VDEC_MAGIC, .cmd = VDEC_CMD_OPEN, .session_id = reset ? VDEC_OPEN_RESET : 0,
 		.pts_lo = (uint32_t)stamp, .pts_hi = (uint32_t)(stamp >> 32), .w = w, .h = h, .extra = codec,
@@ -213,7 +221,7 @@ static int video_reserve(struct video_mux *m, struct video_session *s, uint32_t 
 
 static enum video_result video_decode(struct video_mux *m, struct video_session *s, struct video_request *q)
 {
-	uint64_t stamp = ++m->stamp;
+	uint64_t stamp = video_stamp(m);
 	struct vdec_msg_hdr req = {
 		.magic = VDEC_MAGIC, .cmd = VDEC_CMD_DECODE, .session_id = s->host, .payload_len = s->total,
 		.pts_lo = (uint32_t)stamp, .pts_hi = (uint32_t)(stamp >> 32),

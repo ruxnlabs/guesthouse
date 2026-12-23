@@ -71,6 +71,32 @@ static void test_slice_boundaries(void)
 	assert(!dxva_nal(bits, sizeof(bits), 3, 9, &end, &len));
 }
 
+static void test_parameter_sets(void)
+{
+	VAIQMatrixBufferH264 iq;
+	DXVA_Qmatrix_H264 q;
+	memset(&q, 16, sizeof(q));
+	assert(dxva_h264_matrix(&iq, &q, true));
+	q.bScalingLists8x8[1][22] = 0;
+	assert(!dxva_h264_matrix(&iq, &q, true));
+	assert(dxva_h264_matrix(&iq, &q, false));
+	q.bScalingLists4x4[4][0] = 0;
+	assert(!dxva_h264_matrix(&iq, &q, false));
+
+	struct bs_writer w = {0};
+	VAPictureParameterBufferHEVC p = {0};
+	p.ReferenceFrames[0].pic_order_cnt = -3;
+	p.ReferenceFrames[1].pic_order_cnt = 3;
+	assert(hevc_put_ref_pic_set(&w, &p));
+	bs_free(&w);
+	p.ReferenceFrames[2].pic_order_cnt = -3;
+	assert(!hevc_put_ref_pic_set(&w, &p));
+	p.ReferenceFrames[2].pic_order_cnt = 3;
+	assert(!hevc_put_ref_pic_set(&w, &p));
+	assert(!w.len && !w.bit_pos);
+	bs_free(&w);
+}
+
 int main(void)
 {
 	static struct dxva_av1 a;
@@ -90,6 +116,7 @@ int main(void)
 	key.superres_denom = 8;
 	test_av1_grid(key);
 	test_slice_boundaries();
+	test_parameter_sets();
 	unsigned written = 0;
 	for (int i = 0; i < 250000; i++) {
 		DXVA_PicParams_VP9 p = { .width = 128, .height = 96 };

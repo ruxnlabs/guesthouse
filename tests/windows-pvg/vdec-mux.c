@@ -98,6 +98,10 @@ int main(void)
 	uint32_t tokens[16];
 	uint8_t bytes[768] = {0};
 
+	m.stamp = INT64_MAX - 1;
+	assert(video_stamp(&m) == INT64_MAX && video_stamp(&m) == 1);
+	m.stamp = UINT64_MAX;
+	assert(video_stamp(&m) == 1);
 	assert(video_probe(&m) == VIDEO_LOST && !m.profiles && !h.count);
 	h.old = 0;
 	h.prefix = 2;
