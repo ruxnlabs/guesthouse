@@ -497,6 +497,9 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 	r->bytes = (SIZE_T)r->width * r->height *
 		   (r->type == D3D10DDIRESOURCE_BUFFER ? 1 : surface_bpp(r->format));
 
+	if (r->bind & D3D11_DDI_BIND_DECODER)
+		umd_log("DXVA resource dimension,type,usage,width", ((ULONG64)r->type << 56) |
+			((ULONG64)args->DecoderBufferType << 48) | ((ULONG64)r->usage << 32) | r->width);
 	if ((r->type == D3D10DDIRESOURCE_BUFFER || r->type == D3D11DDIRESOURCE_BUFFEREX) &&
 	    (r->bind & D3D11_DDI_BIND_DECODER)) {
 		// The runtime maps these buffers and submits their contents to

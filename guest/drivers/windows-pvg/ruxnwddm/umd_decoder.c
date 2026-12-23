@@ -141,6 +141,7 @@ static void APIENTRY profile_count(D3D10DDI_HDEVICE h, UINT *count)
 	UINT mask = umd_decoder_profiles(umd_device(h), TRUE), n = 0;
 	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) n += !!(mask & VIDEO_BIT(profiles[i].codec));
 	if (count) *count = n;
+	umd_log("DXVA profile count", n);
 }
 
 static void APIENTRY profile_at(D3D10DDI_HDEVICE h, UINT idx, GUID *guid)
@@ -150,6 +151,7 @@ static void APIENTRY profile_at(D3D10DDI_HDEVICE h, UINT idx, GUID *guid)
 	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) {
 		if ((mask & VIDEO_BIT(profiles[i].codec)) && !idx--) {
 			*guid = *profiles[i].guid;
+			umd_log("DXVA profile", guid->Data1);
 			return;
 		}
 	}
@@ -164,6 +166,8 @@ static void APIENTRY check_format(D3D10DDI_HDEVICE h, const GUID *guid, DXGI_FOR
 static void APIENTRY config_count(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODER_DESC *d, UINT *count)
 {
 	if (count) *count = configuration(umd_device(h), d) != NULL;
+	if (d && count) umd_logf("DXVA configs %x %ux%u format %u count %u", d->Guid.Data1, d->SampleWidth,
+				  d->SampleHeight, d->OutputFormat, *count);
 }
 
 static void APIENTRY get_config(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODER_DESC *d, UINT idx,
@@ -177,11 +181,13 @@ static void APIENTRY get_config(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECOD
 	cfg->guidConfigResidDiffEncryption = DXVA_NoEncrypt;
 	cfg->ConfigBitstreamRaw = same(&d->Guid, &DXVA_ModeH264_E) ? 2 : 1;
 	cfg->ConfigMinRenderTargetBuffCount = 16;
+	umd_logf("DXVA config %u raw %u", idx, cfg->ConfigBitstreamRaw);
 }
 
 static void APIENTRY query_caps(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY query,
 				UINT size, void *data)
 {
+	umd_logf("DXVA caps query %u bytes %u", query, size);
 	if (!data) return;
 	if (query == D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_CAPS) {
 		D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS *c = data;
@@ -199,6 +205,7 @@ static void APIENTRY query_caps(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILI
 static void APIENTRY type_count(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODER_DESC *d, UINT *count)
 {
 	if (count) *count = buffer_count(configuration(umd_device(h), d));
+	if (count) umd_log("DXVA buffer count", *count);
 }
 
 static UINT buffer_size(const struct decoder_profile *p, UINT idx)
@@ -216,11 +223,13 @@ static void APIENTRY buffer_info(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECO
 	info->Type = types[idx];
 	info->Size = buffer_size(p, idx);
 	info->Usage = D3D11_1DDI_VIDEO_USAGE_PLAYBACK_NORMAL;
+	umd_logf("DXVA info %u type %u bytes %u usage %u", idx, info->Type, info->Size, info->Usage);
 }
 
 static SIZE_T APIENTRY view_size(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *d)
 {
 	(void)h; (void)d;
+	umd_log("DXVA output view size", sizeof(struct decoder_view));
 	return sizeof(struct decoder_view);
 }
 
@@ -230,6 +239,7 @@ static HRESULT APIENTRY create_view(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREA
 	(void)rt;
 	struct decoder_view *v = hv.pDrvPrivate;
 	UMD_RESOURCE *r = d ? d->hDrvResource.pDrvPrivate : NULL;
+	if (d && r) umd_logf("DXVA view first %u count %u bind %x", d->FirstArraySlice, d->ArraySize, r->bind);
 	if (!v || !r || !r->inner || !r->inner_uv || !(r->bind & D3D11_DDI_BIND_DECODER) ||
 	    r->format != DXGI_FORMAT_NV12 || d->FirstArraySlice >= r->array_size || d->ArraySize != 1 ||
 	    d->MipSlice || r->mip_levels != 1 || r->samples != 1) return E_INVALIDARG;
@@ -265,6 +275,7 @@ static void stop(struct decoder *d)
 static SIZE_T APIENTRY decoder_size(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEODECODER *args)
 {
 	(void)h; (void)args;
+	umd_log("DXVA private size", sizeof(struct decoder));
 	return sizeof(struct decoder);
 }
 
@@ -274,19 +285,27 @@ static HRESULT APIENTRY create_decoder(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_C
 	(void)rt;
 	struct decoder *d = hd.pDrvPrivate;
 	D3D11_1DDI_VIDEO_DECODER_CONFIG cfg;
+	umd_log("DXVA create", args ? args->Desc.Guid.Data1 : 0);
 	if (!d || !args) return E_INVALIDARG;
 	umd_zero(d, sizeof(*d));
 	d->dev = umd_device(h);
 	d->profile = configuration(d->dev, &args->Desc);
 	get_config(h, &args->Desc, 0, &cfg);
-	if (!d->profile || __builtin_memcmp(&cfg, &args->Config, sizeof(cfg))) return E_INVALIDARG;
+	if (!d->profile || __builtin_memcmp(&cfg, &args->Config, sizeof(cfg))) {
+		umd_log("DXVA unexpected config", args->Config.ConfigBitstreamRaw);
+		return E_INVALIDARG;
+	}
 	d->w = args->Desc.SampleWidth;
 	d->h = args->Desc.SampleHeight;
 	d->coded_w = coded_size(d->profile, d->w);
 	d->coded_h = coded_size(d->profile, d->h);
 	d->msg = umd_alloc(sizeof(*d->msg) + VIDEO_CHUNK);
 	if (!d->msg) return E_OUTOFMEMORY;
-	if (start(d)) return S_OK;
+	if (start(d)) {
+		umd_log("DXVA opened codec", d->profile->codec);
+		return S_OK;
+	}
+	umd_log("DXVA open failed", d->profile->codec);
 	umd_free(d->msg);
 	d->msg = NULL;
 	return E_FAIL;
@@ -311,6 +330,7 @@ static void APIENTRY destroy_decoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	(void)h;
 	struct decoder *d = hd.pDrvPrivate;
 	if (!d) return;
+	umd_log("DXVA destroy", 0);
 	finish_frame(d);
 	stop(d);
 	umd_free(d->av1);
@@ -322,6 +342,7 @@ static HRESULT APIENTRY begin_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd,
 				    const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *bf)
 {
 	struct decoder *d = hd.pDrvPrivate;
+	umd_log("DXVA begin", 0);
 	struct decoder_view *v = bf ? bf->hOutputView.pDrvPrivate : NULL;
 	if (!d || d->dev != umd_device(h) || d->target.inner || !v || !v->res ||
 	    v->codec != d->profile->codec || bf->ContentKeySize || bf->pContentKey ||
@@ -341,6 +362,7 @@ static void APIENTRY end_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 {
 	struct decoder *d = hd.pDrvPrivate;
 	if (!d || d->dev != umd_device(h) || !d->target.inner) return;
+	umd_log("DXVA end", d->submitted);
 	if (!d->submitted) stop(d);
 	finish_frame(d);
 }
@@ -419,6 +441,7 @@ static HRESULT submit(UMD_DEVICE *dev, struct decoder *d, UINT n,
 		UINT offset = old ? old[i].DataOffset : newer[i].DataOffset;
 		UINT size = old ? old[i].DataSize : newer[i].DataSize;
 		UINT type = old ? old[i].BufferType : newer[i].BufferType;
+		umd_logf("DXVA submit%u type %u offset %u bytes %u bind %x", !!newer, type, offset, size, r ? r->bind : 0);
 		UINT idx = 0;
 		while (idx < ARRAYSIZE(types) && (UINT)types[idx] != type) ++idx;
 		if (idx >= buffer_count(d->profile) || !r || !r->cpu || r->inner || !(r->bind & D3D11_DDI_BIND_DECODER) ||

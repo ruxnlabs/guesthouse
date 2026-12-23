@@ -15,6 +15,7 @@ static HRESULT APIENTRY vp_decoder_extension(D3D10DDI_HDEVICE h, D3D11_1DDI_HDEC
 static HRESULT APIENTRY vp_decoder_get_handle(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd, HANDLE *out)
 {
 	UNREFERENCED_PARAMETER(h); UNREFERENCED_PARAMETER(hd);
+	umd_log("DXVA get handle", 0);
 	if (out) *out = NULL;
 	return E_NOTIMPL;
 }
