@@ -222,7 +222,9 @@ static void APIENTRY buffer_info(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECO
 	if (idx >= buffer_count(p)) return;
 	info->Type = types[idx];
 	info->Size = buffer_size(p, idx);
-	info->Usage = D3D11_1DDI_VIDEO_USAGE_PLAYBACK_NORMAL;
+	// Windows maps each buffer with WRITE_DISCARD. PLAYBACK_NORMAL
+	// fails with E_UNEXPECTED before the first resource is created.
+	info->Usage = D3D10_DDI_USAGE_DYNAMIC;
 	umd_logf("DXVA info %u type %u bytes %u usage %u", idx, info->Type, info->Size, info->Usage);
 }
 
