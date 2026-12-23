@@ -29,6 +29,19 @@ pub fn is_known_popup_class(cls: &str) -> bool {
     POPUP_CLASS_PARTS.iter().any(|part| cls.contains(&part.to_lowercase()))
 }
 
+pub fn fills_monitor(frame: Rect, w: i32, h: i32) -> bool {
+    frame.l <= 0 && frame.t <= 0 && frame.r >= w && frame.b >= h
+}
+
+// A player can open a separate, owned WS_POPUP for the video.
+pub fn window_role(style: i64, ex: i64, known: bool, owned: bool, fills: bool) -> (bool, bool) {
+    let caption = (style & WS_CAPTION) == WS_CAPTION;
+    let tool = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
+    let full_screen = fills && !caption && !known && !tool;
+    let popup = known || (!caption && !full_screen && (tool || (owned && (style & WS_POPUP) != 0)));
+    (popup, full_screen)
+}
+
 /// The size DWM gives the window's picture, or None.
 pub fn thumbnail_size(thumb: isize) -> Option<(i32, i32)> {
     let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
@@ -80,6 +93,8 @@ impl Cell {
             win: old.win,
             active: true,
             born_at: now,
+            told: old.told && !old.popup && !popup,
+            ever_placed: old.ever_placed && !old.popup && !popup,
             thumb_dirty: true,
             popup,
             in_done: !popup,
@@ -129,10 +144,6 @@ impl Helper {
         let owner = get_window(h, GW_OWNER);
         let known = is_known_popup_class(&cls);
         let caption = (st & WS_CAPTION) == WS_CAPTION;
-        let toolish = (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
-        // A popup is a menu, tip or drop-down: a known class, or a window with no title bar that is a tool window,
-        // never activates, or is an owned WS_POPUP. A heuristic.
-        let popup = known || (!caption && (toolish || (owner != 0 && (st & WS_POPUP) != 0)));
         // An unowned tool window is no app window. One that is a captionless WS_POPUP is a program's own drop-down (Word's
         // dialogs have theirs so): a popup, which only a window of its own program may take (see ComputeParents).
         let stray = (ex & WS_EX_TOOLWINDOW) != 0 && owner == 0 && !known;
@@ -147,7 +158,9 @@ impl Helper {
                 return None;
             }
         }
-        Some(Probe { h, owner, pid, cls, style: st, ex, popup, stray, iconic, frame })
+        let fills = !self.screen_grows && fills_monitor(frame, self.ov_w, self.ov_h);
+        let (popup, full_screen) = window_role(st, ex, known, owner != 0, fills);
+        Some(Probe { h, owner, pid, cls, style: st, ex, popup, full_screen, stray, iconic, frame })
     }
 
     // ================================================================ Scan: which windows have cells
@@ -177,7 +190,8 @@ impl Helper {
                 // thumbnail could not be registered; stays dormant, tried again next scan
                 continue;
             }
-            if self.cells[h].popup != p.popup && !p.iconic {
+            let c = &self.cells[h];
+            if !p.iconic && (c.popup != p.popup || c.full_screen != p.full_screen) {
                 self.drop_preview(h);
                 self.unback(h);
                 self.uncure(h);
@@ -205,7 +219,7 @@ impl Helper {
             if !self.cells[h].id_settled {
                 self.identify(h);
             }
-            if !self.cells[h].popup {
+            if !self.cells[h].popup && !self.cells[h].full_screen {
                 self.keep_cured(h);
                 self.unzoom(h);
             }
@@ -262,6 +276,7 @@ impl Helper {
     fn begin_picture(&mut self, p: &Probe, now: i64) {
         let c = &mut self.cells[p.h];
         c.start_role(p.popup, now, self.ov_w, self.ov_h);
+        c.full_screen = p.full_screen;
         c.title = text_of(p.h);
         c.title_at = now;
         c.style = p.style;
@@ -270,13 +285,13 @@ impl Helper {
         c.stray = p.stray;
         c.frame = p.frame;
         c.win = p.frame;
-        if !c.popup {
+        if !c.popup && !c.full_screen {
             self.read_caption(p.h);
             self.cut_to_monitor(p.h);
             // "when it first appears": before it can be covered
             self.cure(p.h);
+            self.square(p.h);
         }
-        self.square(p.h);
     }
 
     fn wake(&mut self, h: Hwnd, now: i64) -> bool {

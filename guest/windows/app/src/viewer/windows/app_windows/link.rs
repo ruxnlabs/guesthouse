@@ -78,14 +78,18 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     let (w, h) = if c.placed { c.picture_size() } else { (0, 0) };
     rc(out, "cell", if c.placed { vx + c.x } else { 0 }, if c.placed { vy + c.y } else { 0 }, w, h);
     // where the window really is: where input goes
-    rc(
-        out,
-        "frame",
-        c.frame.l + c.in_l,
-        c.frame.t + c.in_t,
-        c.frame.r - c.frame.l - c.in_l - c.in_r,
-        c.frame.b - c.frame.t - c.in_t - c.in_b,
-    );
+    if c.full_screen && c.placed {
+        rc(out, "frame", 0, 0, w, h);
+    } else {
+        rc(
+            out,
+            "frame",
+            c.frame.l + c.in_l,
+            c.frame.t + c.in_t,
+            c.frame.r - c.frame.l - c.in_l - c.in_r,
+            c.frame.b - c.frame.t - c.in_t - c.in_b,
+        );
+    }
     out.push_str(&format!(",\"popup\":{}", b(c.popup)));
     let parent = if c.parent == 0 { String::new() } else { c.parent.to_string() };
     out.push_str(&format!(",\"parent\":\"{parent}\""));
@@ -97,7 +101,10 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     out.push_str(&format!(",\"overflow\":{}", b(c.overflow)));
     out.push_str(&format!(",\"focus\":{}", b(c.fg)));
     out.push_str(&format!(",\"caption\":{{\"h\":{},\"buttons_w\":{}}}", c.caption_h, c.buttons_w));
-    out.push_str(&format!(",\"resizable\":{}", b(!c.popup && (c.style & WS_THICKFRAME) != 0)));
+    out.push_str(&format!(
+        ",\"resizable\":{}",
+        b(!c.popup && !c.full_screen && (c.style & WS_THICKFRAME) != 0)
+    ));
     out.push_str(&format!(",\"corner\":{corner}"));
     out.push_str(&format!(",\"maximized\":{}}}", c.maximized));
 }
@@ -105,6 +112,9 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
 // The radius of the rounded corners Windows 11 draws on a window, in pixels: 8 at 100 %, scaled with the window's dpi,
 // 4 for the small preference, none when maximized, when the program opts out, for a popup, or on a system that does not round.
 fn corner_of(c: &Cell) -> i32 {
+    if c.full_screen {
+        return 0;
+    }
     if c.popup || c.iconic {
         return if c.popup { 0 } else { 8 };
     }
@@ -151,7 +161,8 @@ pub fn answer(link: &Link, n: i64, ok: bool, error: &str) {
 }
 
 pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
-    if c.told {
+    if c.told || c.full_screen {
+        c.told = true;
         return true;
     }
     if c.src_w != c.still_w || c.src_h != c.still_h {
@@ -194,6 +205,15 @@ pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32, screen_gr
         for _ in 0..8 {
             let (w, height) = c.picture_size();
             if !c.shown() || w <= 0 || height <= 0 || !ids.contains(&c.parent) {
+                return false;
+            }
+            // The serial viewer can only send input to the primary monitor.
+            if !screen_grows
+                && (c.frame.l + c.in_l >= ov_w
+                    || c.frame.t + c.in_t >= ov_h
+                    || c.frame.r <= c.in_r
+                    || c.frame.b <= c.in_b)
+            {
                 return false;
             }
             c = &cells[c.parent];
@@ -424,7 +444,7 @@ impl Helper {
                 p.w = num(r, "w", 0) as i32;
                 p.h = num(r, "h", 0) as i32;
                 let c = &self.cells[h];
-                if c.popup || (c.style & WS_THICKFRAME) == 0 {
+                if c.popup || c.full_screen || (c.style & WS_THICKFRAME) == 0 {
                     answer(link, n, false, "this window cannot be resized");
                     return;
                 }

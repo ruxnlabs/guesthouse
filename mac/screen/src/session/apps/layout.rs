@@ -90,6 +90,14 @@ pub(super) fn prepare(layout: &mut Layout) -> io::Result<()> {
             return Err(bad());
         }
         focused |= c.focus;
+        // An older helper puts even a monitor-sized overflow picture after
+        // the taskbar. Its right or bottom edge can lie past the scanout.
+        if !c.popup && c.overflow && r.x >= 0 && r.y >= 0 && r.w <= layout.screen.w && r.h <= layout.screen.h
+        {
+            c.cell.w = r.w.min(layout.screen.w - r.x);
+            c.cell.h = r.h.min(layout.screen.h - r.y);
+        }
+        let r = c.cell;
         if r.x < 0
             || r.y < 0
             || r.w <= 0
@@ -236,6 +244,25 @@ mod tests {
         layout.cells[0].cell.x = 0;
         layout.cells[0].frame.x = i32::MIN;
         assert!(prepare(&mut layout).is_err());
+    }
+
+    #[test]
+    fn app_windows_an_old_overflow_picture_stops_at_the_monitor_edge() {
+        for (x, y) in [(40, 0), (0, 40)] {
+            let mut layout = sample();
+            layout.cells.truncate(1);
+            let screen = layout.screen;
+            let c = &mut layout.cells[0];
+            c.overflow = true;
+            c.frame = cells::Rect { x: 0, y: 0, w: screen.w, h: screen.h };
+            c.cell = cells::Rect { x, y, ..c.frame };
+            prepare(&mut layout).unwrap();
+            let c = &layout.cells[0];
+            assert_eq!(c.cell, cells::Rect { x, y, w: screen.w - x, h: screen.h - y });
+            assert_eq!((c.frame.x, c.frame.y), (0, 0));
+            layout.cells[0].cell.x = screen.w;
+            assert!(prepare(&mut layout).is_err());
+        }
     }
 
     #[test]

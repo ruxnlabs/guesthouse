@@ -243,14 +243,7 @@ impl Helper {
     pub fn measure_insets(&mut self, now: i64) {
         for h in self.cells.keys() {
             let c = &self.cells[h];
-            if c.in_done
-                || !c.active
-                || !c.popup
-                || !c.placed
-                || c.thumb == 0
-                || c.thumb_dirty
-                || now < c.in_at
-            {
+            if c.in_done || !c.popup || !c.shown() || c.thumb == 0 || c.thumb_dirty || now < c.in_at {
                 continue;
             }
             let (w, height) = (c.src_w, c.src_h);
@@ -422,7 +415,7 @@ impl Helper {
             if !c.active {
                 continue;
             }
-            let owner = if c.popup { 0 } else { self.owner_cell_of(c) };
+            let owner = if c.popup || c.full_screen { 0 } else { self.owner_cell_of(c) };
             let parent = if c.popup { self.popup_parent(c) } else { 0 };
             let rel = self
                 .cells

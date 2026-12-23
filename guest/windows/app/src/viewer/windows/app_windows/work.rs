@@ -77,6 +77,10 @@ impl Helper {
             self.scan(now);
         }
         let mut next = self.fast_pass(now, scanned);
+        if self.scan_due {
+            self.scan_due = false;
+            self.scan(now);
+        }
         self.settle(now);
         self.place_all(now);
         self.park_all(now);
@@ -123,7 +127,7 @@ impl Helper {
                 next = next.min((c.pre_until - now).max(10));
             }
             // never a timer of 1 ms for a popup that has no place
-            if !c.in_done && c.active && c.popup && c.placed && c.thumb != 0 {
+            if !c.in_done && c.popup && c.shown() && c.thumb != 0 {
                 next = next.min((c.in_at - now).max(10));
             }
         }
@@ -154,7 +158,14 @@ impl Helper {
             if c.loc_dirty {
                 c.loc_dirty = false;
                 self.read_state(h, now);
-                if !self.cells[h].popup {
+                let c = &self.cells[h];
+                // F11 can change both the style and the size without changing focus.
+                if !scanned
+                    && !self.screen_grows
+                    && (c.full_screen || super::scan::fills_monitor(c.frame, self.ov_w, self.ov_h))
+                {
+                    self.scan_due = true;
+                } else if !c.popup && !c.full_screen {
                     self.unzoom(h);
                 }
             } else if !scanned && !c.popup && !c.iconic && !c.cloaked && now >= c.park_after {

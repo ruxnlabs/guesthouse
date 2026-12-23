@@ -137,6 +137,7 @@ pub struct Cell {
     // direct owner window (0 = none)
     pub owner: Hwnd,
     pub popup: bool,
+    pub full_screen: bool,
     // an unowned tool window taken as a popup: only a window of its own program takes it
     pub stray: bool,
     // for popups: nearest owner, else the window it sits over (0 = none)
@@ -266,6 +267,7 @@ pub struct Probe {
     pub style: i64,
     pub ex: i64,
     pub popup: bool,
+    pub full_screen: bool,
     pub stray: bool,
     pub iconic: bool,
     pub frame: Rect,

@@ -332,10 +332,18 @@ unsafe extern "system" fn on_win_event(
 impl Helper {
     /// The overlay's place and the pack area, before the overlay exists.
     pub fn fit_to_screen_values(&mut self) {
-        self.vx = metric(SM_XVIRTUALSCREEN);
-        self.vy = metric(SM_YVIRTUALSCREEN);
-        self.ov_w = metric(SM_CXVIRTUALSCREEN);
-        self.ov_h = metric(SM_CYVIRTUALSCREEN);
+        if self.screen_grows {
+            self.vx = metric(SM_XVIRTUALSCREEN);
+            self.vy = metric(SM_YVIRTUALSCREEN);
+            self.ov_w = metric(SM_CXVIRTUALSCREEN);
+            self.ov_h = metric(SM_CYVIRTUALSCREEN);
+        } else {
+            // The Mac has one scanout, at the Windows desktop origin.
+            self.vx = 0;
+            self.vy = 0;
+            self.ov_w = metric(SM_CXSCREEN);
+            self.ov_h = metric(SM_CYSCREEN);
+        }
         self.fit_pack_area();
     }
 

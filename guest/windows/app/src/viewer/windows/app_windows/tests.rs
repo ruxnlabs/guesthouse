@@ -292,6 +292,9 @@ fn the_layout_takes_popups_only_with_their_windows() {
     cells[11].parent = 12;
     assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [10]);
     cells[11].parent = 10;
+    cells[11].frame = Rect { l: 1000, t: 0, r: 1050, b: 50 };
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, false), [10]);
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), [12, 10, 11]);
     // the window goes, and its popups with it
     cells[10].active = false;
     assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), Vec::<Hwnd>::new());
@@ -516,6 +519,126 @@ fn minimizing_either_window_frees_its_spot_and_hides_its_picture() {
         helper.update_hidden();
         assert_eq!(state_of(&helper.cells[minimized]), "shown");
     }
+}
+
+#[test]
+fn a_full_screen_player_can_be_an_owned_window_but_a_menu_stays_a_menu() {
+    use super::native::{WS_CAPTION, WS_EX_NOACTIVATE, WS_POPUP};
+    use super::scan::{fills_monitor, window_role};
+    let screen = Rect { l: 0, t: 0, r: 1000, b: 800 };
+    assert!(fills_monitor(screen, 1000, 800));
+    assert!(!fills_monitor(Rect { l: 40, ..screen }, 1000, 800));
+    assert!(!fills_monitor(Rect { b: 760, ..screen }, 1000, 800));
+    assert_eq!(window_role(WS_POPUP, 0, false, true, true), (false, true));
+    assert_eq!(window_role(WS_THICKFRAME, 0, false, false, true), (false, true));
+    assert_eq!(window_role(WS_CAPTION, 0, false, false, true), (false, false));
+    assert_eq!(window_role(WS_POPUP, 0, false, true, false), (true, false));
+    assert_eq!(window_role(WS_POPUP, 0, true, true, true), (true, false));
+    assert_eq!(window_role(WS_POPUP, WS_EX_NOACTIVATE, false, true, true), (true, false));
+}
+
+#[test]
+fn full_screen_takes_the_monitor_and_gives_the_other_windows_back() {
+    for (l, t, b) in [(40, 0, 800), (0, 40, 800), (0, 0, 760), (0, 0, 800)] {
+        let mut helper = helper();
+        helper.screen_grows = false;
+        helper.pack_l = l;
+        helper.pack_t = t;
+        helper.pack_b = b;
+        for h in 1..=2 {
+            let mut c = cell(h, 400, 300);
+            c.order = h as i32;
+            c.in_done = true;
+            c.id_settled = true;
+            c.told = true;
+            helper.cells.insert(c);
+        }
+        helper.place_all(100);
+        let old = (helper.cells[1].x, helper.cells[1].y);
+        let c = &mut helper.cells[2];
+        c.start_role(false, 200, 1000, 800);
+        c.full_screen = true;
+        c.fg = true;
+        c.style = WS_THICKFRAME;
+        c.src_w = 1000;
+        c.src_h = 800;
+        c.frame = Rect { l: 0, t: 0, r: 1000, b: 800 };
+        let mut menu = cell(3, 60, 50);
+        menu.popup = true;
+        menu.owner = 1;
+        menu.in_done = true;
+        menu.id_settled = true;
+        helper.cells.insert(menu);
+        helper.place_all(200);
+        helper.update_hidden();
+        helper.compute_parents();
+        assert_eq!(layout_cells(&mut helper.cells, 200, 1000, 800, false), [1, 2]);
+        assert_eq!(helper.cells.values().filter(|c| c.shown()).count(), 1);
+        assert_eq!(state_of(&helper.cells[1]), "covered");
+        let mut json = String::new();
+        cell_json(&mut json, &helper.cells[2], 0, 0, 0);
+        assert!(json.contains(r#""cell":{"x":0,"y":0,"w":1000,"h":800}"#));
+        assert!(json.contains(r#""frame":{"x":0,"y":0,"w":1000,"h":800}"#));
+        assert!(json.contains(r#""resizable":false"#));
+        // A Dock selection can leave the player running in the background.
+        helper.cells[1].fg = true;
+        helper.cells[2].fg = false;
+        helper.update_hidden();
+        assert!(helper.cells[1].shown() && !helper.cells[2].shown());
+        helper.cells[1].fg = false;
+        helper.cells[2].fg = true;
+        helper.update_hidden();
+        assert!(helper.cells[2].shown());
+        // F11 or Escape returns the same window to ordinary packing.
+        let c = &mut helper.cells[2];
+        c.src_w = 400;
+        c.src_h = 300;
+        c.start_role(false, 300, 1000, 800);
+        helper.place_all(300);
+        helper.update_hidden();
+        assert!(helper.cells[1].shown() && helper.cells[2].shown());
+        assert_eq!((helper.cells[1].x, helper.cells[1].y), old);
+        assert!(helper.cells[2].x >= l && helper.cells[2].y >= t);
+    }
+}
+
+#[test]
+fn an_oversized_window_still_stops_at_the_work_area_edge() {
+    let mut helper = helper();
+    helper.screen_grows = false;
+    helper.pack_l = 40;
+    helper.pack_t = 25;
+    let mut c = cell(1, 1000, 800);
+    c.ever_placed = true;
+    helper.cells.insert(c);
+    helper.place_all(200);
+    let c = &helper.cells[1];
+    assert_eq!((c.x, c.y, c.picture_size()), (40, 25, (960, 735)));
+}
+
+#[test]
+fn closing_an_owned_full_screen_video_reveals_its_player() {
+    let mut helper = helper();
+    helper.screen_grows = false;
+    let mut owner = cell(1, 600, 400);
+    owner.fg = true;
+    owner.z = 2;
+    helper.cells.insert(owner);
+    let mut video = cell(2, 1000, 800);
+    video.full_screen = true;
+    video.owner = 1;
+    video.z = 1;
+    video.id_settled = true;
+    helper.cells.insert(video);
+    helper.place_all(100);
+    helper.update_hidden();
+    helper.compute_parents();
+    assert!(helper.cells[2].shown() && !helper.cells[1].shown());
+    assert_eq!(helper.cells[2].owner_cell, 0);
+    helper.cells.remove(2);
+    helper.place_all(150);
+    helper.update_hidden();
+    assert!(helper.cells[1].shown());
 }
 
 #[test]

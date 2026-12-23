@@ -33,8 +33,15 @@ pub fn site_window(c: &Cell, b: &Cell) -> bool {
     b.src != c.src
         && (b.pid == c.pid || b.app_pid == c.pid)
         && !b.popup
+        && !b.full_screen
         && b.shown()
         && (c.popup || !b.on_site)
+}
+
+// Even a dormant app holds its spot for a little while. A closed menu
+// or a full-screen window must not keep another app from being placed.
+fn takes_space(c: &Cell) -> bool {
+    c.placed && !c.iconic && !c.full_screen && !c.on_site && (!c.popup || c.active)
 }
 
 pub fn in_move_size(h: Hwnd) -> bool {
@@ -89,16 +96,8 @@ impl Helper {
     // Does a box of the given size at (x, y) collide with another cell's box? Overflow cells take no space of their own.
     pub fn collides(&self, me: Hwnd, popup: bool, x: i32, y: i32, bw: i32, bh: i32) -> bool {
         self.cells.values().any(|o| {
-            // A menu that closed keeps its place only so it can come back, not against other windows. A cell on site lies over its
-            // program's window and takes no space of its own either, or that window could not have its place back after a change of mode.
-            // An overflow cell takes no space either, as a window under it is only hidden; a popup there would never be seen.
-            if o.src == me
-                || o.iconic
-                || !o.placed
-                || (o.overflow && !popup)
-                || o.on_site
-                || (o.popup && !o.active)
-            {
+            // A popup behind an overflow window would never be seen.
+            if o.src == me || !takes_space(o) || (o.overflow && !popup) {
                 return false;
             }
             hit((x, y, bw + CELL_GAP, bh + CELL_GAP), (o.x, o.y, o.cell_w + CELL_GAP, o.cell_h + CELL_GAP))
@@ -205,7 +204,7 @@ impl Helper {
         let mut xs = vec![self.pack_l];
         let mut ys = vec![self.pack_t];
         for o in self.cells.values() {
-            if o.src == h || o.iconic || !o.placed || o.overflow || o.on_site || (o.popup && !o.active) {
+            if o.src == h || !takes_space(o) || o.overflow {
                 continue;
             }
             xs.push(o.x + o.cell_w + CELL_GAP);
@@ -266,6 +265,11 @@ impl Helper {
         if !c.popup {
             c.x = pack_l;
             c.y = pack_t;
+            // Even the overflow spot starts after a taskbar at the left or top.
+            if !self.screen_grows {
+                c.cell_w = c.cell_w.min((self.pack_r - pack_l).max(1));
+                c.cell_h = c.cell_h.min((self.pack_b - pack_t).max(1));
+            }
             c.placed = true;
             c.overflow = true;
         } else {
@@ -388,6 +392,19 @@ impl Helper {
             c.on_site = false;
             c.thumb_dirty = true;
         }
+        // The player owns the monitor, including the taskbar strip. Keep the
+        // other spots so that leaving full screen does not move every app.
+        for c in self.cells.values_mut().filter(|c| c.active && !c.iconic && c.full_screen) {
+            c.x = 0;
+            c.y = 0;
+            c.cell_w = self.ov_w.min(c.src_w);
+            c.cell_h = self.ov_h.min(c.src_h);
+            c.move_at = 0;
+            c.placed = true;
+            c.ever_placed = true;
+            c.overflow = false;
+            c.on_site = false;
+        }
         // A popup shown on site goes where the popup went, and gets a free spot again if one has come up meanwhile.
         for h in self.cells.keys() {
             let c = &self.cells[h];
@@ -458,7 +475,14 @@ impl Helper {
         let mut stuck = false;
         let mut all: Vec<&Cell> = Vec::new();
         for c in self.cells.values() {
-            if !c.active || c.iconic || c.popup || c.on_site || c.cell_w <= 0 || c.cell_h <= 0 {
+            if !c.active
+                || c.iconic
+                || c.popup
+                || c.full_screen
+                || c.on_site
+                || c.cell_w <= 0
+                || c.cell_h <= 0
+            {
                 continue;
             }
             all.push(c);
@@ -506,7 +530,7 @@ impl Helper {
 
     // Either window of an overlapping pair can be raised, including one in a regular spot.
     fn covered_by(&self, a: &Cell, b: &Cell) -> bool {
-        if a.src == b.src || !b.active || !b.placed || b.iconic || b.popup || b.on_site {
+        if a.src == b.src || !b.active || !b.placed || b.iconic || b.popup || b.full_screen || b.on_site {
             return false;
         }
         let spot = (a.x, a.y, a.cell_w, a.cell_h);
@@ -519,8 +543,31 @@ impl Helper {
         (a.overflow || b.overflow) && (a.popup || above(b, a)) && hit(spot, (b.x, b.y, b.cell_w, b.cell_h))
     }
 
+    // A separate video window can leave the keyboard with its owner. While
+    // focus is outside the guest, keep the picture that was already up.
+    fn front_player(&self) -> Option<Hwnd> {
+        let front = self.cells.values().find(|c| c.active && c.fg && !c.iconic && !c.popup);
+        self.cells
+            .values()
+            .filter(|c| c.active && c.full_screen && c.placed && !c.iconic && c.id_settled)
+            .filter(|c| front.map_or(c.told && !c.hidden, |f| c.fg || (c.owner == f.src && c.z < f.z)))
+            .min_by_key(|c| c.z)
+            .map(|c| c.src)
+    }
+
     pub fn update_hidden(&mut self) {
-        for h in self.cells.keys() {
+        if !self.screen_grows
+            && let Some(player) = self.front_player()
+        {
+            for c in self.cells.values_mut() {
+                let hide = c.src != player;
+                c.thumb_dirty |= c.hidden != hide;
+                c.hidden = hide;
+            }
+            return;
+        }
+        let keys = self.cells.keys();
+        for &h in &keys {
             let a = &self.cells[h];
             if a.popup && a.on_site {
                 continue;
@@ -528,7 +575,8 @@ impl Helper {
             let hid = a.active
                 && a.placed
                 && !a.iconic
-                && ((!a.popup && !self.ready_for_input(a))
+                && (a.full_screen
+                    || (!a.popup && !self.ready_for_input(a))
                     || (!a.on_site && self.cells.values().any(|b| self.covered_by(a, b))));
             let a = &mut self.cells[h];
             if hid != a.hidden {
@@ -537,7 +585,7 @@ impl Helper {
             }
         }
         // A menu already on site must not paint over a newly raised window.
-        for h in self.cells.keys() {
+        for h in keys {
             let c = &self.cells[h];
             if c.popup && c.on_site {
                 let hide = !self.cells.get(c.site_under).is_some_and(Cell::shown);
@@ -559,8 +607,9 @@ impl Helper {
             // The source rectangle is measured from the window rectangle's corner, which on Windows 10 and 11 lies in the
             // invisible resize border, about 7 px left of what DWM calls the frame. Start at the frame, or the picture
             // sits that much to the right with the border's emptiness on its left (seen on a GPU guest).
-            let ox = 0.max(c.frame.l - c.win.l) + c.in_l;
-            let oy = 0.max(c.frame.t - c.win.t) + c.in_t;
+            let (left, top) = if c.full_screen { (0, 0) } else { (c.frame.l, c.frame.t) };
+            let ox = 0.max(left - c.win.l) + c.in_l;
+            let oy = 0.max(top - c.win.t) + c.in_t;
             // A popup on site shows its margins too, as far as they lie over its window: its shadow, in that window's picture.
             let (mut ml, mut mt, mut mr, mut mb) = (0, 0, 0, 0);
             if c.popup

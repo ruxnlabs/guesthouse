@@ -25,7 +25,7 @@ impl Helper {
 
     fn park(&mut self, h: Hwnd, now: i64) {
         let c = &mut self.cells[h];
-        if !c.active || c.popup || !c.placed || c.iconic || c.cloaked {
+        if !c.active || c.popup || c.full_screen || !c.placed || c.iconic || c.cloaked {
             return;
         }
         let (want_l, want_t) = (self.vx + c.x, self.vy + c.y);
@@ -36,7 +36,7 @@ impl Helper {
         }
         if now < c.park_after
             || (is_zoomed(h) && !c.held_zoomed)
-            || covers_screen(c)
+            || (self.screen_grows && covers_screen(c))
             || is_hung(h)
             || in_move_size(h)
         {
