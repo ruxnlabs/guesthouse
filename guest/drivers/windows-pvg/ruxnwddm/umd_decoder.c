@@ -6,12 +6,22 @@
 #include <dxva.h>
 #include "dxva_vp9.h"
 
+static void *resize_bytes(void *buf, size_t size)
+{
+	return buf ? HeapReAlloc(GetProcessHeap(), 0, buf, size) : umd_alloc(size);
+}
+
+#define BS_REALLOC resize_bytes
+#define BS_FREE umd_free
+#include "dxva_av1.h"
+
 struct decoder_profile {
 	const GUID *guid;
 	UINT codec, picture_bytes, slice_bytes;
 };
 
 static const struct decoder_profile profiles[] = {
+	{ &DXVA_ModeAV1_VLD_Profile0, VDEC_CODEC_AV1, sizeof(DXVA_PicParams_AV1), DXVA_AV1_TILES * sizeof(DXVA_Tile_AV1) },
 	{ &DXVA_ModeVP9_VLD_Profile0, VDEC_CODEC_VP9, sizeof(DXVA_PicParams_VP9), sizeof(DXVA_Slice_VPx_Short) },
 };
 
@@ -46,6 +56,7 @@ struct decoder {
 	UINT slice;
 	BOOL submitted;
 	BYTE *frame;
+	struct dxva_av1 *av1;
 };
 
 static BOOL same(const GUID *a, const GUID *b)
@@ -219,6 +230,7 @@ static BOOL start(struct decoder *d)
 
 static void stop(struct decoder *d)
 {
+	if (d->av1) av1_forget(&d->av1->state);
 	if (!d->token) return;
 	d->msg->q = (struct video_request){ .op = VIDEO_CLOSE, .token = d->token };
 	send_request(d->dev, d->msg, 0);
@@ -274,6 +286,7 @@ static void APIENTRY destroy_decoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	if (!d) return;
 	finish_frame(d);
 	stop(d);
+	umd_free(d->av1);
 	umd_free(d->frame);
 	umd_free(d->msg);
 }
@@ -341,6 +354,17 @@ static BOOL picture(struct decoder *d)
 		return b[0].size == sizeof(DXVA_PicParams_VP9) && b[1].size == sizeof(DXVA_Slice_VPx_Short) &&
 		       dxva_vp9((void *)b[0].data, (void *)b[1].data, b[2].data, b[2].size, d->w, d->h, &unit, &len) &&
 		       decode(d, unit, len);
+	if (d->profile->codec == VDEC_CODEC_AV1 && b[0].size == sizeof(DXVA_PicParams_AV1) &&
+	    b[1].size % sizeof(DXVA_Tile_AV1) == 0) {
+		struct bs_writer au = {0};
+		if (!d->av1) d->av1 = umd_alloc(sizeof(*d->av1));
+		if (!d->av1) return FALSE;
+		BOOL ok = dxva_av1_build(d->av1, &au, (void *)b[0].data, (void *)b[1].data,
+					  b[1].size / sizeof(DXVA_Tile_AV1), b[2].data, b[2].size, d->w, d->h) &&
+			  decode(d, au.buf, (UINT)au.len);
+		bs_free(&au);
+		return ok;
+	}
 	return FALSE;
 }
 

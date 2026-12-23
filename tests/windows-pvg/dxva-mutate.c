@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "dxva-types.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_vp9.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_av1.h"
+
+static uint32_t seed = 0x34654387u;
+static uint32_t random_word(void)
+{
+	seed ^= seed << 13;
+	seed ^= seed >> 17;
+	seed ^= seed << 5;
+	return seed;
+}
+
+static void mutate(void *data, size_t size)
+{
+	uint8_t *bytes = data;
+	for (unsigned n = random_word() % 20; n; n--)
+		bytes[random_word() % size] ^= (uint8_t)random_word();
+}
+
+int main(void)
+{
+	static struct dxva_av1 a;
+	uint8_t bits[256] = {0x82};
+	DXVA_PicParams_AV1 key = {0};
+	key.width = key.max_width = 128;
+	key.height = key.max_height = 96;
+	key.bitdepth = 8;
+	key.format.show_frame = key.format.subsampling_x = key.format.subsampling_y = 1;
+	key.tiles.cols = key.tiles.rows = 1;
+	key.tiles.widths[0] = key.tiles.heights[0] = 2;
+	key.order_hint_bits = 7;
+	key.primary_ref_frame = 7;
+	key.quantization.base_qindex = 80;
+	key.quantization.qm_y = 255;
+	key.coding.tx_mode = 2;
+	key.superres_denom = 8;
+	unsigned written = 0;
+	for (int i = 0; i < 250000; i++) {
+		DXVA_PicParams_VP9 p = { .width = 128, .height = 96 };
+		DXVA_Slice_VPx_Short s = { .SliceBytesInBuffer = sizeof(bits) };
+		const uint8_t *unit;
+		uint32_t len;
+		mutate(&p, sizeof(p));
+		mutate(&s, sizeof(s));
+		mutate(bits, sizeof(bits));
+		if (dxva_vp9(&p, &s, bits, sizeof(bits), 128, 96, &unit, &len))
+			assert(unit >= bits && len && unit + len <= bits + sizeof(bits));
+		DXVA_PicParams_AV1 d = key;
+		DXVA_Tile_AV1 tiles[4] = { { .DataSize = sizeof(bits) } };
+		if (i & 1) {
+			d.format.frame_type = 1;
+			d.CurrPicTextureIndex = 1;
+			d.frame_refs[i % 7].wmtype = 3;
+			d.frame_refs[i % 7].wmmat[2] = INT32_MIN;
+		}
+		if (i % 3 == 0) {
+			d.tiles.cols = d.tiles.rows = 2;
+			d.tiles.widths[0] = d.tiles.heights[0] = 1;
+			for (int j = 0; j < 4; ++j)
+				tiles[j] = (DXVA_Tile_AV1){ .row = j / 2, .column = j % 2, .DataOffset = j * 64, .DataSize = 64 };
+		}
+		if (i % 5 == 0) d.coding.film_grain = d.film_grain.apply_grain = 1;
+		mutate(&d, sizeof(d));
+		if (i % 4) mutate(tiles, sizeof(tiles));
+		struct bs_writer au = {0};
+		if (dxva_av1_build(&a, &au, &d, tiles, i % 3 ? 1 : 4, bits, sizeof(bits), 128, 96))
+			written++;
+		else av1_forget(&a.state);
+		bs_free(&au);
+	}
+	av1_forget(&a.state);
+	assert(written > 1000);
+	printf("250000 VP9 and AV1 mutations, %u AV1 units written\n", written);
+}

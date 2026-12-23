@@ -6,6 +6,8 @@
 #define DEFINE_GUID(...)
 #define DUMMYUNIONNAME
 #define __C89_NAMELESS
+#define __C89_NAMELESSSTRUCTNAME
+#define __C89_NAMELESSUNIONNAME
 #define DUMMYSTRUCTNAME
 typedef uint8_t BYTE, UCHAR;
 typedef int8_t CHAR;

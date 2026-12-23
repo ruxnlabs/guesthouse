@@ -60,6 +60,7 @@ headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' | sort)
 grep -h '^[[:space:]]*#[[:space:]]*include' $sources $headers |
 	sed 's/^[^<"]*[<"]\([^>"]*\)[>"].*/\1/' | sort -u | while read -r header; do
 	[ -n "$header" ] || continue
+	case "$header" in ../*) continue ;; esac
 	mkdir -p "$work/stubs/$(dirname "$header")"
 	[ -e "$work/stubs/$header" ] || : > "$work/stubs/$header"
 done
