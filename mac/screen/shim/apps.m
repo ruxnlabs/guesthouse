@@ -382,7 +382,8 @@ static BOOL isPrintableText(NSString *text) {
 }
 
 - (BOOL)cursorInsideAtPoint:(NSPoint)p {
-    if (!windows || !_cell || blocked || suspended || self.inLiveResize || self.window.attachedSheet) return NO;
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || !self.window.visible || self.window.attachedSheet) return NO;
     NSRect b = self.bounds;
     if (!NSPointInRect(p, b)) return NO;
     if (![_cell[@"popup"] boolValue] && [_cell[@"resizable"] boolValue]) {
@@ -422,13 +423,13 @@ static BOOL isPrintableText(NSString *text) {
     if (!_cell || [_cell[@"popup"] boolValue] ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) {
         [self clearPendingDrop];
+        [self discardMarked];
+        [self clearHovered];
+        [self setNote:nil];
     }
     if (!_cell) {
         _pinchRemainder = 0;
         _altForwarded = NO;
-        [self discardMarked];
-        [self clearHovered];
-        [self setNote:nil];
     }
 }
 
@@ -497,6 +498,7 @@ static BOOL isPrintableText(NSString *text) {
 - (void)layout {
     [super layout];
     [self sizePicture];
+    if (_markedPill && !_markedPill.hidden) [self updateMarkedPill];
 }
 
 // Keep the crop's proportions until Windows sends a picture of the new size.
@@ -534,7 +536,7 @@ static BOOL isPrintableText(NSString *text) {
 - (BOOL)canAcceptDropBoard:(NSPasteboard *)board source:(id)source mask:(NSDragOperation)mask {
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"] ||
-        self.window.attachedSheet) return NO;
+        self.inLiveResize || self.window.miniaturized || !self.window.visible || self.window.attachedSheet) return NO;
     if (source == self || !(mask & NSDragOperationCopy) || !_cb.on_drop_files ||
         ![board.types containsObject:NSPasteboardTypeFileURL]) return NO;
     return YES;
@@ -543,7 +545,7 @@ static BOOL isPrintableText(NSString *text) {
     if (!_pendingDrop) return NO;
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"] ||
-        self.window.attachedSheet) {
+        self.inLiveResize || self.window.miniaturized || !self.window.visible || self.window.attachedSheet) {
         [self clearPendingDrop];
         return NO;
     }
@@ -680,7 +682,18 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)windowWillMiniaturize:(NSNotification *)note {
     (void)note;
+    [self clearPendingDrop];
+    [self discardMarked];
+    [self clearHovered];
+    [self setNote:nil];
+    if (lastFocus == self.window) lastFocus = nil;
     if (!_syncing) ask(@"minimize", _cell[@"id"]);
+}
+- (void)windowWillStartLiveResize:(NSNotification *)note {
+    (void)note;
+    [self clearHovered];
+    [self clearPendingDrop];
+    [self discardMarked];
 }
 - (void)windowDidChangeOcclusionState:(NSNotification *)note {
     (void)note;
@@ -756,7 +769,8 @@ static BOOL isPrintableText(NSString *text) {
     if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, 0xFFFF, (uint64_t)(flags & mask));
 }
 - (void)button:(NSEvent *)event down:(BOOL)down {
-    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet) return;
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || self.window.attachedSheet) return;
     if (down) {
         [self activateForInput];
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
@@ -773,14 +787,16 @@ static BOOL isPrintableText(NSString *text) {
 - (void)otherMouseDown:(NSEvent *)event { [self button:event down:YES]; }
 - (void)otherMouseUp:(NSEvent *)event { [self button:event down:NO]; }
 - (void)scrollWheel:(NSEvent *)event {
-    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet ||
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || self.window.attachedSheet ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) return;
     [self point:event];
     if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas,
         scrollGesturePhases(event.phase, event.momentumPhase));
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
-    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet ||
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
+        self.window.miniaturized || self.window.attachedSheet ||
         [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) return;
     double rem = _pinchRemainder;
     int steps = pinchSteps(&rem, event.phase, event.magnification);
@@ -792,6 +808,7 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (BOOL)canType {
     return windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue] &&
+        !self.inLiveResize && !self.window.miniaturized && !self.window.attachedSheet &&
         self.window.keyWindow && self.window.firstResponder == self &&
         ![_cell[@"state"] isEqual:@"covered"] && ![_cell[@"state"] isEqual:@"minimized"];
 }
@@ -857,6 +874,7 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
+    if (![self canType]) { [self unmarkText]; return; }
     NSString *text = [string isKindOfClass:NSAttributedString.class] ? [(NSAttributedString *)string string] : string;
     _markedText = ([text isKindOfClass:NSString.class] && text.length) ? [text copy] : nil;
     _markedSelectedRange = _markedText ? selectedRange : NSMakeRange(NSNotFound, 0);
@@ -1028,11 +1046,14 @@ void GHAppsSetNote(NSString *note) {
         return;
     }
     GHCellView *target = frontOsmoseView();
-    if (!target && noteCell && noteCell.cell && ![noteCell.cell[@"popup"] boolValue]) target = noteCell;
+    if (!target && noteCell && noteCell.cell && noteCell.window &&
+        [windows.allValues containsObject:noteCell.window] &&
+        noteCell.window.visible && !noteCell.window.miniaturized &&
+        ![noteCell.cell[@"popup"] boolValue]) target = noteCell;
     if (!target) {
         for (NSWindow *win in windows.allValues) {
             GHCellView *v = viewOf(win);
-            if (v.cell && ![v.cell[@"popup"] boolValue] &&
+            if (v.cell && win.visible && !win.miniaturized && ![v.cell[@"popup"] boolValue] &&
                 ![v.cell[@"state"] isEqual:@"covered"] && ![v.cell[@"state"] isEqual:@"minimized"]) {
                 target = v;
                 break;
@@ -1592,7 +1613,13 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
             view.cb.on_release_keyboard(view.cb.ctx, true);
             if (!blocked && !suspended && !hidden && !minimized) view.cb.on_capture_keyboard(view.cb.ctx);
         }
-        if (hidden || minimized) [view clearPendingKeys];
+        if (hidden || minimized) {
+            [view clearPendingKeys];
+            [view clearPendingDrop];
+            [view discardMarked];
+            [view clearHovered];
+            [view setNote:nil];
+        }
         // A WinUI modal prompt can take away WS_THICKFRAME temporarily.
         if (!popup && [cell[@"resizable"] boolValue] != !!(win.styleMask & NSWindowStyleMaskResizable)) {
             win.styleMask ^= NSWindowStyleMaskResizable;

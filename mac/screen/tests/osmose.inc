@@ -637,13 +637,36 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert([v.notePill hitTest:NSMakePoint(4, 4)] == nil);
     GHAppsSetNote(nil);
     assert(v.notePill.hidden && noteCell == nil);
-    // Covered/removed window clears any pending drop.
+    // Covered/removed/minimizing/resizing window clears hover, note, drop and marked text.
     layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before resize");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    v.markedText = @"´";
+    [v windowWillStartLiveResize:[NSNotification notificationWithName:NSWindowWillStartLiveResizeNotification object:windows[@"1"]]];
+    assert(hoveredCell == nil && v.pendingDrop == nil && !v.hasMarkedText);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before minimize");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    v.markedText = @"´";
+    [v windowWillMiniaturize:[NSNotification notificationWithName:NSWindowWillMiniaturizeNotification object:windows[@"1"]]];
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && !v.hasMarkedText);
+    // Covered cell clears hover, note and pending drop.
+    layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before covered");
     assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
     NSMutableDictionary *cov = [unfocusedWin mutableCopy];
     cov[@"state"] = @"covered";
     layout(@[cov]);
-    assert(v.pendingDrop == nil && recordedDrop == NULL);
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && recordedDrop == NULL);
+    // Removing a window clears hoveredCell, noteCell, pendingDrop, wantedFocus and lastFocus.
+    layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before remove");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    layout(@[]);
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && wantedFocus == nil && lastFocus == nil);
     v.cb = savedCb;
     [board releaseGlobally];
     [textBoard releaseGlobally];
