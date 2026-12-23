@@ -19,7 +19,12 @@ static const uint8_t *dxva_nal(const uint8_t *data, uint32_t size, uint32_t at, 
 	*end = at + n;
 	*len = n;
 	const uint8_t *nal = nal_without_start_code(data + at, len);
-	return *len && !(nal[0] & 0x80) ? nal : NULL;
+	if (!*len || (nal[0] & 0x80)) return NULL;
+	// Each short slice control describes one escaped NAL. A second
+	// start code would let the stream replace our synthesized headers.
+	for (size_t i = 2; i < *len; ++i)
+		if (nal[i] == 1 && !nal[i - 1] && !nal[i - 2]) return NULL;
+	return nal;
 }
 
 static void dxva_append(struct bs_writer *au, const uint8_t *nal, size_t len)

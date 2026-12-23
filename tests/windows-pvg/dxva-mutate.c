@@ -55,6 +55,22 @@ static void test_av1_grid(DXVA_PicParams_AV1 d)
 	assert(!dxva_uniform_tiles(5, 3, (uint16_t[]){1, 0}));
 }
 
+static void test_slice_boundaries(void)
+{
+	uint8_t bits[] = {0, 0, 1, 0x65, 0, 0, 3, 1, 0, 0, 0, 1, 0x67};
+	uint32_t end = 0;
+	size_t len;
+	assert(dxva_nal(bits, sizeof(bits), 0, 8, &end, &len) == bits + 3 && len == 5);
+	assert(dxva_nal(bits, sizeof(bits), 8, 5, &end, &len) == bits + 12 && len == 1);
+	end = 0;
+	assert(!dxva_nal(bits, sizeof(bits), 0, sizeof(bits), &end, &len));
+	// HEVC slice header followed by three-byte start code at the very end.
+	bits[3] = 2;
+	bits[4] = 1;
+	end = 0;
+	assert(!dxva_nal(bits, sizeof(bits), 3, 9, &end, &len));
+}
+
 int main(void)
 {
 	static struct dxva_av1 a;
@@ -73,6 +89,7 @@ int main(void)
 	key.coding.tx_mode = 2;
 	key.superres_denom = 8;
 	test_av1_grid(key);
+	test_slice_boundaries();
 	unsigned written = 0;
 	for (int i = 0; i < 250000; i++) {
 		DXVA_PicParams_VP9 p = { .width = 128, .height = 96 };
