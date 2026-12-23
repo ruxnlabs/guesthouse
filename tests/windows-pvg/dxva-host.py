@@ -3,6 +3,7 @@
 import ctypes as c
 import io
 from pathlib import Path
+import runpy
 import socket
 import struct
 import subprocess
@@ -80,6 +81,48 @@ def av1(lib, fd, path, width, height, hashes, index):
     print(path.name, count, "pictures identical to", reference.name)
 
 
+def av1_grid(lib, fd, path, ffmpeg):
+    width, height = 7680, 4320
+    subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                    f"testsrc2=s={width}x{height}:r=1", "-frames:v", "1", "-c:v", "libaom-av1",
+                    "-threads", "2", "-cpu-used", "8", "-tiles", "2x2", "-crf", "38", "-aom-params",
+                    "enable-restoration=0:enable-cdef=0:enable-intrabc=0:enable-palette=0",
+                    "-f", "obu", path], check=True)
+    data = path.read_bytes()
+    Path(str(path) + ".idx").write_text(f"0 {len(data)} 0\n")
+    index = runpy.run_path(str(Path(__file__).with_name("av1-index.py")))
+    seq = {}
+    for _, end, offset, frame in index["trace"](ffmpeg, path, width, height):
+        if frame["obu_type"] == 1:
+            seq = frame
+        if frame["obu_type"] == 6:
+            break
+    else:
+        raise ValueError("Expected an AV1 frame OBU")
+    assert frame["frame_type"] == 0 and not frame["tile_start_and_end_present_flag"]
+    pp = index["picture"](seq, frame, 0, [255] * 8, width, height, grid=True)
+    tiles = bytearray()
+    for i in range(4):
+        size = end - offset
+        if i < 3:
+            n = frame["tile_size_bytes_minus1"] + 1
+            size = 1 + int.from_bytes(data[offset:offset+n], "little")
+            offset += n
+        assert 0 < size <= end - offset
+        tiles.extend(struct.pack("<IIHHHBB", offset, size, i // 2, i % 2, 0, 255, 0))
+        offset += size
+
+    output = c.create_string_buffer(width * height * 3 // 2)
+    assert lib.begin(fd, 4, width, height)
+    assert lib.av1(bytes(pp), bytes(tiles), 4, data, len(data), output)
+    assert lib.finish()
+    reference = av.CodecContext.create("libdav1d", "r")
+    reference.thread_count = 1
+    (expected,) = reference.decode(av.Packet(data)) + reference.decode(None)
+    assert output.raw == expected.to_ndarray(format="nv12").tobytes()
+    print("AV1 7680x4320, four uniform tiles, identical to libdav1d")
+
+
 if __name__ == "__main__":
     root, source = map(Path, sys.argv[1:3])
     lib = c.CDLL(str(root / "dxva-host.dylib"))
@@ -92,6 +135,9 @@ if __name__ == "__main__":
         helper = subprocess.Popen([root / "guesthouse-vdec", "--socket", endpoint])
         try:
             with server.accept()[0] as port, io.StringIO() as hashes:
+                if sys.argv[2] == "--av1-grid":
+                    av1_grid(lib, port.fileno(), Path(tmp) / "grid.av1", sys.argv[3])
+                    sys.exit(0)
                 args = lib, port.fileno(), source, int(sys.argv[3]), int(sys.argv[4]), hashes
                 if len(sys.argv) > 5:
                     av1(*args, Path(sys.argv[5]))

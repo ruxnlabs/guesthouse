@@ -72,6 +72,35 @@ Individual tests can also run from a normal user account.
 
 `--clear` checks the contents of two decoder views after full and partial clears before decoding the first picture. `--two` starts a second process using SubmitDecoderBuffers1 and waits for both decoders to open. Compare both sequences. `--exit` deliberately terminates the first process during its third submission with code 77. The next process must open and decode. Also try pausing and resuming during playback, probing while `vtprobe.exe --play` holds the stream and after it exits, and playing a clear VP9 or AV1 clip with the browser sandbox enabled. Check the codec and selected decoder in `edge://media-internals` or `chrome://media-internals`. A profile list alone does not establish hardware playback. Discard the clone after testing to remove its temporary trust and driver changes.
 
+## Check cancellation and recovery with Driver Verifier
+
+Take a snapshot of the stopped, working clone. In an elevated shell inside the clone run `verifier /querysettings` and check that no other drivers are selected. Use [Driver Verifier](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line) for one boot.
+
+```powershell
+verifier /standard /driver ruxnwddm.sys
+verifier /bootmode oneboot
+verifier /querysettings
+```
+
+Restart the clone. Restore the snapshot if it fails to boot. Check that the active query shows the standard checks and just the display miniport. Run the regression, including its two deliberate terminations.
+
+```powershell
+verifier /query
+Set-Location C:\dxva
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\d3d11vdec-check.ps1
+.\d3d11vdec.exe --two av1 av1_4k60.av1 3840 2160 360
+```
+
+During the last command, after both processes print picture hashes, restart only the clone's video helper on the Mac. Both old decoders should fail, and new processes should decode from the key frame. Exercise the timeout separately by suspending that same helper for seven seconds during another two-process run. After each interruption run the following and compare each process's first 20 hashes with the reference file.
+
+```powershell
+.\d3d11vdec.exe --two av1 av1_4k60.av1 3840 2160 20
+Get-Content .\av1_4k60.av1.hashes -TotalCount 20
+verifier /query
+```
+
+Run `verifier /reset`, reboot and check `verifier /query` again. On the 0.4.5.7 test package the regression matched all 2,360 displayed pictures. In both interruption tests the two affected programs exited after a failed submit and each new process matched 20 pictures. The miniport's tracked pool usage after recovery matched its starting values in that run. No verifier stop, bugcheck, display reset or unexpected shutdown was observed. This did not test a hot unload or system sleep.
+
 ## Identify the decoder in Windows
 
 With the Graphics Tools feature installed, `d3d11vdec.exe --debug` enables the D3D11 debug layer and includes its last messages on a failed HRESULT. For a trace without that feature set `RUXNUMD_LOG` to a fresh writable file before starting the process. Leave it unset for timing runs.
@@ -127,5 +156,7 @@ done
 `dxva-media.py` remuxes the 60 fps examples and generates a two-second 4K60 VP9 test pattern with libvpx. Generate the hashes again when changing encoders. `dxva-nal.py` writes DXN1 indices with 32-bit little-endian width, height and codec followed by records with byte offset, data length, picture structure size, slice control length and the two DXVA structures.
 
 Use the development VM launcher with `GUESTHOUSE_VDEC` pointing to this helper when testing the hardware and frame count log messages. The installed signed launcher selects its bundled helper. Leave the app bundle unchanged.
+
+To check an 8K key frame, use FFmpeg with libaom and run `python3 "$T/dxva-host.py" "$ROOT" --av1-grid "$FFMPEG"`. The test constructs four DXVA tile controls from a 7680 × 4320 AV1 frame and compares every NV12 byte from the Mac helper with dav1d. It does not need a large Windows texture array.
 
 The harness substitutes a local socket for the Windows kernel transport. For the VP9 fixture it also opens 16 sessions with simulated device and process identities, rejects the seventeenth and checks recovery from a bad frame, a partial upload and unread pictures. It compares all visible NV12 bytes, including show-existing frames, and writes FNV-1a hashes into `ROOT`. For the two example clips the first and last hashes are `414be6d21388feb6` and `e0f2d1dfe01cee7c` (120 VP9 pictures), `050c691807c436cc` and `cac7275ceb64a5cb` (360 AV1 pictures). The short-slice tests encode 60 pictures with each encoder and use constructed DXVA parameters for those settings. The HEVC test also moves each short-term reference set into the DXVA picture list and replaces the set in the slice with an index. The comparison does not exercise the Windows runtime or the texture upload.
