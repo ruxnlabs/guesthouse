@@ -7,7 +7,8 @@
 //
 //   vtprobe.exe [H264_FILE HEVC_FILE]           one picture each, as above
 //   vtprobe.exe --cadence [N]                   N numbered 1080p frames without decoder input (default 60)
-//   vtprobe.exe --registered [CODEC]            check available codecs, or require the named one
+//   vtprobe.exe --registered [CODEC]            check registration, report current support separately
+//   vtprobe.exe --fallback FILE                 check that the source reader can use another VP9 or AV1 decoder
 //   vtprobe.exe --play STREAM CODEC W H [N]     registered COM, draw presentation frames 0..N-1 in a numbered GDI window
 //   vtprobe.exe --order STREAM CODEC W H        a stream of many access units (STREAM.idx: offset, size and
 //                                                presentation time in 1/60 s per line, as tools/mac-cost/vdec-bench
@@ -804,7 +805,7 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 	return pass ? 0 : 1;
 }
 
-// Without a codec name, the optional registrations must agree with the running helper.
+// A player can hold the port or the Mac can lack a decoder while the class stays registered.
 static int registered(bool expected, const char *only)
 {
 	IMFTransform *mft = NULL;
@@ -835,18 +836,19 @@ static int registered(bool expected, const char *only)
 			HRESULT test = mft->SetInputType(0, mt, MFT_SET_TYPE_TEST_ONLY);
 			mt->Release();
 			supported = SUCCEEDED(test);
-			if (!supported && (only || test != MF_E_INVALIDMEDIATYPE ||
+			if (!supported && (test != MF_E_INVALIDMEDIATYPE ||
 			    codec.sub == &MFVideoFormat_H264 || codec.sub == &MFVideoFormat_HEVC)) pass = false;
 		}
 		printf("%s codec=%08lx enumerated=%d supported=%d hr=%08lx\n",
 		       codec.name, codec.sub->Data1, found, supported, (unsigned long)hr);
-		if (FAILED(hr) || found != supported) pass = false;
+		if (FAILED(hr) || found != expected) pass = false;
 	}
 	if (mft) mft->Release();
 	return !checked || !pass;
 }
 
 int synthetic();
+int fallback(const char *path);
 
 int main(int argc, char **argv)
 {
@@ -858,10 +860,12 @@ int main(int argc, char **argv)
 		return frames > 0 && frames <= 255 ? cadence(frames) : 1;
 	}
 	if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) return 1;
-	if ((argc == 2 && !strcmp(argv[1], "--synthetic")) ||
+	bool check_fallback = argc == 3 && !strcmp(argv[1], "--fallback");
+	if (check_fallback || (argc == 2 && !strcmp(argv[1], "--synthetic")) ||
 	    ((argc == 2 || argc == 3) && (!strcmp(argv[1], "--registered") || !strcmp(argv[1], "--unregistered")))) {
 		if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return 1;
-		int rc = !strcmp(argv[1], "--synthetic") ? synthetic() : registered(!strcmp(argv[1], "--registered"), argc == 3 ? argv[2] : NULL);
+		int rc = check_fallback ? fallback(argv[2]) : !strcmp(argv[1], "--synthetic") ? synthetic() :
+			registered(!strcmp(argv[1], "--registered"), argc == 3 ? argv[2] : NULL);
 		MFShutdown();
 		CoUninitialize();
 		return rc;

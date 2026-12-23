@@ -860,13 +860,13 @@ static HRESULT module_path(WCHAR *path)
 
 HRESULT WINAPI DllRegisterServer(void)
 {
-	MFT_REGISTER_TYPE_INFO in[4] = {
+	/* Setup can run before the port starts. Check the Mac when a player asks for a type. */
+	MFT_REGISTER_TYPE_INFO in[] = {
 		{ MFMediaType_Video, MFVideoFormat_H264 },
 		{ MFMediaType_Video, MFVideoFormat_HEVC },
+		{ MFMediaType_Video, MFVideoFormat_VP90 },
+		{ MFMediaType_Video, MFVideoFormat_AV1 },
 	};
-	UINT32 n = 2;
-	if (available(NULL, VDEC_CODEC_VP9)) in[n++] = (MFT_REGISTER_TYPE_INFO){ MFMediaType_Video, MFVideoFormat_VP90 };
-	if (available(NULL, VDEC_CODEC_AV1)) in[n++] = (MFT_REGISTER_TYPE_INFO){ MFMediaType_Video, MFVideoFormat_AV1 };
 	MFT_REGISTER_TYPE_INFO out[1] = { { MFMediaType_Video, MFVideoFormat_NV12 } };
 	WCHAR path[MAX_PATH];
 	HRESULT hr = module_path(path);
@@ -878,7 +878,7 @@ HRESULT WINAPI DllRegisterServer(void)
 			     REG_SZ, path, (lstrlenW(path) + 1) * sizeof(WCHAR));
 	if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
 	return MFTRegister(CLSID_RuxnVdecMft, MFT_CATEGORY_VIDEO_DECODER, L"Guesthouse VideoToolbox MFT",
-			   MFT_ENUM_FLAG_SYNCMFT, n, in, 1, out, NULL);
+			   MFT_ENUM_FLAG_SYNCMFT, ARRAYSIZE(in), in, 1, out, NULL);
 }
 
 HRESULT WINAPI DllUnregisterServer(void)
