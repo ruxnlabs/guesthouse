@@ -76,6 +76,8 @@ git -C "$src" checkout -q -f --detach "$MESA_COMMIT"
 git -C "$src" clean -q -fdx
 git -C "$src" read-tree --reset -u "$tree"
 echo "Mesa at $MESA_COMMIT, tree $tree checked"
+# The Windows kernel-ring extension is local to this build of the pinned host.
+git -C "$src" apply "$here/kosm-dxva/mesa.patch"
 
 # --- The generated headers --------------------------------------------------------------------
 venv=$work/venv
@@ -109,7 +111,7 @@ bridge=$src/src/kosmickrisp/bridge
 host=$bridge/remote/host
 set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarded-availability-new \
     -DHAVE_PTHREAD -DUSE_GCC_ATOMIC_BUILTINS -DHAVE___BUILTIN_FFSLL -DHAVE_STRUCT_TIMESPEC -DVK_ENABLE_BETA_EXTENSIONS \
-    -I"$host" -I"$bridge" -I"$src/src/kosmickrisp/vulkan" -I"$src/include" -I"$src/src" \
+    -I"$here/kosm-dxva" -I"$host" -I"$bridge" -I"$src/src/kosmickrisp/vulkan" -I"$src/include" -I"$src/src" \
     -I"$src/src/vulkan/runtime" -I"$src/src/vulkan/util" -I"$gen/src" -I"$gen/src/vulkan/util" \
     -I"$gen/src/util" -I"$gen/src/util/format" -ffile-prefix-map="$src/=mesa/"
 # The pipeline module is written for ARC; the rest is not.
@@ -144,7 +146,8 @@ cp "$src/docs/license.rst" "$out/Resources/kosm/licences/Mesa-license.rst"
     echo "$MESA_COMMIT of $MESA_URL (tree $tree):"
     echo "the files of src/kosmickrisp/bridge/remote/host/ and src/kosmickrisp/bridge/ that"
     echo "mac/build-kosm-host.sh of Guesthouse names, with headers made by Mesa's own generators from"
-    echo "that commit. Those files are under the MIT licence; licences/Mesa-license.rst is Mesa's page"
+    echo "that commit, with the Windows video import extension in Guesthouse mac/kosm-dxva."
+    echo "Those files are under the MIT licence. licences/Mesa-license.rst is Mesa's page"
     echo "on its licences."
 } >"$out/Resources/kosm/SOURCE.txt"
 echo "done: $out/libkosm_host.dylib"
