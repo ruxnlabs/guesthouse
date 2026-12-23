@@ -583,6 +583,64 @@ fn reidentified_cells(old: &Model, layout: &cells::Layout) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IconRequest {
+    id: String,
+    pid: u32,
+    app: String,
+}
+
+#[derive(Default)]
+struct PendingIcons {
+    by_req: HashMap<u64, IconRequest>,
+    by_window: HashMap<String, u64>,
+}
+
+impl PendingIcons {
+    fn track(&mut self, n: u64, cell: &cells::Cell) {
+        if cell.popup {
+            return;
+        }
+        if let Some(old) = self.by_window.insert(cell.id.clone(), n) {
+            self.by_req.remove(&old);
+        }
+        self.by_req.insert(n, IconRequest { id: cell.id.clone(), pid: cell.pid, app: cell.app.clone() });
+    }
+
+    fn prune(&mut self, model: &Model) {
+        self.by_req.retain(|&re, req| {
+            let keep = model
+                .get(&req.id)
+                .is_some_and(|c| !c.popup && c.pid == req.pid && c.app == req.app);
+            if !keep && self.by_window.get(&req.id) == Some(&re) {
+                self.by_window.remove(&req.id);
+            }
+            keep
+        });
+    }
+
+    fn take(&mut self, re: u64, model: &Model) -> Option<(String, u32)> {
+        let req = self.by_req.remove(&re)?;
+        if self.by_window.get(&req.id) == Some(&re) {
+            self.by_window.remove(&req.id);
+        }
+        model
+            .get(&req.id)
+            .is_some_and(|c| !c.popup && c.pid == req.pid && c.app == req.app)
+            .then_some((req.id, req.pid))
+    }
+
+    #[cfg(test)]
+    fn contains(&self, re: u64) -> bool {
+        self.by_req.contains_key(&re)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_req.len()
+    }
+}
+
 fn answer_target(line: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct FocusTarget {
@@ -606,7 +664,7 @@ struct Session {
     scale: ScaleAsk,
     fits: Fits,
     number: u64,
-    icons: HashMap<u64, (String, u32)>,
+    icons: PendingIcons,
     controls: Controls,
     connection: Connection,
     opened: layout::Opened,
@@ -626,7 +684,7 @@ impl Session {
             scale: ScaleAsk::default(),
             fits: Fits::new(Instant::now()),
             number: 0,
-            icons: HashMap::new(),
+            icons: PendingIcons::default(),
             controls: Controls::default(),
             connection: Connection::new(Instant::now()),
             opened: layout::Opened::new(Instant::now()),
@@ -709,7 +767,7 @@ impl Session {
         if let Request::Icon { id, .. } = &req
             && let Some(cell) = self.model.get(id)
         {
-            self.icons.insert(self.number, (id.clone(), cell.pid));
+            self.icons.track(self.number, cell);
         }
         writeln!(self.socket, "{}", req.line(self.number))
     }
@@ -771,8 +829,7 @@ impl Session {
                 let changes = self.model.layout(&layout).changes;
                 self.fit_scale()?;
                 self.start_pending(Instant::now())?;
-                self.icons
-                    .retain(|_, (id, pid)| self.model.get(id).is_some_and(|c| !c.popup && c.pid == *pid));
+                self.icons.prune(&self.model);
                 self.controls.on_layout(&self.model);
                 let came: Vec<_> = changes
                     .iter()
@@ -814,7 +871,7 @@ impl Session {
                     if let Some(error) = self.launch_from_catalog(&id, a)? {
                         update(s, json!({"error":error}));
                     }
-                } else if let Some((id, pid)) = self.icons.remove(&a.re) {
+                } else if let Some((id, pid)) = self.icons.take(a.re, &self.model) {
                     if let Some(icon) = a.icon.filter(|i| a.ok && i.len() < 128 * 1024) {
                         if let (Some(cell), Some(launch)) = (self.model.get(&id), &s.machine.launch) {
                             static SLOT: std::sync::atomic::AtomicUsize =
@@ -1675,7 +1732,7 @@ mod tests {
         assert!(
             !a.ok
                 && !session.catalog.contains_key(&a.re)
-                && !session.icons.contains_key(&a.re)
+                && !session.icons.contains(a.re)
                 && !session.launches.contains(&a.re)
         );
     }
@@ -1793,5 +1850,73 @@ mod tests {
         assert!(controls.expire_focus(t0 + FOCUS_HOLD_MAX));
         assert!(!controls.has_pending_focus());
         assert_eq!(controls.suppressed_focus(), Some(&("10".to_owned(), 500)));
+    }
+
+    #[test]
+    fn late_frame_host_icon_is_dropped_after_identity_changes() {
+        let mut frame = notepad();
+        frame.id = "42".into();
+        frame.pid = 700;
+        frame.exe = "ApplicationFrameHost.exe".into();
+        frame.app = r"C:\Windows\System32\ApplicationFrameHost.exe".into();
+        let mut model = model_with(vec![frame.clone()]);
+        let mut icons = PendingIcons::default();
+
+        // Request #1 made while the window still had the frame-host identity.
+        icons.track(1, model.get("42").unwrap());
+        assert_eq!(icons.len(), 1);
+
+        // Identity changes to the packaged Store program; PID stays the same.
+        let mut resolved = frame;
+        resolved.app = "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into();
+        resolved.name = "Calculator".into();
+        model.layout(&cells::Layout { seq: 2, screen: Size { w: 1920, h: 1080 }, cells: vec![resolved] });
+        icons.prune(&model);
+        assert!(!icons.contains(1));
+
+        // Fresh request #2 made under the resolved identity.
+        icons.track(2, model.get("42").unwrap());
+        assert_eq!(icons.len(), 1);
+        // Late answer for #1 is dropped; answer for #2 is accepted.
+        assert_eq!(icons.take(1, &model), None);
+        assert_eq!(icons.take(2, &model), Some(("42".to_owned(), 700)));
+        assert_eq!(icons.len(), 0);
+    }
+
+    #[test]
+    fn repeated_app_changes_keep_at_most_one_pending_icon_per_window() {
+        let mut cells = Vec::new();
+        for i in 0..32u32 {
+            let mut c = notepad();
+            c.id = (100 + i).to_string();
+            c.pid = 1000 + i;
+            c.app = format!("app-0-{i}");
+            cells.push(c);
+        }
+        let mut model = model_with(cells.clone());
+        let mut icons = PendingIcons::default();
+        let mut req = 0u64;
+
+        for round in 1..=20u32 {
+            for c in &mut cells {
+                c.app = format!("app-{round}-{}", c.id);
+            }
+            model.layout(&cells::Layout {
+                seq: u64::from(round) + 1,
+                screen: Size { w: 1920, h: 1080 },
+                cells: cells.clone(),
+            });
+            icons.prune(&model);
+            for c in &cells {
+                req += 1;
+                icons.track(req, model.get(&c.id).unwrap());
+            }
+            // Even without any answers, pending icon requests never exceed the 32 windows.
+            assert_eq!(icons.len(), 32);
+            assert_eq!(icons.by_window.len(), 32);
+        }
+        // Only the latest request per window can still match.
+        assert_eq!(icons.take(1, &model), None);
+        assert_eq!(icons.take(req, &model), Some(("131".to_owned(), 1031)));
     }
 }
