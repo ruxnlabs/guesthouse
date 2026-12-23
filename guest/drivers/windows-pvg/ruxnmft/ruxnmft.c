@@ -10,6 +10,7 @@
 #include <string.h>
 #include "bitstream.h"
 #include "colour.h"
+#include "nv12.h"
 
 struct vdec_conn;
 typedef BOOL (*vdec_frame_cb)(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
@@ -221,7 +222,7 @@ static HRESULT STDMETHODCALLTYPE mft_get_out_info(IMFTransform *T, DWORD id, MFT
 	uint32_t w = m->width ? m->width : 640;
 	uint32_t h = m->height ? m->height : 360;
 	LeaveCriticalSection(&m->lock);
-	info->cbSize = ((w + 1) & ~1u) * (h + (h + 1) / 2);
+	info->cbSize = nv12_sample_bytes(w, h);
 	info->cbAlignment = 16;
 	return S_OK;
 }
@@ -299,7 +300,7 @@ static HRESULT STDMETHODCALLTYPE mft_get_out_avail(IMFTransform *T, DWORD id, DW
 	UINT32 w = m->width ? m->width : 640, h = m->height ? m->height : 360;
 	LeaveCriticalSection(&m->lock);
 	IMFMediaType_SetUINT64(mt, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | h);
-	IMFMediaType_SetUINT32(mt, &MF_MT_DEFAULT_STRIDE, (w + 1) & ~1u);
+	IMFMediaType_SetUINT32(mt, &MF_MT_DEFAULT_STRIDE, nv12_stride(w));
 	*type = mt;
 	return S_OK;
 }
@@ -455,7 +456,7 @@ static HRESULT STDMETHODCALLTYPE mft_set_out(IMFTransform *T, DWORD id, IMFMedia
 	struct mf_colour colour = next_colour(m);
 	UINT32 stride = 0;
 	if (temporal(m->codec)) IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride);
-	if ((size && next && size != next) || (stride && m->width && stride != ((m->width + 1) & ~1u))) {
+	if ((size && next && size != next) || (stride && m->width && stride != nv12_stride(m->width))) {
 		LeaveCriticalSection(&m->lock);
 		return MF_E_INVALIDMEDIATYPE;
 	}
@@ -475,7 +476,7 @@ static HRESULT STDMETHODCALLTYPE mft_set_out(IMFTransform *T, DWORD id, IMFMedia
 			return hr;
 		}
 		set_colour(copy, colour);
-		if (m->width) IMFMediaType_SetUINT32(copy, &MF_MT_DEFAULT_STRIDE, (m->width + 1) & ~1u);
+		if (m->width) IMFMediaType_SetUINT32(copy, &MF_MT_DEFAULT_STRIDE, nv12_stride(m->width));
 		type = copy;
 	} else {
 		IMFMediaType_AddRef(type);
@@ -752,21 +753,11 @@ static HRESULT STDMETHODCALLTYPE mft_proc_output(IMFTransform *T, DWORD flags, D
 		BYTE *dst = NULL; DWORD max_len = 0;
 		hr = IMFMediaBuffer_Lock(buf, &dst, &max_len, NULL);
 		if (SUCCEEDED(hr)) {
-			/* The wire pads only the chroma rows. NV12 has one stride for both planes. */
-			DWORD bytes = f.bytes + (f.w & 1u) * f.h;
+			DWORD bytes = nv12_sample_bytes(f.w, f.h);
 			if (max_len < bytes) {
 				hr = MF_E_BUFFERTOOSMALL;
 			} else {
-				if (f.w & 1u) {
-					for (uint32_t y = 0; y < f.h; ++y) {
-						memcpy(dst, f.data + y * f.w, f.w);
-						dst[f.w] = 0;
-						dst += f.w + 1;
-					}
-					memcpy(dst, f.data + f.w * f.h, f.bytes - f.w * f.h);
-				} else {
-					memcpy(dst, f.data, f.bytes);
-				}
+				nv12_copy(dst, f.data, f.w, f.h, f.bytes);
 				hr = IMFMediaBuffer_SetCurrentLength(buf, bytes);
 				if (SUCCEEDED(hr)) hr = IMFSample_SetSampleTime(samples[0].pSample, (LONGLONG)f.pts);
 				if (SUCCEEDED(hr)) hr = IMFSample_SetSampleDuration(samples[0].pSample, f.duration);

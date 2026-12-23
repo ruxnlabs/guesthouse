@@ -16,7 +16,8 @@
 # 5. A Direct3D 12 command allocator's GPU heap grows, and running out of
 #    memory fails the list without writing over recorded commands.
 #
-# 6. The Media Foundation decoder prepares VP9 and AV1 units the Mac accepts.
+# 6. The Media Foundation decoder prepares VP9 and AV1 units the Mac accepts,
+#    reports the colour attributes and pads odd NV12 rows.
 #
 # Usage: check-driver-sources.sh
 set -eu
@@ -29,6 +30,8 @@ fail=0
 
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/bitstream.c" -o "$work/bitstream"
 (cd "$root/mac/vdec/tests" && "$work/bitstream")
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-output.c" -o "$work/video-output"
+"$work/video-output"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
