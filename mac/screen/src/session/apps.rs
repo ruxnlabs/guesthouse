@@ -221,9 +221,10 @@ fn update(s: &Arc<ScreenSession>, body: serde_json::Value) {
 
 fn wait_for_ui(s: &ScreenSession, applied: mpsc::Receiver<()>) {
     // At quit the main thread is waiting for us.
-    while !s.stopping.load(Ordering::Acquire)
-        && matches!(applied.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout))
-    {
+    while !s.stopping.load(Ordering::Acquire) {
+        if !matches!(applied.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            return;
+        }
     }
 }
 
@@ -243,7 +244,10 @@ fn reader(stream: UnixStream, seq: u64, tx: mpsc::SyncSender<Event>) {
 
 // Off this thread: the graphics process may take seconds to answer. Without an answer the
 // windows share the desktop there is.
-fn desktop_size(s: &Arc<ScreenSession>, change: fn(&store::Machine) -> Result<Told, String>) {
+fn desktop_size(
+    s: &Arc<ScreenSession>,
+    change: fn(&store::Machine) -> Result<Told, String>,
+) -> thread::JoinHandle<()> {
     let id = s.machine.id.clone();
     thread::spawn(move || {
         if let Some(machine) = store::default_folder().and_then(|m| store::find(&m, &id).ok())
@@ -251,7 +255,7 @@ fn desktop_size(s: &Arc<ScreenSession>, change: fn(&store::Machine) -> Result<To
         {
             eprintln!("guesthouse-screen: Osmose could not change the desktop's size: {e}");
         }
-    });
+    })
 }
 
 fn roomy(screen: Size) -> bool {
@@ -561,6 +565,8 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 && old.ending.is_none()
             {
                 old.end();
+                // `stop` waits a second for this at most.
+                let _ = desktop_size(&s, screen_size::put_back).join();
             }
             break;
         }
