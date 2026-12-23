@@ -144,8 +144,10 @@ static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_
 		if (!(r.extra & VDEC_FEAT_RESET)) video_close(m, r.session_id);
 		return VIDEO_LOST;
 	}
+	// next_sid increases for the life of the helper. A restarted helper
+	// can reuse a closed id below all the live ones.
 	for (int i = 0; i < VIDEO_SESSIONS; i++)
-		if (m->sessions[i].host == r.session_id) return VIDEO_LOST;
+		if (m->sessions[i].host >= r.session_id) return VIDEO_LOST;
 	*host = r.session_id;
 	return VIDEO_OK;
 }

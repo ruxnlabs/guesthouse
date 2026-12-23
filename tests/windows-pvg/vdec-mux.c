@@ -183,6 +183,13 @@ int main(void)
 		assert(video_call(&m, devices + 1, procs, &q, bytes, 1) == VIDEO_INVALID);
 		assert(video_exit(&m, devices) == VIDEO_OK && !h.count);
 	}
+	// The new helper allocates id 1 while the old session is idle.
+	assert(video_call(&m, devices, procs, &open, NULL, 0) == VIDEO_OK && h.serial > 1);
+	h.count = h.serial = 0;
+	assert(video_call(&m, devices + 1, procs, &open, NULL, 0) == VIDEO_LOST);
+	video_reset(&m);
+	h.count = 0;
+	assert(video_probe(&m) == VIDEO_OK && !video_active(&m));
 	video_reset(&m);
 	puts("Video sessions, ownership, limits, short transfers and cleanup passed");
 }
