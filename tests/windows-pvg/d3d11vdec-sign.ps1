@@ -22,6 +22,24 @@ if ($LASTEXITCODE) { throw "Export failed with $LASTEXITCODE" }
 $inf = @(Get-ChildItem -LiteralPath $export -Recurse -Filter 'ruxnwddm-full.inf')
 if ($inf.Count -ne 1) { throw 'Expected one ruxnwddm-full.inf in the exported driver.' }
 Copy-Item -Path (Join-Path $inf[0].DirectoryName '*') -Destination $package -Recurse
+# PnP skips a replacement with the same date and version. Keep the
+# exported INF's date and encoding and raise only the clone's revision.
+$path = Join-Path $package 'ruxnwddm-full.inf'
+$reader = [IO.StreamReader]::new($path, [Text.Encoding]::Default, $true)
+try {
+    $text = $reader.ReadToEnd()
+    $encoding = $reader.CurrentEncoding
+} finally {
+    $reader.Dispose()
+}
+$revision = [regex]::Matches($text, '(?im)^[ \t]*DriverVer[ \t]*=[^,\r\n]+,[ \t]*\d+\.\d+\.\d+\.(\d+)\b')
+if ($revision.Count -ne 1) { throw 'Expected a four-part DriverVer in the package.' }
+$part = $revision[0].Groups[1]
+$next = 1 + [int]$part.Value
+if ($next -gt 65535) { throw 'No higher test revision available.' }
+$text = $text.Remove($part.Index, $part.Length).Insert($part.Index, [string]$next)
+[IO.File]::WriteAllText($path, $text, $encoding)
+Write-Host "Prepared clone revision $next"
 $catalog = Join-Path $package 'ruxnwddm-full.cat'
 if (Test-Path -LiteralPath $catalog) { Remove-Item -LiteralPath $catalog -Force }
 foreach ($name in $changed) {
