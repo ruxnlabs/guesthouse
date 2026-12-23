@@ -14,8 +14,10 @@ static bool create_host_heap(uint32_t id, uint64_t size, uint8_t storage_mode)
 	return wm_kosm_ring_write(&r, sizeof(r));
 }
 
-static bool create_host_buffer(uint32_t heap_id, uint64_t offset, uint64_t size,
-			       uint32_t options, uint32_t *id_out, uint64_t *gpu_out)
+// The caller owns any returned ID, even if the host reply fails. A slab
+// can then retire the ID and its slice through the same reserved entry.
+static bool try_create_host_buffer(uint32_t heap_id, uint64_t offset, uint64_t size,
+				   uint32_t options, uint32_t *id_out, uint64_t *gpu_out)
 {
 	uint32_t id = wm_kosm_alloc_id(true);
 	uint32_t ser = wm_kosm_next_serial();
@@ -23,6 +25,7 @@ static bool create_host_buffer(uint32_t heap_id, uint64_t offset, uint64_t size,
 	uint64_t val = 0;
 	uint32_t st = 0;
 
+	*id_out = 0;
 	if (!id)
 		return false;
 	memset(&r, 0, sizeof(r));
@@ -33,12 +36,28 @@ static bool create_host_buffer(uint32_t heap_id, uint64_t offset, uint64_t size,
 	r.offset = kosm_u64_make(offset);
 	r.size = kosm_u64_make(size);
 	r.options = options;
-	if (!wm_kosm_ring_write(&r, sizeof(r)) || !wm_kosm_wait_value(id, ser, &val, &st) || st != 0) {
-		wm_kosm_defer_id_destroy(id, wm_kosm_last_commit());
+	if (!wm_kosm_ring_write(&r, sizeof(r))) {
+		wm_kosm_free_id(id);
 		return false;
 	}
 	*id_out = id;
+	if (!wm_kosm_wait_value(id, ser, &val, &st) || st != 0)
+		return false;
 	*gpu_out = val;
+	return true;
+}
+
+static bool create_host_buffer(uint32_t heap_id, uint64_t offset, uint64_t size,
+			       uint32_t options, uint32_t *id_out, uint64_t *gpu_out)
+{
+	uint32_t id;
+
+	if (!try_create_host_buffer(heap_id, offset, size, options, &id, gpu_out)) {
+		if (id)
+			wm_kosm_defer_id_destroy(id, wm_kosm_last_commit());
+		return false;
+	}
+	*id_out = id;
 	return true;
 }
 
@@ -84,8 +103,8 @@ static bool probe_heap_base(uint64_t size, uint64_t align, uint32_t *heap_id_out
 
 // Reserve before handing out a slice. Every outstanding slice (including
 // those awaiting completion) may need a retire entry. With n outstanding
-// slices there can be at most n + 1 free ranges. This makes both release
-// and reap allocation-free, even if the next commit hasn't been submitted.
+// slices there can be at most n + 1 free ranges. Neither table needs to
+// grow on release or reap, even before the next commit is submitted.
 static bool priv_reserve_retire(void)
 {
 	if (priv_outstanding < priv_retire_cap)
@@ -148,18 +167,29 @@ static void reap_priv_retires(void)
 	uint64_t done = wm_kosm_completed();
 	unsigned i = 0;
 
-	if (done < priv_earliest)
+	// The last open command buffer may have been discarded without a
+	// submission. Refresh its provisional deadline even in that case.
+	if (done < priv_earliest && (!priv_pending_work || wm_kosm_has_uncommitted_work()))
 		return;
 	priv_earliest = UINT64_MAX;
+	priv_pending_work = false;
 	while (i < priv_retire_count) {
 		struct priv_retire *r = &priv_retires[i];
 
-		if (r->after_commit > done) {
+		// The first submission need not be the last user of this slice.
+		if (r->pending_work) {
+			r->after_commit = wm_kosm_destroy_commit_no();
+			r->pending_work = wm_kosm_has_uncommitted_work();
+			priv_pending_work |= r->pending_work;
+		}
+		if (r->pending_work || r->after_commit > done) {
 			if (r->after_commit < priv_earliest)
 				priv_earliest = r->after_commit;
 			i++;
 			continue;
 		}
+		if (r->buf_id)
+			wm_kosm_destroy_id_now(r->buf_id);
 		priv_return_block(r->slab, r->offset, r->length);
 		r->slab->outstanding--;
 		priv_outstanding--;
@@ -167,7 +197,8 @@ static void reap_priv_retires(void)
 	}
 }
 
-void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len, uint64_t after_commit)
+void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len,
+				uint32_t buf_id, uint64_t after_commit)
 {
 	if (!heap_id || !len)
 		return;
@@ -181,9 +212,14 @@ void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len,
 			pvg_log("FAILED: invalid private slab return heap=%u offset=%u size=%u", heap_id, offset, len);
 			return;
 		}
-		priv_retires[priv_retire_count++] = (struct priv_retire){
-			s, (uint32_t)(offset - s->base_shift), len, after_commit
+		struct priv_retire *r = &priv_retires[priv_retire_count++];
+
+		*r = (struct priv_retire){
+			.slab = s, .offset = (uint32_t)(offset - s->base_shift), .length = len,
+			.buf_id = buf_id, .pending_work = wm_kosm_has_uncommitted_work(),
+			.after_commit = after_commit,
 		};
+		priv_pending_work |= r->pending_work;
 		if (after_commit < priv_earliest)
 			priv_earliest = after_commit;
 		reap_priv_retires();
@@ -204,7 +240,8 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 	if (!priv_reserve_retire()) {
 		// The object lock also serializes submission. Only wait briefly
 		// for submitted work, then fall back to a dedicated buffer on OOM.
-		if (priv_retire_count && priv_earliest <= wm_kosm_last_commit())
+		if (priv_retire_count && !wm_kosm_has_uncommitted_work() &&
+		    priv_earliest <= wm_kosm_last_commit())
 			wm_kosm_wait_queue(priv_earliest, 10000000ULL);
 		reap_priv_retires();
 		if (!priv_reserve_retire())

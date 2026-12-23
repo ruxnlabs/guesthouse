@@ -764,6 +764,11 @@ pub(super) struct AdminWorkerSlot {
     pub(super) handle: Option<JoinHandle<()>>,
 }
 
+/// `GUESTHOUSE_NVME_POLL_US` as nanoseconds: 0 (no polling) when unset or not a number, at most 200 µs.
+pub(super) fn parse_poll_us(val: Option<&str>) -> u64 {
+    val.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0).min(200) * 1_000
+}
+
 /// Quiescent per-I/O-SQ wakeup controller (zero idle wakeups/s).
 pub(super) struct SqWake {
     pub(super) tail: AtomicU16,
@@ -783,14 +788,9 @@ pub(super) struct SqWake {
 impl SqWake {
     pub(super) fn new() -> Self {
         static POLL_NS: OnceLock<u64> = OnceLock::new();
-        Self::with_poll_ns(*POLL_NS.get_or_init(|| {
-            std::env::var("GUESTHOUSE_NVME_POLL_US")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0)
-                .min(200)
-                * 1_000
-        }))
+        Self::with_poll_ns(
+            *POLL_NS.get_or_init(|| parse_poll_us(std::env::var("GUESTHOUSE_NVME_POLL_US").ok().as_deref())),
+        )
     }
 
     pub(super) fn with_poll_ns(poll_ns: u64) -> Self {

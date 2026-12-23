@@ -370,7 +370,6 @@ static VAStatus kosm_EndPicture(VADriverContextP ctx, VAContextID context) {
 		bs_init(&au);
 		vdec_surface_release_host(d, s);
 		s->lost = false;
-		while (vdec_host_drop_oldest(d, KOSM_VDEC_HOST_KEEP)) {}
 		/* The session first: a new one is sent every parameter set. */
 		st = VA_STATUS_ERROR_DECODING_ERROR;
 		if (!picture_fits(c, s)) {
@@ -382,9 +381,13 @@ static VAStatus kosm_EndPicture(VADriverContextP ctx, VAContextID context) {
 			KOSM_VDEC_SAY("a slice could not be put together");
 		} else {
 			uint32_t error;
+			/* Only for a picture that goes out: one that does not takes
+			 * nobody's place. */
+			while (vdec_host_drop_oldest(d, KOSM_VDEC_HOST_KEEP)) {}
 			st = host_decode(d, c, s, &au, &error);
-			/* No place left all the same: make one, and once more. */
-			if (error == VDEC_ERR_BACKPRESSURE && vdec_host_drop_oldest(d, 0) && c->repeatable)
+			/* No place left all the same: if the picture may come twice,
+			 * make one, and once more. */
+			if (error == VDEC_ERR_BACKPRESSURE && c->repeatable && vdec_host_drop_oldest(d, 0))
 				st = host_decode(d, c, s, &au, &error);
 			/* The other sessions are gone too, and a new host numbers from
 			 * the start: one of their numbers would name another's session.

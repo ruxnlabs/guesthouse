@@ -290,7 +290,8 @@ pub(super) struct AdminSqState {
 }
 
 pub(super) struct NvmeStats {
-    enabled: bool,
+    /// Read on every hot path: on a line of its own, away from the counters written there.
+    enabled: CachePadded<bool>,
     pub(super) fid07_req_nsq: AtomicU32,
     pub(super) fid07_req_ncq: AtomicU32,
     pub(super) fid07_granted_nsq: AtomicU32,
@@ -306,12 +307,14 @@ pub(super) struct NvmeStats {
     pub(super) fua_writes: AtomicU64,
     pub(super) flush_cmds: AtomicU64,
     pub(super) rd_le4k: CachePadded<AtomicU64>,
-    pub(super) rd_5k_64k: AtomicU64,
+    pub(super) rd_5k_64k: CachePadded<AtomicU64>,
     pub(super) rd_gt64k: AtomicU64,
-    pub(super) wr_le4k: AtomicU64,
+    pub(super) wr_le4k: CachePadded<AtomicU64>,
     pub(super) wr_5k_64k: AtomicU64,
     pub(super) wr_gt64k: CachePadded<AtomicU64>,
+    /// CQ depth after a completion posted inline; pool completions are not sampled.
     pub(super) unreaped_cq: CachePadded<[AtomicU64; 4]>,
+    /// One sample per dispatch round, not per command: a pool batch also takes what arrives meanwhile.
     pub(super) sq_avail: CachePadded<[AtomicU64; 4]>,
 }
 
@@ -333,7 +336,7 @@ impl NvmeStats {
 
     fn with_enabled(enabled: bool) -> Self {
         Self {
-            enabled,
+            enabled: CachePadded::new(enabled),
             fid07_req_nsq: AtomicU32::new(0),
             fid07_req_ncq: AtomicU32::new(0),
             fid07_granted_nsq: AtomicU32::new(0),
@@ -349,9 +352,9 @@ impl NvmeStats {
             fua_writes: AtomicU64::new(0),
             flush_cmds: AtomicU64::new(0),
             rd_le4k: CachePadded::new(AtomicU64::new(0)),
-            rd_5k_64k: AtomicU64::new(0),
+            rd_5k_64k: CachePadded::new(AtomicU64::new(0)),
             rd_gt64k: AtomicU64::new(0),
-            wr_le4k: AtomicU64::new(0),
+            wr_le4k: CachePadded::new(AtomicU64::new(0)),
             wr_5k_64k: AtomicU64::new(0),
             wr_gt64k: CachePadded::new(AtomicU64::new(0)),
             unreaped_cq: CachePadded::new([const { AtomicU64::new(0) }; 4]),
@@ -361,11 +364,11 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn is_enabled(&self) -> bool {
-        self.enabled
+        *self.enabled
     }
 
     pub(super) fn record_queue_counts(&self, req_nsq: u32, req_ncq: u32, nsq: u16, ncq: u16) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.fid07_req_nsq.store(req_nsq, Ordering::Relaxed);
@@ -376,7 +379,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_created_sq(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.created_sq.fetch_add(1, Ordering::Relaxed);
@@ -384,7 +387,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_created_cq(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.created_cq.fetch_add(1, Ordering::Relaxed);
@@ -402,7 +405,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_unreaped(&self, used: u16) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.unreaped_cq[Self::depth_bucket(used)].fetch_add(1, Ordering::Relaxed);
@@ -410,7 +413,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_sq_avail(&self, avail: u16) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.sq_avail[Self::depth_bucket(avail)].fetch_add(1, Ordering::Relaxed);
@@ -418,7 +421,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_inline_dispatch(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.inline_dispatches.fetch_add(1, Ordering::Relaxed);
@@ -426,7 +429,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_pool_dispatch(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.pool_dispatches.fetch_add(1, Ordering::Relaxed);
@@ -434,7 +437,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_msix_irq(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.msix_irqs.fetch_add(1, Ordering::Relaxed);
@@ -442,7 +445,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_intx_irq(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.intx_irqs.fetch_add(1, Ordering::Relaxed);
@@ -450,7 +453,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn enter_op(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         let cur = self.inflight_ops.fetch_add(1, Ordering::Relaxed) + 1;
@@ -461,7 +464,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn leave_op(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.inflight_ops.fetch_sub(1, Ordering::Relaxed);
@@ -469,7 +472,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_read(&self, bytes: u64) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         let bucket: &AtomicU64 = if bytes <= 4096 {
@@ -484,7 +487,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_write(&self, bytes: u64, fua: bool) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         if fua {
@@ -502,7 +505,7 @@ impl NvmeStats {
 
     #[inline]
     pub(super) fn record_flush(&self) {
-        if !self.enabled {
+        if !*self.enabled {
             return;
         }
         self.flush_cmds.fetch_add(1, Ordering::Relaxed);
@@ -522,7 +525,7 @@ impl NvmeStats {
             "nvme[{serial}]: fid07 req={}/{} granted={}/{} queues sq={} cq={} irq msix={} intx={} \
              dispatch inline={} pool={} peak_inflight={} flush={} fua={} \
              rd_sz[<=4k/5-64k/>64k]={}/{}/{} wr_sz[<=4k/5-64k/>64k]={}/{}/{} \
-             unreaped[1/2-3/4-7/8+]={}/{}/{}/{} sq_avail[1/2-3/4-7/8+]={}/{}/{}/{}",
+             inline_unreaped[1/2-3/4-7/8+]={}/{}/{}/{} sq_avail[1/2-3/4-7/8+]={}/{}/{}/{}",
             self.fid07_req_nsq.load(Ordering::Relaxed),
             self.fid07_req_ncq.load(Ordering::Relaxed),
             self.fid07_granted_nsq.load(Ordering::Relaxed),

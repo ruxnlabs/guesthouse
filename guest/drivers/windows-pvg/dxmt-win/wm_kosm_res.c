@@ -30,6 +30,8 @@ struct priv_retire {
 	struct priv_slab *slab;
 	uint32_t offset;
 	uint32_t length;
+	uint32_t buf_id;
+	bool pending_work;
 	uint64_t after_commit;
 };
 
@@ -38,6 +40,7 @@ static struct priv_slab priv_slabs[MOST_PRIV_SLABS];
 static struct priv_retire *priv_retires;
 static unsigned priv_retire_count, priv_retire_cap, priv_outstanding;
 static uint64_t priv_earliest = UINT64_MAX;
+static bool priv_pending_work;
 
 static ULONG64 align_up(ULONG64 v, ULONG64 a)
 {
@@ -234,8 +237,9 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 		uint64_t need = info->length ? info->length : 256;
 
 		if (alloc_private_aligned(need, gpu64k ? 65536 : 256, &hid, &hoff, &alen)) {
-			if (!create_host_buffer(hid, hoff, need, 0, &bid, &gpu)) {
-				wm_kosm_priv_free_deferred(hid, (uint32_t)hoff, (uint32_t)alen, wm_kosm_last_commit());
+			if (!try_create_host_buffer(hid, hoff, need, 0, &bid, &gpu)) {
+				wm_kosm_priv_free_deferred(hid, (uint32_t)hoff, (uint32_t)alen,
+							   bid, wm_kosm_destroy_commit_no());
 				return 0;
 			}
 		} else if (gpu64k) {
@@ -254,11 +258,14 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 		}
 		h = new_object(K_BUFFER);
 		if (!h) {
-			wm_kosm_defer_id_destroy(bid, wm_kosm_last_commit());
-			if (alen)
-				wm_kosm_priv_free_deferred(hid, (uint32_t)hoff, (uint32_t)alen, wm_kosm_last_commit());
-			else if (hid)
-				wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
+			if (alen) {
+				wm_kosm_priv_free_deferred(hid, (uint32_t)hoff, (uint32_t)alen,
+							   bid, wm_kosm_destroy_commit_no());
+			} else {
+				wm_kosm_defer_id_destroy(bid, wm_kosm_last_commit());
+				if (hid)
+					wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
+			}
 			return 0;
 		}
 		k = &objects[h].u.kosm;

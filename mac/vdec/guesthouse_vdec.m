@@ -87,8 +87,12 @@ struct vdec_transport {
 /* H.264 and HEVC in display order decode while the guest already sends the next access unit. At most
  * this many of a session's units are inside VideoToolbox at once. */
 #define MAX_ASYNC_INFLIGHT 4
-/* Pictures of a session that may wait between VideoToolbox's thread and the main one. */
+/* Units of a session that may be inside VideoToolbox or wait between its thread and the main one. A
+ * place is kept for each before it goes in, so what VideoToolbox hands out always has one. */
 #define MAX_ASYNC_READY 16
+/* Those and the pictures in held[] together. A session that has as many because the host takes no
+ * more surfaces takes no further unit. */
+#define MAX_ASYNC_PICTURES (MAX_HELD + MAX_ASYNC_INFLIGHT)
 /* A unit whose picture stays away this long is waited for with VideoToolbox's own barrier. */
 #define ASYNC_WAIT_MS 1000
 /* Lines the process may write to its log: this many at once, then one more every LOG_LINE_SECONDS.
@@ -117,9 +121,11 @@ struct vdec_async_unit {
 #endif
 };
 
-/* A picture VideoToolbox's thread hands to the main one, in decode order. */
+/* What became of a unit, from VideoToolbox's thread to the main one. They come in any order, and
+ * every unit that got a number leaves one, so that the main thread can take them by number. */
 struct vdec_async_out {
-	CVPixelBufferRef pb;   /* +1 retained */
+	uint64_t seq;
+	CVPixelBufferRef pb;   /* +1 retained; NULL: the unit gave no picture */
 	int64_t pts;
 	uint32_t w, h;
 	bool idr;              /* its access unit is an IDR or BLA */
@@ -159,6 +165,7 @@ struct vdec_session {
 	struct vdec_transport *io;
 	int send_err;
 	int dec_err; /* VideoToolbox had no picture for the unit */
+	uint64_t err_seq; /* asynchronous: the newest unit dec_err is about */
 	bool unseen; /* the frame being decoded is not its unit's last: its picture is dropped */
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
@@ -189,15 +196,17 @@ struct vdec_session {
 	bool async_mode;
 	bool async_sync_init;
 	int64_t async_newest;  /* the latest presentation time among the frames that wait */
+	uint64_t last_idr_seq; /* the newest IDR or BLA; main thread only, as the next one */
+	uint64_t async_next_consume_seq; /* the unit whose turn it is to leave ready[] */
 	pthread_mutex_t async_mu;
 	pthread_cond_t async_cv;
 	struct vdec_async_unit async_unit[MAX_ASYNC_INFLIGHT];
 	uint64_t async_seq;
 	size_t async_inflight;
-	struct vdec_async_out ready[MAX_ASYNC_READY];
+	struct vdec_async_out ready[MAX_ASYNC_READY]; /* as they came */
 	size_t nready;
 	bool async_flushing;   /* pictures that still come are dropped */
-	int async_dec_err;
+	uint64_t async_dec_err; /* the newest unit without a picture; 0: none */
 #ifdef VDEC_TIMING
 	struct vdec_timing *timing;
 	size_t ntiming;
@@ -805,7 +814,7 @@ static void handle_client(int fd) {
 				s->backpressure = false;
 				async_wait_and_drain(s);
 				held_emit(s, 0);
-				async_report(s);
+				async_forgive(s);
 				s->any_out = false; /* what comes next may start anywhere (a seek) */
 				s->late = 0;
 				s->order.consecutive = false;

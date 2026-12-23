@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::io::coalesce_lba_ranges;
-use super::queues::SqWake;
+use super::queues::{SqWake, parse_poll_us};
 use super::regs::*;
 use super::tests::*;
 use crate::gic::IrqEvent;
@@ -43,6 +43,20 @@ pub(super) fn create_io_q1(h: &mut NvmeTestHarness, entries: u16) {
         0,
     );
     assert_eq!(st, NVME_SUCCESS);
+}
+
+#[test]
+fn poll_us_is_off_by_default_and_capped() {
+    for (value, ns) in [
+        (None, 0),
+        (Some("0"), 0),
+        (Some("50"), 50_000),
+        (Some("200"), 200_000),
+        (Some("999"), 200_000),
+        (Some("abc"), 0),
+    ] {
+        assert_eq!(parse_poll_us(value), ns, "{value:?}");
+    }
 }
 
 #[test]
@@ -114,9 +128,9 @@ fn nvme_depth_buckets_are_opt_in_and_include_both_endpoints() {
         assert_eq!(unreaped, if enabled { [1, 2, 4, 3] } else { [0; 4] });
         assert_eq!(avail, if enabled { [2, 2, 2, 2] } else { [0; 4] });
         let expected = if enabled {
-            "unreaped[1/2-3/4-7/8+]=1/2/4/3 sq_avail[1/2-3/4-7/8+]=2/2/2/2"
+            "inline_unreaped[1/2-3/4-7/8+]=1/2/4/3 sq_avail[1/2-3/4-7/8+]=2/2/2/2"
         } else {
-            "unreaped[1/2-3/4-7/8+]=0/0/0/0 sq_avail[1/2-3/4-7/8+]=0/0/0/0"
+            "inline_unreaped[1/2-3/4-7/8+]=0/0/0/0 sq_avail[1/2-3/4-7/8+]=0/0/0/0"
         };
         assert!(stats.summary("test").contains(expected));
     }
@@ -181,10 +195,12 @@ fn disabling_nvme_stats_preserves_io_and_leaves_counters_zero() {
         // Each command was submitted alone and reaped before the next doorbell.
         let inline = s.inline_dispatches.load(Ordering::Relaxed);
         assert_eq!(s.unreaped_cq.each_ref().map(|n| n.load(Ordering::Relaxed)), [inline, 0, 0, 0]);
-        assert_eq!(
-            s.sq_avail.each_ref().map(|n| n.load(Ordering::Relaxed)),
-            [u64::from(enabled) * 7, 0, 0, 0]
-        );
+        // Never more than one command waits, but a stalled worker's pool batch can take the next
+        // one too, so there may be fewer dispatch rounds than the seven commands.
+        let samples: u64 = s.sq_avail.iter().map(|n| n.load(Ordering::Relaxed)).sum();
+        let rounds = if enabled { 1..=7 } else { 0..=0 };
+        assert!(rounds.contains(&samples), "sq_avail samples: {samples}");
+        assert_eq!(s.sq_avail[0].load(Ordering::Relaxed), samples);
         for counter in [
             &s.created_sq,
             &s.created_cq,

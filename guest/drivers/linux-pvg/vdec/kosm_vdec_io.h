@@ -293,12 +293,18 @@ static bool vdec_read_first_ok(int fd, uint64_t nonce, struct vdec_msg_hdr *rsp)
 	}
 }
 
+/* A host that was started anew does not know the sessions from before. Not of
+ * READ_SURFACE's answer: there the same number names an unknown picture too. */
+static bool vdec_session_unknown(const struct vdec_msg_hdr *rsp) {
+	return rsp->cmd == VDEC_RSP_ERR && rsp->extra == KOSM_VDEC_ERR_UNKNOWN_SESSION;
+}
+
 /* Ends the context's session. false: the channel is gone. */
 static bool vdec_session_close(struct kosm_va_driver *d, struct kosm_va_context *c) {
 	struct vdec_msg_hdr rsp;
 	if (c->host_session != 0 && d->vdec_fd >= 0 &&
 	    (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_CLOSE, c->host_session, 0, 0, 0, 0, 0) ||
-	     !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp))))
+	     !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || vdec_session_unknown(&rsp)))
 		vdec_close_fd(d);
 	vdec_session_forget(c);
 	return d->vdec_fd >= 0;
@@ -381,7 +387,8 @@ static void vdec_host_surface_free(struct kosm_va_driver *d, uint32_t session, u
 	struct vdec_msg_hdr rsp;
 	if (d->vdec_fd < 0) return;
 	if (!kosm_vdec_send_hdr(d->vdec_fd, VDEC_CMD_FREE_SURFACE, session, 0, 0, 0, 0, handle) ||
-	    !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC)
+	    !kosm_vdec_read_all(d->vdec_fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC ||
+	    vdec_session_unknown(&rsp))
 		vdec_close_fd(d);
 }
 

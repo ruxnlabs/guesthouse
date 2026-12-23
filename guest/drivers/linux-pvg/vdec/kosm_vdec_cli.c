@@ -341,8 +341,19 @@ int main(int argc, char **argv) {
 
 		if (i < aus.count) rtts[i] = now_ns() - t0;
 
-		for (; frees_unread > 0; frees_unread--)
-			if (!kosm_vdec_read_all(fd, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC) return 1;
+		for (; frees_unread > 0; frees_unread--) {
+			if (!kosm_vdec_read_all(fd, &rsp, sizeof(rsp))) {
+				fprintf(stderr, "kosm_vdec_cli: no FREE_SURFACE answer at AU %zu\n", i);
+				return 1;
+			}
+			if (rsp.magic != VDEC_MAGIC || rsp.session_id != sid || rsp.cmd != VDEC_RSP_DONE ||
+			    rsp.payload_len != 0) {
+				fprintf(stderr,
+					"kosm_vdec_cli: bad FREE_SURFACE answer (cmd=%#x session=%u len=%u extra=%u) at AU %zu\n",
+					rsp.cmd, rsp.session_id, rsp.payload_len, rsp.extra, i);
+				return 1;
+			}
+		}
 
 		/* Optional sampled CRC via VDEC_CMD_READ_SURFACE + bounded FREE_SURFACE recycling. */
 		while (nheld > (i == aus.count ? 0u : hold_max)) {
