@@ -19,6 +19,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+pub mod com_dispatch;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
