@@ -131,24 +131,9 @@ static void vsync_arm(RUXNWDDM_ADAPTER *a, BOOLEAN resume)
 			wait += period;
 		next_due = now + wait;
 	} else {
-		LONGLONG last_done = InterlockedCompareExchange64(&a->flip.last_swap_done_it, 0, 0);
-
+		// K_SHOW acknowledges a flip triggered by Windows. Following that
+		// completion would add the worker's delay to every blank.
 		next_due += period;
-		if (last_done > 0 && now - last_done < 10 * period) {
-			LONGLONG phase = (next_due - last_done) % period;
-			LONGLONG nudge;
-
-			if (phase < 0)
-				phase += period;
-			if (phase > period / 2)
-				phase -= period;
-			nudge = phase;
-			if (nudge > period / 32)
-				nudge = period / 32;
-			else if (nudge < -(period / 32))
-				nudge = -(period / 32);
-			next_due -= nudge;
-		}
 		if (next_due + 2 * period <= now || next_due > now + 2 * period) {
 			next_due = now + period;
 			a->flip.vsyncs_resynced++;
