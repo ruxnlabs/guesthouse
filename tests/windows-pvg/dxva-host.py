@@ -11,7 +11,13 @@ import tempfile
 import av
 
 
-def vp9(lib, fd, path, width, height):
+def compare(lib, hashes, frame, expected, count):
+    nv12 = expected.to_ndarray(format="nv12").tobytes()
+    assert frame.raw == nv12, count
+    print(f"{lib.reference_hash(nv12, len(nv12)):016x}", file=hashes)
+
+
+def vp9(lib, fd, path, width, height, hashes):
     reference = av.CodecContext.create("libvpx-vp9", "r")
     reference.thread_count = 1
     assert lib.begin(fd, 3, width, height)
@@ -25,13 +31,13 @@ def vp9(lib, fd, path, width, height):
         # Count padding in the same way as a short-slice submission.
         padded = unit + bytes(-size % 128)
         assert lib.vp9(padded, len(padded), frame), count
-        assert frame.raw == expected.to_ndarray(format="nv12").tobytes(), count
+        compare(lib, hashes, frame, expected, count)
         count += 1
     assert lib.finish()
     print(path.name, count, "pictures identical to", reference.name)
 
 
-def av1(lib, fd, path, width, height, index):
+def av1(lib, fd, path, width, height, hashes, index):
     reference = av.CodecContext.create("libdav1d", "r")
     reference.thread_count = 1
     stream = path.read_bytes()
@@ -62,7 +68,7 @@ def av1(lib, fd, path, width, height, index):
 
     count = 0
     for actual, expected in zip(decoded(), original(), strict=True):
-        assert actual.raw == expected.to_ndarray(format="nv12").tobytes(), count
+        compare(lib, hashes, actual, expected, count)
         count += 1
     assert lib.finish()
     print(path.name, count, "pictures identical to", reference.name)
@@ -71,6 +77,7 @@ def av1(lib, fd, path, width, height, index):
 if __name__ == "__main__":
     root, source = map(Path, sys.argv[1:3])
     lib = c.CDLL(str(root / "dxva-host.dylib"))
+    lib.reference_hash.restype = c.c_uint64
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
         endpoint = str(Path(tmp) / "video")
         server.bind(endpoint)
@@ -78,8 +85,8 @@ if __name__ == "__main__":
         server.settimeout(5)
         helper = subprocess.Popen([root / "guesthouse-vdec", "--socket", endpoint])
         try:
-            with server.accept()[0] as port:
-                args = lib, port.fileno(), source, int(sys.argv[3]), int(sys.argv[4])
+            with server.accept()[0] as port, (root / (source.name + ".hashes")).open("w") as hashes:
+                args = lib, port.fileno(), source, int(sys.argv[3]), int(sys.argv[4]), hashes
                 if len(sys.argv) > 5:
                     av1(*args, Path(sys.argv[5]))
                 else:

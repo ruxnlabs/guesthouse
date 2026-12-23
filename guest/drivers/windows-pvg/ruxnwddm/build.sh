@@ -284,6 +284,9 @@ for test in create_failure_test create_failure12_test; do
 		/entry:test_entry /out:"$out/$test.exe" "$out/$test.o" "$mingw_lib/libkernel32.a"
 done
 
+"$mingw_bin/aarch64-w64-mingw32-clang++" -std=c++17 -O2 -Wall -Wextra -Werror -municode -static \
+	"$src/d3d11vdec.cpp" -o "$out/d3d11vdec.exe" -ld3d11 -ldxgi -ldxguid -lole32 -luuid
+
 # dispcfg: the display topology (display settings only), with llvm-mingw's
 # C runtime, as the dxmt-win programs are built.
 "$root/.tools/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O2 -Wall -Wextra -Werror -mconsole \
@@ -296,7 +299,7 @@ if [ "${STICK:-0}" = 1 ]; then
 		wow64_stick="$out/ruxnumd32.dll"
 	fi
 	# shellcheck disable=SC2086
-	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/wddm.ps1" \
+	cp "$out/d3d11vdec.exe" "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/wddm.ps1" \
 		"$src/wddm-install.cmd" "$src/wddm-check.cmd" "$src/wddm-solo.cmd" "$src/wddm-full.cmd" "$src/wddm-dxdiag.cmd" "$src/wddm-umd.cmd" "$src/wddm-collect.cmd" "$src/wddm-dwm.cmd" "$src/wddm-trace.cmd" "$src/wddm-dwmrun.cmd" "$src/ruxnwddm-full.inf" \
 		${STICK_EXTRA:-} "$out/stick/"
 	echo "built $out/ruxnwddm.sys and wddmtool.exe; for the stick: $out/stick/"

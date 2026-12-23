@@ -86,3 +86,11 @@ int av1(const DXVA_PicParams_AV1 *p, const DXVA_Tile_AV1 *tiles, uint32_t count,
 	bs_free(&au);
 	return ok;
 }
+
+// Hash only the active NV12 bytes, in the same order as d3d11vdec.
+uint64_t reference_hash(const uint8_t *bytes, uint32_t len)
+{
+	uint64_t hash = 14695981039346656037ull;
+	for (uint32_t i = 0; i < len; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+	return hash;
+}
