@@ -19,6 +19,7 @@ struct video_sequence {
 	struct video_colour colour;
 	uint8_t av1[64];
 	size_t av1_len;
+	bool av1_separate; /* media type or a sequence sample of its own */
 	uint32_t width, height, bits;
 };
 
@@ -245,10 +246,15 @@ static inline bool av1_sample(struct video_sequence *s, const uint8_t *p, size_t
 		size_t size;
 		if (!av1_obu(&p, &len, &type, &payload, &size)) return false;
 		switch (type) {
-		case 1:
+		case 1: {
+			struct video_sequence prev = *s;
 			if (frames || sequence || !av1_config(s, payload, size)) return false;
+			/* A different in-band sequence supersedes the out-of-band configuration. */
+			s->av1_separate = prev.av1_separate && prev.av1_len == s->av1_len &&
+				!memcmp(prev.av1, s->av1, s->av1_len);
 			sequence = true;
 			continue;
+		}
 		case 2: /* temporal delimiter */
 			if (frames || size) return false;
 			continue;
@@ -262,7 +268,7 @@ static inline bool av1_sample(struct video_sequence *s, const uint8_t *p, size_t
 				if (s->av1_len > capacity) return false;
 				memcpy(dst, s->av1, s->av1_len);
 				u->len = s->av1_len;
-				u->clean = sequence && (payload[0] >> 4) == 1;
+				u->clean = (sequence || s->av1_separate) && (payload[0] >> 4) == 1;
 			}
 			if (payload[0] & 0x80) {
 				if (type != 3 || size != 1 || (payload[0] & 15) != 8) return false;
@@ -292,6 +298,7 @@ static inline bool av1_sample(struct video_sequence *s, const uint8_t *p, size_t
 		memcpy(dst + u->len, payload, size);
 		u->len += size;
 	}
+	if (sequence && !frames) s->av1_separate = true;
 	return !tiles || groups;
 }
 

@@ -72,10 +72,18 @@ static void av1(void)
 	struct video_sequence s = {0};
 	struct video_unit u;
 	struct av1_slots slots = {0};
-	assert(av1_header(&s, clip, 12));
-	assert(av1_sample(&s, clip + 12, 45, &u, wire, sizeof(wire)) && u.show && !u.clean);
+	uint8_t record[16] = {0x81, 19, 12, 0};
+	memcpy(record + 4, clip, 12);
+	assert(av1_header(&s, record, sizeof(record)));
+	assert(av1_sample(&s, clip + 12, 45, &u, wire, sizeof(wire)) && u.show && u.clean);
 	assert(u.len == 57 && !memcmp(wire, clip, 57));
 	host_av1(&u, &slots, 1);
+	assert(av1_sample(&s, clip, 57, &u, wire, sizeof(wire)) && s.av1_separate);
+	assert(av1_sample(&s, clip + 223, 42, &u, wire, sizeof(wire)) && !s.av1_separate);
+	assert(av1_sample(&s, clip + 235, 30, &u, wire, sizeof(wire)) && !u.clean);
+	assert(av1_sample(&s, clip, 12, &u, wire, sizeof(wire)) && !u.len && !u.show);
+	assert(av1_sample(&s, clip + 12, 45, &u, wire, sizeof(wire)) && u.show && u.clean);
+	assert(u.len == 57 && !memcmp(wire, clip, 57));
 
 	// A delimiter, a sequence, metadata, a split key frame and padding.
 	uint8_t split[] = {0x12, 0, 0x0a, 10, 0, 0, 0, 0x99, 0x9b, 0xfd, 0xf3, 0x6b, 0xee, 5,

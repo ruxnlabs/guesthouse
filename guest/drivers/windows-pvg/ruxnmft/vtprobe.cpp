@@ -8,6 +8,7 @@
 //   vtprobe.exe [H264_FILE HEVC_FILE]           one picture each, as above
 //   vtprobe.exe --cadence [N]                   N numbered 1080p frames without decoder input (default 60)
 //   vtprobe.exe --registered [CODEC]            check registration, report current support separately
+//   vtprobe.exe --seek-av1 hidden.av1           start, seek and resume with the sequence header outside the key sample
 //   vtprobe.exe --fallback FILE                 check that the source reader can use another VP9 or AV1 decoder
 //   vtprobe.exe --play STREAM CODEC W H [N]     registered COM, draw presentation frames 0..N-1 in a numbered GDI window
 //   vtprobe.exe --order STREAM CODEC W H        a stream of many access units (STREAM.idx: offset, size and
@@ -849,6 +850,7 @@ static int registered(bool expected, const char *only)
 
 int synthetic();
 int fallback(const char *path);
+int seek_av1(IClassFactory *factory, const BYTE *clip, DWORD size);
 
 int main(int argc, char **argv)
 {
@@ -882,6 +884,17 @@ int main(int argc, char **argv)
 	HMODULE dll = LoadLibraryExW(L"ruxnmft.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 	PFN_DLL_GET_CLASS_OBJECT get_co = dll ? (PFN_DLL_GET_CLASS_OBJECT)(void *)GetProcAddress(dll, "DllGetClassObject") : NULL;
 	if (!get_co) { printf("FAIL: cannot load ruxnmft.dll\n"); return 1; }
+	if (argc == 3 && !strcmp(argv[1], "--seek-av1")) {
+		IClassFactory *factory = NULL;
+		if (FAILED(get_co(CLSID_RuxnVdecMft, IID_PPV_ARGS(&factory)))) return 1;
+		DWORD size = 0;
+		BYTE *clip = read_file(argv[2], &size);
+		int rc = seek_av1(factory, clip, size);
+		free(clip);
+		factory->Release();
+		MFShutdown();
+		return rc;
+	}
 	if (argc == 7 && !strcmp(argv[1], "--restart")) {
 		int key = atoi(argv[6]);
 		if (key <= 15 || key >= MAX_AU) return 1;
