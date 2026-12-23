@@ -189,8 +189,8 @@ pub struct Cell {
     // when the helper first saw it, and whether it has had a place since
     pub born_at: i64,
     pub ever_placed: bool,
-    // whether the host has heard of it, and the size it is watched at until then (Still)
-    pub told: bool,
+    // Its first layout, and the size it is watched at until then (Still).
+    pub told_at: Option<i64>,
     pub still_w: i32,
     pub still_h: i32,
     pub still_at: i64,

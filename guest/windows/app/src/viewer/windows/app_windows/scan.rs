@@ -95,7 +95,7 @@ impl Cell {
             win: old.win,
             active: true,
             born_at: now,
-            told: old.told && !old.popup && !popup,
+            told_at: old.told_at.filter(|_| !old.popup && !popup),
             ever_placed: old.ever_placed && !old.popup && !popup,
             thumb_dirty: true,
             popup,
@@ -370,7 +370,7 @@ impl Helper {
                 return;
             }
             // kept a while after a scale of Windows' own
-            if !(c.told && now < sizes_guard_until) {
+            if !(c.told_at.is_some() && now < sizes_guard_until) {
                 c.away_w = 0;
                 c.away_h = 0;
             }

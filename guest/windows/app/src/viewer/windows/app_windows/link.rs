@@ -177,8 +177,8 @@ fn send_replies(replies: Vec<Reply<Arc<Link>>>) {
 }
 
 pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
-    if c.told || c.full_screen {
-        c.told = true;
+    if c.told_at.is_some() || c.full_screen {
+        c.told_at.get_or_insert(now);
         return true;
     }
     if c.src_w != c.still_w || c.src_h != c.still_h {
@@ -192,7 +192,7 @@ pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
     if (now - c.still_at < NEW_SIZE_STILL_MS || !whole) && now - c.born_at < NEW_SIZE_MOST_MS {
         return false;
     }
-    c.told = true;
+    c.told_at = Some(now);
     true
 }
 
@@ -323,12 +323,21 @@ impl Helper {
         if !self.held_back || self.held(now) {
             return;
         }
-        self.held_back = false;
+        self.layout_released(now);
         self.greeting = false;
         self.scale_settled = true;
         let Some(link) = self.current().filter(|link| link.greeted()) else { return };
         self.display_step(false);
         link.send_layout(self.last_layout.clone());
+    }
+
+    pub fn layout_released(&mut self, now: i64) {
+        self.held_back = false;
+        if !self.screen_grows {
+            for c in self.cells.values_mut().filter(|c| !c.ever_placed && c.told_at.is_some()) {
+                c.told_at = Some(now);
+            }
+        }
     }
 
     // On the UI thread, so that what the host is told first is what the helper is in.
