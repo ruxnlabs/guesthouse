@@ -341,14 +341,13 @@ fn post(s: &Arc<ScreenSession>, body: serde_json::Value, model: Option<Model>) -
 fn post_layout(
     s: &Arc<ScreenSession>,
     cells: Vec<cells::Cell>,
-    screen: Size,
-    scale: u32,
-    blocked: bool,
     focus_seq: Option<u64>,
     model: Model,
     explorers: HashSet<String>,
 ) -> mpsc::Receiver<()> {
     let (done, applied) = mpsc::channel();
+    let (screen, scale) = (model.screen(), model.scale_percent().clamp(100, 500));
+    let blocked = model.desktop_now() != Desktop::Normal;
     let payload = Payload::Layout { cells, screen, scale, blocked, focus_seq };
     let ptr = Box::into_raw(Box::new(Update(s.clone(), payload, Some((model, explorers)), done)));
     unsafe { gh_screen_dispatch_main_async(Some(apply), ptr.cast()) }
@@ -889,16 +888,7 @@ impl Session {
         let hold = self.controls.has_pending_focus();
         let cells = cells_for_ui(self.model.cells(), hold, self.controls.suppressed_focus());
         let focus_seq = (!hold).then_some(seen_focus_seq);
-        let applied = post_layout(
-            s,
-            cells,
-            self.model.screen(),
-            self.model.scale_percent().clamp(100, 500),
-            self.model.desktop_now() != Desktop::Normal,
-            focus_seq,
-            self.model.clone(),
-            self.explorers.clone(),
-        );
+        let applied = post_layout(s, cells, focus_seq, self.model.clone(), self.explorers.clone());
         wait_for_ui(s, applied);
     }
 
@@ -1938,19 +1928,13 @@ mod tests {
         let emoji65 = "😀".repeat(65);
         let reqs = text_requests(&format!("65814\n{emoji65}"));
         assert_eq!(reqs.len(), 2);
-        assert_eq!(
-            reqs[0],
-            Request::Text { id: "65814".into(), text: "😀".repeat(64) }
-        );
+        assert_eq!(reqs[0], Request::Text { id: "65814".into(), text: "😀".repeat(64) });
         assert_eq!(reqs[1], Request::Text { id: "65814".into(), text: "😀".into() });
 
         let shifted = format!("a{}", "😀".repeat(65));
         let reqs = text_requests(&format!("65814\n{shifted}"));
         assert_eq!(reqs.len(), 2);
-        assert_eq!(
-            reqs[0],
-            Request::Text { id: "65814".into(), text: format!("a{}", "😀".repeat(63)) }
-        );
+        assert_eq!(reqs[0], Request::Text { id: "65814".into(), text: format!("a{}", "😀".repeat(63)) });
         assert_eq!(reqs[1], Request::Text { id: "65814".into(), text: "😀😀".into() });
         for req in &reqs {
             let Request::Text { text, .. } = req else { panic!() };
@@ -1958,10 +1942,7 @@ mod tests {
         }
         assert!(text_requests("bad\nabc").is_empty());
         assert!(text_requests("65814\nab\nc").is_empty());
-        assert_eq!(
-            text_requests("legacy"),
-            vec![Request::Text { id: String::new(), text: "legacy".into() }]
-        );
+        assert_eq!(text_requests("legacy"), vec![Request::Text { id: String::new(), text: "legacy".into() }]);
     }
 
     #[test]

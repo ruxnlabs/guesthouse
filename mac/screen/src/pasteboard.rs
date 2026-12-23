@@ -168,7 +168,9 @@ impl Bridge {
                 return Err("File transfer cancelled".into());
             }
             let data = bundle::pack_cancellable(&paths, || transfer.cancelled() || target_changed())
-                .map_err(|e| if target_changed() { "The drop target changed".into() } else { e.to_string() })?;
+                .map_err(
+                    |e| if target_changed() { "The drop target changed".into() } else { e.to_string() },
+                )?;
             if target_changed() {
                 return Err("The drop target changed".into());
             }
@@ -643,14 +645,19 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
     // Switching the target window while packing cancels immediately with a clear message.
     let still_same = Arc::new(AtomicBool::new(true));
     let check_same = Arc::clone(&still_same);
-    let job = bridge.prepare(vec![sample.clone()], None, false, move || check_same.load(Ordering::Acquire)).unwrap();
-    let _settle_line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let job = bridge
+        .prepare(vec![sample.clone()], None, false, move || check_same.load(Ordering::Acquire))
+        .unwrap();
+    let _settle_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
     still_same.store(false, Ordering::Release);
     assert_eq!((job.run)().unwrap_err(), "The drop target changed");
     // A guest refusal (e.g. Explorer tab switched during packing) surfaces clearly.
     let job = bridge.prepare(vec![sample.clone()], None, false, || true).unwrap();
-    let settle_line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
-    let reserved = serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
+    let settle_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved =
+        serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
     let handle = thread::spawn(move || (job.run)());
     let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
     let header: serde_json::Value = serde_json::from_str(&line).unwrap();
