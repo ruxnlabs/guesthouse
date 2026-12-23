@@ -143,7 +143,7 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 }
 
 static void session_destroy(struct vdec_session *s) {
-	if (s->lz4 && s->frame_count && log_line()) {
+	if (s->frame_count && log_line()) {
 		fprintf(stderr, "guesthouse-vdec: session %u: %llu frames, %llu NV12 bytes, %llu payload bytes\n",
 			s->id, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
 			(unsigned long long)s->payload_bytes);
