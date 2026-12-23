@@ -30,7 +30,7 @@
 
 static int repaints;
 static BOOL anyCells;
-static int resized, focused, closed, minimized, restored, clicked, keys, ups;
+static int resized, focused, closed, minimized, restored, clicked, keys, ups, wakes;
 
 static void repaint(void *ctx, bool shown) {
     (void)ctx;
@@ -45,6 +45,7 @@ void gh_apps_action(const char *action, const char *key, int32_t w, int32_t h) {
     else if (!strcmp(action, "close")) closed++;
     else if (!strcmp(action, "minimize")) minimized++;
     else if (!strcmp(action, "restore")) restored++;
+    else if (!strcmp(action, "wake")) wakes++;
 }
 
 void gh_apps_point(void *ctx, const char *key, double x, double y, double w, double h) {

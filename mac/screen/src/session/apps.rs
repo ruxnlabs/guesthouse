@@ -18,6 +18,7 @@ use std::sync::{OnceLock, mpsc};
 mod connection;
 mod layout;
 mod pack;
+mod rest;
 use connection::{Connection, Notice, Phase};
 
 unsafe extern "C" {
@@ -32,6 +33,9 @@ enum Event {
     AskBlur(u64),
     Line(u64, String, mpsc::Sender<()>),
     Gone(u64),
+    Wake,
+    StateChanged,
+    Connected,
     Quit,
 }
 
@@ -118,6 +122,20 @@ pub(super) fn stop(s: &ScreenSession) {
     }
 }
 
+pub(super) fn notify_state() {
+    if let Some(tx) = EVENTS.get() {
+        let _ = tx.try_send(Event::StateChanged);
+    }
+}
+
+pub(super) fn notify_connected(s: &Arc<ScreenSession>) {
+    if let Some(tx) = EVENTS.get() {
+        let _ = tx.try_send(Event::Connected);
+    } else if !s.apps.load(Ordering::Acquire) {
+        rest::report_screen_async(s);
+    }
+}
+
 pub(super) unsafe extern "C" fn pins(folder: *const c_char) -> *mut c_char {
     let Ok(path) = unsafe { CStr::from_ptr(folder) }.to_str() else { return std::ptr::null_mut() };
     let data = json!(control::pins(Path::new(path))).to_string();
@@ -183,6 +201,7 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
         b"restore" => Event::Ask(Request::Restore { id }),
         b"close" => Event::Ask(Request::Close { id }),
         b"resize" => Event::Ask(Request::Resize { id, w: w.clamp(1, 5120), h: h.clamp(1, 2880) }),
+        b"wake" => Event::Wake,
         _ => return,
     };
     // AppKit must never wait for a controller which itself waits for AppKit.
@@ -731,16 +750,27 @@ impl Session {
         }
     }
 
-    fn launch(&mut self, req: Request) -> std::io::Result<()> {
+    fn launch(&mut self, req: Request, paused: bool) -> std::io::Result<()> {
         if self.pending.len() + self.launches.len() + self.catalog.len() >= MAX_LAUNCHES {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        if self.model.session().is_some() && self.room.is_none() {
+        if !paused && self.model.session().is_some() && self.room.is_none() {
             self.start_program(req)
         } else {
             self.pending.push(req);
             Ok(())
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        rest::is_empty(
+            self.connection.phase,
+            &self.model,
+            self.pending.len(),
+            self.launches.len(),
+            self.catalog.len(),
+            self.ending.is_some(),
+        )
     }
 
     // Windows picks 450 % for the larger desktop by itself, which would leave no more room than
@@ -1075,6 +1105,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
     let mut session: Option<Session> = None;
     let mut error = None;
     let mut seen_focus_seq = FOCUS_SEQ.load(Ordering::Acquire);
+    let mut rest_link = rest::RestLink::default();
     let active = run.join("apps.active");
     let folder = Path::new(&s.machine.folder);
     loop {
@@ -1089,6 +1120,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
         };
         if matches!(event, Some(Event::Quit)) || s.stopping.load(Ordering::Acquire) {
             if let Some(mut old) = session.take() {
+                rest_link.closed(&s);
                 if old.ending.is_none() {
                     old.end();
                 }
@@ -1098,12 +1130,13 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             break;
         }
         let mut finished = false;
-        let paused = s.status.lock().unwrap().state == "paused";
+        let mut paused = s.status.lock().unwrap().state == "paused";
         let result = (|| -> std::io::Result<()> {
             match event {
                 Some(Event::Command(key)) if key == "desktop" => {
                     reopen = None;
                     next = None;
+                    rest_link.screen(&s);
                     if let Some(sess) = &mut session {
                         if sess.ending.is_none() {
                             finished = !sess.end();
@@ -1120,13 +1153,15 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 }
                 Some(Event::Command(key)) if folder.join("app-windows").is_file() => {
                     let Some(req) = program(&key) else { return Ok(()) };
+                    rest_link.opening(&s, paused);
+                    paused = s.status.lock().unwrap().state == "paused";
                     if let Some(sess) = &mut session {
                         if sess.ending.is_some() {
                             // A second Open can arrive while Windows restores the desktop.
                             // The controller starts a new session after the old one exits.
                             reopen = Some(key);
                         } else {
-                            sess.launch(req)?;
+                            sess.launch(req, paused)?;
                             update(&s, json!({"activate":true}));
                         }
                     } else {
@@ -1198,6 +1233,17 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                     }
                 }
                 Some(Event::Gone(seq)) if seq == epoch && session.is_some() => finished = true,
+                Some(Event::Wake) => {
+                    if paused && session.is_some() {
+                        rest_link.wake_paused(&s, Instant::now());
+                    }
+                }
+                Some(Event::Connected) => {
+                    rest_link.on_reconnected();
+                    if session.is_none() && !s.apps.load(Ordering::Acquire) {
+                        rest_link.screen(&s);
+                    }
+                }
                 _ => {}
             }
             if let Some(sess) = &mut session {
@@ -1210,7 +1256,13 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 }
                 let now = Instant::now();
                 if let Some(notice) = sess.connection.tick(now, paused)? {
-                    update(&s, json!({"notice":notice.text(),"suspended":notice.suspended()}));
+                    if !paused {
+                        rest_link.on_resumed();
+                    }
+                    update(
+                        &s,
+                        json!({"notice":notice.text(),"suspended":notice.suspended(),"paused":paused}),
+                    );
                 }
                 if sess.connection.phase == Phase::Running {
                     sess.controls.expire_focus(now);
@@ -1225,6 +1277,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 if sess.connection.ping_due(now) {
                     writeln!(sess.socket, "ping")?;
                 }
+                rest_link.observe(&s, sess.is_empty(), paused, now);
             }
             Ok(())
         })();
@@ -1247,6 +1300,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             }
         }
         if finished {
+            rest_link.closed(&s);
             if let Some(sess) = session.take() {
                 let _ = sess.socket.shutdown(Shutdown::Both);
             }
@@ -1280,15 +1334,35 @@ mod tests {
         let req = program("calc.exe").unwrap();
         let mut session = Session::new(socket, req.clone());
         for _ in 1..MAX_LAUNCHES {
-            session.launch(req.clone()).unwrap();
+            session.launch(req.clone(), false).unwrap();
         }
-        assert!(session.launch(req.clone()).is_err());
+        assert!(session.launch(req.clone(), false).is_err());
         for request in std::mem::take(&mut session.pending) {
             session.ask(request).unwrap();
         }
-        assert!(session.launch(req.clone()).is_err());
+        assert!(session.launch(req.clone(), false).is_err());
         session.launches.remove(&1);
-        session.launch(req).unwrap();
+        session.launch(req, false).unwrap();
+    }
+
+    #[test]
+    fn app_windows_launch_while_paused_waits_for_resume() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let now = Instant::now();
+        let mut session = Session::new(socket, program("calc.exe").unwrap());
+        session.pending.clear();
+        session.model.hello(&cells::Hello {
+            session: "1".into(),
+            screen: Size { w: 5120, h: 2880 },
+            scale: 200,
+        });
+        session.percent = 200;
+        session.launch(program("notepad.exe").unwrap(), true).unwrap();
+        assert_eq!(session.pending.len(), 1);
+        session.start_pending(now).unwrap();
+        assert!(session.pending.is_empty());
+        assert!(control::record(&mut reader, 1024).unwrap().contains("notepad.exe"));
     }
 
     #[test]
@@ -1303,7 +1377,7 @@ mod tests {
         session.percent = 200;
         session.fit_scale().unwrap();
         session.start_pending(now).unwrap();
-        session.launch(program("notepad.exe").unwrap()).unwrap();
+        session.launch(program("notepad.exe").unwrap(), false).unwrap();
         assert_eq!(session.pending.len(), 2);
         // The size comes first, with a scaling of Windows' own choice.
         session.model.hello(&cells::Hello { scale: 450, ..hello(5120, 2880) });
@@ -1319,10 +1393,10 @@ mod tests {
             assert!(control::record(&mut reader, 1024).unwrap().contains(name));
         }
         session.model.hello(&hello(1920, 1080));
-        session.launch(program("explorer.exe").unwrap()).unwrap();
+        session.launch(program("explorer.exe").unwrap(), false).unwrap();
         assert!(control::record(&mut reader, 1024).unwrap().contains("explorer.exe"));
         session.room = Some(now + ROOM_WAIT);
-        session.launch(program("calc.exe").unwrap()).unwrap();
+        session.launch(program("calc.exe").unwrap(), false).unwrap();
         session.start_pending(now + ROOM_WAIT).unwrap();
         assert!(session.pending.is_empty() && session.room.is_none());
     }

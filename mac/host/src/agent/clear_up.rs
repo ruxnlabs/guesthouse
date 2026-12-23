@@ -90,6 +90,7 @@ impl Agent {
         self.stop_host(id);
         self.stop_tpm(run_dir);
         if !goes_on {
+            crate::rest::remove_note(run_dir);
             let goes = !self.never_up(id, run) || self.may_go_unstarted(id);
             throwaway::cleanup_after_stop(machines, id, run_dir, goes);
         }

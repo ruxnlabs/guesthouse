@@ -926,6 +926,7 @@ impl AgentEvents for SessionAgentEvents {
         }
         *s.status.lock().unwrap() = st;
         *s.share.lock().unwrap() = shares.get(&s.machine.id).cloned().unwrap_or_default();
+        apps::notify_connected(&s);
         s.refresh_ui();
     }
 
@@ -940,6 +941,7 @@ impl AgentEvents for SessionAgentEvents {
             unsafe { gh_screen_app_terminate() };
         }
         let before = std::mem::replace(&mut *s.status.lock().unwrap(), status.clone());
+        apps::notify_state();
         if let Some(why) = status.held_up(&before) {
             unsafe { gh_screen_ui_alert(s.ui, cstr("May Not Shut Down").as_ptr(), cstr(why).as_ptr()) };
         }

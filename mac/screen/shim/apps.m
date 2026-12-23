@@ -65,6 +65,7 @@ static __weak NSWindow *wantedFocus;
 static BOOL blocked;
 static BOOL layingOut;
 static BOOL suspended;
+static BOOL vmPaused;
 static NSString *connectionNotice;
 static NSWindow *waiting;
 static NSTextField *statusLabel;
@@ -108,6 +109,36 @@ static NSImage *dockIcon(NSImage *icon) {
 
 static GHCellView *viewOf(NSWindow *window) {
     return (GHCellView *)window.contentView;
+}
+
+static NSString *windowTitle(NSDictionary *cell, BOOL isPaused) {
+    NSString *name = [cell[@"title"] length] ? cell[@"title"] : cell[@"exe"];
+    NSString *base = name.length ? [@"Windows — " stringByAppendingString:name] : @"Windows";
+    return isPaused ? [base stringByAppendingString:@" (Paused)"] : base;
+}
+
+static void updatePausedState(BOOL isPaused) {
+    vmPaused = isPaused;
+    for (NSWindow *win in windows.allValues) {
+        GHCellView *v = viewOf(win);
+        if (v.cell && ![v.cell[@"popup"] boolValue]) {
+            win.title = windowTitle(v.cell, vmPaused);
+        }
+    }
+    NSString *suffix = @" (Paused)";
+    for (NSString *key in covered.allKeys) {
+        NSString *title = covered[key];
+        BOOL has = [title hasSuffix:suffix];
+        if (vmPaused && !has) covered[key] = [title stringByAppendingString:suffix];
+        else if (!vmPaused && has) covered[key] = [title substringToIndex:title.length - suffix.length];
+    }
+}
+
+static BOOL wakeIfPaused(GHCellView *view) {
+    if (!vmPaused || !windows || !view.cell || blocked || view.inLiveResize ||
+        view.window.miniaturized || view.window.attachedSheet) return NO;
+    gh_apps_action("wake", "", 0, 0);
+    return YES;
 }
 
 // An occluded layer can wait a second for a drawable on the one thread all windows share.
@@ -776,6 +807,7 @@ static BOOL isPrintableText(NSString *text) {
     if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, 0xFFFF, (uint64_t)(flags & mask));
 }
 - (void)button:(NSEvent *)event down:(BOOL)down {
+    if (down && wakeIfPaused(self)) return;
     if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
         self.window.miniaturized || self.window.attachedSheet) return;
     if (down) {
@@ -911,6 +943,7 @@ static BOOL isPrintableText(NSString *text) {
 - (void)doCommandBySelector:(SEL)selector { (void)selector; }
 
 - (void)keyDown:(NSEvent *)event {
+    if (wakeIfPaused(self)) return;
     if ([self deferKey:event]) return;
     NSEventModifierFlags mods = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
@@ -976,14 +1009,24 @@ static BOOL isPrintableText(NSString *text) {
     if (event.type != NSEventTypeKeyDown) return NO;
     unichar ch = shortcutChar(event, NULL);
     NSString *key = ch ? [NSString stringWithCharacters:&ch length:1] : @"";
+    NSEventModifierFlags mods = event.modifierFlags &
+        (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (vmPaused && ![_cell[@"popup"] boolValue]) {
+        if (GHClipboardShortcut(event.modifierFlags, key)) {
+            wakeIfPaused(self);
+            return YES;
+        }
+        if (!(mods & NSEventModifierFlagCommand)) return NO;
+        if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
+        wakeIfPaused(self);
+        return YES;
+    }
     if (GHClipboardShortcut(event.modifierFlags, key)) {
         // Never defer a clipboard command for replay after a focus handoff.
         if (!blocked && !event.isARepeat && [_cell[@"focus"] boolValue] && self.window.firstResponder == self)
             GHSendClipboard(self.window, _cb);
         return YES;
     }
-    NSEventModifierFlags mods = event.modifierFlags &
-        (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
     if (!(mods & NSEventModifierFlagCommand)) return NO;
     // macOS keeps its own application, hide, minimize, settings and window-switch shortcuts.
     if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
@@ -1348,6 +1391,7 @@ static void showStatus(NSString *text) {
 }
 
 static void refreshStatus(void) {
+    if (vmPaused && windows.count > 0) { showStatus(nil); return; }
     if (connectionNotice) showStatus(connectionNotice);
     else if (blocked || windows.count > 0) showStatus(nil);
     else if (covered.count) showStatus(@"Choose a window in the Dock menu. For more room, close or minimize another one.");
@@ -1631,8 +1675,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         NSDictionary *r = cell[@"cell"];
         BOOL popup = [cell[@"popup"] boolValue];
         BOOL hidden = [cell[@"state"] isEqual:@"covered"] || blocked;
-        NSString *name = [cell[@"title"] length] ? cell[@"title"] : cell[@"exe"];
-        NSString *title = name.length ? [@"Windows — " stringByAppendingString:name] : @"Windows";
+        NSString *title = windowTitle(cell, vmPaused);
         if (hidden && !blocked && !popup) covered[key] = title;
         BOOL minimized = [cell[@"state"] isEqual:@"minimized"];
         NSSize size = NSMakeSize([r[@"w"] doubleValue]/ratio, [r[@"h"] doubleValue]/ratio);
@@ -1756,6 +1799,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         covered = [NSMutableDictionary dictionary];
         errorSheetOpen = NO;
         errorSheetOwner = nil;
+        vmPaused = NO;
         ui->presenter.appTargets = @[];
         connectionNotice = msg[@"notice"];
         refreshStatus();
@@ -1777,6 +1821,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         covered = nil;
         blocked = NO;
         suspended = NO;
+        vmPaused = NO;
         connectionNotice = nil;
         lastFocus = nil;
         wantedFocus = nil;
@@ -1803,6 +1848,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         } else if (!suspended && !blocked && NSApp.keyWindow && [windows.allValues containsObject:NSApp.keyWindow]) {
             if (ui->view.cb.on_capture_keyboard) ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
         }
+        if (msg[@"paused"]) updatePausedState([msg[@"paused"] boolValue]);
         refreshStatus();
     } else if (msg[@"cells"]) {
         // Without a session there is no table to own a window. A late layout
