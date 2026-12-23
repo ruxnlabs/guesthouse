@@ -355,6 +355,10 @@ impl ScreenSession {
                 for r in done {
                     self.release_slot(r.generation, r.slot);
                 }
+                if !ok && replay && !m.stop && m.retry_replay(step) {
+                    // A hidden or resizing layer can refuse immediately. A new frame wakes us sooner.
+                    drop(cv.wait_timeout(m, Duration::from_millis(50)).unwrap());
+                }
             }
             if replay {
                 continue;

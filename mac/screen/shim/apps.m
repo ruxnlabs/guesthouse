@@ -528,6 +528,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         }
     }
     refreshStatus();
+    if (blocked && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
     ui->presenter.appTargets = blocked ? nil : targets;
     if (blocked) [ui->window makeKeyAndOrderFront:nil];
     else if (ui->window.visible) [ui->window orderOut:nil];
@@ -558,6 +559,9 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         [ui->window orderOut:nil];
     } else if (msg[@"desktop"]) {
         if (windows) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+        // Make the desktop drawable before the presenter can take the last frame again.
+        // A cancelled launch can still have the ordinary layer's original picture.
+        if (windows && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
         for (NSString *key in windows.allKeys) removeWindow(key);
         showStatus(nil);
         if (windows) NSApp.applicationIconImage = originalIcon;

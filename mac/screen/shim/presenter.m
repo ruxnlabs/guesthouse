@@ -391,6 +391,18 @@ static id<MTLRenderPipelineState> make_pipeline(
     return YES;
 }
 
+- (void)showMetalLayer {
+    if (!_metalLayer.hidden) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _metalLayer.hidden = NO;
+    _pictureLayer.hidden = YES;
+    _pictureLayer.contents = nil;
+    [CATransaction commit];
+    [CATransaction flush];
+    if (self.onDisplayStateChanged) self.onDisplayStateChanged();
+}
+
 - (BOOL)presentMetalSlot:(uint32_t)slot
               generation:(uint32_t)gen
                waitValue:(uint64_t)waitValue
@@ -450,15 +462,8 @@ static id<MTLRenderPipelineState> make_pipeline(
         CGSize dsize = _metalLayer.drawableSize;
         if (dsize.width < 1 || dsize.height < 1) return NO;
         if (_metalLayer.hidden) {
-            void (^notify)(void) = self.onDisplayStateChanged;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [CATransaction begin];
-                [CATransaction setDisableActions:YES];
-                self.metalLayer.hidden = NO;
-                self.pictureLayer.hidden = YES;
-                self.pictureLayer.contents = nil;
-                [CATransaction commit];
-                if (notify) notify();
+                [self showMetalLayer];
             });
         }
 

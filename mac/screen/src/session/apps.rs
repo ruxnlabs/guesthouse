@@ -36,6 +36,7 @@ const MAX_EVENTS: usize = 64;
 // How long a program waits for the larger desktop and its scaling. Windows sizes it by what it finds.
 const ROOM_WAIT: Duration = Duration::from_secs(3);
 static EVENTS: OnceLock<mpsc::SyncSender<Event>> = OnceLock::new();
+static STOPPED: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
 static RETURN_TO_DESKTOP: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn initial(machine: &store::Machine) -> Option<String> {
@@ -86,13 +87,22 @@ pub(super) fn start(s: &Arc<ScreenSession>, initial_app: Option<String>) {
         });
     }
     let s = s.clone();
-    thread::spawn(move || controller(s, run, rx, tx));
+    let (done, stopped) = mpsc::channel();
+    *STOPPED.lock().unwrap() = Some(stopped);
+    thread::spawn(move || {
+        controller(s, run, rx, tx);
+        let _ = done.send(());
+    });
 }
 
 pub(super) fn stop(s: &ScreenSession) {
     if let Some(tx) = EVENTS.get() {
         // A full queue already wakes the controller, which checks stopping.
         let _ = tx.try_send(Event::Quit);
+        // Let the controller send "end" before process exit, even on a busy port.
+        if let Some(done) = STOPPED.lock().unwrap().take() {
+            let _ = done.recv_timeout(Duration::from_secs(1));
+        }
         if let Some(l) = &s.machine.launch {
             let _ = std::fs::remove_file(l.run_dir.join(control::CONTROL));
             let _ = std::fs::remove_file(l.run_dir.join("apps.active"));
@@ -160,6 +170,14 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
         }
         unsafe { gh_apps_update(s.ui, cstr(&body).as_ptr()) }
         if !s.apps.load(Ordering::Acquire) {
+            // A new pool can arrive just before Show Screen, without its first frame.
+            {
+                let mut f = s.frames.lock().unwrap();
+                let m = s.metal.0.lock().unwrap();
+                if f.ring.shown.is_none() && m.gpu_slots.held_count() == 0 && !m.mailbox.has_pending() {
+                    f.showing = false;
+                }
+            }
             s.refresh_ui();
         }
         // The layout can follow the last frame of an idle desktop. Replay the
@@ -181,7 +199,15 @@ fn post(s: &Arc<ScreenSession>, body: serde_json::Value, model: Option<Model>) -
 // Controller thread only. Back pressure reaches the port reader instead of
 // accumulating snapshots on the main queue during a live resize.
 fn update(s: &Arc<ScreenSession>, body: serde_json::Value) {
-    let _ = post(s, body, None).recv();
+    wait_for_ui(s, post(s, body, None));
+}
+
+fn wait_for_ui(s: &ScreenSession, applied: mpsc::Receiver<()>) {
+    // At quit the main thread is waiting for us.
+    while !s.stopping.load(Ordering::Acquire)
+        && matches!(applied.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout))
+    {
+    }
 }
 
 fn reader(stream: UnixStream, seq: u64, tx: mpsc::SyncSender<Event>) {
@@ -410,13 +436,19 @@ impl Session {
             }
             GuestMessage::Other(_) => return Ok(()),
         }
-        let _ = post(
+        let applied = post(
             s,
             json!({"cells":self.model.cells(),"screen":self.model.screen(),"scale":self.model.scale_percent().clamp(100,500),
             "blocked":self.model.desktop_now()!=Desktop::Normal}),
             Some(self.model.clone()),
-        ).recv();
+        );
+        wait_for_ui(s, applied);
         Ok(())
+    }
+
+    fn end(&mut self) -> bool {
+        self.ending = Some(Instant::now());
+        self.connection.phase != Phase::Waiting && writeln!(self.socket, "end").is_ok()
     }
 }
 
@@ -484,6 +516,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
     let mut reopen = None;
     let mut next = None;
     let mut session: Option<Session> = None;
+    let mut error = None;
     let active = run.join("apps.active");
     let folder = Path::new(&s.machine.folder);
     loop {
@@ -497,12 +530,13 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             rx.recv().ok()
         };
         if matches!(event, Some(Event::Quit)) || s.stopping.load(Ordering::Acquire) {
-            if let Some(mut old) = session.take() {
-                let _ = writeln!(old.socket, "end");
+            if let Some(mut old) = session.take()
+                && old.ending.is_none()
+            {
+                old.end();
             }
             break;
         }
-        let mut error = None;
         let mut finished = false;
         let paused = s.status.lock().unwrap().state == "paused";
         let result = (|| -> std::io::Result<()> {
@@ -512,15 +546,12 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                     next = None;
                     if let Some(sess) = &mut session {
                         if sess.ending.is_none() {
-                            sess.ending = Some(Instant::now());
-                            if sess.connection.phase == Phase::Waiting {
-                                finished = true;
-                            } else {
+                            finished = !sess.end();
+                            if !finished {
                                 update(
                                     &s,
                                     json!({"notice":"Returning to the Windows desktop…","suspended":true}),
                                 );
-                                writeln!(sess.socket, "end")?;
                             }
                         }
                     } else {
@@ -609,25 +640,31 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
         })();
         if let Err(e) = result {
             finished = true;
-            error = match &session {
-                Some(sess) if sess.ending.is_some() => None,
-                Some(sess) => Some(sess.connection.failure(e.kind())),
-                None => Some(
+            if let Some(sess) = &mut session {
+                if sess.ending.is_none() {
+                    error = Some(sess.connection.failure(e.kind()));
+                    // A rejected layout can still have a live overlay. Give it the same
+                    // bounded wait for "stopped" as Show Screen.
+                    if sess.end() && !paused && e.kind() != std::io::ErrorKind::ConnectionReset {
+                        update(&s, json!({"notice":"Returning to the Windows desktop…","suspended":true}));
+                        finished = false;
+                    }
+                }
+            } else {
+                error = Some(
                     "The Osmose port is unavailable. Enable Osmose and restart this machine to add the port.",
-                ),
-            };
+                );
+            }
         }
         if finished {
             if let Some(sess) = session.take() {
-                if sess.ending.is_none() && sess.connection.phase != Phase::Waiting {
-                    let _ = writeln!(&sess.socket, "end");
-                }
                 let _ = sess.socket.shutdown(Shutdown::Both);
             }
             let _ = std::fs::remove_file(&active);
             s.apps.store(false, Ordering::Release);
             desktop_size(&s, screen_size::put_back);
-            let _ = post(&s, json!({"desktop":true,"error":error}), Some(Model::new())).recv();
+            let applied = post(&s, json!({"desktop":true,"error":error.take()}), Some(Model::new()));
+            wait_for_ui(&s, applied);
             next = reopen.take().map(Event::Command);
         }
     }
@@ -636,6 +673,17 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn app_windows_end_waits_only_for_a_helper_that_started() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut session = Session::new(socket, program("calc.exe").unwrap());
+        assert!(!session.end());
+        session.connection.phase = Phase::Running;
+        assert!(session.end());
+        assert!(session.ending.is_some());
+        assert_eq!(control::record(&mut BufReader::new(peer), 1024).unwrap(), "end");
+    }
+
     #[test]
     fn app_windows_launch_budget_includes_queued_and_unanswered_requests() {
         let (socket, _peer) = UnixStream::pair().unwrap();
