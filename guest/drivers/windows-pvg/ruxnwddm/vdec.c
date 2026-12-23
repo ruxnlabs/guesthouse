@@ -56,7 +56,6 @@ static void operation_put(struct video_operation *op)
 {
 	if (!InterlockedDecrement(&op->refs)) {
 		IoFreeIrp(op->irp);
-		io_put(op->io, FALSE);
 		video_release(op);
 	}
 }
@@ -68,6 +67,8 @@ static NTSTATUS video_complete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
 
 	UNREFERENCED_PARAMETER(device);
 	UNREFERENCED_PARAMETER(irp);
+	// The released waiter may immediately close and reopen the exclusive port.
+	io_put(op->io, FALSE);
 	KeSetEvent(&op->done, IO_NO_INCREMENT, FALSE);
 	operation_put(op);
 	return STATUS_MORE_PROCESSING_REQUIRED;
@@ -95,7 +96,6 @@ static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t l
 	op->refs = 1;
 	op->io = io;
 	op->irp = irp;
-	InterlockedIncrement(&io->refs);
 	KeInitializeEvent(&op->done, NotificationEvent, FALSE);
 	if (write) RtlCopyMemory(io->bytes, ptr, take);
 	irp->RequestorMode = KernelMode;
@@ -111,6 +111,7 @@ static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t l
 		operation_put(op);
 		return 0;
 	}
+	InterlockedIncrement(&io->refs);
 	InterlockedIncrement(&op->refs);
 	IoCallDriver(target, irp);
 	remaining = (LONGLONG)(p->deadline - KeQueryInterruptTime());
