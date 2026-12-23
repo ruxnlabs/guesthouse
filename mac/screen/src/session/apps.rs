@@ -1134,6 +1134,8 @@ fn reveal_for_focus(screen: Size, cells: &[cells::Cell], scale: u32, id: &str) -
 
 fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx: mpsc::SyncSender<Event>) {
     let desktop = DesktopSize::new(s.machine.id.clone());
+    // Until the former size is back. A quit waits for it too, also when Show Screen asked.
+    let mut going_back: Option<mpsc::Receiver<()>> = None;
     let mut epoch = 0;
     let mut reopen = None;
     let mut next = None;
@@ -1159,8 +1161,11 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 if old.ending.is_none() {
                     old.end();
                 }
-                // `stop` waits for this, but not for long.
-                let _ = desktop.set(screen_size::put_back).recv();
+                going_back = Some(desktop.set(screen_size::put_back));
+            }
+            // `stop` waits for this, but not for long.
+            if let Some(done) = going_back {
+                let _ = done.recv();
             }
             break;
         }
@@ -1341,7 +1346,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             }
             let _ = std::fs::remove_file(&active);
             s.apps.store(false, Ordering::Release);
-            let _ = desktop.set(screen_size::put_back);
+            going_back = Some(desktop.set(screen_size::put_back));
             let applied = post(&s, json!({"desktop":true,"error":error.take()}), Some(Model::new()));
             wait_for_ui(&s, applied);
             next = reopen.take().map(Event::Command);
