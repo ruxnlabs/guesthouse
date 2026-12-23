@@ -1444,6 +1444,93 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, 0, @"", NO)];
         guest.count = 0;
     }
+    // Keep an independent transcript of physical input. Only clicks before the first
+    // keystroke survive a failed handoff. A fixed sequence makes each trial reproducible.
+    uint32_t seed = 0x52bad17;
+    for (unsigned trial = 0; trial < 256; trial++) @autoreleasepool {
+        const uint16_t code[] = {7, 123};
+        NSString *chars[] = {@"x", @"\uf702"};
+        bool held[] = {false, false};
+        NSEventModifierFlags mods = 0;
+        Stroke expected[32];
+        size_t count = 0, immediate = 0;
+        [input requestFocus];
+        for (int step = 0; step < 12; step++) {
+            seed = seed * 1664525u + 1013904223u;
+            unsigned action = seed >> 29;
+            if (action < 4) {
+                unsigned i = action & 1;
+                bool down = action < 2 || !held[i], repeat = down && held[i];
+                NSEventType type = down ? NSEventTypeKeyDown : NSEventTypeKeyUp;
+                NSEvent *event = mkKey(type, code[i], mods, chars[i], repeat);
+                if (down) [input keyDown:event];
+                else [input keyUp:event];
+                expected[count++] = (Stroke){code[i], down, repeat, mods};
+                held[i] = down;
+            } else if (action == 4) {
+                mods ^= shift;
+                [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, mods, @"", NO)];
+            } else if (action == 5) {
+                if (mods & rightAlt) {
+                    mods &= ~rightAlt;
+                    [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, mods, @"", NO)];
+                }
+                mods ^= ctrl;
+                [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, mods, @"", NO)];
+            } else if (action == 6 && (mods & ctrl)) {
+                mods ^= rightAlt;
+                [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, mods, @"", NO)];
+            } else {
+                [input mouseDown:mouse(NSEventTypeLeftMouseDown, mods)];
+                [input mouseUp:mouse(NSEventTypeLeftMouseUp, mods)];
+                if (immediate == count) immediate += 2;
+                expected[count++] = (Stroke){-1, true, false, mods};
+                expected[count++] = (Stroke){-1, false, false, mods};
+            }
+        }
+        assert(guest.count == immediate);
+        unsigned outcome = trial % 4;
+        if (outcome == 1) update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
+        if (outcome == 2) [input clearPendingKeys]; // Timeout callback, also tested on the real timer above.
+        if (outcome == 3) {
+            update(&ui, pause);
+            [input keyDown:mkKey(NSEventTypeKeyDown, 0, mods, @"a", NO)];
+            [input keyUp:mkKey(NSEventTypeKeyUp, 0, mods, @"a", NO)];
+            update(&ui, resume);
+        }
+        if (outcome != 0) count = immediate;
+        layout(@[editor]);
+        assert([input hasConfirmedFocus] && !input.pendingKeys);
+        for (int i = 0; i < 2; i++) {
+            if (!held[i]) continue;
+            [input keyDown:mkKey(NSEventTypeKeyDown, code[i], mods, chars[i], YES)];
+            [input keyUp:mkKey(NSEventTypeKeyUp, code[i], mods, chars[i], NO)];
+            if (outcome == 0) {
+                expected[count++] = (Stroke){code[i], true, true, mods};
+                expected[count++] = (Stroke){code[i], false, false, mods};
+            }
+        }
+        if (mods & rightAlt) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, mods & ~rightAlt, @"", NO)];
+        if (mods & ctrl) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, mods & shift, @"", NO)];
+        if (mods & shift) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+        if (guest.count != count) {
+            printf("FAIL input trial %u: expected %zu events, got %zu\n", trial, count, guest.count);
+            return 1;
+        }
+        for (size_t i = 0; i < count; i++) {
+            Stroke got = guest.events[i], want = expected[i];
+            if (got.code != want.code || got.down != want.down || got.repeat != want.repeat || got.flags != want.flags) {
+                printf("FAIL input trial %u event %zu: code/down/repeat/flags expected %d/%d/%d/%lx, got %d/%d/%d/%lx\n",
+                       trial, i, want.code, want.down, want.repeat, (unsigned long)want.flags,
+                       got.code, got.down, got.repeat, (unsigned long)got.flags);
+                return 1;
+            }
+        }
+        for (int i = 0; i < 128; i++) assert(!guest.held[i]);
+        assert(!guest.button && !guest.flags);
+        guest.count = 0;
+    }
+    puts("Osmose 256 key, modifier, click and focus sequences OK");
     recording = false;
     windows[@"2"] = savedW2;
     [fixture orderOut:nil];
