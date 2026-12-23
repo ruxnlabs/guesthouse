@@ -193,3 +193,47 @@ fn a_folder_that_can_not_be_served_starts_nothing() {
     assert!(!ran.status.success() && ran.stdout.is_empty());
     assert!(String::from_utf8_lossy(&ran.stderr).contains("not served"));
 }
+
+#[test]
+fn the_share_server_does_not_inherit_extra_descriptors_meant_for_the_program() {
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use std::os::fd::AsRawFd;
+
+    for mode in ["--channel", "--socket"] {
+        let folder = Scratch::new();
+        fs::create_dir(folder.path("shared")).unwrap();
+        fs::write(folder.path("shared/notes.txt"), "for the guest").unwrap();
+        let target = if mode == "--channel" {
+            "10.0.2.4:80".to_owned()
+        } else {
+            folder.path("share.sock").display().to_string()
+        };
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let raw = writer.as_raw_fd();
+        fcntl_setfd(&writer, FdFlags::empty()).unwrap();
+        let wrapper = format!("exec 14>&{raw} {raw}>&-; exec \"$@\"");
+        let mut program = Command::new("sh")
+            .args(["-c", &wrapper, "sh", env!("CARGO_BIN_EXE_guesthouse-share"), mode, &target, "--"])
+            .args(["sh", "-c", "exec 14>&-; echo closed; exec cat"])
+            .env("SHARE", folder.path("shared"))
+            .env("SHARE_KEY", KEY)
+            .env("SHARE_ACCESS", "read-only")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(writer);
+        let mut said = [0u8; 32];
+        let n = program.stdout.as_mut().unwrap().read(&mut said).unwrap();
+        assert_eq!(String::from_utf8_lossy(&said[..n]).trim(), "closed");
+
+        // The program closed fd 14 while staying alive; EOF must arrive immediately because
+        // the share server never kept fd 14 open.
+        let mut buf = [0u8; 8];
+        let read = reader.read(&mut buf);
+        program.kill().unwrap();
+        program.wait().unwrap();
+        assert_eq!(read.expect("expected immediate EOF without server holding fd 14"), 0, "mode {mode}");
+    }
+}

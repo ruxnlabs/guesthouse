@@ -172,7 +172,7 @@ pub(super) fn start(only: &OnlyThrough, number: u32, listener: &OwnedFd) -> io::
     let mut guard = Command::new(SELF);
     guard.arg0(NAME).arg(GUARD).arg(&only.interface).arg(number.to_string());
     guard.arg(listener.as_raw_fd().to_string()).arg(&only.cut_file);
-    keep_only(&mut guard, listener.as_raw_fd());
+    keep_only(&mut guard, Some(listener.as_raw_fd()));
     guard.stdin(Stdio::null()).spawn().map(drop)
 }
 

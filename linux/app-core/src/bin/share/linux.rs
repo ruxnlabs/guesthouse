@@ -66,6 +66,9 @@ fn serve_beside(target: &OsString, channel: bool, program: &OsString, arguments:
         server.arg(target).stdin(Stdio::null());
         None
     };
+    // Keep only stdin/stdout/stderr so inherited descriptors meant for `program` never reach the
+    // confined share server.
+    guesthouse_jail::launch::keep_only(&mut server, None);
     let mut child = server.arg(std::process::id().to_string()).stdout(Stdio::piped()).spawn()?;
     drop(server);
     let mut said = child.stdout.take().ok_or_else(|| Error::other("the server has no output"))?;
@@ -102,6 +105,8 @@ fn comes_within(said: &impl AsFd, patience: Duration) -> Result<bool> {
 
 /// Without a socket path the server inherits the channel on stdin.
 fn serve(socket: Option<&Path>, parent: u32) -> Result<()> {
+    // Belt-and-suspenders close for kernels without CLOSE_RANGE_CLOEXEC or direct `--serve` calls.
+    guesthouse_jail::launch::close_extra_descriptors()?;
     set_parent_process_death_signal(Some(Signal::KILL))?;
     let ended = || Error::other("the program it serves the folder for has ended");
     let pid = i32::try_from(parent).ok().and_then(Pid::from_raw).ok_or_else(ended)?;
