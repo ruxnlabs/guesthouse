@@ -122,6 +122,7 @@ enum Message {
     /// The `want` line of a fetch.
     Want(u64, Out),
     Announce(Vec<&'static str>, Arc<Transfer>),
+    PrepareDrop(u64, Arc<Transfer>),
     Send(u64, &'static str, Arc<Vec<u8>>, Arc<Transfer>),
     /// What to write, from the thread that reads connection number `.0`.
     Answer(u64, u64, Vec<Out>),
@@ -345,13 +346,49 @@ impl Clipboard {
         }))
     }
 
+    /// Reserves an outbound drop id and tells the guest to settle the drop target now,
+    /// before packing begins on the Mac.
+    pub fn reserve_drop(&self, transfer: &Arc<Transfer>) -> Result<u64, String> {
+        if transfer.automatic.is_some()
+            || !transfer.policy.sends(DROP)
+            || policy(&self.settings) != transfer.policy
+            || !self.supports(DROP)
+        {
+            return Err("Clipboard sharing unavailable".into());
+        }
+        if !Arc::ptr_eq(&self.shared, &transfer.shared)
+            || transfer.stale()
+            || locked(&self.shared).epoch() != transfer.epoch
+        {
+            return Err("Clipboard transfer interrupted".into());
+        }
+        let id = (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed);
+        self.sender.send(Message::PrepareDrop(id, transfer.clone())).map_err(|_| "Disconnected")?;
+        Ok(id)
+    }
+
     pub fn send_transfer(
         &self,
         kind: &'static str,
         data: Vec<u8>,
         transfer: Arc<Transfer>,
     ) -> Result<u64, String> {
-        if transfer.automatic.as_ref().is_some_and(|a| a.granted.get().copied() != Some(kind))
+        // Keep the helper's low offer numbers distinct from outbound file acknowledgements.
+        let id = transfer
+            .automatic
+            .as_ref()
+            .map_or_else(|| (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed), |a| a.id);
+        self.send_transfer_with_id(id, kind, data, transfer)
+    }
+
+    pub fn send_transfer_with_id(
+        &self,
+        id: u64,
+        kind: &'static str,
+        data: Vec<u8>,
+        transfer: Arc<Transfer>,
+    ) -> Result<u64, String> {
+        if transfer.automatic.as_ref().is_some_and(|a| a.granted.get().copied() != Some(kind) || a.id != id)
             || !transfer.policy.sends(kind)
             || policy(&self.settings) != transfer.policy
             || (kind != "text" && !self.supports(kind))
@@ -372,11 +409,6 @@ impl Clipboard {
         {
             return Err("Invalid clipboard contents".into());
         }
-        // Keep the helper's low offer numbers distinct from outbound file acknowledgements.
-        let id = transfer
-            .automatic
-            .as_ref()
-            .map_or_else(|| (1 << 32) + self.next_image.fetch_add(1, Ordering::Relaxed), |a| a.id);
         if data.is_empty()
             || transfer
                 .total
@@ -549,6 +581,20 @@ fn run(
                 stop = Some(transfer);
                 line.into_iter().collect()
             }
+            Ok(Message::PrepareDrop(id, transfer)) => {
+                let session = locked(shared);
+                if transfer.cancelled()
+                    || session.epoch() != transfer.epoch
+                    || policy(settings) != transfer.policy
+                    || !session.supports(DROP)
+                {
+                    drop(session);
+                    continue;
+                }
+                drop(session);
+                stop = Some(transfer);
+                vec![Out::Line(wire::drop_line(id))]
+            }
             Ok(Message::Send(id, kind, data, transfer)) => {
                 let mut session = locked(shared);
                 if transfer.cancelled()
@@ -628,9 +674,12 @@ fn write_out(
                 stream.write_all(chunk)?;
             }
             if let Some(t) = transfer {
-                let _session = locked(shared);
-                t.sent.store(t.total.load(Ordering::Acquire), Ordering::Release);
-                shared.changed.notify_all();
+                let total = t.total.load(Ordering::Acquire);
+                if total != 0 {
+                    let _session = locked(shared);
+                    t.sent.store(total, Ordering::Release);
+                    shared.changed.notify_all();
+                }
             }
             Ok(())
         }

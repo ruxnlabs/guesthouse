@@ -11,6 +11,7 @@
 //! | word | from | meaning |
 //! |---|---|---|
 //! | `{"data":{"id":I,"kind":K,"bytes":N,"sha256":H}}` and N raw bytes | either | what was copied (host → guest), or the answer to `want` (guest → host) |
+//! | `{"drop":{"id":I}}` | host | settle the drop target for data I before packing begins |
 //! | `{"offer":{"id":I,"kind":K}}` | guest | its clipboard holds kind K; no bytes |
 //! | `{"want":{"id":I,"kind":K}}` | either | send offer I's bytes now |
 //! | `{"took":I}` | guest | data I is on its clipboard |
@@ -189,6 +190,12 @@ pub fn hello_line() -> String {
 /// The header that goes before `bytes` raw bytes of `kind`.
 pub fn data_line(id: u64, kind: &str, bytes: u64, sha256: &[u8; 32]) -> String {
     line(&json!({ "data": { "id": id, "kind": kind, "bytes": bytes, "sha256": hex(sha256) } }))
+}
+
+/// Settles the guest's drop target for outbound transfer `id` before packing begins.
+/// Older helpers ignore unknown keys and capture when the data header arrives.
+pub fn drop_line(id: u64) -> String {
+    line(&json!({ "drop": { "id": id } }))
 }
 
 pub fn want_line(id: u64, kind: &str) -> String {

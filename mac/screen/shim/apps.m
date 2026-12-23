@@ -57,6 +57,7 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
 // Windows may report a covered program before it ever has a picture.
 static NSMutableDictionary<NSString *, NSString *> *covered;
+static NSMutableDictionary<NSString *, NSNumber *> *coveredPids;
 static NSString *machineFolder;
 static char *(*appPins)(const char *);
 static NSImage *originalIcon;
@@ -213,12 +214,26 @@ static void watchVisibility(void) {
 
 static void cancelBlur(void) { blurGen++; }
 
+static void clearCachedFocus(void) {
+    for (NSWindow *win in windows.allValues) {
+        GHCellView *v = viewOf(win);
+        if ([v.cell[@"focus"] boolValue]) {
+            NSMutableDictionary *copy = [v.cell mutableCopy];
+            copy[@"focus"] = @NO;
+            v.cell = copy;
+        }
+    }
+}
+
 static void scheduleBlur(void) {
     if (!windows || blocked || suspended) return;
     NSUInteger gen = ++blurGen;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (blurGen != gen || !windows || blocked || suspended) return;
-        if (!GHAppWindowFocused()) gh_apps_action("blur", "", 0, 0);
+        if (!GHAppWindowFocused()) {
+            clearCachedFocus();
+            gh_apps_action("blur", "", 0, 0);
+        }
     });
 }
 
@@ -358,12 +373,38 @@ static BOOL isInputMethodActive(void) {
 }
 
 static BOOL isPrintableText(NSString *text) {
-    if (!text.length || text.length > 128) return NO;
+    if (!text.length || text.length > 4096) return NO;
     for (NSUInteger i = 0; i < text.length; i++) {
         unichar c = [text characterAtIndex:i];
         if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)) return NO;
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= text.length) return NO;
+            unichar lo = [text characterAtIndex:i + 1];
+            if (lo < 0xDC00 || lo > 0xDFFF) return NO;
+            i++;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return NO;
+        }
     }
     return YES;
+}
+
+static void sendTextChunks(NSString *cellId, NSString *text) {
+    NSString *prefix = cellId.length ? [cellId stringByAppendingString:@"\n"] : @"\n";
+    NSUInteger offset = 0, total = text.length;
+    while (offset < total) {
+        NSUInteger len = MIN((NSUInteger)128, total - offset);
+        // Never split a UTF-16 surrogate pair across chunks.
+        if (len < total - offset) {
+            unichar last = [text characterAtIndex:offset + len - 1];
+            if (last >= 0xD800 && last <= 0xDBFF) len--;
+        }
+        if (len == 0) break;
+        NSString *chunk = [text substringWithRange:NSMakeRange(offset, len)];
+        NSString *payload = [prefix stringByAppendingString:chunk];
+        if (payload.UTF8String) gh_apps_action("text", payload.UTF8String, 0, 0);
+        offset += len;
+    }
 }
 
 @implementation GHCellView
@@ -634,6 +675,7 @@ static BOOL isPrintableText(NSString *text) {
 - (void)requestFocus {
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] || _pendingKeys || _pendingKeysOverflow) return;
     if (![_cell[@"focus"] boolValue]) {
+        clearCachedFocus();
         _pendingKeys = [NSMutableArray array];
         _pendingKeysOverflow = NO;
         NSUInteger gen = ++_pendingKeysGen;
@@ -713,6 +755,7 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
+    [self discardMarked];
     ask(@"close", _cell[@"id"]);
     return NO; // An unsaved document can still ask a question.
 }
@@ -722,6 +765,7 @@ static BOOL isPrintableText(NSString *text) {
     [self discardMarked];
     [self clearHovered];
     [self setNote:nil];
+    if ([_cell[@"focus"] boolValue]) clearCachedFocus();
     if (lastFocus == self.window) lastFocus = nil;
     if (!_syncing) ask(@"minimize", _cell[@"id"]);
 }
@@ -741,7 +785,10 @@ static BOOL isPrintableText(NSString *text) {
 - (void)windowDidDeminiaturize:(NSNotification *)note {
     [self windowDidChangeOcclusionState:note];
     // The Dock's animation ends long after `syncing`. Asked for again, Windows would move its focus here.
-    if (!_syncing && !_windowsRestored) ask(@"restore", _cell[@"id"]);
+    if (!_syncing && !_windowsRestored) {
+        clearCachedFocus();
+        ask(@"restore", _cell[@"id"]);
+    }
     _windowsRestored = NO;
 }
 - (void)windowDidResize:(NSNotification *)note {
@@ -789,10 +836,24 @@ static BOOL isPrintableText(NSString *text) {
     gh_apps_action("resize", [_cell[@"id"] UTF8String], round(size.width * _ratio), round(size.height * _ratio));
 }
 
+- (NSRect)shownPictureRect {
+    NSRect b = self.bounds;
+    NSDictionary *crop = _cell[@"cell"];
+    CGFloat cw = [crop[@"w"] doubleValue], ch = [crop[@"h"] doubleValue];
+    if (cw <= 0 || ch <= 0 || b.size.width <= 0 || b.size.height <= 0) return b;
+    CGFloat scale = MIN(b.size.width / cw, b.size.height / ch);
+    CGFloat w = cw * scale, h = ch * scale;
+    return NSMakeRect(b.origin.x + (b.size.width - w) * 0.5,
+                      b.origin.y + (b.size.height - h) * 0.5, w, h);
+}
 - (void)point:(NSEvent *)event {
     if (!windows || !_cell || blocked || suspended) return;
+    NSRect shown = [self shownPictureRect];
+    if (shown.size.width <= 0 || shown.size.height <= 0) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    gh_apps_point(_cb.ctx, [_cell[@"id"] UTF8String], p.x, p.y, self.bounds.size.width, self.bounds.size.height);
+    gh_apps_point(_cb.ctx, [_cell[@"id"] UTF8String],
+                  p.x - shown.origin.x, p.y - shown.origin.y,
+                  shown.size.width, shown.size.height);
 }
 - (void)mouseMoved:(NSEvent *)event {
     [self updateHoveredAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
@@ -813,7 +874,7 @@ static BOOL isPrintableText(NSString *text) {
     if (down) {
         [self activateForInput];
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
-        if (event.modifierFlags & NSEventModifierFlagOption) _altForwarded = YES;
+        _altForwarded = (event.modifierFlags & NSEventModifierFlagOption) != 0;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
     [self point:event];
@@ -876,7 +937,8 @@ static BOOL isPrintableText(NSString *text) {
     }
 }
 - (void)sendChordCtrl:(BOOL)ctrl shift:(BOOL)shift key:(uint16_t)code restoreFlags:(NSEventModifierFlags)flags {
-    if (code == 0xFFFF) return;
+    if (code == 0xFFFF || ![self canType] || ![_cell[@"focus"] boolValue]) return;
+    [self discardMarked];
     NSEventModifierFlags want = (ctrl ? NSEventModifierFlagControl : 0) | (shift ? NSEventModifierFlagShift : 0);
     [self syncModifiers:want includeOption:NO];
     if (_cb.on_key) {
@@ -887,10 +949,9 @@ static BOOL isPrintableText(NSString *text) {
 }
 
 - (void)sendMenuShortcut:(unichar)ch {
-    if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue]) return;
+    if (![self canType] || ![_cell[@"focus"] boolValue]) return;
     uint16_t code = keyCodeForShortcutChar(ch, NULL);
     if (code == 0xFFFF) return;
-    if (![_cell[@"focus"] boolValue]) [self requestFocus];
     [self sendChordCtrl:YES shift:NO key:code restoreFlags:NSEvent.modifierFlags];
 }
 
@@ -908,7 +969,7 @@ static BOOL isPrintableText(NSString *text) {
             _altForwarded = NO;
             [self syncModifiers:NSEvent.modifierFlags includeOption:NO];
         }
-        gh_apps_action("text", text.UTF8String, 0, 0);
+        sendTextChunks(_cell[@"id"], text);
     }
 }
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
@@ -943,6 +1004,8 @@ static BOOL isPrintableText(NSString *text) {
 - (void)doCommandBySelector:(SEL)selector { (void)selector; }
 
 - (void)keyDown:(NSEvent *)event {
+    // Shortcuts kept for macOS (e.g. Command+,) must never leak to Windows as bare keys.
+    if (event.modifierFlags & NSEventModifierFlagCommand) return;
     if (wakeIfPaused(self)) return;
     if ([self deferKey:event]) return;
     NSEventModifierFlags mods = event.modifierFlags &
@@ -982,6 +1045,7 @@ static BOOL isPrintableText(NSString *text) {
     if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
 }
 - (void)keyUp:(NSEvent *)event {
+    if (event.modifierFlags & NSEventModifierFlagCommand) return;
     if (![self canType]) return;
     if (![_cell[@"focus"] boolValue]) {
         if (_pendingKeys) [self deferKey:event];
@@ -989,21 +1053,53 @@ static BOOL isPrintableText(NSString *text) {
     }
     if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, false, false);
 }
+static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
+    if (code == 56) return !(flags & NSEventModifierFlagShift) || ((flags & 0x0006) && !(flags & 0x0002));
+    if (code == 60) return !(flags & NSEventModifierFlagShift) || ((flags & 0x0006) && !(flags & 0x0004));
+    if (code == 59) return !(flags & NSEventModifierFlagControl) || ((flags & 0x2001) && !(flags & 0x0001));
+    if (code == 62) return !(flags & NSEventModifierFlagControl) || ((flags & 0x2001) && !(flags & 0x2000));
+    if (code == 58) return !(flags & NSEventModifierFlagOption) || ((flags & 0x0060) && !(flags & 0x0020));
+    if (code == 61) return !(flags & NSEventModifierFlagOption) || ((flags & 0x0060) && !(flags & 0x0040));
+    return NO;
+}
 - (void)flagsChanged:(NSEvent *)event {
-    if (event.keyCode == 54 || event.keyCode == 55) return;
-    if (event.keyCode == 58 || event.keyCode == 61) {
-        if (event.modifierFlags & NSEventModifierFlagOption) {
-            if (!(event.modifierFlags & NSEventModifierFlagControl)) return;
-            _altForwarded = YES;
-            if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+    uint16_t code = event.keyCode;
+    if (code == 54 || code == 55) return;
+    NSEventModifierFlags flags = event.modifierFlags;
+    BOOL releasing = modifierReleased(code, flags);
+    if (code == 58 || code == 61) {
+        if (!releasing) {
+            if (!(flags & NSEventModifierFlagControl)) return;
+            if (![self deferKey:event]) {
+                _altForwarded = YES;
+                if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
+            }
             return;
         }
-        if (!_altForwarded) return;
-        _altForwarded = NO;
-        if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+        if (_altForwarded) {
+            if (!(flags & NSEventModifierFlagOption)) _altForwarded = NO;
+            // Never defer releasing a modifier that was already sent to Windows.
+            if (windows && _cell && !blocked && !suspended && _cb.on_flags_changed) {
+                _cb.on_flags_changed(_cb.ctx, code, flags);
+            }
+        }
+        if (_pendingKeys && !_pendingKeysOverflow) {
+            if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
+            else { _pendingKeys = nil; _pendingKeysOverflow = YES; }
+        }
         return;
     }
-    if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+    if (releasing) {
+        if (windows && _cell && !blocked && !suspended && _cb.on_flags_changed) {
+            _cb.on_flags_changed(_cb.ctx, code, flags);
+        }
+        if (_pendingKeys && !_pendingKeysOverflow) {
+            if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
+            else { _pendingKeys = nil; _pendingKeysOverflow = YES; }
+        }
+        return;
+    }
+    if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if (event.type != NSEventTypeKeyDown) return NO;
@@ -1023,16 +1119,20 @@ static BOOL isPrintableText(NSString *text) {
     }
     if (GHClipboardShortcut(event.modifierFlags, key)) {
         // Never defer a clipboard command for replay after a focus handoff.
-        if (!blocked && !event.isARepeat && [_cell[@"focus"] boolValue] && self.window.firstResponder == self)
+        if ([self canType] && [_cell[@"focus"] boolValue] && !event.isARepeat) {
+            [self discardMarked];
             GHSendClipboard(self.window, _cb);
+        }
         return YES;
     }
     if (!(mods & NSEventModifierFlagCommand)) return NO;
     // macOS keeps its own application, hide, minimize, settings and window-switch shortcuts.
     if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'w') {
-        if (!event.isARepeat && windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue])
+        if (!event.isARepeat && windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue]) {
+            [self discardMarked];
             [self.window performClose:nil];
+        }
         return YES;
     }
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'z') {
@@ -1095,6 +1195,17 @@ static GHCellView *frontOsmoseView(void) {
     return v;
 }
 
+static GHCellView *focusedOsmoseViewInWindow(NSWindow *w) {
+    if (!windows || blocked || suspended || !w || !w.visible || w.miniaturized || w.attachedSheet ||
+        ![windows.allValues containsObject:w]) return nil;
+    GHCellView *v = viewOf(w);
+    return (v && [v canType] && [v.cell[@"focus"] boolValue]) ? v : nil;
+}
+
+static GHCellView *focusedOsmoseView(void) {
+    return focusedOsmoseViewInWindow(NSApp.keyWindow ?: NSApp.mainWindow);
+}
+
 void GHAppsSetNote(NSString *note) {
     if (!note.length || !windows) {
         [noteCell setNote:nil];
@@ -1130,21 +1241,48 @@ static NSImage *menuIcon(NSImage *icon) {
 
 static NSString *menuTitle(NSString *title);
 
+@interface GHWindowMenuItem : NSMenuItem
+@property (nonatomic, copy) NSNumber *pid;
+@end
+@implementation GHWindowMenuItem
+@end
+
+static NSNumber *currentPidForKey(NSString *key) {
+    if (covered[key]) return coveredPids[key];
+    NSWindow *win = windows[key];
+    return isMenuWindow(win) ? viewOf(win).cell[@"pid"] : nil;
+}
+
+static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *outCovered) {
+    if (!windows || blocked || suspended) return NO;
+    if (![item isKindOfClass:GHWindowMenuItem.class]) return NO;
+    NSString *key = item.representedObject;
+    if (![key isKindOfClass:NSString.class] || !key.length) return NO;
+    BOOL isCovered = covered[key] != nil;
+    if (!isCovered && !isMenuWindow(windows[key])) return NO;
+    NSNumber *wantPid = ((GHWindowMenuItem *)item).pid;
+    NSNumber *livePid = currentPidForKey(key);
+    if (!wantPid || !livePid || ![wantPid isEqual:livePid]) return NO;
+    if (outKey) *outKey = key;
+    if (outCovered) *outCovered = isCovered;
+    return YES;
+}
+
 @interface GHAppMenu : NSObject <NSMenuDelegate, NSMenuItemValidation>
 @end
 @implementation GHAppMenu
 - (void)desktop:(id)sender { (void)sender; ask(@"command", @"desktop"); }
 - (void)open:(NSMenuItem *)item { ask(@"command", item.representedObject); }
 - (void)raise:(NSMenuItem *)item {
-    if (!windows || blocked || suspended) return;
-    NSString *key = item.representedObject;
-    if (![key isKindOfClass:NSString.class] || !key.length) return;
-    if (covered[key]) {
+    NSString *key = nil;
+    BOOL isCovered = NO;
+    if (!matchesLiveWindowItem(item, &key, &isCovered)) return;
+    if (isCovered) {
+        clearCachedFocus();
         if (!NSApp.active) [NSApp activate];
         ask(@"focus", key);
     } else {
-        NSWindow *win = windows[key];
-        if (isMenuWindow(win)) [viewOf(win) activateForInput];
+        [viewOf(windows[key]) activateForInput];
     }
 }
 - (void)raiseWindow:(NSMenuItem *)item {
@@ -1158,7 +1296,7 @@ static NSString *menuTitle(NSString *title);
     }
 }
 - (void)sendShortcut:(NSMenuItem *)item {
-    GHCellView *v = frontOsmoseView();
+    GHCellView *v = focusedOsmoseView();
     NSString *spec = item.representedObject;
     if (v && [spec isKindOfClass:NSString.class] && spec.length) {
         [v sendMenuShortcut:[spec characterAtIndex:0]];
@@ -1166,9 +1304,10 @@ static NSString *menuTitle(NSString *title);
 }
 - (void)sendMacClipboard:(id)sender {
     (void)sender;
-    GHCellView *v = frontOsmoseView();
+    GHCellView *v = focusedOsmoseView();
     if (v) {
-        if ([v.cell[@"focus"] boolValue]) GHSendClipboard(v.window, v.cb);
+        [v discardMarked];
+        GHSendClipboard(v.window, v.cb);
         return;
     }
     if (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet) {
@@ -1176,17 +1315,14 @@ static NSString *menuTitle(NSString *title);
     }
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    if (item.action == @selector(sendShortcut:)) return frontOsmoseView() != nil;
+    if (item.action == @selector(sendShortcut:)) return focusedOsmoseView() != nil;
     if (item.action == @selector(sendMacClipboard:)) {
-        return frontOsmoseView() != nil ||
+        return focusedOsmoseView() != nil ||
                (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet);
     }
     if (item.action == @selector(desktop:)) return GHAppsActive();
     if (item.action == @selector(raise:)) {
-        if (!windows || blocked || suspended) return NO;
-        NSString *key = item.representedObject;
-        if (![key isKindOfClass:NSString.class] || !key.length) return NO;
-        return covered[key] != nil || isMenuWindow(windows[key]);
+        return matchesLiveWindowItem(item, NULL, NULL);
     }
     if (item.action == @selector(raiseWindow:)) {
         if (GHAppsActive()) return NO;
@@ -1200,7 +1336,9 @@ static NSString *menuTitle(NSString *title);
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     BOOL osmose = GHAppsActive();
     if ([menu.title isEqualToString:@"File"]) {
-        [menu itemWithTag:101].hidden = !osmose;
+        for (NSMenuItem *it in menu.itemArray) {
+            if (it.tag == 101 || it.tag == 103) it.hidden = !osmose;
+        }
         [menu itemWithTag:102].keyEquivalentModifierMask = osmose
             ? (NSEventModifierFlagCommand | NSEventModifierFlagShift)
             : NSEventModifierFlagCommand;
@@ -1231,19 +1369,27 @@ static NSString *menuTitle(NSString *title);
         }
         for (NSString *key in shown) {
             NSWindow *win = windows[key];
-            NSMenuItem *it = [menu addItemWithTitle:menuTitle(win.title) action:@selector(raise:) keyEquivalent:@""];
+            GHWindowMenuItem *it = [[GHWindowMenuItem alloc] initWithTitle:menuTitle(win.title)
+                                                                    action:@selector(raise:)
+                                                             keyEquivalent:@""];
             it.target = self;
             it.representedObject = key;
+            it.pid = viewOf(win).cell[@"pid"];
             it.image = menuIcon(viewOf(win).icon);
             it.state = (win == NSApp.keyWindow) ? NSControlStateValueOn : NSControlStateValueOff;
             it.tag = 202;
+            [menu addItem:it];
         }
         for (NSString *key in hidden) {
-            NSMenuItem *it = [menu addItemWithTitle:menuTitle(covered[key]) action:@selector(raise:) keyEquivalent:@""];
+            GHWindowMenuItem *it = [[GHWindowMenuItem alloc] initWithTitle:menuTitle(covered[key])
+                                                                    action:@selector(raise:)
+                                                             keyEquivalent:@""];
             it.target = self;
             it.representedObject = key;
+            it.pid = coveredPids[key];
             it.image = menuIcon(viewOf(windows[key]).icon);
             it.tag = 202;
+            [menu addItem:it];
         }
     } else {
         NSMutableArray<NSWindow *> *open = [NSMutableArray array];
@@ -1300,23 +1446,36 @@ NSMenu *GHAppsBuildMainMenu(void) {
     NSMenuItem *fileItem = [[NSMenuItem alloc] init];
     NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
     fileMenu.delegate = menuTarget;
-    addShortcutItem(fileMenu, @"New", @"n", NSEventModifierFlagCommand, @"n");
-    addShortcutItem(fileMenu, @"New Tab", @"t", NSEventModifierFlagCommand, @"t");
-    addShortcutItem(fileMenu, @"Open…", @"o", NSEventModifierFlagCommand, @"o");
-    [fileMenu addItem:[NSMenuItem separatorItem]];
+    BOOL osmose = GHAppsActive();
+    NSMenuItem *osmoseFile = addShortcutItem(fileMenu, @"New", @"n", NSEventModifierFlagCommand, @"n");
+    osmoseFile.tag = 103; osmoseFile.hidden = !osmose;
+    osmoseFile = addShortcutItem(fileMenu, @"New Tab", @"t", NSEventModifierFlagCommand, @"t");
+    osmoseFile.tag = 103; osmoseFile.hidden = !osmose;
+    osmoseFile = addShortcutItem(fileMenu, @"Open…", @"o", NSEventModifierFlagCommand, @"o");
+    osmoseFile.tag = 103; osmoseFile.hidden = !osmose;
+    NSMenuItem *sep = [NSMenuItem separatorItem];
+    sep.tag = 103; sep.hidden = !osmose;
+    [fileMenu addItem:sep];
     NSMenuItem *closeTab = addShortcutItem(fileMenu, @"Close Tab", @"w", NSEventModifierFlagCommand, @"w");
     closeTab.tag = 101;
-    closeTab.hidden = !GHAppsActive();
+    closeTab.hidden = !osmose;
     NSMenuItem *closeWin = [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
-    closeWin.keyEquivalentModifierMask = GHAppsActive()
+    closeWin.keyEquivalentModifierMask = osmose
         ? (NSEventModifierFlagCommand | NSEventModifierFlagShift)
         : NSEventModifierFlagCommand;
     closeWin.tag = 102;
-    [fileMenu addItem:[NSMenuItem separatorItem]];
-    addShortcutItem(fileMenu, @"Save", @"s", NSEventModifierFlagCommand, @"s");
-    addShortcutItem(fileMenu, @"Reload", @"r", NSEventModifierFlagCommand, @"r");
-    [fileMenu addItem:[NSMenuItem separatorItem]];
-    addShortcutItem(fileMenu, @"Print…", @"p", NSEventModifierFlagCommand, @"p");
+    sep = [NSMenuItem separatorItem];
+    sep.tag = 103; sep.hidden = !osmose;
+    [fileMenu addItem:sep];
+    osmoseFile = addShortcutItem(fileMenu, @"Save", @"s", NSEventModifierFlagCommand, @"s");
+    osmoseFile.tag = 103; osmoseFile.hidden = !osmose;
+    osmoseFile = addShortcutItem(fileMenu, @"Reload", @"r", NSEventModifierFlagCommand, @"r");
+    osmoseFile.tag = 103; osmoseFile.hidden = !osmose;
+    sep = [NSMenuItem separatorItem];
+    sep.tag = 103; sep.hidden = !osmose;
+    [fileMenu addItem:sep];
+    osmoseFile = addShortcutItem(fileMenu, @"Print…", @"p", NSEventModifierFlagCommand, @"p");
+    osmoseFile.tag = 103; osmoseFile.hidden = !osmose;
     fileItem.submenu = fileMenu;
     [mainMenu addItem:fileItem];
 
@@ -1407,10 +1566,22 @@ static NSString *menuTitle(NSString *title) {
 }
 
 static void append(NSMenu *menu, NSString *title, NSString *key, NSWindow *win) {
-    NSMenuItem *item = [menu addItemWithTitle:menuTitle(title) action:win ? @selector(raise:) : @selector(open:) keyEquivalent:@""];
+    NSMenuItem *item;
+    if (win) {
+        GHWindowMenuItem *wi = [[GHWindowMenuItem alloc] initWithTitle:menuTitle(title)
+                                                                action:@selector(raise:)
+                                                         keyEquivalent:@""];
+        wi.pid = viewOf(win).cell[@"pid"];
+        wi.image = viewOf(win).icon;
+        item = wi;
+    } else {
+        item = [[NSMenuItem alloc] initWithTitle:menuTitle(title)
+                                          action:@selector(open:)
+                                   keyEquivalent:@""];
+    }
     item.target = menuTarget;
     item.representedObject = key;
-    if (win) item.image = viewOf(win).icon;
+    [menu addItem:item];
 }
 
 NSMenu *GHAppsDockMenu(void) {
@@ -1424,10 +1595,14 @@ NSMenu *GHAppsDockMenu(void) {
         if (!covered[key] && isMenuWindow(win)) append(menu, win.title, key, win);
     }
     for (NSString *key in covered) {
-        NSMenuItem *item = [menu addItemWithTitle:menuTitle(covered[key]) action:@selector(raise:) keyEquivalent:@""];
+        GHWindowMenuItem *item = [[GHWindowMenuItem alloc] initWithTitle:menuTitle(covered[key])
+                                                                  action:@selector(raise:)
+                                                           keyEquivalent:@""];
         item.target = menuTarget;
         item.representedObject = key;
+        item.pid = coveredPids[key];
         item.image = viewOf(windows[key]).icon;
+        [menu addItem:item];
     }
     if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
     char *json = appPins ? appPins(machineFolder.UTF8String) : NULL;
@@ -1661,6 +1836,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     layingOut = YES;
     blocked = [layout[@"blocked"] boolValue];
     [covered removeAllObjects];
+    [coveredPids removeAllObjects];
     NSArray *cells = layout[@"cells"];
     CGFloat ratio = [layout[@"scale"] doubleValue] / 100;
     // The controller sends 100 to 500 percent. Never divide a size by anything else.
@@ -1676,7 +1852,10 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         BOOL popup = [cell[@"popup"] boolValue];
         BOOL hidden = [cell[@"state"] isEqual:@"covered"] || blocked;
         NSString *title = windowTitle(cell, vmPaused);
-        if (hidden && !blocked && !popup) covered[key] = title;
+        if (hidden && !blocked && !popup) {
+            covered[key] = title;
+            if (cell[@"pid"]) coveredPids[key] = cell[@"pid"];
+        }
         BOOL minimized = [cell[@"state"] isEqual:@"minimized"];
         NSSize size = NSMakeSize([r[@"w"] doubleValue]/ratio, [r[@"h"] doubleValue]/ratio);
         NSWindow *win = windows[key];
@@ -1797,6 +1976,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         originalIcon = NSApp.applicationIconImage;
         windows = [NSMutableDictionary dictionary];
         covered = [NSMutableDictionary dictionary];
+        coveredPids = [NSMutableDictionary dictionary];
         errorSheetOpen = NO;
         errorSheetOwner = nil;
         vmPaused = NO;
@@ -1819,6 +1999,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         windows = nil;
         layingOut = NO;
         covered = nil;
+        coveredPids = nil;
         blocked = NO;
         suspended = NO;
         vmPaused = NO;

@@ -462,8 +462,26 @@ impl Helper {
     // Types Unicode characters into the foreground Osmose window via KEYEVENTF_UNICODE, so Option
     // characters, dead keys and input methods work regardless of Windows' keyboard layout.
     fn type_text(&mut self, link: &Arc<Link>, n: i64, r: &Value) {
-        if self.desktop_kind != "normal" || !self.cells.contains(foreground_window()) {
+        if self.desktop_kind != "normal" {
             answer(link, n, false, "no app window has the focus");
+            return;
+        }
+        let target_id = text(r, "id");
+        let target = if target_id.is_empty() {
+            None
+        } else {
+            let Some(h) = self.cell_of(&target_id).filter(|&h| is_window(h)) else {
+                answer(link, n, false, "no window has that id");
+                return;
+            };
+            Some(h)
+        };
+        let target_has_focus = |fg: Hwnd| match target {
+            Some(h) => fg == h,
+            None => self.cells.contains(fg),
+        };
+        if !target_has_focus(foreground_window()) {
+            answer(link, n, false, "target window does not have the focus");
             return;
         }
         let value = text(r, "text");
@@ -482,6 +500,11 @@ impl Helper {
             };
             events.push(key(KEYEVENTF_UNICODE));
             events.push(key(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        // Re-check right before SendInput so text committed for A never lands in B.
+        if !target_has_focus(foreground_window()) {
+            answer(link, n, false, "target window does not have the focus");
+            return;
         }
         // SAFETY: `events` is a contiguous array of initialized Win32 INPUT structs.
         let sent = unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };

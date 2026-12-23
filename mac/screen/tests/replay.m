@@ -31,6 +31,11 @@
 static int repaints;
 static BOOL anyCells;
 static int resized, focused, closed, minimized, restored, clicked, keys, ups, wakes;
+static int flagEvents, pointEvents;
+static uint16_t lastFlagCode;
+static uint64_t lastFlagVal;
+static double lastPointX, lastPointY, lastPointW, lastPointH;
+static NSMutableArray<NSString *> *textActions;
 
 static void repaint(void *ctx, bool shown) {
     (void)ctx;
@@ -39,17 +44,23 @@ static void repaint(void *ctx, bool shown) {
 }
 
 void gh_apps_action(const char *action, const char *key, int32_t w, int32_t h) {
-    (void)key; (void)w; (void)h;
+    (void)w; (void)h;
     if (!strcmp(action, "focus")) focused++;
     else if (!strcmp(action, "resize")) resized++;
     else if (!strcmp(action, "close")) closed++;
     else if (!strcmp(action, "minimize")) minimized++;
     else if (!strcmp(action, "restore")) restored++;
     else if (!strcmp(action, "wake")) wakes++;
+    else if (!strcmp(action, "text") && key) {
+        if (!textActions) textActions = [NSMutableArray array];
+        [textActions addObject:[NSString stringWithUTF8String:key] ?: @""];
+    }
 }
 
 void gh_apps_point(void *ctx, const char *key, double x, double y, double w, double h) {
-    (void)ctx; (void)key; (void)x; (void)y; (void)w; (void)h;
+    (void)ctx; (void)key;
+    pointEvents++;
+    lastPointX = x; lastPointY = y; lastPointW = w; lastPointH = h;
 }
 
 static void done(void *ctx, uint32_t gen, uint32_t slot) {
@@ -59,7 +70,12 @@ static void done(void *ctx, uint32_t gen, uint32_t slot) {
 
 static void noop(void *ctx) { (void)ctx; }
 static void flag(void *ctx, bool value) { (void)ctx; (void)value; }
-static void on_flags(void *ctx, uint16_t code, uint64_t flags) { (void)ctx; (void)code; (void)flags; }
+static void on_flags(void *ctx, uint16_t code, uint64_t flags) {
+    (void)ctx;
+    flagEvents++;
+    lastFlagCode = code;
+    lastFlagVal = flags;
+}
 static void on_scroll(void *ctx, double dx, double dy, bool p, uint32_t g) { (void)ctx; (void)dx; (void)dy; (void)p; (void)g; }
 static void on_ptr_in(void *ctx, bool in, double x, double y) { (void)ctx; (void)in; (void)x; (void)y; }
 static void click(void *ctx, int button, bool down) { (void)ctx; (void)button; if (down) clicked++; }
@@ -155,7 +171,9 @@ int main(void) {
 #include "osmose.inc"
 #include "osmose_hostile.inc"
 #else
-        (void)b; (void)fixture; (void)input;
+        (void)b; (void)fixture; (void)input; (void)wakes;
+        (void)flagEvents; (void)pointEvents; (void)lastFlagCode; (void)lastFlagVal;
+        (void)lastPointX; (void)lastPointY; (void)lastPointW; (void)lastPointH;
 #endif
 
         update(&ui, @{@"begin":@YES});

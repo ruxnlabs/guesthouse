@@ -311,9 +311,11 @@ pub enum Request {
     /// request refuses it and goes on as before.
     Blur,
     /// Type Unicode text into the foreground app window (for Option characters, dead keys and input
-    /// methods that physical key codes cannot express). A helper that does not know the request
-    /// refuses it and goes on as before.
+    /// methods that physical key codes cannot express). When `id` is set, the helper checks right
+    /// before `SendInput` that that window still has the foreground; an older helper ignores `id`,
+    /// and a helper that does not know `text` refuses it and goes on as before.
     Text {
+        id: String,
         text: String,
     },
     Minimize {
@@ -405,7 +407,8 @@ impl Request {
             Self::Apps { icons } => json!({"t": t, "n": n, "icons": icons}),
             Self::Icon { id, size } => json!({"t": t, "n": n, "id": id, "size": size}),
             Self::Layout | Self::Blur => json!({"t": t, "n": n}),
-            Self::Text { text } => json!({"t": t, "n": n, "text": text}),
+            Self::Text { id, text } if id.is_empty() => json!({"t": t, "n": n, "text": text}),
+            Self::Text { id, text } => json!({"t": t, "n": n, "id": id, "text": text}),
             Self::Scale { percent } => json!({"t": t, "n": n, "percent": percent}),
             Self::Screen { floor, ceiling } => json!({"t": t, "n": n, "floor": floor, "ceiling": ceiling}),
             Self::Can { maximize } => json!({"t": t, "n": n, "maximize": maximize}),

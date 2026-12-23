@@ -336,6 +336,68 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"notice":@"Paused", @"suspended":@YES});
     assert(v2.pendingDrop == nil && hoveredCell == nil);
     update(&ui, @{@"notice":NSNull.null, @"suspended":@NO});
+    // Reviewer #1: File -> Close Tab on unfocused B must be disabled when offered and must not fire
+    // Ctrl+W while Windows still has focus on A.
+    layout(@[explorer, editor]); // explorer ("1", focus=NO), editor ("2", focus=YES)
+    v1 = viewOf(windows[@"1"]);
+    v2 = viewOf(windows[@"2"]);
+    int kMenu0 = keys, uMenu0 = ups;
+    NSMenu *chkBar = GHAppsBuildMainMenu();
+    NSMenuItem *closeTabItem = [[chkBar itemAtIndex:1].submenu itemWithTag:101];
+    assert(closeTabItem != nil);
+    NSWindow *savedWin1 = windows[@"1"];
+    [fixture orderFront:nil];
+    windows[@"1"] = fixture;
+    input.cell = explorer; // Unfocused window B in a key fixture.
+    assert(focusedOsmoseViewInWindow(fixture) == nil);
+    assert(![menuTarget validateMenuItem:closeTabItem]);
+    [input sendMenuShortcut:'w'];
+    assert(keys == kMenu0 && ups == uMenu0);
+    // Once B has confirmed focus, both offering and sending succeed.
+    NSMutableDictionary *focusedB = [explorer mutableCopy];
+    focusedB[@"focus"] = @YES;
+    input.cell = focusedB;
+    assert(focusedOsmoseViewInWindow(fixture) == input);
+    [input sendMenuShortcut:'w'];
+    assert(keys == kMenu0 + 1 && ups == uMenu0 + 1);
+    windows[@"1"] = savedWin1;
+    [fixture orderOut:nil];
+    // Reviewer #2: Option-click unfocused B, release Option before focus confirms -> Alt releases at once.
+    NSEvent *optClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(40, 40)
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:windows[@"1"].windowNumber
+        context:nil eventNumber:1 clickCount:1 pressure:1];
+    [v1 mouseDown:optClick];
+    assert(v1.altForwarded && lastFlagCode == 0xFFFF && (lastFlagVal & NSEventModifierFlagOption));
+    int flagsBeforeUp = flagEvents;
+    NSEvent *optUp = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:windows[@"1"].windowNumber context:nil
+        characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58];
+    [v1 flagsChanged:optUp];
+    assert(!v1.altForwarded && flagEvents == flagsBeforeUp + 1 &&
+           lastFlagCode == 58 && !(lastFlagVal & NSEventModifierFlagOption));
+    [v1 clearPendingKeys];
+    // Reviewer #3: A has focus, hand-over to B begins, Windows accepts B and A is chosen again before
+    // a layout arrives -> A's cached focus was dropped immediately, so A requests focus and defers keys.
+    layout(@[explorer, editor]);
+    v1 = viewOf(windows[@"1"]);
+    v2 = viewOf(windows[@"2"]);
+    assert([v2.cell[@"focus"] boolValue] && ![v1.cell[@"focus"] boolValue]);
+    [v1 requestFocus];
+    assert(![v2.cell[@"focus"] boolValue]);
+    int focBeforeBack = focused;
+    [v2 requestFocus];
+    assert(focused == focBeforeBack + 1 && v2.pendingKeys != nil);
+    [v2 clearPendingKeys];
+    // Typing in A before a layout confirms A must defer instead of leaking into B.
+    input.cell = v2.cell;
+    int kLeak0 = keys;
+    NSEvent *aKey = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0x00];
+    [input keyDown:aKey];
+    assert(keys == kLeak0 && input.pendingKeys.count == 1);
+    [input clearPendingKeys];
+    [v1 clearPendingKeys];
     update(&ui, @{@"desktop":@YES});
     puts("Osmose sheet/focus release, blur scheduling and click-to-focus modifiers OK");
 }
@@ -411,15 +473,44 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert([input performKeyEquivalent:deZ] && keys == k0 + 4 && ups == u0 + 4);
     // Cmd+Shift+W closes the window (even on Russian layout).
     assert([input performKeyEquivalent:ruShiftW]);
-    // NSTextInputClient dead-key marked state and Unicode commit.
+    // NSTextInputClient dead-key marked state and Unicode commit (carries target window id).
+    [textActions removeAllObjects];
     [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
     assert(input.hasMarkedText && input.markedRange.length == 1 && !input.markedPill.hidden);
     input.textInserted = NO;
     [input insertText:@"é" replacementRange:NSMakeRange(NSNotFound, 0)];
     assert(!input.hasMarkedText && input.markedPill.hidden && input.textInserted);
+    assert(textActions.count == 1 && [textActions[0] isEqual:@"2\né"]);
     input.textInserted = NO;
     [input insertText:@"\n" replacementRange:NSMakeRange(NSNotFound, 0)];
-    assert(!input.textInserted);
+    assert(!input.textInserted && textActions.count == 1);
+    // Reviewer #7: >128 UTF-16 units (65 emoji = 130 units, and "a"+65 emoji = 131 units) split at scalar boundaries.
+    NSMutableString *emoji65 = [NSMutableString string];
+    for (int i = 0; i < 65; i++) [emoji65 appendString:@"😀"];
+    [textActions removeAllObjects];
+    input.textInserted = NO;
+    [input insertText:emoji65 replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.textInserted && textActions.count == 2);
+    assert([textActions[0] hasPrefix:@"2\n"] && [textActions[1] hasPrefix:@"2\n"]);
+    NSString *ch0 = [textActions[0] substringFromIndex:2], *ch1 = [textActions[1] substringFromIndex:2];
+    assert(ch0.length == 128 && ch1.length == 2 && [[ch0 stringByAppendingString:ch1] isEqual:emoji65]);
+    NSString *shifted65 = [@"a" stringByAppendingString:emoji65];
+    [textActions removeAllObjects];
+    input.textInserted = NO;
+    [input insertText:shifted65 replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.textInserted && textActions.count == 2);
+    NSString *s0 = [textActions[0] substringFromIndex:2], *s1 = [textActions[1] substringFromIndex:2];
+    assert(s0.length == 127 && s1.length == 4 && [[s0 stringByAppendingString:s1] isEqual:shifted65]);
+    // Reviewer #8: Cmd+W while text is being composed cancels composition before sending Ctrl+W.
+    [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.hasMarkedText && !input.markedPill.hidden);
+    int kComp0 = keys, uComp0 = ups;
+    assert([input performKeyEquivalent:usW] && !input.hasMarkedText && input.markedPill.hidden &&
+           keys == kComp0 + 1 && ups == uComp0 + 1);
+    // Cmd+Shift+W also cancels composition before closing.
+    [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.hasMarkedText);
+    assert([input performKeyEquivalent:ruShiftW] && !input.hasMarkedText);
     // Option press alone does not forward LeftAlt to Windows.
     NSEvent *optDown = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber context:nil
@@ -520,6 +611,14 @@ puts("Third program selectable in Dock before its first picture, then visible an
             windowNumber:fixture.windowNumber context:nil characters:s charactersIgnoringModifiers:s
             isARepeat:NO keyCode:kept[i].code];
         assert(![input performKeyEquivalent:ev]);
+        // Reviewer #6: when mainMenu does not handle a kept Command shortcut (like Cmd+,),
+        // AppKit falls through to keyDown:/keyUp: — must be consumed without leaking a bare key.
+        [input keyDown:ev];
+        NSEvent *evUp = [NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand | kept[i].extra timestamp:0
+            windowNumber:fixture.windowNumber context:nil characters:s charactersIgnoringModifiers:s
+            isARepeat:NO keyCode:kept[i].code];
+        [input keyUp:evUp];
     }
     assert(keys == k0 + expected && ups == u0 + expected);
 
@@ -562,11 +661,57 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [winMenu performActionForItemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"9"]];
     assert(focused == foc0 + 1);
 
+    // Reviewer #9: Window menu checks process PID so a reused handle cannot raise another program.
+    NSMenuItem *oldNotepadItem = [winMenu itemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"2"]];
+    NSMenuItem *oldHiddenItem = [winMenu itemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"9"]];
+    assert([menuTarget validateMenuItem:oldNotepadItem] && [menuTarget validateMenuItem:oldHiddenItem]);
+    NSMutableDictionary *reusedShown = [editor mutableCopy];
+    reusedShown[@"pid"] = @99;
+    reusedShown[@"title"] = @"Other App";
+    reusedShown[@"focus"] = @NO;
+    NSMutableDictionary *reusedHidden = [hiddenWin mutableCopy];
+    reusedHidden[@"pid"] = @109;
+    reusedHidden[@"title"] = @"Other Hidden";
+    layout(@[reusedShown, explorer, reusedHidden]);
+    assert(![menuTarget validateMenuItem:oldNotepadItem]);
+    assert(![menuTarget validateMenuItem:oldHiddenItem]);
+    int focReuse0 = focused;
+    [menuTarget raise:oldNotepadItem];
+    [menuTarget raise:oldHiddenItem];
+    assert(focused == focReuse0);
+    // Reviewer #11: pointer maps through the aspect-fitted shown rectangle between a resize and its confirmation.
+    NSMutableDictionary *wideCell = [editor mutableCopy];
+    wideCell[@"cell"] = @{@"x":@0, @"y":@0, @"w":@800, @"h":@400};
+    layout(@[wideCell]);
+    NSWindow *wideWin = windows[@"2"];
+    GHCellView *wideView = viewOf(wideWin);
+    wideView.syncing = YES;
+    [wideWin setContentSize:NSMakeSize(400, 400)];
+    wideView.syncing = NO;
+    // Aspect-fitted picture for 800x400 inside 400x400 bounds sits at y in [100, 300], height 200.
+    // In AppKit window coordinates (y bottom-up), window y=300 converts to flipped view y=100 (top of picture).
+    int ptBefore = pointEvents;
+    NSEvent *midTopClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(200, 300)
+        modifierFlags:0 timestamp:0 windowNumber:wideWin.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    [wideView mouseDown:midTopClick];
+    assert(pointEvents == ptBefore + 1);
+    assert(fabs(lastPointX - 200.0) < 0.5 && fabs(lastPointY - 0.0) < 0.5 &&
+           fabs(lastPointW - 400.0) < 0.5 && fabs(lastPointH - 200.0) < 0.5);
+
     update(&ui, @{@"desktop":@YES});
     [fileMenu.delegate menuNeedsUpdate:fileMenu];
     [winMenu.delegate menuNeedsUpdate:winMenu];
     assert([fileMenu itemWithTag:101].hidden);
     assert([fileMenu itemWithTag:102].keyEquivalentModifierMask == NSEventModifierFlagCommand);
+    // Reviewer #12: Show Screen hides every Osmose File command and separator, leaving only Close Window.
+    int visibleFileItems = 0;
+    for (NSMenuItem *it in fileMenu.itemArray) {
+        if (!it.hidden) {
+            assert(it.tag == 102);
+            visibleFileItems++;
+        }
+    }
+    assert(visibleFileItems == 1);
     assert([winMenu itemWithTag:201].hidden);
     puts("Osmose shortcuts (arrows, Backspace, Redo, kept Mac keys) and menu bar OK");
 }
