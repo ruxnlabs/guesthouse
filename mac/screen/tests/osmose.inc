@@ -674,3 +674,43 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"desktop":@YES});
     puts("Osmose Finder file drops, Windows focus handoff and note pill OK");
 }
+
+// Paused Osmose windows keep open with (Paused) in their titles, and the first click or key wakes without forwarding.
+{
+    update(&ui, @{@"begin":@YES});
+    layout(@[editor]);
+    NSWindow *w = windows[@"2"];
+    GHCellView *v = viewOf(w);
+    assert([w.title isEqual:@"Windows — Notepad"]);
+    update(&ui, @{@"notice":@"Windows is paused.", @"suspended":@YES, @"paused":@YES});
+    assert(!waiting && vmPaused && suspended);
+    assert([w.title isEqual:@"Windows — Notepad (Paused)"]);
+    int wakes0 = wakes, clicks0 = clicked, keys0 = keys;
+    NSEvent *clickEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(40, 40)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    [v mouseDown:clickEv];
+    assert(wakes == wakes0 + 1 && clicked == clicks0);
+    NSEvent *keyEv = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil
+        characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0];
+    [v keyDown:keyEv];
+    assert(wakes == wakes0 + 2 && keys == keys0);
+    NSEvent *cmdC = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:w.windowNumber context:nil
+        characters:@"c" charactersIgnoringModifiers:@"c" isARepeat:NO keyCode:8];
+    assert([v performKeyEquivalent:cmdC]);
+    assert(wakes == wakes0 + 3 && keys == keys0);
+    NSEvent *cmdQ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:w.windowNumber context:nil
+        characters:@"q" charactersIgnoringModifiers:@"q" isARepeat:NO keyCode:12];
+    assert(![v performKeyEquivalent:cmdQ]);
+    assert(wakes == wakes0 + 3);
+    update(&ui, @{@"notice":NSNull.null, @"suspended":@NO, @"paused":@NO});
+    assert(!vmPaused && !suspended && [w.title isEqual:@"Windows — Notepad"]);
+    layout(@[]);
+    update(&ui, @{@"notice":@"Windows is paused.", @"suspended":@YES, @"paused":@YES});
+    assert(waiting.visible);
+    update(&ui, @{@"desktop":@YES});
+    assert(!vmPaused && !waiting);
+    puts("Paused Osmose titles, wake-on-click/key and empty-paused status OK");
+}
