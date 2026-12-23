@@ -226,7 +226,7 @@ mod tests {
     use crate::agent::PID_FILE;
     use crate::process;
     use std::fs;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -251,6 +251,19 @@ mod tests {
         Scratch(dir)
     }
 
+    /// A child that has finished starting and now only waits. A process still loading uses enough
+    /// CPU to look busy in a window of a few milliseconds, so it has to have answered once first.
+    fn settled_child() -> std::process::Child {
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        child
+    }
+
     const NOTHING_POWER: &str = "DISPLAY:\nNone.\n\nSYSTEM:\nNone.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
 
     #[test]
@@ -265,7 +278,7 @@ mod tests {
             r#"{"name":"Windows 11","kind":"windows","cores":4,"memory_mb":4096,"disk":"win.img"}"#,
         )
         .unwrap();
-        let mut sleeper = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut sleeper = settled_child();
         let child_pid = process::identify(sleeper.id() as i32).unwrap();
         process::write_file(&run.join(PID_FILE), &child_pid).unwrap();
 
@@ -321,7 +334,7 @@ mod tests {
             r#"{"name":"Ubuntu","kind":"ubuntu","cores":4,"memory_mb":4096,"disk":"lin.img"}"#,
         )
         .unwrap();
-        let mut sleeper = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut sleeper = settled_child();
         let child_pid = process::identify(sleeper.id() as i32).unwrap();
         process::write_file(&run.join(PID_FILE), &child_pid).unwrap();
 
@@ -344,7 +357,7 @@ mod tests {
             r#"{"name":"Fedora","kind":"linux","cores":4,"memory_mb":4096,"disk":"fed.img"}"#,
         )
         .unwrap();
-        let mut sleeper = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut sleeper = settled_child();
         fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
         fs::write(run.join(crate::vmm::NATIVE_PID_FILE), format!("{}\n", sleeper.id())).unwrap();
 
@@ -380,7 +393,7 @@ mod tests {
             r#"{"name":"Windows 11","kind":"windows","cores":4,"memory_mb":4096,"disk":"win.img"}"#,
         )
         .unwrap();
-        let mut sleeper = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut sleeper = settled_child();
         let child_pid = process::identify(sleeper.id() as i32).unwrap();
         process::write_file(&run.join(PID_FILE), &child_pid).unwrap();
 
