@@ -42,6 +42,7 @@ static BOOLEAN completed(struct video_port *p)
 	left.QuadPart = remaining > 0 ? -remaining : 0;
 	if (KeWaitForSingleObject(&p->object->Event, Executive, KernelMode, FALSE, &left) != STATUS_SUCCESS)
 		return FALSE;
+	if (p->io->status.Status == STATUS_PENDING) return FALSE;
 	p->pending = FALSE;
 	return TRUE;
 }
@@ -54,6 +55,8 @@ static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t l
 	NTSTATUS status;
 
 	if (KeQueryInterruptTime() >= p->deadline) return 0;
+	io->status.Status = STATUS_PENDING;
+	io->status.Information = 0;
 	if (write) {
 		RtlCopyMemory(io->bytes, ptr, take);
 		status = ZwWriteFile(p->file, NULL, NULL, NULL, &io->status, io->bytes, take, &offset, NULL);
@@ -200,6 +203,8 @@ NTSTATUS ruxnwddm_video_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev,
 	if (!dev || dev->adapter != a || size < base || size - base > VIDEO_CHUNK ||
 	    KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) return STATUS_INVALID_PARAMETER;
 	RtlCopyMemory(&q, header + 1, sizeof(q));
+	if (q.op == VIDEO_OPEN && (!video_size(q.width, q.height) || q.codec < VDEC_CODEC_H264 ||
+			      q.codec > VDEC_CODEC_AV1 || size != base)) return STATUS_INVALID_PARAMETER;
 	timeout.QuadPart = -5000 * VIDEO_MS;
 	if (KeWaitForSingleObject(&a->video_gate, Executive, KernelMode, FALSE, &timeout) != STATUS_SUCCESS)
 		return STATUS_IO_TIMEOUT;
@@ -242,8 +247,10 @@ void ruxnwddm_video_stop(RUXNWDDM_ADAPTER *a, BOOLEAN removing)
 		}
 		disconnect(p);
 		if (removing) {
-			// A late I/O completion needs only its private scratch block.
-			if (!p->pending) video_release(p->io);
+			// Give cancellation its own budget on removal. Never reuse
+			// memory a broken lower driver could still complete into.
+			p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
+			if (!p->pending || completed(p)) video_release(p->io);
 			if (p->object) ObDereferenceObject(p->object);
 			video_release(p);
 			a->video = NULL;

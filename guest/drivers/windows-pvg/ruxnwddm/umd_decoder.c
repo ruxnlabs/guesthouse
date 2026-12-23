@@ -96,15 +96,16 @@ static BOOL send_request(UMD_DEVICE *dev, struct message *msg, UINT bytes)
 UINT umd_decoder_profiles(UMD_DEVICE *dev, BOOL refresh)
 {
 	if (!dev || !dev->inner) return 0;
-	UINT mask = InterlockedCompareExchange(&dev->decoder_profiles, 0, 0);
-	if (!mask || refresh) {
-		struct message msg = { .q.op = VIDEO_PROBE };
-		mask = send_request(dev, &msg, 0) ? msg.q.codec : 0;
-		UINT supported = 0;
-		for (UINT i = 0; i < ARRAYSIZE(profiles); i++) supported |= VIDEO_BIT(profiles[i].codec);
-		mask &= supported;
-		InterlockedExchange(&dev->decoder_profiles, mask);
-	}
+	// Cache a negative probe too. A missing helper must not make
+	// every format or configuration query wait for a port timeout.
+	LONG cached = InterlockedCompareExchange(&dev->decoder_profiles, 0, 0);
+	if (!refresh && cached) return cached > 0 ? (UINT)cached : 0;
+	struct message msg = { .q.op = VIDEO_PROBE };
+	UINT mask = send_request(dev, &msg, 0) ? msg.q.codec : 0;
+	UINT supported = 0;
+	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) supported |= VIDEO_BIT(profiles[i].codec);
+	mask &= supported;
+	InterlockedExchange(&dev->decoder_profiles, mask ? (LONG)mask : -1);
 	return mask;
 }
 

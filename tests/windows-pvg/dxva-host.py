@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Compare the decoder escape's NV12 with a software decode, one frame at a time."""
 import ctypes as c
+import io
 from pathlib import Path
 import socket
 import struct
@@ -90,12 +91,13 @@ if __name__ == "__main__":
         server.settimeout(5)
         helper = subprocess.Popen([root / "guesthouse-vdec", "--socket", endpoint])
         try:
-            with server.accept()[0] as port, (root / (source.name + ".hashes")).open("w") as hashes:
+            with server.accept()[0] as port, io.StringIO() as hashes:
                 args = lib, port.fileno(), source, int(sys.argv[3]), int(sys.argv[4]), hashes
                 if len(sys.argv) > 5:
                     av1(*args, Path(sys.argv[5]))
                 else:
                     vp9(*args)
+                (root / (source.name + ".hashes")).write_text(hashes.getvalue())
         finally:
             helper.terminate()
             helper.wait(timeout=5)
