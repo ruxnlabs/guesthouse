@@ -515,17 +515,11 @@ impl Helper {
         true
     }
 
-    // SetWindowPos posts a request to the other thread. A frame off screen
-    // or still on its way to the cell cannot take the clicks there yet.
-    fn ready_for_input(&self, c: &Cell) -> bool {
-        let (w, h) = c.picture_size();
-        c.park_after == 0
-            && c.frame.l >= self.vx
-            && c.frame.t >= self.vy
-            && c.frame.l <= self.vx + self.ov_w - w
-            && c.frame.t <= self.vy + self.ov_h - h
-            && c.frame.r > c.frame.l
-            && c.frame.b > c.frame.t
+    // Input follows the observed frame, even when Windows delays or refuses
+    // a move. Only a frame wholly outside the screen is unreachable.
+    fn frame_on_screen(&self, c: &Cell) -> bool {
+        c.frame.l.max(self.vx) < c.frame.r.min(self.vx + self.ov_w)
+            && c.frame.t.max(self.vy) < c.frame.b.min(self.vy + self.ov_h)
     }
 
     // Either window of an overlapping pair can be raised, including one in a regular spot.
@@ -534,13 +528,10 @@ impl Helper {
             return false;
         }
         let spot = (a.x, a.y, a.cell_w, a.cell_h);
-        if b.park_after != 0 {
-            let f = b.frame;
-            return !a.popup
-                && above(b, a)
-                && hit(spot, (f.l - self.vx, f.t - self.vy, f.r - f.l, f.b - f.t));
-        }
-        (a.overflow || b.overflow) && (a.popup || above(b, a)) && hit(spot, (b.x, b.y, b.cell_w, b.cell_h))
+        (a.overflow || b.overflow)
+            && (a.popup || above(b, a))
+            && self.frame_on_screen(b)
+            && hit(spot, (b.x, b.y, b.cell_w, b.cell_h))
     }
 
     // A separate video window can leave the keyboard with its owner. While
@@ -576,7 +567,7 @@ impl Helper {
                 && a.placed
                 && !a.iconic
                 && (a.full_screen
-                    || (!a.popup && !self.ready_for_input(a))
+                    || (!a.popup && !self.frame_on_screen(a))
                     || (!a.on_site && self.cells.values().any(|b| self.covered_by(a, b))));
             let a = &mut self.cells[h];
             if hid != a.hidden {

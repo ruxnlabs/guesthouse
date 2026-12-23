@@ -720,20 +720,16 @@ fn a_host_resize_uses_the_last_source_size_even_when_windows_refuses_it() {
 }
 
 #[test]
-fn parking_waits_for_the_frame_and_keeps_popup_input_separate() {
+fn only_a_wholly_off_screen_frame_waits_for_parking() {
     let mut helper = helper();
     let mut a = cell(1, 400, 300);
     a.placed = true;
-    a.frame = Rect { l: -500, t: 0, r: -100, b: 300 };
+    a.frame = Rect { l: -400, t: 0, r: 0, b: 300 };
+    a.note_park(100, true);
     helper.cells.insert(a);
     helper.update_hidden();
     assert_eq!(state_of(&helper.cells[1]), "covered");
-    helper.cells[1].frame = Rect { l: 50, t: 0, r: 450, b: 300 };
-    helper.cells[1].park_after = 120;
-    helper.update_hidden();
-    assert_eq!(state_of(&helper.cells[1]), "covered");
-    helper.cells[1].frame = Rect { l: 0, t: 0, r: 400, b: 300 };
-    helper.cells[1].park_after = 0;
+    helper.cells[1].frame = Rect { l: 0, t: -5, r: 400, b: 295 };
     helper.cells[1].thumb_dirty = false;
     let mut menu = cell(2, 100, 100);
     menu.popup = true;
@@ -745,6 +741,55 @@ fn parking_waits_for_the_frame_and_keeps_popup_input_separate() {
     assert!(helper.cells[1].thumb_dirty);
     assert_eq!(state_of(&helper.cells[1]), "shown");
     assert_eq!(state_of(&helper.cells[2]), "shown");
+}
+
+#[test]
+fn moving_or_refusing_to_move_does_not_close_either_host_window() {
+    for grows in [false, true] {
+        let mut helper = helper();
+        helper.screen_grows = grows;
+        helper.cells.insert(cell(1, 400, 300));
+        let mut new = cell(2, 400, 300);
+        new.fg = true;
+        new.frame = Rect { l: 50, t: 0, r: 450, b: 300 };
+        new.win = new.frame;
+        helper.cells.insert(new);
+        helper.place_all(100);
+        assert_eq!(helper.cells[2].x, 400 + CELL_GAP);
+        for sent in [false, true] {
+            let c = &mut helper.cells[2];
+            c.note_park(100, sent);
+            assert_eq!(c.park_after, 100 + if sent { PARK_SETTLE_MS } else { PARK_BACKOFF_MS });
+            assert_eq!(c.has_orig, sent);
+            helper.update_hidden();
+            assert!(helper.cells[1].shown() && helper.cells[2].shown());
+            let mut out = String::new();
+            cell_json(&mut out, &helper.cells[2], 0, 0, 0);
+            assert!(out.contains(r#""frame":{"x":50,"y":0,"w":400,"h":300}"#));
+        }
+    }
+}
+
+#[test]
+fn an_overflow_window_must_reach_the_screen_to_cover_another() {
+    for grows in [false, true] {
+        let mut helper = helper();
+        helper.screen_grows = grows;
+        helper.pack_l = 40;
+        helper.cells.insert(cell(1, 400, 300));
+        let mut big = cell(2, 1000, 800);
+        big.ever_placed = true;
+        big.fg = true;
+        big.frame = Rect { l: 1000, t: 0, r: 2000, b: 800 };
+        helper.cells.insert(big);
+        helper.place_all(100);
+        helper.update_hidden();
+        assert!(helper.cells[2].overflow);
+        assert!(helper.cells[1].shown() && !helper.cells[2].shown());
+        helper.cells[2].frame = Rect { l: 40, t: 0, r: 1040, b: 800 };
+        helper.update_hidden();
+        assert!(!helper.cells[1].shown() && helper.cells[2].shown());
+    }
 }
 
 #[test]

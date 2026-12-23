@@ -221,7 +221,7 @@ pub struct Cell {
     pub caption_h: i32,
     pub buttons_w: i32,
     pub park_tries: i32,
-    // A move is outstanding. Read back the real frame before showing the picture.
+    // Earliest time to check a posted move or retry after a refusal.
     pub park_after: i64,
     // A popup's window has an invisible margin around the menu for its shadow, which DWM thumbnails as a dark band.
     // The insets say how much of each side is shadow; the cell and the frame we report are the menu alone.
