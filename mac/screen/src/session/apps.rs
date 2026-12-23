@@ -142,13 +142,24 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gh_apps_point(ctx: *mut c_void, id: *const c_char, x: f64, y: f64, w: f64, h: f64) {
     let Some(s) = (unsafe { callbacks::weak_session(ctx) }) else { return };
+    if s.status.lock().unwrap().state == "paused" {
+        return;
+    }
     let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
     let model = s.cells.lock().unwrap();
     let Some(cell) = model.get(&id) else { return };
     let screen = model.screen();
     let p = cells::guest_point(cell, Surface { w, h }, x, y, screen);
     drop(model);
-    unsafe { cb_mouse_move(ctx, p.x.into(), p.y.into(), screen.w.into(), screen.h.into()) }
+    let pic = s.frames.lock().unwrap().picture_size;
+    let mut inp = s.input.lock().unwrap();
+    if !inp.pointer_taken
+        && let Some((pw, ph)) = pic
+        && let Some(conn) = inp.conn.as_mut()
+        && let Some((px, py)) = conn.pointer(p.x.into(), p.y.into(), screen.w.into(), screen.h.into(), pw, ph)
+    {
+        s.fast_input.record_appkit_abs(px, py);
+    }
 }
 
 struct Update(Arc<ScreenSession>, String, Option<Model>, mpsc::Sender<()>);
@@ -158,7 +169,26 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
         if let Some(model) = model {
             *s.cells.lock().unwrap() = model;
         }
+        let active = s.apps.load(Ordering::Acquire) && s.cells.lock().unwrap().desktop_now() == Desktop::Normal;
+        let switched = {
+            let mut inp = s.input.lock().unwrap();
+            let changed = inp.apps_active != active;
+            if changed {
+                inp.apps_active = active;
+                inp.pointer_inside = false;
+                inp.apps_cursor_inside = false;
+                inp.live_resizing = false;
+                if active {
+                    inp.give_pointer_back(s.ui);
+                    s.fast_input.set_pointer_taken(false);
+                }
+            }
+            changed
+        };
         unsafe { gh_apps_update(s.ui, cstr(&body).as_ptr()) }
+        if switched {
+            s.sync_metal_cursor();
+        }
         if !s.apps.load(Ordering::Acquire) {
             s.refresh_ui();
         }

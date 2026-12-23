@@ -586,6 +586,7 @@ impl ScreenSession {
         let mut inp = self.input.lock().unwrap();
         let active = self.metal_cursor_env
             && (fs || inp.pointer_taken)
+            && !inp.apps_active
             && self.route_override != RouteOverride::ForceLayer;
         inp.fullscreen = fs;
         inp.metal_cursor_active = active;

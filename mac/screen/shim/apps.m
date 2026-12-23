@@ -35,6 +35,10 @@ static BOOL suspended;
 static NSString *connectionNotice;
 static NSWindow *waiting;
 static NSTextField *statusLabel;
+static __weak GHScreenView *cursorHost;
+static __weak GHCellView *hoveredCell;
+
+void GHAppsSetCursorHost(GHScreenView *view) { cursorHost = view; }
 
 // The Mac's sharpest screen, as a percentage Windows knows. Called off the main thread.
 int32_t gh_apps_backing_percent(void) {
@@ -68,9 +72,92 @@ static GHCellView *viewOf(NSWindow *window) {
 }
 
 @implementation GHCellView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) [self updateTrackingAreas];
+    return self;
+}
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+
+- (double)cursorScale {
+    return (_ratio >= 1 && _ratio <= 5) ? (1.0 / _ratio) : 1.0;
+}
+
+- (BOOL)cursorInsideAtPoint:(NSPoint)p {
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize || self.window.attachedSheet) return NO;
+    NSRect b = self.bounds;
+    if (!NSPointInRect(p, b)) return NO;
+    if (![_cell[@"popup"] boolValue] && [_cell[@"resizable"] boolValue]) {
+        const CGFloat margin = 4.0;
+        if (p.x < margin || p.x > b.size.width - margin || p.y > b.size.height - margin) return NO;
+    }
+    return YES;
+}
+
+- (void)updateHoveredAtPoint:(NSPoint)p {
+    BOOL inside = [self cursorInsideAtPoint:p];
+    if (inside) {
+        hoveredCell = self;
+        if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, true, [self cursorScale], 0);
+    } else if (hoveredCell == self) {
+        hoveredCell = nil;
+        if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, 1.0, 0);
+    }
+}
+
+- (void)clearHovered {
+    if (hoveredCell != self) return;
+    hoveredCell = nil;
+    if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, 1.0, 0);
+}
+
+- (void)setRatio:(double)ratio {
+    BOOL changed = fabs(_ratio - ratio) > 0.001;
+    _ratio = ratio;
+    if (changed && hoveredCell == self && _cb.on_pointer_inside) {
+        _cb.on_pointer_inside(_cb.ctx, true, [self cursorScale], 0);
+    }
+}
+
+- (void)setCell:(NSDictionary *)cell {
+    _cell = [cell copy];
+    if (!_cell) [self clearHovered];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    if (!newWindow) [self clearHovered];
+    [super viewWillMoveToWindow:newWindow];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *ta in self.trackingAreas) [self removeTrackingArea:ta];
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingCursorUpdate |
+        NSTrackingActiveInActiveApp | NSTrackingInVisibleRect;
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil]];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    [self updateHoveredAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    [self clearHovered];
+}
+
+- (void)cursorUpdate:(NSEvent *)event {
+    (void)event;
+    if (hoveredCell != self || !windows || !_cell || blocked || suspended || self.inLiveResize) {
+        [[NSCursor arrowCursor] set];
+        return;
+    }
+    GHScreenView *host = cursorHost;
+    if (host.cursorAppearance == GH_CURSOR_HIDDEN && host.hiddenCursor) [host.hiddenCursor set];
+    else if (host.cursorAppearance == GH_CURSOR_GUEST_HARDWARE && host.cachedGuestCursor) [host.cachedGuestCursor set];
+    else [[NSCursor arrowCursor] set];
+}
 
 - (void)layout {
     [super layout];
@@ -174,7 +261,10 @@ static GHCellView *viewOf(NSWindow *window) {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     gh_apps_point(_cb.ctx, [_cell[@"id"] UTF8String], p.x, p.y, self.bounds.size.width, self.bounds.size.height);
 }
-- (void)mouseMoved:(NSEvent *)event { [self point:event]; }
+- (void)mouseMoved:(NSEvent *)event {
+    [self updateHoveredAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
+    [self point:event];
+}
 - (void)mouseDragged:(NSEvent *)event {
     if (_captionDown) {
         NSEvent *down = _captionDown;

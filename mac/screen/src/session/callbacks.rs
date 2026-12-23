@@ -666,8 +666,15 @@ pub unsafe extern "C" fn cb_pointer_inside(ctx: *mut c_void, inside: bool, x: c_
         (f.showing, f.picture_size)
     };
     let mut inp = s.input.lock().unwrap();
-    inp.pointer_inside = inside;
-    inp.last_pointer_xy = (x, y);
+    if inp.apps_active {
+        inp.apps_cursor_inside = inside;
+        if inside && x.is_finite() && x > 0.0 {
+            inp.apps_cursor_scale = x;
+        }
+    } else {
+        inp.pointer_inside = inside;
+        inp.last_pointer_xy = (x, y);
+    }
     inp.update_cursor(s.ui, showing, pic);
 }
 

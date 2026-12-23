@@ -493,12 +493,14 @@ bool gh_screen_test_drag_boundary(void) {
 }
 
 - (void)mouseEntered:(NSEvent *)event {
+    if (GHAppsActive() && !self.window.visible) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [_pillView updatePointer:p inside:YES pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, true, p.x, p.y);
 }
 
 - (void)mouseExited:(NSEvent *)event {
+    if (GHAppsActive() && !self.window.visible) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [_pillView updatePointer:p inside:NO pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, p.x, p.y);

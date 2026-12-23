@@ -66,3 +66,28 @@ layout(@[editor, explorer]);
 assert([GHAppsDockMenu() indexOfItemWithRepresentedObject:@"8"] == -1);
 update(&ui,@{@"desktop":@YES});
 puts("Third program selectable in Dock before its first picture, then visible and removed OK");
+
+// Cursor tracking inside Osmose cells, at 1/ratio scale, leaving nothing behind on exit or removal.
+{
+    update(&ui, @{@"begin":@YES});
+    update(&ui, @{@"scale":@200, @"screen":@{@"w":@1920,@"h":@1080}, @"cells":@[editor]});
+    GHCellView *cv = viewOf(windows[@"2"]);
+    assert(cv.trackingAreas.count >= 1);
+    assert(fabs([cv cursorScale] - 0.5) < 0.001);
+    assert([cv cursorInsideAtPoint:NSMakePoint(40, 40)]);
+    assert(![cv cursorInsideAtPoint:NSMakePoint(1, 40)]);
+    assert(![cv cursorInsideAtPoint:NSMakePoint(cv.bounds.size.width - 1, 40)]);
+    assert(![cv cursorInsideAtPoint:NSMakePoint(40, cv.bounds.size.height - 1)]);
+    assert([cv cursorInsideAtPoint:NSMakePoint(40, 1)]);
+    [cv updateHoveredAtPoint:NSMakePoint(40, 40)];
+    assert(hoveredCell == cv);
+    [cv updateHoveredAtPoint:NSMakePoint(1, 40)];
+    assert(hoveredCell == nil);
+    [cv updateHoveredAtPoint:NSMakePoint(40, 40)];
+    assert(hoveredCell == cv);
+    update(&ui, @{@"scale":@150, @"screen":@{@"w":@1920,@"h":@1080}, @"cells":@[editor]});
+    assert(fabs([cv cursorScale] - (1.0 / 1.5)) < 0.001);
+    update(&ui, @{@"desktop":@YES});
+    assert(hoveredCell == nil);
+    puts("Osmose cursor tracking, scale and cleanup OK");
+}

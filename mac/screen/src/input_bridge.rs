@@ -4,7 +4,7 @@
 use crate::chord::{
     MOD_COMMAND, MOD_CONTROL, MOD_OPTION, ReleaseChord, modifier_flag_for_key, send_keys_for_kind,
 };
-use crate::cursor::{CursorAppearance, GuestCursorGlyph, appearance};
+use crate::cursor::{CursorAppearance, GuestCursorGlyph, appearance, apps_appearance};
 use crate::ffi::{
     GHScreenUIPtr, cstr, gh_screen_prefs_bool, gh_screen_ui_capture_pointer,
     gh_screen_ui_make_first_responder, gh_screen_ui_query_view_metrics, gh_screen_ui_set_capture_badge,
@@ -224,6 +224,9 @@ pub struct InputState {
     pub captured: bool,
     pub pointer_taken: bool,
     pub pointer_inside: bool,
+    pub apps_active: bool,
+    pub apps_cursor_inside: bool,
+    pub apps_cursor_scale: f64,
     pub live_resizing: bool,
     pub key_window: bool,
     pub fullscreen: bool,
@@ -405,6 +408,44 @@ impl InputState {
     }
 
     pub fn update_cursor(&self, ui: GHScreenUIPtr, showing: bool, picture_size: Option<(i32, i32)>) {
+        if self.apps_active {
+            let app = apps_appearance(
+                self.cursor_glyph.is_some(),
+                self.cursor_shown,
+                showing,
+                self.key_window,
+                self.live_resizing,
+                self.apps_cursor_inside,
+            );
+            if app == CursorAppearance::GuestHardware
+                && let Some(glyph) = &self.cursor_glyph
+            {
+                let pt_scale =
+                    if self.apps_cursor_scale.is_finite() && self.apps_cursor_scale > 0.0 {
+                        self.apps_cursor_scale
+                    } else {
+                        1.0
+                    };
+                unsafe {
+                    gh_screen_ui_set_cursor(
+                        ui,
+                        app as libc::c_int,
+                        glyph.width as u32,
+                        glyph.height as u32,
+                        glyph.hot_x as u32,
+                        glyph.hot_y as u32,
+                        pt_scale,
+                        glyph.bgra.as_ptr(),
+                        glyph.bgra.len(),
+                    );
+                }
+            } else {
+                unsafe {
+                    gh_screen_ui_set_cursor(ui, app as libc::c_int, 0, 0, 0, 0, 1.0, std::ptr::null(), 0)
+                };
+            }
+            return;
+        }
         let (mut vw, mut vh, mut _hz, mut _scale) = (0.0, 0.0, 60, 2.0);
         unsafe { gh_screen_ui_query_view_metrics(ui, &mut vw, &mut vh, &mut _hz, &mut _scale) };
         let app = appearance(
