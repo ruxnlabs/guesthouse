@@ -1,0 +1,76 @@
+# Testing Direct3D 11 video decode
+
+The graphics driver exposes VP9 profile 0 and AV1 profile 0 in 8-bit NV12. Each needs a successful OPEN from the Mac helper after a stamped RESET. The helper checks hardware support for the codec. A missing helper, an older one without RESET or a busy port leaves the device with no profiles. OPEN does not validate the bitstream or reserve video hardware. Configurations require nonzero dimensions up to 8192 on either axis and at most 8192 × 4352 pixels. The helper checks the coded size and its remaining aggregate picture budget when the first picture arrives.
+
+The miniport opens `\Device\KosmVdec` with a kernel handle. The graphics process uses the runtime's device escape, including in an AppContainer. A probe releases the port immediately. During playback the miniport holds it until its last decoder closes. A Media Foundation transform opening the port directly and Direct3D therefore take turns. The first opener keeps it. Close the player and query again in a fresh process when changing clients.
+
+The miniport allows four sessions per process, sixteen total and one exchange at a time. A busy table refuses a new decoder. A partial input or unread picture belongs to one device, process and token. Storage is limited to 64 MiB per process and 192 MiB in total. The compressed input limit is 16 MiB. A rejected picture closes its session. Loss of framing or an I/O timeout invalidates the connection. Opening, closing and probing have a 500 ms I/O budget, decoding five seconds. Device destruction drops the device's sessions. Power down or driver stop closes the port. After a lost connection, start a new decoder at a key frame. A VM pause that preserves the stream and makes no power transition needs no new handshake.
+
+This path copies packed NV12 into the selected texture array slice. It does not negotiate P010, IOSurface handles, encryption or downsampling. H.264 and HEVC remain available through the separate Media Foundation transform.
+
+## Test in a disposable Windows ARM64 clone
+
+Use a clone with the matching full Kosmodrom graphics package and KosmStream already installed. Leave the host application, bus driver, Media Foundation registration, port permissions and the other graphics DLLs as they are. Reserve the files below for that clone. No signing key or kit file needs to cross machines.
+
+1. Copy the following into a fresh `C:\dxva` directory. From `ROOT/build/ruxnwddm` take `ruxnwddm.sys`, `ruxnumd.dll` (ARM64X), `ruxnumd32.dll` and `d3d11vdec.exe`. Add [d3d11vdec-sign.ps1](../../../tests/windows-pvg/d3d11vdec-sign.ps1) and [d3d11vdec-check.ps1](../../../tests/windows-pvg/d3d11vdec-check.ps1). For the examples below include `vp9_720p60.vp9`, its `.idx` and `.hashes`, plus `av1_4k60.av1`, its `.dxva` and `.hashes` on an AV1 Mac.
+2. Use elevated Windows PowerShell. If [test signing](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option) is off, run `bcdedit.exe /set testsigning on` and restart the clone. If Secure Boot policy prevents this, use a test clone configured for test signing. Do not change the original VM.
+3. In the clone run the commands below. The first script exports the installed display package to `original`, copies it to `driver` and replaces only the three driver binaries. It creates a seven-day, non-exportable signing key in the clone, [trusts the public certificate locally](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-test-certificate-on-a-test-computer), signs the three files, rebuilds `ruxnwddm-full.cat` over the resulting package and signs the catalog. The test executable stays outside the package.
+
+```powershell
+Set-Location C:\dxva
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\d3d11vdec-sign.ps1
+if ($LASTEXITCODE) { throw 'Signing failed' }
+pnputil.exe /add-driver .\driver\ruxnwddm-full.inf /install
+```
+
+[PNPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) can stage a package and leave the existing version selected. If necessary use Device Manager → Display adapters → Kosmodrom → Update driver → Browse my computer → Let me pick → Have Disk and select `C:\dxva\driver\ruxnwddm-full.inf`. Restart the clone. Verify the three hashes against the active package before testing.
+
+```powershell
+Set-Location C:\dxva
+$sys = (Get-CimInstance Win32_SystemDriver -Filter "Name='ruxnwddm'").PathName
+$dir = Split-Path ($sys -replace '^\\SystemRoot', $env:SystemRoot)
+foreach ($file in 'ruxnwddm.sys','ruxnumd.dll','ruxnumd32.dll') {
+    if ((Get-FileHash "$dir\$file").Hash -ne (Get-FileHash ".\driver\$file").Hash) {
+        throw "Wrong active package for $file"
+    }
+}
+.\d3d11vdec.exe --list
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\d3d11vdec-check.ps1
+```
+
+Expect one unencrypted configuration per supported profile at 1920 × 1080 and 3840 × 2160, raw 1, minimum 16 surfaces, decoder-specific flags 0, NV12 output and no P010. Expect no configuration at 8192 × 8192. The check compares every visible frame with a software reference. The probe reads a single NV12 array slice through a staging texture, hashing active bytes only, Y then UV. `decode_ms` excludes CPU readback and hashing. An AV1 show-existing frame reuses an earlier slice with zero decode time.
+
+Individual tests can also run from a normal user account.
+
+```powershell
+.\d3d11vdec.exe vp9 vp9_720p60.vp9 1280 720
+.\d3d11vdec.exe --submit1 av1 av1_4k60.av1 3840 2160
+.\d3d11vdec.exe --two vp9 vp9_720p60.vp9 1280 720 30
+.\d3d11vdec.exe --exit vp9 vp9_720p60.vp9 1280 720
+.\d3d11vdec.exe vp9 vp9_720p60.vp9 1280 720 10
+```
+
+`--two` starts a second process using SubmitDecoderBuffers1 and waits for both decoders to open. Compare both sequences. `--exit` deliberately terminates the first process during its third submission with code 77. The next process must open and decode. Also try pausing and resuming during playback, probing while `vtprobe.exe --play` holds the stream and after it exits, and playing a clear VP9 or AV1 clip with the browser sandbox enabled. Check the codec and selected decoder in `edge://media-internals` or `chrome://media-internals`. A profile list alone does not establish hardware playback. Discard the clone after testing to remove its temporary trust and driver changes.
+
+## Reproduce the reference files on macOS
+
+Start at the repository root with `ROOT` pointing at the build root, `S` at the samples and `FFMPEG` at FFmpeg with the trace_headers bitstream filter. Use Python 3.10 or later with PyAV, NumPy, libvpx and dav1d. The VP9 and AV1 files each have a sibling `.idx` with byte offset, length and presentation time per packet. `av1-index.py` extracts picture parameters and tile positions for fixed-size, single-tile test clips. The driver accepts multiple tiles. The AV1 sidecar begins with DXA1 and two little-endian 32-bit dimensions, then a 32-bit file offset, 32-bit length and a 912-byte DXVA picture per record. A zero length selects an existing view.
+
+```sh
+D=guest/drivers/windows-pvg/ruxnwddm
+T=tests/windows-pvg
+inc="$ROOT/.tools/llvm-mingw/generic-w64-mingw32/include"
+LLD_LINK="$ROOT/.tools/llvm-mingw/bin/lld-link" sh "$D/build.sh" "$ROOT"
+sh mac/vdec/build.sh "$ROOT"
+python3 "$T/av1-index.py" "$FFMPEG" "$S/av1_4k60.av1" 3840 2160 "$ROOT/av1_4k60.av1.dxva"
+cc -std=c17 -O2 -Wall -Wextra -Werror -idirafter "$inc" -dynamiclib "$T/dxva-host.c" -o "$ROOT/dxva-host.dylib"
+python3 "$T/dxva-host.py" "$ROOT" "$S/vp9_720p60.vp9" 1280 720
+python3 "$T/dxva-host.py" "$ROOT" "$S/av1_4k60.av1" 3840 2160 "$ROOT/av1_4k60.av1.dxva"
+for test in vdec-mux dxva-mutate; do
+    cc -std=c17 -O1 -g -Wall -Wextra -Werror -idirafter "$inc" -fsanitize=address,undefined \
+       -fno-sanitize-recover=all "$T/$test.c" -o "$ROOT/$test"
+    "$ROOT/$test"
+done
+```
+
+The harness substitutes a local socket for the Windows kernel transport. It compares all visible NV12 bytes, including show-existing frames, and writes FNV-1a hashes into `ROOT`. For the two example clips the first and last hashes are `414be6d21388feb6` and `e0f2d1dfe01cee7c` (120 VP9 pictures), `050c691807c436cc` and `cac7275ceb64a5cb` (360 AV1 pictures). The comparison does not exercise the Windows runtime or the texture upload.
