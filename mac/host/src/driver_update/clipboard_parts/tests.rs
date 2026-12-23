@@ -129,11 +129,11 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     }
     assert_eq!(
         parse("guesthouse: clipboard-helper ok ready-v9").helper,
-        Some(Said::HelperIn { sign_in: false, version: 7 })
+        Some(Said::HelperIn { sign_in: false, version: 9 })
     );
     assert_eq!(
         parse("guesthouse: clipboard-helper ok sign-in-v9").helper,
-        Some(Said::HelperIn { sign_in: true, version: 7 })
+        Some(Said::HelperIn { sign_in: true, version: 9 })
     );
 }
 
