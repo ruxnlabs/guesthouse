@@ -87,6 +87,7 @@ void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
 @end
 
 NSMenu * _Nullable GHAppsDockMenu(void);
+NSMenu *GHAppsBuildMainMenu(void);
 BOOL GHAppsActive(void);
 BOOL GHAppWindowFocused(void);
 @class GHScreenView;

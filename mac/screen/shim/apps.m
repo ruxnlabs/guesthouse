@@ -29,6 +29,7 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 - (void)requestFocus;
 - (void)activateForInput;
 - (void)acceptFocus;
+- (void)sendMenuShortcut:(unichar)ch;
 @end
 
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
@@ -187,6 +188,30 @@ static unichar shortcutChar(NSEvent *event, const UCKeyboardLayout *asciiLayoutO
     if (c >= 'A' && c <= 'Z') c = (unichar)(c + ('a' - 'A'));
     if ((c >= 'a' && c <= 'z') || c == ',' || c == '`' || c == '\t') return c;
     return ansiFallbackChar(event.keyCode);
+}
+
+static uint16_t keyCodeForShortcutChar(unichar ch, const UCKeyboardLayout *asciiLayoutOverride) {
+    if (ch >= 'A' && ch <= 'Z') ch = (unichar)(ch + ('a' - 'A'));
+    const UCKeyboardLayout *layout = asciiLayoutOverride;
+    TISInputSourceRef owned = NULL;
+    if (!layout) {
+        owned = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        layout = layoutDataOf(owned);
+    }
+    uint16_t found = 0xFFFF;
+    if (layout) {
+        for (uint16_t code = 0; code < 0x36; code++) {
+            unichar c = translateKeyCode(code, 0, layout);
+            if (c >= 'A' && c <= 'Z') c = (unichar)(c + ('a' - 'A'));
+            if (c == ch) { found = code; break; }
+        }
+    }
+    if (owned) CFRelease(owned);
+    if (found != 0xFFFF) return found;
+    for (uint16_t code = 0; code < 0x36; code++) {
+        if (ansiFallbackChar(code) == ch) return code;
+    }
+    return 0xFFFF;
 }
 
 static BOOL isInputMethodActive(void) {
@@ -546,6 +571,14 @@ static BOOL isPrintableText(NSString *text) {
     [self syncModifiers:flags includeOption:_altForwarded];
 }
 
+- (void)sendMenuShortcut:(unichar)ch {
+    if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue]) return;
+    uint16_t code = keyCodeForShortcutChar(ch, NULL);
+    if (code == 0xFFFF) return;
+    if (![_cell[@"focus"] boolValue]) [self requestFocus];
+    [self sendChordCtrl:YES shift:NO key:code restoreFlags:NSEvent.modifierFlags];
+}
+
 // NSTextInputClient: handles Mac Option characters, dead keys and macOS input methods.
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
@@ -599,9 +632,22 @@ static BOOL isPrintableText(NSString *text) {
         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
     BOOL optOnly = (mods & NSEventModifierFlagOption) &&
         !(mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl));
+    BOOL hadMarked = _markedText.length > 0;
+    if (optOnly && !hadMarked) {
+        BOOL hasShift = (mods & NSEventModifierFlagShift) != 0;
+        uint16_t code = event.keyCode;
+        // Option+arrows move/select by word or paragraph; Option+Backspace/Delete erase a word.
+        if (code >= 0x7B && code <= 0x7E) {
+            [self sendChordCtrl:YES shift:hasShift key:code restoreFlags:event.modifierFlags];
+            return;
+        }
+        if (!hasShift && (code == 0x33 || code == 0x75)) {
+            [self sendChordCtrl:YES shift:NO key:code restoreFlags:event.modifierFlags];
+            return;
+        }
+    }
     BOOL deadKey = !(mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) &&
         event.characters.length == 0;
-    BOOL hadMarked = _markedText.length > 0;
     BOOL useText = optOnly || deadKey || hadMarked ||
         (!(mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) && isInputMethodActive());
     if (useText) {
@@ -654,24 +700,78 @@ static BOOL isPrintableText(NSString *text) {
     }
     NSEventModifierFlags mods = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (!(mods & NSEventModifierFlagCommand)) return NO;
+    // macOS keeps its own application, hide, minimize, settings and window-switch shortcuts.
+    if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'w') {
         if (!event.isARepeat && windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue])
             [self.window performClose:nil];
         return YES;
     }
-    // Let macOS keep its window and application shortcuts. The common editing
-    // shortcuts use Control in a Windows application.
-    if (mods == NSEventModifierFlagCommand && key.length == 1 && [@"acvxzsyfw" containsString:key]) {
+    if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'z') {
         if ([self deferKey:event]) return YES;
-        if (event.isARepeat && ch == 'w') return YES;
+        [self sendChordCtrl:YES shift:NO key:keyCodeForShortcutChar('y', NULL) restoreFlags:event.modifierFlags];
+        return YES;
+    }
+    // Command+arrows jump to line or document boundaries (and extend selection with Shift).
+    if (mods == NSEventModifierFlagCommand || mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+        BOOL hasShift = (mods & NSEventModifierFlagShift) != 0;
+        uint16_t code = event.keyCode;
+        if (code == 0x7B || code == 0x7C || code == 0x7D || code == 0x7E) {
+            if ([self deferKey:event]) return YES;
+            BOOL doc = (code == 0x7E || code == 0x7D);
+            uint16_t target = (code == 0x7B || code == 0x7E) ? 0x73 : 0x77; // Home / End
+            [self sendChordCtrl:doc shift:hasShift key:target restoreFlags:event.modifierFlags];
+            return YES;
+        }
+        if (!hasShift && code == 0x33) {
+            // Command+Backspace deletes from the caret to the start of the line.
+            if ([self deferKey:event]) return YES;
+            [self sendChordCtrl:NO shift:YES key:0x73 restoreFlags:0];
+            [self sendChordCtrl:NO shift:NO key:0x33 restoreFlags:event.modifierFlags];
+            return YES;
+        }
+    }
+    // Common editing, tab and document shortcuts map Command to Control in Windows.
+    if (mods == NSEventModifierFlagCommand && key.length == 1 && [@"acvxzsyfntwpro" containsString:key]) {
+        if ([self deferKey:event]) return YES;
+        if (event.isARepeat && [@"wntops" containsString:key]) return YES;
         [self sendChordCtrl:YES shift:NO key:event.keyCode restoreFlags:event.modifierFlags];
+        return YES;
+    }
+    if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
+        key.length == 1 && [@"acvxsfntpro" containsString:key]) {
+        if ([self deferKey:event]) return YES;
+        if (event.isARepeat && [@"ntops" containsString:key]) return YES;
+        [self sendChordCtrl:YES shift:YES key:event.keyCode restoreFlags:event.modifierFlags];
         return YES;
     }
     return NO;
 }
 @end
 
-@interface GHAppMenu : NSObject
+static GHCellView *frontOsmoseView(void) {
+    if (!windows || blocked || suspended) return nil;
+    NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
+    if (!w || w.attachedSheet || ![windows.allValues containsObject:w]) return nil;
+    GHCellView *v = viewOf(w);
+    if (!v.cell || [v.cell[@"popup"] boolValue] ||
+        [v.cell[@"state"] isEqual:@"covered"] || [v.cell[@"state"] isEqual:@"minimized"]) {
+        return nil;
+    }
+    return v;
+}
+
+static NSImage *menuIcon(NSImage *icon) {
+    if (!icon) return nil;
+    NSImage *small = [icon copy];
+    small.size = NSMakeSize(16, 16);
+    return small;
+}
+
+static NSString *menuTitle(NSString *title);
+
+@interface GHAppMenu : NSObject <NSMenuDelegate, NSMenuItemValidation>
 @end
 @implementation GHAppMenu
 - (void)desktop:(id)sender { (void)sender; ask(@"command", @"desktop"); }
@@ -686,8 +786,198 @@ static BOOL isPrintableText(NSString *text) {
         [viewOf(windows[key]) activateForInput];
     }
 }
+- (void)raiseWindow:(NSMenuItem *)item {
+    NSWindow *win = item.representedObject;
+    if ([win isKindOfClass:NSWindow.class]) {
+        if (win.miniaturized) [win deminiaturize:nil];
+        [win makeKeyAndOrderFront:nil];
+    }
+}
+- (void)sendShortcut:(NSMenuItem *)item {
+    GHCellView *v = frontOsmoseView();
+    NSString *spec = item.representedObject;
+    if (v && [spec isKindOfClass:NSString.class] && spec.length) {
+        [v sendMenuShortcut:[spec characterAtIndex:0]];
+    }
+}
+- (void)sendMacClipboard:(id)sender {
+    (void)sender;
+    GHCellView *v = frontOsmoseView();
+    if (v) {
+        if ([v.cell[@"focus"] boolValue]) GHSendClipboard(v.window, v.cb);
+        return;
+    }
+    if (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet) {
+        GHSendClipboard(cursorHost.window, cursorHost.cb);
+    }
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(sendShortcut:)) return frontOsmoseView() != nil;
+    if (item.action == @selector(sendMacClipboard:)) {
+        return frontOsmoseView() != nil ||
+               (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet);
+    }
+    if (item.action == @selector(desktop:)) return GHAppsActive();
+    if (item.action == @selector(raise:)) return !blocked && !suspended;
+    return YES;
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    BOOL osmose = GHAppsActive();
+    if ([menu.title isEqualToString:@"File"]) {
+        [menu itemWithTag:101].hidden = !osmose;
+        [menu itemWithTag:102].keyEquivalentModifierMask = osmose
+            ? (NSEventModifierFlagCommand | NSEventModifierFlagShift)
+            : NSEventModifierFlagCommand;
+        return;
+    }
+    if (![menu.title isEqualToString:@"Window"]) return;
+    [menu itemWithTag:201].hidden = !osmose;
+    for (NSInteger i = menu.numberOfItems - 1; i >= 0; i--) {
+        if ([menu itemAtIndex:i].tag == 202) [menu removeItemAtIndex:i];
+    }
+    if (osmose) {
+        NSMutableArray<NSString *> *shown = [NSMutableArray array];
+        for (NSString *key in windows) {
+            if (!covered[key] && ![viewOf(windows[key]).cell[@"popup"] boolValue]) [shown addObject:key];
+        }
+        [shown sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            NSComparisonResult r = [windows[a].title localizedCaseInsensitiveCompare:windows[b].title];
+            return r != NSOrderedSame ? r : [a compare:b];
+        }];
+        NSArray<NSString *> *hidden = [covered.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            NSComparisonResult r = [covered[a] localizedCaseInsensitiveCompare:covered[b]];
+            return r != NSOrderedSame ? r : [a compare:b];
+        }];
+        if (shown.count || hidden.count) {
+            NSMenuItem *sep = [NSMenuItem separatorItem];
+            sep.tag = 202;
+            [menu addItem:sep];
+        }
+        for (NSString *key in shown) {
+            NSWindow *win = windows[key];
+            NSMenuItem *it = [menu addItemWithTitle:menuTitle(win.title) action:@selector(raise:) keyEquivalent:@""];
+            it.target = self;
+            it.representedObject = key;
+            it.image = menuIcon(viewOf(win).icon);
+            it.state = (win == NSApp.keyWindow) ? NSControlStateValueOn : NSControlStateValueOff;
+            it.tag = 202;
+        }
+        for (NSString *key in hidden) {
+            NSMenuItem *it = [menu addItemWithTitle:menuTitle(covered[key]) action:@selector(raise:) keyEquivalent:@""];
+            it.target = self;
+            it.representedObject = key;
+            it.image = menuIcon(viewOf(windows[key]).icon);
+            it.tag = 202;
+        }
+    } else {
+        NSMutableArray<NSWindow *> *open = [NSMutableArray array];
+        for (NSWindow *w in NSApp.windows) {
+            if (w.visible && (w.styleMask & NSWindowStyleMaskTitled)) [open addObject:w];
+        }
+        if (open.count) {
+            NSMenuItem *sep = [NSMenuItem separatorItem];
+            sep.tag = 202;
+            [menu addItem:sep];
+            for (NSWindow *w in open) {
+                NSString *t = w.title.length ? w.title : @"Guesthouse Screen";
+                NSMenuItem *it = [menu addItemWithTitle:menuTitle(t) action:@selector(raiseWindow:) keyEquivalent:@""];
+                it.target = self;
+                it.representedObject = w;
+                it.state = (w == NSApp.keyWindow) ? NSControlStateValueOn : NSControlStateValueOff;
+                it.tag = 202;
+            }
+        }
+    }
+}
 @end
 static GHAppMenu *menuTarget;
+
+static NSMenuItem *addShortcutItem(NSMenu *menu, NSString *title, NSString *keyEq,
+                                   NSEventModifierFlags mask, NSString *spec) {
+    NSMenuItem *item = [menu addItemWithTitle:title action:@selector(sendShortcut:) keyEquivalent:keyEq];
+    item.target = menuTarget;
+    item.keyEquivalentModifierMask = mask;
+    item.representedObject = spec;
+    return item;
+}
+
+NSMenu *GHAppsBuildMainMenu(void) {
+    if (!menuTarget) menuTarget = [[GHAppMenu alloc] init];
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Guesthouse Screen"];
+    NSMenuItem *hide = [appMenu addItemWithTitle:@"Hide Guesthouse Screen" action:@selector(hide:) keyEquivalent:@"h"];
+    hide.target = NSApp;
+    NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
+    hideOthers.target = NSApp;
+    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    NSMenuItem *showAll = [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    showAll.target = NSApp;
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *quit = [appMenu addItemWithTitle:@"Quit Guesthouse Screen" action:@selector(terminate:) keyEquivalent:@"q"];
+    quit.target = NSApp;
+    appItem.submenu = appMenu;
+    [mainMenu addItem:appItem];
+
+    NSMenuItem *fileItem = [[NSMenuItem alloc] init];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    fileMenu.delegate = menuTarget;
+    addShortcutItem(fileMenu, @"New", @"n", NSEventModifierFlagCommand, @"n");
+    addShortcutItem(fileMenu, @"New Tab", @"t", NSEventModifierFlagCommand, @"t");
+    addShortcutItem(fileMenu, @"Open…", @"o", NSEventModifierFlagCommand, @"o");
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *closeTab = addShortcutItem(fileMenu, @"Close Tab", @"w", NSEventModifierFlagCommand, @"w");
+    closeTab.tag = 101;
+    closeTab.hidden = !GHAppsActive();
+    NSMenuItem *closeWin = [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    closeWin.keyEquivalentModifierMask = GHAppsActive()
+        ? (NSEventModifierFlagCommand | NSEventModifierFlagShift)
+        : NSEventModifierFlagCommand;
+    closeWin.tag = 102;
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    addShortcutItem(fileMenu, @"Save", @"s", NSEventModifierFlagCommand, @"s");
+    addShortcutItem(fileMenu, @"Reload", @"r", NSEventModifierFlagCommand, @"r");
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    addShortcutItem(fileMenu, @"Print…", @"p", NSEventModifierFlagCommand, @"p");
+    fileItem.submenu = fileMenu;
+    [mainMenu addItem:fileItem];
+
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    addShortcutItem(editMenu, @"Undo", @"z", NSEventModifierFlagCommand, @"z");
+    addShortcutItem(editMenu, @"Redo", @"z", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"y");
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    addShortcutItem(editMenu, @"Cut", @"x", NSEventModifierFlagCommand, @"x");
+    addShortcutItem(editMenu, @"Copy", @"c", NSEventModifierFlagCommand, @"c");
+    addShortcutItem(editMenu, @"Paste", @"v", NSEventModifierFlagCommand, @"v");
+    addShortcutItem(editMenu, @"Select All", @"a", NSEventModifierFlagCommand, @"a");
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    addShortcutItem(editMenu, @"Find…", @"f", NSEventModifierFlagCommand, @"f");
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *sendClip = [editMenu addItemWithTitle:@"Send Mac Clipboard" action:@selector(sendMacClipboard:) keyEquivalent:@"v"];
+    sendClip.target = menuTarget;
+    sendClip.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    editItem.submenu = editMenu;
+    [mainMenu addItem:editItem];
+
+    NSMenuItem *winItem = [[NSMenuItem alloc] init];
+    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    winMenu.delegate = menuTarget;
+    [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    [winMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *bringAll = [winMenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    bringAll.target = NSApp;
+    NSMenuItem *showScreen = [winMenu addItemWithTitle:@"Show Screen" action:@selector(desktop:) keyEquivalent:@""];
+    showScreen.target = menuTarget;
+    showScreen.tag = 201;
+    showScreen.hidden = !GHAppsActive();
+    winItem.submenu = winMenu;
+    [mainMenu addItem:winItem];
+
+    return mainMenu;
+}
 
 // Do not leave a hidden viewer with no way to sign in or recover if the
 // session helper is missing. No guest pixels are shown while connecting.

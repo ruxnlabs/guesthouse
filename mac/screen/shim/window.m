@@ -12,15 +12,7 @@ static GHAppDelegate *gAppDelegate = nil;
     [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory
                                      : NSApplicationActivationPolicyRegular];
 
-    NSMenu *mainMenu = [[NSMenu alloc] init];
-    NSMenuItem *appItem = [[NSMenuItem alloc] init];
-    NSMenu *appMenu = [[NSMenu alloc] init];
-    [appMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
-    [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"Quit Guesthouse Screen" action:@selector(terminate:) keyEquivalent:@"q"];
-    appItem.submenu = appMenu;
-    [mainMenu addItem:appItem];
-    NSApp.mainMenu = mainMenu;
+    NSApp.mainMenu = GHAppsBuildMainMenu();
 
     if (self.onReady) self.onReady(self.readyCtx);
 

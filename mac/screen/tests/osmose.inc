@@ -202,6 +202,9 @@ puts("Third program selectable in Dock before its first picture, then visible an
     const UCKeyboardLayout *de = layoutDataOf(deSrc);
     const UCKeyboardLayout *ru = layoutDataOf(ruSrc);
     assert(us && de && ru);
+    // Reverse lookup matches each Latin layout's Y/Z placement.
+    assert(keyCodeForShortcutChar('z', us) == 0x06 && keyCodeForShortcutChar('y', us) == 0x10);
+    assert(keyCodeForShortcutChar('z', de) == 0x10 && keyCodeForShortcutChar('y', de) == 0x06);
     // Verify real macOS uchr Option characters and dead-key composition on US and German layouts.
     assert(translateKeyCode(0x25, (optionKey >> 8) & 0xFF, de) == '@');
     assert(translateKeyCode(0x17, (optionKey >> 8) & 0xFF, de) == '[');
@@ -272,4 +275,144 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"desktop":@YES});
     CFRelease(usSrc); CFRelease(deSrc); CFRelease(ruSrc);
     puts("Osmose layout shortcuts (US/German/Russian), Cmd+W, Option chars and dead keys OK");
+}
+
+// Extended Mac shortcuts (N T W P R O, Cmd/Opt arrows & Backspace, Cmd+Shift+Z), macOS-kept keys and menu bar.
+{
+    update(&ui, @{@"begin":@YES});
+    input.cell = editor;
+    int k0 = keys, u0 = ups;
+    // All 14 Cmd+<letter> shortcuts reach Windows (A C V X Z Y S F N T W P R O).
+    const struct { uint16_t code; const char *ch; } cmdLetters[] = {
+        {0x00,"a"},{0x08,"c"},{0x09,"v"},{0x07,"x"},{0x06,"z"},{0x10,"y"},{0x01,"s"},
+        {0x03,"f"},{0x2D,"n"},{0x11,"t"},{0x0D,"w"},{0x23,"p"},{0x0F,"r"},{0x1F,"o"},
+    };
+    int expected = 0;
+    for (size_t i = 0; i < sizeof(cmdLetters)/sizeof(cmdLetters[0]); i++) {
+        NSString *s = [NSString stringWithUTF8String:cmdLetters[i].ch];
+        NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+            context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:cmdLetters[i].code];
+        assert([input performKeyEquivalent:ev]);
+        expected++;
+    }
+    // Cmd+Shift+Z -> Ctrl+Y (Redo) and Cmd+Shift+S/T/N -> Ctrl+Shift+S/T/N.
+    const struct { uint16_t code; const char *ch; } shiftLetters[] = {
+        {0x06,"z"},{0x01,"s"},{0x11,"t"},{0x2D,"n"},
+    };
+    for (size_t i = 0; i < sizeof(shiftLetters)/sizeof(shiftLetters[0]); i++) {
+        NSString *s = [NSString stringWithUTF8String:shiftLetters[i].ch];
+        NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift timestamp:0
+            windowNumber:fixture.windowNumber context:nil characters:s.uppercaseString
+            charactersIgnoringModifiers:s isARepeat:NO keyCode:shiftLetters[i].code];
+        assert([input performKeyEquivalent:ev]);
+        expected++;
+    }
+    // Cmd+Arrows (and Cmd+Shift+Arrows) map to Home/End/Ctrl+Home/Ctrl+End (+Shift).
+    for (uint16_t arrow = 0x7B; arrow <= 0x7E; arrow++) {
+        for (int sh = 0; sh <= 1; sh++) {
+            NSEventModifierFlags m = NSEventModifierFlagCommand | NSEventModifierFlagNumericPad |
+                NSEventModifierFlagFunction | (sh ? NSEventModifierFlagShift : 0);
+            NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:m timestamp:0 windowNumber:fixture.windowNumber context:nil
+                characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:arrow];
+            assert([input performKeyEquivalent:ev]);
+            expected++;
+        }
+    }
+    // Cmd+Backspace sends Shift+Home then Backspace (two key presses).
+    NSEvent *cmdBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:NO keyCode:0x33];
+    assert([input performKeyEquivalent:cmdBs]);
+    expected += 2;
+    // Option+Arrows (+Shift) and Option+Backspace / Option+Delete map to Ctrl chords without forwarding Alt.
+    for (uint16_t arrow = 0x7B; arrow <= 0x7E; arrow++) {
+        for (int sh = 0; sh <= 1; sh++) {
+            NSEventModifierFlags m = NSEventModifierFlagOption | NSEventModifierFlagNumericPad |
+                NSEventModifierFlagFunction | (sh ? NSEventModifierFlagShift : 0);
+            NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:m timestamp:0 windowNumber:fixture.windowNumber context:nil
+                characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:arrow];
+            [input keyDown:ev];
+            assert(!input.altForwarded);
+            expected++;
+        }
+    }
+    NSEvent *optBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:NO keyCode:0x33];
+    NSEvent *optDel = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagOption | NSEventModifierFlagFunction timestamp:0
+        windowNumber:fixture.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@""
+        isARepeat:NO keyCode:0x75];
+    [input keyDown:optBs];
+    [input keyDown:optDel];
+    assert(!input.altForwarded);
+    expected += 2;
+    assert(keys == k0 + expected && ups == u0 + expected);
+
+    // Command+Q, H, Opt+H, M, comma, Tab and ` stay with macOS (performKeyEquivalent returns NO).
+    const struct { uint16_t code; const char *ch; NSEventModifierFlags extra; } kept[] = {
+        {0x0C,"q",0}, {0x04,"h",0}, {0x04,"h",NSEventModifierFlagOption},
+        {0x2E,"m",0}, {0x2B,",",0}, {0x30,"\t",0}, {0x32,"`",0},
+        {0x0C,"й",0}, {0x04,"р",0}, {0x2E,"ь",0},
+    };
+    for (size_t i = 0; i < sizeof(kept)/sizeof(kept[0]); i++) {
+        NSString *s = [NSString stringWithUTF8String:kept[i].ch];
+        NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand | kept[i].extra timestamp:0
+            windowNumber:fixture.windowNumber context:nil characters:s charactersIgnoringModifiers:s
+            isARepeat:NO keyCode:kept[i].code];
+        assert(![input performKeyEquivalent:ev]);
+    }
+    assert(keys == k0 + expected && ups == u0 + expected);
+
+    // Menu bar: App, File, Edit and Window menus; File toggles Close Tab vs Close Window;
+    // Window lists open (non-popup) and covered windows; menu shortcut acts on front view.
+    NSMenu *bar = GHAppsBuildMainMenu();
+    assert(bar.numberOfItems == 4);
+    NSMenu *fileMenu = [bar itemAtIndex:1].submenu;
+    NSMenu *editMenu = [bar itemAtIndex:2].submenu;
+    NSMenu *winMenu = [bar itemAtIndex:3].submenu;
+    assert([fileMenu.title isEqual:@"File"] && [editMenu.title isEqual:@"Edit"] && [winMenu.title isEqual:@"Window"]);
+    [fileMenu.delegate menuNeedsUpdate:fileMenu];
+    assert(![fileMenu itemWithTag:101].hidden);
+    assert([fileMenu itemWithTag:102].keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagShift));
+    assert([editMenu itemWithTitle:@"Undo"] && [editMenu itemWithTitle:@"Redo"] &&
+           [editMenu itemWithTitle:@"Copy"] && [editMenu itemWithTitle:@"Paste"] &&
+           [editMenu itemWithTitle:@"Send Mac Clipboard"]);
+
+    [input sendMenuShortcut:'y'];
+    assert(keys == k0 + expected + 1 && ups == u0 + expected + 1);
+
+    NSMutableDictionary *hiddenWin = [editor mutableCopy];
+    hiddenWin[@"id"] = @"9";
+    hiddenWin[@"title"] = @"Hidden Calc";
+    hiddenWin[@"state"] = @"covered";
+    hiddenWin[@"focus"] = @NO;
+    NSMutableDictionary *popupWin = [editor mutableCopy];
+    popupWin[@"id"] = @"10";
+    popupWin[@"popup"] = @YES;
+    popupWin[@"owner"] = @"2";
+    popupWin[@"focus"] = @NO;
+    layout(@[editor, explorer, hiddenWin, popupWin]);
+    [winMenu.delegate menuNeedsUpdate:winMenu];
+    assert(![winMenu itemWithTag:201].hidden);
+    assert([winMenu indexOfItemWithRepresentedObject:@"1"] >= 0);
+    assert([winMenu indexOfItemWithRepresentedObject:@"2"] >= 0);
+    assert([winMenu indexOfItemWithRepresentedObject:@"9"] >= 0);
+    assert([winMenu indexOfItemWithRepresentedObject:@"10"] == -1);
+    int foc0 = focused;
+    [winMenu performActionForItemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"9"]];
+    assert(focused == foc0 + 1);
+
+    update(&ui, @{@"desktop":@YES});
+    [fileMenu.delegate menuNeedsUpdate:fileMenu];
+    [winMenu.delegate menuNeedsUpdate:winMenu];
+    assert([fileMenu itemWithTag:101].hidden);
+    assert([fileMenu itemWithTag:102].keyEquivalentModifierMask == NSEventModifierFlagCommand);
+    assert([winMenu itemWithTag:201].hidden);
+    puts("Osmose shortcuts (arrows, Backspace, Redo, kept Mac keys) and menu bar OK");
 }
