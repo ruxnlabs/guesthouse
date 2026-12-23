@@ -83,6 +83,16 @@ static void test_parameter_sets(void)
 	q.bScalingLists4x4[4][0] = 0;
 	assert(!dxva_h264_matrix(&iq, &q, false));
 
+	VAIQMatrixBufferHEVC hiq;
+	DXVA_Qmatrix_HEVC hq;
+	memset(&hq, 16, sizeof(hq));
+	assert(hevc_matrix(&hiq, &hq));
+	for (size_t j = 0; j < sizeof(hq); ++j) {
+		((uint8_t *)&hq)[j] = 0;
+		assert(!hevc_matrix(&hiq, &hq));
+		((uint8_t *)&hq)[j] = 16;
+	}
+
 	struct bs_writer w = {0};
 	VAPictureParameterBufferHEVC p = {0};
 	p.ReferenceFrames[0].pic_order_cnt = -3;

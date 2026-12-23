@@ -98,8 +98,11 @@ static size_t hevc_data_byte(const DXVA_PicParams_HEVC *d, const struct slice_fi
 	return r.bad || r.pos >= r.bits ? 0 : r.pos / 8;
 }
 
-static void hevc_matrix(VAIQMatrixBufferHEVC *iq, const DXVA_Qmatrix_HEVC *q)
+static bool hevc_matrix(VAIQMatrixBufferHEVC *iq, const DXVA_Qmatrix_HEVC *q)
 {
+	// DXVA_Qmatrix_HEVC consists entirely of coefficients, including DC.
+	for (size_t i = 0; i < sizeof(*q); ++i)
+		if (!((const uint8_t *)q)[i]) return false;
 	uint8_t scan4[16], scan8[64];
 	hevc_diagonal_scan(scan4, 4);
 	hevc_diagonal_scan(scan8, 8);
@@ -113,6 +116,7 @@ static void hevc_matrix(VAIQMatrixBufferHEVC *iq, const DXVA_Qmatrix_HEVC *q)
 		iq->ScalingListDC16x16[i] = q->ucScalingListDCCoefSizeID2[i];
 		if (i < 2) iq->ScalingListDC32x32[i] = q->ucScalingListDCCoefSizeID3[i];
 	}
+	return true;
 }
 
 static bool hevc_refs(VAPictureParameterBufferHEVC *p, const DXVA_PicParams_HEVC *d, unsigned *current)
@@ -251,10 +255,7 @@ static bool dxva_hevc_build(struct bs_writer *au, const DXVA_PicParams_HEVC *d, 
 	VAIQMatrixBufferHEVC iq = {0};
 	if (!count || count > DXVA_MAX_SLICES || !size || size > VDEC_MAX_AU || !hevc_params(&p, d, w, h))
 		return false;
-	if (d->scaling_list_enabled_flag) {
-		if (!q) return false;
-		hevc_matrix(&iq, q);
-	}
+	if (d->scaling_list_enabled_flag && (!q || !hevc_matrix(&iq, q))) return false;
 	unsigned current = 0;
 	if (d->num_short_term_ref_pic_sets && !hevc_refs(&p, d, &current)) return false;
 	uint32_t end = 0, pps = 0;
