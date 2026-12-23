@@ -85,7 +85,7 @@ static uint16_t physicalModifiers, sentModifiers;
 static NSMutableSet<NSNumber *> *downKeys;
 // Physical presses admitted in this focus, including keys translated to a chord or text.
 static NSMutableSet<NSNumber *> *pressedKeys;
-static NSMutableIndexSet *downButtons;
+static NSMutableDictionary<NSNumber *, GHCellView *> *downButtons;
 static id keyUpMonitor;
 static NSString *connectionNotice;
 static NSWindow *waiting;
@@ -144,7 +144,7 @@ static NSString *windowTitle(NSDictionary *cell, BOOL isPaused) {
 
 static void forgetGuestInput(void) {
     sentModifiers = 0;
-    [downButtons removeAllIndexes];
+    [downButtons removeAllObjects];
     [pressedKeys removeAllObjects];
     [downKeys removeAllObjects];
     for (NSWindow *win in windows.allValues) [viewOf(win).pendingKeys removeAllObjects];
@@ -742,9 +742,14 @@ static BOOL buttonUp(NSEventType type) {
     return type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp || type == NSEventTypeOtherMouseUp;
 }
 - (void)releaseButton:(NSInteger)button {
-    if (![downButtons containsIndex:button]) return;
-    [downButtons removeIndex:button];
+    if (!downButtons[@(button)]) return;
+    [downButtons removeObjectForKey:@(button)];
     if (_cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)button, false);
+    // A first click can finish before activation. No key window will see the modifier ups.
+    if (!downButtons.count && (!NSApp.active || !keyOsmoseWindow())) [self syncModifiers:0];
+}
+- (void)releaseButtons {
+    for (NSNumber *button in [downButtons allKeysForObject:self]) [self releaseButton:button.integerValue];
 }
 - (NSArray<GHQueuedInput *> *)takePendingInput {
     NSArray<GHQueuedInput *> *queue = _pendingKeys;
@@ -854,10 +859,12 @@ static BOOL buttonUp(NSEventType type) {
     ask(@"focus", _cell[@"id"]);
 }
 - (void)activateForInput {
-    if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue]) return;
+    if (!windows || !_cell || blocked || suspended) return;
     NSWindow *win = self.window;
-    wantedFocus = win;
+    BOOL popup = [_cell[@"popup"] boolValue];
+    if (!popup) wantedFocus = win;
     if (!NSApp.active) [NSApp activate];
+    if (popup) return;
     if (win.miniaturized) [win deminiaturize:nil];
     [win makeKeyAndOrderFront:nil];
     if (win.keyWindow) lastFocus = win;
@@ -928,6 +935,7 @@ static BOOL buttonUp(NSEventType type) {
 }
 - (void)windowWillMiniaturize:(NSNotification *)note {
     (void)note;
+    [self releaseButtons];
     [self clearPendingDrop];
     [self discardMarked];
     [self clearHovered];
@@ -1047,20 +1055,31 @@ static BOOL buttonUp(NSEventType type) {
 - (void)sendButton:(NSEvent *)event {
     NSInteger button = event.buttonNumber;
     BOOL up = buttonUp(event.type);
-    if (up && ![downButtons containsIndex:button]) return;
+    if (up && !downButtons[@(button)]) return;
     [self syncModifiers:up ? typingModifiers(physicalModifiers) : physicalModifiers];
     [self point:event];
     if (up) [self releaseButton:button];
     else if (_cb.on_mouse_button) {
-        [downButtons addIndex:button];
+        downButtons[@(button)] = self;
         _cb.on_mouse_button(_cb.ctx, (int)button, true);
     }
 }
 - (void)button:(NSEvent *)event {
     BOOL down = !buttonUp(event.type);
     if (down && wakeIfPaused(self, event)) return;
+    if (!down && _pendingKeys.count) {
+        physicalModifiers = modifierSides(event.modifierFlags, 0);
+        [self queueInput:event];
+        return;
+    }
     if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
-        self.window.miniaturized || self.window.attachedSheet) return;
+        self.window.miniaturized || self.window.attachedSheet) {
+        if (!down && downButtons[@(event.buttonNumber)] == self) {
+            [self syncModifiers:sentModifiers & modifierSides(event.modifierFlags, 0)];
+            [self releaseButton:event.buttonNumber];
+        }
+        return;
+    }
     if (down) {
         cancelPendingDropsWithReason(self, @"The drop target changed");
         [self activateForInput];
@@ -1983,6 +2002,7 @@ static void removeWindow(NSString *key) {
     if (wantedFocus == win) wantedFocus = nil;
     if (confirmedFocusView == viewOf(win)) confirmedFocusView = nil;
     [viewOf(win) clearPendingKeys];
+    [viewOf(win) releaseButtons];
     [viewOf(win).resizeTimer invalidate];
     viewOf(win).target = nil;
     viewOf(win).cell = nil;
@@ -2091,6 +2111,7 @@ static BOOL placeWindow(NSWindow *win, NSMutableSet *placing, NSMutableSet *plac
     [placed addObject:win];
     if (parent != win.parentWindow) [win.parentWindow removeChildWindow:win];
     if (popup && !parent) {
+        [view releaseButtons];
         [win orderOut:nil];
         return NO;
     }
@@ -2172,6 +2193,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         view.cell = cell;
         if (hidden || minimized) {
             [view clearPendingKeys];
+            [view releaseButtons];
             [view clearPendingDrop];
             [view discardMarked];
             [view clearHovered];
@@ -2282,7 +2304,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         physicalModifiers = sentModifiers = 0;
         downKeys = [NSMutableSet set];
         pressedKeys = [NSMutableSet set];
-        downButtons = [NSMutableIndexSet indexSet];
+        downButtons = [NSMutableDictionary dictionary];
         installKeyUpMonitor();
         errorSheetOpen = NO;
         errorSheetOwner = nil;

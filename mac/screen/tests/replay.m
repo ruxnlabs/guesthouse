@@ -8,10 +8,22 @@
 #include <unistd.h>
 
 static NSNumber *fixtureActive;
+static int activationRequests;
 @interface GHReplayApp : NSApplication
 @end
 @implementation GHReplayApp
 - (BOOL)isActive { return fixtureActive ? fixtureActive.boolValue : super.active; }
+- (void)activate {
+    if (fixtureActive) activationRequests++;
+    else [super activate];
+}
+@end
+
+@interface GHFixtureCell : GHCellView
+@property(nonatomic) BOOL resizing;
+@end
+@implementation GHFixtureCell
+- (BOOL)inLiveResize { return self.resizing || super.inLiveResize; }
 @end
 
 @interface GHReplayScreenWindow : NSWindow
@@ -262,7 +274,7 @@ int main(void) {
         fixture.becomesKeyOnlyIfNeeded = NO;
         fixture.alphaValue = 0;
         fixture.releasedWhenClosed = NO;
-        GHCellView *input = [[GHCellView alloc] initWithFrame:fixture.contentView.bounds];
+        GHFixtureCell *input = [[GHFixtureCell alloc] initWithFrame:fixture.contentView.bounds];
         input.cb = tv.cb;
         input.cell = editor;
         fixture.contentView = input;

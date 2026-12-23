@@ -1355,6 +1355,18 @@ puts("Third program selectable in Dock before its first picture, then visible an
     }
 
     NSEvent *(^mouse)(NSEventType, NSEventModifierFlags) = ^NSEvent *(NSEventType t, NSEventModifierFlags f) {
+        if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp ||
+            t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) {
+            // The NSEvent constructor always gives us button zero.
+            CGMouseButton button = t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp
+                ? kCGMouseButtonRight : kCGMouseButtonCenter;
+            CGEventRef cg = CGEventCreateMouseEvent(NULL, (CGEventType)t, CGPointMake(20, 20), button);
+            CGEventSetFlags(cg, (CGEventFlags)f);
+            NSEvent *event = [NSEvent eventWithCGEvent:cg];
+            CFRelease(cg);
+            assert(event.buttonNumber == button);
+            return event;
+        }
         return [NSEvent mouseEventWithType:t location:NSMakePoint(20, 20) modifierFlags:f timestamp:0
             windowNumber:fixture.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
     };
@@ -1534,6 +1546,61 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [input keyDown:mkKey(NSEventTypeKeyDown, 123, 0, @"\uf702", YES)];
     [input keyUp:mkKey(NSEventTypeKeyUp, 123, 0, @"\uf702", NO)];
     assert(!guest.count && !input.pendingKeys);
+    guest.count = 0;
+
+    NSMutableDictionary *popup = [editor mutableCopy];
+    [popup addEntriesFromDictionary:@{@"id":@"13", @"popup":@YES, @"parent":@"2", @"focus":@NO}];
+    layout(@[editor, popup]);
+    GHCellView *menu = viewOf(windows[@"13"]);
+    [input rightMouseDown:mouse(NSEventTypeRightMouseDown, 0)];
+    [menu mouseDown:mouse(NSEventTypeLeftMouseDown, 0)];
+    assert(guest.buttons == 3);
+    layout(@[editor]);
+    assert(guest.buttons == 2 && guest.count == 3 && !guest.events[2].down);
+    [menu mouseUp:mouse(NSEventTypeLeftMouseUp, 0)];
+    [input rightMouseUp:mouse(NSEventTypeRightMouseUp, 0)];
+    assert(!guest.buttons && guest.count == 4);
+    guest.count = 0;
+
+    [input rightMouseDown:mouse(NSEventTypeRightMouseDown, ctrl)];
+    [input otherMouseDown:mouse(NSEventTypeOtherMouseDown, ctrl)];
+    assert(guest.buttons == 6);
+    input.resizing = YES;
+    [input windowWillStartLiveResize:[NSNotification notificationWithName:NSWindowWillStartLiveResizeNotification
+                                                                  object:fixture]];
+    [input rightMouseUp:mouse(NSEventTypeRightMouseUp, ctrl)];
+    assert(guest.buttons == 4 && guest.flags == ctrl);
+    [input otherMouseUp:mouse(NSEventTypeOtherMouseUp, 0)];
+    input.resizing = NO;
+    assert(!guest.buttons && !guest.flags && guest.count == 4);
+    guest.count = 0;
+
+    // The corresponding down can also be waiting behind a key.
+    [input requestFocus];
+    [input keyDown:mkKey(NSEventTypeKeyDown, 7, 0, @"x", NO)];
+    [input keyUp:mkKey(NSEventTypeKeyUp, 7, 0, @"x", NO)];
+    [input otherMouseDown:mouse(NSEventTypeOtherMouseDown, 0)];
+    input.resizing = YES;
+    [input otherMouseUp:mouse(NSEventTypeOtherMouseUp, 0)];
+    input.resizing = NO;
+    layout(@[editor]);
+    assert(!guest.buttons && guest.count == 4 && guest.events[3].code == -3 && !guest.events[3].down);
+    guest.count = 0;
+
+    // A borderless menu can accept the first click without ever receiving flagsChanged.
+    layout(@[editor, popup]);
+    menu = viewOf(windows[@"13"]);
+    fixtureActive = @NO;
+    GHAppsApplicationActiveChanged(NO, tv.cb);
+    int beforeClick = activationRequests;
+    [menu mouseDown:mouse(NSEventTypeLeftMouseDown, leftAlt)];
+    [menu mouseUp:mouse(NSEventTypeLeftMouseUp, leftAlt)];
+    assert(activationRequests == beforeClick + 1);
+    assert(guest.count == 2 && guest.events[0].flags == leftAlt);
+    assert(!guest.buttons && !guest.flags);
+    fixtureActive = @YES;
+    GHAppsApplicationActiveChanged(YES, tv.cb);
+    layout(@[editor]);
     guest.count = 0;
 
     // Keep an independent transcript of physical input. Only clicks before the first
