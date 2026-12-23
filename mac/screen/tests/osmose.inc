@@ -1355,6 +1355,18 @@ puts("Third program selectable in Dock before its first picture, then visible an
     }
 
     NSEvent *(^mouse)(NSEventType, NSEventModifierFlags) = ^NSEvent *(NSEventType t, NSEventModifierFlags f) {
+        if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp ||
+            t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp) {
+            // The NSEvent constructor always gives us button zero.
+            CGMouseButton button = t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp
+                ? kCGMouseButtonRight : kCGMouseButtonCenter;
+            CGEventRef cg = CGEventCreateMouseEvent(NULL, (CGEventType)t, CGPointMake(20, 20), button);
+            CGEventSetFlags(cg, (CGEventFlags)f);
+            NSEvent *event = [NSEvent eventWithCGEvent:cg];
+            CFRelease(cg);
+            assert(event.buttonNumber == button);
+            return event;
+        }
         return [NSEvent mouseEventWithType:t location:NSMakePoint(20, 20) modifierFlags:f timestamp:0
             windowNumber:fixture.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
     };
@@ -1402,11 +1414,11 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [input mouseDown:mouse(NSEventTypeLeftMouseDown, 0)];
         [input keyDown:mkKey(NSEventTypeKeyDown, 7, 0, @"x", NO)];
         [input mouseUp:mouse(NSEventTypeLeftMouseUp, 0)];
-        assert(guest.button && guest.count == 1);
+        assert(guest.buttons && guest.count == 1);
         update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
         [input keyUp:mkKey(NSEventTypeKeyUp, 7, 0, @"x", NO)];
         layout(@[editor]);
-        assert(!guest.button && guest.count == 2 && guest.events[1].code == -1 && !guest.events[1].down);
+        assert(!guest.buttons && guest.count == 2 && guest.events[1].code == -1 && !guest.events[1].down);
         guest.count = 0;
     }
 
@@ -1444,6 +1456,153 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, 0, @"", NO)];
         guest.count = 0;
     }
+    // The wake click can be the only event telling us which Shift is down.
+    update(&ui, pause);
+    [input mouseDown:mouse(NSEventTypeLeftMouseDown, shift)];
+    update(&ui, resume);
+    layout(@[editor]);
+    assert(guest.flags == shift && !guest.buttons);
+    [input mouseUp:mouse(NSEventTypeLeftMouseUp, shift)];
+    [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+
+    fixtureActive = @YES;
+    GHScreenView *screen = [[GHScreenView alloc] initWithFrame:fixture.contentView.bounds];
+    screen.cb = tv.cb;
+    screen.windowObservers = [NSMutableArray array];
+    NSWindow *desktop = [[GHReplayScreenWindow alloc] initWithContentRect:NSMakeRect(-10000, -10000, 250, 100)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    desktop.releasedWhenClosed = NO;
+    desktop.alphaValue = 0;
+    desktop.contentView = screen;
+    GHScreenUI screenUI = {.window = desktop, .view = screen, .presenter = ui.presenter};
+    bridgeUI = &screenUI;
+    void (^drain)(void) = ^{
+        __block BOOL done = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ done = YES; });
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:1];
+        while (!done && limit.timeIntervalSinceNow > 0) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:limit];
+        }
+        assert(done);
+    };
+    void (^endPrompt)(void) = ^{
+        update(bridgeUI, @{@"blocked":@YES, @"cells":@[editor]});
+        captureKeyboard(NULL);
+        drain();
+        assert(desktop.visible && desktop.firstResponder == screen && bridgeCaptured && !GHAppsOwnKeyboard());
+        update(bridgeUI, @{@"blocked":@NO, @"cells":@[editor]});
+        assert(!desktop.visible && [input hasConfirmedFocus] && bridgeCaptured && GHAppsOwnKeyboard());
+    };
+    // Hiding the desktop queues a responder change. By the time it runs, Shift belongs to Notepad.
+    endPrompt();
+    [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, shift, @"", NO)];
+    assert(guest.flags == shift);
+    drain();
+    assert(desktop.firstResponder != screen && bridgeCaptured && guest.flags == shift);
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidResignKeyNotification object:desktop];
+    assert(bridgeCaptured && GHAppsOwnKeyboard() && guest.flags == shift);
+    [input keyDown:mkKey(NSEventTypeKeyDown, 11, shift, @"B", NO)];
+    [input keyUp:mkKey(NSEventTypeKeyUp, 11, shift, @"B", NO)];
+    assert(guest.count == 2 && guest.events[0].code == 11 && guest.events[0].flags == shift);
+    [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+    guest.count = 0;
+
+    // A second prompt can arrive before AppKit has finished hiding the first.
+    endPrompt();
+    endPrompt();
+    drain();
+    assert(bridgeCaptured && GHAppsOwnKeyboard());
+
+    // A short pause releases the bridge before a suspended notice reaches the viewer.
+    [input mouseDown:mouse(NSEventTypeLeftMouseDown, shift)];
+    [input keyDown:mkKey(NSEventTypeKeyDown, 123, shift, @"\uf702", NO)];
+    assert(guest.buttons && guest.held[123] && guest.flags == shift);
+    bridgePaused = true;
+    releaseKeyboard(NULL, false);
+    drain();
+    assert(!bridgeCaptured && !GHAppsOwnKeyboard() && !sentModifiers);
+    assert(!downKeys.count && !pressedKeys.count && !downButtons.count);
+    [input keyDown:mkKey(NSEventTypeKeyDown, 7, shift, @"X", NO)];
+    assert(!pressedKeys.count && !downKeys.count && !sentModifiers);
+    bridgePaused = false;
+    [input keyDown:mkKey(NSEventTypeKeyDown, 7, shift, @"X", YES)];
+    [input keyUp:mkKey(NSEventTypeKeyUp, 7, shift, @"X", NO)];
+    [input keyDown:mkKey(NSEventTypeKeyDown, 123, shift, @"\uf702", YES)];
+    [input keyUp:mkKey(NSEventTypeKeyUp, 123, shift, @"\uf702", NO)];
+    [input mouseUp:mouse(NSEventTypeLeftMouseUp, shift)];
+    [input keyDown:mkKey(NSEventTypeKeyDown, 11, shift, @"B", NO)];
+    [input keyUp:mkKey(NSEventTypeKeyUp, 11, shift, @"B", NO)];
+    assert(bridgeCaptured && GHAppsOwnKeyboard() && guest.count == 4);
+    assert(guest.events[2].code == 11 && guest.events[2].flags == shift);
+    [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+    guest.count = 0;
+
+    // A pause during the handoff also invalidates the waiting press.
+    [input requestFocus];
+    [input keyDown:mkKey(NSEventTypeKeyDown, 123, 0, @"\uf702", NO)];
+    assert(input.pendingKeys.count == 1);
+    releaseKeyboard(NULL, false);
+    layout(@[editor]);
+    [input keyDown:mkKey(NSEventTypeKeyDown, 123, 0, @"\uf702", YES)];
+    [input keyUp:mkKey(NSEventTypeKeyUp, 123, 0, @"\uf702", NO)];
+    assert(!guest.count && !input.pendingKeys);
+    guest.count = 0;
+
+    NSMutableDictionary *popup = [editor mutableCopy];
+    [popup addEntriesFromDictionary:@{@"id":@"13", @"popup":@YES, @"parent":@"2", @"focus":@NO}];
+    layout(@[editor, popup]);
+    GHCellView *menu = viewOf(windows[@"13"]);
+    [input rightMouseDown:mouse(NSEventTypeRightMouseDown, 0)];
+    [menu mouseDown:mouse(NSEventTypeLeftMouseDown, 0)];
+    assert(guest.buttons == 3);
+    layout(@[editor]);
+    assert(guest.buttons == 2 && guest.count == 3 && !guest.events[2].down);
+    [menu mouseUp:mouse(NSEventTypeLeftMouseUp, 0)];
+    [input rightMouseUp:mouse(NSEventTypeRightMouseUp, 0)];
+    assert(!guest.buttons && guest.count == 4);
+    guest.count = 0;
+
+    [input rightMouseDown:mouse(NSEventTypeRightMouseDown, ctrl)];
+    [input otherMouseDown:mouse(NSEventTypeOtherMouseDown, ctrl)];
+    assert(guest.buttons == 6);
+    input.resizing = YES;
+    [input windowWillStartLiveResize:[NSNotification notificationWithName:NSWindowWillStartLiveResizeNotification
+                                                                  object:fixture]];
+    [input rightMouseUp:mouse(NSEventTypeRightMouseUp, ctrl)];
+    assert(guest.buttons == 4 && guest.flags == ctrl);
+    [input otherMouseUp:mouse(NSEventTypeOtherMouseUp, 0)];
+    input.resizing = NO;
+    assert(!guest.buttons && !guest.flags && guest.count == 4);
+    guest.count = 0;
+
+    // The corresponding down can also be waiting behind a key.
+    [input requestFocus];
+    [input keyDown:mkKey(NSEventTypeKeyDown, 7, 0, @"x", NO)];
+    [input keyUp:mkKey(NSEventTypeKeyUp, 7, 0, @"x", NO)];
+    [input otherMouseDown:mouse(NSEventTypeOtherMouseDown, 0)];
+    input.resizing = YES;
+    [input otherMouseUp:mouse(NSEventTypeOtherMouseUp, 0)];
+    input.resizing = NO;
+    layout(@[editor]);
+    assert(!guest.buttons && guest.count == 4 && guest.events[3].code == -3 && !guest.events[3].down);
+    guest.count = 0;
+
+    // A borderless menu can accept the first click without ever receiving flagsChanged.
+    layout(@[editor, popup]);
+    menu = viewOf(windows[@"13"]);
+    fixtureActive = @NO;
+    GHAppsApplicationActiveChanged(NO, tv.cb);
+    int beforeClick = activationRequests;
+    [menu mouseDown:mouse(NSEventTypeLeftMouseDown, leftAlt)];
+    [menu mouseUp:mouse(NSEventTypeLeftMouseUp, leftAlt)];
+    assert(activationRequests == beforeClick + 1);
+    assert(guest.count == 2 && guest.events[0].flags == leftAlt);
+    assert(!guest.buttons && !guest.flags);
+    fixtureActive = @YES;
+    GHAppsApplicationActiveChanged(YES, tv.cb);
+    layout(@[editor]);
+    guest.count = 0;
+
     // Keep an independent transcript of physical input. Only clicks before the first
     // keystroke survive a failed handoff. A fixed sequence makes each trial reproducible.
     uint32_t seed = 0x52bad17;
@@ -1452,7 +1611,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         NSString *chars[] = {@"x", @"\uf702"};
         bool held[] = {false, false};
         NSEventModifierFlags mods = 0;
-        Stroke expected[32];
+        Stroke expected[40];
         size_t count = 0, immediate = 0;
         [input requestFocus];
         for (int step = 0; step < 12; step++) {
@@ -1510,6 +1669,51 @@ puts("Third program selectable in Dock before its first picture, then visible an
                 expected[count++] = (Stroke){code[i], false, false, mods};
             }
         }
+        // Interrupt each kind of handoff with the modifiers still held.
+        unsigned interruption = trial / 4 % 4;
+        if (interruption < 2) {
+            [input keyDown:mkKey(NSEventTypeKeyDown, 123, mods, @"\uf702", NO)];
+            expected[count++] = (Stroke){123, true, false, mods};
+            if (interruption == 0) {
+                endPrompt();
+                expected[count++] = (Stroke){123, false, false, mods};
+                drain();
+            } else {
+                // Resume and type before the main queue processes the off-thread release.
+                bridgePaused = true;
+                dispatch_semaphore_t released = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                    releaseKeyboard(NULL, false);
+                    dispatch_semaphore_signal(released);
+                });
+                assert(!dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+                assert(!bridgeCaptured && !GHAppsOwnKeyboard());
+                bridgePaused = false;
+            }
+            [input keyDown:mkKey(NSEventTypeKeyDown, 123, mods, @"\uf702", YES)];
+            [input keyUp:mkKey(NSEventTypeKeyUp, 123, mods, @"\uf702", NO)];
+        } else if (interruption == 2) {
+            layout(@[editor, popup]);
+            GHCellView *view = viewOf(windows[@"13"]);
+            [view mouseDown:mouse(NSEventTypeLeftMouseDown, mods)];
+            layout(@[editor]);
+            assert(!guest.buttons);
+            if (seed & 0x100) [view mouseUp:mouse(NSEventTypeLeftMouseUp, mods)];
+            expected[count++] = (Stroke){-1, true, false, mods};
+            expected[count++] = (Stroke){-1, false, false, mods};
+        } else {
+            [input rightMouseDown:mouse(NSEventTypeRightMouseDown, mods)];
+            input.resizing = YES;
+            [input rightMouseUp:mouse(NSEventTypeRightMouseUp, mods)];
+            input.resizing = NO;
+            expected[count++] = (Stroke){-2, true, false, mods};
+            expected[count++] = (Stroke){-2, false, false, mods};
+        }
+        [input keyDown:mkKey(NSEventTypeKeyDown, 11, mods, @"b", NO)];
+        if (interruption == 1) drain();
+        [input keyUp:mkKey(NSEventTypeKeyUp, 11, mods, @"b", NO)];
+        expected[count++] = (Stroke){11, true, false, mods};
+        expected[count++] = (Stroke){11, false, false, mods};
         if (mods & rightAlt) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, mods & ~rightAlt, @"", NO)];
         if (mods & ctrl) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, mods & shift, @"", NO)];
         if (mods & shift) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
@@ -1527,10 +1731,18 @@ puts("Third program selectable in Dock before its first picture, then visible an
             }
         }
         for (int i = 0; i < 128; i++) assert(!guest.held[i]);
-        assert(!guest.button && !guest.flags);
+        assert(!guest.buttons && !guest.flags);
+        assert(!sentModifiers && !downKeys.count && !pressedKeys.count && !downButtons.count);
+        assert(bridgeCaptured && GHAppsOwnKeyboard() && [input hasConfirmedFocus]);
         guest.count = 0;
     }
-    puts("Osmose 256 key, modifier, click and focus sequences OK");
+    puts("Osmose 256 keyboard, focus, pause, UAC, popup and resize sequences OK");
+    releaseKeyboard(NULL, false);
+    drain();
+    desktop.contentView = nil;
+    [desktop close];
+    bridgeUI = NULL;
+    fixtureActive = nil;
     recording = false;
     windows[@"2"] = savedW2;
     [fixture orderOut:nil];

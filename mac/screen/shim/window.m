@@ -2,6 +2,8 @@
 #import "screen_objc.h"
 #import <os/lock.h>
 
+extern bool GHAppsOwnKeyboard(void);
+
 static GHAppDelegate *gAppDelegate = nil;
 
 @implementation GHAppDelegate
@@ -286,6 +288,11 @@ bool gh_screen_test_drag_boundary(void) {
     else if (_emptyActionKind == 2 && _cb.on_report_problem) _cb.on_report_problem(_cb.ctx);
 }
 
+- (void)releaseKeyboard:(BOOL)resigning {
+    // Ordering out the desktop can finish after an Osmose window has taken the keyboard.
+    if (!GHAppsOwnKeyboard() && _cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, resigning);
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [_displayLink invalidate];
@@ -301,7 +308,7 @@ bool gh_screen_test_drag_boundary(void) {
     if (!win) {
         [_fastInput stop];
         if (_cb.on_live_resize) _cb.on_live_resize(_cb.ctx, false);
-        if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, false);
+        [self releaseKeyboard:NO];
         return;
     }
 
@@ -373,8 +380,8 @@ bool gh_screen_test_drag_boundary(void) {
         v.lastDrag = nil;
         [v.guestButtons removeAllIndexes];
         [v.pillView updatePointer:NSZeroPoint inside:NO pointerLocked:NO];
-        if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
-        if (v.cb.on_release_keyboard) v.cb.on_release_keyboard(v.cb.ctx, false);
+        if (!GHAppsOwnKeyboard() && v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
+        [v releaseKeyboard:NO];
         [v.fastInput updateFocusState];
     });
     watch(NSWindowWillStartLiveResizeNotification, ^(GHScreenView *v) {
@@ -606,7 +613,8 @@ bool gh_screen_test_drag_boundary(void) {
     return [super performKeyEquivalent:event];
 }
 - (BOOL)resignFirstResponder {
-    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    // The bridge clears captured before it asks AppKit to resign on its behalf.
+    if (_captured) [self releaseKeyboard:YES];
     return YES;
 }
 
