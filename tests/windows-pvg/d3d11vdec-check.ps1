@@ -30,7 +30,7 @@ function Test-Pictures {
 
 function Test-Stream {
     param([string]$Codec, [string]$Stream, [int]$Width, [int]$Height, [int]$Count)
-    Test-Pictures $Codec $Stream $Width $Height $Count
+    Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--clear')
     Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--submit1')
     Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--two')
     & .\d3d11vdec.exe --exit $Codec $Stream $Width $Height

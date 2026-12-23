@@ -518,16 +518,85 @@ static void APIENTRY clear_dsv(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILVIEW hv
 	umd_unlock(dev);
 }
 
-// ClearView names a view of any kind by its handle; a render target view
-// is the kind the compositor clears.
+// For NV12 the DDI passes integer Y, U and V in floats. The two
+// textures behind the video view use normalized components.
+static FLOAT nv12_clear_value(FLOAT value)
+{
+	return !(value > 0) ? 0 : value >= 255 ? 1 : (UINT)value / 255.0f;
+}
+
+static void clear_video_plane(UMD_DEVICE *dev, const struct umd_video_view *view, BOOL uv,
+			      const FLOAT colour[4], const D3D10_DDI_RECT *rects, UINT count)
+{
+	UMD_RESOURCE *r = view->res;
+	D3D11_RENDER_TARGET_VIEW_DESC desc = {0};
+	ID3D11RenderTargetView *rtv = NULL;
+	ID3D11Resource *plane = uv ? r->inner_uv : r->inner;
+	if (!plane) return;
+	desc.Format = r->format == DXGI_FORMAT_NV12 ? (uv ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM)
+						    : (DXGI_FORMAT)r->format;
+	if (r->array_size > 1) {
+		desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+		desc.Texture2DArray.MipSlice = view->mip_slice;
+		desc.Texture2DArray.FirstArraySlice = view->first_array;
+		desc.Texture2DArray.ArraySize = view->array_size;
+	} else {
+		desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		desc.Texture2D.MipSlice = view->mip_slice;
+	}
+	HRESULT hr = ID3D11Device1_CreateRenderTargetView(dev->inner, plane, &desc, &rtv);
+	if (FAILED(hr) || !rtv) {
+		umd_log("video ClearView RTV failed", hr);
+		return;
+	}
+	if (!count || !rects) {
+		ID3D11DeviceContext1_ClearRenderTargetView(dev->context_inner, rtv, colour);
+	} else if (!uv) {
+		ID3D11DeviceContext1_ClearView(dev->context_inner, (ID3D11View *)rtv, colour, (const D3D11_RECT *)rects, count);
+	} else {
+		for (UINT i = 0; i < count; ++i) {
+			const D3D10_DDI_RECT *rc = rects + i;
+			if (rc->right <= rc->left || rc->bottom <= rc->top || rc->right <= 0 || rc->bottom <= 0) continue;
+			D3D11_RECT half = {max(rc->left, 0) / 2, max(rc->top, 0) / 2,
+					   (LONG)(((UINT)rc->right + 1) / 2), (LONG)(((UINT)rc->bottom + 1) / 2)};
+			ID3D11DeviceContext1_ClearView(dev->context_inner, (ID3D11View *)rtv, colour, &half, 1);
+		}
+	}
+	ID3D11RenderTargetView_Release(rtv);
+}
+
+static void clear_video_view(UMD_DEVICE *dev, const struct umd_video_view *view, const FLOAT colour[4],
+			     const D3D10_DDI_RECT *rects, UINT count)
+{
+	UMD_RESOURCE *r = view ? view->res : NULL;
+	if (!r || !colour || view->mip_slice >= r->mip_levels || view->first_array >= r->array_size ||
+	    !view->array_size || view->array_size > r->array_size - view->first_array) return;
+	if (!r->opened && r->surface_token) umd_sync_write(dev, r->surface_token);
+	umd_lock(dev);
+	if (r->format == DXGI_FORMAT_NV12) {
+		FLOAT y[4] = {nv12_clear_value(colour[0])};
+		FLOAT uv[4] = {nv12_clear_value(colour[1]), nv12_clear_value(colour[2])};
+		clear_video_plane(dev, view, FALSE, y, rects, count);
+		clear_video_plane(dev, view, TRUE, uv, rects, count);
+	} else {
+		clear_video_plane(dev, view, FALSE, colour, rects, count);
+	}
+	umd_unlock(dev);
+}
+
 static void APIENTRY clear_view(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *hv, const FLOAT colour[4],
 			       const D3D10_DDI_RECT *rects, UINT count)
 {
 	UMD_DEVICE *dev = umd_device(h);
+	if (type == D3D11_1DDI_HT_VIDEODECODEROUTPUTVIEW || type == D3D11_1DDI_HT_VIDEOPROCESSORINPUTVIEW ||
+	    type == D3D11_1DDI_HT_VIDEOPROCESSOROUTPUTVIEW) {
+		umd_log("video ClearView", type);
+		clear_video_view(dev, hv, colour, rects, count);
+		return;
+	}
 	UMD_VIEW *uv = view_of(hv);
 	ID3D11View *v = inner_of(hv);
 
-	UNREFERENCED_PARAMETER(type);
 	if (!v)
 		return;
 	if (uv && uv->resource && !uv->resource->opened && uv->resource->surface_token)

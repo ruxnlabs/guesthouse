@@ -47,11 +47,6 @@ struct message {
 	struct video_request q;
 };
 
-struct decoder_view {
-	UMD_RESOURCE *res;
-	UINT slice, codec;
-};
-
 struct decoder_buffer {
 	BYTE *data;
 	UINT size;
@@ -231,15 +226,15 @@ static void APIENTRY buffer_info(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECO
 static SIZE_T APIENTRY view_size(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *d)
 {
 	(void)h; (void)d;
-	umd_log("DXVA output view size", sizeof(struct decoder_view));
-	return sizeof(struct decoder_view);
+	umd_log("DXVA output view size", sizeof(struct umd_video_view));
+	return sizeof(struct umd_video_view);
 }
 
 static HRESULT APIENTRY create_view(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *d,
 				    D3D11_1DDI_HVIDEODECODEROUTPUTVIEW hv, D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW rt)
 {
 	(void)rt;
-	struct decoder_view *v = hv.pDrvPrivate;
+	struct umd_video_view *v = hv.pDrvPrivate;
 	UMD_RESOURCE *r = d ? d->hDrvResource.pDrvPrivate : NULL;
 	if (d && r) umd_logf("DXVA view first %u count %u bind %x", d->FirstArraySlice, d->ArraySize, r->bind);
 	if (!v || !r || !r->inner || !r->inner_uv || !(r->bind & D3D11_DDI_BIND_DECODER) ||
@@ -247,7 +242,7 @@ static HRESULT APIENTRY create_view(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREA
 	    d->MipSlice || r->mip_levels != 1 || r->samples != 1) return E_INVALIDARG;
 	const struct decoder_profile *p = lookup(umd_device(h), &d->DecodeProfile);
 	if (!p) return E_INVALIDARG;
-	*v = (struct decoder_view){ r, d->FirstArraySlice, p->codec };
+	*v = (struct umd_video_view){ r, 0, d->FirstArraySlice, 1, p->codec };
 	return S_OK;
 }
 
@@ -345,12 +340,12 @@ static HRESULT APIENTRY begin_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd,
 {
 	struct decoder *d = hd.pDrvPrivate;
 	umd_log("DXVA begin", 0);
-	struct decoder_view *v = bf ? bf->hOutputView.pDrvPrivate : NULL;
+	struct umd_video_view *v = bf ? bf->hOutputView.pDrvPrivate : NULL;
 	if (!d || d->dev != umd_device(h) || d->target.inner || !v || !v->res ||
 	    v->codec != d->profile->codec || bf->ContentKeySize || bf->pContentKey ||
 	    v->res->width < d->w || v->res->height < d->h) return E_INVALIDARG;
 	if (!d->token && !start(d)) return E_FAIL;
-	d->slice = v->slice;
+	d->slice = v->first_array;
 	d->target.width = v->res->width;
 	d->target.height = v->res->height;
 	d->target.inner = v->res->inner;

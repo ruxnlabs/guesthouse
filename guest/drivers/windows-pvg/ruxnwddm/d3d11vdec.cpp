@@ -220,6 +220,33 @@ struct Video {
 		context->Unmap(staging.Get(), 0);
 		return hash;
 	}
+	// Media Foundation clears decoder views before submitting a picture.
+	// Use different chroma components to detect swapped planes and strides.
+	void check_clear()
+	{
+		ComPtr<ID3D11DeviceContext1> c;
+		CHECK(context.As(&c));
+		const FLOAT black[4] = {16, 128, 128, 255}, tint[4] = {93, 182, 75, 255};
+		const D3D11_RECT rect = {2, 4, 10, 12};
+		require(width >= 10 && height >= 12, "clear test requires at least 10x12");
+		c->ClearView(views[0].Get(), black, nullptr, 0);
+		c->ClearView(views[1].Get(), tint, nullptr, 0);
+		c->ClearView(views[0].Get(), tint, &rect, 1);
+		for (UINT slice = 0; slice < 2; ++slice) {
+			uint64_t hash = 14695981039346656037ull;
+			for (UINT row = 0; row < height + height / 2; ++row) {
+				LONG y = row < height ? row : (row - height) * 2;
+				for (LONG x = 0; x < (LONG)width; ++x) {
+					bool patch = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+					BYTE b = (BYTE)(slice || patch ? tint : black)[row < height ? 0 : 1 + x % 2];
+					hash = (hash ^ b) * 1099511628211ull;
+				}
+			}
+			require(read(slice) == hash, slice ? "full video clear failed" : "partial video clear failed");
+		}
+		puts("decoder ClearView matched both NV12 array slices");
+	}
+
 };
 
 static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool submit1, bool die)
@@ -337,11 +364,12 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 
 int wmain(int argc, wchar_t **argv)
 {
-	bool two = false, die = false, submit1 = false, debug = false;
+	bool two = false, die = false, submit1 = false, debug = false, clear = false;
 	std::wstring child;
 	int arg = 1;
 	while (arg < argc && !wcsncmp(argv[arg], L"--", 2)) {
 		if (!wcscmp(argv[arg], L"--debug")) debug = true;
+		else if (!wcscmp(argv[arg], L"--clear")) clear = true;
 		else if (!wcscmp(argv[arg], L"--two")) two = true;
 		else if (!wcscmp(argv[arg], L"--exit")) die = true;
 		else if (!wcscmp(argv[arg], L"--submit1")) submit1 = true;
@@ -353,7 +381,7 @@ int wmain(int argc, wchar_t **argv)
 	v.open(debug);
 	if (arg == argc) return 0;
 	require(argc - arg == 4 || argc - arg == 5,
-		"d3d11vdec [--debug] [--two] [--exit] [--submit1] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
+		"d3d11vdec [--debug] [--clear] [--two] [--exit] [--submit1] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
 	UINT codec = !wcscmp(argv[arg], L"vp9") ? VDEC_CODEC_VP9 :
 		     !wcscmp(argv[arg], L"av1") ? VDEC_CODEC_AV1 :
 		     !wcscmp(argv[arg], L"h264") ? VDEC_CODEC_H264 :
@@ -363,6 +391,7 @@ int wmain(int argc, wchar_t **argv)
 	UINT limit = argc - arg == 5 ? (UINT)_wtoi(argv[arg+4]) : UINT_MAX;
 	require(video_size(w, h) && !((w | h) & 1), "expected even NV12 size");
 	v.create(codec, w, h);
+	if (clear) v.check_clear();
 	PROCESS_INFORMATION pi = {};
 	if (two && child.empty()) {
 		std::wstring name = L"Local\\d3d11vdec-" + std::to_wstring(GetCurrentProcessId());
