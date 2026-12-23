@@ -123,15 +123,28 @@ static void publishTargets(GHMetalPresenter *presenter, GHScreenCallbacks cb) {
 static void placeWindows(NSArray<NSWindow *> *ordered);
 static void rememberWindow(NSWindow *win);
 static NSRect insideScreen(NSRect frame, NSRect area);
+static void cancelBlur(void);
 
 static void applyFocus(void) {
     NSWindow *win = wantedFocus;
     if (!win || win == lastFocus || !NSApp.active || suspended || blocked || layingOut ||
         !win.visible || win.miniaturized || !viewOf(win).target) return;
-    viewOf(win).syncing = YES;
+    GHCellView *view = viewOf(win);
+    BOOL alreadyKey = win.keyWindow;
+    view.syncing = YES;
     [win makeKeyAndOrderFront:nil];
-    viewOf(win).syncing = NO;
-    if (win.keyWindow) lastFocus = win;
+    view.syncing = NO;
+    if (win.keyWindow) {
+        lastFocus = win;
+        if (alreadyKey) {
+            cancelBlur();
+            [win makeFirstResponder:view];
+            NSApp.applicationIconImage = dockIcon(view.icon);
+            if (view.cb.on_window_key_changed) view.cb.on_window_key_changed(view.cb.ctx, !win.attachedSheet);
+            if (view.cb.on_capture_keyboard) view.cb.on_capture_keyboard(view.cb.ctx);
+            [view tryDeliverPendingDrop];
+        }
+    }
 }
 
 static void watchVisibility(void) {
@@ -189,6 +202,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
         return;
     }
     cancelBlur();
+    if (!blocked && !suspended) applyFocus();
     if (!blocked && !suspended && GHAppWindowFocused()) {
         GHCellView *v = viewOf(NSApp.keyWindow);
         [NSApp.keyWindow makeFirstResponder:v];
@@ -596,9 +610,11 @@ static BOOL isPrintableText(NSString *text) {
 - (void)activateForInput {
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue]) return;
     NSWindow *win = self.window;
+    wantedFocus = win;
     if (!NSApp.active) [NSApp activate];
     if (win.miniaturized) [win deminiaturize:nil];
     [win makeKeyAndOrderFront:nil];
+    if (win.keyWindow) lastFocus = win;
     [win makeFirstResponder:self];
     if (![_cell[@"focus"] boolValue] || [_cell[@"state"] isEqual:@"covered"]) [self requestFocus];
 }
@@ -611,8 +627,12 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
     (void)note;
-    if (!windows || !_cell || blocked || suspended) return;
+    if (!windows || !_cell || blocked || suspended || layingOut) return;
     cancelBlur();
+    if (!_syncing) {
+        wantedFocus = self.window;
+        lastFocus = self.window;
+    }
     [self.window makeFirstResponder:self];
     if (!_syncing) [self requestFocus];
     NSApp.applicationIconImage = dockIcon(_icon);
@@ -626,9 +646,10 @@ static BOOL isPrintableText(NSString *text) {
     [self clearPendingDrop];
     [self discardMarked];
     _altForwarded = NO;
+    if (lastFocus == self.window) lastFocus = nil;
     if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
-    if (windows && _cell) scheduleBlur();
+    if (windows && _cell && !layingOut) scheduleBlur();
 }
 - (void)windowWillBeginSheet:(NSNotification *)note {
     (void)note;
@@ -1394,6 +1415,8 @@ static NSRect savedFrame(NSString *program) {
 static void removeWindow(NSString *key) {
     NSWindow *win = windows[key];
     rememberWindow(win);
+    if (lastFocus == win) lastFocus = nil;
+    if (wantedFocus == win) wantedFocus = nil;
     [viewOf(win) clearPendingKeys];
     [viewOf(win).resizeTimer invalidate];
     viewOf(win).target = nil;
@@ -1616,6 +1639,14 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     wantedFocus = windows[focus];
     if (!wantedFocus) lastFocus = nil;
     applyFocus();
+    if (!wantedFocus && !blocked && !suspended && GHAppWindowFocused()) {
+        NSWindow *keyWin = NSApp.keyWindow;
+        GHCellView *keyView = viewOf(keyWin);
+        [keyWin makeFirstResponder:keyView];
+        NSApp.applicationIconImage = dockIcon(keyView.icon);
+        if (keyView.cb.on_window_key_changed) keyView.cb.on_window_key_changed(keyView.cb.ctx, true);
+        if (keyView.cb.on_capture_keyboard) keyView.cb.on_capture_keyboard(keyView.cb.ctx);
+    }
     if (focus && !blocked) [viewOf(windows[focus]) acceptFocus];
 }
 
@@ -1644,11 +1675,13 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, false);
     } else if (msg[@"desktop"]) {
         layingOut = YES;
-        if (windows) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+        if (windows && ui->view.cb.on_release_keyboard) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
         // Make the desktop drawable before the presenter can take the last frame again.
         // A cancelled launch can still have the ordinary layer's original picture.
         if (windows && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
         for (NSString *key in windows.allKeys) removeWindow(key);
+        [hoveredCell clearHovered];
+        GHAppsSetNote(nil);
         showStatus(nil);
         if (windows) NSApp.applicationIconImage = originalIcon;
         windows = nil;
@@ -1663,15 +1696,22 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         GHScreenCallbacks cb = ui->view.cb;
         if (cb.on_app_targets) cb.on_app_targets(cb.ctx, false);
         [ui->window makeKeyAndOrderFront:nil];
-        ui->view.cb.on_visible(ui->view.cb.ctx, true);
+        if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, true);
     } else if (msg[@"notice"] && windows) {
         connectionNotice = [msg[@"notice"] isKindOfClass:NSString.class] ? msg[@"notice"] : nil;
         suspended = [msg[@"suspended"] boolValue];
         if (suspended && !blocked) {
-            for (NSWindow *win in windows.allValues) [viewOf(win) clearPendingKeys];
-            ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+            for (NSWindow *win in windows.allValues) {
+                GHCellView *v = viewOf(win);
+                [v clearPendingKeys];
+                [v clearPendingDrop];
+                [v discardMarked];
+                v.altForwarded = NO;
+            }
+            [hoveredCell clearHovered];
+            if (ui->view.cb.on_release_keyboard) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
         } else if (!suspended && !blocked && NSApp.keyWindow && [windows.allValues containsObject:NSApp.keyWindow]) {
-            ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
+            if (ui->view.cb.on_capture_keyboard) ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
         }
         refreshStatus();
     } else if (msg[@"cells"]) {
@@ -1700,6 +1740,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         if (view && [view.cell[@"pid"] isEqual:msg[@"pid"]]) {
             if ([kind isEqual:@"focus"]) {
                 [view clearPendingKeys];
+                [view clearPendingDrop];
             } else if ([kind isEqual:@"resize"]) {
                 [view.resizeTimer invalidate];
                 [view fitGuestSize];
@@ -1718,14 +1759,18 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         GHCellView *fromView = viewOf(fromWin);
         if (fromView && [fromView.cell[@"pid"] isEqual:redir[@"pid"]]) {
             [fromView clearPendingKeys];
+            [fromView clearPendingDrop];
         }
         NSString *to = [redir[@"to"] isKindOfClass:NSString.class] ? redir[@"to"] : nil;
         NSWindow *toWin = to ? windows[to] : nil;
-        if (toWin && toWin.visible && !blocked && !suspended && NSApp.active) {
-            viewOf(toWin).syncing = YES;
-            [toWin makeKeyAndOrderFront:nil];
-            viewOf(toWin).syncing = NO;
-            lastFocus = toWin;
+        if (toWin && toWin.visible && !blocked && !suspended) {
+            wantedFocus = toWin;
+            if (NSApp.active) {
+                viewOf(toWin).syncing = YES;
+                [toWin makeKeyAndOrderFront:nil];
+                viewOf(toWin).syncing = NO;
+                if (toWin.keyWindow) lastFocus = toWin;
+            }
         }
     }
     if ([msg[@"error"] isKindOfClass:NSString.class]) {
