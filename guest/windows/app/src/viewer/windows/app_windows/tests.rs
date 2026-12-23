@@ -298,6 +298,41 @@ fn the_layout_takes_popups_only_with_their_windows() {
 }
 
 #[test]
+fn a_window_that_was_a_popup_does_not_wait_for_menu_margins() {
+    let mut helper = helper();
+    let mut c = cell(7, 400, 300);
+    c.pid = 42;
+    c.id_settled = true;
+    c.has_orig = true;
+    c.orig_l = 555;
+    c.start_role(true, 100, 1000, 800);
+    assert!(!c.in_done);
+    c.on_site = true;
+    c.placed = true;
+    c.in_l = 7;
+    c.have_cand = true;
+    c.in_tries = 4;
+    c.pre_until = 500;
+    c.start_role(false, 130, 1000, 800);
+    assert!(c.in_done && !c.on_site && !c.placed && !c.have_cand);
+    assert_eq!((c.in_l, c.in_tries, c.pre_until), (0, 0, 0));
+    assert_eq!(c.picture_size(), (400, 300));
+    helper.cells.insert(c);
+    helper.place_all(130);
+    assert!(layout_cells(&mut helper.cells, 130, 1000, 800, true).is_empty());
+    assert_eq!(layout_cells(&mut helper.cells, 330, 1000, 800, true), [7]);
+    let c = &mut helper.cells[7];
+    c.caption_h = 36;
+    c.move_at = 430;
+    c.start_role(true, 400, 1000, 800);
+    assert!(!c.in_done && !c.told && !c.ever_placed && !c.placed);
+    assert_eq!((c.caption_h, c.move_at, c.in_at), (0, 0, 400 + INSET_FIRST_MS));
+    assert!(c.has_orig && c.id_settled);
+    assert_eq!((c.pid, c.orig_l), (42, 555));
+    assert!(layout_cells(&mut helper.cells, 650, 1000, 800, true).is_empty());
+}
+
+#[test]
 fn a_measured_menu_that_loses_its_spot_can_come_back() {
     let mut helper = helper();
     helper.ov_w = 1100;

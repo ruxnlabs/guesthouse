@@ -48,6 +48,47 @@ pub fn unregister_thumbnail(thumb: isize) {
     unsafe { DwmUnregisterThumbnail(thumb) };
 }
 
+impl Cell {
+    // Keep the window's identity and what must be put back at the end.
+    // Neither the spot nor measurements of the old picture carry over.
+    pub fn start_role(&mut self, popup: bool, now: i64, ov_w: i32, ov_h: i32) {
+        let old = std::mem::take(self);
+        *self = Self {
+            src: old.src,
+            thumb: old.thumb,
+            order: old.order,
+            stamp: old.stamp,
+            has_orig: old.has_orig,
+            orig_l: old.orig_l,
+            orig_t: old.orig_t,
+            was_zoomed: old.was_zoomed,
+            maximized: old.maximized,
+            pid: old.pid,
+            exe: old.exe,
+            cls: old.cls,
+            app: old.app,
+            name: old.name,
+            exe_path: old.exe_path,
+            app_pid: old.app_pid,
+            id_tries: old.id_tries,
+            id_settled: old.id_settled,
+            src_w: old.src_w,
+            src_h: old.src_h,
+            cell_w: old.src_w.min(ov_w),
+            cell_h: old.src_h.min(ov_h),
+            frame: old.frame,
+            win: old.win,
+            active: true,
+            born_at: now,
+            thumb_dirty: true,
+            popup,
+            in_done: !popup,
+            in_at: now + INSET_FIRST_MS,
+            ..Self::default()
+        };
+    }
+}
+
 impl Helper {
     // The program's file name, as the host lists it. Cached; the cache is dropped every 30 s so reused process ids are looked up again.
     pub fn exe_of(&mut self, pid: u32) -> String {
@@ -120,6 +161,10 @@ impl Helper {
         for h in list {
             z += 1;
             let Some(p) = self.probe_window(h) else { continue };
+            if self.cells.get(h).is_some_and(|c| c.pid != p.pid || c.cls != p.cls) {
+                // A reused handle does not own the old styles or original position.
+                self.discard(h);
+            }
             if !self.cells.contains(h) {
                 // a window first seen minimized has no known size yet; it gets its cell when restored
                 if p.iconic {
@@ -132,6 +177,13 @@ impl Helper {
                 // thumbnail could not be registered; stays dormant, tried again next scan
                 continue;
             }
+            if self.cells[h].popup != p.popup && !p.iconic {
+                self.drop_preview(h);
+                self.unback(h);
+                self.uncure(h);
+                self.unsquare(h);
+                self.begin_picture(&p, now);
+            }
             seen.insert(h);
             {
                 let c = &mut self.cells[h];
@@ -140,7 +192,6 @@ impl Helper {
                 c.style = p.style;
                 c.ex_style = p.ex;
                 c.owner = p.owner;
-                c.popup = p.popup;
                 c.stray = p.stray;
             }
             self.read_state(h, now);
@@ -156,8 +207,6 @@ impl Helper {
             }
             if !self.cells[h].popup {
                 self.keep_cured(h);
-            }
-            if !self.cells[h].popup {
                 self.unzoom(h);
             }
         }
@@ -198,41 +247,36 @@ impl Helper {
             order: self.order_counter,
             stamp: self.order_counter,
             pid: p.pid,
-            born_at: now,
+            cls: p.cls.clone(),
+            src_w: sw,
+            src_h: sh,
             exe,
             ..Cell::default()
         };
         self.cells.insert(c);
         self.identify(p.h);
-        let (ov_w, ov_h) = (self.ov_w, self.ov_h);
+        self.begin_picture(p, now);
+        true
+    }
+
+    fn begin_picture(&mut self, p: &Probe, now: i64) {
         let c = &mut self.cells[p.h];
-        c.cls = p.cls.clone();
+        c.start_role(p.popup, now, self.ov_w, self.ov_h);
         c.title = text_of(p.h);
         c.title_at = now;
         c.style = p.style;
         c.ex_style = p.ex;
         c.owner = p.owner;
-        c.popup = p.popup;
         c.stray = p.stray;
         c.frame = p.frame;
         c.win = p.frame;
-        c.active = true;
-        c.thumb_dirty = true;
-        c.in_done = !c.popup;
-        c.in_at = now + INSET_FIRST_MS;
-        c.src_w = sw;
-        c.src_h = sh;
-        c.cell_w = sw.min(ov_w);
-        c.cell_h = sh.min(ov_h);
-        let popup = c.popup;
-        if !popup {
+        if !c.popup {
             self.read_caption(p.h);
             self.cut_to_monitor(p.h);
             // "when it first appears": before it can be covered
             self.cure(p.h);
         }
         self.square(p.h);
-        true
     }
 
     fn wake(&mut self, h: Hwnd, now: i64) -> bool {
@@ -269,15 +313,13 @@ impl Helper {
     }
 
     pub fn release(&mut self, h: Hwnd) {
-        self.drop_preview(h);
-        self.unback(h);
-        let c = &mut self.cells[h];
-        if c.thumb != 0 {
-            unregister_thumbnail(c.thumb);
-            c.thumb = 0;
-        }
         self.uncure(h);
         self.unsquare(h);
+        self.discard(h);
+    }
+
+    fn discard(&mut self, h: Hwnd) {
+        self.sleep(h, 0);
         self.cells.remove(h);
     }
 
