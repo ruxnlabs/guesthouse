@@ -22,6 +22,11 @@ use std::sync::{Arc, Mutex};
 const MOST_MOTION: f64 = 10_000.0;
 const FAST_ABS_DEDUP_NS: u64 = 50_000_000; // 50 ms window to skip redundant AppKit move after CGEventTap
 
+unsafe extern "C" {
+    fn gh_apps_keyboard_capture(captured: bool);
+    fn GHAppsOwnKeyboard() -> bool;
+}
+
 fn uptime_ns() -> u64 {
     unsafe extern "C" {
         fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
@@ -288,13 +293,29 @@ impl InputState {
     }
 
     pub fn handle_capture(&mut self, ui: GHScreenUIPtr) {
-        if self.conn.is_none() || self.captured {
+        if self.conn.is_none() {
             return;
+        }
+        if self.captured {
+            if self.apps_active == unsafe { GHAppsOwnKeyboard() } {
+                return;
+            }
+            // The new window became key before the old one resigned.
+            self.handle_release(ui, false);
         }
         self.captured = true;
         unsafe {
-            gh_screen_ui_make_first_responder(ui, true);
-            gh_screen_ui_set_capture_badge(ui, true, self.pointer_taken, cstr(&self.system_name).as_ptr());
+            if self.apps_active {
+                gh_apps_keyboard_capture(true);
+            } else {
+                gh_screen_ui_make_first_responder(ui, true);
+                gh_screen_ui_set_capture_badge(
+                    ui,
+                    true,
+                    self.pointer_taken,
+                    cstr(&self.system_name).as_ptr(),
+                );
+            }
         }
     }
 
@@ -308,6 +329,8 @@ impl InputState {
             conn.release_all();
         }
         unsafe {
+            // A pause can release input even when no suspended layout reaches AppKit.
+            gh_apps_keyboard_capture(false);
             if !resigning {
                 gh_screen_ui_make_first_responder(ui, false);
             }
@@ -667,6 +690,28 @@ mod tests {
         conn.key(0x3B, true);
         state.on_scroll(0.0, -1.0, false, 3);
         assert!(state.conn.as_ref().unwrap().input.is_key_held(0x3B));
+    }
+
+    #[test]
+    fn osmose_releases_capture_even_without_a_pause_notice() {
+        let ui = std::ptr::null_mut();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state =
+            InputState { conn: Some(InputConn::open(tmp.path().join("input.sock"))), ..Default::default() };
+        // A cell can become key before the desktop's resign notification.
+        state.handle_capture(ui);
+        state.on_key(7, true, false);
+        state.apps_active = true;
+        state.handle_capture(ui);
+        assert!(state.captured && unsafe { GHAppsOwnKeyboard() });
+        assert!(!state.conn.as_ref().unwrap().input.is_key_held(7));
+        state.on_flags_changed(ui, SYNC_MODIFIERS_CODE, crate::chord::MOD_SHIFT);
+        state.on_key(123, true, false);
+        state.on_button(0, true);
+        state.handle_release(ui, false);
+        assert!(!state.captured && !unsafe { GHAppsOwnKeyboard() });
+        let (keys, buttons) = state.conn.as_mut().unwrap().input.release_all_raw();
+        assert!(keys.is_empty() && buttons.is_empty());
     }
 
     #[test]

@@ -7,6 +7,24 @@
 #include <stdio.h>
 #include <unistd.h>
 
+static NSNumber *fixtureActive;
+@interface GHReplayApp : NSApplication
+@end
+@implementation GHReplayApp
+- (BOOL)isActive { return fixtureActive ? fixtureActive.boolValue : super.active; }
+@end
+
+@interface GHReplayScreenWindow : NSWindow
+@end
+@implementation GHReplayScreenWindow
+- (void)orderOut:(id)sender {
+    // The test process may run without being the frontmost application.
+    if (self.visible && !self.keyWindow)
+        [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidResignKeyNotification object:self];
+    [super orderOut:sender];
+}
+@end
+
 @interface VisibleCell : NSWindow
 @property(nonatomic) BOOL coveredForTest;
 @property(nonatomic) BOOL onDifferentSpace;
@@ -53,26 +71,56 @@ static struct {
     Stroke events[128];
     size_t count;
     NSEventModifierFlags flags;
-    bool held[128], button;
+    bool held[128];
+    unsigned buttons;
 } guest;
 static bool recording;
+static GHScreenUI *bridgeUI;
+static bool bridgeCaptured, bridgePaused;
 
 static void recordStroke(int code, bool down, bool repeat) {
     if (!recording) return;
     assert(guest.count < sizeof(guest.events) / sizeof(*guest.events));
     guest.events[guest.count++] = (Stroke){code, down, repeat, guest.flags};
-    if (code < 0) guest.button = down;
-    else {
+    if (code < 0) {
+        unsigned bit = 1u << (-1 - code);
+        if (down) guest.buttons |= bit;
+        else guest.buttons &= ~bit;
+    } else {
         assert(code < 128);
         guest.held[code] = down;
     }
 }
 
+// Exercise the real asynchronous responder changes and the bridge's capture gate.
+static void releaseKeyboard(void *ctx, bool resigning);
+static void captureKeyboard(void *ctx) {
+    if (bridgePaused) return;
+    bool apps = GHAppsActive() && !blocked;
+    if (bridgeCaptured) {
+        if (apps == GHAppsOwnKeyboard()) return;
+        releaseKeyboard(ctx, false);
+    }
+    bridgeCaptured = true;
+    if (apps) {
+        gh_apps_keyboard_capture(true);
+    } else {
+        gh_screen_ui_make_first_responder(bridgeUI, true);
+        gh_screen_ui_set_capture_badge(bridgeUI, true, false, NULL);
+    }
+}
+
 static void releaseKeyboard(void *ctx, bool resigning) {
-    (void)ctx; (void)resigning;
+    (void)ctx;
+    if (bridgeCaptured) {
+        bridgeCaptured = false;
+        gh_apps_keyboard_capture(false);
+        if (!resigning) gh_screen_ui_make_first_responder(bridgeUI, false);
+        gh_screen_ui_set_capture_badge(bridgeUI, false, false, NULL);
+    }
     guest.flags = 0;
     memset(guest.held, 0, sizeof(guest.held));
-    guest.button = false;
+    guest.buttons = 0;
 }
 
 static void repaint(void *ctx, bool shown) {
@@ -106,10 +154,10 @@ static void done(void *ctx, uint32_t gen, uint32_t slot) {
     if (ctx) dispatch_semaphore_signal((__bridge dispatch_semaphore_t)ctx);
 }
 
-static void noop(void *ctx) { (void)ctx; }
 static void flag(void *ctx, bool value) { (void)ctx; (void)value; }
 static void on_flags(void *ctx, uint16_t code, uint64_t flags) {
     (void)ctx;
+    if (!bridgeCaptured || bridgePaused) return;
     flagEvents++;
     lastFlagCode = code;
     if (code == 0xFFFF) guest.flags = flags;
@@ -119,11 +167,13 @@ static void on_scroll(void *ctx, double dx, double dy, bool p, uint32_t g) { (vo
 static void on_ptr_in(void *ctx, bool in, double x, double y) { (void)ctx; (void)in; (void)x; (void)y; }
 static void click(void *ctx, int button, bool down) {
     (void)ctx;
+    if (!bridgeCaptured || bridgePaused) return;
     recordStroke(-1 - button, down, false);
     if (down) clicked++;
 }
 static void key(void *ctx, uint16_t code, bool down, bool repeat) {
     (void)ctx;
+    if (!bridgeCaptured || bridgePaused) return;
     recordStroke(code, down, repeat);
     if (down) {
         keys++;
@@ -143,7 +193,7 @@ static void update(GHScreenUI *ui, NSDictionary *message) {
 int main(void) {
     @autoreleasepool {
         setbuf(stdout, NULL);
-        [NSApplication sharedApplication];
+        [GHReplayApp sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         [NSApp finishLaunching];
 
@@ -152,7 +202,7 @@ int main(void) {
         tv.wantsLayer = YES;
         tv.cb = (GHScreenCallbacks){
             .on_window_key_changed = flag,
-            .on_capture_keyboard = noop,
+            .on_capture_keyboard = captureKeyboard,
             .on_release_keyboard = releaseKeyboard,
             .on_key = key,
             .on_flags_changed = on_flags,

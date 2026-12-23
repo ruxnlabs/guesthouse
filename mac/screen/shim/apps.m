@@ -80,6 +80,7 @@ static BOOL blocked;
 static BOOL layingOut;
 static BOOL suspended;
 static BOOL vmPaused;
+static _Atomic bool appsCaptured;
 static uint16_t physicalModifiers, sentModifiers;
 static NSMutableSet<NSNumber *> *downKeys;
 // Physical presses admitted in this focus, including keys translated to a chord or text.
@@ -141,16 +142,37 @@ static NSString *windowTitle(NSDictionary *cell, BOOL isPaused) {
     return isPaused ? [base stringByAppendingString:@" (Paused)"] : base;
 }
 
-static void releaseGuestKeyboard(GHScreenCallbacks cb) {
-    physicalModifiers = sentModifiers = 0;
+static void forgetGuestInput(void) {
+    sentModifiers = 0;
     [downButtons removeAllIndexes];
     [pressedKeys removeAllObjects];
-    if (cb.on_key && downKeys.count) {
-        NSArray<NSNumber *> *held = downKeys.allObjects;
-        [downKeys removeAllObjects];
-        for (NSNumber *n in held) cb.on_key(cb.ctx, (uint16_t)n.unsignedShortValue, false, false);
-    } else {
-        [downKeys removeAllObjects];
+    [downKeys removeAllObjects];
+    for (NSWindow *win in windows.allValues) [viewOf(win).pendingKeys removeAllObjects];
+}
+
+bool GHAppsOwnKeyboard(void) { return appsCaptured; }
+
+// Called with the input lock held. Capture is on the main thread, but a pause can
+// release from another thread. Never wait for AppKit or call back into the bridge.
+void gh_apps_keyboard_capture(bool captured) {
+    if (appsCaptured == captured) return;
+    appsCaptured = captured;
+    // A new capture may beat the queued reset. Clear the old state before accepting input.
+    if (NSThread.isMainThread) forgetGuestInput();
+    else dispatch_async(dispatch_get_main_queue(), ^{
+        if (!appsCaptured) forgetGuestInput();
+    });
+}
+
+static BOOL captureGuestKeyboard(GHScreenCallbacks cb) {
+    if (!appsCaptured && cb.on_capture_keyboard) cb.on_capture_keyboard(cb.ctx);
+    return appsCaptured;
+}
+
+static void releaseGuestKeyboard(GHScreenCallbacks cb) {
+    physicalModifiers = 0;
+    if (appsCaptured && cb.on_key) {
+        for (NSNumber *n in downKeys.allObjects) cb.on_key(cb.ctx, n.unsignedShortValue, false, false);
     }
     if (cb.on_release_keyboard) cb.on_release_keyboard(cb.ctx, true);
 }
@@ -290,7 +312,7 @@ static void applyFocus(void) {
             [win makeFirstResponder:view];
             NSApp.applicationIconImage = dockIcon(view.icon);
             if (view.cb.on_window_key_changed) view.cb.on_window_key_changed(view.cb.ctx, !win.attachedSheet);
-            if (view.cb.on_capture_keyboard) view.cb.on_capture_keyboard(view.cb.ctx);
+            captureGuestKeyboard(view.cb);
             [view tryDeliverPendingDrop];
         }
     }
@@ -373,7 +395,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
     if (!blocked && !suspended && GHAppWindowFocused()) {
         GHCellView *v = viewOf(NSApp.keyWindow);
         [NSApp.keyWindow makeFirstResponder:v];
-        if (cb.on_capture_keyboard) cb.on_capture_keyboard(cb.ctx);
+        captureGuestKeyboard(cb);
         if (![v hasConfirmedFocus]) [v requestFocus];
         __weak GHCellView *weakV = v;
         dispatch_async(dispatch_get_main_queue(), ^{ [weakV tryDeliverPendingDrop]; });
@@ -860,7 +882,7 @@ static BOOL buttonUp(NSEventType type) {
     if (!_syncing) [self requestFocus];
     NSApp.applicationIconImage = dockIcon(_icon);
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, NSApp.active && self.window.keyWindow && !self.window.attachedSheet);
-    if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+    captureGuestKeyboard(_cb);
     [self tryDeliverPendingDrop];
 }
 - (void)windowDidResignKey:(NSNotification *)note {
@@ -894,7 +916,7 @@ static BOOL buttonUp(NSEventType type) {
         cancelBlur();
         [self.window makeFirstResponder:self];
         if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, true);
-        if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+        captureGuestKeyboard(_cb);
         if (![self hasConfirmedFocus]) [self requestFocus];
     }
 }
@@ -1042,7 +1064,7 @@ static BOOL buttonUp(NSEventType type) {
     if (down) {
         cancelPendingDropsWithReason(self, @"The drop target changed");
         [self activateForInput];
-        if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+        if (!captureGuestKeyboard(_cb)) return;
     }
     physicalModifiers = modifierSides(event.modifierFlags, 0);
     // A first click still focuses immediately. A later one must not pass waiting keystrokes.
@@ -1091,12 +1113,13 @@ static BOOL buttonUp(NSEventType type) {
 }
 - (BOOL)ignoreRepeat:(NSEvent *)event {
     if (!event.isARepeat) return NO;
+    if (!appsCaptured) return YES;
     // A discarded queue cannot authorize a new press, even if focus is later granted.
     return [self hasConfirmedFocus] ? ![pressedKeys containsObject:@(event.keyCode)]
                                     : ![self hasQueuedKeyDown:event.keyCode];
 }
 - (BOOL)deferKey:(NSEvent *)event {
-    if (![self canType]) return YES;
+    if (![self canType] || !captureGuestKeyboard(_cb)) return YES;
     physicalModifiers = modifierSides(event.modifierFlags, 0);
     if ([self hasConfirmedFocus]) {
         if (event.type == NSEventTypeKeyDown) [pressedKeys addObject:@(event.keyCode)];
@@ -1111,6 +1134,7 @@ static BOOL buttonUp(NSEventType type) {
     if (![self hasConfirmedFocus]) return;
     [self tryDeliverPendingDrop];
     if (![self canType]) { [self clearPendingKeys]; return; }
+    if (_pendingKeys && !captureGuestKeyboard(_cb)) { [self clearPendingKeys]; return; }
     NSArray<GHQueuedInput *> *queue = [self takePendingInput];
     if (!queue) return;
     uint16_t current = physicalModifiers;
@@ -1136,7 +1160,7 @@ static BOOL buttonUp(NSEventType type) {
     [self syncModifiers:typingModifiers(current)];
 }
 - (void)sendChordCtrl:(BOOL)ctrl shift:(BOOL)shift key:(uint16_t)code restoreFlags:(NSEventModifierFlags)flags {
-    if (code == 0xFFFF || ![self canType] || ![self hasConfirmedFocus]) return;
+    if (code == 0xFFFF || ![self canType] || ![self hasConfirmedFocus] || !captureGuestKeyboard(_cb)) return;
     [self discardMarked];
     uint16_t restore = typingModifiers(modifierSides(flags, 0));
     uint16_t want = 0;
@@ -1285,7 +1309,7 @@ static BOOL buttonUp(NSEventType type) {
         return;
     }
     uint16_t want = typingModifiers(physicalModifiers);
-    if ([self canType] && [self hasConfirmedFocus]) {
+    if ([self canType] && [self hasConfirmedFocus] && captureGuestKeyboard(_cb)) {
         [self syncModifiers:want];
     } else {
         // Always release a forwarded modifier, even on a popup or after a refusal.
@@ -2203,7 +2227,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         if (!blocked && !suspended && prevConfirmed.cell &&
             ![prevConfirmed.cell[@"state"] isEqual:@"covered"] &&
             ![prevConfirmed.cell[@"state"] isEqual:@"minimized"]) {
-            prevConfirmed.cb.on_capture_keyboard(prevConfirmed.cb.ctx);
+            captureGuestKeyboard(prevConfirmed.cb);
         }
     }
     layingOut = NO;
@@ -2219,7 +2243,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         [keyWin makeFirstResponder:keyView];
         NSApp.applicationIconImage = dockIcon(keyView.icon);
         if (keyView.cb.on_window_key_changed) keyView.cb.on_window_key_changed(keyView.cb.ctx, true);
-        if (keyView.cb.on_capture_keyboard) keyView.cb.on_capture_keyboard(keyView.cb.ctx);
+        captureGuestKeyboard(keyView.cb);
     }
     if (nextConfirmed && !blocked) [nextConfirmed acceptFocus];
 }
@@ -2324,7 +2348,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
                 GHCellView *keyView = viewOf(keyWin);
                 [keyWin makeFirstResponder:keyView];
                 if ([keyView canType]) {
-                    if (ui->view.cb.on_capture_keyboard) ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
+                    captureGuestKeyboard(ui->view.cb);
                     if ((wasSuspended || wasPaused) && ![keyView hasConfirmedFocus]) [keyView requestFocus];
                 }
             }
