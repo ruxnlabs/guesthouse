@@ -394,17 +394,17 @@ puts("Third program selectable in Dock before its first picture, then visible an
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:windows[@"1"].windowNumber
         context:nil eventNumber:1 clickCount:1 pressure:1];
     [v1 mouseDown:optClick];
-    assert(altForwarded && lastFlagCode == 0xFFFF && (lastFlagVal & NSEventModifierFlagOption));
+    assert(lastFlagCode == 0xFFFF && (guest.flags & NSEventModifierFlagOption));
     int flagsBeforeUp = flagEvents;
     NSEvent *optUp = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
         modifierFlags:0 timestamp:0 windowNumber:windows[@"1"].windowNumber context:nil
         characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58];
     [v1 flagsChanged:optUp];
-    assert(!altForwarded && flagEvents == flagsBeforeUp + 1 &&
-           lastFlagCode == 58 && !(lastFlagVal & NSEventModifierFlagOption));
+    assert(flagEvents == flagsBeforeUp + 1 &&
+           lastFlagCode == 0xFFFF && !(guest.flags & NSEventModifierFlagOption));
     [v1 clearPendingKeys];
     // Re-check #3: Option-click a borderless popup, then release Option over its key parent ->
-    // session-wide altForwarded releases Alt cleanly.
+    // the parent releases the Alt sent by the popup.
     NSMutableDictionary *popupForAlt = [editor mutableCopy];
     popupForAlt[@"id"] = @"13";
     popupForAlt[@"popup"] = @YES;
@@ -417,14 +417,14 @@ puts("Third program selectable in Dock before its first picture, then visible an
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:windows[@"13"].windowNumber
         context:nil eventNumber:1 clickCount:1 pressure:1];
     [popupView mouseDown:popOptClick];
-    assert(altForwarded && lastFlagCode == 0xFFFF && (lastFlagVal & NSEventModifierFlagOption));
+    assert(lastFlagCode == 0xFFFF && (guest.flags & NSEventModifierFlagOption));
     int flagsBeforePopUp = flagEvents;
     NSEvent *parentOptUp = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
         modifierFlags:0 timestamp:0 windowNumber:windows[@"2"].windowNumber context:nil
         characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58];
     [parentView flagsChanged:parentOptUp];
-    assert(!altForwarded && flagEvents == flagsBeforePopUp + 1 &&
-           lastFlagCode == 58 && !(lastFlagVal & NSEventModifierFlagOption));
+    assert(flagEvents == flagsBeforePopUp + 1 &&
+           lastFlagCode == 0xFFFF && !(guest.flags & NSEventModifierFlagOption));
     // Reviewer #3: A has focus, hand-over to B begins, Windows accepts B and A is chosen again before
     // a layout arrives -> A's cached focus was dropped immediately, so A requests focus and defers keys.
     layout(@[explorer, editor]);
@@ -566,7 +566,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber context:nil
         characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:0x3A];
     [input flagsChanged:optDown];
-    assert(!altForwarded);
+    assert(!(guest.flags & NSEventModifierFlagOption));
     update(&ui, @{@"desktop":@YES});
     CFRelease(usSrc); CFRelease(deSrc); CFRelease(ruSrc);
     puts("Osmose layout shortcuts (US/German/Russian), Cmd+W, Option chars and dead keys OK");
@@ -632,7 +632,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
                 modifierFlags:m timestamp:0 windowNumber:fixture.windowNumber context:nil
                 characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:arrow];
             [input keyDown:ev];
-            assert(!altForwarded);
+            assert(!(guest.flags & NSEventModifierFlagOption));
             expected++;
         }
     }
@@ -645,7 +645,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         isARepeat:NO keyCode:0x75];
     [input keyDown:optBs];
     [input keyDown:optDel];
-    assert(!altForwarded);
+    assert(!(guest.flags & NSEventModifierFlagOption));
     expected += 2;
     assert(keys == k0 + expected && ups == u0 + expected);
 
@@ -739,8 +739,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [input keyUp:leftUp];
         assert(ups == kuOpt0 + 2 && ![downKeys containsObject:@(0x7B)]);
         // Re-check #5 (round 2): press Control while focus is pending, click with Control held,
-        // then confirm focus -> replaying queued Control press is idempotent (no toggle-off),
-        // and Control stays in downModifiers until released.
+        // then confirm focus -> Control stays down without toggling until released.
         clearConfirmedFocus();
         [input requestFocus];
         NSEvent *ctrlDown = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
@@ -753,15 +752,15 @@ puts("Third program selectable in Dock before its first picture, then visible an
             modifierFlags:0 timestamp:0 windowNumber:fixture.windowNumber context:nil
             characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:59];
         [input flagsChanged:ctrlDown];
-        assert(input.pendingKeys.count == 1 && ![downModifiers containsObject:@(59)]);
+        assert(input.pendingKeys && !guest.flags);
         [input mouseDown:ctrlClick];
-        assert([downModifiers containsObject:@(59)] && lastFlagCode == 0xFFFF);
+        assert(guest.flags == ctrlDown.modifierFlags && lastFlagCode == 0xFFFF);
         int flagsBeforeReplay = flagEvents;
         setConfirmedFocus(input);
         [input acceptFocus];
-        assert(flagEvents == flagsBeforeReplay && [downModifiers containsObject:@(59)]);
+        assert(flagEvents == flagsBeforeReplay && guest.flags == ctrlDown.modifierFlags);
         [input flagsChanged:ctrlUp];
-        assert(flagEvents == flagsBeforeReplay + 1 && lastFlagCode == 59 && ![downModifiers containsObject:@(59)]);
+        assert(flagEvents == flagsBeforeReplay + 1 && lastFlagCode == 0xFFFF && !guest.flags);
     }
 
     // Command+Q, H, Opt+H, M, comma, Tab and ` stay with macOS (performKeyEquivalent returns NO).
@@ -1214,33 +1213,33 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 54, NSEventModifierFlagCommand, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 55, 0, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 54, 0, @"", NO)];
-        assert(flagEvents == f0 && downModifiers.count == 0);
+        assert(flagEvents == f0 && !guest.flags);
         // Option L (58) and R (61) alone never forward (confirmed, with Command, pending, refused).
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagOption | 0x0020, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, NSEventModifierFlagOption | NSEventModifierFlagCommand | 0x0040, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, 0, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, 0, @"", NO)];
-        assert(flagEvents == f0 && !altForwarded && downModifiers.count == 0);
+        assert(flagEvents == f0 && !guest.flags);
         // Shift L (56) + Shift R (60): holding both, releasing one keeps the other; Command held does not break release.
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 60, NSEventModifierFlagShift | 0x0002 | 0x0004, @"", NO)];
-        assert(flagEvents == f0 + 2 && [downModifiers containsObject:@(56)] && [downModifiers containsObject:@(60)]);
+        assert(flagEvents == f0 + 2 && guest.flags == (NSEventModifierFlagShift | 6));
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | NSEventModifierFlagCommand | 0x0004, @"", NO)];
-        assert(flagEvents == f0 + 3 && ![downModifiers containsObject:@(56)] && [downModifiers containsObject:@(60)]);
+        assert(flagEvents == f0 + 3 && guest.flags == (NSEventModifierFlagShift | 4));
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 60, NSEventModifierFlagCommand, @"", NO)];
-        assert(flagEvents == f0 + 4 && downModifiers.count == 0);
+        assert(flagEvents == f0 + 4 && !guest.flags);
         // Control + Option confirmed (with Command held on release): Alt forwarded only with Control, released cleanly.
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagControl | 0x0001, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagControl | NSEventModifierFlagOption | 0x0001 | 0x0020, @"", NO)];
-        assert(altForwarded && [downModifiers containsObject:@(59)] && [downModifiers containsObject:@(58)]);
+        assert(guest.flags == (NSEventModifierFlagControl | NSEventModifierFlagOption | 0x0021));
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagOption | NSEventModifierFlagCommand | 0x0020, @"", NO)];
-        assert(altForwarded && ![downModifiers containsObject:@(59)] && [downModifiers containsObject:@(58)]);
+        assert(guest.flags == (NSEventModifierFlagOption | 0x0020));
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagCommand, @"", NO)];
-        assert(!altForwarded && downModifiers.count == 0);
+        assert(!guest.flags);
         // Caps Lock (57): confirmed sends tap, pending queues & replays, refused discards.
         int fc0 = flagEvents;
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 57, NSEventModifierFlagCapsLock, @"", NO)];
-        assert(flagEvents == fc0 + 1 && lastFlagCode == 57 && downModifiers.count == 0);
+        assert(flagEvents == fc0 + 1 && lastFlagCode == 57 && !guest.flags);
         clearConfirmedFocus();
         [input requestFocus];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 57, NSEventModifierFlagCapsLock, @"", NO)];
@@ -1263,17 +1262,16 @@ puts("Third program selectable in Dock before its first picture, then visible an
             modifierFlags:NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption | 0x0002 | 0x0001 | 0x0020
             timestamp:0 windowNumber:fixture.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
         [input mouseDown:modClick];
-        assert(altForwarded && [downModifiers containsObject:@(56)] &&
-               [downModifiers containsObject:@(59)] && [downModifiers containsObject:@(58)]);
+        assert(guest.flags == modClick.modifierFlags);
         int fPre = flagEvents;
         setConfirmedFocus(input);
         [input acceptFocus];
-        assert(flagEvents == fPre && downModifiers.count == 3);
+        assert(flagEvents == fPre && guest.flags == modClick.modifierFlags);
         // Release all three cleanly.
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagShift | NSEventModifierFlagControl | 0x0002 | 0x0001, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagShift | 0x0002, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
-        assert(!altForwarded && downModifiers.count == 0);
+        assert(!guest.flags);
         // Refused focus after a Shift+Option click still releases both modifiers when let go.
         clearConfirmedFocus();
         [input requestFocus];
@@ -1282,12 +1280,11 @@ puts("Third program selectable in Dock before its first picture, then visible an
             timestamp:0 windowNumber:fixture.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
         [input mouseDown:soClick];
         update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
-        assert(![input hasConfirmedFocus] && altForwarded &&
-               [downModifiers containsObject:@(56)] && [downModifiers containsObject:@(58)]);
+        assert(![input hasConfirmedFocus] && guest.flags == soClick.modifierFlags);
         int fRefRel = flagEvents;
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagShift | 0x0002, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
-        assert(flagEvents == fRefRel + 2 && !altForwarded && downModifiers.count == 0);
+        assert(flagEvents == fRefRel + 2 && !guest.flags);
     }
 
     // 4. Before & after wake: modifiers do not wake; plain key repeat while paused does not double-wake;
@@ -1303,7 +1300,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagOption | 0x0020, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 57, NSEventModifierFlagCapsLock, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 55, NSEventModifierFlagCommand, @"", NO)];
-        assert(wakes == w0 && flagEvents == f0 && downModifiers.count == 0);
+        assert(wakes == w0 && flagEvents == f0 && !guest.flags);
         // Plain A wakes once; repeat A while paused does not wake again.
         [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", NO)];
         [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", YES)];
@@ -1327,7 +1324,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [NSApp sendEvent:mkKey(NSEventTypeKeyUp, 0x00, 0, @"a", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
-        assert(keys == k0 + 1 && flagEvents == f0 + 2 && downKeys.count == 0 && downModifiers.count == 0);
+        assert(keys == k0 + 1 && flagEvents == f0 + 2 && downKeys.count == 0 && !guest.flags);
     }
 
     // A discarded down cannot start another focus request or become a press after confirmation.
@@ -1357,6 +1354,97 @@ puts("Third program selectable in Dock before its first picture, then visible an
         assert(keys == k0 + 1 && !lastKeyRepeat && ups == u0 + 1);
     }
 
+    NSEvent *(^mouse)(NSEventType, NSEventModifierFlags) = ^NSEvent *(NSEventType t, NSEventModifierFlags f) {
+        return [NSEvent mouseEventWithType:t location:NSMakePoint(20, 20) modifierFlags:f timestamp:0
+            windowNumber:fixture.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    };
+    const NSEventModifierFlags ctrl = NSEventModifierFlagControl | 1, shift = NSEventModifierFlagShift | 2;
+    const NSEventModifierFlags leftAlt = NSEventModifierFlagOption | 32, rightAlt = NSEventModifierFlagOption | 64;
+    NSDictionary *pause = @{@"notice":@"Paused", @"suspended":@YES, @"paused":@YES};
+    NSDictionary *resume = @{@"notice":NSNull.null, @"suspended":@NO, @"paused":@NO};
+    recording = true;
+    // Neither the click nor its Control may overtake the plain X.
+    {
+        [input requestFocus];
+        [input keyDown:mkKey(NSEventTypeKeyDown, 7, 0, @"x", NO)];
+        [input keyUp:mkKey(NSEventTypeKeyUp, 7, 0, @"x", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, ctrl, @"", NO)];
+        [input mouseDown:mouse(NSEventTypeLeftMouseDown, ctrl)];
+        [input mouseUp:mouse(NSEventTypeLeftMouseUp, ctrl)];
+        assert(!guest.count);
+        layout(@[editor]);
+        assert(guest.count == 4 && guest.events[0].code == 7 && guest.events[0].down && !guest.events[0].flags);
+        assert(guest.events[1].code == 7 && !guest.events[1].down && !guest.events[1].flags);
+        assert(guest.events[2].code == -1 && guest.events[2].down && guest.events[2].flags == ctrl);
+        assert(guest.events[3].code == -1 && !guest.events[3].down && guest.flags == ctrl);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, 0, @"", NO)];
+        guest.count = 0;
+    }
+
+    // Missing device bits must not move Shift to the other side during replay.
+    {
+        const NSEventModifierFlags rightShift = NSEventModifierFlagShift | 4;
+        [input requestFocus];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 60, rightShift, @"", NO)];
+        [input keyDown:mkKey(NSEventTypeKeyDown, 7, NSEventModifierFlagShift, @"X", NO)];
+        [input keyUp:mkKey(NSEventTypeKeyUp, 7, NSEventModifierFlagShift, @"X", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 60, 0, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, shift, @"", NO)];
+        layout(@[editor]);
+        assert(guest.count == 2 && guest.events[0].flags == rightShift && guest.flags == shift);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+        guest.count = 0;
+    }
+
+    // Refusal must release a focus click whose up was queued behind typing.
+    {
+        [input requestFocus];
+        [input mouseDown:mouse(NSEventTypeLeftMouseDown, 0)];
+        [input keyDown:mkKey(NSEventTypeKeyDown, 7, 0, @"x", NO)];
+        [input mouseUp:mouse(NSEventTypeLeftMouseUp, 0)];
+        assert(guest.button && guest.count == 1);
+        update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
+        [input keyUp:mkKey(NSEventTypeKeyUp, 7, 0, @"x", NO)];
+        layout(@[editor]);
+        assert(!guest.button && guest.count == 2 && guest.events[1].code == -1 && !guest.events[1].down);
+        guest.count = 0;
+    }
+
+    // Shift stays down across wake and the unchanged focus layout.
+    {
+        update(&ui, pause);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, shift, @"", NO)];
+        [input keyDown:mkKey(NSEventTypeKeyDown, 0, shift, @"A", NO)];
+        [input keyUp:mkKey(NSEventTypeKeyUp, 0, shift, @"A", NO)];
+        int requests = focused;
+        update(&ui, resume);
+        assert(focused == requests + 1 && input.pendingKeys);
+        layout(@[editor]);
+        assert([input hasConfirmedFocus] && !input.pendingKeys && guest.flags == shift);
+        [input keyDown:mkKey(NSEventTypeKeyDown, 11, shift, @"B", NO)];
+        [input keyUp:mkKey(NSEventTypeKeyUp, 11, shift, @"B", NO)];
+        assert(guest.count == 2 && guest.events[0].code == 11 && guest.events[0].flags == shift);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+        guest.count = 0;
+    }
+
+    // The unforwarded right Option outlives the left Alt sent with Control.
+    {
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, ctrl, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, ctrl | leftAlt, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, leftAlt, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, leftAlt | rightAlt, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, rightAlt, @"", NO)];
+        assert(!guest.flags);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, ctrl | rightAlt, @"", NO)];
+        [input keyDown:mkKey(NSEventTypeKeyDown, 7, ctrl | rightAlt, @"x", NO)];
+        [input keyUp:mkKey(NSEventTypeKeyUp, 7, ctrl | rightAlt, @"x", NO)];
+        assert(guest.count == 2 && guest.events[0].flags == (ctrl | rightAlt));
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, ctrl, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, 0, @"", NO)];
+        guest.count = 0;
+    }
+    recording = false;
     windows[@"2"] = savedW2;
     [fixture orderOut:nil];
     update(&ui, @{@"desktop":@YES});

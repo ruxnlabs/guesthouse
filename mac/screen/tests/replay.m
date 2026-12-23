@@ -40,9 +40,40 @@ static int resized, focused, closed, minimized, restored, clicked, keys, keyPres
 static bool lastKeyRepeat;
 static int flagEvents, pointEvents;
 static uint16_t lastFlagCode;
-static uint64_t lastFlagVal;
 static double lastPointX, lastPointY, lastPointW, lastPointH;
 static NSMutableArray<NSString *> *textActions;
+
+// Observe the bridge callbacks, independently of the view's bookkeeping.
+typedef struct {
+    int code; // Mouse buttons start at -1.
+    bool down, repeat;
+    NSEventModifierFlags flags;
+} Stroke;
+static struct {
+    Stroke events[128];
+    size_t count;
+    NSEventModifierFlags flags;
+    bool held[128], button;
+} guest;
+static bool recording;
+
+static void recordStroke(int code, bool down, bool repeat) {
+    if (!recording) return;
+    assert(guest.count < sizeof(guest.events) / sizeof(*guest.events));
+    guest.events[guest.count++] = (Stroke){code, down, repeat, guest.flags};
+    if (code < 0) guest.button = down;
+    else {
+        assert(code < 128);
+        guest.held[code] = down;
+    }
+}
+
+static void releaseKeyboard(void *ctx, bool resigning) {
+    (void)ctx; (void)resigning;
+    guest.flags = 0;
+    memset(guest.held, 0, sizeof(guest.held));
+    guest.button = false;
+}
 
 static void repaint(void *ctx, bool shown) {
     (void)ctx;
@@ -81,13 +112,19 @@ static void on_flags(void *ctx, uint16_t code, uint64_t flags) {
     (void)ctx;
     flagEvents++;
     lastFlagCode = code;
-    lastFlagVal = flags;
+    if (code == 0xFFFF) guest.flags = flags;
+    else assert(code == 57); // Caps Lock is a tap.
 }
 static void on_scroll(void *ctx, double dx, double dy, bool p, uint32_t g) { (void)ctx; (void)dx; (void)dy; (void)p; (void)g; }
 static void on_ptr_in(void *ctx, bool in, double x, double y) { (void)ctx; (void)in; (void)x; (void)y; }
-static void click(void *ctx, int button, bool down) { (void)ctx; (void)button; if (down) clicked++; }
+static void click(void *ctx, int button, bool down) {
+    (void)ctx;
+    recordStroke(-1 - button, down, false);
+    if (down) clicked++;
+}
 static void key(void *ctx, uint16_t code, bool down, bool repeat) {
-    (void)ctx; (void)code;
+    (void)ctx;
+    recordStroke(code, down, repeat);
     if (down) {
         keys++;
         lastKeyRepeat = repeat;
@@ -116,7 +153,7 @@ int main(void) {
         tv.cb = (GHScreenCallbacks){
             .on_window_key_changed = flag,
             .on_capture_keyboard = noop,
-            .on_release_keyboard = flag,
+            .on_release_keyboard = releaseKeyboard,
             .on_key = key,
             .on_flags_changed = on_flags,
             .on_mouse_button = click,
@@ -189,7 +226,7 @@ int main(void) {
 #else
         (void)b; (void)fixture; (void)input; (void)wakes; (void)keyPresses; (void)lastKeyRepeat;
         (void)fixtureSendKeyUps;
-        (void)flagEvents; (void)pointEvents; (void)lastFlagCode; (void)lastFlagVal;
+        (void)flagEvents; (void)pointEvents; (void)lastFlagCode;
         (void)lastPointX; (void)lastPointY; (void)lastPointW; (void)lastPointH;
 #endif
 
