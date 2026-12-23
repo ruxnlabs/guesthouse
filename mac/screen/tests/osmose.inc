@@ -116,3 +116,39 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert(pinchSteps(&rem, NSEventPhaseEnded, 0.01) == 0 && rem == 0);
     puts("Osmose scroll momentum and pinch accumulator OK");
 }
+
+// Clicks, shaky clicks, tab drags and double-clicks inside the Windows caption reach Windows directly.
+{
+    update(&ui, @{@"begin":@YES});
+    NSMutableDictionary *tabbed = [editor mutableCopy];
+    tabbed[@"caption"] = @{@"h":@48, @"buttons_w":@138};
+    layout(@[tabbed]);
+    NSWindow *w = windows[@"2"];
+    GHCellView *v = viewOf(w);
+    NSPoint origin = w.frame.origin;
+    CGFloat topY = v.bounds.size.height - 10; // Flipped y = 10, inside caption.h.
+    int before = clicked;
+    NSEvent *down1 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(60, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    NSEvent *jitter = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:NSMakePoint(62, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:2 clickCount:1 pressure:1];
+    NSEvent *drag = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:NSMakePoint(120, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:3 clickCount:1 pressure:1];
+    NSEvent *up1 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(120, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:4 clickCount:1 pressure:0];
+    NSEvent *down2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(160, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:5 clickCount:2 pressure:1];
+    NSEvent *up2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(160, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:6 clickCount:2 pressure:0];
+    [v mouseDown:down1];
+    assert(clicked == before + 1);
+    [v mouseDragged:jitter];
+    [v mouseDragged:drag];
+    [v mouseUp:up1];
+    [v mouseDown:down2];
+    [v mouseUp:up2];
+    assert(clicked == before + 2);
+    assert(NSEqualPoints(w.frame.origin, origin));
+    update(&ui, @{@"desktop":@YES});
+    puts("Osmose caption clicks, tab drags and double-clicks pass through OK");
+}

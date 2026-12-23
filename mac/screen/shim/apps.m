@@ -13,8 +13,6 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic,strong) NSImage *icon;
 @property(nonatomic) double ratio;
 @property(nonatomic) BOOL syncing;
-@property(nonatomic,strong) NSEvent *captionDown;
-@property(nonatomic) BOOL draggingCaption;
 @property(nonatomic) double pinchRemainder;
 @property(nonatomic,strong) NSMutableArray<NSEvent *> *pendingKeys;
 @property(nonatomic) BOOL pendingKeysOverflow;
@@ -294,40 +292,18 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
     [self updateHoveredAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
     [self point:event];
 }
-- (void)mouseDragged:(NSEvent *)event {
-    if (_captionDown) {
-        NSEvent *down = _captionDown;
-        _captionDown = nil;
-        _draggingCaption = YES;
-        [self.window performWindowDragWithEvent:down];
-    } else if (!_draggingCaption) [self point:event];
-}
+- (void)mouseDragged:(NSEvent *)event { [self point:event]; }
 - (void)rightMouseDragged:(NSEvent *)event { [self point:event]; }
 - (void)otherMouseDragged:(NSEvent *)event { [self point:event]; }
 - (void)button:(NSEvent *)event down:(BOOL)down {
-    if (!windows || !_cell || blocked || suspended) return;
+    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet) return;
     if (down) [self activateForInput];
     if (down) _cb.on_capture_keyboard(_cb.ctx);
     [self point:event];
     _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, down);
 }
-- (void)mouseDown:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    id rawCaption = _cell[@"caption"];
-    NSDictionary *caption = [rawCaption isKindOfClass:NSDictionary.class] ? rawCaption : nil;
-    // WinUI places live tabs and buttons in the caption. Delay the click
-    // until we know whether the pointer is moving the Mac window.
-    _draggingCaption = NO;
-    BOOL captionHit = caption && ![_cell[@"popup"] boolValue] && p.y * _ratio < [caption[@"h"] doubleValue] &&
-        (self.bounds.size.width - p.x) * _ratio > [caption[@"buttons_w"] doubleValue];
-    _captionDown = captionHit ? event : nil;
-    if (!captionHit) [self button:event down:YES];
-}
-- (void)mouseUp:(NSEvent *)event {
-    if (_captionDown) [self button:_captionDown down:YES];
-    _captionDown = nil;
-    if (!_draggingCaption) [self button:event down:NO];
-}
+- (void)mouseDown:(NSEvent *)event { [self button:event down:YES]; }
+- (void)mouseUp:(NSEvent *)event { [self button:event down:NO]; }
 - (void)rightMouseDown:(NSEvent *)event { [self button:event down:YES]; }
 - (void)rightMouseUp:(NSEvent *)event { [self button:event down:NO]; }
 - (void)otherMouseDown:(NSEvent *)event { [self button:event down:YES]; }
