@@ -12,6 +12,8 @@
 //! |---|---|---|
 //! | `{"data":{"id":I,"kind":K,"bytes":N,"sha256":H}}` and N raw bytes | either | what was copied (host → guest), or the answer to `want` (guest → host) |
 //! | `{"drop":{"id":I}}` | host | settle the drop target for data I before packing begins |
+//! | `{"drop":{"id":I,"folder":F}}` | guest | reservation I settled on folder F |
+//! | `{"drop":{"id":I,"cancel":true}}` | host | free reservation I after cancellation, timeout or failed packing |
 //! | `{"offer":{"id":I,"kind":K}}` | guest | its clipboard holds kind K; no bytes |
 //! | `{"want":{"id":I,"kind":K}}` | either | send offer I's bytes now |
 //! | `{"took":I}` | guest | data I is on its clipboard |
@@ -84,6 +86,10 @@ pub enum Word {
     Refuse {
         id: u64,
         why: String,
+    },
+    DropSettled {
+        id: u64,
+        folder: String,
     },
     Gone(u64),
     /// A data header whose length is known but whose rest is not right: its body follows and is
@@ -172,6 +178,14 @@ pub fn word(line: &str) -> Word {
         let why = refuse.get("why").and_then(Value::as_str).unwrap_or("").chars().take(200).collect();
         return id_of(refuse).map_or(Word::Other, |id| Word::Refuse { id, why });
     }
+    if let Some(drop) = message.get("drop") {
+        if let (Some(id), Some(folder)) = (id_of(drop), drop.get("folder").and_then(Value::as_str))
+            && !folder.is_empty()
+        {
+            return Word::DropSettled { id, folder: folder.chars().take(512).collect() };
+        }
+        return Word::Other;
+    }
     if let Some(id) = message.get("gone").and_then(Value::as_u64) {
         return Word::Gone(id);
     }
@@ -193,9 +207,14 @@ pub fn data_line(id: u64, kind: &str, bytes: u64, sha256: &[u8; 32]) -> String {
 }
 
 /// Settles the guest's drop target for outbound transfer `id` before packing begins.
-/// Older helpers ignore unknown keys and capture when the data header arrives.
+/// Older helpers ignore unknown keys and never answer it.
 pub fn drop_line(id: u64) -> String {
     line(&json!({ "drop": { "id": id } }))
+}
+
+/// Frees a pending drop target reservation when the drop is cancelled, times out, or fails to pack.
+pub fn cancel_drop_line(id: u64) -> String {
+    line(&json!({ "drop": { "id": id, "cancel": true } }))
 }
 
 pub fn want_line(id: u64, kind: &str) -> String {

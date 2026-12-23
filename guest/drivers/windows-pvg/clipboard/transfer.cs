@@ -254,6 +254,9 @@ sealed class ExplorerTarget
         return new ExplorerTarget(Native.GetForegroundWindow());
     }
 
+    internal string SettledFolder { get { return initialFolder; } }
+    internal string SettleError { get { return settleError; } }
+
     // Runs on the STA thread when the host announces a drop, before packing begins.
     internal void Settle()
     {
@@ -330,6 +333,7 @@ sealed class ExplorerTarget
                 target = path;
             }
         }
+        catch (IOException) { throw; }
         catch (Exception ex) { throw new IOException("Cannot resolve Explorer folder", ex); }
         CheckActive();
         if (target == null) throw new IOException("No matching Explorer folder");
