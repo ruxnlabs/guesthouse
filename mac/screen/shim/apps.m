@@ -15,6 +15,7 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) BOOL syncing;
 @property(nonatomic,strong) NSEvent *captionDown;
 @property(nonatomic) BOOL draggingCaption;
+@property(nonatomic) double pinchRemainder;
 @property(nonatomic,strong) NSMutableArray<NSEvent *> *pendingKeys;
 @property(nonatomic) BOOL pendingKeysOverflow;
 @property(nonatomic) NSUInteger pendingKeysGen;
@@ -71,6 +72,31 @@ static GHCellView *viewOf(NSWindow *window) {
     return (GHCellView *)window.contentView;
 }
 
+static uint32_t scrollGesturePhases(NSEventPhase phase, NSEventPhase momentum) {
+    if (phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) return 1;
+    if ((phase & NSEventPhaseCancelled) ||
+        (momentum & (NSEventPhaseEnded | NSEventPhaseCancelled))) return 2;
+    return 0;
+}
+
+static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
+    if (phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) *rem = 0;
+    int steps = 0;
+    if (isfinite(delta) && delta != 0) {
+        if (*rem != 0 && ((*rem > 0) != (delta > 0))) *rem = 0;
+        *rem += delta;
+        const double step = 0.08;
+        steps = (int)trunc(*rem / step);
+        if (steps != 0) {
+            *rem -= steps * step;
+            if (steps > 10) steps = 10;
+            if (steps < -10) steps = -10;
+        }
+    }
+    if (phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) *rem = 0;
+    return steps;
+}
+
 @implementation GHCellView
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -123,7 +149,10 @@ static GHCellView *viewOf(NSWindow *window) {
 
 - (void)setCell:(NSDictionary *)cell {
     _cell = [cell copy];
-    if (!_cell) [self clearHovered];
+    if (!_cell) {
+        _pinchRemainder = 0;
+        [self clearHovered];
+    }
 }
 
 - (void)viewWillMoveToWindow:(NSWindow *)newWindow {
@@ -304,11 +333,22 @@ static GHCellView *viewOf(NSWindow *window) {
 - (void)otherMouseDown:(NSEvent *)event { [self button:event down:YES]; }
 - (void)otherMouseUp:(NSEvent *)event { [self button:event down:NO]; }
 - (void)scrollWheel:(NSEvent *)event {
-    if (!windows || !_cell || blocked || suspended) return;
+    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet ||
+        [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) return;
     [self point:event];
-    uint32_t gesture = event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin) ? 1 :
-        ((event.phase | event.momentumPhase) & (NSEventPhaseEnded | NSEventPhaseCancelled) ? 2 : 0);
-    _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas, gesture);
+    _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas,
+        scrollGesturePhases(event.phase, event.momentumPhase));
+}
+- (void)magnifyWithEvent:(NSEvent *)event {
+    if (!windows || !_cell || blocked || suspended || self.window.attachedSheet ||
+        [_cell[@"state"] isEqual:@"covered"] || [_cell[@"state"] isEqual:@"minimized"]) return;
+    double rem = _pinchRemainder;
+    int steps = pinchSteps(&rem, event.phase, event.magnification);
+    _pinchRemainder = rem;
+    if (steps != 0) {
+        [self point:event];
+        _cb.on_scroll(_cb.ctx, 0, steps, false, 3);
+    }
 }
 - (BOOL)canType {
     return windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue] &&

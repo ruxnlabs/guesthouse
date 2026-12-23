@@ -14,7 +14,7 @@ use crate::pasteboard::Bridge;
 use crate::sizing::ScreenPrefs;
 use guesthouse_core::input::{Button, Fit, Input, ModifierChange, Pointer};
 use guesthouse_core::link::Link;
-use guesthouse_core::scroll::Gesture;
+use guesthouse_core::scroll::{Gesture, Notches};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -185,6 +185,20 @@ impl InputConn {
         self.link.send_wheel(notches);
     }
 
+    pub fn pinch(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        let had_ctrl = self.input.is_key_held(0x3B) || self.input.is_key_held(0x3E);
+        if !had_ctrl {
+            self.key(0x3B, true);
+        }
+        self.link.send_wheel(Notches { up: steps, left: 0 });
+        if !had_ctrl {
+            self.key(0x3B, false);
+        }
+    }
+
     pub fn key(&mut self, code: u16, down: bool) {
         if let Some((qcode, linux)) = self.input.key_change(code, down) {
             self.link.send_key(qcode, linux, down);
@@ -323,7 +337,14 @@ impl InputState {
     }
 
     pub fn on_scroll(&mut self, dx: f64, dy: f64, precise: bool, gesture: u32) {
-        if !self.captured {
+        if !self.captured && !self.apps_active {
+            return;
+        }
+        if gesture == 3 {
+            let steps = (dy.trunc() as i32).clamp(-10, 10);
+            if let Some(conn) = self.conn.as_mut() {
+                conn.pinch(steps);
+            }
             return;
         }
         let g = Gesture::from_code(gesture);
@@ -581,5 +602,30 @@ mod tests {
         fast.set_paused(true);
         fast.send_motion(1.5, -2.5);
         fast.set_pointer_taken(false);
+    }
+
+    #[test]
+    fn osmose_allows_unfocused_scroll_and_pinch_preserves_ctrl_and_remainder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = InputState {
+            conn: Some(InputConn::open(tmp.path().join("input.sock"))),
+            apps_active: true,
+            captured: false,
+            ..Default::default()
+        };
+        // Unfocused scroll accumulates trackpad remainder across finger lift (gesture 0)
+        // and delivers notches once a full notch builds up.
+        state.on_scroll(0.0, 20.0, true, 1);
+        state.on_scroll(0.0, 0.0, true, 0);
+        // Pinch zoom while unfocused sends Ctrl+wheel without wiping scroll remainder or leaking Ctrl.
+        state.on_scroll(0.0, 2.0, false, 3);
+        let conn = state.conn.as_mut().unwrap();
+        assert!(!conn.input.is_key_held(0x3B));
+        // The 20 pt remainder is still intact, so 10 more points finishes the notch.
+        assert_eq!(conn.input.scroll_notches(0.0, 10.0, true, Gesture::During).up, 1);
+        // If Ctrl was already held by the user, pinch leaves it held.
+        conn.key(0x3B, true);
+        state.on_scroll(0.0, -1.0, false, 3);
+        assert!(state.conn.as_ref().unwrap().input.is_key_held(0x3B));
     }
 }

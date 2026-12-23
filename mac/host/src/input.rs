@@ -243,6 +243,11 @@ impl Input {
         wheel_events(self.scroll_notches(dx, dy, precise, gesture))
     }
 
+    /// Returns `true` when the key for macOS `code` is currently held in the guest.
+    pub fn is_key_held(&self, code: u16) -> bool {
+        keys::qcode(code).is_some_and(|name| self.keys.contains(&name))
+    }
+
     /// Updates non-modifier key state without allocating JSON; returns `(qcode, linux_keycode)`
     /// when state changed.
     pub fn key_change(&mut self, code: u16, down: bool) -> Option<(&'static str, u16)> {

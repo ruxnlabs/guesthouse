@@ -567,7 +567,8 @@ bool gh_screen_test_drag_boundary(void) {
     if (!_captured) { [super scrollWheel:event]; return; }
     uint32_t gesture = 0;
     if ((event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) != 0) gesture = 1;
-    else if (((event.phase | event.momentumPhase) & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) gesture = 2;
+    else if ((event.phase & NSEventPhaseCancelled) != 0 ||
+             (event.momentumPhase & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) gesture = 2;
     if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas, gesture);
 }
 

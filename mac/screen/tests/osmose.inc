@@ -91,3 +91,28 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert(hoveredCell == nil);
     puts("Osmose cursor tracking, scale and cleanup OK");
 }
+
+// Trackpad scroll momentum phases and pinch-to-zoom accumulator.
+{
+    assert(scrollGesturePhases(NSEventPhaseMayBegin, NSEventPhaseNone) == 1);
+    assert(scrollGesturePhases(NSEventPhaseBegan, NSEventPhaseNone) == 1);
+    assert(scrollGesturePhases(NSEventPhaseChanged, NSEventPhaseNone) == 0);
+    // Finger lift must keep remainder for momentum instead of emitting End.
+    assert(scrollGesturePhases(NSEventPhaseEnded, NSEventPhaseNone) == 0);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseBegan) == 0);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseChanged) == 0);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseEnded) == 2);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseCancelled) == 2);
+    assert(scrollGesturePhases(NSEventPhaseCancelled, NSEventPhaseNone) == 2);
+
+    double rem = 0;
+    assert(pinchSteps(&rem, NSEventPhaseBegan, 0.05) == 0);
+    assert(pinchSteps(&rem, NSEventPhaseChanged, 0.05) == 1);
+    assert(fabs(rem - 0.02) < 1e-6);
+    // Reversing drops the positive remainder.
+    assert(pinchSteps(&rem, NSEventPhaseChanged, -0.05) == 0);
+    assert(pinchSteps(&rem, NSEventPhaseChanged, -0.04) == -1);
+    assert(pinchSteps(&rem, NSEventPhaseChanged, 5.0) == 10);
+    assert(pinchSteps(&rem, NSEventPhaseEnded, 0.01) == 0 && rem == 0);
+    puts("Osmose scroll momentum and pinch accumulator OK");
+}
