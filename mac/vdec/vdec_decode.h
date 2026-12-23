@@ -280,12 +280,13 @@ static bool decoder_for(struct vdec_session *s, CMVideoFormatDescriptionRef fmt)
 						   (__bridge CFDictionaryRef)attrs,
 						   &cb, &s->dec);
 	s->params_dirty = false;
-	if (st == noErr && s->dec && s->display_order && log_line()) {
+	if (st == noErr && s->dec && log_line()) {
 		CFTypeRef hardware = NULL;
 		VTSessionCopyProperty(s->dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
 				      kCFAllocatorDefault, &hardware);
-		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s\n", s->id,
-			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown");
+		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s, codec %u, %dx%d, %s order\n", s->id,
+			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown",
+			s->codec, dim.width, dim.height, s->display_order ? "display" : "decode");
 		if (hardware) CFRelease(hardware);
 	}
 	if (st != noErr || !s->dec) return false;
