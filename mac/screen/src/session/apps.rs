@@ -372,7 +372,10 @@ fn wait_for_ui(s: &ScreenSession, applied: mpsc::Receiver<()>) {
 fn reader(stream: UnixStream, seq: u64, tx: mpsc::SyncSender<Event>) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stream);
-        while let Ok(line) = control::record(&mut reader, cells::MOST_LINE_BYTES) {
+        let mut ready = control::wait_ready(&mut reader).is_ok().then(|| "ready".to_owned());
+        while let Some(line) =
+            ready.take().or_else(|| control::record(&mut reader, cells::MOST_LINE_BYTES).ok())
+        {
             // Only one record from this reader may occupy the event queue.
             let (done, consumed) = mpsc::channel();
             if tx.send(Event::Line(seq, line, done)).is_err() || consumed.recv().is_err() {
@@ -403,10 +406,10 @@ impl DesktopSize {
         thread::spawn(move || {
             let mut room = None;
             while let Ok((change, done)) = rx.recv() {
-                let machine = store::default_folder().and_then(|m| store::find(&m, &id).ok());
-                if let Some(machine) = machine
-                    && let Err(e) = change_size(&machine, &run, change, &mut room)
-                {
+                let machine = store::default_folder()
+                    .ok_or_else(|| "no machines folder".to_owned())
+                    .and_then(|machines| store::find(&machines, &id));
+                if let Err(e) = change_size(machine, &run, change, &mut room) {
                     eprintln!("guesthouse-screen: Osmose could not change the desktop's size: {e}");
                 }
                 let _ = done.send(());
@@ -425,7 +428,7 @@ impl DesktopSize {
 /// `room` is held while Windows has the large screen. Without an answer to `Back` it is let go
 /// all the same, and the agent tries on.
 fn change_size(
-    machine: &store::Machine,
+    machine: Result<store::Machine, String>,
     run: &Path,
     change: SizeChange,
     room: &mut Option<Room>,
@@ -436,9 +439,9 @@ fn change_size(
                 *room = Room::take(run, SIZE_TURN).map_err(|e| e.to_string())?;
             }
             let Some(room) = room else { return Err("another process has it".into()) };
-            room.make_large(machine).map(drop)
+            room.make_large(&machine?).map(drop)
         }
-        SizeChange::Back => room.take().map_or(Ok(()), |room| room.put_back(machine).map(drop)),
+        SizeChange::Back => room.take().map_or(Ok(()), |room| room.put_back(&machine?).map(drop)),
     }
 }
 
@@ -1302,9 +1305,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 Some(Event::Line(seq, line, done)) if seq == epoch => {
                     let _ = done.send(());
                     if let Some(sess) = &mut session {
-                        if sess.connection.is_leftover(&line) {
-                            // Still the last viewer's.
-                        } else if line == "stopped" {
+                        if line == "stopped" {
                             finished = true;
                         } else {
                             sess.line(&s, &desktop, &line, seen_focus_seq)?;
@@ -1397,6 +1398,42 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
 mod tests {
     use super::*;
     #[test]
+    fn a_viewer_opened_after_a_crash_hears_nothing_of_the_last_session() {
+        for left in [
+            &b""[..],
+            b"stopped\n",
+            // The second half of a title cut in the middle of a letter, whole records, and one cut off.
+            b"\xbcnchen\"}]}\n{\"t\":\"pong\"}\n{\"t\":\"hello\"}\nstopped\n{\"t\":\"lay",
+        ] {
+            let (ours, mut helper) = UnixStream::pair().unwrap();
+            let (tx, rx) = mpsc::sync_channel(4);
+            reader(ours, 7, tx);
+            helper.write_all(left).unwrap();
+            helper.write_all(b"ready\n{\"t\":\"pong\"}\n").unwrap();
+            for want in ["ready", "{\"t\":\"pong\"}"] {
+                let Event::Line(7, line, done) = rx.recv().unwrap() else { panic!("no line") };
+                assert_eq!(line, want);
+                done.send(()).unwrap();
+            }
+            drop(helper);
+            assert!(matches!(rx.recv().unwrap(), Event::Gone(7)));
+        }
+    }
+
+    #[test]
+    fn the_large_screen_is_let_go_even_when_its_machine_cannot_be_read() {
+        let run = tempfile::tempdir().unwrap();
+        let gone = || Err("no such machine".to_owned());
+        let mut room = None;
+        assert!(change_size(gone(), run.path(), SizeChange::Back, &mut room).is_ok(), "nothing to give back");
+        assert!(change_size(gone(), run.path(), SizeChange::Large, &mut room).is_err());
+        assert!(room.is_some());
+        assert!(change_size(gone(), run.path(), SizeChange::Back, &mut room).is_err());
+        assert!(room.is_none());
+        assert!(Room::take(run.path(), Duration::ZERO).unwrap().is_some());
+    }
+
+    #[test]
     fn app_windows_end_waits_only_for_a_helper_that_started() {
         let (socket, peer) = UnixStream::pair().unwrap();
         let mut session = Session::new(socket, program("calc.exe").unwrap());
@@ -1485,9 +1522,9 @@ mod tests {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         reader(socket, 7, tx);
-        peer.write_all(b"one\ntwo\npartial").unwrap();
+        peer.write_all(b"ready\none\ntwo\npartial").unwrap();
         drop(peer);
-        for expected in ["one", "two"] {
+        for expected in ["ready", "one", "two"] {
             let Event::Line(7, line, done) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
                 panic!()
             };

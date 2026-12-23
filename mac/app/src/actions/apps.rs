@@ -296,9 +296,7 @@ fn read_catalog(run: &Path) -> Result<Vec<Program>, String> {
     let stream = UnixStream::connect(run.join("apps.sock")).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(Until(&stream, Instant::now() + Duration::from_secs(8)));
-    if viewer::record(&mut reader, 128).ok().as_deref() != Some("ready") {
-        return Err("Helper unavailable.".into());
-    }
+    viewer::wait_ready(&mut reader).map_err(|_| "Helper unavailable.")?;
     writeln!(&stream, "catalog").map_err(|e| e.to_string())?;
     let line = viewer::record(&mut reader, 4 << 20).map_err(|e| e.to_string())?;
     catalog(&line)

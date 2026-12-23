@@ -10,6 +10,8 @@ pub const CONTROL: &str = "apps.ctl";
 pub const PINS: &str = "apps-dock.json";
 pub use crate::environment::OPEN_APP as INITIAL;
 pub const MAX_PINS: usize = 64;
+/// The longest record of all, a list of programs.
+const MOST_LEFT: usize = 4 << 20;
 const MAX_PIN_BYTES: u64 = 256 * 1024;
 
 // The serial helper always terminates a record, including the last one before a disconnect.
@@ -20,6 +22,20 @@ pub fn record(reader: &mut impl BufRead, max: usize) -> io::Result<String> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// Reads up to the helper's "ready". A viewer that crashed leaves the rest of its session before it:
+/// whole records, "stopped", and pieces of one, not always UTF-8. Only its own end stops this, so
+/// the caller sets a limit on the time.
+pub fn wait_ready(reader: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let line = guesthouse_basics::capped_line::read_capped_bytes(reader, MOST_LEFT)?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        // A piece without an end stands right before it. No other record ends like this.
+        if line.ends_with(b"ready\n") {
+            return Ok(());
+        }
+    }
 }
 
 fn separator(c: char) -> bool {

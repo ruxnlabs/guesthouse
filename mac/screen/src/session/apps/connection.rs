@@ -56,12 +56,6 @@ impl Connection {
         Self { phase: Phase::Waiting, notice: Notice::Waiting, last_reply: now, last_ping: now }
     }
 
-    /// Whether `line` is from the viewer before this one. When that crashed, the helper still writes
-    /// what it had for it, and "stopped", before it is "ready" again.
-    pub fn is_leftover(&self, line: &str) -> bool {
-        self.phase == Phase::Waiting && line != "ready"
-    }
-
     // None means the helper is ready for "begin".
     pub fn receive(&mut self, line: &str, now: Instant) -> io::Result<Option<GuestMessage>> {
         if line == "ready" {
@@ -191,21 +185,6 @@ mod tests {
         assert!(c.ping_due(later));
         assert!(!c.ping_due(later));
         assert!(c.tick(later + Duration::from_secs(12), false).is_err());
-    }
-
-    #[test]
-    fn app_windows_what_a_crashed_viewer_left_is_passed_over_until_the_helper_is_ready() {
-        let t = Instant::now();
-        let mut c = Connection::new(t);
-        for line in [r#"1920,"h":1080}}"#, HELLO, PONG, "stopped", ""] {
-            assert!(c.is_leftover(line), "{line}");
-        }
-        assert!(!c.is_leftover("ready"));
-        c.receive("ready", t).unwrap();
-        assert!(!c.is_leftover("stopped"));
-        assert!(!running(t).is_leftover("stopped"));
-        // It buys the helper no time.
-        assert!(Connection::new(t).tick(t + Duration::from_secs(75), false).is_err());
     }
 
     #[test]
