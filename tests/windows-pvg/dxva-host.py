@@ -20,7 +20,6 @@ def compare(lib, hashes, frame, expected, count):
 def vp9(lib, fd, path, width, height, hashes):
     reference = av.CodecContext.create("libvpx-vp9", "r")
     reference.thread_count = 1
-    assert lib.begin(fd, 3, width, height)
     frame = c.create_string_buffer(width * height * 3 // 2)
     stream = path.read_bytes()
     count = 0
@@ -28,6 +27,12 @@ def vp9(lib, fd, path, width, height, hashes):
         pos, size, _ = map(int, line.split())
         unit = stream[pos:pos + size]
         (expected,) = reference.decode(av.Packet(unit))
+        if count == 0:
+            if len(unit) <= 60 * 1024:
+                assert lib.owners(fd, width, height, unit, len(unit), frame)
+                assert frame.raw == expected.to_ndarray(format="nv12").tobytes()
+                print("16 sessions, a rejected picture, partial upload and unread replies passed")
+            assert lib.begin(fd, 3, width, height)
         # Count padding in the same way as a short-slice submission.
         padded = unit + bytes(-size % 128)
         assert lib.vp9(padded, len(padded), frame), count

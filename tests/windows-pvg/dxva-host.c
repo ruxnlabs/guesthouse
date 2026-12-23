@@ -165,3 +165,40 @@ int hevc(const DXVA_Slice_HEVC_Short *s, uint32_t count, const uint8_t *bits, ui
 	bs_free(&au);
 	return ok;
 }
+
+// Exercise multiple owners against the real helper as well as the
+// simulated replies in vdec-mux.c. One channel, no concurrent readers.
+int owners(int socket, uint32_t width, uint32_t height, const uint8_t *key, uint32_t bytes, uint8_t *nv12)
+{
+	int devices[17], processes[5];
+	uint32_t tokens[16];
+	struct video_request q = { .op = VIDEO_OPEN, .codec = VDEC_CODEC_VP9, .width = width, .height = height };
+	fd = socket;
+	if (video_probe(&m) || bytes <= 1 || bytes > VIDEO_CHUNK) return 0;
+	for (unsigned i = 0; i < 16; ++i) {
+		if (video_call(&m, devices + i, processes + i / 4, &q, NULL, 0) != VIDEO_OK) return 0;
+		tokens[i] = q.token;
+	}
+	if (video_call(&m, devices + 16, processes + 4, &q, NULL, 0) != VIDEO_BUSY) return 0;
+	uint8_t bad = 0;
+	q = (struct video_request){ .op = VIDEO_PUT, .total = 1, .token = tokens[0] };
+	if (video_call(&m, devices, processes, &q, &bad, 1) != VIDEO_REJECTED) return 0;
+	q = (struct video_request){ .op = VIDEO_PUT, .total = bytes, .token = tokens[1] };
+	if (video_call(&m, devices + 1, processes, &q, (uint8_t *)key, 1) || video_exit(&m, devices + 1)) return 0;
+	for (int i = 2; i < 16; ++i) {
+		q = (struct video_request){ .op = VIDEO_PUT, .total = bytes, .token = tokens[i] };
+		if (video_call(&m, devices + i, processes + i/4, &q, (uint8_t *)key, bytes)) return 0;
+		if (q.total != video_bytes(width, height)) return 0;
+		if (i == 15) {
+			q.op = VIDEO_GET;
+			for (uint32_t at = 0; at < q.total;) {
+				uint32_t n = q.total - at < VIDEO_CHUNK ? q.total - at : VIDEO_CHUNK;
+				q.offset = at;
+				if (video_call(&m, devices + i, processes + i/4, &q, nv12 + at, n)) return 0;
+				at += n;
+			}
+		}
+		if (video_exit(&m, devices + i)) return 0;
+	}
+	return !video_active(&m);
+}
