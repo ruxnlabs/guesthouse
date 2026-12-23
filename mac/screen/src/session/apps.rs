@@ -7,6 +7,7 @@ use guesthouse_core::app_windows as control;
 use guesthouse_core::screen_size::{self, Told};
 use guesthouse_window_cells_core as cells;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::io::{BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -655,6 +656,40 @@ struct ScaleAsk {
     refused: u32,
 }
 
+/// Limits how often in-session modal error sheets can appear from a broken or hostile helper.
+#[derive(Default)]
+struct ErrorGate {
+    recent: VecDeque<Instant>,
+}
+
+impl ErrorGate {
+    const COOLDOWN: Duration = Duration::from_secs(3);
+    const WINDOW: Duration = Duration::from_secs(30);
+    const MAX_IN_WINDOW: usize = 3;
+
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= Self::WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self
+            .recent
+            .back()
+            .is_some_and(|&last| now.saturating_duration_since(last) < Self::COOLDOWN)
+        {
+            return false;
+        }
+        if self.recent.len() >= Self::MAX_IN_WINDOW {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
 struct Session {
     socket: UnixStream,
     model: Model,
@@ -663,6 +698,7 @@ struct Session {
     percent: u32,
     scale: ScaleAsk,
     fits: Fits,
+    errors: ErrorGate,
     number: u64,
     icons: PendingIcons,
     controls: Controls,
@@ -683,6 +719,7 @@ impl Session {
             percent: 0,
             scale: ScaleAsk::default(),
             fits: Fits::new(Instant::now()),
+            errors: ErrorGate::default(),
             number: 0,
             icons: PendingIcons::default(),
             controls: Controls::default(),
@@ -868,7 +905,9 @@ impl Session {
             }
             GuestMessage::Answer(a) => {
                 if let Some(id) = self.catalog.remove(&a.re) {
-                    if let Some(error) = self.launch_from_catalog(&id, a)? {
+                    if let Some(error) = self.launch_from_catalog(&id, a)?
+                        && self.errors.allow(Instant::now())
+                    {
                         update(s, json!({"error":error}));
                     }
                 } else if let Some((id, pid)) = self.icons.take(a.re, &self.model) {
@@ -889,10 +928,12 @@ impl Session {
                         update(s, json!({"icon":icon,"id":id,"pid":pid}));
                     }
                 } else if self.launches.remove(&a.re) && !a.ok {
-                    update(
-                        s,
-                        json!({"error":"Windows could not open this program. Check that it is still installed."}),
-                    );
+                    if self.errors.allow(Instant::now()) {
+                        update(
+                            s,
+                            json!({"error":"Windows could not open this program. Check that it is still installed."}),
+                        );
+                    }
                 } else {
                     let target =
                         (a.ok && self.controls.is_focus(a.re)).then(|| answer_target(line)).flatten();
@@ -900,6 +941,7 @@ impl Session {
                         ControlOutcome::None => {}
                         ControlOutcome::ConfirmedFocus => self.publish_layout(s, seen_focus_seq),
                         ControlOutcome::Refused { kind, id, pid, error, show_screen } => {
+                            let error = error.filter(|_| self.errors.allow(Instant::now()));
                             update(
                                 s,
                                 json!({
@@ -907,7 +949,7 @@ impl Session {
                                     "id": id,
                                     "pid": pid,
                                     "error": error,
-                                    "show_screen": show_screen,
+                                    "show_screen": show_screen && error.is_some(),
                                 }),
                             );
                         }
@@ -1918,5 +1960,28 @@ mod tests {
         // Only the latest request per window can still match.
         assert_eq!(icons.take(1, &model), None);
         assert_eq!(icons.take(req, &model), Some(("131".to_owned(), 1031)));
+    }
+
+    #[test]
+    fn error_gate_limits_bursts_and_repeated_refusals() {
+        let mut gate = ErrorGate::default();
+        let t0 = Instant::now();
+
+        // First refusal is shown; simultaneous refusals from other windows are suppressed.
+        assert!(gate.allow(t0));
+        assert!(!gate.allow(t0 + Duration::from_millis(50)));
+        assert!(!gate.allow(t0 + Duration::from_secs(2)));
+
+        // After cooldown, up to MAX_IN_WINDOW sheets can appear across the 30 s window.
+        assert!(gate.allow(t0 + Duration::from_secs(3)));
+        assert!(!gate.allow(t0 + Duration::from_secs(5)));
+        assert!(gate.allow(t0 + Duration::from_secs(6)));
+
+        // A fourth refusal inside the 30 s window is suppressed even after cooldown.
+        assert!(!gate.allow(t0 + Duration::from_secs(12)));
+        assert!(!gate.allow(t0 + Duration::from_secs(29)));
+
+        // Once the first alert ages out of the 30 s window, a new sheet is allowed again.
+        assert!(gate.allow(t0 + Duration::from_secs(30)));
     }
 }
