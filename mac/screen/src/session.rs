@@ -36,7 +36,7 @@ use crate::status::{
 use callbacks::*;
 use guesthouse_core::store;
 use libc::{c_char, c_double, c_int, c_void};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,6 +104,7 @@ pub struct ScreenSession {
     // Keep ownership of the displayed GPU slot on one route after switching back.
     use_metal: AtomicBool,
     cells: Mutex<guesthouse_window_cells_core::Model>,
+    explorer_cells: Mutex<HashSet<String>>,
     metal: Arc<(Mutex<MetalState>, Condvar)>,
     ticker_stop: Arc<(Mutex<bool>, Condvar)>,
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -236,6 +237,7 @@ impl ScreenSession {
                 use_metal: AtomicBool::new(initial_app.is_some() || force_metal),
                 apps: AtomicBool::new(initial_app.is_some()),
                 cells: Mutex::default(),
+                explorer_cells: Mutex::default(),
                 frames: Mutex::new(FrameState {
                     slots: Vec::new(),
                     generation: 0,

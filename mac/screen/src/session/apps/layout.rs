@@ -56,12 +56,17 @@ pub(super) fn screen(size: Size) -> bool {
     (1..=MAX_SIDE).contains(&size.w) && (1..=MAX_SIDE).contains(&size.h)
 }
 
-pub(super) fn prepare(layout: &mut Layout) -> io::Result<()> {
+fn is_explorer_class(cls: &str) -> bool {
+    cls == "CabinetWClass" || cls == "ExploreWClass"
+}
+
+pub(crate) fn prepare(layout: &mut Layout) -> io::Result<HashSet<String>> {
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
     if !screen(layout.screen) || layout.cells.len() > MAX_WINDOWS {
         return Err(bad());
     }
     let mut ids = HashSet::new();
+    let mut explorers = HashSet::new();
     let mut drop_menus = HashSet::new();
     let mut pixels = 0;
     let mut focused = false;
@@ -77,6 +82,9 @@ pub(super) fn prepare(layout: &mut Layout) -> io::Result<()> {
         // Match a recent icon by the full program identity where possible.
         c.app = control::label(&c.app);
         c.name = control::label(&c.name); // Match a recent icon, never a launch.
+        if !c.popup && is_explorer_class(&c.cls) {
+            explorers.insert(c.id.clone());
+        }
         c.cls = String::new();
         if c.state != State::Shown {
             c.cell = Default::default();
@@ -140,7 +148,8 @@ pub(super) fn prepare(layout: &mut Layout) -> io::Result<()> {
         }
     }
     layout.cells.retain(|c| !drop_menus.contains(&c.id));
-    Ok(())
+    explorers.retain(|id| !drop_menus.contains(id));
+    Ok(explorers)
 }
 
 #[cfg(test)]

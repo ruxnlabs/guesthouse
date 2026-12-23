@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{OnceLock, mpsc};
 
 mod connection;
-mod layout;
+pub(super) mod layout;
 mod pack;
 mod rest;
 use connection::{Connection, Notice, Phase};
@@ -272,12 +272,13 @@ enum Payload {
     Layout { cells: Vec<cells::Cell>, screen: Size, scale: u32, blocked: bool, focus_seq: Option<u64> },
 }
 
-struct Update(Arc<ScreenSession>, Payload, Option<Model>, mpsc::Sender<()>);
+struct Update(Arc<ScreenSession>, Payload, Option<(Model, HashSet<String>)>, mpsc::Sender<()>);
 unsafe extern "C" fn apply(raw: *mut c_void) {
     let Update(s, payload, model, done) = *unsafe { Box::from_raw(raw.cast::<Update>()) };
     if !s.stopping.load(Ordering::Acquire) {
-        if let Some(model) = model {
+        if let Some((model, explorers)) = model {
             *s.cells.lock().unwrap() = model;
+            *s.explorer_cells.lock().unwrap() = explorers;
         }
         let active =
             s.apps.load(Ordering::Acquire) && s.cells.lock().unwrap().desktop_now() == Desktop::Normal;
@@ -332,7 +333,8 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
 }
 fn post(s: &Arc<ScreenSession>, body: serde_json::Value, model: Option<Model>) -> mpsc::Receiver<()> {
     let (done, applied) = mpsc::channel();
-    let ptr = Box::into_raw(Box::new(Update(s.clone(), Payload::Json(body.to_string()), model, done)));
+    let state = model.map(|m| (m, HashSet::new()));
+    let ptr = Box::into_raw(Box::new(Update(s.clone(), Payload::Json(body.to_string()), state, done)));
     unsafe { gh_screen_dispatch_main_async(Some(apply), ptr.cast()) }
     applied
 }
@@ -344,10 +346,11 @@ fn post_layout(
     blocked: bool,
     focus_seq: Option<u64>,
     model: Model,
+    explorers: HashSet<String>,
 ) -> mpsc::Receiver<()> {
     let (done, applied) = mpsc::channel();
     let payload = Payload::Layout { cells, screen, scale, blocked, focus_seq };
-    let ptr = Box::into_raw(Box::new(Update(s.clone(), payload, Some(model), done)));
+    let ptr = Box::into_raw(Box::new(Update(s.clone(), payload, Some((model, explorers)), done)));
     unsafe { gh_screen_dispatch_main_async(Some(apply), ptr.cast()) }
     applied
 }
@@ -744,6 +747,7 @@ impl ErrorGate {
 struct Session {
     socket: UnixStream,
     model: Model,
+    explorers: HashSet<String>,
     pending: Vec<Request>,
     room: Option<Instant>,
     percent: u32,
@@ -765,6 +769,7 @@ impl Session {
         Self {
             socket,
             model: Model::new(),
+            explorers: HashSet::new(),
             pending: vec![req],
             room: None,
             percent: 0,
@@ -889,6 +894,7 @@ impl Session {
             self.model.desktop_now() != Desktop::Normal,
             focus_seq,
             self.model.clone(),
+            self.explorers.clone(),
         );
         wait_for_ui(s, applied);
     }
@@ -922,9 +928,10 @@ impl Session {
                 self.start_pending(Instant::now())?;
             }
             GuestMessage::Layout(mut layout) => {
-                layout::prepare(&mut layout)?;
+                let explorers = layout::prepare(&mut layout)?;
                 self.opened.add(&self.model, &layout, Instant::now())?;
                 let reidentified = reidentified_cells(&self.model, &layout);
+                self.explorers = explorers;
                 let changes = self.model.layout(&layout).changes;
                 self.fit_scale()?;
                 self.start_pending(Instant::now())?;
