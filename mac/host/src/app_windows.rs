@@ -55,30 +55,7 @@ pub fn label(text: &str) -> String {
 /// A Windows packaged (Store) program id: `aumid:` + `<PackageName>_<PublisherId>!<AppId>`.
 /// Accepts only the ASCII characters and bounds Windows allows; never a path, argument or URL.
 pub fn packaged_id(id: &str) -> bool {
-    let Some(aumid) = id.strip_prefix("aumid:") else {
-        return false;
-    };
-    let Some((family, app)) = aumid.split_once('!') else {
-        return false;
-    };
-    let Some((name, publisher)) = family.split_once('_') else {
-        return false;
-    };
-    let valid_name = (3..=50).contains(&name.len())
-        && !name.starts_with('.')
-        && !name.ends_with('.')
-        && !name.contains("..")
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
-    let valid_publisher = publisher.len() == 13
-        && publisher.bytes().all(|b| {
-            b.is_ascii_alphanumeric() && !matches!(b.to_ascii_lowercase(), b'i' | b'l' | b'o' | b'u')
-        });
-    let valid_app = (1..=64).contains(&app.len())
-        && !app.starts_with('.')
-        && !app.ends_with('.')
-        && !app.contains("..")
-        && app.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    valid_name && valid_publisher && valid_app
+    guesthouse_basics::aumid::is_packaged_id(id)
 }
 
 fn shortcut_menu_id(id: &str) -> bool {
@@ -254,10 +231,11 @@ mod tests {
     fn app_windows_packaged_ids_allow_only_windows_aumid_form() {
         for id in [
             "aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "aumid:Contoso..Editor_8wekyb3d8bbwe!App",
             "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
             "aumid:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
             "aumid:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
-            "aumid:My-App.1_0123456789abc!App_1-2.Main",
+            "aumid:My-App.1_0123456789abc!App1.Main2",
         ] {
             assert!(packaged_id(id), "{id}");
             assert!(menu_id(id), "{id}");
@@ -268,35 +246,18 @@ mod tests {
             "aumid:",
             "AUMID:Contoso.Editor_8wekyb3d8bbwe!App",
             "Tools/aumid:Contoso.Editor_8wekyb3d8bbwe!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!App!Extra",
-            "aumid:ab_8wekyb3d8bbwe!App",
-            "aumid:Contoso_Extra_8wekyb3d8bbwe!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbw!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwee!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwi!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwl!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwo!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwu!App",
-            "aumid:Contoso.Editor_.............!App",
-            "aumid:.Contoso_8wekyb3d8bbwe!App",
-            "aumid:Contoso._8wekyb3d8bbwe!App",
-            "aumid:Contoso..Editor_8wekyb3d8bbwe!App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!.App",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!App.",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!App..x",
+            "aumid:NUL_8wekyb3d8bbwe!App",
+            "aumid:Contoso.NUL_8wekyb3d8bbwe!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!A.123",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App_1",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App-1",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!NUL",
             "aumid:Contoso.Editor_8wekyb3d8bbwe!App /c calc",
             "aumid:Contoso.Editor_8wekyb3d8bbwe!App\\evil",
             "aumid:Contoso.Editor_8wekyb3d8bbwe!App/evil",
             "aumid:Contoso.Editor_8wekyb3d8bbwe!App:extra",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!App?q=1",
             "aumid:http://evil.example_8wekyb3d8bbwe!App",
             "aumid:C:\\Windows\\cmd.exe",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!App\0",
-            "aumid:Contoso.Editor_8wekyb3d8bbwe!App\n",
-            &format!("aumid:{}_8wekyb3d8bbwe!App", "a".repeat(51)),
-            &format!("aumid:Contoso.Editor_8wekyb3d8bbwe!{}", "a".repeat(65)),
         ] {
             assert!(!packaged_id(bad), "{bad}");
             assert!(!menu_id(bad), "{bad}");

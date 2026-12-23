@@ -269,7 +269,7 @@ impl Helper {
                 && !is_hung(h)
                 && window_rect(h).is_some_and(|w| w.r - w.l != c.away_w || w.b - w.t != c.away_h);
             if !owed {
-                if guard && c.told {
+                if guard && c.told_at.is_some() {
                     c.away_until = guard_until;
                 } else {
                     c.away_w = 0;

@@ -7,10 +7,12 @@ use guesthouse_core::app_windows as control;
 use guesthouse_core::screen_size::{self, Told};
 use guesthouse_window_cells_core as cells;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::io::{BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{OnceLock, mpsc};
 
 mod connection;
@@ -26,6 +28,8 @@ unsafe extern "C" {
 enum Event {
     Command(String),
     Ask(Request),
+    AskFocus(String, u64),
+    AskBlur(u64),
     Line(u64, String, mpsc::Sender<()>),
     Gone(u64),
     Quit,
@@ -33,11 +37,14 @@ enum Event {
 
 const MAX_LAUNCHES: usize = 16;
 const MAX_EVENTS: usize = 64;
+// Longer than the helper's focus wait (800 ms) and AppKit's queued-key discard (1 s).
+const FOCUS_HOLD_MAX: Duration = Duration::from_secs(2);
 // How long a program waits for the larger desktop and its scaling. Windows sizes it by what it finds.
 const ROOM_WAIT: Duration = Duration::from_secs(3);
 static EVENTS: OnceLock<mpsc::SyncSender<Event>> = OnceLock::new();
 static STOPPED: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
 static RETURN_TO_DESKTOP: AtomicBool = AtomicBool::new(false);
+static FOCUS_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn initial(machine: &store::Machine) -> Option<String> {
     (machine.kind == guesthouse_core::launch::WINDOWS
@@ -152,8 +159,20 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
     let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
     let event = match action {
         b"command" => Event::Command(id),
-        b"focus" => Event::Ask(Request::Focus { id }),
-        b"blur" => Event::Ask(Request::Blur),
+        b"focus" => {
+            let seq = FOCUS_SEQ.load(Ordering::Acquire).wrapping_add(1);
+            if tx.try_send(Event::AskFocus(id, seq)).is_ok() {
+                FOCUS_SEQ.store(seq, Ordering::Release);
+            }
+            return;
+        }
+        b"blur" => {
+            let seq = FOCUS_SEQ.load(Ordering::Acquire).wrapping_add(1);
+            if tx.try_send(Event::AskBlur(seq)).is_ok() {
+                FOCUS_SEQ.store(seq, Ordering::Release);
+            }
+            return;
+        }
         b"text" => {
             if id.is_empty() || id.encode_utf16().count() > 128 || id.chars().any(char::is_control) {
                 return;
@@ -197,9 +216,14 @@ unsafe extern "C" fn gh_apps_point(ctx: *mut c_void, id: *const c_char, x: f64, 
     }
 }
 
-struct Update(Arc<ScreenSession>, String, Option<Model>, mpsc::Sender<()>);
+enum Payload {
+    Json(String),
+    Layout { cells: Vec<cells::Cell>, screen: Size, scale: u32, blocked: bool, focus_seq: Option<u64> },
+}
+
+struct Update(Arc<ScreenSession>, Payload, Option<Model>, mpsc::Sender<()>);
 unsafe extern "C" fn apply(raw: *mut c_void) {
-    let Update(s, body, model, done) = *unsafe { Box::from_raw(raw.cast::<Update>()) };
+    let Update(s, payload, model, done) = *unsafe { Box::from_raw(raw.cast::<Update>()) };
     if !s.stopping.load(Ordering::Acquire) {
         if let Some(model) = model {
             *s.cells.lock().unwrap() = model;
@@ -221,6 +245,15 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
                 }
             }
             changed
+        };
+        let body = match payload {
+            Payload::Json(s) => s,
+            Payload::Layout { cells, screen, scale, blocked, focus_seq } => {
+                // Withhold focus if the main thread has already issued a newer focus or blur.
+                let hold_focus = focus_seq.is_none_or(|seq| seq != FOCUS_SEQ.load(Ordering::Acquire));
+                let cells = cells_for_ui(&cells, hold_focus, None);
+                json!({"cells": cells, "screen": screen, "scale": scale, "blocked": blocked}).to_string()
+            }
         };
         unsafe { gh_apps_update(s.ui, cstr(&body).as_ptr()) }
         if switched {
@@ -248,7 +281,22 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
 }
 fn post(s: &Arc<ScreenSession>, body: serde_json::Value, model: Option<Model>) -> mpsc::Receiver<()> {
     let (done, applied) = mpsc::channel();
-    let ptr = Box::into_raw(Box::new(Update(s.clone(), body.to_string(), model, done)));
+    let ptr = Box::into_raw(Box::new(Update(s.clone(), Payload::Json(body.to_string()), model, done)));
+    unsafe { gh_screen_dispatch_main_async(Some(apply), ptr.cast()) }
+    applied
+}
+fn post_layout(
+    s: &Arc<ScreenSession>,
+    cells: Vec<cells::Cell>,
+    screen: Size,
+    scale: u32,
+    blocked: bool,
+    focus_seq: Option<u64>,
+    model: Model,
+) -> mpsc::Receiver<()> {
+    let (done, applied) = mpsc::channel();
+    let payload = Payload::Layout { cells, screen, scale, blocked, focus_seq };
+    let ptr = Box::into_raw(Box::new(Update(s.clone(), payload, Some(model), done)));
     unsafe { gh_screen_dispatch_main_async(Some(apply), ptr.cast()) }
     applied
 }
@@ -330,11 +378,14 @@ struct ControlEntry {
     kind: ControlKind,
     id: String,
     pid: u32,
+    sent_at: Instant,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ControlOutcome {
     None,
+    /// The newest focus request succeeded and the model already shows the target or its modal focused.
+    ConfirmedFocus,
     Refused { kind: &'static str, id: String, pid: u32, error: Option<&'static str>, show_screen: bool },
     RedirectedFocus { from: String, pid: u32, to: Option<String> },
 }
@@ -342,17 +393,22 @@ enum ControlOutcome {
 #[derive(Default)]
 struct Controls {
     entries: HashMap<u64, ControlEntry>,
+    /// A window whose latest focus request was refused or redirected; withhold any stale `focus: true`
+    /// still in `model` until a fresh layout arrives after that answer.
+    suppressed_focus: Option<(String, u32)>,
 }
 
 impl Controls {
-    fn track(&mut self, n: u64, req: &Request, model: &Model) {
+    fn track(&mut self, n: u64, req: &Request, model: &Model, now: Instant) {
         let (kind, id) = match req {
             Request::Blur => {
                 self.entries.retain(|_, e| e.kind != ControlKind::Focus);
+                self.suppressed_focus = None;
                 return;
             }
             Request::Focus { id } => {
                 self.entries.retain(|_, e| e.kind != ControlKind::Focus);
+                self.suppressed_focus = None;
                 (ControlKind::Focus, id)
             }
             Request::Close { id } => {
@@ -378,12 +434,39 @@ impl Controls {
             _ => return,
         };
         if let Some(cell) = model.get(id).filter(|c| !c.popup) {
-            self.entries.insert(n, ControlEntry { kind, id: id.clone(), pid: cell.pid });
+            self.entries.insert(n, ControlEntry { kind, id: id.clone(), pid: cell.pid, sent_at: now });
         }
     }
 
     fn is_focus(&self, re: u64) -> bool {
         self.entries.get(&re).is_some_and(|e| e.kind == ControlKind::Focus)
+    }
+
+    fn has_pending_focus(&self) -> bool {
+        self.entries.values().any(|e| e.kind == ControlKind::Focus)
+    }
+
+    fn suppressed_focus(&self) -> Option<&(String, u32)> {
+        self.suppressed_focus.as_ref()
+    }
+
+    fn expire_focus(&mut self, now: Instant) -> bool {
+        let expired = self.entries.iter().find_map(|(&re, e)| {
+            (e.kind == ControlKind::Focus && now.saturating_duration_since(e.sent_at) >= FOCUS_HOLD_MAX)
+                .then_some(re)
+        });
+        if let Some(re) = expired
+            && let Some(entry) = self.entries.remove(&re)
+        {
+            self.suppressed_focus = Some((entry.id, entry.pid));
+            return true;
+        }
+        false
+    }
+
+    fn on_layout(&mut self, model: &Model) {
+        self.suppressed_focus = None;
+        self.prune(model);
     }
 
     fn prune(&mut self, model: &Model) {
@@ -398,22 +481,27 @@ impl Controls {
             return ControlOutcome::None;
         };
         if ok {
-            if entry.kind == ControlKind::Focus
-                && let Some(actual) = target.filter(|t| !t.is_empty() && *t != entry.id)
-            {
-                let to = model
-                    .get(actual)
-                    .filter(|c| !c.popup && c.state == cells::State::Shown)
-                    .map(|c| c.id.clone());
-                return ControlOutcome::RedirectedFocus { from: entry.id, pid: entry.pid, to };
+            if entry.kind == ControlKind::Focus {
+                if let Some(actual) = target.filter(|t| !t.is_empty() && *t != entry.id) {
+                    self.suppressed_focus = Some((entry.id.clone(), entry.pid));
+                    let to = model
+                        .get(actual)
+                        .filter(|c| !c.popup && c.state == cells::State::Shown)
+                        .map(|c| c.id.clone());
+                    return ControlOutcome::RedirectedFocus { from: entry.id, pid: entry.pid, to };
+                }
+                self.suppressed_focus = None;
+                let modal_focused =
+                    model.cells().iter().any(|c| !c.popup && c.focus && c.owner == entry.id);
+                if cell.focus || modal_focused {
+                    return ControlOutcome::ConfirmedFocus;
+                }
             }
             return ControlOutcome::None;
         }
         match entry.kind {
             ControlKind::Focus => {
-                if cell.focus {
-                    return ControlOutcome::None;
-                }
+                self.suppressed_focus = Some((entry.id.clone(), entry.pid));
                 ControlOutcome::Refused {
                     kind: "focus",
                     id: entry.id,
@@ -468,6 +556,24 @@ impl Controls {
     }
 }
 
+fn cells_for_ui(
+    cells: &[cells::Cell],
+    hold_focus: bool,
+    suppressed: Option<&(String, u32)>,
+) -> Vec<cells::Cell> {
+    if !hold_focus && suppressed.is_none() {
+        return cells.to_vec();
+    }
+    cells
+        .iter()
+        .map(|c| {
+            let hide =
+                hold_focus || suppressed.is_some_and(|(id, pid)| c.id == *id && c.pid == *pid);
+            if hide && c.focus { cells::Cell { focus: false, ..c.clone() } } else { c.clone() }
+        })
+        .collect()
+}
+
 fn reidentified_cells(old: &Model, layout: &cells::Layout) -> Vec<String> {
     layout
         .cells
@@ -476,6 +582,64 @@ fn reidentified_cells(old: &Model, layout: &cells::Layout) -> Vec<String> {
         .filter(|c| old.get(&c.id).is_some_and(|prev| !prev.popup && prev.pid == c.pid && prev.app != c.app))
         .map(|c| c.id.clone())
         .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IconRequest {
+    id: String,
+    pid: u32,
+    app: String,
+}
+
+#[derive(Default)]
+struct PendingIcons {
+    by_req: HashMap<u64, IconRequest>,
+    by_window: HashMap<String, u64>,
+}
+
+impl PendingIcons {
+    fn track(&mut self, n: u64, cell: &cells::Cell) {
+        if cell.popup {
+            return;
+        }
+        if let Some(old) = self.by_window.insert(cell.id.clone(), n) {
+            self.by_req.remove(&old);
+        }
+        self.by_req.insert(n, IconRequest { id: cell.id.clone(), pid: cell.pid, app: cell.app.clone() });
+    }
+
+    fn prune(&mut self, model: &Model) {
+        self.by_req.retain(|&re, req| {
+            let keep = model
+                .get(&req.id)
+                .is_some_and(|c| !c.popup && c.pid == req.pid && c.app == req.app);
+            if !keep && self.by_window.get(&req.id) == Some(&re) {
+                self.by_window.remove(&req.id);
+            }
+            keep
+        });
+    }
+
+    fn take(&mut self, re: u64, model: &Model) -> Option<(String, u32)> {
+        let req = self.by_req.remove(&re)?;
+        if self.by_window.get(&req.id) == Some(&re) {
+            self.by_window.remove(&req.id);
+        }
+        model
+            .get(&req.id)
+            .is_some_and(|c| !c.popup && c.pid == req.pid && c.app == req.app)
+            .then_some((req.id, req.pid))
+    }
+
+    #[cfg(test)]
+    fn contains(&self, re: u64) -> bool {
+        self.by_req.contains_key(&re)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_req.len()
+    }
 }
 
 fn answer_target(line: &str) -> Option<String> {
@@ -492,6 +656,40 @@ struct ScaleAsk {
     refused: u32,
 }
 
+/// Limits how often in-session modal error sheets can appear from a broken or hostile helper.
+#[derive(Default)]
+struct ErrorGate {
+    recent: VecDeque<Instant>,
+}
+
+impl ErrorGate {
+    const COOLDOWN: Duration = Duration::from_secs(3);
+    const WINDOW: Duration = Duration::from_secs(30);
+    const MAX_IN_WINDOW: usize = 3;
+
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= Self::WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self
+            .recent
+            .back()
+            .is_some_and(|&last| now.saturating_duration_since(last) < Self::COOLDOWN)
+        {
+            return false;
+        }
+        if self.recent.len() >= Self::MAX_IN_WINDOW {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
 struct Session {
     socket: UnixStream,
     model: Model,
@@ -500,8 +698,9 @@ struct Session {
     percent: u32,
     scale: ScaleAsk,
     fits: Fits,
+    errors: ErrorGate,
     number: u64,
-    icons: HashMap<u64, (String, u32)>,
+    icons: PendingIcons,
     controls: Controls,
     connection: Connection,
     opened: layout::Opened,
@@ -520,8 +719,9 @@ impl Session {
             percent: 0,
             scale: ScaleAsk::default(),
             fits: Fits::new(Instant::now()),
+            errors: ErrorGate::default(),
             number: 0,
-            icons: HashMap::new(),
+            icons: PendingIcons::default(),
             controls: Controls::default(),
             connection: Connection::new(Instant::now()),
             opened: layout::Opened::new(Instant::now()),
@@ -604,18 +804,40 @@ impl Session {
         if let Request::Icon { id, .. } = &req
             && let Some(cell) = self.model.get(id)
         {
-            self.icons.insert(self.number, (id.clone(), cell.pid));
+            self.icons.track(self.number, cell);
         }
         writeln!(self.socket, "{}", req.line(self.number))
     }
 
     fn ask_user(&mut self, req: Request) -> std::io::Result<()> {
         self.number += 1;
-        self.controls.track(self.number, &req, &self.model);
+        self.controls.track(self.number, &req, &self.model, Instant::now());
         writeln!(self.socket, "{}", req.line(self.number))
     }
 
-    fn line(&mut self, s: &Arc<ScreenSession>, desktop: &DesktopSize, line: &str) -> std::io::Result<()> {
+    fn publish_layout(&self, s: &Arc<ScreenSession>, seen_focus_seq: u64) {
+        let hold = self.controls.has_pending_focus();
+        let cells = cells_for_ui(self.model.cells(), hold, self.controls.suppressed_focus());
+        let focus_seq = (!hold).then_some(seen_focus_seq);
+        let applied = post_layout(
+            s,
+            cells,
+            self.model.screen(),
+            self.model.scale_percent().clamp(100, 500),
+            self.model.desktop_now() != Desktop::Normal,
+            focus_seq,
+            self.model.clone(),
+        );
+        wait_for_ui(s, applied);
+    }
+
+    fn line(
+        &mut self,
+        s: &Arc<ScreenSession>,
+        desktop: &DesktopSize,
+        line: &str,
+        seen_focus_seq: u64,
+    ) -> std::io::Result<()> {
         if self.ending.is_some() {
             return Ok(());
         }
@@ -644,9 +866,8 @@ impl Session {
                 let changes = self.model.layout(&layout).changes;
                 self.fit_scale()?;
                 self.start_pending(Instant::now())?;
-                self.icons
-                    .retain(|_, (id, pid)| self.model.get(id).is_some_and(|c| !c.popup && c.pid == *pid));
-                self.controls.prune(&self.model);
+                self.icons.prune(&self.model);
+                self.controls.on_layout(&self.model);
                 let came: Vec<_> = changes
                     .iter()
                     .filter_map(|c| match c {
@@ -684,10 +905,12 @@ impl Session {
             }
             GuestMessage::Answer(a) => {
                 if let Some(id) = self.catalog.remove(&a.re) {
-                    if let Some(error) = self.launch_from_catalog(&id, a)? {
+                    if let Some(error) = self.launch_from_catalog(&id, a)?
+                        && self.errors.allow(Instant::now())
+                    {
                         update(s, json!({"error":error}));
                     }
-                } else if let Some((id, pid)) = self.icons.remove(&a.re) {
+                } else if let Some((id, pid)) = self.icons.take(a.re, &self.model) {
                     if let Some(icon) = a.icon.filter(|i| a.ok && i.len() < 128 * 1024) {
                         if let (Some(cell), Some(launch)) = (self.model.get(&id), &s.machine.launch) {
                             static SLOT: std::sync::atomic::AtomicUsize =
@@ -705,16 +928,20 @@ impl Session {
                         update(s, json!({"icon":icon,"id":id,"pid":pid}));
                     }
                 } else if self.launches.remove(&a.re) && !a.ok {
-                    update(
-                        s,
-                        json!({"error":"Windows could not open this program. Check that it is still installed."}),
-                    );
+                    if self.errors.allow(Instant::now()) {
+                        update(
+                            s,
+                            json!({"error":"Windows could not open this program. Check that it is still installed."}),
+                        );
+                    }
                 } else {
                     let target =
                         (a.ok && self.controls.is_focus(a.re)).then(|| answer_target(line)).flatten();
                     match self.controls.finish(a.re, a.ok, target.as_deref(), &self.model) {
                         ControlOutcome::None => {}
+                        ControlOutcome::ConfirmedFocus => self.publish_layout(s, seen_focus_seq),
                         ControlOutcome::Refused { kind, id, pid, error, show_screen } => {
+                            let error = error.filter(|_| self.errors.allow(Instant::now()));
                             update(
                                 s,
                                 json!({
@@ -722,7 +949,7 @@ impl Session {
                                     "id": id,
                                     "pid": pid,
                                     "error": error,
-                                    "show_screen": show_screen,
+                                    "show_screen": show_screen && error.is_some(),
                                 }),
                             );
                         }
@@ -735,13 +962,7 @@ impl Session {
             }
             GuestMessage::Other(_) => return Ok(()),
         }
-        let applied = post(
-            s,
-            json!({"cells":self.model.cells(),"screen":self.model.screen(),"scale":self.model.scale_percent().clamp(100,500),
-            "blocked":self.model.desktop_now()!=Desktop::Normal}),
-            Some(self.model.clone()),
-        );
-        wait_for_ui(s, applied);
+        self.publish_layout(s, seen_focus_seq);
         Ok(())
     }
 
@@ -853,6 +1074,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
     let mut next = None;
     let mut session: Option<Session> = None;
     let mut error = None;
+    let mut seen_focus_seq = FOCUS_SEQ.load(Ordering::Acquire);
     let active = run.join("apps.active");
     let folder = Path::new(&s.machine.folder);
     loop {
@@ -922,6 +1144,38 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         );
                     }
                 }
+                Some(Event::AskFocus(id, seq)) => {
+                    seen_focus_seq = seq;
+                    if let Some(sess) = &mut session
+                        && sess.ending.is_none()
+                        && !paused
+                        && !sess.connection.notice.suspended()
+                        && sess.connection.phase == Phase::Running
+                        && sess.model.desktop_now() == Desktop::Normal
+                    {
+                        for resize in reveal_for_focus(
+                            sess.model.screen(),
+                            sess.model.cells(),
+                            sess.model.scale_percent(),
+                            &id,
+                        ) {
+                            sess.ask(resize)?;
+                        }
+                        sess.ask_user(Request::Focus { id })?
+                    }
+                }
+                Some(Event::AskBlur(seq)) => {
+                    seen_focus_seq = seq;
+                    if let Some(sess) = &mut session
+                        && sess.ending.is_none()
+                        && !paused
+                        && !sess.connection.notice.suspended()
+                        && sess.connection.phase == Phase::Running
+                        && sess.model.desktop_now() == Desktop::Normal
+                    {
+                        sess.ask_user(Request::Blur)?
+                    }
+                }
                 Some(Event::Ask(req)) => {
                     if let Some(sess) = &mut session
                         && sess.ending.is_none()
@@ -930,16 +1184,6 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         && sess.connection.phase == Phase::Running
                         && sess.model.desktop_now() == Desktop::Normal
                     {
-                        if let Request::Focus { id } = &req {
-                            for resize in reveal_for_focus(
-                                sess.model.screen(),
-                                sess.model.cells(),
-                                sess.model.scale_percent(),
-                                id,
-                            ) {
-                                sess.ask(resize)?;
-                            }
-                        }
                         sess.ask_user(req)?
                     }
                 }
@@ -949,7 +1193,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         if line == "stopped" {
                             finished = true;
                         } else {
-                            sess.line(&s, &desktop, &line)?;
+                            sess.line(&s, &desktop, &line, seen_focus_seq)?;
                         }
                     }
                 }
@@ -969,6 +1213,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                     update(&s, json!({"notice":notice.text(),"suspended":notice.suspended()}));
                 }
                 if sess.connection.phase == Phase::Running {
+                    sess.controls.expire_focus(now);
                     if paused {
                         // Windows stands still too, and its answer is still to come.
                         sess.room = sess.room.map(|_| now + ROOM_WAIT);
@@ -1399,7 +1644,8 @@ mod tests {
         editor.pid = 500;
         let model = model_with(vec![editor]);
         let mut controls = Controls::default();
-        controls.track(4, &Request::Close { id: "10".into() }, &model);
+        let now = Instant::now();
+        controls.track(4, &Request::Close { id: "10".into() }, &model, now);
         let outcome = controls.finish(4, false, None, &model);
         assert!(matches!(
             outcome,
@@ -1427,7 +1673,8 @@ mod tests {
         modal.focus = true;
         let model = model_with(vec![owner, modal]);
         let mut controls = Controls::default();
-        controls.track(5, &Request::Focus { id: "10".into() }, &model);
+        let now = Instant::now();
+        controls.track(5, &Request::Focus { id: "10".into() }, &model, now);
         let target = answer_target(r#"{"t":"answer","re":5,"ok":true,"target":"20"}"#);
         assert_eq!(target.as_deref(), Some("20"));
         assert_eq!(
@@ -1449,8 +1696,9 @@ mod tests {
         let mut controls = Controls::default();
 
         // Focus A superseded by focus B: late failure of A is ignored; failure of B reports refusal.
-        controls.track(1, &Request::Focus { id: "10".into() }, &model);
-        controls.track(2, &Request::Focus { id: "20".into() }, &model);
+        let now = Instant::now();
+        controls.track(1, &Request::Focus { id: "10".into() }, &model, now);
+        controls.track(2, &Request::Focus { id: "20".into() }, &model, now);
         assert_eq!(controls.finish(1, false, None, &model), ControlOutcome::None);
         assert!(matches!(
             controls.finish(2, false, None, &model),
@@ -1459,12 +1707,12 @@ mod tests {
         ));
 
         // Blur cancels pending focus.
-        controls.track(3, &Request::Focus { id: "10".into() }, &model);
-        controls.track(4, &Request::Blur, &model);
+        controls.track(3, &Request::Focus { id: "10".into() }, &model, now);
+        controls.track(4, &Request::Blur, &model, now);
         assert_eq!(controls.finish(3, false, None, &model), ControlOutcome::None);
 
         // Process incarnation change prunes pending close/resize.
-        controls.track(5, &Request::Close { id: "10".into() }, &model);
+        controls.track(5, &Request::Close { id: "10".into() }, &model, now);
         let mut reused = a;
         reused.pid = 999;
         let next = model_with(vec![reused, b]);
@@ -1481,7 +1729,8 @@ mod tests {
         let model = model_with(vec![editor]);
         let mut controls = Controls::default();
 
-        controls.track(1, &Request::Resize { id: "10".into(), w: 200, h: 200 }, &model);
+        let now = Instant::now();
+        controls.track(1, &Request::Resize { id: "10".into(), w: 200, h: 200 }, &model, now);
         assert_eq!(
             controls.finish(1, false, None, &model),
             ControlOutcome::Refused {
@@ -1493,7 +1742,7 @@ mod tests {
             }
         );
 
-        controls.track(2, &Request::Minimize { id: "10".into() }, &model);
+        controls.track(2, &Request::Minimize { id: "10".into() }, &model, now);
         assert_eq!(
             controls.finish(2, false, None, &model),
             ControlOutcome::Refused {
@@ -1525,7 +1774,7 @@ mod tests {
         assert!(
             !a.ok
                 && !session.catalog.contains_key(&a.re)
-                && !session.icons.contains_key(&a.re)
+                && !session.icons.contains(a.re)
                 && !session.launches.contains(&a.re)
         );
     }
@@ -1550,5 +1799,189 @@ mod tests {
             panic!("expected answer")
         };
         assert!(!a.ok && !session.launches.contains(&a.re));
+    }
+
+    #[test]
+    fn old_layout_cannot_release_queued_keys_before_newest_focus_answer() {
+        let mut a = notepad();
+        a.id = "10".into();
+        a.pid = 100;
+        a.focus = true;
+        let mut b = a.clone();
+        b.id = "20".into();
+        b.pid = 200;
+        b.focus = false;
+        let mut model = model_with(vec![a.clone(), b.clone()]);
+        let mut controls = Controls::default();
+        let t0 = Instant::now();
+
+        // User selects B; focus request #10 is in flight.
+        controls.track(10, &Request::Focus { id: "20".into() }, &model, t0);
+        assert!(controls.has_pending_focus());
+
+        // An earlier layout arrives claiming B has focus while Windows has already gone to A.
+        let mut stale_a = a.clone();
+        stale_a.focus = false;
+        let mut stale_b = b.clone();
+        stale_b.focus = true;
+        model.layout(&cells::Layout { seq: 2, screen: Size { w: 1920, h: 1080 }, cells: vec![stale_a, stale_b] });
+        controls.on_layout(&model);
+
+        // Focus stays withheld while #10 is pending, so AppKit cannot replay queued keys.
+        let ui_cells = cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus());
+        assert!(ui_cells.iter().all(|c| !c.focus));
+
+        // Refusal still fires despite the stale layout, and suppresses stale B.focus until the next layout.
+        assert!(matches!(
+            controls.finish(10, false, None, &model),
+            ControlOutcome::Refused { kind: "focus", ref id, pid: 200, error: Some(_), show_screen: true }
+                if id == "20"
+        ));
+        assert!(!controls.has_pending_focus());
+        let after_refusal =
+            cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus());
+        assert!(after_refusal.iter().all(|c| !c.focus));
+
+        // A fresh layout after the refusal clears suppression.
+        model.layout(&cells::Layout { seq: 3, screen: Size { w: 1920, h: 1080 }, cells: vec![a.clone(), b.clone()] });
+        controls.on_layout(&model);
+        assert!(controls.suppressed_focus().is_none());
+
+        // When #11 succeeds and the model already shows B focused, ConfirmedFocus releases it.
+        controls.track(11, &Request::Focus { id: "20".into() }, &model, t0);
+        let mut b_foc = b.clone();
+        b_foc.focus = true;
+        let mut a_unfoc = a.clone();
+        a_unfoc.focus = false;
+        model.layout(&cells::Layout { seq: 4, screen: Size { w: 1920, h: 1080 }, cells: vec![a_unfoc, b_foc] });
+        controls.on_layout(&model);
+        assert!(cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus())
+            .iter()
+            .all(|c| !c.focus));
+        assert_eq!(controls.finish(11, true, None, &model), ControlOutcome::ConfirmedFocus);
+        let released = cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus());
+        assert!(released.iter().any(|c| c.id == "20" && c.focus));
+    }
+
+    #[test]
+    fn older_helper_modal_redirect_and_unanswered_focus_stay_safe() {
+        let mut owner = notepad();
+        owner.id = "10".into();
+        owner.pid = 500;
+        owner.focus = false;
+        let mut modal = notepad();
+        modal.id = "20".into();
+        modal.pid = 500;
+        modal.owner = "10".into();
+        modal.focus = true;
+        let model = model_with(vec![owner, modal]);
+        let mut controls = Controls::default();
+        let t0 = Instant::now();
+
+        // Older helper answers ok:true without "target" when modal dialog took focus.
+        controls.track(1, &Request::Focus { id: "10".into() }, &model, t0);
+        assert_eq!(controls.finish(1, true, None, &model), ControlOutcome::ConfirmedFocus);
+        let ui = cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus());
+        assert!(ui.iter().any(|c| c.id == "20" && c.focus));
+        assert!(ui.iter().any(|c| c.id == "10" && !c.focus));
+
+        // If a helper never answers a focus request, hold expires after FOCUS_HOLD_MAX with focus suppressed.
+        controls.track(2, &Request::Focus { id: "10".into() }, &model, t0);
+        assert!(!controls.expire_focus(t0 + Duration::from_secs(1)));
+        assert!(controls.has_pending_focus());
+        assert!(controls.expire_focus(t0 + FOCUS_HOLD_MAX));
+        assert!(!controls.has_pending_focus());
+        assert_eq!(controls.suppressed_focus(), Some(&("10".to_owned(), 500)));
+    }
+
+    #[test]
+    fn late_frame_host_icon_is_dropped_after_identity_changes() {
+        let mut frame = notepad();
+        frame.id = "42".into();
+        frame.pid = 700;
+        frame.exe = "ApplicationFrameHost.exe".into();
+        frame.app = r"C:\Windows\System32\ApplicationFrameHost.exe".into();
+        let mut model = model_with(vec![frame.clone()]);
+        let mut icons = PendingIcons::default();
+
+        // Request #1 made while the window still had the frame-host identity.
+        icons.track(1, model.get("42").unwrap());
+        assert_eq!(icons.len(), 1);
+
+        // Identity changes to the packaged Store program; PID stays the same.
+        let mut resolved = frame;
+        resolved.app = "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into();
+        resolved.name = "Calculator".into();
+        model.layout(&cells::Layout { seq: 2, screen: Size { w: 1920, h: 1080 }, cells: vec![resolved] });
+        icons.prune(&model);
+        assert!(!icons.contains(1));
+
+        // Fresh request #2 made under the resolved identity.
+        icons.track(2, model.get("42").unwrap());
+        assert_eq!(icons.len(), 1);
+        // Late answer for #1 is dropped; answer for #2 is accepted.
+        assert_eq!(icons.take(1, &model), None);
+        assert_eq!(icons.take(2, &model), Some(("42".to_owned(), 700)));
+        assert_eq!(icons.len(), 0);
+    }
+
+    #[test]
+    fn repeated_app_changes_keep_at_most_one_pending_icon_per_window() {
+        let mut cells = Vec::new();
+        for i in 0..32u32 {
+            let mut c = notepad();
+            c.id = (100 + i).to_string();
+            c.pid = 1000 + i;
+            c.app = format!("app-0-{i}");
+            cells.push(c);
+        }
+        let mut model = model_with(cells.clone());
+        let mut icons = PendingIcons::default();
+        let mut req = 0u64;
+
+        for round in 1..=20u32 {
+            for c in &mut cells {
+                c.app = format!("app-{round}-{}", c.id);
+            }
+            model.layout(&cells::Layout {
+                seq: u64::from(round) + 1,
+                screen: Size { w: 1920, h: 1080 },
+                cells: cells.clone(),
+            });
+            icons.prune(&model);
+            for c in &cells {
+                req += 1;
+                icons.track(req, model.get(&c.id).unwrap());
+            }
+            // Even without any answers, pending icon requests never exceed the 32 windows.
+            assert_eq!(icons.len(), 32);
+            assert_eq!(icons.by_window.len(), 32);
+        }
+        // Only the latest request per window can still match.
+        assert_eq!(icons.take(1, &model), None);
+        assert_eq!(icons.take(req, &model), Some(("131".to_owned(), 1031)));
+    }
+
+    #[test]
+    fn error_gate_limits_bursts_and_repeated_refusals() {
+        let mut gate = ErrorGate::default();
+        let t0 = Instant::now();
+
+        // First refusal is shown; simultaneous refusals from other windows are suppressed.
+        assert!(gate.allow(t0));
+        assert!(!gate.allow(t0 + Duration::from_millis(50)));
+        assert!(!gate.allow(t0 + Duration::from_secs(2)));
+
+        // After cooldown, up to MAX_IN_WINDOW sheets can appear across the 30 s window.
+        assert!(gate.allow(t0 + Duration::from_secs(3)));
+        assert!(!gate.allow(t0 + Duration::from_secs(5)));
+        assert!(gate.allow(t0 + Duration::from_secs(6)));
+
+        // A fourth refusal inside the 30 s window is suppressed even after cooldown.
+        assert!(!gate.allow(t0 + Duration::from_secs(12)));
+        assert!(!gate.allow(t0 + Duration::from_secs(29)));
+
+        // Once the first alert ages out of the 30 s window, a new sheet is allowed again.
+        assert!(gate.allow(t0 + Duration::from_secs(30)));
     }
 }

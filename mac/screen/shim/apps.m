@@ -72,6 +72,8 @@ static __weak GHScreenView *cursorHost;
 static __weak GHCellView *hoveredCell;
 static __weak GHCellView *noteCell;
 static NSUInteger blurGen;
+static BOOL errorSheetOpen;
+static __weak NSWindow *errorSheetOwner;
 
 void GHAppsSetCursorHost(GHScreenView *view) { cursorHost = view; }
 
@@ -1315,6 +1317,13 @@ NSMenu *GHAppsBuildMainMenu(void) {
 // session helper is missing. No guest pixels are shown while connecting.
 static void showStatus(NSString *text) {
     if (!text) {
+        if (waiting && waiting.attachedSheet) {
+            [waiting endSheet:waiting.attachedSheet];
+            if (waiting == errorSheetOwner) {
+                errorSheetOwner = nil;
+                errorSheetOpen = NO;
+            }
+        }
         [waiting close];
         waiting = nil;
         statusLabel = nil;
@@ -1465,6 +1474,13 @@ static NSRect savedFrame(NSString *program) {
 
 static void removeWindow(NSString *key) {
     NSWindow *win = windows[key];
+    if (win && win.attachedSheet) {
+        [win endSheet:win.attachedSheet];
+        if (win == errorSheetOwner) {
+            errorSheetOwner = nil;
+            errorSheetOpen = NO;
+        }
+    }
     rememberWindow(win);
     if (lastFocus == win) lastFocus = nil;
     if (wantedFocus == win) wantedFocus = nil;
@@ -1710,6 +1726,15 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     if (focus && !blocked) [viewOf(windows[focus]) acceptFocus];
 }
 
+static BOOL sessionHasSheet(void) {
+    if (errorSheetOpen) return YES;
+    if (waiting.attachedSheet) return YES;
+    for (NSWindow *w in windows.allValues) {
+        if (w.attachedSheet) return YES;
+    }
+    return NO;
+}
+
 void gh_apps_update(GHScreenUI *ui, const char *json) {
     NSData *data = [NSData dataWithBytes:json length:strlen(json)];
     NSDictionary *msg = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -1729,6 +1754,8 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         originalIcon = NSApp.applicationIconImage;
         windows = [NSMutableDictionary dictionary];
         covered = [NSMutableDictionary dictionary];
+        errorSheetOpen = NO;
+        errorSheetOwner = nil;
         ui->presenter.appTargets = @[];
         connectionNotice = msg[@"notice"];
         refreshStatus();
@@ -1753,6 +1780,8 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         connectionNotice = nil;
         lastFocus = nil;
         wantedFocus = nil;
+        errorSheetOpen = NO;
+        errorSheetOwner = nil;
         ui->presenter.appTargets = nil;
         GHScreenCallbacks cb = ui->view.cb;
         if (cb.on_app_targets) cb.on_app_targets(cb.ctx, false);
@@ -1827,38 +1856,44 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         }
         NSString *to = [redir[@"to"] isKindOfClass:NSString.class] ? redir[@"to"] : nil;
         NSWindow *toWin = to ? windows[to] : nil;
-        if (toWin && toWin.visible && !blocked && !suspended) {
+        if (toWin && toWin.visible) {
             wantedFocus = toWin;
-            if (NSApp.active) {
-                viewOf(toWin).syncing = YES;
-                [toWin makeKeyAndOrderFront:nil];
-                viewOf(toWin).syncing = NO;
-                if (toWin.keyWindow) lastFocus = toWin;
-            }
+            if (lastFocus == toWin && !toWin.keyWindow) lastFocus = nil;
+            applyFocus();
         }
     }
     if ([msg[@"error"] isKindOfClass:NSString.class]) {
+        BOOL inSession = windows != nil;
+        if (inSession && sessionHasSheet()) return;
         NSString *key = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : nil;
-        NSWindow *target = key && windows ? windows[key] : nil;
+        NSWindow *target = key && inSession ? windows[key] : nil;
         if (target && !target.visible) target = nil;
-        NSWindow *fallback = waiting ?: NSApp.keyWindow;
-        if (!fallback && windows) {
+        NSWindow *fallback = waiting ?: (GHAppWindowFocused() ? NSApp.keyWindow : nil);
+        if (!fallback && inSession) {
             for (NSWindow *w in windows.allValues) {
                 if (w.visible) { fallback = w; break; }
             }
         }
-        NSWindow *owner = windows ? (target ?: fallback) : ui->window;
+        NSWindow *owner = inSession ? (target ?: fallback) : ui->window;
         if (!owner || owner.attachedSheet) return;
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Osmose";
         alert.informativeText = msg[@"error"];
-        BOOL offerScreen = windows && [msg[@"show_screen"] boolValue];
+        BOOL offerScreen = inSession && [msg[@"show_screen"] boolValue];
         if (offerScreen) {
             [alert addButtonWithTitle:@"OK"];
             [alert addButtonWithTitle:@"Show Screen"];
         }
-        [alert beginSheetModalForWindow:owner completionHandler:offerScreen ? ^(NSModalResponse response) {
-            if (response == NSAlertSecondButtonReturn) ask(@"command", @"desktop");
-        } : nil];
+        if (inSession) {
+            errorSheetOpen = YES;
+            errorSheetOwner = owner;
+        }
+        [alert beginSheetModalForWindow:owner completionHandler:^(NSModalResponse response) {
+            if (inSession && errorSheetOwner == owner) {
+                errorSheetOwner = nil;
+                errorSheetOpen = NO;
+            }
+            if (offerScreen && response == NSAlertSecondButtonReturn) ask(@"command", @"desktop");
+        }];
     }
 }

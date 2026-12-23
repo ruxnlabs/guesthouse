@@ -9,6 +9,33 @@ const UNZOOM_FORGET_MS: i64 = 5000;
 // maximized again within this of being taken out: not the user's hand
 const ZOOM_AGAIN_MS: i64 = 700;
 
+impl Cell {
+    // A posted move may send no location event. Check it once at the deadline.
+    pub fn take_park_check(&mut self, now: i64) -> bool {
+        if self.park_after == 0 || now < self.park_after {
+            return false;
+        }
+        self.park_after = 0;
+        self.park_tries > 0 && !self.popup && !self.iconic && !self.cloaked
+    }
+
+    pub fn note_park(&mut self, now: i64, sent: bool) {
+        if !sent {
+            // Windows can refuse a move, for example to an elevated window.
+            self.park_tries = 0;
+            self.park_after = now + PARK_BACKOFF_MS;
+            return;
+        }
+        if !self.has_orig {
+            self.has_orig = true;
+            self.orig_l = self.win.l;
+            self.orig_t = self.win.t;
+        }
+        self.park_tries += 1;
+        self.park_after = now + PARK_SETTLE_MS;
+    }
+}
+
 impl Helper {
     // ================================================================ Parking
     // Moves every app window that has a cell so that its frame sits at its cell, and puts back one that has left. Left alone: popups, which
@@ -42,22 +69,12 @@ impl Helper {
         {
             return;
         }
-        c.park_tries += 1;
-        if c.park_tries > PARK_TRIES_MAX {
-            c.park_tries = 0;
-            c.park_after = now + PARK_BACKOFF_MS;
-            return;
-        }
         // The window rectangle reaches past the frame into the invisible border, so the corner to aim at is further out.
         let x = want_l - (c.frame.l - c.win.l);
         let y = want_t - (c.frame.t - c.win.t);
-        if !c.has_orig {
-            c.has_orig = true;
-            c.orig_l = c.win.l;
-            c.orig_t = c.win.t;
-        }
-        set_window_pos(h, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        c.park_after = now + PARK_SETTLE_MS;
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let sent = c.park_tries < PARK_TRIES_MAX && set_window_pos(h, 0, x, y, 0, 0, flags);
+        c.note_park(now, sent);
     }
 
     // ================================================================ Layered cure

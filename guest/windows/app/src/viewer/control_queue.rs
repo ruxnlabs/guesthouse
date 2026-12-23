@@ -4,6 +4,16 @@
 
 pub type WinId = isize;
 
+/// Distinct later ticks a focus target must stay foreground before answering `ok`.
+pub const FOCUS_SETTLE_TICKS: u8 = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Timings {
+    pub restore_retry_ms: i64,
+    pub focus_retry_ms: i64,
+    pub focus_settle_ms: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Minimize,
@@ -21,6 +31,9 @@ pub struct Entry<L> {
     pub turn: u64,
     pub deadline: i64,
     pub next_try: i64,
+    pub fg_since: Option<i64>,
+    pub fg_last: i64,
+    pub fg_ticks: u8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +52,7 @@ pub trait Platform {
     fn foreground_window(&mut self) -> WinId;
     fn focus_target(&mut self, h: WinId) -> WinId;
     fn show_minimize(&mut self, h: WinId);
+    /// Restores a minimized window without activating it (`SW_SHOWNOACTIVATE`).
     fn show_restore(&mut self, h: WinId);
     fn give_focus(&mut self, h: WinId) -> bool;
     fn frame_size(&mut self, h: WinId) -> Option<(i32, i32)>;
@@ -107,6 +121,9 @@ impl<L> ControlQueue<L> {
             turn: self.focus_gen,
             deadline: now + wait_ms,
             next_try: 0,
+            fg_since: None,
+            fg_last: 0,
+            fg_ticks: 0,
         });
         superseded
     }
@@ -146,6 +163,9 @@ impl<L> ControlQueue<L> {
             turn: self.focus_gen,
             deadline: now + wait_ms,
             next_try: 0,
+            fg_since: None,
+            fg_last: 0,
+            fg_ticks: 0,
         });
         superseded
     }
@@ -172,6 +192,9 @@ impl<L> ControlQueue<L> {
             turn: 0,
             deadline: now + wait_ms,
             next_try: 0,
+            fg_since: None,
+            fg_last: 0,
+            fg_ticks: 0,
         });
         superseded
     }
@@ -199,18 +222,15 @@ impl<L> ControlQueue<L> {
             turn: 0,
             deadline: now + wait_ms,
             next_try: 0,
+            fg_since: None,
+            fg_last: 0,
+            fg_ticks: 0,
         });
         superseded
     }
 
     /// Advances all pending control requests against the platform and returns completed answers.
-    pub fn tick<P: Platform>(
-        &mut self,
-        now: i64,
-        restore_retry_ms: i64,
-        focus_retry_ms: i64,
-        p: &mut P,
-    ) -> Vec<Reply<L>> {
+    pub fn tick<P: Platform>(&mut self, now: i64, timings: Timings, p: &mut P) -> Vec<Reply<L>> {
         let all = std::mem::take(&mut self.entries);
         let mut left = Vec::new();
         let mut replies = Vec::new();
@@ -230,7 +250,7 @@ impl<L> ControlQueue<L> {
                             ok = true;
                         } else if now >= e.next_try {
                             p.show_minimize(e.win);
-                            e.next_try = now + restore_retry_ms * 2;
+                            e.next_try = now + timings.restore_retry_ms * 2;
                         }
                         failure = "Windows did not minimize the window";
                     }
@@ -245,7 +265,7 @@ impl<L> ControlQueue<L> {
                             }
                         } else if now >= e.next_try {
                             p.show_restore(e.win);
-                            e.next_try = now + restore_retry_ms;
+                            e.next_try = now + timings.restore_retry_ms;
                         }
                         failure = "Windows did not restore the window";
                     }
@@ -253,19 +273,49 @@ impl<L> ControlQueue<L> {
                         let want = p.focus_target(e.requested);
                         if want != e.win {
                             e.win = want;
+                            e.fg_since = None;
+                            e.fg_ticks = 0;
+                            e.next_try = 0;
                             if self.focus_gen == e.turn {
                                 self.focus_intent = Some(want);
                             }
                         }
+                        // Windows can carry out an earlier SetForegroundWindow asynchronously or
+                        // hand focus through ApplicationFrameHost. Only confirm once the target
+                        // has held the foreground across the settle window.
                         if p.foreground_window() == want {
-                            done = true;
-                            ok = true;
-                        } else if now >= e.next_try {
-                            if p.give_focus(want) {
-                                done = true;
-                                ok = true;
-                            } else {
-                                e.next_try = now + focus_retry_ms;
+                            match e.fg_since {
+                                None => {
+                                    e.fg_since = Some(now);
+                                    e.fg_last = now;
+                                    e.fg_ticks = 0;
+                                }
+                                Some(since) => {
+                                    if now > e.fg_last {
+                                        e.fg_last = now;
+                                        e.fg_ticks = e.fg_ticks.saturating_add(1);
+                                    }
+                                    if e.fg_ticks >= FOCUS_SETTLE_TICKS
+                                        && now.saturating_sub(since) >= timings.focus_settle_ms
+                                    {
+                                        done = true;
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            if e.fg_since.is_some() {
+                                e.fg_since = None;
+                                e.fg_ticks = 0;
+                                e.next_try = 0;
+                            }
+                            if now >= e.next_try {
+                                if p.give_focus(want) {
+                                    e.fg_since = Some(now);
+                                    e.fg_last = now;
+                                    e.fg_ticks = 0;
+                                }
+                                e.next_try = now + timings.focus_retry_ms;
                             }
                         }
                         if ok && want != e.requested {
@@ -349,6 +399,8 @@ mod tests {
         }
     }
 
+    const TIMINGS: Timings = Timings { restore_retry_ms: 60, focus_retry_ms: 100, focus_settle_ms: 80 };
+
     #[test]
     fn old_focus_cannot_win_after_new_success() {
         let mut q: ControlQueue<u32> = ControlQueue::default();
@@ -359,7 +411,7 @@ mod tests {
         p.allow_focus.insert(20);
 
         assert!(q.push_focus(1, 1, 10, 10, 0, 800).is_empty());
-        assert!(q.tick(0, 60, 100, &mut p).is_empty());
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
         assert_eq!(p.focus_calls, [10]);
         assert_eq!(p.fg, 30);
 
@@ -367,7 +419,10 @@ mod tests {
         let sup = q.push_focus(1, 2, 20, 20, 50, 800);
         assert_eq!(sup.len(), 1);
         assert_eq!((sup[0].n, sup[0].ok), (1, false));
-        let done = q.tick(50, 60, 100, &mut p);
+        // B takes foreground at 50 and settles across two later ticks (90, 130).
+        assert!(q.tick(50, TIMINGS, &mut p).is_empty());
+        assert!(q.tick(90, TIMINGS, &mut p).is_empty());
+        let done = q.tick(130, TIMINGS, &mut p);
         assert_eq!(
             done,
             vec![Reply { link: 1, n: 2, ok: true, error: "Windows kept the focus elsewhere", target: None }]
@@ -377,7 +432,7 @@ mod tests {
 
         // Even if A would now succeed, no late retry can reactivate A.
         p.allow_focus.insert(10);
-        assert!(q.tick(200, 60, 100, &mut p).is_empty());
+        assert!(q.tick(200, TIMINGS, &mut p).is_empty());
         assert_eq!(p.fg, 20);
         assert_eq!(p.focus_calls, [10, 20]);
     }
@@ -393,7 +448,7 @@ mod tests {
         // Focus A fails initially (not allowed yet).
         p.allow_focus.remove(&10);
         assert!(q.push_focus(1, 1, 10, 10, 0, 800).is_empty());
-        assert!(q.tick(0, 60, 100, &mut p).is_empty());
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
         // Host deactivates (Blur): pending focus is cancelled and answered.
         let cancelled = q.blur();
         assert_eq!(cancelled.len(), 1);
@@ -402,10 +457,10 @@ mod tests {
 
         // Restore B starts, then Blur happens before B finishes restoring.
         assert!(q.push_restore(1, 2, 20, 20, 100, 3000).is_empty());
-        assert!(q.tick(100, 60, 100, &mut p).is_empty());
+        assert!(q.tick(100, TIMINGS, &mut p).is_empty());
         assert!(q.blur().is_empty());
         p.iconic.remove(&20);
-        let done = q.tick(160, 60, 100, &mut p);
+        let done = q.tick(160, TIMINGS, &mut p);
         assert_eq!(done.len(), 1);
         assert_eq!((done[0].n, done[0].ok), (2, true));
         // Because Blur superseded the restore intent, give_focus was NOT called for B.
@@ -422,21 +477,83 @@ mod tests {
         p.allow_focus.extend([10, 20]);
 
         assert!(q.push_restore(1, 1, 10, 10, 0, 3000).is_empty());
-        assert!(q.tick(0, 60, 100, &mut p).is_empty());
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
         // While A is restoring, user focuses B.
         assert!(q.push_focus(1, 2, 20, 20, 40, 800).is_empty());
-        let done = q.tick(40, 60, 100, &mut p);
+        assert!(q.tick(40, TIMINGS, &mut p).is_empty());
+        assert!(q.tick(80, TIMINGS, &mut p).is_empty());
+        let done = q.tick(120, TIMINGS, &mut p);
         assert_eq!(done.len(), 1);
         assert_eq!((done[0].n, done[0].ok), (2, true));
         assert_eq!(p.fg, 20);
 
         // Now A finishes restoring: restore succeeds, but B keeps the keyboard.
         p.iconic.remove(&10);
-        let done = q.tick(120, 60, 100, &mut p);
+        let done = q.tick(160, TIMINGS, &mut p);
         assert_eq!(done.len(), 1);
         assert_eq!((done[0].n, done[0].ok), (1, true));
         assert_eq!(p.fg, 20);
         assert_eq!(p.focus_calls, [20]);
+    }
+
+    #[test]
+    fn restore_after_newer_focus_and_blur_never_activates_a() {
+        let mut q: ControlQueue<u32> = ControlQueue::default();
+        let mut p = FakeWin::default();
+        p.live.extend([10, 20]);
+        p.iconic.insert(10);
+        p.allow_focus.extend([10, 20]);
+
+        // Restore A while it is still minimized.
+        assert!(q.push_restore(1, 1, 10, 10, 0, 3000).is_empty());
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+        assert_eq!(p.restore_calls, [10]);
+        assert_eq!(p.fg, 0);
+
+        // Focus B settles, then blur clears focus intent.
+        assert!(q.push_focus(1, 2, 20, 20, 20, 800).is_empty());
+        assert!(q.tick(20, TIMINGS, &mut p).is_empty());
+        assert!(q.tick(60, TIMINGS, &mut p).is_empty());
+        let done = q.tick(100, TIMINGS, &mut p);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].n, done[0].ok), (2, true));
+        assert_eq!(p.fg, 20);
+        assert!(q.blur().is_empty());
+
+        // A is still minimized on the next retry: show_restore retries without activating A.
+        assert!(q.tick(140, TIMINGS, &mut p).is_empty());
+        assert_eq!(p.restore_calls, [10, 10, 10]);
+        assert_eq!(p.focus_calls, [20]);
+        assert_eq!(p.fg, 20);
+
+        // When A finally un-minimizes, restore completes without giving focus to A.
+        p.iconic.remove(&10);
+        let done = q.tick(200, TIMINGS, &mut p);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].n, done[0].ok), (1, true));
+        assert_eq!(p.focus_calls, [20]);
+        assert_eq!(p.fg, 20);
+    }
+
+    #[test]
+    fn restore_activates_only_when_still_current_focus_intent() {
+        let mut q: ControlQueue<u32> = ControlQueue::default();
+        let mut p = FakeWin::default();
+        p.live.insert(10);
+        p.iconic.insert(10);
+        p.allow_focus.insert(10);
+
+        assert!(q.push_restore(1, 1, 10, 10, 0, 3000).is_empty());
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+        assert_eq!(p.restore_calls, [10]);
+        assert!(p.focus_calls.is_empty());
+
+        p.iconic.remove(&10);
+        let done = q.tick(60, TIMINGS, &mut p);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].n, done[0].ok), (1, true));
+        assert_eq!(p.focus_calls, [10]);
+        assert_eq!(p.fg, 10);
     }
 
     #[test]
@@ -448,12 +565,73 @@ mod tests {
         p.allow_focus.insert(20);
 
         assert!(q.push_focus(1, 7, 10, 20, 0, 800).is_empty());
-        let done = q.tick(0, 60, 100, &mut p);
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+        assert!(q.tick(40, TIMINGS, &mut p).is_empty());
+        let done = q.tick(80, TIMINGS, &mut p);
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].n, 7);
         assert!(done[0].ok);
         assert_eq!(done[0].target, Some(20));
         assert_eq!(p.fg, 20);
+    }
+
+    #[test]
+    fn rapid_focus_burst_supersedes_older_requests_and_retries_after_bounce() {
+        let mut q: ControlQueue<u32> = ControlQueue::default();
+        let mut p = FakeWin::default();
+        p.live.extend([10, 20]); // 10 = Notepad (N), 20 = Calculator (C)
+        p.allow_focus.extend([10, 20]);
+        p.fg = 10;
+
+        // Burst: N, C, N, C all sent at once. Each newer request supersedes the previous one.
+        assert!(q.push_focus(1, 1, 10, 10, 0, 800).is_empty());
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+
+        let sup1 = q.push_focus(1, 2, 20, 20, 0, 800);
+        assert_eq!((sup1.len(), sup1[0].n, sup1[0].ok), (1, 1, false));
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+
+        let sup2 = q.push_focus(1, 3, 10, 10, 0, 800);
+        assert_eq!((sup2.len(), sup2[0].n, sup2[0].ok), (1, 2, false));
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+
+        let sup3 = q.push_focus(1, 4, 20, 20, 0, 800);
+        assert_eq!((sup3.len(), sup3[0].n, sup3[0].ok), (1, 3, false));
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+        assert_eq!(p.fg, 20);
+
+        // Windows carries out the earlier SetForegroundWindow(N) asynchronously before the next tick.
+        p.fg = 10;
+        // Tick at 40 ms sees the bounce back to N, does NOT answer ok, and retries give_focus(C).
+        assert!(q.tick(40, TIMINGS, &mut p).is_empty());
+        assert_eq!(p.fg, 20);
+
+        // C must stay foreground across two subsequent ticks (80, 120) before answering ok.
+        assert!(q.tick(80, TIMINGS, &mut p).is_empty());
+        let done = q.tick(120, TIMINGS, &mut p);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].n, done[0].ok, done[0].target), (4, true, None));
+        assert_eq!(p.fg, 20);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn focus_that_keeps_bouncing_fails_at_deadline_instead_of_answering_ok() {
+        let mut q: ControlQueue<u32> = ControlQueue::default();
+        let mut p = FakeWin::default();
+        p.live.extend([10, 20]);
+        p.allow_focus.insert(20);
+        p.fg = 10;
+
+        assert!(q.push_focus(1, 9, 20, 20, 0, 800).is_empty());
+        for t in (0..800).step_by(40) {
+            p.fg = 10; // Foreground always bounces back to 10 before the next tick.
+            assert!(q.tick(t, TIMINGS, &mut p).is_empty());
+        }
+        p.fg = 10;
+        let refused = q.tick(800, TIMINGS, &mut p);
+        assert_eq!(refused.len(), 1);
+        assert_eq!((refused[0].n, refused[0].ok, refused[0].target), (9, false, None));
     }
 
     #[test]
@@ -464,8 +642,8 @@ mod tests {
         p.frames.insert(10, (400, 300));
 
         assert!(q.push_focus(1, 1, 10, 10, 0, 800).is_empty());
-        assert!(q.tick(0, 60, 100, &mut p).is_empty());
-        let refused = q.tick(800, 60, 100, &mut p);
+        assert!(q.tick(0, TIMINGS, &mut p).is_empty());
+        let refused = q.tick(800, TIMINGS, &mut p);
         assert_eq!(refused.len(), 1);
         assert_eq!((refused[0].n, refused[0].ok, refused[0].target), (1, false, None));
 
@@ -475,7 +653,7 @@ mod tests {
         assert_eq!(sup.len(), 1);
         assert_eq!((sup[0].n, sup[0].ok), (2, false));
         p.frames.insert(10, (800, 500));
-        let ok = q.tick(980, 60, 100, &mut p);
+        let ok = q.tick(980, TIMINGS, &mut p);
         assert_eq!(ok.len(), 1);
         assert_eq!((ok[0].n, ok[0].ok), (3, true));
     }
