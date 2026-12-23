@@ -20,6 +20,8 @@
 //! | `{"refuse":{"id":I,"why":W}}` | either | data I or want I is not served |
 //! | `{"gone":I}` | guest | offer I is no longer on its clipboard |
 //!
+//! With "drop-target" the guest settles the folder of a drop at {"drop":{"id":I}}, before the files
+//! come, and answers {"drop":{"id":I,"folder":F}} or refuses it.
 //! With "mac-offer" the host can send {"offer":{"id":I,"kinds":[...]}} without contents.
 //! The guest chooses one advertised kind with want. The reply uses the same ID in a data
 //! header or {"text":"...","reply":I}. An expired offer has no reply.
@@ -40,10 +42,12 @@ pub const FILES: &str = "files";
 pub const DROP: &str = "drop";
 pub const DRAG: &str = "drag";
 pub const MAC_OFFER: &str = "mac-offer";
+/// Said by a helper that settles a drop's folder when it is told of the drop, and answers with it.
+pub const DROP_TARGET: &str = "drop-target";
 pub const EXTRA: [&str; 4] = [RICH, FILES, DROP, DRAG];
 
 pub fn extended_hello() -> String {
-    line(&json!({"hello": VERSION, "kinds": ["text", PNG, RICH, FILES, DROP, DRAG, MAC_OFFER]}))
+    line(&json!({"hello": VERSION, "kinds": ["text", PNG, RICH, FILES, DROP, DRAG, MAC_OFFER, DROP_TARGET]}))
 }
 
 /// The kinds this end knows, as its hello names them.

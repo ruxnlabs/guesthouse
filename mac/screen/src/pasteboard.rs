@@ -165,9 +165,11 @@ impl Bridge {
             }
             None => {
                 let transfer = self.port.begin_transfer(Arc::default())?;
-                // Settle Windows' target Explorer tab/folder before packing starts.
-                let id = self.port.reserve_drop(&transfer)?;
-                (DROP, transfer, Some(id))
+                // Settle Windows' target Explorer tab/folder before packing starts. An older helper
+                // knows nothing of it and takes the window in front when the files come.
+                let settles = self.port.settles_drops();
+                let id = settles.then(|| self.port.reserve_drop(&transfer)).transpose()?;
+                (DROP, transfer, id)
             }
         };
         let port = Arc::clone(&self.port);
@@ -182,11 +184,8 @@ impl Bridge {
             "Copied to Windows"
         };
         Ok(Job::new(transfer, move |transfer| {
-            let mut reservation = DropReservation {
-                port: Arc::clone(&port),
-                transfer: Arc::clone(&transfer),
-                id: reserved_id,
-            };
+            let mut reservation =
+                DropReservation { port: Arc::clone(&port), transfer: Arc::clone(&transfer), id: reserved_id };
             let target_changed = || !same_target();
             let cancelled =
                 || transfer.cancelled() || !port.enabled() || copy.is_some_and(|count| change() != count);
@@ -645,8 +644,8 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
     let (mut peer, _) = listener.accept().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut reader = BufReader::new(peer.try_clone().unwrap());
-    peer.write_all(format!("{{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"{DROP}\"]}}\n").as_bytes())
-        .unwrap();
+    let kinds = format!("[\"text\",\"{DROP}\",\"{}\"]", guesthouse_core::clipboard::DROP_TARGET);
+    peer.write_all(format!("{{\"hello\":2,\"start\":true,\"kinds\":{kinds}}}\n").as_bytes()).unwrap();
     let hello = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
     assert!(hello.contains("\"hello\":2"));
     bridge.set_focus(true);
@@ -762,6 +761,36 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
     )
     .unwrap();
     assert_eq!(handle.join().unwrap().unwrap_err(), "Keep the target Explorer tab open and selected");
+}
+
+#[cfg(test)]
+#[test]
+fn a_helper_that_settles_no_folder_gets_the_files_as_before() {
+    use guesthouse_basics::capped_line::read_capped_line;
+    use std::io::{BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("hello.txt");
+    std::fs::write(&sample, b"hi").unwrap();
+    let settings = tmp.path().join("machine.json");
+    std::fs::write(&settings, r#"{"clipboard":true}"#).unwrap();
+    let listener = UnixListener::bind(tmp.path().join("clip")).unwrap();
+    let mut bridge = Bridge::open(tmp.path().join("clip").to_str().unwrap(), settings);
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut reader = BufReader::new(peer.try_clone().unwrap());
+    peer.write_all(format!("{{\"hello\":2,\"start\":true,\"kinds\":[\"{DROP}\"]}}\n").as_bytes()).unwrap();
+    read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    bridge.set_focus(true);
+    let job = bridge.prepare(vec![sample], None, false, || true).unwrap();
+    let handle = thread::spawn(move || (job.run)());
+    // The files come at once, with no word of a target before them.
+    let line = read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let header: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let mut body = vec![0u8; header["data"]["bytes"].as_u64().unwrap() as usize];
+    reader.read_exact(&mut body).unwrap();
+    peer.write_all(format!("{{\"took\":{}}}\n", header["data"]["id"]).as_bytes()).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), "Copied to Windows");
 }
 
 #[cfg(test)]

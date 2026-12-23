@@ -193,6 +193,12 @@ impl Session {
             && self.guest_kinds.iter().any(|k| k == kind)
     }
 
+    /// Whether the guest answers a drop's reservation. One that does not takes the window it finds
+    /// when the files come.
+    pub fn settles_drops(&self) -> bool {
+        self.version >= 2 && self.guest_kinds.iter().any(|k| k == wire::DROP_TARGET)
+    }
+
     /// A user explicitly requested this copy. Even identical contents may need sending
     /// again, and nothing should be kept for a future hello.
     pub fn send_once(&mut self, id: u64, kind: &str, body: Arc<Vec<u8>>) -> Option<Out> {
@@ -255,12 +261,8 @@ impl Session {
     /// Frees a pending or settled drop reservation on the guest if the guest may still hold one.
     pub fn cancel_drop(&mut self, id: u64) -> Option<Out> {
         let was_pending = self.take_pending_drop(id);
-        let was_settled_ok = self
-            .settled_drops
-            .iter()
-            .rev()
-            .find(|(at, _)| *at == id)
-            .is_some_and(|(_, res)| res.is_ok());
+        let was_settled_ok =
+            self.settled_drops.iter().rev().find(|(at, _)| *at == id).is_some_and(|(_, res)| res.is_ok());
         self.settled_drops.retain(|(at, _)| *at != id);
         if (was_pending || was_settled_ok) && self.supports(wire::DROP) {
             Some(Out::Line(wire::cancel_drop_line(id)))

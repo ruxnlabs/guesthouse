@@ -28,7 +28,7 @@ use crate::store::MACHINE_FILE;
 pub use guesthouse_clipboard_core::image::png_from_guest;
 pub use guesthouse_clipboard_core::policy::{Policy, Switch, ToGuest};
 pub use guesthouse_clipboard_core::wire;
-pub use guesthouse_clipboard_core::wire::{DRAG, DROP, FILES, MOST_DATA, PNG, RICH};
+pub use guesthouse_clipboard_core::wire::{DRAG, DROP, DROP_TARGET, FILES, MOST_DATA, PNG, RICH};
 use guesthouse_clipboard_core::{Arrival, Out, Session, passes, read_line};
 pub use guesthouse_clipboard_core::{FetchError, GuestOffer, ImageRefused};
 #[cfg(test)]
@@ -275,6 +275,10 @@ impl Clipboard {
 
     pub fn supports(&self, kind: &str) -> bool {
         locked(&self.shared).supports(kind)
+    }
+
+    pub fn settles_drops(&self) -> bool {
+        locked(&self.shared).settles_drops()
     }
 
     pub fn send_item(&self, kind: &'static str, data: Vec<u8>) -> Result<u64, String> {

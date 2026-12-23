@@ -52,7 +52,7 @@ static class ClipboardText
 // The lines that go over the port.
 static class Protocol
 {
-    const string Kinds = "\"kinds\":[\"text\",\"image/png\",\"text/rtf+plain\",\"files\",\"drop\",\"drag\",\"mac-offer\"]}\n";
+    const string Kinds = "\"kinds\":[\"text\",\"image/png\",\"text/rtf+plain\",\"files\",\"drop\",\"drag\",\"mac-offer\",\"drop-target\"]}\n";
     public static readonly byte[] Start = Encoding.ASCII.GetBytes("{\"hello\":2,\"start\":true," + Kinds);
     public static readonly byte[] Hello = Encoding.ASCII.GetBytes("{\"hello\":2," + Kinds);
     static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
