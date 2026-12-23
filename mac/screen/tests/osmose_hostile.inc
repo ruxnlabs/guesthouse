@@ -306,6 +306,31 @@
         (unsigned long)windows[@"2"].title.length);
     H_CHECK(h_widest <= 90, "Dock menu titles are short");
 
+    // 11. A program name is never a preferences key or a path.
+    layout(@[]);
+    NSString *oldFolder = machineFolder;
+    machineFolder = NSUUID.UUID.UUIDString;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *key = positionsKey();
+    NSDictionary *h_program = h_cell(11, 42, @{@"app":@"../../odd"});
+    [defaults setObject:@[@{@"app":@"../../odd", @"frame":@"{{-600000, 0}, {400, 300}}"}] forKey:key];
+    layout(@[h_program]);
+    NSWindow *h_doc = windows[@"11"];
+    H_CHECK(NSContainsRect(h_doc.screen.visibleFrame, h_doc.frame),
+        "a position saved on a missing monitor does not hide a program");
+    [defaults setObject:@[@1, @{@"app":@"../../odd", @"frame":@42}] forKey:key];
+    H_CHECK(NSIsEmptyRect(savedFrame(programOf(h_program))), "a malformed saved frame is ignored");
+    GHCellView *h_doc_view = viewOf(h_doc);
+    for (int i = 0; i < 40; ++i) {
+        h_doc_view.cell = h_cell(11, 42, @{@"exe":@(i).stringValue});
+        rememberWindow(h_doc);
+    }
+    H_CHECK(positions().count == 32 && NSIsEmptyRect(savedFrame(@"0")) && !NSIsEmptyRect(savedFrame(@"39")),
+        "a machine remembers at most 32 programs, newest first");
+    layout(@[]);
+    [defaults removeObjectForKey:key];
+    machineFolder = oldFolder;
+
     update(&ui, @{@"desktop":@YES});
     H_CHECK(!GHAppsActive() && ui.window.visible && h_visible() == h_before, "the desktop returns with no window left");
     printf("hostile layouts: %d failed\n", h_failed);

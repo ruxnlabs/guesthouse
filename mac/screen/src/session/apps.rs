@@ -584,6 +584,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                             reopen = Some(key);
                         } else {
                             sess.launch(req)?;
+                            update(&s, json!({"activate":true}));
                         }
                     } else {
                         let socket = UnixStream::connect(run.join("apps.sock"))?;
@@ -596,7 +597,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         s.apps.store(true, Ordering::Release);
                         update(
                             &s,
-                            json!({"begin":true,"folder":s.machine.folder,"notice":Notice::Waiting.text()}),
+                            json!({"begin":true,"activate":true,"folder":s.machine.folder,"notice":Notice::Waiting.text()}),
                         );
                     }
                 }
