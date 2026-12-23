@@ -28,13 +28,29 @@ function Test-Pictures {
     }
 }
 
-Test-Pictures vp9 vp9_720p60.vp9 1280 720 120
-Test-Pictures vp9 vp9_720p60.vp9 1280 720 30 -Switches @('--two')
-& .\d3d11vdec.exe --exit vp9 vp9_720p60.vp9 1280 720
-if ($LASTEXITCODE -ne 77) { throw "Expected deliberate exit 77, got $LASTEXITCODE" }
-Test-Pictures vp9 vp9_720p60.vp9 1280 720 10 -Switches @('--submit1')
+function Test-Stream {
+    param([string]$Codec, [string]$Stream, [int]$Width, [int]$Height, [int]$Count)
+    Test-Pictures $Codec $Stream $Width $Height $Count
+    Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--submit1')
+    Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--two')
+    & .\d3d11vdec.exe --exit $Codec $Stream $Width $Height
+    if ($LASTEXITCODE -ne 77) { throw "Expected deliberate exit 77, got $LASTEXITCODE" }
+    Test-Pictures $Codec $Stream $Width $Height 10 -Switches @('--submit1')
+}
+
+Test-Stream vp9 vp9_720p60.vp9 1280 720 120
+if (Test-Path -LiteralPath vp9_4k60.vp9) {
+    Test-Pictures vp9 vp9_4k60.vp9 3840 2160 120
+    Test-Pictures vp9 vp9_4k60.vp9 3840 2160 120 -Switches @('--submit1')
+}
 if (Test-Path -LiteralPath av1_4k60.av1) {
-    Test-Pictures av1 av1_4k60.av1 3840 2160 360
-    Test-Pictures av1 av1_4k60.av1 3840 2160 10 -Switches @('--submit1')
+    Test-Stream av1 av1_4k60.av1 3840 2160 360
+}
+if (Test-Path -LiteralPath h264.nal) {
+    Test-Pictures h264 h264.nal 320 192 60
+}
+if (Test-Path -LiteralPath hevc.nal) {
+    Test-Pictures hevc hevc.nal 320 192 60
+    Test-Pictures hevc hevc-sps.nal 320 192 60 -Switches @('--submit1')
 }
 Write-Host 'All requested pictures matched.'

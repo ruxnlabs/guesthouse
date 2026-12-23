@@ -86,6 +86,11 @@ def check(lib, fd, name, ffmpeg=None):
     assert len(original) == len(stream) == 60
     assert lib.begin(fd, 1 if name == "h264" else 2, width, height)
     frame = c.create_string_buffer(width * height * 3 // 2)
+    params = c.create_string_buffer(4096)
+    lib.reference_hash.restype = c.c_uint64
+    stream_bytes = bytearray()
+    index = bytearray(struct.pack("<4sIII", b"DXN1", width, height, 1 if name == "h264" else 2))
+    hashes = []
     for i, packet in enumerate(stream):
         data = bytearray()
         ctrl = bytearray()
@@ -105,10 +110,21 @@ def check(lib, fd, name, ffmpeg=None):
         extra = -len(data) % 128
         struct.pack_into("<I", ctrl, len(ctrl)-6, last + extra)
         data.extend(bytes(extra))
-        args = bytes(ctrl), len(ctrl)//10, bytes(data), len(data), frame
-        assert (lib.h264(*args) if name == "h264" else lib.hevc(*args, refs)), i
-        assert frame.raw == original[packet.pts].to_ndarray(format="nv12").tobytes(), (i, packet.pts)
+        args = bytes(ctrl), len(ctrl)//10, bytes(data), len(data), frame, params
+        pp_size = lib.h264(*args) if name == "h264" else lib.hevc(*args, refs)
+        assert 0 < pp_size <= len(params), i
+        ref_frame = original[packet.pts].to_ndarray(format="nv12").tobytes()
+        assert frame.raw == ref_frame, (i, packet.pts)
+        hashes.append(f"{lib.reference_hash(ref_frame, len(ref_frame)):016x}\n")
+        index.extend(struct.pack("<IIII", len(stream_bytes), len(data), pp_size, len(ctrl)))
+        index.extend(params.raw[:pp_size])
+        index.extend(ctrl)
+        stream_bytes.extend(data)
     assert lib.finish()
+    base = name + ("-sps" if fields else "") + ".nal"
+    (root / base).write_bytes(stream_bytes)
+    (root / (base + ".dxva")).write_bytes(index)
+    (root / (base + ".hashes")).write_text("".join(hashes))
     print(name, "with SPS reference sets" if fields else "short slices", len(stream), "pictures identical to", ref.name)
 
 

@@ -109,7 +109,7 @@ uint64_t reference_hash(const uint8_t *bytes, uint32_t len)
 }
 
 // SPS and PPS of the progressive High test stream made in dxva-nal.py.
-int h264(const DXVA_Slice_H264_Short *s, uint32_t count, const uint8_t *bits, uint32_t size, uint8_t *nv12)
+int h264(const DXVA_Slice_H264_Short *s, uint32_t count, const uint8_t *bits, uint32_t size, uint8_t *nv12, DXVA_PicParams_H264 *params)
 {
 	DXVA_PicParams_H264 d = {0};
 	DXVA_Qmatrix_H264 q;
@@ -128,11 +128,12 @@ int h264(const DXVA_Slice_H264_Short *s, uint32_t count, const uint8_t *bits, ui
 	struct bs_writer au = {0};
 	int ok = dxva_h264_build(&au, &d, &q, s, count, bits, size, w, h) && picture(au.buf, au.len, nv12);
 	bs_free(&au);
-	return ok;
+	*params = d;
+	return ok ? (int)sizeof(d) : 0;
 }
 
 int hevc(const DXVA_Slice_HEVC_Short *s, uint32_t count, const uint8_t *bits, uint32_t size,
-	 uint8_t *nv12, const int32_t *refs)
+	 uint8_t *nv12, DXVA_PicParams_HEVC *params, const int32_t *refs)
 {
 	DXVA_PicParams_HEVC d = {0};
 	d.PicWidthInMinCbsY = w / 8;
@@ -163,7 +164,8 @@ int hevc(const DXVA_Slice_HEVC_Short *s, uint32_t count, const uint8_t *bits, ui
 	struct bs_writer au = {0};
 	int ok = dxva_hevc_build(&au, &d, NULL, s, count, bits, size, w, h) && picture(au.buf, au.len, nv12);
 	bs_free(&au);
-	return ok;
+	*params = d;
+	return ok ? (int)sizeof(d) : 0;
 }
 
 // Exercise multiple owners against the real helper as well as the
