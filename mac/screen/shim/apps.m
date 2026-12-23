@@ -42,6 +42,7 @@ static BOOL suspended;
 static NSString *connectionNotice;
 static NSWindow *waiting;
 static NSTextField *statusLabel;
+static id resignObserver;
 
 // The Mac's sharpest screen, as a percentage Windows knows. Called off the main thread.
 int32_t gh_apps_backing_percent(void) {
@@ -812,11 +813,27 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         covered = [NSMutableDictionary dictionary];
         ui->presenter.appTargets = @[];
         connectionNotice = msg[@"notice"];
+        if (!resignObserver) {
+            resignObserver = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSApplicationDidResignActiveNotification
+                            object:NSApp
+                             queue:NSOperationQueue.mainQueue
+                        usingBlock:^(NSNotification *note) {
+                            (void)note;
+                            if (!windows || blocked || suspended) return;
+                            for (NSWindow *win in windows.allValues) [viewOf(win) clearPendingKeys];
+                            gh_apps_action("blur", "", 0, 0);
+                        }];
+        }
         refreshStatus();
         [ui->window orderOut:nil];
         if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, false);
     } else if (msg[@"desktop"]) {
         layingOut = YES;
+        if (resignObserver) {
+            [NSNotificationCenter.defaultCenter removeObserver:resignObserver];
+            resignObserver = nil;
+        }
         if (windows) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
         // Make the desktop drawable before the presenter can take the last frame again.
         // A cancelled launch can still have the ordinary layer's original picture.
@@ -865,13 +882,64 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
                 if (win.keyWindow) NSApp.applicationIconImage = dockIcon(icon);
             }
         }
+    } else if ([msg[@"refused"] isKindOfClass:NSString.class] && windows) {
+        NSString *kind = msg[@"refused"];
+        NSString *key = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : nil;
+        NSWindow *win = key ? windows[key] : nil;
+        GHCellView *view = viewOf(win);
+        if (view && [view.cell[@"pid"] isEqual:msg[@"pid"]]) {
+            if ([kind isEqual:@"focus"]) {
+                [view clearPendingKeys];
+            } else if ([kind isEqual:@"resize"]) {
+                [view.resizeTimer invalidate];
+                [view fitGuestSize];
+            } else if ([kind isEqual:@"minimize"] || [kind isEqual:@"restore"]) {
+                BOOL minimized = [view.cell[@"state"] isEqual:@"minimized"];
+                view.syncing = YES;
+                if (minimized && !win.miniaturized) [win miniaturize:nil];
+                else if (!minimized && win.miniaturized) [win deminiaturize:nil];
+                view.syncing = NO;
+            }
+        }
+    } else if ([msg[@"redirected"] isKindOfClass:NSDictionary.class] && windows) {
+        NSDictionary *redir = msg[@"redirected"];
+        NSString *from = [redir[@"from"] isKindOfClass:NSString.class] ? redir[@"from"] : nil;
+        NSWindow *fromWin = from ? windows[from] : nil;
+        GHCellView *fromView = viewOf(fromWin);
+        if (fromView && [fromView.cell[@"pid"] isEqual:redir[@"pid"]]) {
+            [fromView clearPendingKeys];
+        }
+        NSString *to = [redir[@"to"] isKindOfClass:NSString.class] ? redir[@"to"] : nil;
+        NSWindow *toWin = to ? windows[to] : nil;
+        if (toWin && toWin.visible && !blocked && !suspended && NSApp.active) {
+            viewOf(toWin).syncing = YES;
+            [toWin makeKeyAndOrderFront:nil];
+            viewOf(toWin).syncing = NO;
+            lastFocus = toWin;
+        }
     }
     if ([msg[@"error"] isKindOfClass:NSString.class]) {
-        NSWindow *owner = windows ? (waiting ?: NSApp.keyWindow) : ui->window;
+        NSString *key = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : nil;
+        NSWindow *target = key && windows ? windows[key] : nil;
+        if (target && !target.visible) target = nil;
+        NSWindow *fallback = waiting ?: NSApp.keyWindow;
+        if (!fallback && windows) {
+            for (NSWindow *w in windows.allValues) {
+                if (w.visible) { fallback = w; break; }
+            }
+        }
+        NSWindow *owner = windows ? (target ?: fallback) : ui->window;
         if (!owner || owner.attachedSheet) return;
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Osmose";
         alert.informativeText = msg[@"error"];
-        [alert beginSheetModalForWindow:owner completionHandler:nil];
+        BOOL offerScreen = windows && [msg[@"show_screen"] boolValue];
+        if (offerScreen) {
+            [alert addButtonWithTitle:@"OK"];
+            [alert addButtonWithTitle:@"Show Screen"];
+        }
+        [alert beginSheetModalForWindow:owner completionHandler:offerScreen ? ^(NSModalResponse response) {
+            if (response == NSAlertSecondButtonReturn) ask(@"command", @"desktop");
+        } : nil];
     }
 }

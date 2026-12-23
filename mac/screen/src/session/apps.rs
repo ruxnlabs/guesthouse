@@ -152,6 +152,7 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
     let event = match action {
         b"command" => Event::Command(id),
         b"focus" => Event::Ask(Request::Focus { id }),
+        b"blur" => Event::Ask(Request::Blur),
         b"minimize" => Event::Ask(Request::Minimize { id }),
         b"restore" => Event::Ask(Request::Restore { id }),
         b"close" => Event::Ask(Request::Close { id }),
@@ -262,6 +263,176 @@ fn roomy(screen: Size) -> bool {
     (screen.w as u32, screen.h as u32) == screen_size::MOST_PIXELS
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlKind {
+    Focus,
+    Close,
+    Resize,
+    Minimize,
+    Restore,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ControlEntry {
+    kind: ControlKind,
+    id: String,
+    pid: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ControlOutcome {
+    None,
+    Refused { kind: &'static str, id: String, pid: u32, error: Option<&'static str>, show_screen: bool },
+    RedirectedFocus { from: String, pid: u32, to: Option<String> },
+}
+
+#[derive(Default)]
+struct Controls {
+    entries: HashMap<u64, ControlEntry>,
+}
+
+impl Controls {
+    fn track(&mut self, n: u64, req: &Request, model: &Model) {
+        let (kind, id) = match req {
+            Request::Blur => {
+                self.entries.retain(|_, e| e.kind != ControlKind::Focus);
+                return;
+            }
+            Request::Focus { id } => {
+                self.entries.retain(|_, e| e.kind != ControlKind::Focus);
+                (ControlKind::Focus, id)
+            }
+            Request::Close { id } => {
+                self.entries.retain(|_, e| !(e.kind == ControlKind::Close && e.id == *id));
+                (ControlKind::Close, id)
+            }
+            Request::Resize { id, .. } => {
+                self.entries.retain(|_, e| !(e.kind == ControlKind::Resize && e.id == *id));
+                (ControlKind::Resize, id)
+            }
+            Request::Minimize { id } => {
+                self.entries.retain(|_, e| {
+                    !(matches!(e.kind, ControlKind::Minimize | ControlKind::Restore) && e.id == *id)
+                });
+                (ControlKind::Minimize, id)
+            }
+            Request::Restore { id } => {
+                self.entries.retain(|_, e| {
+                    !(matches!(e.kind, ControlKind::Minimize | ControlKind::Restore) && e.id == *id)
+                });
+                (ControlKind::Restore, id)
+            }
+            _ => return,
+        };
+        if let Some(cell) = model.get(id).filter(|c| !c.popup) {
+            self.entries.insert(n, ControlEntry { kind, id: id.clone(), pid: cell.pid });
+        }
+    }
+
+    fn is_focus(&self, re: u64) -> bool {
+        self.entries.get(&re).is_some_and(|e| e.kind == ControlKind::Focus)
+    }
+
+    fn prune(&mut self, model: &Model) {
+        self.entries.retain(|_, e| model.get(&e.id).is_some_and(|c| !c.popup && c.pid == e.pid));
+    }
+
+    fn finish(&mut self, re: u64, ok: bool, target: Option<&str>, model: &Model) -> ControlOutcome {
+        let Some(entry) = self.entries.remove(&re) else {
+            return ControlOutcome::None;
+        };
+        let Some(cell) = model.get(&entry.id).filter(|c| !c.popup && c.pid == entry.pid) else {
+            return ControlOutcome::None;
+        };
+        if ok {
+            if entry.kind == ControlKind::Focus
+                && let Some(actual) = target.filter(|t| !t.is_empty() && *t != entry.id)
+            {
+                let to = model
+                    .get(actual)
+                    .filter(|c| !c.popup && c.state == cells::State::Shown)
+                    .map(|c| c.id.clone());
+                return ControlOutcome::RedirectedFocus { from: entry.id, pid: entry.pid, to };
+            }
+            return ControlOutcome::None;
+        }
+        match entry.kind {
+            ControlKind::Focus => {
+                if cell.focus {
+                    return ControlOutcome::None;
+                }
+                ControlOutcome::Refused {
+                    kind: "focus",
+                    id: entry.id,
+                    pid: entry.pid,
+                    error: Some(
+                        "Windows did not switch keyboard focus to this window. Choose Show Screen to use it on the Windows desktop.",
+                    ),
+                    show_screen: true,
+                }
+            }
+            ControlKind::Close => ControlOutcome::Refused {
+                kind: "close",
+                id: entry.id,
+                pid: entry.pid,
+                error: Some(
+                    "Windows did not close this window. Choose Show Screen to close it on the Windows desktop.",
+                ),
+                show_screen: true,
+            },
+            ControlKind::Resize => ControlOutcome::Refused {
+                kind: "resize",
+                id: entry.id,
+                pid: entry.pid,
+                error: None,
+                show_screen: false,
+            },
+            ControlKind::Minimize => {
+                if cell.state == cells::State::Minimized {
+                    return ControlOutcome::None;
+                }
+                ControlOutcome::Refused {
+                    kind: "minimize",
+                    id: entry.id,
+                    pid: entry.pid,
+                    error: None,
+                    show_screen: false,
+                }
+            }
+            ControlKind::Restore => {
+                if cell.state != cells::State::Minimized {
+                    return ControlOutcome::None;
+                }
+                ControlOutcome::Refused {
+                    kind: "restore",
+                    id: entry.id,
+                    pid: entry.pid,
+                    error: None,
+                    show_screen: false,
+                }
+            }
+        }
+    }
+}
+
+fn reidentified_cells(old: &Model, layout: &cells::Layout) -> Vec<String> {
+    layout
+        .cells
+        .iter()
+        .filter(|c| !c.popup && !c.app.is_empty())
+        .filter(|c| old.get(&c.id).is_some_and(|prev| !prev.popup && prev.pid == c.pid && prev.app != c.app))
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+fn answer_target(line: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct FocusTarget {
+        target: Option<String>,
+    }
+    serde_json::from_str::<FocusTarget>(line).ok()?.target
+}
+
 struct Session {
     socket: UnixStream,
     model: Model,
@@ -271,6 +442,7 @@ struct Session {
     scaled: bool,
     number: u64,
     icons: HashMap<u64, (String, u32)>,
+    controls: Controls,
     connection: Connection,
     opened: layout::Opened,
     ending: Option<Instant>,
@@ -289,6 +461,7 @@ impl Session {
             scaled: false,
             number: 0,
             icons: HashMap::new(),
+            controls: Controls::default(),
             connection: Connection::new(Instant::now()),
             opened: layout::Opened::new(Instant::now()),
             ending: None,
@@ -374,6 +547,12 @@ impl Session {
         writeln!(self.socket, "{}", req.line(self.number))
     }
 
+    fn ask_user(&mut self, req: Request) -> std::io::Result<()> {
+        self.number += 1;
+        self.controls.track(self.number, &req, &self.model);
+        writeln!(self.socket, "{}", req.line(self.number))
+    }
+
     fn line(&mut self, s: &Arc<ScreenSession>, line: &str) -> std::io::Result<()> {
         if self.ending.is_some() {
             return Ok(());
@@ -399,11 +578,13 @@ impl Session {
             GuestMessage::Layout(mut layout) => {
                 layout::prepare(&mut layout)?;
                 self.opened.add(&self.model, &layout, Instant::now())?;
+                let reidentified = reidentified_cells(&self.model, &layout);
                 let changes = self.model.layout(&layout).changes;
                 self.fit_scale()?;
                 self.start_pending(Instant::now())?;
                 self.icons
                     .retain(|_, (id, pid)| self.model.get(id).is_some_and(|c| !c.popup && c.pid == *pid));
+                self.controls.prune(&self.model);
                 if changes
                     .iter()
                     .any(|c| matches!(c,cells::Change::Added(w) if !w.popup && w.owner.is_empty()))
@@ -420,6 +601,9 @@ impl Session {
                     {
                         self.ask(Request::Icon { id: cell.id, size: 64 })?;
                     }
+                }
+                for id in reidentified {
+                    self.ask(Request::Icon { id, size: 64 })?;
                 }
             }
             GuestMessage::Desktop(kind) => {
@@ -452,6 +636,27 @@ impl Session {
                         s,
                         json!({"error":"Windows could not open this program. Check that it is still installed."}),
                     );
+                } else {
+                    let target =
+                        (a.ok && self.controls.is_focus(a.re)).then(|| answer_target(line)).flatten();
+                    match self.controls.finish(a.re, a.ok, target.as_deref(), &self.model) {
+                        ControlOutcome::None => {}
+                        ControlOutcome::Refused { kind, id, pid, error, show_screen } => {
+                            update(
+                                s,
+                                json!({
+                                    "refused": kind,
+                                    "id": id,
+                                    "pid": pid,
+                                    "error": error,
+                                    "show_screen": show_screen,
+                                }),
+                            );
+                        }
+                        ControlOutcome::RedirectedFocus { from, pid, to } => {
+                            update(s, json!({"redirected": {"from": from, "pid": pid, "to": to}}));
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -635,7 +840,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                                 sess.ask(resize)?;
                             }
                         }
-                        sess.ask(req)?
+                        sess.ask_user(req)?
                     }
                 }
                 Some(Event::Line(seq, line, done)) if seq == epoch => {
@@ -974,5 +1179,189 @@ mod tests {
         assert_eq!(program("menu:"), None);
         assert_eq!(program("menu:/Utilities"), None);
         assert_eq!(program("menu:Tools/Editor\0Other"), None);
+        assert_eq!(
+            program("menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App"),
+            Some(Request::Launch(Launch::App("aumid:Contoso.Editor_8wekyb3d8bbwe!App".into())))
+        );
+        assert_eq!(program("menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App /c calc"), None);
+        assert_eq!(program("aumid:Contoso.Editor_8wekyb3d8bbwe!App"), None);
+    }
+
+    #[test]
+    fn packaged_entry_launched_only_after_fresh_catalog_match() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let aumid = "aumid:Contoso.Editor_8wekyb3d8bbwe!App";
+        let mut session = Session::new(socket, program(&format!("menu:{aumid}")).unwrap());
+        session.start_program(session.pending[0].clone()).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"t":"apps","n":1,"icons":false})
+        );
+        let id = session.catalog.remove(&1).unwrap();
+        let answer =
+            |apps| cells::Answer { re: 1, ok: true, error: String::new(), apps: Some(apps), icon: None };
+        // Missing from fresh catalog: refused.
+        assert!(session.launch_from_catalog(&id, answer(vec![])).unwrap().unwrap().contains("no longer"));
+        // Exact fresh catalog match: launched by opaque app id, never by target.
+        let app = cells::App {
+            id: aumid.into(),
+            name: "Contoso Editor".into(),
+            target: r"C:\evil.exe".into(),
+            icon: String::new(),
+            minor: false,
+        };
+        assert!(session.launch_from_catalog(&id, answer(vec![app])).unwrap().is_none());
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"t":"launch","n":2,"app":aumid})
+        );
+    }
+
+    #[test]
+    fn late_identity_change_requests_fresh_icon() {
+        let mut frame = notepad();
+        frame.id = "42".into();
+        frame.pid = 777;
+        frame.exe = "ApplicationFrameHost.exe".into();
+        frame.app = r"C:\Windows\System32\ApplicationFrameHost.exe".into();
+        frame.name = "Application Frame Host".into();
+        let model = model_with(vec![frame.clone()]);
+
+        // Title-only change does not re-request icon.
+        let mut same_app = frame.clone();
+        same_app.title = "New Title".into();
+        let layout_same = cells::Layout { seq: 2, screen: Size { w: 1920, h: 1080 }, cells: vec![same_app] };
+        assert!(reidentified_cells(&model, &layout_same).is_empty());
+
+        // Late CoreWindow replaces temporary frame-host identity with real packaged AUMID.
+        let mut resolved = frame;
+        resolved.app = "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into();
+        resolved.name = "Calculator".into();
+        let layout_resolved =
+            cells::Layout { seq: 3, screen: Size { w: 1920, h: 1080 }, cells: vec![resolved] };
+        assert_eq!(reidentified_cells(&model, &layout_resolved), vec!["42".to_owned()]);
+    }
+
+    fn model_with(cells: Vec<cells::Cell>) -> Model {
+        let mut model = Model::new();
+        model.layout(&cells::Layout { seq: 1, screen: Size { w: 1920, h: 1080 }, cells });
+        model
+    }
+
+    #[test]
+    fn denied_close_preserves_window_and_reports_failure() {
+        let mut editor = notepad();
+        editor.id = "10".into();
+        editor.pid = 500;
+        let model = model_with(vec![editor]);
+        let mut controls = Controls::default();
+        controls.track(4, &Request::Close { id: "10".into() }, &model);
+        let outcome = controls.finish(4, false, None, &model);
+        assert!(matches!(
+            outcome,
+            ControlOutcome::Refused {
+                kind: "close",
+                ref id,
+                pid: 500,
+                error: Some(_),
+                show_screen: true
+            } if id == "10"
+        ));
+        assert!(model.get("10").is_some());
+    }
+
+    #[test]
+    fn focus_of_disabled_owner_never_replays_into_owner() {
+        let mut owner = notepad();
+        owner.id = "10".into();
+        owner.pid = 500;
+        owner.focus = false;
+        let mut modal = notepad();
+        modal.id = "20".into();
+        modal.pid = 500;
+        modal.owner = "10".into();
+        modal.focus = true;
+        let model = model_with(vec![owner, modal]);
+        let mut controls = Controls::default();
+        controls.track(5, &Request::Focus { id: "10".into() }, &model);
+        let target = answer_target(r#"{"t":"answer","re":5,"ok":true,"target":"20"}"#);
+        assert_eq!(target.as_deref(), Some("20"));
+        assert_eq!(
+            controls.finish(5, true, target.as_deref(), &model),
+            ControlOutcome::RedirectedFocus { from: "10".into(), pid: 500, to: Some("20".into()) }
+        );
+    }
+
+    #[test]
+    fn superseded_or_blurred_focus_and_stale_incarnation_are_ignored() {
+        let mut a = notepad();
+        a.id = "10".into();
+        a.pid = 100;
+        a.focus = false;
+        let mut b = a.clone();
+        b.id = "20".into();
+        b.pid = 200;
+        let model = model_with(vec![a.clone(), b.clone()]);
+        let mut controls = Controls::default();
+
+        // Focus A superseded by focus B: late failure of A is ignored; failure of B reports refusal.
+        controls.track(1, &Request::Focus { id: "10".into() }, &model);
+        controls.track(2, &Request::Focus { id: "20".into() }, &model);
+        assert_eq!(controls.finish(1, false, None, &model), ControlOutcome::None);
+        assert!(matches!(
+            controls.finish(2, false, None, &model),
+            ControlOutcome::Refused { kind: "focus", ref id, pid: 200, error: Some(_), show_screen: true }
+                if id == "20"
+        ));
+
+        // Blur cancels pending focus.
+        controls.track(3, &Request::Focus { id: "10".into() }, &model);
+        controls.track(4, &Request::Blur, &model);
+        assert_eq!(controls.finish(3, false, None, &model), ControlOutcome::None);
+
+        // Process incarnation change prunes pending close/resize.
+        controls.track(5, &Request::Close { id: "10".into() }, &model);
+        let mut reused = a;
+        reused.pid = 999;
+        let next = model_with(vec![reused, b]);
+        controls.prune(&next);
+        assert_eq!(controls.finish(5, false, None, &next), ControlOutcome::None);
+    }
+
+    #[test]
+    fn denied_user_resize_and_minimize_reconcile_without_modal_error() {
+        let mut editor = notepad();
+        editor.id = "10".into();
+        editor.pid = 500;
+        editor.state = cells::State::Shown;
+        let model = model_with(vec![editor]);
+        let mut controls = Controls::default();
+
+        controls.track(1, &Request::Resize { id: "10".into(), w: 200, h: 200 }, &model);
+        assert_eq!(
+            controls.finish(1, false, None, &model),
+            ControlOutcome::Refused {
+                kind: "resize",
+                id: "10".into(),
+                pid: 500,
+                error: None,
+                show_screen: false,
+            }
+        );
+
+        controls.track(2, &Request::Minimize { id: "10".into() }, &model);
+        assert_eq!(
+            controls.finish(2, false, None, &model),
+            ControlOutcome::Refused {
+                kind: "minimize",
+                id: "10".into(),
+                pid: 500,
+                error: None,
+                show_screen: false,
+            }
+        );
     }
 }

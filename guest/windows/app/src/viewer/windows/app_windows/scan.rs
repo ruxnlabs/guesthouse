@@ -85,6 +85,7 @@ impl Cell {
             app_pid: old.app_pid,
             id_tries: old.id_tries,
             id_settled: old.id_settled,
+            id_state: old.id_state,
             src_w: old.src_w,
             src_h: old.src_h,
             cell_w: old.src_w.min(ov_w),
@@ -216,9 +217,7 @@ impl Helper {
                 c.title_at = now;
                 c.name_dirty = false;
             }
-            if !self.cells[h].id_settled {
-                self.identify(h);
-            }
+            self.maybe_identify(h, now);
             if !self.cells[h].popup && !self.cells[h].full_screen {
                 self.keep_cured(h);
                 self.unzoom(h);
@@ -268,7 +267,6 @@ impl Helper {
             ..Cell::default()
         };
         self.cells.insert(c);
-        self.identify(p.h);
         self.begin_picture(p, now);
         true
     }

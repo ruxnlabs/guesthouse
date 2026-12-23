@@ -1,6 +1,8 @@
 //! The helper's constants, the cell, probe, pending and link types, and its fields.
 
 use super::native::{Hwnd, Rect};
+use crate::viewer::control_queue::ControlQueue;
+use crate::viewer::package_id::IdentityState;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
@@ -132,6 +134,7 @@ pub struct Cell {
     pub app_pid: u32,
     pub id_tries: i32,
     pub id_settled: bool,
+    pub id_state: IdentityState,
     pub style: i64,
     pub ex_style: i64,
     // direct owner window (0 = none)
@@ -271,18 +274,6 @@ pub struct Probe {
     pub stray: bool,
     pub iconic: bool,
     pub frame: Rect,
-}
-
-// A request that waits for Windows to do what it was asked.
-pub struct Pending {
-    pub link: Arc<Link>,
-    pub n: i64,
-    pub kind: &'static str,
-    pub win: Hwnd,
-    pub deadline: i64,
-    pub next_try: i64,
-    pub w: i32,
-    pub h: i32,
 }
 
 /// The cells by window, enumerated in the order .NET's Dictionary enumerates them: in the order they
@@ -510,7 +501,7 @@ pub struct Helper {
     pub my_pid: u32,
     pub exe_names: HashMap<u32, String>,
     pub exe_names_at: i64,
-    pub pending: Vec<Pending>,
+    pub pending: ControlQueue<Arc<Link>>,
     pub session: String,
     // The TCP host can grow the desktop to fit a new window.
     pub screen_grows: bool,
@@ -583,7 +574,7 @@ impl Helper {
             my_pid,
             exe_names: HashMap::new(),
             exe_names_at: 0,
-            pending: Vec::new(),
+            pending: ControlQueue::default(),
             session,
             screen_grows: true,
             vx: 0,

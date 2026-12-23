@@ -52,14 +52,47 @@ pub fn label(text: &str) -> String {
     line.trim().to_owned()
 }
 
-// Keep the helper's exact shortcut ID. Shortening it could select a different program.
-pub fn menu_id(id: &str) -> bool {
+/// A Windows packaged (Store) program id: `aumid:` + `<PackageName>_<PublisherId>!<AppId>`.
+/// Accepts only the ASCII characters and bounds Windows allows; never a path, argument or URL.
+pub fn packaged_id(id: &str) -> bool {
+    let Some(aumid) = id.strip_prefix("aumid:") else {
+        return false;
+    };
+    let Some((family, app)) = aumid.split_once('!') else {
+        return false;
+    };
+    let Some((name, publisher)) = family.split_once('_') else {
+        return false;
+    };
+    let valid_name = (3..=50).contains(&name.len())
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    let valid_publisher = publisher.len() == 13
+        && publisher.bytes().all(|b| {
+            b.is_ascii_alphanumeric() && !matches!(b.to_ascii_lowercase(), b'i' | b'l' | b'o' | b'u')
+        });
+    let valid_app = (1..=64).contains(&app.len())
+        && !app.starts_with('.')
+        && !app.ends_with('.')
+        && !app.contains("..")
+        && app.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    valid_name && valid_publisher && valid_app
+}
+
+fn shortcut_menu_id(id: &str) -> bool {
     id.len() <= 2048
         && !id.contains("..")
         && !id.contains(['\\', ':', '"', '<', '>', '|', '*', '?'])
         && !id.chars().any(separator)
         && id.split('/').count() <= 6
         && id.split('/').all(|part| !part.trim().is_empty() && part != ".")
+}
+
+// Keep the helper's exact shortcut ID or packaged AUMID. Shortening it could select a different program.
+pub fn menu_id(id: &str) -> bool {
+    packaged_id(id) || shortcut_menu_id(id)
 }
 
 pub fn program_key(key: &str) -> bool {
@@ -218,6 +251,60 @@ mod tests {
     }
 
     #[test]
+    fn app_windows_packaged_ids_allow_only_windows_aumid_form() {
+        for id in [
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "aumid:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+            "aumid:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            "aumid:My-App.1_0123456789abc!App_1-2.Main",
+        ] {
+            assert!(packaged_id(id), "{id}");
+            assert!(menu_id(id), "{id}");
+            assert!(program_key(&format!("menu:{id}")), "{id}");
+            assert!(!program_key(id), "bare aumid without menu: prefix must be refused: {id}");
+        }
+        for bad in [
+            "aumid:",
+            "AUMID:Contoso.Editor_8wekyb3d8bbwe!App",
+            "Tools/aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App!Extra",
+            "aumid:ab_8wekyb3d8bbwe!App",
+            "aumid:Contoso_Extra_8wekyb3d8bbwe!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbw!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwee!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwi!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwl!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwo!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwu!App",
+            "aumid:Contoso.Editor_.............!App",
+            "aumid:.Contoso_8wekyb3d8bbwe!App",
+            "aumid:Contoso._8wekyb3d8bbwe!App",
+            "aumid:Contoso..Editor_8wekyb3d8bbwe!App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!.App",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App.",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App..x",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App /c calc",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App\\evil",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App/evil",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App:extra",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App?q=1",
+            "aumid:http://evil.example_8wekyb3d8bbwe!App",
+            "aumid:C:\\Windows\\cmd.exe",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App\0",
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App\n",
+            &format!("aumid:{}_8wekyb3d8bbwe!App", "a".repeat(51)),
+            &format!("aumid:Contoso.Editor_8wekyb3d8bbwe!{}", "a".repeat(65)),
+        ] {
+            assert!(!packaged_id(bad), "{bad}");
+            assert!(!menu_id(bad), "{bad}");
+            assert!(!program_key(&format!("menu:{bad}")), "{bad}");
+        }
+    }
+
+    #[test]
     fn app_windows_labels_are_never_only_invisible_characters() {
         for text in
             ["\u{200b}", "\u{2060}\u{feff}\u{00ad}", "\u{2800}\u{3164} \u{a0}", "\u{200d}\u{fe0f}\u{200c}"]
@@ -248,10 +335,17 @@ mod tests {
     fn app_windows_pins_keep_program_keys_and_single_line_names() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join(PINS);
-        std::fs::write(&file, r#"{"menu:Werkzeuge/Öffnen":"Öffnen\nHeute","desktop":"Screen"}"#).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"menu:Werkzeuge/Öffnen":"Öffnen\nHeute","menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App":"Contoso Editor","menu:aumid:bad":"Bad","desktop":"Screen"}"#,
+        )
+        .unwrap();
         assert_eq!(
             pins(temp.path()),
-            BTreeMap::from([("menu:Werkzeuge/Öffnen".into(), "Öffnen Heute".into())])
+            BTreeMap::from([
+                ("menu:Werkzeuge/Öffnen".into(), "Öffnen Heute".into()),
+                ("menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App".into(), "Contoso Editor".into()),
+            ])
         );
     }
     #[test]
@@ -270,5 +364,17 @@ mod tests {
         assert_eq!(recent_icon(run, r"C:\A\EDITOR.EXE", "Editor").unwrap(), b"d");
         assert!(remember_icon(run, 2, "", "x", "y", "abc\n").is_err());
         assert!(remember_icon(run, 2, "", "x", "y", &"A".repeat(128 * 1024)).is_err());
+        // Packaged apps match by exact case-insensitive AUMID without colliding on ApplicationFrameHost.exe.
+        remember_icon(
+            run,
+            4,
+            "aumid:Contoso.Editor_8wekyb3d8bbwe!App",
+            "ApplicationFrameHost.exe",
+            "Contoso Editor",
+            "Zg==",
+        )
+        .unwrap();
+        assert_eq!(recent_icon(run, "aumid:CONTOSO.EDITOR_8WEKYB3D8BBWE!APP", "Unseen App").unwrap(), b"f");
+        assert_eq!(recent_icon(run, "aumid:Other.App_8wekyb3d8bbwe!App", "Unseen App"), None);
     }
 }
