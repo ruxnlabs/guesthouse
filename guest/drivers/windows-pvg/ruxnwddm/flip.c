@@ -99,7 +99,7 @@ static void vsync_tick(RUXNWDDM_ADAPTER *a)
 		a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_vsync, a,
 			RUXNWDDM_MSG_KOSM, &ignored);
 	shown = a->flip.shown;
-	if (!shown)
+	if (!shown || a->flip.failures || !a->flip.powered)
 		return;
 	// A new surface to show, or a new frame in the one shown.
 	if (shown != a->flip.swapped || (ULONG64)a->flip.flips != a->flip.flips_seen)
@@ -264,10 +264,17 @@ static void drop_resize_surface(RUXNWDDM_ADAPTER *a)
 	}
 }
 
+// Retain only the completion keys across a long pause. The flip worker
+// drops both the allocation claim and the display lock at its deadline.
+struct late_show {
+	ULONG64 seq, refused;
+};
+
 // One show is in flight at a time. Vector 2 signals shown_seq
 // on both success and refusal. Only the successful reply advances the
 // physical address reported to the Windows flip queue at vertical blank.
-static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
+static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al,
+			   struct late_show *late, BOOLEAN completed)
 {
 	RUXNWDDM_KOSM *kosm = a->kosm;
 	ULONG64 refused, seq, deadline;
@@ -280,6 +287,8 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 
 	if (!kosm_display_all(a))
 		return STATUS_DEVICE_NOT_READY;
+	if (completed)
+		goto acknowledged;
 	// During a connected resize, Windows programs the new primary before
 	// DWM starts its flip queue. Complete the address latch for VidMm
 	// while the host scans out the last composed image.
@@ -306,14 +315,18 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 
 		if (a->flip.stopping || kosm_helper_gone(kosm))
 			return STATUS_DEVICE_NOT_READY;
-		if (now >= deadline)
+		if (now >= deadline) {
+			late->seq = seq;
+			late->refused = refused;
 			return STATUS_IO_TIMEOUT;
+		}
 		timeout.QuadPart = -(LONGLONG)(deadline - now);
 		KeWaitForSingleObject(&a->flip.show_wake, Executive, KernelMode, FALSE, &timeout);
 	}
 	KeMemoryBarrier();
 	if (*(volatile ULONG64 *)&kosm->kb->show_refused != refused)
 		return STATUS_DEVICE_DATA_ERROR;
+acknowledged:
 	a->flip.deferred_modeset = FALSE;
 	if ((flags & ADDRESS_FROM_CONTEXT) && al->info.width == a->flip.resize_width &&
 	    al->info.height == a->flip.resize_height && (LONG)a->flip.resize_hz == a->active_refresh_hz)
@@ -336,9 +349,9 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 }
 
 // Shows the allocation's surface, under the display client's lock, and
-// times it. A failure is recorded and nothing more is shown until the
-// adapter's next power-up.
-static BOOLEAN show_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
+// times it. A refusal stops further shows until the next power-up.
+static BOOLEAN show_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al,
+			    struct late_show *late, BOOLEAN completed)
 {
 	RUXNWDDM_CLIENT *display = a->pvg->display_client;
 	LONGLONG start, end;
@@ -349,7 +362,7 @@ static BOOLEAN show_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		return FALSE;
 	ruxnwddm_lock(&display->lock);
 	start = KeQueryPerformanceCounter(NULL).QuadPart;
-	status = show_owned(a, al);
+	status = show_owned(a, al, late, completed);
 	if (status == STATUS_PENDING) {
 		a->flip.swapped = al;
 		ruxnwddm_unlock(&display->lock);
@@ -366,6 +379,8 @@ static BOOLEAN show_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		a->flip.last_swap = end;
 	}
 	ruxnwddm_unlock(&display->lock);
+	if (late->seq)
+		return FALSE;
 	if (!NT_SUCCESS(status)) {
 		a->flip.failures++;
 		ruxnwddm_record_ulong(L"FlipShowFailed", (ULONG)status);
@@ -417,6 +432,7 @@ static KSTART_ROUTINE copy_thread;
 static void copy_thread(PVOID context)
 {
 	RUXNWDDM_ADAPTER *a = context;
+	struct late_show late = {0};
 
 	while (!a->flip.stopping) {
 		RUXNWDDM_ALLOCATION *al;
@@ -424,9 +440,33 @@ static void copy_thread(PVOID context)
 		LARGE_INTEGER wait;
 		LONG64 deadline = a->flip.resize_deadline;
 
-		if (deadline)
-			wait.QuadPart = min(0LL, (LONG64)KeQueryInterruptTime() - deadline);
-		KeWaitForSingleObject(&a->flip.copy_wake, Executive, KernelMode, FALSE, deadline ? &wait : NULL);
+		BOOLEAN completed = FALSE;
+		if (late.seq) {
+			RUXNWDDM_KOSM *kosm = a->kosm;
+			// No more K_SHOW until the timed-out one has a known result.
+			if (kosm_helper_gone(kosm)) {
+				a->flip.failures++;
+				ruxnwddm_record_ulong(L"FlipShowFailed", STATUS_DEVICE_NOT_READY);
+			} else if (*(volatile ULONG64 *)&kosm->kb->shown_seq < late.seq) {
+				wait.QuadPart = -50 * TICKS_PER_MS;
+				KeDelayExecutionThread(KernelMode, FALSE, &wait);
+				continue;
+			} else {
+				KeMemoryBarrier();
+				if (*(volatile ULONG64 *)&kosm->kb->show_refused != late.refused) {
+					a->flip.failures++;
+					ruxnwddm_record_ulong(L"FlipShowFailed", STATUS_DEVICE_DATA_ERROR);
+				} else {
+					a->flip.presented_mapping = a->flip.submitted_mapping;
+					completed = TRUE;
+				}
+			}
+			late.seq = 0;
+		} else {
+			if (deadline)
+				wait.QuadPart = min(0LL, (LONG64)KeQueryInterruptTime() - deadline);
+			KeWaitForSingleObject(&a->flip.copy_wake, Executive, KernelMode, FALSE, deadline ? &wait : NULL);
+		}
 		if (a->flip.stopping)
 			break;
 		// Claim the shown allocation, then check it is still shown: a
@@ -440,9 +480,10 @@ static void copy_thread(PVOID context)
 			// were replaced before they could be shown.
 			if (al->surface && flips > a->flip.flips_seen + 1 && a->flip.flips_seen)
 				a->flip.superseded += flips - a->flip.flips_seen - 1;
-			if (al->surface && (flips != a->flip.flips_seen ||
+			// Reacquire the primary. A newer flip needs its own show.
+			if (al->surface && (completed || flips != a->flip.flips_seen ||
 			    (a->flip.deferred_modeset && deadline && (LONG64)KeQueryInterruptTime() >= deadline)))
-				show_surface(a, al);
+				show_surface(a, al, &late, completed && flips == a->flip.flips_seen);
 			a->flip.flips_seen = flips;
 		}
 		InterlockedExchangePointer((PVOID volatile *)&a->flip.copying, NULL);
