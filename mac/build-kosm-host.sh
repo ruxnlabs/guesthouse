@@ -3,11 +3,11 @@
 # Builds libkosm_host.dylib, the Mac's half of Kosmodrom, and puts it in the helpers folder beside
 # guesthouse-pvg-host, which loads it from its own folder (docs/mac-host.md, "Kosmodrom"). It is
 # Mesa's code: src/kosmickrisp/bridge/remote/host/ and the Metal bridge's files it shares with
-# KosmicKrisp. The script fetches ruxnlabs/mesa at the commit below, applies both guest patches
-# and verifies the base and resulting Git trees.
+# KosmicKrisp. The script fetches ruxnlabs/mesa at the commit below, verifies its Git tree
+# and applies the Windows video import extension.
 # It runs Mesa's header generators and compiles the dylib with the Xcode command line tools.
 #
-#   sh mac/build-kosm-host.sh [--helpers FOLDER] [--work FOLDER]
+#   sh mac/build-kosm-host.sh [--helpers FOLDER] [--work FOLDER] [--test-dxva]
 #   sh mac/build-kosm-host.sh --source-tree MESA_REPO  # verified Git tree for guest builds/CI
 #
 # The dylib goes to target/mac-helpers and the work to target/kosm-mac unless told otherwise; the
@@ -44,9 +44,11 @@ if [ "${1:-}" = --source-tree ]; then
 fi
 out=$repo/target/mac-helpers
 work=$repo/target/kosm-mac
+test_dxva=no
 while [ $# -gt 0 ]; do
     case $1 in
         --helpers) out=${2:?--helpers wants a folder}; shift 2 ;;
+        --test-dxva) test_dxva=yes; shift ;;
         --work) work=${2:?--work wants a folder}; shift 2 ;;
         -h | --help) sed -n 3,18p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build-kosm-host.sh: unknown argument $1" >&2; exit 2 ;;
@@ -130,6 +132,12 @@ done
 xcrun clang -arch arm64 -dynamiclib -install_name @rpath/libkosm_host.dylib \
     -framework Foundation -framework Metal -framework QuartzCore -framework IOSurface \
     "$obj"/*.o -o "$work/libkosm_host.dylib"
+
+if [ "$test_dxva" = yes ]; then
+    xcrun clang "$@" -UNDEBUG -framework Foundation -framework Metal -framework QuartzCore \
+        -framework IOSurface -framework CoreVideo "$repo/tests/kosm/dxva-import.m" "$obj"/*.o -o "$work/dxva-import"
+    "$work/dxva-import"
+fi
 
 # What the graphics process looks up, and nothing it doesn't know.
 for symbol in abi start kick stop stats gpu_busy_percent shown modes own_surface_texture; do
