@@ -311,6 +311,8 @@ pub(super) struct NvmeStats {
     pub(super) wr_le4k: AtomicU64,
     pub(super) wr_5k_64k: AtomicU64,
     pub(super) wr_gt64k: CachePadded<AtomicU64>,
+    pub(super) unreaped_cq: CachePadded<[AtomicU64; 4]>,
+    pub(super) sq_avail: CachePadded<[AtomicU64; 4]>,
 }
 
 impl NvmeStats {
@@ -352,6 +354,8 @@ impl NvmeStats {
             wr_le4k: AtomicU64::new(0),
             wr_5k_64k: AtomicU64::new(0),
             wr_gt64k: CachePadded::new(AtomicU64::new(0)),
+            unreaped_cq: CachePadded::new([const { AtomicU64::new(0) }; 4]),
+            sq_avail: CachePadded::new([const { AtomicU64::new(0) }; 4]),
         }
     }
 
@@ -384,6 +388,32 @@ impl NvmeStats {
             return;
         }
         self.created_cq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn depth_bucket(depth: u16) -> usize {
+        match depth {
+            0..=1 => 0, // A polling guest can already have reaped the just-posted CQE.
+            2..=3 => 1,
+            4..=7 => 2,
+            _ => 3,
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_unreaped(&self, used: u16) {
+        if !self.enabled {
+            return;
+        }
+        self.unreaped_cq[Self::depth_bucket(used)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_sq_avail(&self, avail: u16) {
+        if !self.enabled {
+            return;
+        }
+        self.sq_avail[Self::depth_bucket(avail)].fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -491,7 +521,8 @@ impl NvmeStats {
         format!(
             "nvme[{serial}]: fid07 req={}/{} granted={}/{} queues sq={} cq={} irq msix={} intx={} \
              dispatch inline={} pool={} peak_inflight={} flush={} fua={} \
-             rd_sz[<=4k/5-64k/>64k]={}/{}/{} wr_sz[<=4k/5-64k/>64k]={}/{}/{}",
+             rd_sz[<=4k/5-64k/>64k]={}/{}/{} wr_sz[<=4k/5-64k/>64k]={}/{}/{} \
+             unreaped[1/2-3/4-7/8+]={}/{}/{}/{} sq_avail[1/2-3/4-7/8+]={}/{}/{}/{}",
             self.fid07_req_nsq.load(Ordering::Relaxed),
             self.fid07_req_ncq.load(Ordering::Relaxed),
             self.fid07_granted_nsq.load(Ordering::Relaxed),
@@ -511,6 +542,14 @@ impl NvmeStats {
             self.wr_le4k.load(Ordering::Relaxed),
             self.wr_5k_64k.load(Ordering::Relaxed),
             self.wr_gt64k.load(Ordering::Relaxed),
+            self.unreaped_cq[0].load(Ordering::Relaxed),
+            self.unreaped_cq[1].load(Ordering::Relaxed),
+            self.unreaped_cq[2].load(Ordering::Relaxed),
+            self.unreaped_cq[3].load(Ordering::Relaxed),
+            self.sq_avail[0].load(Ordering::Relaxed),
+            self.sq_avail[1].load(Ordering::Relaxed),
+            self.sq_avail[2].load(Ordering::Relaxed),
+            self.sq_avail[3].load(Ordering::Relaxed),
         )
     }
 }
