@@ -116,8 +116,8 @@ int main(void)
 	}
 	// Reacquiring the exclusive handle still resets the previous owner.
 	h.av1_missing = 0;
-	assert(video_probe(&m) == VIDEO_OK && !h.count && h.serial == initial + 1);
-	assert(!(m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
+	assert(video_probe(&m) == VIDEO_OK && !h.count && h.serial == initial + 4);
+	assert(m.profiles & VIDEO_BIT(VDEC_CODEC_AV1));
 	video_reset(&m);
 	assert(!m.profiles);
 	assert(video_probe(&m) == VIDEO_OK && !h.count && (m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
@@ -125,10 +125,17 @@ int main(void)
 	for (int i = 0; i < 16; ++i) {
 		assert(video_call(&m, devices + i, procs + i/4, &open, NULL, 0) == VIDEO_OK);
 		tokens[i] = open.token;
-		if (!i) m.serial = UINT32_MAX;
+		if (!i) {
+			h.av1_missing = 1;
+			assert(video_probe(&m) == VIDEO_OK && h.count == 1 && !(m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
+			h.av1_missing = 0;
+			assert(video_probe(&m) == VIDEO_OK && h.count == 1 && (m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
+			m.serial = UINT32_MAX;
+		}
 		else assert(tokens[i] != tokens[0]);
 		if (i == 3) assert(video_call(&m, devices + 4, procs, &open, NULL, 0) == VIDEO_BUSY);
 	}
+	assert(video_probe(&m) == VIDEO_BUSY);
 	assert(h.count == 16 && video_call(&m, devices + 16, procs + 4, &open, NULL, 0) == VIDEO_BUSY);
 	struct video_request q = { .op = VIDEO_PUT, .total = 15, .token = tokens[0] };
 	assert(video_call(&m, devices + 1, procs, &q, bytes, 8) == VIDEO_INVALID);

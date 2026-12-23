@@ -82,6 +82,7 @@ static BOOL send_request(UMD_DEVICE *dev, struct message *msg, UINT bytes)
 	esc.PrivateDriverDataSize = sizeof(*msg) + bytes;
 	HRESULT hr = dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc);
 	if (FAILED(hr) || msg->header.status) {
+		InterlockedExchange64(&dev->decoder_profiles, 0);
 		umd_log("video escape failed", ((ULONG64)(ULONG)hr << 32) | msg->header.status);
 		return FALSE;
 	}
@@ -91,16 +92,16 @@ static BOOL send_request(UMD_DEVICE *dev, struct message *msg, UINT bytes)
 UINT umd_decoder_profiles(UMD_DEVICE *dev, BOOL refresh)
 {
 	if (!dev || !dev->inner) return 0;
-	// Cache a negative probe too. A missing helper must not make
-	// every format or configuration query wait for a port timeout.
-	LONG cached = InterlockedCompareExchange(&dev->decoder_profiles, 0, 0);
-	if (!refresh && cached) return cached > 0 ? (UINT)cached : 0;
+	// Share one probe across a burst of format checks, including misses.
+	// A new enumeration always refreshes, even on an existing device.
+	ULONG64 cached = InterlockedCompareExchange64(&dev->decoder_profiles, 0, 0);
+	if (!refresh && GetTickCount64() < (cached >> 8)) return (UINT)(cached & 0xff);
 	struct message msg = { .q.op = VIDEO_PROBE };
 	UINT mask = send_request(dev, &msg, 0) ? msg.q.codec : 0;
 	UINT supported = 0;
 	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) supported |= VIDEO_BIT(profiles[i].codec);
 	mask &= supported;
-	InterlockedExchange(&dev->decoder_profiles, mask ? (LONG)mask : -1);
+	InterlockedExchange64(&dev->decoder_profiles, ((GetTickCount64() + 1000) << 8) | mask);
 	return mask;
 }
 

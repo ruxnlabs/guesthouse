@@ -156,13 +156,14 @@ static enum video_result video_probe(struct video_mux *m)
 {
 	static const uint32_t codecs[] = { VDEC_CODEC_VP9, VDEC_CODEC_AV1, VDEC_CODEC_HEVC };
 
-	// H.264 is a mandatory codec. An unsupported optional codec replies
-	// with an unstamped ERR, which cannot identify the new owner.
+	// RESET is only for a new owner. To refresh in use, borrow one
+	// unused slot without disturbing any decoder.
+	unsigned used = 0;
+	for (int i = 0; i < VIDEO_SESSIONS; i++) used += m->sessions[i].device != NULL;
+	if (used == VIDEO_SESSIONS) return VIDEO_BUSY;
 	uint32_t host;
-	if (video_open(m, VDEC_CODEC_H264, 1280, 720, 1, &host) != VIDEO_OK || !video_close(m, host))
+	if (video_open(m, VDEC_CODEC_H264, 1280, 720, !used, &host) != VIDEO_OK || !video_close(m, host))
 		return VIDEO_LOST;
-	// Even with cached capabilities every new owner needs a stamped RESET.
-	if (m->profiles) return VIDEO_OK;
 	uint32_t profiles = VIDEO_BIT(VDEC_CODEC_H264);
 	for (unsigned i = 0; i < sizeof(codecs) / sizeof(*codecs); ++i) {
 		enum video_result rc = video_open(m, codecs[i], 1280, 720, 0, &host);

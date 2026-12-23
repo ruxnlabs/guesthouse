@@ -218,11 +218,6 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 	NTSTATUS status;
 
 	if (!a->video_online) return STATUS_DEVICE_NOT_READY;
-	// Format checks on new devices need no ownership of KosmVdec.
-	if (p && p->mux.profiles && q->op == VIDEO_PROBE && !n) {
-		q->codec = p->mux.profiles;
-		return STATUS_SUCCESS;
-	}
 	if (!p || !p->file) {
 		if (n || (q->op != VIDEO_PROBE && q->op != VIDEO_OPEN)) return STATUS_INVALID_PARAMETER;
 		if (!p) {
@@ -232,6 +227,14 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 		p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
 		status = connect_port(p, a);
 		if (!NT_SUCCESS(status)) return status;
+	} else if (q->op == VIDEO_PROBE && !n) {
+		p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
+		rc = video_probe(&p->mux);
+		if (rc == VIDEO_BUSY) return STATUS_DEVICE_BUSY;
+		if (rc != VIDEO_OK) {
+			disconnect(p);
+			return STATUS_DEVICE_NOT_READY;
+		}
 	}
 	p->deadline = KeQueryInterruptTime() + (q->op == VIDEO_PUT ? 5000 : 500) * VIDEO_MS;
 	rc = video_call(&p->mux, dev, PsGetCurrentProcess(), q, bytes, n);
