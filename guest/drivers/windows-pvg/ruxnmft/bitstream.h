@@ -211,7 +211,7 @@ static inline bool av1_obu(const uint8_t **data, size_t *left, unsigned *type, c
 	*type = p[0] >> 3;
 	size_t at = 1;
 	if (p[0] & 4) {
-		if (n < 2 || (p[1] & 31)) return false; /* no spatial layers */
+		if (n < 2 || p[1]) return false; /* no temporal or spatial layers, reserved bits zero */
 		++at;
 	}
 	if (p[0] & 2) {

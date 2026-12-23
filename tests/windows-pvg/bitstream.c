@@ -78,6 +78,22 @@ static void av1(void)
 	assert(av1_sample(&s, clip + 12, 45, &u, wire, sizeof(wire)) && u.show && u.clean);
 	assert(u.len == 57 && !memcmp(wire, clip, 57));
 	host_av1(&u, &slots, 1);
+	// A redundant extension on either OBU is harmless. Dropping a layer ID is not.
+	uint8_t extended[59] = {0x0e, 0};
+	memcpy(extended + 2, clip + 1, 11);
+	extended[13] = 0x36;
+	memcpy(extended + 15, clip + 13, 44);
+	assert(av1_header(&s, extended, 13));
+	assert(av1_sample(&s, extended, sizeof(extended), &u, wire, sizeof(wire)));
+	assert(u.len == 57 && !memcmp(wire, clip, 57));
+	for (unsigned bit = 1; bit < 256; bit <<= 1) {
+		extended[1] = (uint8_t)bit;
+		assert(!av1_header(&s, extended, 13));
+		extended[1] = 0;
+		extended[14] = (uint8_t)bit;
+		assert(!av1_sample(&s, extended, sizeof(extended), &u, wire, sizeof(wire)));
+	}
+	assert(!av1_header(&s, extended, 1));
 	assert(av1_sample(&s, clip, 57, &u, wire, sizeof(wire)) && s.av1_separate);
 	assert(av1_sample(&s, clip + 223, 42, &u, wire, sizeof(wire)) && !s.av1_separate);
 	assert(av1_sample(&s, clip + 235, 30, &u, wire, sizeof(wire)) && !u.clean);
