@@ -1096,8 +1096,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"notice":NSNull.null, @"suspended":@NO, @"paused":@NO});
     // Waking with an unchanged layout asks Windows for focus of the key window.
     assert(focused == focResume0 + 1 && input.pendingKeys != nil);
-    [input clearPendingKeys];
-    setConfirmedFocus(input);
+    layout(@[editor]);
     assert(focusedOsmoseViewInWindow(fixture) == input);
     windows[@"2"] = savedW2;
     [fixture orderOut:nil];
@@ -1296,6 +1295,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
     // then fresh press and modifiers work again.
     {
         setConfirmedFocus(input);
+        [input keyDown:mkKey(NSEventTypeKeyDown, 123, 0, @"\uf702", NO)];
         update(&ui, @{@"notice":@"Windows is paused.", @"suspended":@YES, @"paused":@YES});
         int w0 = wakes, k0 = keys, f0 = flagEvents;
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
@@ -1312,8 +1312,12 @@ puts("Third program selectable in Dock before its first picture, then visible an
         int foc0 = focused;
         update(&ui, @{@"notice":NSNull.null, @"suspended":@NO, @"paused":@NO});
         assert(focused == foc0 + 1 && input.pendingKeys != nil);
-        [input clearPendingKeys];
-        setConfirmedFocus(input);
+        layout(@[editor]);
+        assert([input hasConfirmedFocus] && !input.pendingKeys);
+        // Left was already held before the pause and did not cause the wake.
+        [input keyDown:mkKey(NSEventTypeKeyDown, 123, 0, @"\uf702", YES)];
+        [input keyUp:mkKey(NSEventTypeKeyUp, 123, 0, @"\uf702", NO)];
+        assert(keys == k0);
         // Held A repeat stays suppressed after wake until released (even with Command held).
         [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", YES)];
         assert(keys == k0);
@@ -1324,6 +1328,33 @@ puts("Third program selectable in Dock before its first picture, then visible an
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
         [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
         assert(keys == k0 + 1 && flagEvents == f0 + 2 && downKeys.count == 0 && downModifiers.count == 0);
+    }
+
+    // A discarded down cannot start another focus request or become a press after confirmation.
+    for (int reason = 0; reason < 3; reason++) {
+        int k0 = keys, u0 = ups;
+        [input requestFocus];
+        NSEvent *press = mkKey(NSEventTypeKeyDown, 123, 0, @"\uf702", NO);
+        NSEvent *repeat = mkKey(NSEventTypeKeyDown, 123, 0, @"\uf702", YES);
+        NSEvent *up = mkKey(NSEventTypeKeyUp, 123, 0, @"\uf702", NO);
+        [input keyDown:press];
+        assert(input.pendingKeys.count == 1);
+        if (reason == 0) update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
+        if (reason == 1) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.1]];
+        if (reason == 2) {
+            for (int i = 0; i < 64; i++) [input keyDown:repeat];
+            assert(input.pendingKeysOverflow);
+        }
+        assert(!input.pendingKeys && !fixture.attachedSheet);
+        int requests = focused;
+        [input keyDown:repeat];
+        layout(@[editor]);
+        [input keyDown:repeat];
+        [input keyUp:up];
+        assert(focused == requests && keys == k0 && ups == u0);
+        [input keyDown:press];
+        [input keyUp:up];
+        assert(keys == k0 + 1 && !lastKeyRepeat && ups == u0 + 1);
     }
 
     windows[@"2"] = savedW2;

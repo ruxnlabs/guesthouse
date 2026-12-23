@@ -75,8 +75,8 @@ static BOOL vmPaused;
 static BOOL altForwarded;
 static NSMutableSet<NSNumber *> *downKeys;
 static NSMutableSet<NSNumber *> *downModifiers;
-static NSMutableSet<NSNumber *> *freshKeys;
-static NSMutableSet<NSNumber *> *suppressedAfterWake;
+// Physical presses admitted in this focus, including keys translated to a chord or text.
+static NSMutableSet<NSNumber *> *pressedKeys;
 static NSMutableSet<NSNumber *> *suppressedButtonsAfterWake;
 static id keyUpMonitor;
 static NSString *connectionNotice;
@@ -137,7 +137,7 @@ static NSString *windowTitle(NSDictionary *cell, BOOL isPaused) {
 static void releaseGuestKeyboard(GHScreenCallbacks cb) {
     altForwarded = NO;
     [downModifiers removeAllObjects];
-    [freshKeys removeAllObjects];
+    [pressedKeys removeAllObjects];
     if (cb.on_key && downKeys.count) {
         NSArray<NSNumber *> *held = downKeys.allObjects;
         [downKeys removeAllObjects];
@@ -211,7 +211,6 @@ static void removeKeyUpMonitor(void) {
 
 static void updatePausedState(BOOL isPaused) {
     vmPaused = isPaused;
-    if (!isPaused) [freshKeys removeAllObjects];
     for (NSWindow *win in windows.allValues) {
         GHCellView *v = viewOf(win);
         if (v.cell && ![v.cell[@"popup"] boolValue]) {
@@ -230,30 +229,15 @@ static void updatePausedState(BOOL isPaused) {
 static BOOL wakeIfPaused(GHCellView *view, NSEvent *event) {
     if (!vmPaused || !windows || !view.cell || blocked || view.inLiveResize ||
         view.window.miniaturized || view.window.attachedSheet) return NO;
-    [freshKeys removeAllObjects];
-    if (event) {
-        if (event.type == NSEventTypeKeyDown) {
-            [suppressedAfterWake addObject:@(event.keyCode)];
-        } else if (event.type == NSEventTypeLeftMouseDown ||
-                   event.type == NSEventTypeRightMouseDown ||
-                   event.type == NSEventTypeOtherMouseDown) {
-            [suppressedButtonsAfterWake addObject:@(event.buttonNumber)];
-        }
+    [pressedKeys removeAllObjects];
+    if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
+        event.type == NSEventTypeOtherMouseDown) {
+        [suppressedButtonsAfterWake addObject:@(event.buttonNumber)];
     }
     if (!event || event.type != NSEventTypeKeyDown || !event.isARepeat) {
         gh_apps_action("wake", "", 0, 0);
     }
     return YES;
-}
-
-static BOOL shouldSuppressAfterWake(NSEvent *event) {
-    NSNumber *code = @(event.keyCode);
-    if (event.isARepeat) {
-        return [suppressedAfterWake containsObject:code] || ![freshKeys containsObject:code];
-    }
-    [suppressedAfterWake removeObject:code];
-    [freshKeys addObject:code];
-    return NO;
 }
 
 // An occluded layer can wait a second for a drawable on the one thread all windows share.
@@ -1043,9 +1027,25 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         self.window.keyWindow && self.window.firstResponder == self &&
         ![_cell[@"state"] isEqual:@"covered"] && ![_cell[@"state"] isEqual:@"minimized"];
 }
+- (BOOL)hasQueuedKeyDown:(uint16_t)code {
+    for (NSEvent *ev in _pendingKeys.reverseObjectEnumerator) {
+        if ((ev.type == NSEventTypeKeyDown || ev.type == NSEventTypeKeyUp) && ev.keyCode == code)
+            return ev.type == NSEventTypeKeyDown;
+    }
+    return NO;
+}
+- (BOOL)ignoreRepeat:(NSEvent *)event {
+    if (!event.isARepeat) return NO;
+    // A discarded queue cannot authorize a new press, even if focus is later granted.
+    return [self hasConfirmedFocus] ? ![pressedKeys containsObject:@(event.keyCode)]
+                                    : ![self hasQueuedKeyDown:event.keyCode];
+}
 - (BOOL)deferKey:(NSEvent *)event {
     if (![self canType]) return YES;
-    if ([self hasConfirmedFocus]) return NO;
+    if ([self hasConfirmedFocus]) {
+        if (event.type == NSEventTypeKeyDown) [pressedKeys addObject:@(event.keyCode)];
+        return NO;
+    }
     if (_pendingKeysOverflow) return YES;
     [self requestFocus];
     if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
@@ -1141,7 +1141,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     // Shortcuts kept for macOS (e.g. Command+,) must never leak to Windows as bare keys.
     if (event.modifierFlags & NSEventModifierFlagCommand) return;
     if (wakeIfPaused(self, event)) return;
-    if (shouldSuppressAfterWake(event)) return;
+    if ([self ignoreRepeat:event]) return;
     if (windows && _cell && !blocked && !suspended && !self.inLiveResize &&
         !self.window.miniaturized && !self.window.attachedSheet) {
         cancelPendingDropsWithReason(self,
@@ -1188,19 +1188,9 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     // stays down), send the first bare repeat as a press so input_bridge does not drop it.
     if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat && alreadyDown);
 }
-- (BOOL)hasQueuedKeyDown:(uint16_t)code {
-    BOOL down = NO;
-    for (NSEvent *ev in _pendingKeys) {
-        if (ev.keyCode != code) continue;
-        if (ev.type == NSEventTypeKeyDown && !(ev.modifierFlags & NSEventModifierFlagCommand)) down = YES;
-        else if (ev.type == NSEventTypeKeyUp) down = NO;
-    }
-    return down;
-}
 - (void)handleKeyUp:(NSEvent *)event {
     NSNumber *code = @(event.keyCode);
-    [suppressedAfterWake removeObject:code];
-    [freshKeys removeObject:code];
+    [pressedKeys removeObject:code];
     // Any key whose down went to Windows must get its up regardless of current modifiers.
     if ([downKeys containsObject:code]) {
         [downKeys removeObject:code];
@@ -1314,7 +1304,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         // macOS keeps its own application, hide, minimize, settings and window-switch shortcuts.
         if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
     }
-    if (shouldSuppressAfterWake(event)) return YES;
+    if ([self ignoreRepeat:event]) return YES;
     if (isClip) {
         cancelPendingDropsWithReason(self, @"The drop target changed");
         // Never defer a clipboard command for replay after a focus handoff.
@@ -2257,8 +2247,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         altForwarded = NO;
         downKeys = [NSMutableSet set];
         downModifiers = [NSMutableSet set];
-        freshKeys = [NSMutableSet set];
-        suppressedAfterWake = [NSMutableSet set];
+        pressedKeys = [NSMutableSet set];
         suppressedButtonsAfterWake = [NSMutableSet set];
         installKeyUpMonitor();
         errorSheetOpen = NO;
@@ -2289,8 +2278,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         confirmedFocusView = nil;
         downKeys = nil;
         downModifiers = nil;
-        freshKeys = nil;
-        suppressedAfterWake = nil;
+        pressedKeys = nil;
         suppressedButtonsAfterWake = nil;
         altForwarded = NO;
         blocked = NO;
