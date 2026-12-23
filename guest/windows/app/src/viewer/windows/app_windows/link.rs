@@ -5,7 +5,7 @@ use super::json::{Value, num, parse_object, text};
 use super::native::*;
 use super::state::*;
 use crate::viewer::answer_to_caller;
-use crate::viewer::control_queue::{Platform, Reply};
+use crate::viewer::control_queue::{Platform, Reply, Timings};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -556,8 +556,17 @@ impl Helper {
         let now = now();
         let resizing = self.pending.resizing();
         let mut platform = Win32Platform;
-        let replies = self.pending.tick(now, RESTORE_RETRY_MS, FOCUS_RETRY_MS, &mut platform);
+        let timings = Timings {
+            restore_retry_ms: RESTORE_RETRY_MS,
+            focus_retry_ms: FOCUS_RETRY_MS,
+            focus_settle_ms: FOCUS_SETTLE_MS,
+        };
+        let replies = self.pending.tick(now, timings, &mut platform);
+        let any_ok = replies.iter().any(|r| r.ok);
         send_replies(replies);
+        if any_ok {
+            self.kick();
+        }
         // Taken or refused, the window has the size it will have: its cell follows at once.
         let left = self.pending.resizing();
         for h in resizing.into_iter().filter(|h| !left.contains(h)) {

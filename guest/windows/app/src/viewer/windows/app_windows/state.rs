@@ -66,6 +66,7 @@ pub const SETTLE_MS: i64 = 400;
 pub const PENDING_STEP_MS: u32 = 40;
 pub const RESTORE_RETRY_MS: i64 = 60;
 pub const FOCUS_RETRY_MS: i64 = 100;
+pub const FOCUS_SETTLE_MS: i64 = 80;
 pub const MINIMIZE_WAIT_MS: i64 = 1500;
 pub const RESTORE_WAIT_MS: i64 = 3000;
 pub const FOCUS_WAIT_MS: i64 = 800;
