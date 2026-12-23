@@ -182,3 +182,19 @@ The receiving D3D11 texture and its views stay in place. VideoToolbox chooses th
 **Late writes.** Winemetal can return a staging suballocation to a shared slab while Metal still holds the whole region. A failed PUT after a successful TARGET therefore removes the pair from the decoder and keeps both resources on a process-wide list. The next mapping attempt or decoder destruction asks the miniport for `VIDEO_IDLE`. The kernel ring orders this probe after earlier imports. The graphics host counts pending writes even after a context has been detached. Only the pairs that were on the list before a successful probe may be released. A busy probe leaves the list intact and blocks new staging mappings in that process. If there is no later check or the host never answers, those resources remain held until process exit.
 
 **Failures.** Bound the wait and allow one outstanding picture per session. A refusal before submission can use `READ_SURFACE` on the same retained picture and then free it. Never replay a compressed unit. With 16 sessions and a single synchronous stream a healthy client cannot fill the 32-slot table. Backpressure fails the affected decoder. A killed process loses its sessions at device destruction. An unknown ID, timeout or lost stream invalidates the connection. Stop and power down close it. A new owner resets the stream. No uncertain copy is explicitly freed as complete. The Metal completion owns its source use count and destination pins through cancellation, session teardown or helper death. Start a replacement decoder at a key frame. If the graphics host reaches its context close deadline with an unfinished blit, it keeps that context and withholds the close acknowledgement. The pages stay pinned until the host exits. This trades memory for safety in a GPU hang. P010 is outside this path.
+
+## After the staging and timeout changes
+
+Package 0.4.5.14 tries four staging pairs and flushes once before it reads a picture back as bytes. Same Mac, clone, Edge version, clips and 1080p desktop as in the table above, three runs of AV1 on each path in rotating order and one of VP9. **Underflows** counts the player's `DECODER_UNDERFLOW` events. **Byte reads / decoded** comes from the Mac helper. The AppKit input replay ran on the Mac for about half a minute during part of the third pair of AV1 runs.
+
+| Desktop | Clip | Path | Run | Drops 1s + rest / total | Media s | Wait ms | Underflows | Byte reads / decoded | ms / shown | Edge ms | Edge / GPU / DWM | VMM / PVG / vdec |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1080p | VP9 1080p | GPU | 1 | 4 + 2 / 1440 | 23.94 | 49 | 1 | 0 / 1440 | 16.74 | 29.5 | 23.0 / 11.5 / 7.9 | 54.6 / 10.7 / 2.1 |
+| 1080p | AV1 4K | GPU | 1 | 8 + 18 / 1377 | 22.81 | 887 | 5 | 0 / 1440 | 17.77 | 66.5 | 26.8 / 15.1 / 6.5 | 73.8 / 10.7 / 2.4 |
+| 1080p | AV1 4K | GPU | 2 | 4 + 1 / 1434 | 23.78 | 0 | 0 | 0 / 1440 | 16.80 | 53.9 | 25.4 / 14.6 / 8.0 | 67.7 / 11.5 / 2.4 |
+| 1080p | AV1 4K | GPU | 3 | 4 + 6 / 1429 | 23.67 | 164 | 3 | 0 / 1440 | 16.91 | 58.9 | 17.4 / 9.9 / 4.3 | 45.3 / 7.8 / 1.7 |
+| 1080p | AV1 4K | SW | 1 | 4 + 1 / 1440 | 23.92 | 0 | 0 | — | 16.73 | 46.5 | 101.7 / 10.5 / 3.9 | 147.3 / 4.8 / 0.0 |
+| 1080p | AV1 4K | SW | 2 | 8 + 1 / 1438 | 23.87 | 0 | 0 | — | 16.80 | 45.9 | 98.8 / 8.8 / 3.0 | 127.9 / 4.3 / 0.0 |
+| 1080p | AV1 4K | SW | 3 | 4 + 1 / 1440 | 23.91 | 0 | 0 | — | 16.73 | 46.2 | 102.5 / 9.7 / 4.3 | 122.7 / 4.2 / 0.0 |
+
+No picture went through the byte path. AV1 hardware runs still underflowed 5, 0 and 3 times, against 5 to 9 times in the runs before, and waited up to 887 ms. Software decoding did not underflow. The spread between runs is large, and the stall with all 14 slices taken was not provoked again here. **AV1 stays opt-in.** VP9 played with two drops after the first second and a single wait of 49 ms.
