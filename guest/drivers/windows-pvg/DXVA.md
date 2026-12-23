@@ -2,11 +2,11 @@
 
 The graphics driver exposes VP9 profile 0, AV1 profile 0, progressive H.264 and HEVC Main in 8-bit NV12. H.264 uses short slices and supports picture order count types 0 and 2. HEVC reconstructs short-term reference sets from the DXVA list when the slice refers to the original SPS. HEVC streams with long-term references declared in the SPS are unsupported. Each codec needs a successful OPEN from the Mac helper. The first OPEN also requires a stamped RESET. The helper checks hardware support for the codec. An initial probe with a missing helper, an older one without RESET or a busy port returns no profiles. OPEN does not validate the bitstream or reserve video hardware. Configurations require nonzero dimensions up to 8192 on either axis and at most 8192 × 4352 pixels after rounding H.264 dimensions up to multiples of 16 and HEVC to multiples of 64. The helper checks the coded size and its remaining aggregate picture budget when the first picture arrives.
 
-The miniport opens `\Device\KosmVdec` with a kernel handle. The Media Foundation transform tries the legacy named virtio-serial port first, then KosmVdec. The miniport targets KosmVdec only. The graphics process uses the runtime's device escape, including in an AppContainer. A probe releases the port immediately. The miniport caches a successful probe across devices until power down, driver stop or loss of the connection. Creating a decoder still needs the port and a fresh stamped RESET on reacquisition. During playback the miniport holds it until its last decoder closes. A Media Foundation transform opening the port directly and Direct3D therefore take turns. The first opener keeps it. Close the player and query again in a fresh process when changing clients.
+The miniport opens `\Device\KosmVdec` with a kernel handle. The Media Foundation transform tries the legacy named virtio-serial port first, then KosmVdec. The miniport targets KosmVdec only. The graphics process uses the runtime's device escape, including in an AppContainer. Enumeration probes all codecs again. While streaming, it borrows one free slot and leaves other sessions running. Without a free slot a new probe reports busy. Otherwise, when no decoder is active, a probe immediately releases the port. The UMD shares the result across format checks for up to one second and invalidates it on a failed escape. Creating a decoder still needs the port and a fresh stamped RESET on reacquisition. During playback the miniport holds it until its last decoder closes. A Media Foundation transform opening the port directly and Direct3D therefore take turns. The first opener keeps it. When changing clients, close the player and enumerate the profiles again.
 
 The miniport allows four sessions per process, sixteen total and one exchange at a time. A busy table refuses a new decoder. A partial input or unread picture belongs to one device, process and token. Storage is limited to 64 MiB per process and 192 MiB in total. The compressed input limit is 16 MiB. A rejected picture closes its session. An unknown host session, failed CLOSE, loss of framing or I/O timeout invalidates the connection. Opening, closing and probing have a 500 ms I/O budget, decoding five seconds. Device destruction drops the device's sessions. Power down or driver stop closes the port. The miniport allocates each buffered I/O request independently of the caller thread and cancels it at the deadline. The completion routine holds the buffer and file reference until the bus driver completes the request, even if the caller has exited. After a lost connection, start a new decoder at a key frame. A VM pause that preserves the stream and makes no power transition needs no new handshake.
 
-This path copies packed NV12 into the selected texture array slice. It does not negotiate P010, IOSurface handles, encryption or downsampling. H.264 and HEVC remain available through the separate Media Foundation transform.
+With the matching Mac graphics host, a Metal blit copies the NV12 IOSurface planes to staging buffers and D3D11 copies them into the selected array slice. Only compressed data and control messages cross the decoder port. The miniport keeps the surface handle, verifies that the target belongs to the calling process and waits up to 250 ms for GPU completion. An older Mac graphics host gets packed NV12. P010, encryption and downsampling remain unsupported. The Media Foundation transform has its own output path.
 
 ## What ran in Windows
 
@@ -26,11 +26,30 @@ The Microsoft VP9 and AV1 extensions clear output views while starting up. The o
 
 Edge 159.0.4402.78 played the local WebM files to the end with the browser sandbox enabled and a fresh profile for each file. Edge's DevTools Media events reported `kVideoDecoderName=D3D11VideoDecoder` and `kIsPlatformVideoDecoder=true` for both. The helper logged `hardware yes` in decode order for VP9 at 1280 × 720 and AV1 at 3840 × 2160. In that run the page reported 36 dropped frames out of 120 for VP9 and 58 out of 360 for AV1. The checks established decoder selection and reached the end of playback. They did not compare the browser's displayed pixels with the reference or establish smooth 60 fps presentation.
 
-The [24-second playback measurements](DXVA-PLAYBACK.md) compare hardware and software decoding, separate the first second, and cover both 1080p and 5K desktops. They also describe the proposed IOSurface path.
+The [24-second playback measurements](DXVA-PLAYBACK.md) compare hardware and software decoding, separate the first second, and cover both 1080p and 5K desktops. They also describe the Windows IOSurface import and its fallback.
+
+### GPU copy and compatibility
+
+Package 0.4.5.12 ran in the same clone with the original winemetal.dll. We used the merged video helper in both runs. The first run used the protected import and the second used the unextended graphics host from the same Mesa pin. Both matched all 2,360 visible per-picture hashes, including two concurrent processes, clients killed during submission and the next clients after each exit. The old graphics host automatically selected bytes. A separate short trace showed a GPU copy on each of 24 submitted VP9 and AV1 pictures with the new host.
+
+Mean milliseconds per submission exclude reading and hashing the picture. The two numbers in a cell use SubmitDecoderBuffers and SubmitDecoderBuffers1, respectively. For the two-process AV1 row they are the simultaneous processes.
+
+| Stream | GPU copy, ms | Packed NV12, ms |
+| --- | ---: | ---: |
+| VP9 720p60 | 1.465 / 1.224 | 1.127 / 1.097 |
+| VP9 4K60 | 5.264 / 5.145 | 10.518 / 10.604 |
+| AV1 4K60 | 3.821 / 3.841 | 9.383 / 9.196 |
+| AV1 4K60, two processes | 3.761 / 3.845 | 18.217 / 18.183 |
+| H.264 320 × 192 | 0.855 | 0.464 |
+| HEVC 320 × 192, inline / SPS short-term set | 0.805 / 0.801 | 0.428 / 0.430 |
+
+GPU transfer reduced submission time for both 4K streams. The smaller pictures took longer on this path. These are isolated runs with a readback after each visible picture. They do not measure Edge playback.
+
+The same driver also ran an animated window through a 2.5 s VM pause. A diagnostic build of the graphics host withheld the acknowledgement of display sequence 725 for 1.35 s. The display count advanced from 724 to 1,214 and the failure count stayed at zero. The test did not simulate an explicit refusal.
 
 ## Test in a disposable Windows ARM64 clone
 
-Use a clone with the matching full Kosmodrom graphics package and KosmStream already installed. Leave the host application, bus driver, Media Foundation registration, port permissions and the other graphics DLLs as they are. Reserve the files below for that clone. No signing key or kit file needs to cross machines.
+Use a clone with the matching full Kosmodrom graphics package and KosmStream already installed. No replacement winemetal.dll is needed. Leave the host application, bus driver, Media Foundation registration, port permissions and the other graphics DLLs as they are. Reserve the files below for that clone. No signing key or kit file needs to cross machines.
 
 1. Copy the following into a fresh `C:\dxva` directory. From `ROOT/build/ruxnwddm` take `ruxnwddm.sys`, `ruxnumd.dll` (ARM64X), `ruxnumd32.dll`, `d3d11vdec.exe` and `dxva-reader.exe`. Add [d3d11vdec-sign.ps1](../../../tests/windows-pvg/d3d11vdec-sign.ps1) and [d3d11vdec-check.ps1](../../../tests/windows-pvg/d3d11vdec-check.ps1). For the examples below include `vp9_720p60.vp9`, its `.idx` and `.hashes`, plus `av1_4k60.av1`, its `.dxva` and `.hashes` on an AV1 Mac. Optional tests use `vp9_4k60.vp9` with its `.idx` and `.hashes` and `h264.nal`, `hevc.nal` and `hevc-sps.nal` with a `.dxva` and `.hashes` per stream.
 2. Use elevated Windows PowerShell. If [test signing](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option) is off, run `bcdedit.exe /set testsigning on` and restart the clone. If Secure Boot policy prevents this, use a test clone configured for test signing. Do not change the original VM.
@@ -103,7 +122,7 @@ Run `verifier /reset`, reboot and check `verifier /query` again. On the 0.4.5.7 
 
 ## Identify the decoder in Windows
 
-With the Graphics Tools feature installed, `d3d11vdec.exe --debug` enables the D3D11 debug layer and includes its last messages on a failed HRESULT. For a trace without that feature set `RUXNUMD_LOG` to a fresh writable file before starting the process. Leave it unset for timing runs.
+With the Graphics Tools feature installed, `d3d11vdec.exe --debug` enables the D3D11 debug layer and includes its last messages on a failed HRESULT. For a trace without that feature set `RUXNUMD_LOG` to a fresh writable file before starting the process. Leave it unset for timing runs. The log shows `DXVA negotiated IOSurface` on open and `DXVA GPU copy` for each mapped picture (1 for success). A staging refusal reads back that same picture through the decoder port. To force the packed path for a comparison, set `$env:RUXNUMD_DXVA_BYTES = "1"` before launching a fresh process and use `Remove-Item Env:RUXNUMD_DXVA_BYTES` afterwards.
 
 Run the source reader as the signed-in user so it can find the installed video extensions. Use the local MP4 files made below. The reader prints the name of each transform module and counts samples with an ID3D11Texture2D and the decoder bind flag. An upload can also produce a texture. Check for actual decoder submissions in the UMD log and a hardware session in the host's `vdec.out`.
 
@@ -154,6 +173,18 @@ done
 ```
 
 `dxva-media.py` remuxes the 60 fps examples and generates a two-second 4K60 VP9 test pattern with libvpx. Generate the hashes again when changing encoders. `dxva-nal.py` writes DXN1 indices with 32-bit little-endian width, height and codec followed by records with byte offset, data length, picture structure size, slice control length and the two DXVA structures.
+
+For hardware import, build the graphics host with the extension from this checkout. The optional test creates an NV12 IOSurface, verifies both Metal planes and their row padding and checks isolation, unbinding and delayed completions.
+
+```sh
+CARGO_TARGET_DIR="$ROOT/cargo" cargo build --locked --release -j3 -p guesthouse-pvg-host
+mkdir -p "$ROOT/helpers"
+cp "$ROOT/cargo/release/guesthouse-pvg-host" "$ROOT/helpers/"
+sh mac/build-kosm-host.sh --work "$ROOT/kosm-build" --helpers "$ROOT/helpers" --test-dxva
+export GUESTHOUSE_PVG_HOST="$ROOT/helpers/guesthouse-pvg-host"
+export GUESTHOUSE_KOSM_HOST="$ROOT/helpers/libkosm_host.dylib"
+export GUESTHOUSE_VDEC="$ROOT/guesthouse-vdec"
+```
 
 Use the development VM launcher with `GUESTHOUSE_VDEC` pointing to this helper when testing the hardware and frame count log messages. The installed signed launcher selects its bundled helper. Leave the app bundle unchanged.
 
