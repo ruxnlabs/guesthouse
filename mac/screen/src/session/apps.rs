@@ -456,17 +456,27 @@ fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32) -> Vec<Request> {
     let Some(row) = row else { return vec![] };
     // Where their heights allow more than one row, the windows can stay wider. The helper has them
     // in the order of the layout, and keeps clear of the taskbar.
-    let sizes: Vec<_> = cells
-        .iter()
-        .filter(|c| main.iter().any(|m| m.id == c.id))
-        .map(|c| (c.frame.w + ALLOWANCE, c.frame.h + ALLOWANCE, c.resizable))
-        .collect();
-    let rows = pack::widest(&sizes, screen.w, screen.h - 48 * percent / 100, minimum + ALLOWANCE)
-        .map(|w| w - ALLOWANCE);
-    let Some(widest) = rows.max((row >= minimum).then_some(row)) else { return vec![] };
+    let points = |n: i32| n * percent / 100;
+    let largest = |may: &dyn Fn(&cells::Cell) -> bool, least: i32| {
+        let windows: Vec<_> = cells
+            .iter()
+            .filter(|c| main.iter().any(|m| m.id == c.id))
+            .map(|c| pack::Window { w: c.frame.w + ALLOWANCE, h: c.frame.h + ALLOWANCE, may: may(c) })
+            .collect();
+        pack::largest(&windows, screen.w, screen.h - points(48), least + ALLOWANCE, points(480))
+            .map(|(w, h)| (w - ALLOWANCE, h - ALLOWANCE))
+    };
+    // The window that came last gives way, and those already open stay as they are. When it would
+    // become too small for that, all of them share.
+    let last = largest(&|c| c.resizable && c.overflow, points(640));
+    let size = last.or_else(|| {
+        let row = (row >= minimum).then_some((row, screen.h));
+        largest(&|c| c.resizable, minimum).filter(|size| row.is_none_or(|row| size.0 > row.0)).or(row)
+    });
+    let Some((w, h)) = size else { return vec![] };
     main.iter()
-        .filter(|c| c.resizable && c.frame.w > widest)
-        .map(|c| Request::Resize { id: c.id.clone(), w: widest, h: c.frame.h })
+        .filter(|c| c.resizable && (c.overflow || last.is_none()) && (c.frame.w > w || c.frame.h > h))
+        .map(|c| Request::Resize { id: c.id.clone(), w: c.frame.w.min(w), h: c.frame.h.min(h) })
         .collect()
 }
 
@@ -820,6 +830,25 @@ mod tests {
         row[2].overflow = true;
         row[1].frame.w = 2200;
         assert!(fit_row(screen, &row, 150).is_empty());
+    }
+
+    #[test]
+    fn app_windows_newcomer_gives_way_before_the_windows_already_open() {
+        let screen = Size { w: 5120, h: 2880 };
+        let window = |id: &str, w, h| {
+            let mut one = cells::Cell { id: id.into(), ..notepad() };
+            (one.frame.w, one.frame.h, one.resizable) = (w, h, true);
+            one
+        };
+        let mut row = [window("1", 2978, 1500), window("2", 1272, 1856), window("3", 5120, 2664)];
+        row[0].state = cells::State::Covered;
+        row[2].overflow = true;
+        let [Request::Resize { id, w, h }] = &fit_row(screen, &row, 200)[..] else { panic!() };
+        assert!(id == "3" && *w >= 2000 && (960..1392).contains(h), "{id} {w}x{h}");
+        // Three as large as that have to share.
+        row[0].frame.h = 2664;
+        row[1].frame = cells::Rect { w: 1900, h: 2664, ..row[1].frame };
+        assert!(fit_row(screen, &row, 200).len() > 1);
     }
 
     #[test]
