@@ -378,6 +378,16 @@ impl Controls {
     }
 }
 
+fn reidentified_cells(old: &Model, layout: &cells::Layout) -> Vec<String> {
+    layout
+        .cells
+        .iter()
+        .filter(|c| !c.popup && !c.app.is_empty())
+        .filter(|c| old.get(&c.id).is_some_and(|prev| !prev.popup && prev.pid == c.pid && prev.app != c.app))
+        .map(|c| c.id.clone())
+        .collect()
+}
+
 fn answer_target(line: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct FocusTarget {
@@ -531,6 +541,7 @@ impl Session {
             GuestMessage::Layout(mut layout) => {
                 layout::prepare(&mut layout)?;
                 self.opened.add(&self.model, &layout, Instant::now())?;
+                let reidentified = reidentified_cells(&self.model, &layout);
                 let changes = self.model.layout(&layout).changes;
                 self.fit_scale()?;
                 self.start_pending(Instant::now())?;
@@ -553,6 +564,9 @@ impl Session {
                     {
                         self.ask(Request::Icon { id: cell.id, size: 64 })?;
                     }
+                }
+                for id in reidentified {
+                    self.ask(Request::Icon { id, size: 64 })?;
                 }
             }
             GuestMessage::Desktop(kind) => {
@@ -1074,6 +1088,70 @@ mod tests {
         assert_eq!(program("menu:"), None);
         assert_eq!(program("menu:/Utilities"), None);
         assert_eq!(program("menu:Tools/Editor\0Other"), None);
+        assert_eq!(
+            program("menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App"),
+            Some(Request::Launch(Launch::App("aumid:Contoso.Editor_8wekyb3d8bbwe!App".into())))
+        );
+        assert_eq!(program("menu:aumid:Contoso.Editor_8wekyb3d8bbwe!App /c calc"), None);
+        assert_eq!(program("aumid:Contoso.Editor_8wekyb3d8bbwe!App"), None);
+    }
+
+    #[test]
+    fn packaged_entry_launched_only_after_fresh_catalog_match() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let aumid = "aumid:Contoso.Editor_8wekyb3d8bbwe!App";
+        let mut session = Session::new(socket, program(&format!("menu:{aumid}")).unwrap());
+        session.start_program(session.pending[0].clone()).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"t":"apps","n":1,"icons":false})
+        );
+        let id = session.catalog.remove(&1).unwrap();
+        let answer =
+            |apps| cells::Answer { re: 1, ok: true, error: String::new(), apps: Some(apps), icon: None };
+        // Missing from fresh catalog: refused.
+        assert!(session.launch_from_catalog(&id, answer(vec![])).unwrap().unwrap().contains("no longer"));
+        // Exact fresh catalog match: launched by opaque app id, never by target.
+        let app = cells::App {
+            id: aumid.into(),
+            name: "Contoso Editor".into(),
+            target: r"C:\evil.exe".into(),
+            icon: String::new(),
+            minor: false,
+        };
+        assert!(session.launch_from_catalog(&id, answer(vec![app])).unwrap().is_none());
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"t":"launch","n":2,"app":aumid})
+        );
+    }
+
+    #[test]
+    fn late_identity_change_requests_fresh_icon() {
+        let mut frame = notepad();
+        frame.id = "42".into();
+        frame.pid = 777;
+        frame.exe = "ApplicationFrameHost.exe".into();
+        frame.app = r"C:\Windows\System32\ApplicationFrameHost.exe".into();
+        frame.name = "Application Frame Host".into();
+        let model = model_with(vec![frame.clone()]);
+
+        // Title-only change does not re-request icon.
+        let mut same_app = frame.clone();
+        same_app.title = "New Title".into();
+        let layout_same = cells::Layout { seq: 2, screen: Size { w: 1920, h: 1080 }, cells: vec![same_app] };
+        assert!(reidentified_cells(&model, &layout_same).is_empty());
+
+        // Late CoreWindow replaces temporary frame-host identity with real packaged AUMID.
+        let mut resolved = frame;
+        resolved.app = "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into();
+        resolved.name = "Calculator".into();
+        let layout_resolved =
+            cells::Layout { seq: 3, screen: Size { w: 1920, h: 1080 }, cells: vec![resolved] };
+        assert_eq!(reidentified_cells(&model, &layout_resolved), vec!["42".to_owned()]);
     }
 
     fn model_with(cells: Vec<cells::Cell>) -> Model {

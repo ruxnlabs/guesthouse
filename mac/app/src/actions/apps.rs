@@ -252,7 +252,8 @@ fn programs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Program>, D::E
                 }
                 app.icon = String::new();
                 app.name = viewer::label(&app.name);
-                app.target = viewer::label(&app.target);
+                app.target =
+                    if viewer::packaged_id(&app.id) { app.id.clone() } else { viewer::label(&app.target) };
                 if viewer::menu_id(&app.id) && !app.name.is_empty() && seen.insert(app.id.clone()) {
                     apps.push(app);
                 }
@@ -408,5 +409,20 @@ mod tests {
         let programs = read_catalog(temp.path()).unwrap();
         assert_eq!(programs[0].name, "Editor");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn app_windows_catalog_accepts_strict_packaged_ids_and_keeps_them_opaque() {
+        let line = r#"{"t":"answer","re":1,"ok":true,"apps":[
+          {"name":"Contoso Editor","id":"aumid:Contoso.Editor_8wekyb3d8bbwe!App","target":"C:\\spoofed.exe"},
+          {"name":"Bad Args","id":"aumid:Contoso.Editor_8wekyb3d8bbwe!App /c calc"},
+          {"name":"Bad Path","id":"aumid:../Evil_8wekyb3d8bbwe!App"},
+          {"name":"Bad Url","id":"aumid:https://evil.example_8wekyb3d8bbwe!App"},
+          {"name":"Bad Colon","id":"aumid:Contoso.Editor_8wekyb3d8bbwe!App:extra"}]}"#;
+        let apps = catalog(line).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "aumid:Contoso.Editor_8wekyb3d8bbwe!App");
+        assert_eq!(apps[0].target, "aumid:Contoso.Editor_8wekyb3d8bbwe!App");
+        assert_eq!(apps[0].name, "Contoso Editor");
     }
 }

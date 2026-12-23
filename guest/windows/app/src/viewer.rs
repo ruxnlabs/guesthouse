@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 pub mod com_dispatch;
 pub mod control_queue;
+pub mod package_id;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]

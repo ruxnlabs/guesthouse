@@ -151,9 +151,7 @@ impl Helper {
                 c.title_at = now;
                 c.name_dirty = false;
             }
-            if !self.cells[h].id_settled {
-                self.identify(h);
-            }
+            self.maybe_identify(h, now);
             if !self.cells[h].popup {
                 self.keep_cured(h);
             }
@@ -203,7 +201,6 @@ impl Helper {
             ..Cell::default()
         };
         self.cells.insert(c);
-        self.identify(p.h);
         let (ov_w, ov_h) = (self.ov_w, self.ov_h);
         let c = &mut self.cells[p.h];
         c.cls = p.cls.clone();

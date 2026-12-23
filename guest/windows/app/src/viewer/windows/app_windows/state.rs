@@ -2,6 +2,7 @@
 
 use super::native::{Hwnd, Rect};
 use crate::viewer::control_queue::ControlQueue;
+use crate::viewer::package_id::IdentityState;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
@@ -133,6 +134,7 @@ pub struct Cell {
     pub app_pid: u32,
     pub id_tries: i32,
     pub id_settled: bool,
+    pub id_state: IdentityState,
     pub style: i64,
     pub ex_style: i64,
     // direct owner window (0 = none)

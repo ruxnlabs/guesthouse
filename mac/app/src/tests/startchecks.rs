@@ -716,3 +716,76 @@ fn app_windows_only_the_selected_machine_can_export_a_catalog_entry() {
     rig.checked();
     assert!(!apps::page(&rig.app, rig.app.current().unwrap()).unwrap().programs.iter().any(|p| p.id == key));
 }
+
+#[test]
+fn app_windows_packaged_store_app_can_be_listed_pinned_shortcutted_and_opened() {
+    use crate::actions::apps;
+    use guesthouse_core::app_windows::{CONTROL, pins, remember_icon, shortcut_id};
+    use guesthouse_ui::areas::devices::{DevicesAction as A, DevicesSwitch};
+    use guesthouse_window_cells_core::App as Program;
+    use std::os::unix::net::UnixDatagram;
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAlElEQVR4nO3QMREAMBDDsPAn/YWhoR60+7zb7mfTAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA9DiOHSbdjxEgAAAABJRU5ErkJggg==";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let support = tmp.path();
+    machine(support, "work", "Office", "windows", 4096, false);
+    let mut rig = Rig::new(support, roomy());
+    rig.act(UiAction::SelectMachine("work".into()));
+    rig.act(UiAction::Devices(A::Toggle(DevicesSwitch::AppWindows)));
+    rig.act(UiAction::SelectTab(TabId::Apps));
+
+    let aumid = "aumid:Contoso.Editor_8wekyb3d8bbwe!App";
+    let key = format!("menu:{aumid}");
+    let run = support.join("Run/work");
+    std::fs::create_dir_all(&run).unwrap();
+    remember_icon(&run, 0, aumid, "ApplicationFrameHost.exe", "Contoso Editor", RED).unwrap();
+
+    rig.act(UiAction::Devices(A::ShowAllApps));
+    apps::found(
+        &mut rig.app,
+        "work".into(),
+        Ok(vec![Program {
+            id: aumid.into(),
+            name: "Contoso: Editor!".into(),
+            target: aumid.into(),
+            icon: String::new(),
+            minor: false,
+        }]),
+    );
+
+    // Appears in the Mac list and can be pinned to the Dock menu.
+    let page = apps::page(&rig.app, rig.app.current().unwrap()).unwrap();
+    assert!(page.programs.iter().any(|p| p.id == key && p.mac_shortcut == Some(("work".into(), false))));
+    rig.act(UiAction::Devices(A::Launcher(key.clone(), true)));
+    assert_eq!(pins(&support.join("Machines/work")).get(&key).map(String::as_str), Some("Contoso: Editor!"));
+
+    // Adding a Mac shortcut creates an opaque signed bundle with the cached AUMID icon and no raw AUMID in file or plist.
+    rig.act(UiAction::Devices(A::MacShortcut("work".into(), key.clone(), true)));
+    rig.checked();
+    assert_eq!(rig.app.toast.as_ref().unwrap().0, "Added to Mac Applications.");
+    let apps_dir = support.join("Applications/Guesthouse");
+    let machine_dir = std::fs::read_dir(&apps_dir).unwrap().next().unwrap().unwrap().path();
+    let bundle = machine_dir.join("Contoso Editor.app");
+    assert!(bundle.is_dir(), "expected sanitized bundle name without colon/bang");
+    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap();
+    assert!(plist.contains(&shortcut_id("work")) && plist.contains(&shortcut_id(&key)));
+    assert!(!plist.contains("aumid") && !plist.contains("8wekyb3d8bbwe") && !plist.contains('!'));
+
+    // Both shortcut second-launch and direct Open forward the exact opaque menu key to the viewer socket.
+    let socket = UnixDatagram::bind(run.join(CONTROL)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    rig.agent_says("work", "running");
+    let ask = AppMsg::SecondLaunch(SecondLaunchAsk::Osmose(shortcut_id("work"), shortcut_id(&key)));
+    rig.app.handle_message(ask);
+    let mut buf = [0; 256];
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], key.as_bytes());
+    rig.act(UiAction::Devices(A::OpenApp(key.clone())));
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], key.as_bytes());
+
+    // Cleanup removes the shortcut cleanly.
+    rig.act(UiAction::Devices(A::MacShortcut("work".into(), key, false)));
+    rig.checked();
+    assert!(!bundle.exists());
+}

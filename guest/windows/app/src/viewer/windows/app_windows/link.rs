@@ -510,11 +510,18 @@ impl Helper {
 
     // Starts a program the way Explorer would, from a thread of its own, as that can take a moment.
     fn launch(&mut self, link: &Arc<Link>, n: i64, r: &Value) {
-        let (mut path, args, app) = (text(r, "path"), text(r, "args"), text(r, "app"));
+        let (mut path, mut args, app) = (text(r, "path"), text(r, "args"), text(r, "app"));
         if path.is_empty() && !app.is_empty() {
-            let packaged = super::apps::packaged_path(&app);
-            match packaged.map_or_else(|| super::apps::shortcut_of(&app), |path| Ok(Some(path))) {
-                Ok(Some(found)) => path = found,
+            let resolved = if crate::viewer::package_id::has_aumid_prefix(&app) {
+                Ok(super::apps::packaged_path(&app))
+            } else {
+                super::apps::shortcut_of(&app)
+            };
+            match resolved {
+                Ok(Some(found)) => {
+                    path = found;
+                    args.clear();
+                }
                 Ok(None) => {
                     answer(link, n, false, "no program in the Start menu has that id");
                     return;
