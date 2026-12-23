@@ -1110,12 +1110,12 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                             if !finished {
                                 update(
                                     &s,
-                                    json!({"notice":"Returning to the Windows desktop…","suspended":true}),
+                                    json!({"notice":"Returning to the Windows desktop…","suspended":true,"activate":true}),
                                 );
                             }
                         }
                     } else {
-                        update(&s, json!({"desktop":true}));
+                        update(&s, json!({"desktop":true,"activate":true}));
                     }
                 }
                 Some(Event::Command(key)) if folder.join("app-windows").is_file() => {
