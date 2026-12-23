@@ -888,7 +888,7 @@ fn app_windows_rest_start_continue_show_screen_and_older_agent_compat() {
 
     // Older agent returning unknown variant for app_windows produces no error toast.
     rig.app.toast = None;
-    let unknown = Response::err(opening_id, "not a request: unknown variant `app_windows`");
+    let unknown = Response::error(opening_id, "not a request: unknown variant `app_windows`");
     rig.app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(unknown))))));
     assert!(rig.app.toast.is_none(), "unknown variant must not show a toast: {:?}", rig.app.toast);
 

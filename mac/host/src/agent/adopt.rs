@@ -35,6 +35,7 @@ impl Agent {
                     self.stop_tpm(&run_dir);
                     kosm_helpers::stop_leftovers(&run_dir);
                     webdav::stop_leftover(&run_dir);
+                    crate::rest::remove_note(&run_dir);
                 }
                 continue;
             };
