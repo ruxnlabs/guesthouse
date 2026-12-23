@@ -106,6 +106,14 @@ static void vsync_tick(RUXNWDDM_ADAPTER *a)
 		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 }
 
+// The interrupt-time tick can be longer than a frame. Use the same
+// interpolated clock for scheduling and the scan line between blanks.
+static LONGLONG vsync_now(void)
+{
+	ULONG64 qpc;
+	return (LONGLONG)KeQueryInterruptTimePrecise(&qpc);
+}
+
 // With vsync_lock held, arm either one-shot for the next absolute slot.
 // A periodic timer re-arms from its own late expiry, so under the
 // hypervisor every lateness added up (expiries every 17.1 to 17.4 ms, about
@@ -115,7 +123,7 @@ static void vsync_tick(RUXNWDDM_ADAPTER *a)
 // more than two periods late (or shifted across a rate change) moves the schedule on.
 static void vsync_arm(RUXNWDDM_ADAPTER *a, BOOLEAN resume)
 {
-	LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+	LONGLONG now = vsync_now();
 	LONG reset = InterlockedExchange(&a->flip.rate_reset, 0);
 	LONGLONG period = vsync_period_100ns(a);
 	LONGLONG next_due = a->flip.next_due;
@@ -480,7 +488,7 @@ NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a)
 		KeInitializeTimerEx(&a->flip.timer, NotificationTimer);
 	}
 	KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
-	a->flip.next_due = (LONGLONG)KeQueryInterruptTime();
+	a->flip.next_due = vsync_now();
 	a->flip.running = TRUE;
 	vsync_update(a, TRUE);
 	KeReleaseSpinLock(&a->flip.vsync_lock, irql);
@@ -698,7 +706,7 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 
 NTSTATUS ruxnwddm_get_scan_line(RUXNWDDM_ADAPTER *a, DXGKARG_GETSCANLINE *args)
 {
-	LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+	LONGLONG now = vsync_now();
 	LONGLONG period = vsync_period_100ns(a);
 	LONGLONG due = a->flip.next_due;
 	LONGLONG elapsed, active;
