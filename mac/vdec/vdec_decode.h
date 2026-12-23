@@ -143,9 +143,10 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 }
 
 static void session_destroy(struct vdec_session *s) {
-	if (s->lz4 && s->frame_count && log_line()) {
-		fprintf(stderr, "guesthouse-vdec: session %u: %llu frames, %llu NV12 bytes, %llu payload bytes\n",
-			s->id, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
+	if (s->frame_count && log_line()) {
+		const char *mode = s->iosurface ? "iosurface" : (s->lz4 ? "lz4" : "raw");
+		fprintf(stderr, "guesthouse-vdec: session %u: %s, %llu frames, %llu NV12 bytes, %llu payload bytes\n",
+			s->id, mode, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
 			(unsigned long long)s->payload_bytes);
 	}
 #ifdef VDEC_TIMING
@@ -280,12 +281,13 @@ static bool decoder_for(struct vdec_session *s, CMVideoFormatDescriptionRef fmt)
 						   (__bridge CFDictionaryRef)attrs,
 						   &cb, &s->dec);
 	s->params_dirty = false;
-	if (st == noErr && s->dec && s->display_order && log_line()) {
+	if (st == noErr && s->dec && log_line()) {
 		CFTypeRef hardware = NULL;
 		VTSessionCopyProperty(s->dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
 				      kCFAllocatorDefault, &hardware);
-		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s\n", s->id,
-			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown");
+		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s (%s)\n", s->id,
+			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown",
+			s->iosurface ? "iosurface" : "bytes");
 		if (hardware) CFRelease(hardware);
 	}
 	if (st != noErr || !s->dec) return false;

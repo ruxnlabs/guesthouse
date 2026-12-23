@@ -85,6 +85,11 @@ fn populate_copy(
     if source_tpm.is_dir() {
         crate::security::copy_tpm_state(&source_tpm, &dest.join(crate::security::TPM_DIR))?;
     }
+    let source_screen_mode = Path::new(&source.folder).join(store::SCREEN_MODE_FILE);
+    if source_screen_mode.is_file() {
+        fs::copy(&source_screen_mode, dest.join(store::SCREEN_MODE_FILE))
+            .map_err(|e| format!("Cannot copy {} for the duplicate: {e}", store::SCREEN_MODE_FILE))?;
+    }
     let raw = store::read_settings(&Path::new(&source.folder).join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
@@ -212,6 +217,10 @@ mod tests {
         assert!(!copy.delete_when_stopped);
         assert!(!machines.join(&copy_id).join("Snapshots").exists());
         assert!(!machines.join(&copy_id).join("share.key").exists());
+        assert_eq!(
+            fs::read_to_string(machines.join(&copy_id).join(store::SCREEN_MODE_FILE)).unwrap(),
+            "1920x1080@60\n"
+        );
         let raw_copy: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(machines.join(&copy_id).join(MACHINE_FILE)).unwrap())
                 .unwrap();
