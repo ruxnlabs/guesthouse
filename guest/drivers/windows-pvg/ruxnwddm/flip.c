@@ -271,6 +271,7 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 {
 	RUXNWDDM_KOSM *kosm = a->kosm;
 	ULONG64 refused, seq, deadline;
+	LONG64 before = InterlockedCompareExchange64(&a->flip.presented_id, 0, 0);
 	LONG64 present_id = InterlockedCompareExchange64(&al->present_id, 0, 0);
 	LONG flags = InterlockedCompareExchange(&al->address_flags, 0, 0);
 	LONG64 address = InterlockedCompareExchange64(&al->primary_address, 0, 0);
@@ -322,8 +323,8 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		drop_resize_surface(a);
 	InterlockedExchange64(&a->flip.presented_address, address);
 	// A disable can complete while the old surface is waiting for its host ack.
-	if (a->flip.shown == al)
-		InterlockedExchange64(&a->flip.presented_id, present_id);
+	if (a->flip.shown == al && InterlockedCompareExchange64(&al->present_id, 0, 0) == present_id)
+		InterlockedCompareExchange64(&a->flip.presented_id, present_id, before);
 	if (al->surface->format == PVG_FORMAT_RGHA) {
 		kosm_count_add(kosm, &kosm->counts.owned_fp16_shows, 1);
 		if (al->standard_primary)
