@@ -10,6 +10,15 @@ const UNZOOM_FORGET_MS: i64 = 5000;
 const ZOOM_AGAIN_MS: i64 = 700;
 
 impl Cell {
+    // A posted move may send no location event. Check it once at the deadline.
+    pub fn take_park_check(&mut self, now: i64) -> bool {
+        if self.park_after == 0 || now < self.park_after {
+            return false;
+        }
+        self.park_after = 0;
+        self.park_tries > 0 && !self.popup && !self.iconic && !self.cloaked
+    }
+
     pub fn note_park(&mut self, now: i64, sent: bool) {
         if !sent {
             // Windows can refuse a move, for example to an elevated window.

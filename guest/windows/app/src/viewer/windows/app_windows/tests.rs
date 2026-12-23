@@ -744,6 +744,18 @@ fn only_a_wholly_off_screen_frame_waits_for_parking() {
 }
 
 #[test]
+fn a_posted_move_gets_one_check_and_a_settled_window_none() {
+    let mut c = cell(1, 400, 300);
+    assert!(!c.take_park_check(100));
+    c.note_park(100, true);
+    assert!(!c.take_park_check(100 + PARK_SETTLE_MS - 1));
+    assert!(c.take_park_check(100 + PARK_SETTLE_MS));
+    assert!(!c.take_park_check(100 + PARK_SETTLE_MS + 1));
+    c.note_park(500, false);
+    assert!(!c.take_park_check(500 + PARK_BACKOFF_MS));
+}
+
+#[test]
 fn moving_or_refusing_to_move_does_not_close_either_host_window() {
     for grows in [false, true] {
         let mut helper = helper();

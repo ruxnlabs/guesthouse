@@ -154,6 +154,7 @@ impl Helper {
                 }
                 c.loc_dirty = true;
             }
+            let check_park = c.take_park_check(now);
             // maximized: out of it before it is placed
             if c.loc_dirty {
                 c.loc_dirty = false;
@@ -168,9 +169,7 @@ impl Helper {
                 } else if !c.popup && !c.full_screen {
                     self.unzoom(h);
                 }
-            } else if !scanned && !c.popup && !c.iconic && !c.cloaked && now >= c.park_after {
-                // A move need not send a location event. Read before placing, so that
-                // the picture and the input frame come from the same observation.
+            } else if !scanned && check_park {
                 self.read_state(h, now);
             }
             let c = &mut self.cells[h];
