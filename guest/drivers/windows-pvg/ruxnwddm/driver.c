@@ -140,6 +140,7 @@ static NTSTATUS add_device(PDEVICE_OBJECT pdo, PVOID *context)
 		return STATUS_NO_MEMORY;
 	a->pdo = pdo;
 	KeInitializeEvent(&a->video_gate, SynchronizationEvent, TRUE);
+	KeInitializeEvent(&a->video_wake, SynchronizationEvent, FALSE);
 	a->adapter_power = PowerDeviceD0;
 	a->monitor_power = PowerDeviceD0;
 	a->source_visible = TRUE;

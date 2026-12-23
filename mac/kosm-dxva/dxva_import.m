@@ -6,11 +6,12 @@
 #include "../../guest/drivers/windows-pvg/ruxnwddm/kosm_dxva.h"
 
 static void
-dxva_answer(_Atomic uint64_t *reply, uint64_t sequence, unsigned status)
+dxva_answer(struct kosm_host *h, _Atomic uint64_t *reply, uint64_t sequence, unsigned status)
 {
    /* A late completion cannot satisfy or overwrite a later request. */
-   atomic_compare_exchange_strong_explicit(reply, &sequence, sequence | status,
-                                           memory_order_release, memory_order_relaxed);
+   if (atomic_compare_exchange_strong_explicit(reply, &sequence, sequence | status,
+                                               memory_order_release, memory_order_relaxed))
+      kh_raise_irq(h);
 }
 
 static struct kh_region *
@@ -94,7 +95,7 @@ dxva_submit(struct kh_ctx *c, const struct kosm_dxva_import *req, _Atomic uint64
       atomic_fetch_sub(&uv->refs, 1);
       atomic_fetch_add(&c->reap_seq, 1);
       if (!atomic_load(&c->gone))
-         dxva_answer(reply, sequence, done.status == MTLCommandBufferStatusCompleted ?
+         dxva_answer(c->host, reply, sequence, done.status == MTLCommandBufferStatusCompleted ?
                      KOSM_DXVA_DONE : KOSM_DXVA_FAILED);
       pthread_mutex_unlock(&c->compl_lock);
       atomic_fetch_sub_explicit(&c->dxva_pending, 1, memory_order_release);
@@ -120,11 +121,11 @@ kh_dxva_import(struct kosm_host *h, uint32_t index, const uint32_t *record, uint
       pthread_mutex_lock(&g_vdec_lock);
       g_dxva_private = true;
       pthread_mutex_unlock(&g_vdec_lock);
-      dxva_answer(reply, req.sequence, KOSM_DXVA_DONE);
+      dxva_answer(h, reply, req.sequence, KOSM_DXVA_DONE);
       return;
    }
    @autoreleasepool {
       if (!dxva_submit(h->ctx[index], &req, reply))
-         dxva_answer(reply, req.sequence, KOSM_DXVA_REFUSED);
+         dxva_answer(h, reply, req.sequence, KOSM_DXVA_REFUSED);
    }
 }

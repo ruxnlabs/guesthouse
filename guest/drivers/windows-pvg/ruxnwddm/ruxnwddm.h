@@ -118,7 +118,7 @@ struct _RUXNWDDM_ADAPTER {
 	DXGKRNL_INTERFACE dxgk;
 	DXGK_DEVICE_INFO device_info;
 	BOOLEAN started;
-	KEVENT video_gate;
+	KEVENT video_gate, video_wake;
 	volatile BOOLEAN video_online;
 	struct video_port *video;
 

@@ -32,7 +32,6 @@ static enum video_copy video_wait(struct video_port *p)
 	ULONGLONG qpc, start = KeQueryInterruptTimePrecise(&qpc);
 	ULONGLONG end = min(start + 250 * VIDEO_MS, p->deadline);
 	LARGE_INTEGER nap;
-	nap.QuadPart = -1000;
 	for (;;) {
 		ULONG64 result = (ULONG64)*video_reply(k);
 		KeMemoryBarrier();
@@ -41,8 +40,10 @@ static enum video_copy video_wait(struct video_port *p)
 		ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
 		if (result != p->sequence || k->stopping || kosm_helper_gone(k) || now >= end)
 			return VIDEO_FAILED;
-		if (now - start < 500) YieldProcessor();
-		else KeDelayExecutionThread(KernelMode, FALSE, &nap);
+		// A relative sleep can last a full system tick. Vector 2
+		// wakes us on completion. Only the matching reply counts.
+		nap.QuadPart = -(LONGLONG)min(end - now, 16 * VIDEO_MS);
+		KeWaitForSingleObject(&k->adapter->video_wake, Executive, KernelMode, FALSE, &nap);
 	}
 }
 
