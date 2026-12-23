@@ -40,6 +40,7 @@ mod pairing;
 mod pause;
 mod power;
 mod rest;
+mod room;
 mod share;
 mod shared_folder;
 mod shutdown;
@@ -222,6 +223,8 @@ struct Slot {
     for_apps: bool,
     /// Per-machine automatic rest state machine.
     rest: crate::rest::Tracker,
+    /// When the screen size an ended Osmose viewer left was last given back, or tried (`room`).
+    size_back: Option<Instant>,
 }
 
 impl Slot {

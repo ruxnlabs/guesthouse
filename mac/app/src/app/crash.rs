@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 
 use guesthouse_core::protocol::{FAILURE_RUN, FAILURE_START, MachineState};
-use guesthouse_core::store;
 
 use super::App;
 
@@ -144,21 +143,6 @@ impl App {
         self.push_log(text.clone());
         if running {
             self.set_toast(text, true);
-        }
-        self.give_size_back(&closed.machine);
-    }
-
-    /// Osmose's viewer is gone and could not give Windows its screen size back.
-    pub(super) fn give_size_back(&mut self, id: &str) {
-        let run = store::run_folder(&self.machines_dir(), id);
-        let _ = std::fs::remove_file(run.join("apps.active"));
-        if guesthouse_core::screen_size::left_large(&run)
-            && let Some(entry) = self.entry(id).filter(|entry| entry.is_busy())
-        {
-            let machine = entry.machine.clone();
-            std::thread::spawn(move || {
-                let _ = guesthouse_core::screen_size::put_back(&machine);
-            });
         }
     }
 }

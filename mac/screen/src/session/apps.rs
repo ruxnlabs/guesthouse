@@ -4,7 +4,7 @@
 use super::*;
 use cells::{Desktop, GuestMessage, Launch, Model, Request, Size, Surface};
 use guesthouse_core::app_windows as control;
-use guesthouse_core::screen_size::{self, Told};
+use guesthouse_core::screen_size::{self, Room};
 use guesthouse_window_cells_core as cells;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -383,7 +383,14 @@ fn reader(stream: UnixStream, seq: u64, tx: mpsc::SyncSender<Event>) {
     });
 }
 
-type SizeChange = fn(&store::Machine) -> Result<Told, String>;
+/// How long the agent may take to give an ended viewer's size back before this one has its turn.
+const SIZE_TURN: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy)]
+enum SizeChange {
+    Large,
+    Back,
+}
 
 // The graphics process may take seconds to answer, so not on the controller's thread. One thread
 // for all changes: the one asked for last has to be the one that stays. Without an answer the
@@ -391,12 +398,14 @@ type SizeChange = fn(&store::Machine) -> Result<Told, String>;
 struct DesktopSize(mpsc::Sender<(SizeChange, mpsc::Sender<()>)>);
 
 impl DesktopSize {
-    fn new(id: String) -> Self {
+    fn new(id: String, run: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel::<(SizeChange, mpsc::Sender<()>)>();
         thread::spawn(move || {
+            let mut room = None;
             while let Ok((change, done)) = rx.recv() {
-                if let Some(machine) = store::default_folder().and_then(|m| store::find(&m, &id).ok())
-                    && let Err(e) = change(&machine)
+                let machine = store::default_folder().and_then(|m| store::find(&m, &id).ok());
+                if let Some(machine) = machine
+                    && let Err(e) = change_size(&machine, &run, change, &mut room)
                 {
                     eprintln!("guesthouse-screen: Osmose could not change the desktop's size: {e}");
                 }
@@ -410,6 +419,26 @@ impl DesktopSize {
         let (done, applied) = mpsc::channel();
         let _ = self.0.send((change, done));
         applied
+    }
+}
+
+/// `room` is held while Windows has the large screen. Without an answer to `Back` it is let go
+/// all the same, and the agent tries on.
+fn change_size(
+    machine: &store::Machine,
+    run: &Path,
+    change: SizeChange,
+    room: &mut Option<Room>,
+) -> Result<(), String> {
+    match change {
+        SizeChange::Large => {
+            if room.is_none() {
+                *room = Room::take(run, SIZE_TURN).map_err(|e| e.to_string())?;
+            }
+            let Some(room) = room else { return Err("another process has it".into()) };
+            room.make_large(machine).map(drop)
+        }
+        SizeChange::Back => room.take().map_or(Ok(()), |room| room.put_back(machine).map(drop)),
     }
 }
 
@@ -912,7 +941,7 @@ impl Session {
                 self.ask(Request::Layout)?;
                 self.percent = unsafe { gh_apps_backing_percent() } as u32;
                 self.room = Some(Instant::now() + ROOM_WAIT);
-                let _ = desktop.set(screen_size::make_room);
+                let _ = desktop.set(SizeChange::Large);
                 self.fit_scale(Instant::now())?;
             }
             GuestMessage::Display(display) => {
@@ -1133,7 +1162,7 @@ fn reveal_for_focus(screen: Size, cells: &[cells::Cell], scale: u32, id: &str) -
 }
 
 fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx: mpsc::SyncSender<Event>) {
-    let desktop = DesktopSize::new(s.machine.id.clone());
+    let desktop = DesktopSize::new(s.machine.id.clone(), run.clone());
     // Until the former size is back. A quit waits for it too, also when Show Screen asked.
     let mut going_back: Option<mpsc::Receiver<()>> = None;
     let mut epoch = 0;
@@ -1161,7 +1190,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 if old.ending.is_none() {
                     old.end();
                 }
-                going_back = Some(desktop.set(screen_size::put_back));
+                going_back = Some(desktop.set(SizeChange::Back));
             }
             // `stop` waits for this, but not for long.
             if let Some(done) = going_back {
@@ -1256,7 +1285,8 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                     }
                 }
                 Some(Event::Ask(req)) => {
-                    if matches!(req, Request::Text { .. } | Request::Close { .. } | Request::Minimize { .. }) {
+                    if matches!(req, Request::Text { .. } | Request::Close { .. } | Request::Minimize { .. })
+                    {
                         s.input.lock().unwrap().transfers.input_may_change_target();
                     }
                     if let Some(sess) = &mut session
@@ -1353,7 +1383,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             }
             let _ = std::fs::remove_file(&active);
             s.apps.store(false, Ordering::Release);
-            going_back = Some(desktop.set(screen_size::put_back));
+            going_back = Some(desktop.set(SizeChange::Back));
             let applied = post(&s, json!({"desktop":true,"error":error.take()}), Some(Model::new()));
             wait_for_ui(&s, applied);
             next = reopen.take().map(Event::Command);
