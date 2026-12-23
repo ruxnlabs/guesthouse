@@ -302,6 +302,64 @@ fn overflow_and_closed_menus_take_no_space() {
 }
 
 #[test]
+fn either_fixed_window_can_come_to_the_front() {
+    let mut helper = helper();
+    for h in 1..=2 {
+        let mut c = cell(h, 800, 500);
+        c.ever_placed = true;
+        c.stamp = h as i32;
+        helper.cells.insert(c);
+    }
+    helper.cells.insert(cell(3, 150, 100));
+    helper.place_all();
+    assert!(helper.cells[2].overflow);
+    helper.cells[2].fg = true;
+    helper.cells[1].stamp = 3;
+    helper.update_hidden();
+    // Until Windows grants the focus, a click would still hit the second window.
+    assert!(helper.cells[1].hidden);
+    for front in [1, 2, 1] {
+        helper.cells[1].fg = front == 1;
+        helper.cells[2].fg = front == 2;
+        helper.update_hidden();
+        assert_eq!(state_of(&helper.cells[front]), "shown");
+        assert_eq!(state_of(&helper.cells[3 - front]), "covered");
+        assert_eq!(state_of(&helper.cells[3]), "shown");
+    }
+}
+
+#[test]
+fn minimizing_either_window_frees_its_spot_and_hides_its_picture() {
+    for minimized in [1, 2] {
+        let mut helper = helper();
+        for h in 1..=2 {
+            let mut c = cell(h, 800, 500);
+            c.ever_placed = true;
+            c.fg = h == 2;
+            helper.cells.insert(c);
+        }
+        helper.place_all();
+        helper.update_hidden();
+        helper.cells[minimized].thumb_dirty = false;
+        helper.cells[minimized].iconic = true;
+        helper.place_all();
+        helper.update_hidden();
+        let c = &helper.cells[minimized];
+        assert_eq!(state_of(c), "minimized");
+        assert!(c.thumb_dirty && !c.placed && !c.overflow);
+        let other = &helper.cells[3 - minimized];
+        assert_eq!(state_of(other), "shown");
+        assert!(!other.overflow);
+        helper.cells[minimized].iconic = false;
+        helper.cells[minimized].fg = true;
+        helper.cells[3 - minimized].fg = false;
+        helper.place_all();
+        helper.update_hidden();
+        assert_eq!(state_of(&helper.cells[minimized]), "shown");
+    }
+}
+
+#[test]
 fn a_settled_resize_keeps_its_place_when_it_fits() {
     let mut helper = helper();
     let mut a = cell(1, 400, 300);

@@ -118,7 +118,7 @@ pub struct Cell {
     pub orig_t: i32,
     // creation order, never changes; placement order and tie-break
     pub order: i32,
-    // starts as Order; a focus raises it, so of two overflow cells the one asked for last is on top
+    // starts as Order; a focus raises it, to break ties in the stacking order
     pub stamp: i32,
     pub pid: u32,
     pub exe: String,
@@ -215,7 +215,6 @@ pub struct Cell {
     pub name_dirty: bool,
     pub loc_dirty: bool,
     pub thumb_dirty: bool,
-    pub thumb_applied: bool,
     pub title_at: i64,
     // what Windows says of the title bar; 0 when it cannot be known
     pub caption_h: i32,

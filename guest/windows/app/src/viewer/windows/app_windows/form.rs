@@ -494,8 +494,11 @@ impl Helper {
                     self.arm_work(if since >= TITLE_MS { DEBOUNCE_MS } else { TITLE_MS - since });
                 }
             }
-            // foreground only changes the "focus" flag, found by the next pass
-            EV_FOREGROUND => self.kick(),
+            EV_FOREGROUND => {
+                // Remember which overlapping window stayed on top when focus goes elsewhere.
+                self.scan_due |= self.cells.values().any(|c| c.overflow);
+                self.kick();
+            }
             EV_DESTROY => {
                 if self.cells.contains(h) {
                     self.scan_due = true;

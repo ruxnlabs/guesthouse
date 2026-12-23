@@ -241,7 +241,6 @@ impl Helper {
         c.thumb = thumb;
         c.active = true;
         c.thumb_dirty = true;
-        c.thumb_applied = false;
         // shown anew, it may have something in it
         if c.clear_wait != 0 {
             c.clear_wait = 0;
@@ -267,7 +266,6 @@ impl Helper {
         }
         c.active = false;
         c.dormant_at = now;
-        c.thumb_applied = false;
     }
 
     pub fn release(&mut self, h: Hwnd) {

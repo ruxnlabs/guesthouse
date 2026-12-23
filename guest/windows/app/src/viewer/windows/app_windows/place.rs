@@ -20,6 +20,13 @@ pub fn waiting(c: &Cell, now: i64) -> bool {
     !c.popup && !c.ever_placed && now - c.born_at < NEWCOMER_WAIT_MS
 }
 
+// The foreground is what Windows granted, not necessarily what the host asked for.
+// The last scan gives the stacking order of the other windows.
+fn above(a: &Cell, b: &Cell) -> bool {
+    let rank = |c: &Cell| ((c.ex_style & WS_EX_TOPMOST) != 0, c.fg, std::cmp::Reverse(c.z), c.stamp, c.src);
+    rank(a) > rank(b)
+}
+
 // A window a popup or dialog can be shown on site against: a shown window of the same program.
 pub fn site_window(c: &Cell, b: &Cell) -> bool {
     b.src != c.src
@@ -46,6 +53,10 @@ pub fn covers_screen(c: &Cell) -> bool {
 }
 
 pub fn thumbnail_properties(dest: Rect, source: Rect, visible: bool) -> DWM_THUMBNAIL_PROPERTIES {
+    // A minimized window can no longer supply the source rectangle.
+    if !visible {
+        return DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE, ..Default::default() };
+    }
     DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION
             | DWM_TNP_RECTSOURCE
@@ -83,7 +94,13 @@ impl Helper {
             // A menu that closed keeps its place only so it can come back, not against other windows. A cell on site lies over its
             // program's window and takes no space of its own either, or that window could not have its place back after a change of mode.
             // An overflow cell takes no space either, as a window under it is only hidden; a popup there would never be seen.
-            if o.src == me || !o.placed || (o.overflow && !popup) || o.on_site || (o.popup && !o.active) {
+            if o.src == me
+                || o.iconic
+                || !o.placed
+                || (o.overflow && !popup)
+                || o.on_site
+                || (o.popup && !o.active)
+            {
                 return false;
             }
             hit((x, y, bw + CELL_GAP, bh + CELL_GAP), (o.x, o.y, o.cell_w + CELL_GAP, o.cell_h + CELL_GAP))
@@ -210,7 +227,7 @@ impl Helper {
         let mut xs = vec![self.pack_l];
         let mut ys = vec![self.pack_t];
         for o in self.cells.values() {
-            if o.src == h || !o.placed || o.overflow || o.on_site || (o.popup && !o.active) {
+            if o.src == h || o.iconic || !o.placed || o.overflow || o.on_site || (o.popup && !o.active) {
                 continue;
             }
             xs.push(o.x + o.cell_w + CELL_GAP);
@@ -386,6 +403,13 @@ impl Helper {
     }
 
     pub fn place_all(&mut self) {
+        // Keep the frame for restore, but give the spot to another window straight away.
+        for c in self.cells.values_mut().filter(|c| c.iconic && c.placed) {
+            c.placed = false;
+            c.overflow = false;
+            c.on_site = false;
+            c.thumb_dirty = true;
+        }
         // A popup shown on site goes where the popup went, and gets a free spot again if one has come up meanwhile.
         for h in self.cells.keys() {
             let c = &self.cells[h];
@@ -427,8 +451,12 @@ impl Helper {
     }
 
     pub fn place_todo(&mut self) {
-        let mut todo: Vec<(i32, Hwnd)> =
-            self.cells.values().filter(|c| !c.placed && c.active).map(|c| (c.order, c.src)).collect();
+        let mut todo: Vec<(i32, Hwnd)> = self
+            .cells
+            .values()
+            .filter(|c| !c.placed && c.active && !c.iconic)
+            .map(|c| (c.order, c.src))
+            .collect();
         if todo.is_empty() {
             return;
         }
@@ -452,7 +480,7 @@ impl Helper {
         let mut stuck = false;
         let mut all: Vec<&Cell> = Vec::new();
         for c in self.cells.values() {
-            if !c.active || c.popup || c.on_site || c.cell_w <= 0 || c.cell_h <= 0 {
+            if !c.active || c.iconic || c.popup || c.on_site || c.cell_w <= 0 || c.cell_h <= 0 {
                 continue;
             }
             all.push(c);
@@ -485,19 +513,22 @@ impl Helper {
         true
     }
 
-    // An overflow cell hides (not moves) every cell it lies over; of two overflow cells the one raised last wins.
+    // Either window of an overlapping pair can be raised, including one in a regular spot.
     pub fn update_hidden(&mut self) {
         for h in self.cells.keys() {
             let a = &self.cells[h];
             let mut hid = false;
             // one on site lies over its own window by design
-            if a.active && a.placed && !a.on_site {
+            if a.active && a.placed && !a.iconic && !a.on_site {
                 hid = self.cells.values().any(|b| {
-                    !(b.src == a.src
-                        || !b.active
-                        || !b.placed
-                        || !b.overflow
-                        || (a.overflow && b.stamp < a.stamp))
+                    b.src != a.src
+                        && b.active
+                        && b.placed
+                        && !b.iconic
+                        && !b.popup
+                        && !b.on_site
+                        && (a.overflow || b.overflow)
+                        && (a.popup || above(b, a))
                         && hit((a.x, a.y, a.cell_w, a.cell_h), (b.x, b.y, b.cell_w, b.cell_h))
                 });
             }
@@ -514,11 +545,6 @@ impl Helper {
         for h in self.cells.keys() {
             let c = &self.cells[h];
             if !c.active || c.thumb == 0 || !c.thumb_dirty {
-                continue;
-            }
-            // keep what a minimized window last showed
-            if c.iconic && c.thumb_applied {
-                self.cells[h].thumb_dirty = false;
                 continue;
             }
             let w = c.cell_w.min(c.src_w - c.in_l - c.in_r);
@@ -541,11 +567,9 @@ impl Helper {
             }
             let dest = Rect { l: c.x - ml, t: c.y - mt, r: c.x + w + mr, b: c.y + height + mb };
             let source = Rect { l: ox - ml, t: oy - mt, r: ox + w + mr, b: oy + height + mb };
-            let properties = thumbnail_properties(dest, source, c.placed && !c.hidden);
+            let properties = thumbnail_properties(dest, source, c.placed && !c.hidden && !c.iconic);
             if update_thumbnail(c.thumb, &properties) {
-                let c = &mut self.cells[h];
-                c.thumb_dirty = false;
-                c.thumb_applied = true;
+                self.cells[h].thumb_dirty = false;
             }
             self.preview(h);
             self.back(h);
