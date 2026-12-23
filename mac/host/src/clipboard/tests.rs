@@ -597,6 +597,51 @@ fn cancelled_drop_cannot_complete_or_replay_and_new_drop_is_acked() {
 }
 
 #[test]
+fn drop_reservation_waits_for_folder_refuses_timeout_and_cancels() {
+    let (root, listener, settings) = a_port(true);
+    let clipboard = Clipboard::open(root.join("clip.sock"), settings);
+    let hello = wire::extended_hello();
+    let mut guest = Guest::accept(&listener, hello.as_bytes());
+    assert_eq!(guest.line(), hello);
+
+    // 1. Helper settles and replies with folder; wait_drop returns it.
+    let transfer = clipboard.begin_transfer(Arc::default()).unwrap();
+    let id = clipboard.reserve_drop(&transfer).unwrap();
+    assert_eq!(guest.line(), wire::drop_line(id));
+    guest.send(format!("{{\"drop\":{{\"id\":{id},\"folder\":\"C:\\\\TabA\"}}}}\n").as_bytes());
+    assert_eq!(clipboard.wait_drop(id, &transfer, Duration::from_secs(2)), Ok(r"C:\TabA".into()));
+    // Freeing a settled reservation sends the cancel line.
+    clipboard.cancel_drop(id, &transfer);
+    assert_eq!(guest.line(), wire::cancel_drop_line(id));
+
+    // 2. Helper refuses the reservation immediately.
+    let transfer = clipboard.begin_transfer(Arc::default()).unwrap();
+    let id = clipboard.reserve_drop(&transfer).unwrap();
+    assert_eq!(guest.line(), wire::drop_line(id));
+    guest.send(
+        format!("{{\"refuse\":{{\"id\":{id},\"why\":\"Expected a local Explorer folder\"}}}}\n").as_bytes(),
+    );
+    assert_eq!(
+        clipboard.wait_drop(id, &transfer, Duration::from_secs(2)),
+        Err("Expected a local Explorer folder".into())
+    );
+
+    // 3. Older/silent helper never answers: wait_drop refuses on timeout and cancel_drop frees it.
+    let transfer = clipboard.begin_transfer(Arc::default()).unwrap();
+    let id = clipboard.reserve_drop(&transfer).unwrap();
+    assert_eq!(guest.line(), wire::drop_line(id));
+    assert_eq!(
+        clipboard.wait_drop(id, &transfer, Duration::from_millis(120)),
+        Err("Windows did not confirm the drop folder in time".into())
+    );
+    clipboard.cancel_drop(id, &transfer);
+    assert_eq!(guest.line(), wire::cancel_drop_line(id));
+
+    drop(clipboard);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn the_cap_is_kept_on_the_macs_side_before_anything_moves() {
     let (root, _listener, settings) = a_port(true);
     let clipboard = Clipboard::open(root.join("clip.sock"), settings);

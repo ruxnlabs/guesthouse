@@ -123,6 +123,7 @@ enum Message {
     Want(u64, Out),
     Announce(Vec<&'static str>, Arc<Transfer>),
     PrepareDrop(u64, Arc<Transfer>),
+    CancelDrop(u64, u64),
     Send(u64, &'static str, Arc<Vec<u8>>, Arc<Transfer>),
     /// What to write, from the thread that reads connection number `.0`.
     Answer(u64, u64, Vec<Out>),
@@ -367,6 +368,33 @@ impl Clipboard {
         Ok(id)
     }
 
+    /// Waits up to `wait` for the guest helper to confirm the folder it settled on for `id`,
+    /// or refuse the drop. Refuses on timeout so an older or stalled helper cannot land files
+    /// in a different Explorer tab.
+    pub fn wait_drop(&self, id: u64, transfer: &Arc<Transfer>, wait: Duration) -> Result<String, String> {
+        let result = |session: &Session| {
+            if transfer.cancelled() {
+                return Some(Err("File transfer cancelled".into()));
+            }
+            if transfer.epoch != session.epoch() {
+                return Some(Err("Guest clipboard disconnected".into()));
+            }
+            session.drop_settled(id)
+        };
+        let (session, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(locked(&self.shared), wait, |s| result(s).is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        result(&session).unwrap_or_else(|| Err("Windows did not confirm the drop folder in time".into()))
+    }
+
+    /// Frees a pending or settled drop reservation on the guest after cancellation, timeout,
+    /// or failed packing.
+    pub fn cancel_drop(&self, id: u64, transfer: &Arc<Transfer>) {
+        let _ = self.sender.send(Message::CancelDrop(id, transfer.epoch));
+    }
+
     pub fn send_transfer(
         &self,
         kind: &'static str,
@@ -582,18 +610,26 @@ fn run(
                 line.into_iter().collect()
             }
             Ok(Message::PrepareDrop(id, transfer)) => {
-                let session = locked(shared);
+                let mut session = locked(shared);
                 if transfer.cancelled()
                     || session.epoch() != transfer.epoch
                     || policy(settings) != transfer.policy
-                    || !session.supports(DROP)
                 {
                     drop(session);
                     continue;
                 }
+                let out = session.reserve_drop(id);
                 drop(session);
                 stop = Some(transfer);
-                vec![Out::Line(wire::drop_line(id))]
+                out.into_iter().collect()
+            }
+            Ok(Message::CancelDrop(id, epoch)) => {
+                let mut session = locked(shared);
+                if session.epoch() != epoch {
+                    Vec::new()
+                } else {
+                    session.cancel_drop(id).into_iter().collect()
+                }
             }
             Ok(Message::Send(id, kind, data, transfer)) => {
                 let mut session = locked(shared);
@@ -662,7 +698,15 @@ fn write_out(
             || transfer.is_some_and(|t| t.stale() || t.epoch != locked(shared).epoch())
             || transfer.map_or_else(|| !switched_on(settings), |t| policy(settings) != t.policy)
     };
-    if stopped() && !matches!(out, Out::Line(s) if s == &wire::hello_line() || s == &wire::extended_hello()) {
+    if stopped()
+        && !matches!(
+            out,
+            Out::Line(s)
+                if s == &wire::hello_line()
+                    || s == &wire::extended_hello()
+                    || s.starts_with("{\"drop\":{\"cancel\":true,")
+        )
+    {
         return Err(std::io::Error::other("Sharing stopped"));
     }
     match out {

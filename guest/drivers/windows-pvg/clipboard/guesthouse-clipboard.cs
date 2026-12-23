@@ -96,6 +96,15 @@ static class Protocol
         return value != null;
     }
 
+    public static bool TryGetBool(IDictionary<string, object> map, string key, out bool value)
+    {
+        value = false;
+        object raw;
+        if (map == null || !map.TryGetValue(key, out raw) || !(raw is bool)) return false;
+        value = (bool)raw;
+        return true;
+    }
+
     public static bool TryGetInt64(IDictionary<string, object> map, string key, out long value)
     {
         value = 0;
@@ -489,11 +498,32 @@ sealed class MacPort
             long id;
             if (!Protocol.TryGetDict(message, "drop", out drop) ||
                 !Protocol.TryGetInt64(drop, "id", out id) || id < 0) return;
+            bool cancel;
+            if (Protocol.TryGetBool(drop, "cancel", out cancel) && cancel)
+            {
+                if (pendingDropId == id)
+                {
+                    pendingDropId = 0;
+                    pendingDropTarget = null;
+                }
+                return;
+            }
             FinishRequest(null);
             ExplorerTarget target = ExplorerTarget.Capture();
             if (settleDrop != null) settleDrop(target);
-            pendingDropId = id;
-            pendingDropTarget = target;
+            if (target.SettledFolder != null)
+            {
+                pendingDropId = id;
+                pendingDropTarget = target;
+                Write(port, Protocol.Line(new { drop = new { id, folder = target.SettledFolder } }));
+            }
+            else
+            {
+                pendingDropId = 0;
+                pendingDropTarget = null;
+                string why = target.SettleError ?? "Keep the target Explorer tab open and selected";
+                Write(port, Protocol.Line(new { refuse = new { id, why } }));
+            }
         }
         else if (message.ContainsKey("offer") && Supports("mac-offer"))
         {

@@ -357,9 +357,36 @@ puts("Third program selectable in Dock before its first picture, then visible an
     NSMutableDictionary *focusedB = [explorer mutableCopy];
     focusedB[@"focus"] = @YES;
     input.cell = focusedB;
+    setConfirmedFocus(input);
     assert(focusedOsmoseViewInWindow(fixture) == input);
     [input sendMenuShortcut:'w'];
     assert(keys == kMenu0 + 1 && ups == uMenu0 + 1);
+    // Re-check #2: window with focus=true still cached becomes key -> drops confirmed focus
+    // immediately so Ctrl+W does not go out before confirmation, and stays blocked after a
+    // rate-limited refusal (no error sheet) until a fresh layout confirms focus.
+    int kRef0 = keys, uRef0 = ups, focRef0 = focused;
+    [input windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:fixture]];
+    assert(focused == focRef0 + 1 && ![input hasConfirmedFocus]);
+    assert(focusedOsmoseViewInWindow(fixture) == nil);
+    [input sendMenuShortcut:'w'];
+    assert(keys == kRef0 && ups == uRef0);
+    NSEvent *cmdWUnconf = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"w" charactersIgnoringModifiers:@"w" isARepeat:NO keyCode:0x0D];
+    assert([input performKeyEquivalent:cmdWUnconf] && keys == kRef0 && ups == uRef0 && input.pendingKeys.count == 1);
+    // Simulate a refusal where ErrorGate withheld the error sheet (no "error" key).
+    update(&ui, @{@"refused":@"focus", @"id":@"1", @"pid":@1});
+    assert(![input hasConfirmedFocus] && !input.pendingKeys && !fixture.attachedSheet);
+    [input sendMenuShortcut:'w'];
+    assert(keys == kRef0 && ups == uRef0);
+    // Even if a refusal arrives directly while confirmed (with no sheet), confirmed focus clears.
+    setConfirmedFocus(input);
+    assert([input hasConfirmedFocus]);
+    update(&ui, @{@"refused":@"focus", @"id":@"1", @"pid":@1});
+    assert(![input hasConfirmedFocus]);
+    [input sendMenuShortcut:'w'];
+    assert(keys == kRef0 && ups == uRef0);
+    [input clearPendingKeys];
     windows[@"1"] = savedWin1;
     [fixture orderOut:nil];
     // Reviewer #2: Option-click unfocused B, release Option before focus confirms -> Alt releases at once.
@@ -367,15 +394,37 @@ puts("Third program selectable in Dock before its first picture, then visible an
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:windows[@"1"].windowNumber
         context:nil eventNumber:1 clickCount:1 pressure:1];
     [v1 mouseDown:optClick];
-    assert(v1.altForwarded && lastFlagCode == 0xFFFF && (lastFlagVal & NSEventModifierFlagOption));
+    assert(altForwarded && lastFlagCode == 0xFFFF && (lastFlagVal & NSEventModifierFlagOption));
     int flagsBeforeUp = flagEvents;
     NSEvent *optUp = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
         modifierFlags:0 timestamp:0 windowNumber:windows[@"1"].windowNumber context:nil
         characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58];
     [v1 flagsChanged:optUp];
-    assert(!v1.altForwarded && flagEvents == flagsBeforeUp + 1 &&
+    assert(!altForwarded && flagEvents == flagsBeforeUp + 1 &&
            lastFlagCode == 58 && !(lastFlagVal & NSEventModifierFlagOption));
     [v1 clearPendingKeys];
+    // Re-check #3: Option-click a borderless popup, then release Option over its key parent ->
+    // session-wide altForwarded releases Alt cleanly.
+    NSMutableDictionary *popupForAlt = [editor mutableCopy];
+    popupForAlt[@"id"] = @"13";
+    popupForAlt[@"popup"] = @YES;
+    popupForAlt[@"parent"] = @"2";
+    popupForAlt[@"focus"] = @NO;
+    layout(@[editor, popupForAlt]);
+    GHCellView *parentView = viewOf(windows[@"2"]);
+    GHCellView *popupView = viewOf(windows[@"13"]);
+    NSEvent *popOptClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(20, 20)
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:windows[@"13"].windowNumber
+        context:nil eventNumber:1 clickCount:1 pressure:1];
+    [popupView mouseDown:popOptClick];
+    assert(altForwarded && lastFlagCode == 0xFFFF && (lastFlagVal & NSEventModifierFlagOption));
+    int flagsBeforePopUp = flagEvents;
+    NSEvent *parentOptUp = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:windows[@"2"].windowNumber context:nil
+        characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58];
+    [parentView flagsChanged:parentOptUp];
+    assert(!altForwarded && flagEvents == flagsBeforePopUp + 1 &&
+           lastFlagCode == 58 && !(lastFlagVal & NSEventModifierFlagOption));
     // Reviewer #3: A has focus, hand-over to B begins, Windows accepts B and A is chosen again before
     // a layout arrives -> A's cached focus was dropped immediately, so A requests focus and defers keys.
     layout(@[explorer, editor]);
@@ -459,6 +508,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
 
     update(&ui, @{@"begin":@YES});
     input.cell = editor;
+    setConfirmedFocus(input);
     int k0 = keys, u0 = ups, c0 = closed;
     // Cmd+W sends Ctrl+W (close tab) rather than closing the window.
     NSEvent *usW = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
@@ -516,7 +566,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber context:nil
         characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:0x3A];
     [input flagsChanged:optDown];
-    assert(!input.altForwarded);
+    assert(!altForwarded);
     update(&ui, @{@"desktop":@YES});
     CFRelease(usSrc); CFRelease(deSrc); CFRelease(ruSrc);
     puts("Osmose layout shortcuts (US/German/Russian), Cmd+W, Option chars and dead keys OK");
@@ -526,6 +576,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
 {
     update(&ui, @{@"begin":@YES});
     input.cell = editor;
+    setConfirmedFocus(input);
     int k0 = keys, u0 = ups;
     // All 14 Cmd+<letter> shortcuts reach Windows (A C V X Z Y S F N T W P R O).
     const struct { uint16_t code; const char *ch; } cmdLetters[] = {
@@ -581,7 +632,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
                 modifierFlags:m timestamp:0 windowNumber:fixture.windowNumber context:nil
                 characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:arrow];
             [input keyDown:ev];
-            assert(!input.altForwarded);
+            assert(!altForwarded);
             expected++;
         }
     }
@@ -594,9 +645,39 @@ puts("Third program selectable in Dock before its first picture, then visible an
         isARepeat:NO keyCode:0x75];
     [input keyDown:optBs];
     [input keyDown:optDel];
-    assert(!input.altForwarded);
+    assert(!altForwarded);
     expected += 2;
     assert(keys == k0 + expected && ups == u0 + expected);
+
+    // Re-check #1: A down, Command down, A up, Command up sends one down and one up;
+    // releasing focus while a key is down releases it from downKeys too.
+    {
+        int kd0 = keys, ku0 = ups;
+        NSEvent *aDown = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:0 timestamp:0 windowNumber:fixture.windowNumber context:nil
+            characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0x00];
+        NSEvent *cmdDown = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+            context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:55];
+        NSEvent *aUpWithCmd = [NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+            context:nil characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0x00];
+        NSEvent *cmdUp = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+            modifierFlags:0 timestamp:0 windowNumber:fixture.windowNumber context:nil
+            characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:55];
+        [input keyDown:aDown];
+        assert(keys == kd0 + 1 && ups == ku0 && [downKeys containsObject:@(0x00)]);
+        [input flagsChanged:cmdDown];
+        [input keyUp:aUpWithCmd];
+        [input flagsChanged:cmdUp];
+        assert(keys == kd0 + 1 && ups == ku0 + 1 && ![downKeys containsObject:@(0x00)]);
+        // Focus loss while A is down drives A's key-up from downKeys.
+        [input keyDown:aDown];
+        assert(keys == kd0 + 2 && ups == ku0 + 1 && [downKeys containsObject:@(0x00)]);
+        [input resignFirstResponder];
+        assert(keys == kd0 + 2 && ups == ku0 + 2 && downKeys.count == 0);
+        expected += 2;
+    }
 
     // Command+Q, H, Opt+H, M, comma, Tab and ` stay with macOS (performKeyEquivalent returns NO).
     const struct { uint16_t code; const char *ch; NSEventModifierFlags extra; } kept[] = {
@@ -679,6 +760,21 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [menuTarget raise:oldNotepadItem];
     [menuTarget raise:oldHiddenItem];
     assert(focused == focReuse0);
+    // Re-check #6: closing a window and making a new one with the SAME handle and SAME pid
+    // invalidates the old Window menu item via its per-window serial.
+    layout(@[editor]);
+    [winMenu.delegate menuNeedsUpdate:winMenu];
+    NSMenuItem *samePidItem = [winMenu itemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"2"]];
+    assert(samePidItem != nil && [menuTarget validateMenuItem:samePidItem]);
+    layout(@[]);
+    layout(@[editor]);
+    assert(![menuTarget validateMenuItem:samePidItem]);
+    int focSamePid0 = focused;
+    [menuTarget raise:samePidItem];
+    assert(focused == focSamePid0);
+    [winMenu.delegate menuNeedsUpdate:winMenu];
+    NSMenuItem *freshSamePidItem = [winMenu itemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"2"]];
+    assert(freshSamePidItem != nil && [menuTarget validateMenuItem:freshSamePidItem]);
     // Reviewer #11: pointer maps through the aspect-fitted shown rectangle between a resize and its confirmation.
     NSMutableDictionary *wideCell = [editor mutableCopy];
     wideCell[@"cell"] = @{@"x":@0, @"y":@0, @"w":@800, @"h":@400};
@@ -852,6 +948,35 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert(wakes == wakes0 + 3);
     update(&ui, @{@"notice":NSNull.null, @"suspended":@NO, @"paused":@NO});
     assert(!vmPaused && !suspended && [w.title isEqual:@"Windows — Notepad"]);
+    // Re-check #5: Command+Backspace held while a paused machine wakes must not repeat or delete text
+    // after resume until it is released once.
+    input.cell = editor;
+    setConfirmedFocus(input);
+    update(&ui, @{@"notice":@"Windows is paused.", @"suspended":@YES, @"paused":@YES});
+    int wakesBs = wakes, keysBs = keys, upsBs = ups;
+    NSEvent *wakeCmdBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:NO keyCode:0x33];
+    assert([input performKeyEquivalent:wakeCmdBs] && wakes == wakesBs + 1 && keys == keysBs);
+    update(&ui, @{@"notice":NSNull.null, @"suspended":@NO, @"paused":@NO});
+    setConfirmedFocus(input);
+    NSEvent *repeatCmdBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:YES keyCode:0x33];
+    assert([input performKeyEquivalent:repeatCmdBs] && keys == keysBs && ups == upsBs);
+    // Even if Command is released while Backspace stays held, a bare Backspace repeat is still blocked.
+    NSEvent *repeatBareBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:YES keyCode:0x33];
+    [input keyDown:repeatBareBs];
+    assert(keys == keysBs && ups == upsBs);
+    // Once Backspace is released, a fresh Command+Backspace works again (Shift+Home + Backspace = 2 presses).
+    NSEvent *bsUp = [NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:NO keyCode:0x33];
+    [input keyUp:bsUp];
+    assert(keys == keysBs && ups == upsBs);
+    assert([input performKeyEquivalent:wakeCmdBs] && keys == keysBs + 2 && ups == upsBs + 2);
     layout(@[]);
     update(&ui, @{@"notice":@"Windows is paused.", @"suspended":@YES, @"paused":@YES});
     assert(waiting.visible);

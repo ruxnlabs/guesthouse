@@ -16,6 +16,27 @@ use std::time::{Duration, Instant};
 const REPLACED: &str = "Guest copy replaced the Mac clipboard";
 const REFUSED: &str = "Could not accept guest files. Check names, size and folder depth.";
 const FETCH_PAUSE: Duration = Duration::from_secs(1);
+const DROP_SETTLE_WAIT: Duration = Duration::from_secs(2);
+
+struct DropReservation {
+    port: Arc<Clipboard>,
+    transfer: Arc<Transfer>,
+    id: Option<u64>,
+}
+
+impl DropReservation {
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for DropReservation {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.port.cancel_drop(id, &self.transfer);
+        }
+    }
+}
 
 enum Received {
     /// Text alone: a rich item whose formatting is not passed on.
@@ -49,6 +70,7 @@ pub struct Bridge {
     pending_drag: Option<(GuestOffer, u64)>,
     notice: Option<&'static str>,
     pending_copy: Option<(i64, Arc<Transfer>)>,
+    drop_settle_wait: Duration,
 }
 
 fn change() -> i64 {
@@ -73,6 +95,7 @@ impl Bridge {
             pending_drag: None,
             notice: None,
             pending_copy: None,
+            drop_settle_wait: DROP_SETTLE_WAIT,
         }
     }
 
@@ -148,6 +171,7 @@ impl Bridge {
             }
         };
         let port = Arc::clone(&self.port);
+        let settle_wait = self.drop_settle_wait;
         self.cancel();
         self.prepared = Arc::downgrade(&transfer);
         let done = if copy.is_some() {
@@ -158,9 +182,23 @@ impl Bridge {
             "Copied to Windows"
         };
         Ok(Job::new(transfer, move |transfer| {
+            let mut reservation = DropReservation {
+                port: Arc::clone(&port),
+                transfer: Arc::clone(&transfer),
+                id: reserved_id,
+            };
             let target_changed = || !same_target();
             let cancelled =
                 || transfer.cancelled() || !port.enabled() || copy.is_some_and(|count| change() != count);
+            if target_changed() {
+                return Err("The drop target changed".into());
+            }
+            if cancelled() {
+                return Err("File transfer cancelled".into());
+            }
+            if let Some(id) = reservation.id {
+                port.wait_drop(id, &transfer, settle_wait)?;
+            }
             if target_changed() {
                 return Err("The drop target changed".into());
             }
@@ -177,10 +215,11 @@ impl Bridge {
             if cancelled() {
                 return Err("File transfer cancelled".into());
             }
-            let id = match reserved_id {
+            let id = match reservation.id {
                 Some(id) => port.send_transfer_with_id(id, kind, data, transfer.clone())?,
                 None => port.send_transfer(kind, data, transfer.clone())?,
             };
+            reservation.disarm();
             transfer.wait(id, false, Duration::from_secs(30))?;
             Ok(done.into())
         }))
@@ -623,6 +662,7 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
         assert_eq!(err, "File sharing in this direction is off");
     }
     std::fs::write(&settings, r#"{"clipboard":true,"clipboard_drag_to_guest":true}"#).unwrap();
+    bridge.drop_settle_wait = Duration::from_millis(150);
     for (to_desktop, expected) in [(false, "Copied to Windows"), (true, "Copied to Windows Desktop")] {
         let job = bridge.prepare(vec![sample.clone()], None, to_desktop, || true).unwrap();
         // The drop-target settle line goes out immediately before packing even starts on the worker.
@@ -631,6 +671,9 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
         let settle: serde_json::Value = serde_json::from_str(&settle_line).unwrap();
         let reserved = settle["drop"]["id"].as_u64().unwrap();
         let handle = thread::spawn(move || (job.run)());
+        // Helper confirms the settled folder before the worker packs and sends the body.
+        peer.write_all(format!("{{\"drop\":{{\"id\":{reserved},\"folder\":\"C:\\\\TabA\"}}}}\n").as_bytes())
+            .unwrap();
         let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
         let header: serde_json::Value = serde_json::from_str(&line).unwrap();
         let id = header["data"]["id"].as_u64().unwrap();
@@ -642,23 +685,72 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
         peer.write_all(format!("{{\"took\":{id}}}\n").as_bytes()).unwrap();
         assert_eq!(handle.join().unwrap().unwrap(), expected);
     }
-    // Switching the target window while packing cancels immediately with a clear message.
+    // Switching the target window cancels immediately with a clear message and frees the reservation.
     let still_same = Arc::new(AtomicBool::new(true));
     let check_same = Arc::clone(&still_same);
     let job = bridge
         .prepare(vec![sample.clone()], None, false, move || check_same.load(Ordering::Acquire))
         .unwrap();
-    let _settle_line =
+    let settle_line =
         guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved =
+        serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
     still_same.store(false, Ordering::Release);
     assert_eq!((job.run)().unwrap_err(), "The drop target changed");
-    // A guest refusal (e.g. Explorer tab switched during packing) surfaces clearly.
+    let cancel_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let cancel: serde_json::Value = serde_json::from_str(&cancel_line).unwrap();
+    assert_eq!(cancel["drop"]["id"].as_u64(), Some(reserved));
+    assert_eq!(cancel["drop"]["cancel"].as_bool(), Some(true));
+    // Failed packing after settling also frees the reservation.
+    let missing = tmp.path().join("does-not-exist.txt");
+    let job = bridge.prepare(vec![missing], None, false, || true).unwrap();
+    let settle_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved =
+        serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
+    peer.write_all(format!("{{\"drop\":{{\"id\":{reserved},\"folder\":\"C:\\\\TabA\"}}}}\n").as_bytes())
+        .unwrap();
+    assert!((job.run)().is_err());
+    let cancel_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let cancel: serde_json::Value = serde_json::from_str(&cancel_line).unwrap();
+    assert_eq!(cancel["drop"]["id"].as_u64(), Some(reserved));
+    assert_eq!(cancel["drop"]["cancel"].as_bool(), Some(true));
+    // Refusal during reservation stops immediately before packing.
     let job = bridge.prepare(vec![sample.clone()], None, false, || true).unwrap();
     let settle_line =
         guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
     let reserved =
         serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
     let handle = thread::spawn(move || (job.run)());
+    peer.write_all(
+        format!("{{\"refuse\":{{\"id\":{reserved},\"why\":\"Expected a local Explorer folder\"}}}}\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(handle.join().unwrap().unwrap_err(), "Expected a local Explorer folder");
+    // Older/unresponsive helper that never answers the reservation is refused cleanly and cancelled.
+    let job = bridge.prepare(vec![sample.clone()], None, false, || true).unwrap();
+    let settle_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved =
+        serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
+    assert_eq!((job.run)().unwrap_err(), "Windows did not confirm the drop folder in time");
+    let cancel_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let cancel: serde_json::Value = serde_json::from_str(&cancel_line).unwrap();
+    assert_eq!(cancel["drop"]["id"].as_u64(), Some(reserved));
+    assert_eq!(cancel["drop"]["cancel"].as_bool(), Some(true));
+    // A guest refusal after packing (e.g. Explorer tab switched during packing) surfaces clearly.
+    let job = bridge.prepare(vec![sample.clone()], None, false, || true).unwrap();
+    let settle_line =
+        guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved =
+        serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
+    let handle = thread::spawn(move || (job.run)());
+    peer.write_all(format!("{{\"drop\":{{\"id\":{reserved},\"folder\":\"C:\\\\TabA\"}}}}\n").as_bytes())
+        .unwrap();
     let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
     let header: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(header["data"]["id"].as_u64(), Some(reserved));

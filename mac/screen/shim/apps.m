@@ -30,7 +30,6 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic,copy) NSString *markedText;
 @property(nonatomic) NSRange markedSelectedRange;
 @property(nonatomic) BOOL textInserted;
-@property(nonatomic) BOOL altForwarded;
 @property(nonatomic,strong) NSTextField *markedPill;
 @property(nonatomic,strong) GHNotePillView *notePill;
 @property(nonatomic,strong) NSTextField *noteLabel;
@@ -39,6 +38,8 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic,strong) NSMutableArray<NSEvent *> *pendingKeys;
 @property(nonatomic) BOOL pendingKeysOverflow;
 @property(nonatomic) NSUInteger pendingKeysGen;
+@property(nonatomic) uint64_t windowSerial;
+- (BOOL)hasConfirmedFocus;
 - (void)clearPendingKeys;
 - (void)clearPendingDrop;
 - (void)clearHovered;
@@ -58,15 +59,23 @@ static NSMutableDictionary<NSString *, NSWindow *> *windows;
 // Windows may report a covered program before it ever has a picture.
 static NSMutableDictionary<NSString *, NSString *> *covered;
 static NSMutableDictionary<NSString *, NSNumber *> *coveredPids;
+static NSMutableDictionary<NSString *, NSNumber *> *coveredSerials;
+static uint64_t nextWindowSerial;
 static NSString *machineFolder;
 static char *(*appPins)(const char *);
 static NSImage *originalIcon;
 static __weak NSWindow *lastFocus;
 static __weak NSWindow *wantedFocus;
+static __weak GHCellView *confirmedFocusView;
 static BOOL blocked;
 static BOOL layingOut;
 static BOOL suspended;
 static BOOL vmPaused;
+static BOOL altForwarded;
+static NSMutableSet<NSNumber *> *downKeys;
+static NSMutableSet<NSNumber *> *freshKeys;
+static NSMutableSet<NSNumber *> *suppressedAfterWake;
+static NSMutableSet<NSNumber *> *suppressedButtonsAfterWake;
 static NSString *connectionNotice;
 static NSWindow *waiting;
 static NSTextField *statusLabel;
@@ -118,8 +127,22 @@ static NSString *windowTitle(NSDictionary *cell, BOOL isPaused) {
     return isPaused ? [base stringByAppendingString:@" (Paused)"] : base;
 }
 
+static void releaseGuestKeyboard(GHScreenCallbacks cb) {
+    altForwarded = NO;
+    [freshKeys removeAllObjects];
+    if (cb.on_key && downKeys.count) {
+        NSArray<NSNumber *> *held = downKeys.allObjects;
+        [downKeys removeAllObjects];
+        for (NSNumber *n in held) cb.on_key(cb.ctx, (uint16_t)n.unsignedShortValue, false, false);
+    } else {
+        [downKeys removeAllObjects];
+    }
+    if (cb.on_release_keyboard) cb.on_release_keyboard(cb.ctx, true);
+}
+
 static void updatePausedState(BOOL isPaused) {
     vmPaused = isPaused;
+    if (!isPaused) [freshKeys removeAllObjects];
     for (NSWindow *win in windows.allValues) {
         GHCellView *v = viewOf(win);
         if (v.cell && ![v.cell[@"popup"] boolValue]) {
@@ -135,11 +158,33 @@ static void updatePausedState(BOOL isPaused) {
     }
 }
 
-static BOOL wakeIfPaused(GHCellView *view) {
+static BOOL wakeIfPaused(GHCellView *view, NSEvent *event) {
     if (!vmPaused || !windows || !view.cell || blocked || view.inLiveResize ||
         view.window.miniaturized || view.window.attachedSheet) return NO;
-    gh_apps_action("wake", "", 0, 0);
+    [freshKeys removeAllObjects];
+    if (event) {
+        if (event.type == NSEventTypeKeyDown) {
+            [suppressedAfterWake addObject:@(event.keyCode)];
+        } else if (event.type == NSEventTypeLeftMouseDown ||
+                   event.type == NSEventTypeRightMouseDown ||
+                   event.type == NSEventTypeOtherMouseDown) {
+            [suppressedButtonsAfterWake addObject:@(event.buttonNumber)];
+        }
+    }
+    if (!event || event.type != NSEventTypeKeyDown || !event.isARepeat) {
+        gh_apps_action("wake", "", 0, 0);
+    }
     return YES;
+}
+
+static BOOL shouldSuppressAfterWake(NSEvent *event) {
+    NSNumber *code = @(event.keyCode);
+    if (event.isARepeat) {
+        return [suppressedAfterWake containsObject:code] || ![freshKeys containsObject:code];
+    }
+    [suppressedAfterWake removeObject:code];
+    [freshKeys addObject:code];
+    return NO;
 }
 
 // An occluded layer can wait a second for a drawable on the one thread all windows share.
@@ -214,16 +259,20 @@ static void watchVisibility(void) {
 
 static void cancelBlur(void) { blurGen++; }
 
-static void clearCachedFocus(void) {
+static void setConfirmedFocus(GHCellView *view) {
+    confirmedFocusView = view;
     for (NSWindow *win in windows.allValues) {
         GHCellView *v = viewOf(win);
-        if ([v.cell[@"focus"] boolValue]) {
+        BOOL want = (v == view);
+        if (v.cell && [v.cell[@"focus"] boolValue] != want) {
             NSMutableDictionary *copy = [v.cell mutableCopy];
-            copy[@"focus"] = @NO;
+            copy[@"focus"] = @(want);
             v.cell = copy;
         }
     }
 }
+
+static void clearConfirmedFocus(void) { setConfirmedFocus(nil); }
 
 static void scheduleBlur(void) {
     if (!windows || blocked || suspended) return;
@@ -231,7 +280,7 @@ static void scheduleBlur(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (blurGen != gen || !windows || blocked || suspended) return;
         if (!GHAppWindowFocused()) {
-            clearCachedFocus();
+            clearConfirmedFocus();
             gh_apps_action("blur", "", 0, 0);
         }
     });
@@ -240,15 +289,15 @@ static void scheduleBlur(void) {
 void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
     if (!windows) return;
     if (!active) {
+        clearConfirmedFocus();
         for (NSWindow *win in windows.allValues) {
             GHCellView *v = viewOf(win);
             [v clearPendingKeys];
             [v clearPendingDrop];
             [v discardMarked];
-            v.altForwarded = NO;
         }
         [hoveredCell clearHovered];
-        if (cb.on_release_keyboard) cb.on_release_keyboard(cb.ctx, true);
+        releaseGuestKeyboard(cb);
         scheduleBlur();
         return;
     }
@@ -258,7 +307,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
         GHCellView *v = viewOf(NSApp.keyWindow);
         [NSApp.keyWindow makeFirstResponder:v];
         if (cb.on_capture_keyboard) cb.on_capture_keyboard(cb.ctx);
-        if (![v.cell[@"focus"] boolValue]) [v requestFocus];
+        if (![v hasConfirmedFocus]) [v requestFocus];
         __weak GHCellView *weakV = v;
         dispatch_async(dispatch_get_main_queue(), ^{ [weakV tryDeliverPendingDrop]; });
     }
@@ -506,7 +555,6 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     }
     if (!_cell) {
         _pinchRemainder = 0;
-        _altForwarded = NO;
     }
 }
 
@@ -618,6 +666,13 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         ![board.types containsObject:NSPasteboardTypeFileURL]) return NO;
     return YES;
 }
+- (BOOL)hasConfirmedFocus {
+    return windows && _cell && !blocked && !suspended &&
+           ![_cell[@"popup"] boolValue] &&
+           ![_cell[@"state"] isEqual:@"covered"] &&
+           ![_cell[@"state"] isEqual:@"minimized"] &&
+           confirmedFocusView == self;
+}
 - (BOOL)deliverPendingDropWhenReady:(BOOL)hostFocused {
     if (!_pendingDrop) return NO;
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] ||
@@ -626,7 +681,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         [self clearPendingDrop];
         return NO;
     }
-    if (!hostFocused || ![_cell[@"focus"] boolValue]) return NO;
+    if (!hostFocused || ![self hasConfirmedFocus]) return NO;
     NSString *json = _pendingDrop;
     [self clearPendingDrop];
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, true);
@@ -674,17 +729,15 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
 // still owns the keyboard. A click or Dock selection must also cover that case.
 - (void)requestFocus {
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] || _pendingKeys || _pendingKeysOverflow) return;
-    if (![_cell[@"focus"] boolValue]) {
-        clearCachedFocus();
-        _pendingKeys = [NSMutableArray array];
-        _pendingKeysOverflow = NO;
-        NSUInteger gen = ++_pendingKeysGen;
-        __weak GHCellView *view = self;
-        // The helper gives up after 800 ms. Never replay a failed handoff later.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (view && view.pendingKeysGen == gen) [view clearPendingKeys];
-        });
-    }
+    clearConfirmedFocus();
+    _pendingKeys = [NSMutableArray array];
+    _pendingKeysOverflow = NO;
+    NSUInteger gen = ++_pendingKeysGen;
+    __weak GHCellView *view = self;
+    // The helper gives up after 800 ms. Never replay a failed handoff later.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (view && view.pendingKeysGen == gen) [view clearPendingKeys];
+    });
     ask(@"focus", _cell[@"id"]);
 }
 - (void)activateForInput {
@@ -696,13 +749,12 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     [win makeKeyAndOrderFront:nil];
     if (win.keyWindow) lastFocus = win;
     [win makeFirstResponder:self];
-    if (![_cell[@"focus"] boolValue] || [_cell[@"state"] isEqual:@"covered"]) [self requestFocus];
+    if (![self hasConfirmedFocus] || [_cell[@"state"] isEqual:@"covered"]) [self requestFocus];
 }
 - (BOOL)resignFirstResponder {
     [self clearPendingKeys];
     [self discardMarked];
-    _altForwarded = NO;
-    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    releaseGuestKeyboard(_cb);
     return YES;
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
@@ -722,23 +774,23 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
+    if (confirmedFocusView == self) clearConfirmedFocus();
     [self clearPendingKeys];
     [self clearPendingDrop];
     [self discardMarked];
-    _altForwarded = NO;
     if (lastFocus == self.window) lastFocus = nil;
-    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    releaseGuestKeyboard(_cb);
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
     if (windows && _cell && !layingOut) scheduleBlur();
 }
 - (void)windowWillBeginSheet:(NSNotification *)note {
     (void)note;
+    if (confirmedFocusView == self) clearConfirmedFocus();
     [self clearPendingKeys];
     [self clearPendingDrop];
     [self discardMarked];
-    _altForwarded = NO;
     [self clearHovered];
-    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    releaseGuestKeyboard(_cb);
     if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
     if (windows && _cell) scheduleBlur();
 }
@@ -750,7 +802,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         [self.window makeFirstResponder:self];
         if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, true);
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
-        if (![_cell[@"focus"] boolValue]) [self requestFocus];
+        if (![self hasConfirmedFocus]) [self requestFocus];
     }
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -765,7 +817,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     [self discardMarked];
     [self clearHovered];
     [self setNote:nil];
-    if ([_cell[@"focus"] boolValue]) clearCachedFocus();
+    if (confirmedFocusView == self) clearConfirmedFocus();
     if (lastFocus == self.window) lastFocus = nil;
     if (!_syncing) ask(@"minimize", _cell[@"id"]);
 }
@@ -786,7 +838,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     [self windowDidChangeOcclusionState:note];
     // The Dock's animation ends long after `syncing`. Asked for again, Windows would move its focus here.
     if (!_syncing && !_windowsRestored) {
-        clearCachedFocus();
+        clearConfirmedFocus();
         ask(@"restore", _cell[@"id"]);
     }
     _windowsRestored = NO;
@@ -868,13 +920,19 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, 0xFFFF, (uint64_t)(flags & mask));
 }
 - (void)button:(NSEvent *)event down:(BOOL)down {
-    if (down && wakeIfPaused(self)) return;
+    if (down && wakeIfPaused(self, event)) return;
+    NSNumber *btn = @(event.buttonNumber);
+    if (!down && [suppressedButtonsAfterWake containsObject:btn]) {
+        [suppressedButtonsAfterWake removeObject:btn];
+        return;
+    }
     if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
         self.window.miniaturized || self.window.attachedSheet) return;
     if (down) {
+        [suppressedButtonsAfterWake removeObject:btn];
         [self activateForInput];
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
-        _altForwarded = (event.modifierFlags & NSEventModifierFlagOption) != 0;
+        altForwarded = (event.modifierFlags & NSEventModifierFlagOption) != 0;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
     [self point:event];
@@ -914,7 +972,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
 }
 - (BOOL)deferKey:(NSEvent *)event {
     if (![self canType]) return YES;
-    if ([_cell[@"focus"] boolValue]) return NO;
+    if ([self hasConfirmedFocus]) return NO;
     if (_pendingKeysOverflow) return YES;
     [self requestFocus];
     if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
@@ -925,7 +983,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     return YES;
 }
 - (void)acceptFocus {
-    if (![_cell[@"focus"] boolValue]) return;
+    if (![self hasConfirmedFocus]) return;
     [self tryDeliverPendingDrop];
     NSArray<NSEvent *> *keys = _pendingKeys;
     [self clearPendingKeys];
@@ -937,7 +995,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     }
 }
 - (void)sendChordCtrl:(BOOL)ctrl shift:(BOOL)shift key:(uint16_t)code restoreFlags:(NSEventModifierFlags)flags {
-    if (code == 0xFFFF || ![self canType] || ![_cell[@"focus"] boolValue]) return;
+    if (code == 0xFFFF || ![self canType] || ![self hasConfirmedFocus]) return;
     [self discardMarked];
     NSEventModifierFlags want = (ctrl ? NSEventModifierFlagControl : 0) | (shift ? NSEventModifierFlagShift : 0);
     [self syncModifiers:want includeOption:NO];
@@ -945,11 +1003,12 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         _cb.on_key(_cb.ctx, code, true, false);
         _cb.on_key(_cb.ctx, code, false, false);
     }
-    [self syncModifiers:flags includeOption:_altForwarded];
+    [downKeys removeObject:@(code)];
+    [self syncModifiers:flags includeOption:altForwarded];
 }
 
 - (void)sendMenuShortcut:(unichar)ch {
-    if (![self canType] || ![_cell[@"focus"] boolValue]) return;
+    if (![self canType] || ![self hasConfirmedFocus]) return;
     uint16_t code = keyCodeForShortcutChar(ch, NULL);
     if (code == 0xFFFF) return;
     [self sendChordCtrl:YES shift:NO key:code restoreFlags:NSEvent.modifierFlags];
@@ -962,11 +1021,11 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     _markedText = nil;
     _markedSelectedRange = NSMakeRange(NSNotFound, 0);
     [self updateMarkedPill];
-    if (![self canType] || ![_cell[@"focus"] boolValue]) return;
+    if (![self canType] || ![self hasConfirmedFocus]) return;
     if ([text isKindOfClass:NSString.class] && isPrintableText(text)) {
         _textInserted = YES;
-        if (_altForwarded) {
-            _altForwarded = NO;
+        if (altForwarded) {
+            altForwarded = NO;
             [self syncModifiers:NSEvent.modifierFlags includeOption:NO];
         }
         sendTextChunks(_cell[@"id"], text);
@@ -1006,7 +1065,8 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
 - (void)keyDown:(NSEvent *)event {
     // Shortcuts kept for macOS (e.g. Command+,) must never leak to Windows as bare keys.
     if (event.modifierFlags & NSEventModifierFlagCommand) return;
-    if (wakeIfPaused(self)) return;
+    if (wakeIfPaused(self, event)) return;
+    if (shouldSuppressAfterWake(event)) return;
     if ([self deferKey:event]) return;
     NSEventModifierFlags mods = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
@@ -1035,23 +1095,33 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
         [self interpretKeyEvents:@[event]];
         if (_textInserted || _markedText.length > 0 || hadMarked) return;
         if (optOnly) {
-            _altForwarded = YES;
+            altForwarded = YES;
             [self syncModifiers:event.modifierFlags includeOption:YES];
         }
-    } else if ((mods & NSEventModifierFlagOption) && (mods & NSEventModifierFlagControl) && !_altForwarded) {
-        _altForwarded = YES;
+    } else if ((mods & NSEventModifierFlagOption) && (mods & NSEventModifierFlagControl) && !altForwarded) {
+        altForwarded = YES;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
+    [downKeys addObject:@(event.keyCode)];
     if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
 }
 - (void)keyUp:(NSEvent *)event {
-    if (event.modifierFlags & NSEventModifierFlagCommand) return;
-    if (![self canType]) return;
-    if (![_cell[@"focus"] boolValue]) {
-        if (_pendingKeys) [self deferKey:event];
+    NSNumber *code = @(event.keyCode);
+    [suppressedAfterWake removeObject:code];
+    [freshKeys removeObject:code];
+    // Any key whose down went to Windows must get its up regardless of current modifiers.
+    if ([downKeys containsObject:code]) {
+        [downKeys removeObject:code];
+        if (windows && _cell && !blocked && !suspended && _cb.on_key) {
+            _cb.on_key(_cb.ctx, event.keyCode, false, false);
+        }
         return;
     }
-    if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, false, false);
+    if (event.modifierFlags & NSEventModifierFlagCommand) return;
+    if (![self canType]) return;
+    if (![self hasConfirmedFocus] && _pendingKeys) {
+        [self deferKey:event];
+    }
 }
 static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     if (code == 56) return !(flags & NSEventModifierFlagShift) || ((flags & 0x0006) && !(flags & 0x0002));
@@ -1071,13 +1141,13 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         if (!releasing) {
             if (!(flags & NSEventModifierFlagControl)) return;
             if (![self deferKey:event]) {
-                _altForwarded = YES;
+                altForwarded = YES;
                 if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
             }
             return;
         }
-        if (_altForwarded) {
-            if (!(flags & NSEventModifierFlagOption)) _altForwarded = NO;
+        if (altForwarded) {
+            if (!(flags & NSEventModifierFlagOption)) altForwarded = NO;
             // Never defer releasing a modifier that was already sent to Windows.
             if (windows && _cell && !blocked && !suspended && _cb.on_flags_changed) {
                 _cb.on_flags_changed(_cb.ctx, code, flags);
@@ -1107,27 +1177,31 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     NSString *key = ch ? [NSString stringWithCharacters:&ch length:1] : @"";
     NSEventModifierFlags mods = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    BOOL isClip = GHClipboardShortcut(event.modifierFlags, key);
     if (vmPaused && ![_cell[@"popup"] boolValue]) {
-        if (GHClipboardShortcut(event.modifierFlags, key)) {
-            wakeIfPaused(self);
+        if (isClip) {
+            wakeIfPaused(self, event);
             return YES;
         }
         if (!(mods & NSEventModifierFlagCommand)) return NO;
         if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
-        wakeIfPaused(self);
+        wakeIfPaused(self, event);
         return YES;
     }
-    if (GHClipboardShortcut(event.modifierFlags, key)) {
+    if (!isClip) {
+        if (!(mods & NSEventModifierFlagCommand)) return NO;
+        // macOS keeps its own application, hide, minimize, settings and window-switch shortcuts.
+        if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
+    }
+    if (shouldSuppressAfterWake(event)) return YES;
+    if (isClip) {
         // Never defer a clipboard command for replay after a focus handoff.
-        if ([self canType] && [_cell[@"focus"] boolValue] && !event.isARepeat) {
+        if ([self canType] && [self hasConfirmedFocus] && !event.isARepeat) {
             [self discardMarked];
             GHSendClipboard(self.window, _cb);
         }
         return YES;
     }
-    if (!(mods & NSEventModifierFlagCommand)) return NO;
-    // macOS keeps its own application, hide, minimize, settings and window-switch shortcuts.
-    if (ch == 'q' || ch == 'h' || ch == 'm' || ch == ',' || ch == '\t' || ch == '`') return NO;
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'w') {
         if (!event.isARepeat && windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue]) {
             [self discardMarked];
@@ -1199,7 +1273,7 @@ static GHCellView *focusedOsmoseViewInWindow(NSWindow *w) {
     if (!windows || blocked || suspended || !w || !w.visible || w.miniaturized || w.attachedSheet ||
         ![windows.allValues containsObject:w]) return nil;
     GHCellView *v = viewOf(w);
-    return (v && [v canType] && [v.cell[@"focus"] boolValue]) ? v : nil;
+    return (v && [v canType] && [v hasConfirmedFocus]) ? v : nil;
 }
 
 static GHCellView *focusedOsmoseView(void) {
@@ -1243,6 +1317,7 @@ static NSString *menuTitle(NSString *title);
 
 @interface GHWindowMenuItem : NSMenuItem
 @property (nonatomic, copy) NSNumber *pid;
+@property (nonatomic) uint64_t windowSerial;
 @end
 @implementation GHWindowMenuItem
 @end
@@ -1253,6 +1328,12 @@ static NSNumber *currentPidForKey(NSString *key) {
     return isMenuWindow(win) ? viewOf(win).cell[@"pid"] : nil;
 }
 
+static uint64_t currentSerialForKey(NSString *key) {
+    if (covered[key]) return [coveredSerials[key] unsignedLongLongValue];
+    NSWindow *win = windows[key];
+    return isMenuWindow(win) ? viewOf(win).windowSerial : 0;
+}
+
 static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *outCovered) {
     if (!windows || blocked || suspended) return NO;
     if (![item isKindOfClass:GHWindowMenuItem.class]) return NO;
@@ -1260,9 +1341,12 @@ static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *out
     if (![key isKindOfClass:NSString.class] || !key.length) return NO;
     BOOL isCovered = covered[key] != nil;
     if (!isCovered && !isMenuWindow(windows[key])) return NO;
-    NSNumber *wantPid = ((GHWindowMenuItem *)item).pid;
+    GHWindowMenuItem *wi = (GHWindowMenuItem *)item;
+    NSNumber *wantPid = wi.pid;
     NSNumber *livePid = currentPidForKey(key);
     if (!wantPid || !livePid || ![wantPid isEqual:livePid]) return NO;
+    uint64_t liveSerial = currentSerialForKey(key);
+    if (wi.windowSerial == 0 || wi.windowSerial != liveSerial) return NO;
     if (outKey) *outKey = key;
     if (outCovered) *outCovered = isCovered;
     return YES;
@@ -1278,7 +1362,7 @@ static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *out
     BOOL isCovered = NO;
     if (!matchesLiveWindowItem(item, &key, &isCovered)) return;
     if (isCovered) {
-        clearCachedFocus();
+        clearConfirmedFocus();
         if (!NSApp.active) [NSApp activate];
         ask(@"focus", key);
     } else {
@@ -1375,6 +1459,7 @@ static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *out
             it.target = self;
             it.representedObject = key;
             it.pid = viewOf(win).cell[@"pid"];
+            it.windowSerial = viewOf(win).windowSerial;
             it.image = menuIcon(viewOf(win).icon);
             it.state = (win == NSApp.keyWindow) ? NSControlStateValueOn : NSControlStateValueOff;
             it.tag = 202;
@@ -1387,6 +1472,7 @@ static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *out
             it.target = self;
             it.representedObject = key;
             it.pid = coveredPids[key];
+            it.windowSerial = [coveredSerials[key] unsignedLongLongValue];
             it.image = menuIcon(viewOf(windows[key]).icon);
             it.tag = 202;
             [menu addItem:it];
@@ -1572,6 +1658,7 @@ static void append(NSMenu *menu, NSString *title, NSString *key, NSWindow *win) 
                                                                 action:@selector(raise:)
                                                          keyEquivalent:@""];
         wi.pid = viewOf(win).cell[@"pid"];
+        wi.windowSerial = viewOf(win).windowSerial;
         wi.image = viewOf(win).icon;
         item = wi;
     } else {
@@ -1601,6 +1688,7 @@ NSMenu *GHAppsDockMenu(void) {
         item.target = menuTarget;
         item.representedObject = key;
         item.pid = coveredPids[key];
+        item.windowSerial = [coveredSerials[key] unsignedLongLongValue];
         item.image = viewOf(windows[key]).icon;
         [menu addItem:item];
     }
@@ -1628,6 +1716,7 @@ static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
     win.acceptsMouseMovedEvents = YES;
     win.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
     GHCellView *view = [[GHCellView alloc] initWithFrame:(NSRect){NSZeroPoint,size}];
+    view.windowSerial = ++nextWindowSerial;
     view.cb = ui->view.cb;
     view.presenter = ui->presenter;
     view.wantsLayer = YES;
@@ -1703,6 +1792,7 @@ static void removeWindow(NSString *key) {
     rememberWindow(win);
     if (lastFocus == win) lastFocus = nil;
     if (wantedFocus == win) wantedFocus = nil;
+    if (confirmedFocusView == viewOf(win)) confirmedFocusView = nil;
     [viewOf(win) clearPendingKeys];
     [viewOf(win).resizeTimer invalidate];
     viewOf(win).target = nil;
@@ -1834,9 +1924,13 @@ static void placeWindows(NSArray<NSWindow *> *ordered) {
 
 static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     layingOut = YES;
+    GHCellView *prevConfirmed = confirmedFocusView;
     blocked = [layout[@"blocked"] boolValue];
+    NSDictionary *oldCoveredPids = [coveredPids copy];
+    NSDictionary *oldCoveredSerials = [coveredSerials copy];
     [covered removeAllObjects];
     [coveredPids removeAllObjects];
+    [coveredSerials removeAllObjects];
     NSArray *cells = layout[@"cells"];
     CGFloat ratio = [layout[@"scale"] doubleValue] / 100;
     // The controller sends 100 to 500 percent. Never divide a size by anything else.
@@ -1845,6 +1939,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     for (NSString *key in windows.allKeys) if (![present containsObject:key]) removeWindow(key);
     NSMutableArray *ordered = [NSMutableArray array];
     NSString *focus = nil;
+    GHCellView *nextConfirmed = nil;
     for (NSDictionary *cell in cells) {
         NSString *key = cell[@"id"];
         if (![key isKindOfClass:NSString.class] || !key.length) continue;
@@ -1855,6 +1950,15 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         if (hidden && !blocked && !popup) {
             covered[key] = title;
             if (cell[@"pid"]) coveredPids[key] = cell[@"pid"];
+            uint64_t serial = 0;
+            if (windows[key] && [viewOf(windows[key]).cell[@"pid"] isEqual:cell[@"pid"]]) {
+                serial = viewOf(windows[key]).windowSerial;
+            } else if (oldCoveredSerials[key] && [oldCoveredPids[key] isEqual:cell[@"pid"]]) {
+                serial = [oldCoveredSerials[key] unsignedLongLongValue];
+            } else {
+                serial = ++nextWindowSerial;
+            }
+            coveredSerials[key] = @(serial);
         }
         BOOL minimized = [cell[@"state"] isEqual:@"minimized"];
         NSSize size = NSMakeSize([r[@"w"] doubleValue]/ratio, [r[@"h"] doubleValue]/ratio);
@@ -1877,10 +1981,6 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         view.target = nil;
         NSDictionary *old = view.cell;
         view.cell = cell;
-        if (win.keyWindow && [old[@"focus"] boolValue] && ![cell[@"focus"] boolValue]) {
-            view.cb.on_release_keyboard(view.cb.ctx, true);
-            if (!blocked && !suspended && !hidden && !minimized) view.cb.on_capture_keyboard(view.cb.ctx);
-        }
         if (hidden || minimized) {
             [view clearPendingKeys];
             [view clearPendingDrop];
@@ -1910,6 +2010,8 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         if (!hidden && !minimized) {
             view.ratio = ratio;
             if (!popup && view.positioned) [view fitGuestSize];
+            if (!popup && !win.miniaturized && !blocked && !suspended && [cell[@"focus"] boolValue])
+                nextConfirmed = view;
             if (!popup && !win.miniaturized && ((fresh && !focus) || [cell[@"focus"] boolValue])) focus = key;
             if (!popup && !fresh && !win.miniaturized &&
                 [cell[@"maximized"] unsignedIntValue] > [old[@"maximized"] unsignedIntValue]) {
@@ -1930,6 +2032,15 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     placeWindows(ordered);
     refreshStatus();
     if (blocked && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
+    setConfirmedFocus(nextConfirmed);
+    if (prevConfirmed && prevConfirmed != nextConfirmed && prevConfirmed.window.keyWindow) {
+        releaseGuestKeyboard(prevConfirmed.cb);
+        if (!blocked && !suspended && prevConfirmed.cell &&
+            ![prevConfirmed.cell[@"state"] isEqual:@"covered"] &&
+            ![prevConfirmed.cell[@"state"] isEqual:@"minimized"]) {
+            prevConfirmed.cb.on_capture_keyboard(prevConfirmed.cb.ctx);
+        }
+    }
     layingOut = NO;
     publishTargets(ui->presenter, ui->view.cb);
     if (blocked) [ui->window makeKeyAndOrderFront:nil];
@@ -1945,7 +2056,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         if (keyView.cb.on_window_key_changed) keyView.cb.on_window_key_changed(keyView.cb.ctx, true);
         if (keyView.cb.on_capture_keyboard) keyView.cb.on_capture_keyboard(keyView.cb.ctx);
     }
-    if (focus && !blocked) [viewOf(windows[focus]) acceptFocus];
+    if (nextConfirmed && !blocked) [nextConfirmed acceptFocus];
 }
 
 static BOOL sessionHasSheet(void) {
@@ -1977,6 +2088,13 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         windows = [NSMutableDictionary dictionary];
         covered = [NSMutableDictionary dictionary];
         coveredPids = [NSMutableDictionary dictionary];
+        coveredSerials = [NSMutableDictionary dictionary];
+        confirmedFocusView = nil;
+        altForwarded = NO;
+        downKeys = [NSMutableSet set];
+        freshKeys = [NSMutableSet set];
+        suppressedAfterWake = [NSMutableSet set];
+        suppressedButtonsAfterWake = [NSMutableSet set];
         errorSheetOpen = NO;
         errorSheetOwner = nil;
         vmPaused = NO;
@@ -1987,7 +2105,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, false);
     } else if (msg[@"desktop"]) {
         layingOut = YES;
-        if (windows && ui->view.cb.on_release_keyboard) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+        if (windows) releaseGuestKeyboard(ui->view.cb);
         // Make the desktop drawable before the presenter can take the last frame again.
         // A cancelled launch can still have the ordinary layer's original picture.
         if (windows && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
@@ -2000,6 +2118,13 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         layingOut = NO;
         covered = nil;
         coveredPids = nil;
+        coveredSerials = nil;
+        confirmedFocusView = nil;
+        downKeys = nil;
+        freshKeys = nil;
+        suppressedAfterWake = nil;
+        suppressedButtonsAfterWake = nil;
+        altForwarded = NO;
         blocked = NO;
         suspended = NO;
         vmPaused = NO;
@@ -2017,15 +2142,15 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         connectionNotice = [msg[@"notice"] isKindOfClass:NSString.class] ? msg[@"notice"] : nil;
         suspended = [msg[@"suspended"] boolValue];
         if (suspended && !blocked) {
+            clearConfirmedFocus();
             for (NSWindow *win in windows.allValues) {
                 GHCellView *v = viewOf(win);
                 [v clearPendingKeys];
                 [v clearPendingDrop];
                 [v discardMarked];
-                v.altForwarded = NO;
             }
             [hoveredCell clearHovered];
-            if (ui->view.cb.on_release_keyboard) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+            releaseGuestKeyboard(ui->view.cb);
         } else if (!suspended && !blocked && NSApp.keyWindow && [windows.allValues containsObject:NSApp.keyWindow]) {
             if (ui->view.cb.on_capture_keyboard) ui->view.cb.on_capture_keyboard(ui->view.cb.ctx);
         }
@@ -2054,6 +2179,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         NSString *key = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : nil;
         NSWindow *win = key ? windows[key] : nil;
         GHCellView *view = viewOf(win);
+        if ([kind isEqual:@"focus"]) clearConfirmedFocus();
         if (view && [view.cell[@"pid"] isEqual:msg[@"pid"]]) {
             if ([kind isEqual:@"focus"]) {
                 [view clearPendingKeys];
@@ -2073,6 +2199,7 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
             }
         }
     } else if ([msg[@"redirected"] isKindOfClass:NSDictionary.class] && windows) {
+        clearConfirmedFocus();
         NSDictionary *redir = msg[@"redirected"];
         NSString *from = [redir[@"from"] isKindOfClass:NSString.class] ? redir[@"from"] : nil;
         NSWindow *fromWin = from ? windows[from] : nil;
