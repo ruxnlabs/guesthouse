@@ -8,6 +8,24 @@ The miniport allows four sessions per process, sixteen total and one exchange at
 
 This path copies packed NV12 into the selected texture array slice. It does not negotiate P010, IOSurface handles, encryption or downsampling. H.264 and HEVC remain available through the separate Media Foundation transform.
 
+## What ran in Windows
+
+On 23 December 2026 a Windows 11 26H2 ARM64 clone on an M6 ran the test-signed full driver. All three active files matched the installed test package. The Windows runtime rejected `PLAYBACK_NORMAL` in `D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO.Usage` with `E_UNEXPECTED` at the first buffer, before calling the create DDI. With `D3D10_DDI_USAGE_DYNAMIC` the runtime allocated the decoder buffers and opened the decoder. The Mac helper reported hardware decode for each codec.
+
+Each visible picture had the same NV12 hash as the software reference. The table gives mean milliseconds per submitted picture for the two D3D11 entry points in separate runs with package 0.4.5.4. It includes the host round trip and upload, excludes staging readback and hashing and counts AV1 hidden pictures as submissions. These figures do not measure display rate.
+
+| Clip | Visible pictures per run | SubmitDecoderBuffers | SubmitDecoderBuffers1 |
+| --- | ---: | ---: | ---: |
+| VP9 1280 × 720, 60 fps | 120 | 1.125 | 1.119 |
+| VP9 3840 × 2160, 60 fps test pattern | 120 | 11.595 | 11.592 |
+| AV1 3840 × 2160, 60 fps | 360 | 10.095 | 9.859 |
+
+The 320 × 192 tests matched all 60 H.264 frames and all 60 HEVC frames with each of the two short-term reference layouts. Two concurrent processes each matched the full 720p VP9 clip and, in a second run, the full 4K AV1 clip. For both codecs a process terminated with code 77 in its third submit and the next process matched ten pictures. A separate process killed during AV1 playback left a closed session in the host log and a fresh decoder worked. Stopping the VM during another AV1 run and starting it again gave a fresh helper and ten matching pictures of each codec. These runs did not measure kernel pool usage or exercise sleep and resume, WoW64, Chrome, WebView2, Electron, VLC or mpv.
+
+The Microsoft VP9 and AV1 extensions clear output views while starting up. The original clear path misread a video view as a graphics view and faulted in the driver. Package 0.4.5.4 clears luma and chroma separately. The probe checked a whole slice and a subrectangle against the expected Y, U and V bytes. With a D3D11 manager the source reader chose `msvp9dec_store.dll` and `av1decodermft_store.dll`. Both returned 16 NV12 decoder-bound textures. The driver logged completed submissions and the helper reported `hardware yes`. With no manager both returned 16 samples in system memory.
+
+Edge 159.0.4402.78 played the local WebM files to the end with the browser sandbox enabled and a fresh profile for each file. Edge's DevTools Media events reported `kVideoDecoderName=D3D11VideoDecoder` and `kIsPlatformVideoDecoder=true` for both. The helper logged `hardware yes` in decode order for VP9 at 1280 × 720 and AV1 at 3840 × 2160. In that run the page reported 36 dropped frames out of 120 for VP9 and 58 out of 360 for AV1. The checks established decoder selection and reached the end of playback. They did not compare the browser's displayed pixels with the reference or establish smooth 60 fps presentation.
+
 ## Test in a disposable Windows ARM64 clone
 
 Use a clone with the matching full Kosmodrom graphics package and KosmStream already installed. Leave the host application, bus driver, Media Foundation registration, port permissions and the other graphics DLLs as they are. Reserve the files below for that clone. No signing key or kit file needs to cross machines.
@@ -50,7 +68,7 @@ Individual tests can also run from a normal user account.
 .\d3d11vdec.exe vp9 vp9_720p60.vp9 1280 720 10
 ```
 
-`--two` starts a second process using SubmitDecoderBuffers1 and waits for both decoders to open. Compare both sequences. `--exit` deliberately terminates the first process during its third submission with code 77. The next process must open and decode. Also try pausing and resuming during playback, probing while `vtprobe.exe --play` holds the stream and after it exits, and playing a clear VP9 or AV1 clip with the browser sandbox enabled. Check the codec and selected decoder in `edge://media-internals` or `chrome://media-internals`. A profile list alone does not establish hardware playback. Discard the clone after testing to remove its temporary trust and driver changes.
+`--clear` checks the contents of two decoder views after full and partial clears before decoding the first picture. `--two` starts a second process using SubmitDecoderBuffers1 and waits for both decoders to open. Compare both sequences. `--exit` deliberately terminates the first process during its third submission with code 77. The next process must open and decode. Also try pausing and resuming during playback, probing while `vtprobe.exe --play` holds the stream and after it exits, and playing a clear VP9 or AV1 clip with the browser sandbox enabled. Check the codec and selected decoder in `edge://media-internals` or `chrome://media-internals`. A profile list alone does not establish hardware playback. Discard the clone after testing to remove its temporary trust and driver changes.
 
 ## Identify the decoder in Windows
 
@@ -69,7 +87,7 @@ foreach ($codec in 'vp9','av1') {
 }
 ```
 
-For Edge, put each HTML file beside its matching WebM file and open it with a fresh local profile. Keep the sandbox enabled. The page title shows playback time, total frames and drops. For example, from a normal user session run the following for `vp9` and `av1`.
+For Edge, put each HTML file beside its matching WebM file and open it with a fresh local profile. Keep the sandbox enabled. The page title shows playback time, total frames and drops. Check `kVideoDecoderName` and `kIsPlatformVideoDecoder` in `edge://media-internals` for that player, or in the DevTools Media panel. The log file alone did not include these fields on Edge 159. For example, from a normal user session run the following for `vp9` and `av1`.
 
 ```powershell
 $codec = 'vp9'
@@ -87,7 +105,8 @@ D=guest/drivers/windows-pvg/ruxnwddm
 T=tests/windows-pvg
 inc="$ROOT/.tools/llvm-mingw/generic-w64-mingw32/include"
 LLD_LINK="$ROOT/.tools/llvm-mingw/bin/lld-link" sh "$D/build.sh" "$ROOT"
-sh mac/vdec/build.sh "$ROOT"
+CARGO_TARGET_DIR="$ROOT/cargo" cargo build --locked --release -j3 -p guesthouse-vdec-mac
+cp "$ROOT/cargo/release/guesthouse-vdec" "$ROOT/guesthouse-vdec"
 python3 "$T/dxva-media.py" "$FFMPEG" "$S" "$ROOT"
 python3 "$T/av1-index.py" "$FFMPEG" "$S/av1_4k60.av1" 3840 2160 "$ROOT/av1_4k60.av1.dxva"
 cc -std=c17 -O2 -Wall -Wextra -Werror -idirafter "$inc" -dynamiclib "$T/dxva-host.c" -o "$ROOT/dxva-host.dylib"
@@ -104,5 +123,7 @@ done
 ```
 
 `dxva-media.py` remuxes the 60 fps examples and generates a two-second 4K60 VP9 test pattern with libvpx. Generate the hashes again when changing encoders. `dxva-nal.py` writes DXN1 indices with 32-bit little-endian width, height and codec followed by records with byte offset, data length, picture structure size, slice control length and the two DXVA structures.
+
+Use the development VM launcher with `GUESTHOUSE_VDEC` pointing to this helper when testing the hardware and frame count log messages. The installed signed launcher selects its bundled helper. Leave the app bundle unchanged.
 
 The harness substitutes a local socket for the Windows kernel transport. For the VP9 fixture it also opens 16 sessions with simulated device and process identities, rejects the seventeenth and checks recovery from a bad frame, a partial upload and unread pictures. It compares all visible NV12 bytes, including show-existing frames, and writes FNV-1a hashes into `ROOT`. For the two example clips the first and last hashes are `414be6d21388feb6` and `e0f2d1dfe01cee7c` (120 VP9 pictures), `050c691807c436cc` and `cac7275ceb64a5cb` (360 AV1 pictures). The short-slice tests encode 60 pictures with each encoder and use constructed DXVA parameters for those settings. The HEVC test also moves each short-term reference set into the DXVA picture list and replaces the set in the slice with an index. The comparison does not exercise the Windows runtime or the texture upload.
