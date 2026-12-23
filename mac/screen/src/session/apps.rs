@@ -154,6 +154,12 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
         b"command" => Event::Command(id),
         b"focus" => Event::Ask(Request::Focus { id }),
         b"blur" => Event::Ask(Request::Blur),
+        b"text" => {
+            if id.is_empty() || id.encode_utf16().count() > 128 || id.chars().any(char::is_control) {
+                return;
+            }
+            Event::Ask(Request::Text { text: id })
+        }
         b"minimize" => Event::Ask(Request::Minimize { id }),
         b"restore" => Event::Ask(Request::Restore { id }),
         b"close" => Event::Ask(Request::Close { id }),
@@ -171,13 +177,24 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gh_apps_point(ctx: *mut c_void, id: *const c_char, x: f64, y: f64, w: f64, h: f64) {
     let Some(s) = (unsafe { callbacks::weak_session(ctx) }) else { return };
+    if s.status.lock().unwrap().state == "paused" {
+        return;
+    }
     let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
     let model = s.cells.lock().unwrap();
     let Some(cell) = model.get(&id) else { return };
     let screen = model.screen();
     let p = cells::guest_point(cell, Surface { w, h }, x, y, screen);
     drop(model);
-    unsafe { cb_mouse_move(ctx, p.x.into(), p.y.into(), screen.w.into(), screen.h.into()) }
+    let pic = s.frames.lock().unwrap().picture_size;
+    let mut inp = s.input.lock().unwrap();
+    if !inp.pointer_taken
+        && let Some((pw, ph)) = pic
+        && let Some(conn) = inp.conn.as_mut()
+        && let Some((px, py)) = conn.pointer(p.x.into(), p.y.into(), screen.w.into(), screen.h.into(), pw, ph)
+    {
+        s.fast_input.record_appkit_abs(px, py);
+    }
 }
 
 struct Update(Arc<ScreenSession>, String, Option<Model>, mpsc::Sender<()>);
@@ -187,7 +204,28 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
         if let Some(model) = model {
             *s.cells.lock().unwrap() = model;
         }
+        let active =
+            s.apps.load(Ordering::Acquire) && s.cells.lock().unwrap().desktop_now() == Desktop::Normal;
+        let switched = {
+            let mut inp = s.input.lock().unwrap();
+            let changed = inp.apps_active != active;
+            if changed {
+                inp.apps_active = active;
+                inp.pointer_inside = false;
+                inp.apps_cursor_inside = false;
+                inp.live_resizing = false;
+                inp.release_chord = crate::chord::ReleaseChord::default();
+                if active {
+                    inp.give_pointer_back(s.ui);
+                    s.fast_input.set_pointer_taken(false);
+                }
+            }
+            changed
+        };
         unsafe { gh_apps_update(s.ui, cstr(&body).as_ptr()) }
+        if switched {
+            s.sync_metal_cursor();
+        }
         if !s.apps.load(Ordering::Acquire) {
             // A new pool can arrive just before Show Screen, without its first frame.
             {
@@ -1466,5 +1504,51 @@ mod tests {
                 show_screen: false,
             }
         );
+    }
+
+    #[test]
+    fn app_windows_blur_serializes_and_older_helper_refusal_is_harmless() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let mut session = Session::new(socket, program("notepad.exe").unwrap());
+        session.ask(Request::Blur).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), json!({"t":"blur","n":1}));
+        // An older helper that does not know "blur" answers ok:false; the session continues cleanly.
+        let now = Instant::now();
+        assert!(session.connection.receive("ready", now).unwrap().is_none());
+        let hello = cells::hello_line("s1", Size { w: 1920, h: 1080 }, 150);
+        assert!(matches!(session.connection.receive(&hello, now), Ok(Some(GuestMessage::Hello(_)))));
+        let refusal = cells::answer_line(1, false, "this helper does not know the request blur");
+        let msg = session.connection.receive(&refusal, now).unwrap().unwrap();
+        let GuestMessage::Answer(a) = msg else { panic!("expected answer") };
+        assert!(
+            !a.ok
+                && !session.catalog.contains_key(&a.re)
+                && !session.icons.contains_key(&a.re)
+                && !session.launches.contains(&a.re)
+        );
+    }
+
+    #[test]
+    fn app_windows_text_serializes_unicode_and_older_helper_refusal_is_harmless() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let mut session = Session::new(socket, program("notepad.exe").unwrap());
+        session.ask(Request::Text { text: "@é€😀".into() }).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"t":"text","n":1,"text":"@é€😀"})
+        );
+        let now = Instant::now();
+        assert!(session.connection.receive("ready", now).unwrap().is_none());
+        let hello = cells::hello_line("s1", Size { w: 1920, h: 1080 }, 150);
+        assert!(matches!(session.connection.receive(&hello, now), Ok(Some(GuestMessage::Hello(_)))));
+        let refusal = cells::answer_line(1, false, "this helper does not know the request text");
+        let GuestMessage::Answer(a) = session.connection.receive(&refusal, now).unwrap().unwrap() else {
+            panic!("expected answer")
+        };
+        assert!(!a.ok && !session.launches.contains(&a.re));
     }
 }

@@ -14,7 +14,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
 
 // A window is told of once its size has stood for a moment and its cell holds all of it. The dialog that opens a file
@@ -381,7 +383,7 @@ impl Helper {
         let kind = text(r, "t");
         // A side connection looks and starts programs. What changes a window belongs to the driving connection.
         if link.side
-            && ["focus", "blur", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
+            && ["focus", "blur", "text", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
                 .contains(&kind.as_str())
         {
             answer(link, n, false, &format!("a side connection cannot {kind} a window"));
@@ -402,6 +404,7 @@ impl Helper {
                 self.blur();
                 answer(link, n, true, "");
             }
+            "text" => self.type_text(link, n, r),
             "minimize" => self.wait(link, n, "minimize", r),
             "restore" => self.wait(link, n, "restore", r),
             "resize" => self.wait(link, n, "resize", r),
@@ -429,6 +432,39 @@ impl Helper {
         let desktop = shell_window();
         if desktop != 0 && self.cells.contains(foreground_window()) {
             give_focus(desktop);
+        }
+    }
+
+    // Types Unicode characters into the foreground Osmose window via KEYEVENTF_UNICODE, so Option
+    // characters, dead keys and input methods work regardless of Windows' keyboard layout.
+    fn type_text(&mut self, link: &Arc<Link>, n: i64, r: &Value) {
+        if self.desktop_kind != "normal" || !self.cells.contains(foreground_window()) {
+            answer(link, n, false, "no app window has the focus");
+            return;
+        }
+        let value = text(r, "text");
+        let units: Vec<u16> = value.encode_utf16().collect();
+        if units.is_empty() || units.len() > 128 || value.chars().any(char::is_control) {
+            answer(link, n, false, "invalid text");
+            return;
+        }
+        let mut events = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            let key = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: 0, wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                },
+            };
+            events.push(key(KEYEVENTF_UNICODE));
+            events.push(key(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        // SAFETY: `events` is a contiguous array of initialized Win32 INPUT structs.
+        let sent = unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
+        if sent == events.len() as u32 {
+            answer(link, n, true, "");
+        } else {
+            answer(link, n, false, "Windows did not take the text");
         }
     }
 

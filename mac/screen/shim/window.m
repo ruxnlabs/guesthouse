@@ -12,15 +12,7 @@ static GHAppDelegate *gAppDelegate = nil;
     [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory
                                      : NSApplicationActivationPolicyRegular];
 
-    NSMenu *mainMenu = [[NSMenu alloc] init];
-    NSMenuItem *appItem = [[NSMenuItem alloc] init];
-    NSMenu *appMenu = [[NSMenu alloc] init];
-    [appMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
-    [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"Quit Guesthouse Screen" action:@selector(terminate:) keyEquivalent:@"q"];
-    appItem.submenu = appMenu;
-    [mainMenu addItem:appItem];
-    NSApp.mainMenu = mainMenu;
+    NSApp.mainMenu = GHAppsBuildMainMenu();
 
     if (self.onReady) self.onReady(self.readyCtx);
 
@@ -363,6 +355,7 @@ bool gh_screen_test_drag_boundary(void) {
                 GHScreenView *v = weakSelf;
                 if (!v || !v.cb.on_window_key_changed) return;
                 BOOL active = [notification.name isEqual:NSApplicationDidBecomeActiveNotification];
+                if (GHAppsActive()) GHAppsApplicationActiveChanged(active, v.cb);
                 v.cb.on_window_key_changed(v.cb.ctx, active && (focusedViewer(v.window) || GHAppWindowFocused()));
                 [v.fastInput updateFocusState];
             }];
@@ -493,12 +486,14 @@ bool gh_screen_test_drag_boundary(void) {
 }
 
 - (void)mouseEntered:(NSEvent *)event {
+    if (GHAppsActive() && !self.window.visible) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [_pillView updatePointer:p inside:YES pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, true, p.x, p.y);
 }
 
 - (void)mouseExited:(NSEvent *)event {
+    if (GHAppsActive() && !self.window.visible) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [_pillView updatePointer:p inside:NO pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, p.x, p.y);
@@ -565,7 +560,8 @@ bool gh_screen_test_drag_boundary(void) {
     if (!_captured) { [super scrollWheel:event]; return; }
     uint32_t gesture = 0;
     if ((event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) != 0) gesture = 1;
-    else if (((event.phase | event.momentumPhase) & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) gesture = 2;
+    else if ((event.phase & NSEventPhaseCancelled) != 0 ||
+             (event.momentumPhase & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) gesture = 2;
     if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas, gesture);
 }
 
@@ -641,15 +637,22 @@ bool gh_screen_test_drag_boundary(void) {
     [self beginDraggingSessionWithItems:items event:event source:self];
 }
 
-- (NSArray<NSURL *> *)droppedURLs:(id<NSDraggingInfo>)sender {
-    NSInteger change = sender.draggingPasteboard.changeCount;
-    if (!GHShareableBoard(sender.draggingPasteboard)) return @[];
-    NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-    if (change != sender.draggingPasteboard.changeCount) return @[];
+NSArray<NSURL *> *GHDroppedFileURLsFromPasteboard(NSPasteboard *board) {
+    if (!board) return @[];
+    NSInteger change = board.changeCount;
+    if (!GHShareableBoard(board)) return @[];
+    NSArray *urls = [board readObjectsForClasses:@[[NSURL class]]
+                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (change != board.changeCount) return @[];
     NSMutableArray<NSURL *> *out = [[NSMutableArray alloc] init];
     for (NSURL *u in urls) if (u.isFileURL) [out addObject:u];
     return out;
 }
+
+NSArray<NSURL *> *GHDroppedFileURLs(id<NSDraggingInfo> sender) {
+    return GHDroppedFileURLsFromPasteboard(sender.draggingPasteboard);
+}
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
         !_cb.on_drop_files || ![sender.draggingPasteboard.types containsObject:NSPasteboardTypeFileURL])
@@ -657,7 +660,7 @@ bool gh_screen_test_drag_boundary(void) {
     return NSDragOperationCopy;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    NSArray<NSURL *> *urls = [self droppedURLs:sender];
+    NSArray<NSURL *> *urls = GHDroppedFileURLs(sender);
     if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
         !urls.count || !_cb.on_drop_files) return NO;
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];

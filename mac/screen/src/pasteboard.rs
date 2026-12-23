@@ -120,7 +120,12 @@ impl Bridge {
         self.port.supports(DROP)
     }
 
-    pub fn prepare(&mut self, paths: Vec<PathBuf>, copy: Option<i64>) -> Result<Job, String> {
+    pub fn prepare(
+        &mut self,
+        paths: Vec<PathBuf>,
+        copy: Option<i64>,
+        to_desktop: bool,
+    ) -> Result<Job, String> {
         if !self.focused || !policy(&self.settings).sends(if copy.is_some() { FILES } else { DROP }) {
             return Err("File sharing in this direction is off".into());
         }
@@ -139,6 +144,13 @@ impl Bridge {
         let port = Arc::clone(&self.port);
         self.cancel();
         self.prepared = Arc::downgrade(&transfer);
+        let done = if copy.is_some() {
+            "Copied to Windows clipboard"
+        } else if to_desktop {
+            "Copied to Windows Desktop"
+        } else {
+            "Copied to Windows"
+        };
         Ok(Job::new(transfer, move |transfer| {
             let cancelled =
                 || transfer.cancelled() || !port.enabled() || copy.is_some_and(|count| change() != count);
@@ -152,7 +164,7 @@ impl Bridge {
             }
             let id = port.send_transfer(kind, data, transfer.clone())?;
             transfer.wait(id, false, Duration::from_secs(30))?;
-            Ok(if copy.is_some() { "Copied to Windows clipboard" } else { "Copied to Windows" }.into())
+            Ok(done.into())
         }))
     }
 
@@ -558,6 +570,53 @@ fn progress_distinguishes_sending_from_guest_confirmation() {
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn drop_respects_drag_settings_and_reports_desktop_destination() {
+    use std::io::{BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("hello.txt");
+    std::fs::write(&sample, b"hi").unwrap();
+    let settings = tmp.path().join("machine.json");
+    let socket = tmp.path().join("clip");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut bridge = Bridge::open(socket.to_str().unwrap(), settings.clone());
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut reader = BufReader::new(peer.try_clone().unwrap());
+    peer.write_all(format!("{{\"hello\":2,\"start\":true,\"kinds\":[\"text\",\"{DROP}\"]}}\n").as_bytes())
+        .unwrap();
+    let hello = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    assert!(hello.contains("\"hello\":2"));
+    bridge.set_focus(true);
+    // Drag off, clipboard off, or plain-text-only must refuse the drop.
+    for json in [
+        r#"{"clipboard":false}"#,
+        r#"{"clipboard":true,"clipboard_drag_to_guest":false}"#,
+        r#"{"clipboard":true,"clipboard_plain_text":true}"#,
+        r#"{"clipboard":true,"clipboard_to_guest":"off"}"#,
+    ] {
+        std::fs::write(&settings, json).unwrap();
+        let err = bridge.prepare(vec![sample.clone()], None, false).err().unwrap();
+        assert_eq!(err, "File sharing in this direction is off");
+    }
+    std::fs::write(&settings, r#"{"clipboard":true,"clipboard_drag_to_guest":true}"#).unwrap();
+    for (to_desktop, expected) in [(false, "Copied to Windows"), (true, "Copied to Windows Desktop")] {
+        let job = bridge.prepare(vec![sample.clone()], None, to_desktop).unwrap();
+        let handle = thread::spawn(move || (job.run)());
+        let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+        let header: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let id = header["data"]["id"].as_u64().unwrap();
+        let size = header["data"]["bytes"].as_u64().unwrap() as usize;
+        assert_eq!(header["data"]["kind"].as_str(), Some(DROP));
+        let mut body = vec![0u8; size];
+        reader.read_exact(&mut body).unwrap();
+        peer.write_all(format!("{{\"took\":{id}}}\n").as_bytes()).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), expected);
     }
 }
 
