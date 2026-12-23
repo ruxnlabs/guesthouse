@@ -140,5 +140,10 @@ mod tests {
         agent.tick_room(now + AGAIN * 3);
         assert!(heard.recv_timeout(QUIET).is_err());
         assert!(viewer.is_large());
+
+        // The machine goes off under it: its next run is not given a size for that.
+        agent.clear_up("roomy", 0, &run, false, || {});
+        assert!(!screen_size::is_large(&run));
+        assert!(Room::take(&run, Duration::ZERO).unwrap().is_none(), "the lock is still the viewer's");
     }
 }

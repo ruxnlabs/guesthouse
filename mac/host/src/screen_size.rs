@@ -186,7 +186,7 @@ pub struct Room {
 
 /// In a machine's run folder while its guest has Osmose's screen size. Without a `Room` held too,
 /// the viewer went without giving the size back.
-const LEFT_FILE: &str = "osmose-size";
+pub(crate) const LEFT_FILE: &str = "osmose-size";
 /// What `Room` locks. It stays, as a lock on a file that was replaced holds nobody off.
 const LOCK_FILE: &str = "osmose-size.lock";
 

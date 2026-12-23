@@ -80,6 +80,8 @@ impl Agent {
             guest_files::KOSM_STREAM_SHM_FILE,
             guest_files::KOSM_STREAM_WAKE_FILE,
             guest_files::KOSM_DROP_SPACE_WAKE_FILE,
+            // The next run begins with its own size.
+            crate::screen_size::LEFT_FILE,
         ] {
             let _ = fs::remove_file(run_dir.join(file));
         }
