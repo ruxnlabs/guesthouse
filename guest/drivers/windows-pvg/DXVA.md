@@ -12,9 +12,9 @@ This path copies packed NV12 into the selected texture array slice. It does not 
 
 Use a clone with the matching full Kosmodrom graphics package and KosmStream already installed. Leave the host application, bus driver, Media Foundation registration, port permissions and the other graphics DLLs as they are. Reserve the files below for that clone. No signing key or kit file needs to cross machines.
 
-1. Copy the following into a fresh `C:\dxva` directory. From `ROOT/build/ruxnwddm` take `ruxnwddm.sys`, `ruxnumd.dll` (ARM64X), `ruxnumd32.dll` and `d3d11vdec.exe`. Add [d3d11vdec-sign.ps1](../../../tests/windows-pvg/d3d11vdec-sign.ps1) and [d3d11vdec-check.ps1](../../../tests/windows-pvg/d3d11vdec-check.ps1). For the examples below include `vp9_720p60.vp9`, its `.idx` and `.hashes`, plus `av1_4k60.av1`, its `.dxva` and `.hashes` on an AV1 Mac.
+1. Copy the following into a fresh `C:\dxva` directory. From `ROOT/build/ruxnwddm` take `ruxnwddm.sys`, `ruxnumd.dll` (ARM64X), `ruxnumd32.dll`, `d3d11vdec.exe` and `dxva-reader.exe`. Add [d3d11vdec-sign.ps1](../../../tests/windows-pvg/d3d11vdec-sign.ps1) and [d3d11vdec-check.ps1](../../../tests/windows-pvg/d3d11vdec-check.ps1). For the examples below include `vp9_720p60.vp9`, its `.idx` and `.hashes`, plus `av1_4k60.av1`, its `.dxva` and `.hashes` on an AV1 Mac. Optional tests use `vp9_4k60.vp9` with its `.idx` and `.hashes` and `h264.nal`, `hevc.nal` and `hevc-sps.nal` with a `.dxva` and `.hashes` per stream.
 2. Use elevated Windows PowerShell. If [test signing](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option) is off, run `bcdedit.exe /set testsigning on` and restart the clone. If Secure Boot policy prevents this, use a test clone configured for test signing. Do not change the original VM.
-3. In the clone run the commands below. The first script exports the installed display package to `original`, copies it to `driver` and replaces only the three driver binaries. It creates a seven-day, non-exportable signing key in the clone, [trusts the public certificate locally](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-test-certificate-on-a-test-computer), signs the three files, rebuilds `ruxnwddm-full.cat` over the resulting package and signs the catalog. The test executable stays outside the package.
+3. In the clone run the commands below. The first script exports the installed display package to `original`, copies it to `driver` and replaces only the three driver binaries. It creates a seven-day, non-exportable signing key in the clone, [trusts the public certificate locally](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-test-certificate-on-a-test-computer), signs the three files, rebuilds `ruxnwddm-full.cat` over the resulting package and signs the catalog. Each test executable stays outside the package.
 
 ```powershell
 Set-Location C:\dxva
@@ -52,6 +52,32 @@ Individual tests can also run from a normal user account.
 
 `--two` starts a second process using SubmitDecoderBuffers1 and waits for both decoders to open. Compare both sequences. `--exit` deliberately terminates the first process during its third submission with code 77. The next process must open and decode. Also try pausing and resuming during playback, probing while `vtprobe.exe --play` holds the stream and after it exits, and playing a clear VP9 or AV1 clip with the browser sandbox enabled. Check the codec and selected decoder in `edge://media-internals` or `chrome://media-internals`. A profile list alone does not establish hardware playback. Discard the clone after testing to remove its temporary trust and driver changes.
 
+## Identify the decoder in Windows
+
+With the Graphics Tools feature installed, `d3d11vdec.exe --debug` enables the D3D11 debug layer and includes its last messages on a failed HRESULT. For a trace without that feature set `RUXNUMD_LOG` to a fresh writable file before starting the process. Leave it unset for timing runs.
+
+Run the source reader as the signed-in user so it can find the installed video extensions. Use the local MP4 files made below. The reader prints the name of each transform module and counts samples with an ID3D11Texture2D and the decoder bind flag. An upload can also produce a texture. Check for actual decoder submissions in the UMD log and a hardware session in the host's `vdec.out`.
+
+```powershell
+foreach ($codec in 'vp9','av1') {
+    $file = (Resolve-Path ".\$codec.mp4").Path
+    $env:RUXNUMD_LOG = "$PWD\$codec-$PID-umd.txt"
+    .\dxva-reader.exe $file
+    Select-String -Path $env:RUXNUMD_LOG -Pattern 'DXVA opened|DXVA end|DXVA destroy'
+    Remove-Item Env:\RUXNUMD_LOG
+    .\dxva-reader.exe $file --no-manager
+}
+```
+
+For Edge, put each HTML file beside its matching WebM file and open it with a fresh local profile. Keep the sandbox enabled. The page title shows playback time, total frames and drops. For example, from a normal user session run the following for `vp9` and `av1`.
+
+```powershell
+$codec = 'vp9'
+$url = [uri](Resolve-Path ".\$codec.html").Path
+$dir = Join-Path $env:TEMP ("dxva-" + [guid]::NewGuid())
+& 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$dir" --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --autoplay-policy=no-user-gesture-required --enable-logging "--log-file=$dir.log" '--vmodule=*/media/*=3' $url.AbsoluteUri
+```
+
 ## Reproduce the reference files on macOS
 
 Start at the repository root with `ROOT` pointing at the build root, `S` at the samples and `FFMPEG` at FFmpeg with the trace_headers bitstream filter. Use Python 3.10 or later with PyAV, NumPy, libvpx, dav1d, libx264 and libx265. The VP9 and AV1 files each have a sibling `.idx` with byte offset, length and presentation time per packet. `av1-index.py` extracts picture parameters and tile positions for fixed-size, single-tile test clips. The driver accepts multiple tiles. The AV1 sidecar begins with DXA1 and two little-endian 32-bit dimensions, then a 32-bit file offset, 32-bit length and a 912-byte DXVA picture per record. A zero length selects an existing view.
@@ -62,9 +88,11 @@ T=tests/windows-pvg
 inc="$ROOT/.tools/llvm-mingw/generic-w64-mingw32/include"
 LLD_LINK="$ROOT/.tools/llvm-mingw/bin/lld-link" sh "$D/build.sh" "$ROOT"
 sh mac/vdec/build.sh "$ROOT"
+python3 "$T/dxva-media.py" "$FFMPEG" "$S" "$ROOT"
 python3 "$T/av1-index.py" "$FFMPEG" "$S/av1_4k60.av1" 3840 2160 "$ROOT/av1_4k60.av1.dxva"
 cc -std=c17 -O2 -Wall -Wextra -Werror -idirafter "$inc" -dynamiclib "$T/dxva-host.c" -o "$ROOT/dxva-host.dylib"
 python3 "$T/dxva-host.py" "$ROOT" "$S/vp9_720p60.vp9" 1280 720
+python3 "$T/dxva-host.py" "$ROOT" "$ROOT/vp9_4k60.vp9" 3840 2160
 python3 "$T/dxva-host.py" "$ROOT" "$S/av1_4k60.av1" 3840 2160 "$ROOT/av1_4k60.av1.dxva"
 python3 "$T/dxva-nal.py" "$ROOT" h264
 python3 "$T/dxva-nal.py" "$ROOT" hevc "$FFMPEG"
@@ -74,5 +102,7 @@ for test in vdec-mux dxva-mutate; do
     "$ROOT/$test"
 done
 ```
+
+`dxva-media.py` remuxes the 60 fps examples and generates a two-second 4K60 VP9 test pattern with libvpx. Generate the hashes again when changing encoders. `dxva-nal.py` writes DXN1 indices with 32-bit little-endian width, height and codec followed by records with byte offset, data length, picture structure size, slice control length and the two DXVA structures.
 
 The harness substitutes a local socket for the Windows kernel transport. For the VP9 fixture it also opens 16 sessions with simulated device and process identities, rejects the seventeenth and checks recovery from a bad frame, a partial upload and unread pictures. It compares all visible NV12 bytes, including show-existing frames, and writes FNV-1a hashes into `ROOT`. For the two example clips the first and last hashes are `414be6d21388feb6` and `e0f2d1dfe01cee7c` (120 VP9 pictures), `050c691807c436cc` and `cac7275ceb64a5cb` (360 AV1 pictures). The short-slice tests encode 60 pictures with each encoder and use constructed DXVA parameters for those settings. The HEVC test also moves each short-term reference set into the DXVA picture list and replaces the set in the slice with an index. The comparison does not exercise the Windows runtime or the texture upload.
