@@ -25,6 +25,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
 
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/vdec-mux.c" -o "$work/vdec-mux"
+"$work/vdec-mux"
+
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
 wm="$drv/dxmt-win"

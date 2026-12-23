@@ -121,6 +121,7 @@ static NTSTATUS add_device(PDEVICE_OBJECT pdo, PVOID *context)
 	if (!a)
 		return STATUS_NO_MEMORY;
 	a->pdo = pdo;
+	KeInitializeEvent(&a->video_gate, SynchronizationEvent, TRUE);
 	a->adapter_power = PowerDeviceD0;
 	a->monitor_power = PowerDeviceD0;
 	a->source_visible = TRUE;
@@ -144,6 +145,7 @@ static NTSTATUS remove_device(PVOID context)
 	RUXNWDDM_ADAPTER *a = context;
 
 	if (a) {
+		ruxnwddm_video_stop(a, TRUE);
 		// The display's client goes with the adapter; every program's
 		// client went with its kernel device.
 		if (a->pvg && a->pvg->display_client)

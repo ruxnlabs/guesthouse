@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT
+// One exclusive stream. Finish the whole exchange before another caller
+// can use it, even when the picture is too big for the requested texture.
+#ifndef RUXN_VDEC_MUX_H
+#define RUXN_VDEC_MUX_H
+
+#include "vdec_request.h"
+
+#define VIDEO_SESSIONS 16
+#define VIDEO_PER_PROCESS 4
+#define VIDEO_PROCESS_BYTES (64u << 20)
+#define VIDEO_POOL_BYTES (192u << 20)
+
+struct video_session {
+	const void *device, *process;
+	uint32_t token, host, width, height;
+	uint8_t *data;
+	uint32_t capacity, total, used, ready;
+};
+
+struct video_mux {
+	struct video_session sessions[VIDEO_SESSIONS];
+	uint32_t serial, profiles;
+	uint64_t stamp;
+	void *io;
+	int (*transfer)(void *io, int write, void *data, uint32_t len);
+	void *(*alloc)(uint32_t len);
+	void (*release)(void *data);
+};
+
+enum video_result { VIDEO_OK, VIDEO_INVALID, VIDEO_BUSY, VIDEO_REJECTED, VIDEO_LOST };
+
+static void video_free(struct video_mux *m, struct video_session *s)
+{
+	if (s->data) m->release(s->data);
+	s->data = NULL;
+	s->capacity = s->total = s->used = s->ready = 0;
+}
+
+static void video_reset(struct video_mux *m)
+{
+	for (int i = 0; i < VIDEO_SESSIONS; i++) {
+		video_free(m, &m->sessions[i]);
+		m->sessions[i] = (struct video_session){0};
+	}
+	m->profiles = 0;
+}
+
+static int video_active(const struct video_mux *m)
+{
+	for (int i = 0; i < VIDEO_SESSIONS; i++)
+		if (m->sessions[i].device) return 1;
+	return 0;
+}
+
+static int video_read(struct video_mux *m, struct vdec_msg_hdr *r)
+{
+	return m->transfer(m->io, 0, r, sizeof(*r)) && r->magic == VDEC_MAGIC;
+}
+
+static int video_close(struct video_mux *m, uint32_t host)
+{
+	struct vdec_msg_hdr q = { .magic = VDEC_MAGIC, .cmd = VDEC_CMD_CLOSE, .session_id = host }, r;
+
+	return m->transfer(m->io, 1, &q, sizeof(q)) && video_read(m, &r) &&
+	       r.session_id == host && !r.payload_len && (r.cmd == VDEC_RSP_DONE || r.cmd == VDEC_RSP_ERR);
+}
+
+static enum video_result video_drop(struct video_mux *m, struct video_session *s)
+{
+	uint32_t host = s->host;
+	video_free(m, s);
+	*s = (struct video_session){0};
+	return video_close(m, host) ? VIDEO_OK : VIDEO_LOST;
+}
+
+static enum video_result video_exit(struct video_mux *m, const void *device)
+{
+	for (int i = 0; i < VIDEO_SESSIONS; i++)
+		if (m->sessions[i].device == device && video_drop(m, &m->sessions[i]) != VIDEO_OK)
+			return VIDEO_LOST;
+	return VIDEO_OK;
+}
+
+// Only the first OPEN after acquiring the exclusive handle may reset
+// orphaned sessions. Its echoed nonce separates the previous owner's data.
+static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_t w, uint32_t h,
+				    int reset, uint32_t *host)
+{
+	uint64_t stamp = ++m->stamp;
+	struct vdec_msg_hdr q = {
+		.magic = VDEC_MAGIC, .cmd = VDEC_CMD_OPEN, .session_id = reset ? VDEC_OPEN_RESET : 0,
+		.pts_lo = (uint32_t)stamp, .pts_hi = (uint32_t)(stamp >> 32), .w = w, .h = h, .extra = codec,
+	}, r;
+
+	if (!m->transfer(m->io, 1, &q, sizeof(q)) || !video_read(m, &r) || r.payload_len)
+		return VIDEO_LOST;
+	if (r.cmd == VDEC_RSP_ERR && !r.session_id) return VIDEO_REJECTED;
+	if (r.cmd != VDEC_RSP_OK || !r.session_id || r.w != w || r.h != h) return VIDEO_LOST;
+	if (reset && (!(r.extra & VDEC_FEAT_RESET) || r.pts_lo != q.pts_lo || r.pts_hi != q.pts_hi)) {
+		if (!(r.extra & VDEC_FEAT_RESET)) video_close(m, r.session_id);
+		return VIDEO_LOST;
+	}
+	for (int i = 0; i < VIDEO_SESSIONS; i++)
+		if (m->sessions[i].host == r.session_id) return VIDEO_LOST;
+	*host = r.session_id;
+	return VIDEO_OK;
+}
+
+static enum video_result video_probe(struct video_mux *m)
+{
+	static const uint32_t codecs[] = { VDEC_CODEC_VP9, VDEC_CODEC_AV1 };
+
+	for (unsigned i = 0; i < sizeof(codecs) / sizeof(*codecs); ++i) {
+		uint32_t host;
+		enum video_result rc = video_open(m, codecs[i], 1280, 720, !m->profiles, &host);
+		if (rc == VIDEO_REJECTED) continue;
+		if (rc != VIDEO_OK || !video_close(m, host)) return VIDEO_LOST;
+		m->profiles |= VIDEO_BIT(codecs[i]);
+	}
+	return VIDEO_OK;
+}
+
+static enum video_result video_create(struct video_mux *m, const void *device, const void *process,
+				      struct video_request *q)
+{
+	struct video_session *slot = NULL;
+	unsigned count = 0;
+	uint32_t host;
+
+	if (!video_size(q->width, q->height) || q->codec >= 32 || !(m->profiles & VIDEO_BIT(q->codec)))
+		return VIDEO_INVALID;
+	for (int i = 0; i < VIDEO_SESSIONS; i++) {
+		struct video_session *s = &m->sessions[i];
+		if (!s->device) slot = s;
+		if (s->process == process) count++;
+	}
+	if (!slot || count >= VIDEO_PER_PROCESS) return VIDEO_BUSY;
+	enum video_result rc = video_open(m, q->codec, q->width, q->height, 0, &host);
+	if (rc != VIDEO_OK) return rc;
+	if (!++m->serial) ++m->serial;
+	*slot = (struct video_session){ .device = device, .process = process, .token = m->serial,
+					.host = host, .width = q->width, .height = q->height };
+	q->token = slot->token;
+	return VIDEO_OK;
+}
+
+// One allocation holds first the compressed input and then the raw reply.
+static int video_reserve(struct video_mux *m, struct video_session *s, uint32_t len)
+{
+	uint32_t all = len, own = len;
+	video_free(m, s);
+	for (int i = 0; i < VIDEO_SESSIONS; i++) {
+		all += m->sessions[i].capacity;
+		if (s->process == m->sessions[i].process) own += m->sessions[i].capacity;
+	}
+	if (own > VIDEO_PROCESS_BYTES || all > VIDEO_POOL_BYTES) return 0;
+	s->data = m->alloc(len);
+	if (!s->data) return 0;
+	s->capacity = len;
+	return 1;
+}
+
+static enum video_result video_decode(struct video_mux *m, struct video_session *s, struct video_request *q)
+{
+	uint64_t stamp = ++m->stamp;
+	struct vdec_msg_hdr req = {
+		.magic = VDEC_MAGIC, .cmd = VDEC_CMD_DECODE, .session_id = s->host, .payload_len = s->total,
+		.pts_lo = (uint32_t)stamp, .pts_hi = (uint32_t)(stamp >> 32),
+	}, r;
+	if (!m->transfer(m->io, 1, &req, sizeof(req)) || !m->transfer(m->io, 1, s->data, s->total) ||
+	    !video_read(m, &r) || r.session_id != s->host)
+		return VIDEO_LOST;
+	if (r.cmd == VDEC_RSP_FRAME && r.w && r.h && r.w <= VDEC_MAX_SIDE && r.h <= VDEC_MAX_SIDE &&
+	    r.payload_len == video_bytes(r.w, r.h)) {
+		int fits = r.w <= s->width && r.h <= s->height && r.payload_len <= s->capacity &&
+			   r.pts_lo == req.pts_lo && r.pts_hi == req.pts_hi;
+		if (!m->transfer(m->io, 0, fits ? s->data : NULL, r.payload_len)) return VIDEO_LOST;
+		if (fits) {
+			q->width = r.w;
+			q->height = r.h;
+			q->total = s->ready = r.payload_len;
+		}
+		if (!video_read(m, &r) || r.session_id != s->host) return VIDEO_LOST;
+	}
+	if (r.payload_len || (r.cmd != VDEC_RSP_DONE && r.cmd != VDEC_RSP_ERR)) return VIDEO_LOST;
+	if (r.cmd == VDEC_RSP_ERR || !s->ready)
+		return video_drop(m, s) == VIDEO_OK ? VIDEO_REJECTED : VIDEO_LOST;
+	s->used = s->total = 0;
+	return VIDEO_OK;
+}
+
+static enum video_result video_call(struct video_mux *m, const void *device, const void *process,
+				    struct video_request *q, uint8_t *bytes, uint32_t n)
+{
+	if (!device || !process || n > VIDEO_CHUNK || (n && !bytes)) return VIDEO_INVALID;
+	if (q->op == VIDEO_PROBE && !n) {
+		q->codec = m->profiles;
+		return VIDEO_OK;
+	}
+	if (q->op == VIDEO_OPEN && !n) return video_create(m, device, process, q);
+	struct video_session *s = NULL;
+	for (int i = 0; i < VIDEO_SESSIONS; i++) {
+		struct video_session *p = &m->sessions[i];
+		if (p->device == device && p->process == process && p->token == q->token) s = p;
+	}
+	if (!s) return VIDEO_INVALID;
+	if (q->op == VIDEO_CLOSE && !n) return video_drop(m, s);
+	if (!n) return VIDEO_INVALID;
+	if (q->op == VIDEO_PUT) {
+		if (q->total > VDEC_MAX_AU || n > q->total || q->offset > q->total - n) return VIDEO_INVALID;
+		if (!q->offset) {
+			uint32_t size = video_bytes(s->width, s->height);
+			if (!video_reserve(m, s, size > q->total ? size : q->total)) return VIDEO_BUSY;
+			s->total = q->total;
+		}
+		if (s->used != q->offset || q->total != s->total) return VIDEO_INVALID;
+		memcpy(s->data + s->used, bytes, n);
+		s->used += n;
+		return s->used == s->total ? video_decode(m, s, q) : VIDEO_OK;
+	}
+	if (q->op == VIDEO_GET && q->total == s->ready && q->offset == s->used &&
+	    n <= s->ready && s->used <= s->ready - n) {
+		memcpy(bytes, s->data + s->used, n);
+		s->used += n;
+		if (s->used == s->ready) video_free(m, s);
+		return VIDEO_OK;
+	}
+	return VIDEO_INVALID;
+}
+
+#endif
