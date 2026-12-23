@@ -10,8 +10,13 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) GHScreenCallbacks cb;
 @property(nonatomic,copy) NSDictionary *cell;
 @property(nonatomic,strong) CAMetalLayer *picture;
+@property(nonatomic,weak) GHMetalPresenter *presenter;
+@property(nonatomic,strong) GHAppTarget *target;
+@property(nonatomic) BOOL needsOrder;
+@property(nonatomic) BOOL positioned;
 @property(nonatomic,strong) NSImage *icon;
 @property(nonatomic) double ratio;
+@property(nonatomic,strong) NSTimer *resizeTimer;
 @property(nonatomic) BOOL syncing;
 @property(nonatomic,strong) NSEvent *captionDown;
 @property(nonatomic) BOOL draggingCaption;
@@ -29,8 +34,10 @@ static NSMutableDictionary<NSString *, NSString *> *covered;
 static NSString *machineFolder;
 static char *(*appPins)(const char *);
 static NSImage *originalIcon;
-static NSString *lastFocus;
+static __weak NSWindow *lastFocus;
+static __weak NSWindow *wantedFocus;
 static BOOL blocked;
+static BOOL layingOut;
 static BOOL suspended;
 static NSString *connectionNotice;
 static NSWindow *waiting;
@@ -67,6 +74,63 @@ static GHCellView *viewOf(NSWindow *window) {
     return (GHCellView *)window.contentView;
 }
 
+// An occluded layer can wait a second for a drawable on the one thread all windows share.
+static void publishTargets(GHMetalPresenter *presenter, GHScreenCallbacks cb) {
+    if (!windows || layingOut) return;
+    NSMutableArray *targets = [NSMutableArray array];
+    if (!blocked && !NSApp.hidden) {
+        for (NSWindow *win in windows.allValues) {
+            GHAppTarget *target = viewOf(win).target;
+            if (target && win.visible && !win.miniaturized && win.onActiveSpace &&
+                (win.occlusionState & NSWindowOcclusionStateVisible)) [targets addObject:target];
+        }
+    }
+    presenter.appTargets = blocked ? nil : targets;
+    if (cb.on_app_targets) cb.on_app_targets(cb.ctx, targets.count > 0);
+}
+
+static void placeWindows(NSArray<NSWindow *> *ordered);
+static void rememberWindow(NSWindow *win);
+static NSRect insideScreen(NSRect frame, NSRect area);
+
+static void applyFocus(void) {
+    NSWindow *win = wantedFocus;
+    if (!win || win == lastFocus || !NSApp.active || suspended || blocked || layingOut ||
+        !win.visible || win.miniaturized || !viewOf(win).target) return;
+    viewOf(win).syncing = YES;
+    [win makeKeyAndOrderFront:nil];
+    viewOf(win).syncing = NO;
+    if (win.keyWindow) lastFocus = win;
+}
+
+static void watchVisibility(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void (^changed)(NSNotification *) = ^(NSNotification *note) {
+            (void)note;
+            GHCellView *view = viewOf(windows.allValues.firstObject);
+            if (view && !layingOut && !blocked && !NSApp.hidden) placeWindows(windows.allValues);
+            if (view) publishTargets(view.presenter, view.cb);
+            if (view && !layingOut) applyFocus();
+        };
+        for (NSNotificationName name in @[NSApplicationDidHideNotification, NSApplicationDidUnhideNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:NSApp
+                queue:NSOperationQueue.mainQueue usingBlock:changed];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:changed];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
+            object:NSApp queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                (void)note;
+                applyFocus();
+            }];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification
+            object:NSApp queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                (void)note;
+                for (NSWindow *win in windows.allValues) rememberWindow(win);
+            }];
+    });
+}
+
 @implementation GHCellView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -77,18 +141,22 @@ static GHCellView *viewOf(NSWindow *window) {
     [self sizePicture];
 }
 
-// The layer fills the view, including during live resize. Metal never has
-// to draw a larger picture than the crop Windows supplied for this view.
+// Keep the crop's proportions until Windows sends a picture of the new size.
 - (void)sizePicture {
     NSDictionary *crop = _cell[@"cell"];
     CGSize size = self.bounds.size;
     CGFloat backing = self.window.backingScaleFactor ?: 1;
-    CGFloat w = MAX(1, MIN([crop[@"w"] doubleValue], round(size.width * backing)));
-    CGFloat h = MAX(1, MIN([crop[@"h"] doubleValue], round(size.height * backing)));
-    CGFloat scale = MIN(1, MIN(4096 / w, 4096 / h));
-    scale = MIN(scale, sqrt((4096.0 * 2160) / (w * h)));
+    CGFloat w = MAX(1, [crop[@"w"] doubleValue]), h = MAX(1, [crop[@"h"] doubleValue]);
+    CGFloat scale = MIN(1, MIN(round(size.width * backing) / w, round(size.height * backing) / h));
+    scale = MIN(scale, MIN(8192 / w, 8192 / h));
+    scale = MIN(scale, sqrt((5120.0 * 2880) / (w * h)));
+    CGSize draw = CGSizeMake(MAX(1, floor(w * scale)), MAX(1, floor(h * scale)));
+    BOOL changed = !CGSizeEqualToSize(_picture.drawableSize, draw) || _picture.contentsScale != backing;
+    _picture.contentsScale = backing;
     _picture.frame = self.bounds;
-    _picture.drawableSize = CGSizeMake(MAX(1, floor(w * scale)), MAX(1, floor(h * scale)));
+    _picture.drawableSize = draw;
+    if (changed && !layingOut && _target && _cb.on_app_targets && [_presenter.appTargets containsObject:_target])
+        _cb.on_app_targets(_cb.ctx, true);
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -151,8 +219,15 @@ static GHCellView *viewOf(NSWindow *window) {
     (void)note;
     if (!_syncing) ask(@"minimize", _cell[@"id"]);
 }
-- (void)windowDidDeminiaturize:(NSNotification *)note {
+- (void)windowDidChangeOcclusionState:(NSNotification *)note {
     (void)note;
+    if (_cell) publishTargets(_presenter, _cb);
+}
+- (void)windowDidMiniaturize:(NSNotification *)note {
+    [self windowDidChangeOcclusionState:note];
+}
+- (void)windowDidDeminiaturize:(NSNotification *)note {
+    [self windowDidChangeOcclusionState:note];
     if (!_syncing) ask(@"restore", _cell[@"id"]);
 }
 - (void)windowDidResize:(NSNotification *)note {
@@ -163,9 +238,40 @@ static GHCellView *viewOf(NSWindow *window) {
     [super viewDidEndLiveResize];
     [self sendSize];
 }
+- (void)fitGuestSize {
+    if (self.inLiveResize || _ratio < 1 || !_cell || _resizeTimer.valid) return;
+    NSDictionary *crop = _cell[@"cell"];
+    NSSize size = NSMakeSize([crop[@"w"] doubleValue] / _ratio, [crop[@"h"] doubleValue] / _ratio);
+    if (size.width < 1 || size.height < 1 || size.width > 8192 || size.height > 8192) return;
+    NSWindow *win = self.window;
+    NSRect area = win.screen.visibleFrame;
+    if (_positioned && !NSIsEmptyRect(area)) {
+        NSSize available = [win contentRectForFrameRect:area].size;
+        CGFloat fit = MIN(1, MIN(available.width / size.width, available.height / size.height));
+        size = NSMakeSize(size.width * fit, size.height * fit);
+    }
+    if (fabs(size.width - self.bounds.size.width) < 1 && fabs(size.height - self.bounds.size.height) < 1) return;
+    NSRect frame = [win frameRectForContentRect:(NSRect){NSZeroPoint, size}];
+    frame.origin = NSMakePoint(NSMinX(win.frame), NSMaxY(win.frame) - frame.size.height);
+    if (_positioned && !NSIsEmptyRect(area)) frame = insideScreen(frame, area);
+    BOOL syncing = _syncing;
+    _syncing = YES;
+    [win setFrame:frame display:NO];
+    [self sizePicture];
+    _syncing = syncing;
+}
 - (void)sendSize {
-    if (![_cell[@"resizable"] boolValue] || !_cell || _syncing) return;
+    if (_syncing || _ratio < 1 || ![_cell[@"resizable"] boolValue] || [_cell[@"popup"] boolValue]) return;
     CGSize size = self.bounds.size;
+    [_resizeTimer invalidate];
+    // The helper waits one second. Refusing the size need not produce another layout.
+    __weak GHCellView *view = self;
+    _resizeTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 repeats:NO block:^(NSTimer *timer) {
+        GHCellView *current = view;
+        if (current.resizeTimer != timer) return;
+        current.resizeTimer = nil;
+        [current fitGuestSize];
+    }];
     gh_apps_action("resize", [_cell[@"id"] UTF8String], round(size.width * _ratio), round(size.height * _ratio));
 }
 
@@ -396,31 +502,74 @@ static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
     win.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
     GHCellView *view = [[GHCellView alloc] initWithFrame:(NSRect){NSZeroPoint,size}];
     view.cb = ui->view.cb;
+    view.presenter = ui->presenter;
     view.wantsLayer = YES;
     view.picture = [CAMetalLayer layer];
     [GHMetalPresenter configureMetalLayer:view.picture device:ui->presenter.metalLayer.device format:GH_FMT_BGRA8];
-    view.picture.contentsGravity = kCAGravityResize;
+    view.picture.contentsGravity = kCAGravityResizeAspect;
     [view.layer addSublayer:view.picture];
     // A menu, tooltip or other borderless piece has no title bar to say where it is from.
     // The Mac draws this line over the guest's picture, so the guest cannot paint it away.
     if (popup) {
+        win.collectionBehavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+        win.excludedFromWindowsMenu = YES;
         view.layer.borderWidth = 1;
         view.layer.borderColor = NSColor.systemBlueColor.CGColor;
     }
     win.contentView = view;
     win.initialFirstResponder = view;
     win.delegate = view;
-    [win center];
-    if (!popup) {
-        CGFloat offset = (windows.count % 7) * 24;
-        [win setFrameOrigin:NSMakePoint(win.frame.origin.x + offset, win.frame.origin.y - offset)];
-    }
     return win;
+}
+
+// Guest program names are values only. Keep the last 32 ordinary windows for this machine.
+static NSString *programOf(NSDictionary *cell) {
+    if (!machineFolder.length || [cell[@"popup"] boolValue] || [cell[@"owner"] length]) return nil;
+    NSString *name = [cell[@"app"] length] ? cell[@"app"] : cell[@"exe"];
+    return name.length && name.length <= 512 ? name.lowercaseString : nil;
+}
+
+static NSString *positionsKey(void) {
+    return [@"osmoseWindows." stringByAppendingString:machineFolder];
+}
+
+static NSArray *positions(void) {
+    NSArray *rows = [NSUserDefaults.standardUserDefaults arrayForKey:positionsKey()];
+    return rows.count <= 32 ? rows : nil;
+}
+
+static void rememberWindow(NSWindow *win) {
+    GHCellView *view = viewOf(win);
+    NSString *program = programOf(view.cell);
+    if (!program || !view.positioned) return;
+    NSMutableArray *rows = [NSMutableArray arrayWithObject:@{@"app":program, @"frame":NSStringFromRect(win.frame)}];
+    for (NSDictionary *row in positions()) {
+        if ([row isKindOfClass:NSDictionary.class] && ![row[@"app"] isEqual:program]) [rows addObject:row];
+        if (rows.count >= 32) break;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:rows forKey:positionsKey()];
+}
+
+static NSRect savedFrame(NSString *program) {
+    if (!program) return NSZeroRect;
+    for (NSDictionary *row in positions()) {
+        if (![row isKindOfClass:NSDictionary.class] || ![row[@"app"] isEqual:program]) continue;
+        NSString *text = row[@"frame"];
+        if (![text isKindOfClass:NSString.class] || text.length > 128) break;
+        NSRect frame = NSRectFromString(text);
+        if (isfinite(frame.origin.x) && isfinite(frame.origin.y) &&
+            frame.size.width >= 1 && frame.size.width <= 8192 && frame.size.height >= 1 && frame.size.height <= 8192)
+            return frame;
+    }
+    return NSZeroRect;
 }
 
 static void removeWindow(NSString *key) {
     NSWindow *win = windows[key];
+    rememberWindow(win);
     [viewOf(win) clearPendingKeys];
+    [viewOf(win).resizeTimer invalidate];
+    viewOf(win).target = nil;
     viewOf(win).cell = nil;
     [win.parentWindow removeChildWindow:win];
     // AppKit hides a child with its parent and shows the parent again with the
@@ -430,7 +579,125 @@ static void removeWindow(NSString *key) {
     [windows removeObjectForKey:key];
 }
 
+static NSRect insideScreen(NSRect frame, NSRect area) {
+    frame.origin.x = MAX(NSMinX(area), MIN(frame.origin.x, NSMaxX(area) - frame.size.width));
+    frame.origin.y = MIN(NSMaxY(area) - frame.size.height, MAX(frame.origin.y, NSMinY(area)));
+    return frame;
+}
+
+static NSScreen *screenForFrame(NSRect frame) {
+    CGFloat best = 0;
+    NSScreen *found = nil;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect overlap = NSIntersectionRect(frame, screen.visibleFrame);
+        CGFloat pixels = overlap.size.width * overlap.size.height;
+        if (pixels > best) {
+            found = screen;
+            best = pixels;
+        }
+    }
+    return found;
+}
+
+static BOOL positionWindow(NSWindow *win, NSWindow *parent) {
+    GHCellView *view = viewOf(win);
+    NSRect saved = savedFrame(programOf(view.cell));
+    NSScreen *previous = screenForFrame(saved);
+    NSScreen *screen = previous ?: parent.screen ?: NSScreen.mainScreen;
+    NSRect area = screen.visibleFrame;
+    if (NSIsEmptyRect(area)) return NO;
+    NSRect frame = win.frame;
+    BOOL resize = NO;
+    if (previous) {
+        NSSize content = [win contentRectForFrameRect:saved].size;
+        if ([view.cell[@"resizable"] boolValue] && content.width >= 8 && content.height >= 8) {
+            content.width = MIN(content.width, MIN(5120, view.target.screen.width) / view.ratio);
+            content.height = MIN(content.height, MIN(2880, view.target.screen.height) / view.ratio);
+            frame.size = [win frameRectForContentRect:(NSRect){NSZeroPoint, content}].size;
+            resize = YES;
+        }
+        frame.origin = NSMakePoint(NSMinX(saved), NSMaxY(saved) - frame.size.height);
+    } else {
+        NSRect around = parent ? parent.frame : area;
+        frame.origin = NSMakePoint(round(NSMidX(around) - frame.size.width / 2),
+                                   round(NSMidY(around) - frame.size.height / 2));
+    }
+    frame.size.width = MIN(frame.size.width, area.size.width);
+    frame.size.height = MIN(frame.size.height, area.size.height);
+    frame = insideScreen(frame, area);
+    if (!parent) {
+        for (int step = 0; step < 6; step++) {
+            BOOL taken = NO;
+            for (NSWindow *other in windows.allValues) {
+                if (other != win && viewOf(other).positioned && other.visible &&
+                    fabs(NSMinX(other.frame) - NSMinX(frame)) < 8 && fabs(NSMaxY(other.frame) - NSMaxY(frame)) < 8)
+                    taken = YES;
+            }
+            if (!taken) break;
+            frame = insideScreen(NSOffsetRect(frame, 24, -24), area);
+        }
+    }
+    [win setFrame:frame display:NO];
+    view.positioned = YES;
+    if (!resize) [view fitGuestSize];
+    [view sizePicture];
+    return resize && (fabs(view.bounds.size.width - view.target.crop.size.width / view.ratio) >= 1 ||
+                      fabs(view.bounds.size.height - view.target.crop.size.height / view.ratio) >= 1);
+}
+
+static void placePopup(NSWindow *win, NSWindow *parent) {
+    GHCellView *view = viewOf(win);
+    NSRect content = [parent convertRectToScreen:parent.contentView.bounds];
+    NSRect area = (parent.screen ?: NSScreen.mainScreen).visibleFrame;
+    NSSize size = view.target.crop.size;
+    CGFloat ratio = MAX(view.ratio, MAX(size.width / area.size.width, size.height / area.size.height));
+    NSRect frame = NSMakeRect(0, 0, ceil(size.width / ratio), ceil(size.height / ratio));
+    NSDictionary *rel = view.cell[@"rel"];
+    NSSize source = viewOf(parent).target.crop.size;
+    frame.origin.x = NSMinX(content) + round([rel[@"x"] doubleValue] * content.size.width / source.width);
+    frame.origin.y = NSMaxY(content) - round([rel[@"y"] doubleValue] * content.size.height / source.height) - frame.size.height;
+    [win setFrame:insideScreen(frame, area) display:NO];
+    [view sizePicture];
+}
+
+// A child can precede its owner in a layout. Break cycles before calling AppKit.
+static BOOL placeWindow(NSWindow *win, NSMutableSet *placing, NSMutableSet *placed) {
+    GHCellView *view = viewOf(win);
+    if (!view.target || win.miniaturized || [placing containsObject:win]) return NO;
+    if ([placed containsObject:win]) return win.visible;
+    [placing addObject:win];
+    NSDictionary *cell = view.cell;
+    BOOL popup = [cell[@"popup"] boolValue];
+    NSWindow *parent = windows[popup ? cell[@"parent"] : cell[@"owner"]];
+    if ((!popup && [viewOf(parent).cell[@"popup"] boolValue]) || !placeWindow(parent, placing, placed) ||
+        (popup && (!parent.onActiveSpace || NSIsEmptyRect(parent.screen.visibleFrame))))
+        parent = nil;
+    [placing removeObject:win];
+    [placed addObject:win];
+    if (parent != win.parentWindow) [win.parentWindow removeChildWindow:win];
+    if (popup && !parent) {
+        [win orderOut:nil];
+        return NO;
+    }
+    view.syncing = YES;
+    BOOL resize = !popup && (!view.positioned || (parent && !win.parentWindow)) && positionWindow(win, parent);
+    if (popup) placePopup(win, parent);
+    if (parent && !win.parentWindow) [parent addChildWindow:win ordered:NSWindowAbove];
+    if (!win.visible && (view.needsOrder || popup || [cell[@"owner"] length])) [win orderFront:nil];
+    if (win.visible) view.needsOrder = NO;
+    view.syncing = NO;
+    if (resize) [view sendSize];
+    return win.visible;
+}
+
+static void placeWindows(NSArray<NSWindow *> *ordered) {
+    if (NSApp.hidden) return;
+    NSMutableSet *placing = [NSMutableSet set], *placed = [NSMutableSet set];
+    for (NSWindow *win in ordered) placeWindow(win, placing, placed);
+}
+
 static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
+    layingOut = YES;
     blocked = [layout[@"blocked"] boolValue];
     [covered removeAllObjects];
     NSArray *cells = layout[@"cells"];
@@ -439,7 +706,7 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
     if (!(ratio >= 1 && ratio <= 5)) ratio = 1;
     NSSet *present = [NSSet setWithArray:[cells valueForKey:@"id"]];
     for (NSString *key in windows.allKeys) if (![present containsObject:key]) removeWindow(key);
-    NSMutableArray *targets = [NSMutableArray array];
+    NSMutableArray *ordered = [NSMutableArray array];
     NSString *focus = nil;
     for (NSDictionary *cell in cells) {
         NSString *key = cell[@"id"];
@@ -467,6 +734,8 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         if (!win) windows[key] = win = createWindow(ui, cell, size);
         GHCellView *view = viewOf(win);
         view.syncing = YES;
+        if (!view.target) view.needsOrder = YES;
+        view.target = nil;
         NSDictionary *old = view.cell;
         view.cell = cell;
         if (win.keyWindow && [old[@"focus"] boolValue] && ![cell[@"focus"] boolValue]) {
@@ -480,64 +749,46 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
             [win makeFirstResponder:view];
         }
         win.title = title;
-        if (minimized && !win.miniaturized) [win miniaturize:nil];
-        if (!minimized && win.miniaturized && [old[@"state"] isEqual:@"minimized"]) [win deminiaturize:nil];
+        // A layout can still carry the old state while Windows acts on a Dock click.
+        if (minimized != [old[@"state"] isEqual:@"minimized"]) {
+            if (minimized && !win.miniaturized) [win miniaturize:nil];
+            if (!minimized && win.miniaturized) [win deminiaturize:nil];
+        }
+        if (hidden || minimized) [win.parentWindow removeChildWindow:win];
         if (hidden) [win orderOut:nil];
+        BOOL changed = view.ratio != ratio || ![old[@"cell"][@"w"] isEqual:r[@"w"]] ||
+            ![old[@"cell"][@"h"] isEqual:r[@"h"]];
+        if (hidden || minimized || changed) [view.resizeTimer invalidate];
         if (!hidden && !minimized) {
-            if (!view.inLiveResize && (view.ratio != ratio || ![old[@"cell"][@"w"] isEqual:r[@"w"]] ||
-                ![old[@"cell"][@"h"] isEqual:r[@"h"]])) {
-                NSPoint top = NSMakePoint(NSMinX(win.frame), NSMaxY(win.frame));
-                [win setContentSize:size];
-                [win setFrameTopLeftPoint:top];
-            }
             view.ratio = ratio;
-            if (!win.visible && !win.miniaturized) [win orderFront:nil];
-            if (fresh && !popup && !focus) focus = key;
-            if (!popup && [cell[@"focus"] boolValue]) focus = key;
-            if (!fresh && [cell[@"maximized"] unsignedIntValue] > [old[@"maximized"] unsignedIntValue]) {
+            if (!popup && view.positioned) [view fitGuestSize];
+            if (!popup && !win.miniaturized && ((fresh && !focus) || [cell[@"focus"] boolValue])) focus = key;
+            if (!popup && !fresh && !win.miniaturized &&
+                [cell[@"maximized"] unsignedIntValue] > [old[@"maximized"] unsignedIntValue]) {
                 view.syncing = NO;
                 [win performZoom:nil];
             }
             // The crop can shrink while AppKit keeps the same point size.
-            if (fresh || ![old[@"cell"][@"w"] isEqual:r[@"w"]] || ![old[@"cell"][@"h"] isEqual:r[@"h"]])
-                [view sizePicture];
+            if (!popup && changed) [view sizePicture];
             GHAppTarget *target = [[GHAppTarget alloc] init];
             target.layer = view.picture;
             target.screen = CGSizeMake([layout[@"screen"][@"w"] doubleValue], [layout[@"screen"][@"h"] doubleValue]);
             target.crop = CGRectMake([r[@"x"] doubleValue], [r[@"y"] doubleValue], [r[@"w"] doubleValue], [r[@"h"] doubleValue]);
-            [targets addObject:target];
+            view.target = target;
+            [ordered addObject:win];
         }
         view.syncing = NO;
     }
-    // Resolve ownership after every parent has been created, including nested menus.
-    for (NSDictionary *cell in cells) {
-        NSWindow *win = windows[cell[@"id"]];
-        BOOL popup = [cell[@"popup"] boolValue];
-        NSWindow *parent = windows[popup ? cell[@"parent"] : cell[@"owner"]];
-        if (!win || !win.visible) continue;
-        if (parent != win.parentWindow) {
-            [win.parentWindow removeChildWindow:win];
-            NSWindow *ancestor = parent;
-            while (ancestor && ancestor != win) ancestor = ancestor.parentWindow;
-            if (!ancestor && parent) [parent addChildWindow:win ordered:NSWindowAbove];
-        }
-        if (popup && parent) {
-            NSRect frame = [parent convertRectToScreen:parent.contentView.bounds];
-            [win setFrameTopLeftPoint:NSMakePoint(NSMinX(frame)+[cell[@"rel"][@"x"] doubleValue]/ratio,
-                NSMaxY(frame)-[cell[@"rel"][@"y"] doubleValue]/ratio)];
-        }
-    }
+    placeWindows(ordered);
     refreshStatus();
-    ui->presenter.appTargets = blocked ? nil : targets;
+    if (blocked && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
+    layingOut = NO;
+    publishTargets(ui->presenter, ui->view.cb);
     if (blocked) [ui->window makeKeyAndOrderFront:nil];
     else if (ui->window.visible) [ui->window orderOut:nil];
-    if (focus && !suspended && ![focus isEqual:lastFocus] && NSApp.active) {
-        NSWindow *win = windows[focus];
-        viewOf(win).syncing = YES;
-        [win makeKeyAndOrderFront:nil];
-        viewOf(win).syncing = NO;
-    }
-    lastFocus = focus;
+    wantedFocus = windows[focus];
+    if (!wantedFocus) lastFocus = nil;
+    applyFocus();
     if (focus && !blocked) [viewOf(windows[focus]) acceptFocus];
 }
 
@@ -548,7 +799,14 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         machineFolder = msg[@"folder"];
         appPins = ui->view.cb.app_pins;
     }
+    // Only the Mac's Open command may activate a background viewer.
+    if ([msg[@"activate"] boolValue]) {
+        lastFocus = nil;
+        if (NSApp.hidden) [NSApp unhide:nil];
+        if (!NSApp.active) [NSApp activate];
+    }
     if (msg[@"begin"]) {
+        watchVisibility();
         originalIcon = NSApp.applicationIconImage;
         windows = [NSMutableDictionary dictionary];
         covered = [NSMutableDictionary dictionary];
@@ -556,18 +814,27 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         connectionNotice = msg[@"notice"];
         refreshStatus();
         [ui->window orderOut:nil];
+        if (ui->view.cb.on_visible) ui->view.cb.on_visible(ui->view.cb.ctx, false);
     } else if (msg[@"desktop"]) {
+        layingOut = YES;
         if (windows) ui->view.cb.on_release_keyboard(ui->view.cb.ctx, true);
+        // Make the desktop drawable before the presenter can take the last frame again.
+        // A cancelled launch can still have the ordinary layer's original picture.
+        if (windows && !ui->presenter.pictureLayer.contents) [ui->presenter showMetalLayer];
         for (NSString *key in windows.allKeys) removeWindow(key);
         showStatus(nil);
         if (windows) NSApp.applicationIconImage = originalIcon;
         windows = nil;
+        layingOut = NO;
         covered = nil;
         blocked = NO;
         suspended = NO;
         connectionNotice = nil;
         lastFocus = nil;
+        wantedFocus = nil;
         ui->presenter.appTargets = nil;
+        GHScreenCallbacks cb = ui->view.cb;
+        if (cb.on_app_targets) cb.on_app_targets(cb.ctx, false);
         [ui->window makeKeyAndOrderFront:nil];
         ui->view.cb.on_visible(ui->view.cb.ctx, true);
     } else if (msg[@"notice"] && windows) {

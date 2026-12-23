@@ -42,6 +42,7 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
 - (GHPixelFormat)updateSlotsGeneration:(uint32_t)gen width:(uint32_t)w height:(uint32_t)h count:(uint32_t)cnt surfaces:(IOSurfaceRef const _Nonnull * _Nullable)surfaces;
 - (void)clearSlots;
 - (BOOL)presentLayerSurface:(nullable IOSurfaceRef)surface format:(GHPixelFormat)fmt;
+- (void)showMetalLayer;
 - (BOOL)presentMetalSlot:(uint32_t)slot
               generation:(uint32_t)gen
                waitValue:(uint64_t)waitValue
