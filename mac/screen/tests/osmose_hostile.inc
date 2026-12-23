@@ -174,6 +174,27 @@
         windows[@"1"].contentView.layer.borderWidth == 0, "only the popup has a one-point host border");
     H_CHECK(h_popup.level == NSNormalWindowLevel && !h_popup.canBecomeKeyWindow,
         "a popup stays at the normal level and takes no keys");
+    NSWindowCollectionBehavior menuFlags = NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+    H_CHECK((h_popup.collectionBehavior & menuFlags) == menuFlags && h_popup.excludedFromWindowsMenu,
+        "popups stay out of Mission Control and window cycling");
+    H_CHECK(NSContainsRect(windows[@"1"].screen.visibleFrame, h_popup.frame) &&
+        viewOf(h_popup).picture.contentsScale == windows[@"1"].backingScaleFactor,
+        "a far-off popup fits its parent's display at that display's scale");
+    NSDictionary *menu = h_cell(2, 1, @{@"popup":@YES, @"parent":@"1", @"rel":@{@"x":@30, @"y":@30}});
+    NSDictionary *subMenu = h_cell(3, 1, @{@"popup":@YES, @"parent":@"2", @"rel":@{@"x":@15, @"y":@15}});
+    layout(@[subMenu, menu, h_cell(1, 1, @{})]);
+    NSRect h_menu = [h_popup convertRectToScreen:h_popup.contentView.bounds];
+    H_CHECK(windows[@"3"].parentWindow == h_popup && h_popup.parentWindow == windows[@"1"] &&
+        fabs(NSMinX(windows[@"3"].frame) - NSMinX(h_menu) - 15 / viewOf(h_popup).ratio) <= 1,
+        "a submenu arriving first uses its parent's final position");
+    [windows[@"1"] orderOut:nil];
+    layout(@[menu, h_cell(1, 1, @{})]);
+    H_CHECK(!windows[@"1"].visible && !h_popup.visible && !h_popup.parentWindow,
+        "a popup leaves a locally hidden parent alone");
+    layout(@[subMenu, menu, h_cell(1, 1, @{@"state":@"covered"})]);
+    H_CHECK(!windows[@"1"].visible && !h_popup.visible && !h_popup.parentWindow &&
+        !windows[@"3"].visible && !windows[@"3"].parentWindow && !ui.presenter.appTargets.count,
+        "popups cannot bring a hidden parent back");
 
     // 7. Thirty-two windows that change their process with every layout.
     double h_worst = 0, h_start = CACurrentMediaTime();
