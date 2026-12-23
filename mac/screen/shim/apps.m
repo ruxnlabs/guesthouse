@@ -1027,12 +1027,18 @@ static BOOL isPrintableText(NSString *text) {
 }
 @end
 
+static BOOL isMenuWindow(NSWindow *win) {
+    if (!win || (!win.visible && !win.miniaturized)) return NO;
+    GHCellView *v = viewOf(win);
+    return v.cell != nil && ![v.cell[@"popup"] boolValue];
+}
+
 static GHCellView *frontOsmoseView(void) {
     if (!windows || blocked || suspended) return nil;
     NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
-    if (!w || w.attachedSheet || ![windows.allValues containsObject:w]) return nil;
+    if (!w || !w.visible || w.miniaturized || w.attachedSheet || ![windows.allValues containsObject:w]) return nil;
     GHCellView *v = viewOf(w);
-    if (!v.cell || [v.cell[@"popup"] boolValue] ||
+    if (!v.cell || v.inLiveResize || [v.cell[@"popup"] boolValue] ||
         [v.cell[@"state"] isEqual:@"covered"] || [v.cell[@"state"] isEqual:@"minimized"]) {
         return nil;
     }
@@ -1080,18 +1086,23 @@ static NSString *menuTitle(NSString *title);
 - (void)desktop:(id)sender { (void)sender; ask(@"command", @"desktop"); }
 - (void)open:(NSMenuItem *)item { ask(@"command", item.representedObject); }
 - (void)raise:(NSMenuItem *)item {
-    if (blocked || suspended) return;
+    if (!windows || blocked || suspended) return;
     NSString *key = item.representedObject;
+    if (![key isKindOfClass:NSString.class] || !key.length) return;
     if (covered[key]) {
         if (!NSApp.active) [NSApp activate];
         ask(@"focus", key);
     } else {
-        [viewOf(windows[key]) activateForInput];
+        NSWindow *win = windows[key];
+        if (isMenuWindow(win)) [viewOf(win) activateForInput];
     }
 }
 - (void)raiseWindow:(NSMenuItem *)item {
-    NSWindow *win = item.representedObject;
-    if ([win isKindOfClass:NSWindow.class]) {
+    if (GHAppsActive()) return;
+    NSNumber *num = item.representedObject;
+    if (![num isKindOfClass:NSNumber.class]) return;
+    NSWindow *win = [NSApp windowWithWindowNumber:num.integerValue];
+    if (win && (win.visible || win.miniaturized) && (win.styleMask & NSWindowStyleMaskTitled)) {
         if (win.miniaturized) [win deminiaturize:nil];
         [win makeKeyAndOrderFront:nil];
     }
@@ -1121,7 +1132,19 @@ static NSString *menuTitle(NSString *title);
                (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet);
     }
     if (item.action == @selector(desktop:)) return GHAppsActive();
-    if (item.action == @selector(raise:)) return !blocked && !suspended;
+    if (item.action == @selector(raise:)) {
+        if (!windows || blocked || suspended) return NO;
+        NSString *key = item.representedObject;
+        if (![key isKindOfClass:NSString.class] || !key.length) return NO;
+        return covered[key] != nil || isMenuWindow(windows[key]);
+    }
+    if (item.action == @selector(raiseWindow:)) {
+        if (GHAppsActive()) return NO;
+        NSNumber *num = item.representedObject;
+        if (![num isKindOfClass:NSNumber.class]) return NO;
+        NSWindow *win = [NSApp windowWithWindowNumber:num.integerValue];
+        return win && (win.visible || win.miniaturized);
+    }
     return YES;
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
@@ -1141,14 +1164,14 @@ static NSString *menuTitle(NSString *title);
     if (osmose) {
         NSMutableArray<NSString *> *shown = [NSMutableArray array];
         for (NSString *key in windows) {
-            if (!covered[key] && ![viewOf(windows[key]).cell[@"popup"] boolValue]) [shown addObject:key];
+            if (!covered[key] && isMenuWindow(windows[key])) [shown addObject:key];
         }
         [shown sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            NSComparisonResult r = [windows[a].title localizedCaseInsensitiveCompare:windows[b].title];
+            NSComparisonResult r = [menuTitle(windows[a].title) localizedCaseInsensitiveCompare:menuTitle(windows[b].title)];
             return r != NSOrderedSame ? r : [a compare:b];
         }];
         NSArray<NSString *> *hidden = [covered.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            NSComparisonResult r = [covered[a] localizedCaseInsensitiveCompare:covered[b]];
+            NSComparisonResult r = [menuTitle(covered[a]) localizedCaseInsensitiveCompare:menuTitle(covered[b])];
             return r != NSOrderedSame ? r : [a compare:b];
         }];
         if (shown.count || hidden.count) {
@@ -1175,7 +1198,8 @@ static NSString *menuTitle(NSString *title);
     } else {
         NSMutableArray<NSWindow *> *open = [NSMutableArray array];
         for (NSWindow *w in NSApp.windows) {
-            if (w.visible && (w.styleMask & NSWindowStyleMaskTitled)) [open addObject:w];
+            if (w != waiting && (w.visible || w.miniaturized) && w.windowNumber > 0 &&
+                (w.styleMask & NSWindowStyleMaskTitled)) [open addObject:w];
         }
         if (open.count) {
             NSMenuItem *sep = [NSMenuItem separatorItem];
@@ -1185,7 +1209,7 @@ static NSString *menuTitle(NSString *title);
                 NSString *t = w.title.length ? w.title : @"Guesthouse Screen";
                 NSMenuItem *it = [menu addItemWithTitle:menuTitle(t) action:@selector(raiseWindow:) keyEquivalent:@""];
                 it.target = self;
-                it.representedObject = w;
+                it.representedObject = @(w.windowNumber);
                 it.state = (w == NSApp.keyWindow) ? NSControlStateValueOn : NSControlStateValueOff;
                 it.tag = 202;
             }
@@ -1318,6 +1342,7 @@ static void refreshStatus(void) {
 
 // A title bar shortens its text itself. A menu grows to the width of the screen.
 static NSString *menuTitle(NSString *title) {
+    if (![title isKindOfClass:NSString.class] || !title.length) return @"Windows";
     if (title.length <= 80) return title;
     NSRange whole = [title rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 79)];
     return [[title substringWithRange:whole] stringByAppendingString:@"…"];
@@ -1338,7 +1363,7 @@ NSMenu *GHAppsDockMenu(void) {
     NSMenu *menu = [[NSMenu alloc] init];
     for (NSString *key in windows) {
         NSWindow *win = windows[key];
-        if (!covered[key] && ![viewOf(win).cell[@"popup"] boolValue]) append(menu, win.title, key, win);
+        if (!covered[key] && isMenuWindow(win)) append(menu, win.title, key, win);
     }
     for (NSString *key in covered) {
         NSMenuItem *item = [menu addItemWithTitle:menuTitle(covered[key]) action:@selector(raise:) keyEquivalent:@""];
