@@ -20,6 +20,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 pub mod com_dispatch;
+pub mod control_queue;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]

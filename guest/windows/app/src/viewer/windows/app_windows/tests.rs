@@ -8,7 +8,8 @@ use super::apps::{
 use super::display::{display_line, need_of, offered_from};
 use super::json::{Value, num, parse_object, text};
 use super::link::{
-    Lines, answer_caller, answer_line, cell_json, hello_line, js, layout_cells, state_of, still,
+    Lines, answer_caller, answer_line, answer_with_target_line, cell_json, hello_line, js, layout_cells,
+    state_of, still,
 };
 use super::native::{Hwnd, Rect, WS_THICKFRAME};
 use super::place::{hit, packs_into};
@@ -95,6 +96,14 @@ fn hello_answer_and_display_lines() {
         r#"{"t":"hello","v":1,"session":"ab","screen":{"w":1920,"h":1080},"scale":150}"#
     );
     assert_eq!(answer_line(3, true, "ignored"), r#"{"t":"answer","re":3,"ok":true}"#);
+    assert_eq!(
+        answer_with_target_line(3, true, "ignored", Some(42)),
+        r#"{"t":"answer","re":3,"ok":true,"target":"42"}"#
+    );
+    assert_eq!(
+        answer_with_target_line(3, false, "denied", Some(42)),
+        r#"{"t":"answer","re":3,"ok":false,"error":"denied"}"#
+    );
     assert_eq!(
         answer_line(-1, false, "no \"window\""),
         r#"{"t":"answer","re":-1,"ok":false,"error":"no \"window\""}"#

@@ -5,6 +5,7 @@ use super::json::{Value, num, parse_object, text};
 use super::native::*;
 use super::state::*;
 use crate::viewer::answer_to_caller;
+use crate::viewer::control_queue::{Platform, Reply};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -147,8 +148,21 @@ pub fn answer_line(n: i64, ok: bool, error: &str) -> String {
     line
 }
 
+pub fn answer_with_target_line(n: i64, ok: bool, error: &str, target: Option<Hwnd>) -> String {
+    if ok && let Some(target) = target {
+        return format!("{{\"t\":\"answer\",\"re\":{n},\"ok\":true,\"target\":\"{target}\"}}");
+    }
+    answer_line(n, ok, error)
+}
+
 pub fn answer(link: &Link, n: i64, ok: bool, error: &str) {
     link.send(answer_line(n, ok, error));
+}
+
+fn send_replies(replies: Vec<Reply<Arc<Link>>>) {
+    for reply in replies {
+        reply.link.send(answer_with_target_line(reply.n, reply.ok, reply.error, reply.target));
+    }
 }
 
 pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
@@ -379,7 +393,10 @@ impl Helper {
     // The host's focus went to something that is not a window of this guest. Windows' own desktop takes it here, as after
     // a click on it: an open menu closes, and the window that had the focus is drawn as one that has not.
     fn blur(&mut self) {
-        self.pending.retain(|p| p.kind != "focus");
+        send_replies(self.pending.blur());
+        if self.pending.is_empty() {
+            self.stop_pending_timer();
+        }
         let desktop = shell_window();
         if desktop != 0 && self.cells.contains(foreground_window()) {
             give_focus(desktop);
@@ -392,28 +409,30 @@ impl Helper {
             answer(link, n, false, "no window has that id");
             return;
         };
-        let mut p = Pending { link: link.clone(), n, kind, win: h, deadline: 0, next_try: 0, w: 0, h: 0 };
         let now = now();
-        match kind {
-            "minimize" => p.deadline = now + MINIMIZE_WAIT_MS,
-            "restore" => p.deadline = now + RESTORE_WAIT_MS,
+        let superseded = match kind {
+            "minimize" => self.pending.push_minimize(link.clone(), n, h, now, MINIMIZE_WAIT_MS),
+            "restore" => {
+                let target = focus_target(h);
+                self.pending.push_restore(link.clone(), n, h, target, now, RESTORE_WAIT_MS)
+            }
             "focus" => {
                 if self.cells[h].popup {
                     answer(link, n, false, "a popup takes no focus");
                     return;
                 }
-                p.win = focus_target(h);
-                p.deadline = now + FOCUS_WAIT_MS;
+                let target = focus_target(h);
                 // The host window got the focus, so an overflow cell lying under others comes to the top.
                 self.order_counter += 1;
                 let c = &mut self.cells[h];
                 c.stamp = self.order_counter;
                 c.thumb_dirty = true;
                 self.kick();
+                self.pending.push_focus(link.clone(), n, h, target, now, FOCUS_WAIT_MS)
             }
             "resize" => {
-                p.w = num(r, "w", 0) as i32;
-                p.h = num(r, "h", 0) as i32;
+                let mut w = num(r, "w", 0) as i32;
+                let mut height = num(r, "h", 0) as i32;
                 let c = &self.cells[h];
                 if c.popup || (c.style & WS_THICKFRAME) == 0 {
                     answer(link, n, false, "this window cannot be resized");
@@ -423,32 +442,32 @@ impl Helper {
                     answer(link, n, false, "a minimized window cannot be resized");
                     return;
                 }
-                if p.w < MIN_CELL_SIDE || p.h < MIN_CELL_SIDE {
+                if w < MIN_CELL_SIDE || height < MIN_CELL_SIDE {
                     answer(link, n, false, "the size is too small");
                     return;
                 }
-                p.w = p.w.min(self.ov_w);
-                p.h = p.h.min(self.ov_h);
-                p.deadline = now + RESIZE_WAIT_MS;
+                w = w.min(self.ov_w);
+                height = height.min(self.ov_h);
                 // Windows' size includes the invisible border around the frame.
-                let outer_w = p.w + (c.win.r - c.win.l) - (c.frame.r - c.frame.l);
-                let outer_h = p.h + (c.win.b - c.win.t) - (c.frame.b - c.frame.t);
+                let outer_w = w + (c.win.r - c.win.l) - (c.frame.r - c.frame.l);
+                let outer_h = height + (c.win.b - c.win.t) - (c.frame.b - c.frame.t);
                 // A maximized window takes no size: it comes out of that at the size asked for. A tiling desktop asks for one at once.
                 if is_zoomed(h) {
                     if !self.unmaximize(h, outer_w, outer_h) {
                         answer(link, n, false, "the maximized window could not be restored");
                         return;
                     }
-                } else {
-                    set_window_pos(
-                        h,
-                        0,
-                        0,
-                        0,
-                        outer_w,
-                        outer_h,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                    );
+                } else if !set_window_pos(
+                    h,
+                    0,
+                    0,
+                    0,
+                    outer_w,
+                    outer_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                ) {
+                    answer(link, n, false, "the window did not take the size");
+                    return;
                 }
                 let c = &mut self.cells[h];
                 // the host's size stands, not one owed from before the screen changed
@@ -456,10 +475,11 @@ impl Helper {
                 c.away_h = 0;
                 // Its cell is placed anew at once, not after the wait a user's drag gets.
                 c.move_at = now + 1;
+                self.pending.push_resize(link.clone(), n, h, (w, height), now, RESIZE_WAIT_MS)
             }
-            _ => {}
-        }
-        self.pending.push(p);
+            _ => return,
+        };
+        send_replies(superseded);
         self.check_pending();
         if !self.pending.is_empty() {
             self.start_pending_timer();
@@ -467,74 +487,9 @@ impl Helper {
     }
 
     pub fn check_pending(&mut self) {
-        let now = now();
-        let all = std::mem::take(&mut self.pending);
-        let mut left = Vec::new();
-        for mut p in all {
-            let (mut done, mut ok) = (false, false);
-            let mut failure = "";
-            let h = p.win;
-            if !is_window(h) {
-                done = true;
-                failure = "the window is gone";
-            } else {
-                match p.kind {
-                    "minimize" => {
-                        if is_iconic(h) {
-                            done = true;
-                            ok = true;
-                        } else if now >= p.next_try {
-                            show_window_async(h, SW_MINIMIZE);
-                            p.next_try = now + RESTORE_RETRY_MS * 2;
-                        }
-                        failure = "Windows did not minimize the window";
-                    }
-                    "restore" => {
-                        // A restore asked for during the minimize animation is ignored, so it is asked again until the window is up.
-                        if !is_iconic(h) {
-                            done = true;
-                            ok = true;
-                            give_focus(h);
-                        } else if now >= p.next_try {
-                            show_window_async(h, SW_RESTORE);
-                            p.next_try = now + RESTORE_RETRY_MS;
-                        }
-                        failure = "Windows did not restore the window";
-                    }
-                    "focus" => {
-                        if foreground_window() == h {
-                            done = true;
-                            ok = true;
-                        } else if now >= p.next_try {
-                            give_focus(h);
-                            p.next_try = now + FOCUS_RETRY_MS;
-                        }
-                        failure = "Windows kept the focus elsewhere";
-                    }
-                    "resize" => {
-                        if dwm_rect(h, DWMWA_EXTENDED_FRAME_BOUNDS)
-                            .is_some_and(|f| f.r - f.l == p.w && f.b - f.t == p.h)
-                        {
-                            done = true;
-                            ok = true;
-                        }
-                        failure = "the window did not take the size";
-                    }
-                    _ => {}
-                }
-            }
-            if !done && now >= p.deadline {
-                done = true;
-            }
-            if done {
-                answer(&p.link, p.n, ok, failure);
-            } else {
-                left.push(p);
-            }
-        }
-        // Requests that came while these were looked at go after them.
-        left.append(&mut self.pending);
-        self.pending = left;
+        let mut platform = Win32Platform;
+        let replies = self.pending.tick(now(), RESTORE_RETRY_MS, FOCUS_RETRY_MS, &mut platform);
+        send_replies(replies);
         if self.pending.is_empty() {
             self.stop_pending_timer();
         }
@@ -590,6 +545,35 @@ impl Helper {
             self.launch_by = now() + LAUNCH_WAIT_MS;
         }
         self.kick();
+    }
+}
+
+struct Win32Platform;
+
+impl Platform for Win32Platform {
+    fn is_window(&mut self, h: Hwnd) -> bool {
+        is_window(h)
+    }
+    fn is_iconic(&mut self, h: Hwnd) -> bool {
+        is_iconic(h)
+    }
+    fn foreground_window(&mut self) -> Hwnd {
+        foreground_window()
+    }
+    fn focus_target(&mut self, h: Hwnd) -> Hwnd {
+        focus_target(h)
+    }
+    fn show_minimize(&mut self, h: Hwnd) {
+        show_window_async(h, SW_MINIMIZE);
+    }
+    fn show_restore(&mut self, h: Hwnd) {
+        show_window_async(h, SW_RESTORE);
+    }
+    fn give_focus(&mut self, h: Hwnd) -> bool {
+        give_focus(h)
+    }
+    fn frame_size(&mut self, h: Hwnd) -> Option<(i32, i32)> {
+        dwm_rect(h, DWMWA_EXTENDED_FRAME_BOUNDS).map(|f| (f.r - f.l, f.b - f.t))
     }
 }
 

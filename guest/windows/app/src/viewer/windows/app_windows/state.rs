@@ -1,6 +1,7 @@
 //! The helper's constants, the cell, probe, pending and link types, and its fields.
 
 use super::native::{Hwnd, Rect};
+use crate::viewer::control_queue::ControlQueue;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
@@ -261,18 +262,6 @@ pub struct Probe {
     pub frame: Rect,
 }
 
-// A request that waits for Windows to do what it was asked.
-pub struct Pending {
-    pub link: Arc<Link>,
-    pub n: i64,
-    pub kind: &'static str,
-    pub win: Hwnd,
-    pub deadline: i64,
-    pub next_try: i64,
-    pub w: i32,
-    pub h: i32,
-}
-
 /// The cells by window, enumerated in the order .NET's Dictionary enumerates them: in the order they
 /// came, with the place of a removed one taken by the next to come (the last removed first). Several
 /// passes take the first of equals in that order, so it is kept.
@@ -498,7 +487,7 @@ pub struct Helper {
     pub my_pid: u32,
     pub exe_names: HashMap<u32, String>,
     pub exe_names_at: i64,
-    pub pending: Vec<Pending>,
+    pub pending: ControlQueue<Arc<Link>>,
     pub session: String,
     // virtual screen origin and size = overlay
     pub vx: i32,
@@ -569,7 +558,7 @@ impl Helper {
             my_pid,
             exe_names: HashMap::new(),
             exe_names_at: 0,
-            pending: Vec::new(),
+            pending: ControlQueue::default(),
             session,
             vx: 0,
             vy: 0,
