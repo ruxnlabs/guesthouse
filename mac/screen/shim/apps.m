@@ -1721,11 +1721,10 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         }
         NSString *to = [redir[@"to"] isKindOfClass:NSString.class] ? redir[@"to"] : nil;
         NSWindow *toWin = to ? windows[to] : nil;
-        if (toWin && toWin.visible && !blocked && !suspended && NSApp.active) {
-            viewOf(toWin).syncing = YES;
-            [toWin makeKeyAndOrderFront:nil];
-            viewOf(toWin).syncing = NO;
-            lastFocus = toWin;
+        if (toWin && toWin.visible) {
+            wantedFocus = toWin;
+            if (lastFocus == toWin && !toWin.keyWindow) lastFocus = nil;
+            applyFocus();
         }
     }
     if ([msg[@"error"] isKindOfClass:NSString.class]) {
