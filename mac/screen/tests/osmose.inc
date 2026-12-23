@@ -501,6 +501,16 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert(input.textInserted && textActions.count == 2);
     NSString *s0 = [textActions[0] substringFromIndex:2], *s1 = [textActions[1] substringFromIndex:2];
     assert(s0.length == 127 && s1.length == 4 && [[s0 stringByAppendingString:s1] isEqual:shifted65]);
+    // Reviewer #8: Cmd+W while text is being composed cancels composition before sending Ctrl+W.
+    [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.hasMarkedText && !input.markedPill.hidden);
+    int kComp0 = keys, uComp0 = ups;
+    assert([input performKeyEquivalent:usW] && !input.hasMarkedText && input.markedPill.hidden &&
+           keys == kComp0 + 1 && ups == uComp0 + 1);
+    // Cmd+Shift+W also cancels composition before closing.
+    [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.hasMarkedText);
+    assert([input performKeyEquivalent:ruShiftW] && !input.hasMarkedText);
     // Option press alone does not forward LeftAlt to Windows.
     NSEvent *optDown = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber context:nil
@@ -601,6 +611,14 @@ puts("Third program selectable in Dock before its first picture, then visible an
             windowNumber:fixture.windowNumber context:nil characters:s charactersIgnoringModifiers:s
             isARepeat:NO keyCode:kept[i].code];
         assert(![input performKeyEquivalent:ev]);
+        // Reviewer #6: when mainMenu does not handle a kept Command shortcut (like Cmd+,),
+        // AppKit falls through to keyDown:/keyUp: — must be consumed without leaking a bare key.
+        [input keyDown:ev];
+        NSEvent *evUp = [NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand | kept[i].extra timestamp:0
+            windowNumber:fixture.windowNumber context:nil characters:s charactersIgnoringModifiers:s
+            isARepeat:NO keyCode:kept[i].code];
+        [input keyUp:evUp];
     }
     assert(keys == k0 + expected && ups == u0 + expected);
 
@@ -643,11 +661,57 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [winMenu performActionForItemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"9"]];
     assert(focused == foc0 + 1);
 
+    // Reviewer #9: Window menu checks process PID so a reused handle cannot raise another program.
+    NSMenuItem *oldNotepadItem = [winMenu itemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"2"]];
+    NSMenuItem *oldHiddenItem = [winMenu itemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"9"]];
+    assert([menuTarget validateMenuItem:oldNotepadItem] && [menuTarget validateMenuItem:oldHiddenItem]);
+    NSMutableDictionary *reusedShown = [editor mutableCopy];
+    reusedShown[@"pid"] = @99;
+    reusedShown[@"title"] = @"Other App";
+    reusedShown[@"focus"] = @NO;
+    NSMutableDictionary *reusedHidden = [hiddenWin mutableCopy];
+    reusedHidden[@"pid"] = @109;
+    reusedHidden[@"title"] = @"Other Hidden";
+    layout(@[reusedShown, explorer, reusedHidden]);
+    assert(![menuTarget validateMenuItem:oldNotepadItem]);
+    assert(![menuTarget validateMenuItem:oldHiddenItem]);
+    int focReuse0 = focused;
+    [menuTarget raise:oldNotepadItem];
+    [menuTarget raise:oldHiddenItem];
+    assert(focused == focReuse0);
+    // Reviewer #11: pointer maps through the aspect-fitted shown rectangle between a resize and its confirmation.
+    NSMutableDictionary *wideCell = [editor mutableCopy];
+    wideCell[@"cell"] = @{@"x":@0, @"y":@0, @"w":@800, @"h":@400};
+    layout(@[wideCell]);
+    NSWindow *wideWin = windows[@"2"];
+    GHCellView *wideView = viewOf(wideWin);
+    wideView.syncing = YES;
+    [wideWin setContentSize:NSMakeSize(400, 400)];
+    wideView.syncing = NO;
+    // Aspect-fitted picture for 800x400 inside 400x400 bounds sits at y in [100, 300], height 200.
+    // In AppKit window coordinates (y bottom-up), window y=300 converts to flipped view y=100 (top of picture).
+    int ptBefore = pointEvents;
+    NSEvent *midTopClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(200, 300)
+        modifierFlags:0 timestamp:0 windowNumber:wideWin.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    [wideView mouseDown:midTopClick];
+    assert(pointEvents == ptBefore + 1);
+    assert(fabs(lastPointX - 200.0) < 0.5 && fabs(lastPointY - 0.0) < 0.5 &&
+           fabs(lastPointW - 400.0) < 0.5 && fabs(lastPointH - 200.0) < 0.5);
+
     update(&ui, @{@"desktop":@YES});
     [fileMenu.delegate menuNeedsUpdate:fileMenu];
     [winMenu.delegate menuNeedsUpdate:winMenu];
     assert([fileMenu itemWithTag:101].hidden);
     assert([fileMenu itemWithTag:102].keyEquivalentModifierMask == NSEventModifierFlagCommand);
+    // Reviewer #12: Show Screen hides every Osmose File command and separator, leaving only Close Window.
+    int visibleFileItems = 0;
+    for (NSMenuItem *it in fileMenu.itemArray) {
+        if (!it.hidden) {
+            assert(it.tag == 102);
+            visibleFileItems++;
+        }
+    }
+    assert(visibleFileItems == 1);
     assert([winMenu itemWithTag:201].hidden);
     puts("Osmose shortcuts (arrows, Backspace, Redo, kept Mac keys) and menu bar OK");
 }
