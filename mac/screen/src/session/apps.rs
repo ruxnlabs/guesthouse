@@ -405,8 +405,18 @@ enum ControlOutcome {
     None,
     /// The newest focus request succeeded and the model already shows the target or its modal focused.
     ConfirmedFocus,
-    Refused { kind: &'static str, id: String, pid: u32, error: Option<&'static str>, show_screen: bool },
-    RedirectedFocus { from: String, pid: u32, to: Option<String> },
+    Refused {
+        kind: &'static str,
+        id: String,
+        pid: u32,
+        error: Option<&'static str>,
+        show_screen: bool,
+    },
+    RedirectedFocus {
+        from: String,
+        pid: u32,
+        to: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -510,8 +520,7 @@ impl Controls {
                     return ControlOutcome::RedirectedFocus { from: entry.id, pid: entry.pid, to };
                 }
                 self.suppressed_focus = None;
-                let modal_focused =
-                    model.cells().iter().any(|c| !c.popup && c.focus && c.owner == entry.id);
+                let modal_focused = model.cells().iter().any(|c| !c.popup && c.focus && c.owner == entry.id);
                 if cell.focus || modal_focused {
                     return ControlOutcome::ConfirmedFocus;
                 }
@@ -586,8 +595,7 @@ fn cells_for_ui(
     cells
         .iter()
         .map(|c| {
-            let hide =
-                hold_focus || suppressed.is_some_and(|(id, pid)| c.id == *id && c.pid == *pid);
+            let hide = hold_focus || suppressed.is_some_and(|(id, pid)| c.id == *id && c.pid == *pid);
             if hide && c.focus { cells::Cell { focus: false, ..c.clone() } } else { c.clone() }
         })
         .collect()
@@ -629,9 +637,7 @@ impl PendingIcons {
 
     fn prune(&mut self, model: &Model) {
         self.by_req.retain(|&re, req| {
-            let keep = model
-                .get(&req.id)
-                .is_some_and(|c| !c.popup && c.pid == req.pid && c.app == req.app);
+            let keep = model.get(&req.id).is_some_and(|c| !c.popup && c.pid == req.pid && c.app == req.app);
             if !keep && self.by_window.get(&req.id) == Some(&re) {
                 self.by_window.remove(&req.id);
             }
@@ -673,6 +679,7 @@ fn answer_target(line: &str) -> Option<String> {
 struct ScaleAsk {
     asked: Option<u64>,
     refused: u32,
+    again: Option<Instant>,
 }
 
 /// Limits how often in-session modal error sheets can appear from a broken or hostile helper.
@@ -687,18 +694,10 @@ impl ErrorGate {
     const MAX_IN_WINDOW: usize = 3;
 
     fn allow(&mut self, now: Instant) -> bool {
-        while self
-            .recent
-            .front()
-            .is_some_and(|&t| now.saturating_duration_since(t) >= Self::WINDOW)
-        {
+        while self.recent.front().is_some_and(|&t| now.saturating_duration_since(t) >= Self::WINDOW) {
             self.recent.pop_front();
         }
-        if self
-            .recent
-            .back()
-            .is_some_and(|&last| now.saturating_duration_since(last) < Self::COOLDOWN)
-        {
+        if self.recent.back().is_some_and(|&last| now.saturating_duration_since(last) < Self::COOLDOWN) {
             return false;
         }
         if self.recent.len() >= Self::MAX_IN_WINDOW {
@@ -776,8 +775,12 @@ impl Session {
     // Windows picks 450 % for the larger desktop by itself, which would leave no more room than
     // before. At the Mac's own scaling a guest pixel is a Mac pixel. The helper keeps it and gives
     // the former one back at the end.
-    fn fit_scale(&mut self) -> std::io::Result<()> {
-        if self.scale.asked.is_some() || self.scale.refused > 5 || !roomy(self.model.screen()) {
+    fn fit_scale(&mut self, now: Instant) -> std::io::Result<()> {
+        if self.scale.asked.is_some()
+            || self.scale.refused > 5
+            || self.scale.again.is_some_and(|at| now < at)
+            || !roomy(self.model.screen())
+        {
             return Ok(());
         }
         self.ask(Request::Scale { percent: self.percent })?;
@@ -882,11 +885,11 @@ impl Session {
                 self.percent = unsafe { gh_apps_backing_percent() } as u32;
                 self.room = Some(Instant::now() + ROOM_WAIT);
                 let _ = desktop.set(screen_size::make_room);
-                self.fit_scale()?;
+                self.fit_scale(Instant::now())?;
             }
             GuestMessage::Display(display) => {
                 self.model.display(&display);
-                self.fit_scale()?;
+                self.fit_scale(Instant::now())?;
                 self.start_pending(Instant::now())?;
             }
             GuestMessage::Layout(mut layout) => {
@@ -894,7 +897,7 @@ impl Session {
                 self.opened.add(&self.model, &layout, Instant::now())?;
                 let reidentified = reidentified_cells(&self.model, &layout);
                 let changes = self.model.layout(&layout).changes;
-                self.fit_scale()?;
+                self.fit_scale(Instant::now())?;
                 self.start_pending(Instant::now())?;
                 self.icons.prune(&self.model);
                 self.controls.on_layout(&self.model);
@@ -930,6 +933,9 @@ impl Session {
                 if !a.ok {
                     self.scale.asked = None;
                     self.scale.refused += 1;
+                    // Each layout asks too, and Windows needs a moment to come back.
+                    let wait = Duration::from_secs(self.scale.refused.into());
+                    self.scale.again = Some(Instant::now() + wait);
                 }
                 return Ok(());
             }
@@ -1270,7 +1276,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         // Windows stands still too, and its answer is still to come.
                         sess.room = sess.room.map(|_| now + ROOM_WAIT);
                     } else {
-                        sess.fit_scale()?;
+                        sess.fit_scale(now)?;
                         sess.start_pending(now)?;
                     }
                 }
@@ -1375,14 +1381,14 @@ mod tests {
         session.model.hello(&hello(1920, 1080));
         session.room = Some(now + ROOM_WAIT);
         session.percent = 200;
-        session.fit_scale().unwrap();
+        session.fit_scale(now).unwrap();
         session.start_pending(now).unwrap();
         session.launch(program("notepad.exe").unwrap(), false).unwrap();
         assert_eq!(session.pending.len(), 2);
         // The size comes first, with a scaling of Windows' own choice.
         session.model.hello(&cells::Hello { scale: 450, ..hello(5120, 2880) });
         for _ in 0..2 {
-            session.fit_scale().unwrap();
+            session.fit_scale(now).unwrap();
         }
         session.start_pending(now).unwrap();
         assert_eq!(session.pending.len(), 2);
@@ -1579,13 +1585,20 @@ mod tests {
         let screen = Size { w: 5120, h: 2880 };
         session.model.hello(&cells::Hello { session: "1".into(), screen, scale: 450 });
         session.percent = 200;
+        let now = Instant::now();
         for _ in 0..20 {
-            session.fit_scale().unwrap();
+            session.fit_scale(now).unwrap();
             if session.scale.asked.take().is_some() {
                 session.scale.refused += 1;
             }
         }
         assert_eq!(session.number, 6);
+        session.scale =
+            ScaleAsk { refused: 1, again: Some(now + Duration::from_secs(1)), ..Default::default() };
+        session.fit_scale(now).unwrap();
+        assert_eq!(session.number, 6);
+        session.fit_scale(now + Duration::from_secs(1)).unwrap();
+        assert_eq!(session.number, 7);
     }
 
     #[test]
@@ -1898,7 +1911,11 @@ mod tests {
         stale_a.focus = false;
         let mut stale_b = b.clone();
         stale_b.focus = true;
-        model.layout(&cells::Layout { seq: 2, screen: Size { w: 1920, h: 1080 }, cells: vec![stale_a, stale_b] });
+        model.layout(&cells::Layout {
+            seq: 2,
+            screen: Size { w: 1920, h: 1080 },
+            cells: vec![stale_a, stale_b],
+        });
         controls.on_layout(&model);
 
         // Focus stays withheld while #10 is pending, so AppKit cannot replay queued keys.
@@ -1917,7 +1934,11 @@ mod tests {
         assert!(after_refusal.iter().all(|c| !c.focus));
 
         // A fresh layout after the refusal clears suppression.
-        model.layout(&cells::Layout { seq: 3, screen: Size { w: 1920, h: 1080 }, cells: vec![a.clone(), b.clone()] });
+        model.layout(&cells::Layout {
+            seq: 3,
+            screen: Size { w: 1920, h: 1080 },
+            cells: vec![a.clone(), b.clone()],
+        });
         controls.on_layout(&model);
         assert!(controls.suppressed_focus().is_none());
 
@@ -1927,11 +1948,17 @@ mod tests {
         b_foc.focus = true;
         let mut a_unfoc = a.clone();
         a_unfoc.focus = false;
-        model.layout(&cells::Layout { seq: 4, screen: Size { w: 1920, h: 1080 }, cells: vec![a_unfoc, b_foc] });
+        model.layout(&cells::Layout {
+            seq: 4,
+            screen: Size { w: 1920, h: 1080 },
+            cells: vec![a_unfoc, b_foc],
+        });
         controls.on_layout(&model);
-        assert!(cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus())
-            .iter()
-            .all(|c| !c.focus));
+        assert!(
+            cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus())
+                .iter()
+                .all(|c| !c.focus)
+        );
         assert_eq!(controls.finish(11, true, None, &model), ControlOutcome::ConfirmedFocus);
         let released = cells_for_ui(model.cells(), controls.has_pending_focus(), controls.suppressed_focus());
         assert!(released.iter().any(|c| c.id == "20" && c.focus));

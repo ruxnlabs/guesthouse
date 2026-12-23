@@ -182,7 +182,18 @@ pub fn make_room(machine: &crate::store::Machine) -> Result<Told, String> {
     };
     let mode = roomy_mode(&launch.modes);
     let modes = crate::store::modes_for_window(Path::new(&machine.folder), &mode);
+    // First, so that a viewer that ends anywhere after this leaves word of it.
+    let _ = std::fs::write(launch.run_dir.join(ROOM_FILE), b"");
     send(&machine.id, &launch.host_control, &modes)
+}
+
+/// In a machine's run folder while its guest has Osmose's screen size, for whoever finds the
+/// viewer gone (`left_large`).
+const ROOM_FILE: &str = "osmose-size";
+
+/// Whether the guest still has the size Osmose gave it.
+pub fn left_large(run_dir: &Path) -> bool {
+    run_dir.join(ROOM_FILE).exists()
 }
 
 /// Gives the guest back the size its screen's window had last, also when the machine names its
@@ -196,7 +207,11 @@ pub fn put_back(machine: &crate::store::Machine) -> Result<Told, String> {
         Some(mode) => crate::store::modes_for_window(folder, &mode),
         None => launch.modes.clone(),
     };
-    send(&machine.id, &launch.host_control, &modes)
+    let told = send(&machine.id, &launch.host_control, &modes)?;
+    if matches!(told, Told::Applied(_)) {
+        let _ = std::fs::remove_file(launch.run_dir.join(ROOM_FILE));
+    }
+    Ok(told)
 }
 
 /// The longest answer taken from the graphics process. Its answers are a few numbers.

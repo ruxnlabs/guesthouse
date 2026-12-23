@@ -145,9 +145,10 @@ impl App {
         if running {
             self.set_toast(text, true);
         }
-        // Osmose leaves this file while it is open. The viewer could not give Windows its size back.
+        // The viewer could not give Windows its size back.
         let run = store::run_folder(&self.machines_dir(), &closed.machine);
-        if std::fs::remove_file(run.join("apps.active")).is_ok()
+        let _ = std::fs::remove_file(run.join("apps.active"));
+        if guesthouse_core::screen_size::left_large(&run)
             && running
             && let Some(entry) = self.entry(&closed.machine)
         {

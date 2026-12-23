@@ -104,20 +104,18 @@ impl RestLink {
             return;
         }
         if !self.unsupported {
-            let reply = s.agent.ask(
-                json!({"op": "app_windows", "machine": s.machine.id, "state": "opening"}),
-                ASK_TIMEOUT,
-            );
+            let reply = s
+                .agent
+                .ask(json!({"op": "app_windows", "machine": s.machine.id, "state": "opening"}), ASK_TIMEOUT);
             if !is_unknown_variant(&reply) {
                 return;
             }
             self.unsupported = true;
         }
         if paused {
-            let _ = s.agent.ask(
-                json!({"op": "continue", "machine": s.machine.id, "for_apps": "open_app"}),
-                ASK_TIMEOUT,
-            );
+            let _ = s
+                .agent
+                .ask(json!({"op": "continue", "machine": s.machine.id, "for_apps": "open_app"}), ASK_TIMEOUT);
         }
     }
 
@@ -166,10 +164,9 @@ pub(super) fn report_screen_async(s: &Arc<ScreenSession>) {
     }
     let s = Arc::clone(s);
     thread::spawn(move || {
-        let _ = s.agent.ask(
-            json!({"op": "app_windows", "machine": s.machine.id, "state": "screen"}),
-            ASK_TIMEOUT,
-        );
+        let _ = s
+            .agent
+            .ask(json!({"op": "app_windows", "machine": s.machine.id, "state": "screen"}), ASK_TIMEOUT);
     });
 }
 
@@ -248,7 +245,9 @@ mod tests {
         link.on_resumed();
         assert!(link.may_wake(at(46)));
 
-        assert!(is_unknown_variant(&json!({"ok": false, "error": "not a request: unknown variant `app_windows`"})));
+        assert!(is_unknown_variant(
+            &json!({"ok": false, "error": "not a request: unknown variant `app_windows`"})
+        ));
         assert!(!is_unknown_variant(&json!({"ok": true})));
         assert!(!is_unknown_variant(&json!({"ok": false, "error": "machine not found"})));
     }
