@@ -4,11 +4,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../guest/drivers/windows-pvg/ruxnwddm/vdec_mux.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/kosm_dxva.h"
 
 struct host {
 	uint32_t serial, count;
 	int old, wrong, reject, large, prefix, av1_missing;
 	struct vdec_msg_hdr reply;
+	struct vdec_surface_meta meta;
+	int protected, grant, surface, copied, reads, freed, stale, full;
+	enum video_copy result;
 };
 
 static int simulate(void *ctx, int write, void *data, uint32_t n)
@@ -17,7 +21,23 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 	struct vdec_msg_hdr *r = &h->reply;
 	if (write && r->cmd == VDEC_CMD_DECODE) {
 		assert(n == r->payload_len);
-		if (!h->count || h->reject) {
+		if (h->full) {
+			r->cmd = VDEC_RSP_ERR;
+			r->extra = VDEC_ERR_BACKPRESSURE;
+			r->payload_len = 0;
+		} else if (h->surface) {
+			r->cmd = VDEC_RSP_SURFACE;
+			r->extra = 0x80003e80;
+			r->w = 32;
+			r->h = 16;
+			r->payload_len = sizeof(h->meta);
+			h->meta = (struct vdec_surface_meta){
+				.frame_id = h->meta.frame_id + !h->stale, .surface_handle = r->extra,
+				.pts = ((uint64_t)r->pts_hi << 32) | r->pts_lo, .fourcc = VDEC_FOURCC_NV12,
+				.width = 32, .height = 16, .crop_w = 32, .crop_h = 16,
+				.y_stride = 32, .uv_stride = 32, .iosurface_id = 12,
+			};
+		} else if (!h->count || h->reject) {
 			r->cmd = VDEC_RSP_ERR;
 			r->extra = h->count ? 3 : 2;
 			r->payload_len = 0;
@@ -32,6 +52,7 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 		assert(!r->cmd && n == sizeof(*r));
 		memcpy(r, data, n);
 		if (r->cmd == VDEC_CMD_OPEN) {
+			h->surface = (r->session_id & VDEC_OPEN_IOSURFACE) && h->grant;
 			if (h->av1_missing && r->extra == VDEC_CODEC_AV1) {
 				r->cmd = VDEC_RSP_ERR;
 				return 1;
@@ -39,7 +60,7 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 			if (r->session_id & VDEC_OPEN_RESET) {
 				assert(!h->count);
 				r->extra = h->old ? 0 : VDEC_FEAT_RESET;
-			} else r->extra = 0;
+			} else r->extra = h->surface ? VDEC_FEAT_IOSURFACE : 0;
 			r->session_id = ++h->serial;
 			h->count++;
 			r->cmd = VDEC_RSP_OK;
@@ -51,7 +72,24 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 			}
 			h->count--;
 			r->cmd = VDEC_RSP_DONE;
+		} else if (r->cmd == VDEC_CMD_FREE_SURFACE) {
+			assert(r->extra == h->meta.surface_handle && h->copied + h->reads > h->freed);
+			h->freed++;
+			r->cmd = VDEC_RSP_DONE;
+		} else if (r->cmd == VDEC_CMD_READ_SURFACE) {
+			assert(r->extra == h->meta.surface_handle);
+			h->reads++;
+			r->cmd = VDEC_RSP_FRAME;
+			r->w = 32;
+			r->h = 16;
+			r->pts_lo = (uint32_t)h->meta.pts;
+			r->pts_hi = h->meta.pts >> 32;
+			r->payload_len = video_bytes(r->w, r->h);
 		} else assert(r->cmd == VDEC_CMD_DECODE);
+	} else if (r->cmd == VDEC_RSP_SURFACE && n == sizeof(h->meta)) {
+		memcpy(data, &h->meta, n);
+		r->cmd = VDEC_RSP_DONE;
+		r->payload_len = 0;
 	} else if (r->cmd == VDEC_RSP_FRAME && n == r->payload_len) {
 		assert((data == NULL) == (h->large || h->wrong));
 		if (data) memset(data, r->session_id, n);
@@ -60,7 +98,7 @@ static int simulate(void *ctx, int write, void *data, uint32_t n)
 	} else {
 		assert(n == sizeof(*r) && r->cmd);
 		memcpy(data, r, n);
-		if (r->cmd != VDEC_RSP_FRAME) r->cmd = 0;
+		if (r->cmd != VDEC_RSP_FRAME && r->cmd != VDEC_RSP_SURFACE) r->cmd = 0;
 	}
 	return 1;
 }
@@ -89,8 +127,76 @@ static uint32_t receive(void *ctx, const uint8_t **data)
 
 static void *allocate(uint32_t n) { return malloc(n); }
 
+static int protected_import(void *io) { return ((struct host *)io)->protected; }
+
+static enum video_copy copy(void *io, const struct video_target *target, const struct vdec_surface_meta *meta)
+{
+	struct host *h = io;
+	assert(h->protected && h->grant && target->address[0] == 128 && target->address[1] == 2048);
+	assert(meta->surface_handle == h->meta.surface_handle && h->reply.cmd == 0);
+	if (h->result == VIDEO_COPIED) h->copied++;
+	return h->result;
+}
+
+static void test_import(void)
+{
+	struct host h = {0};
+	struct video_mux m = { .io = &h, .transfer = simulate, .receive = receive, .alloc = allocate, .release = free,
+			       .protected_import = protected_import, .copy = copy };
+	int device = 0, process = 0, other = 0;
+	struct video_request open = { .op = VIDEO_OPEN, .codec = VDEC_CODEC_AV1, .width = 32, .height = 16,
+				     .offset = VIDEO_GPU };
+	struct video_target planes = { .address = {128, 2048}, .pitch = {32, 32} };
+	uint8_t bytes[768] = {0};
+	assert(kosm_dxva_fits(1024, 512, 32, 32, 16, 0));
+	assert(!kosm_dxva_fits(1023, 512, 32, 32, 16, 0));
+	assert(!kosm_dxva_fits(1024, UINT32_MAX, UINT32_MAX, 32, 16, 0));
+	assert(!kosm_dxva_fits(1024, 0, 32, 33, 15, 1));
+	assert(video_probe(&m) == VIDEO_OK);
+	// Old graphics host, old decoder, then both supporting the copy.
+	for (int i = 0; i < 3; i++) {
+		h.protected = i != 0;
+		h.grant = i != 1;
+		assert(video_call(&m, &device, &process, &open, NULL, 0) == VIDEO_OK);
+		assert(open.total == (i == 2 ? VIDEO_GPU : 0));
+		if (i < 2) assert(video_exit(&m, &device) == VIDEO_OK);
+	}
+	struct video_request target = { .op = VIDEO_TARGET, .token = open.token };
+	assert(video_call(&m, &device, &other, &target, (void *)&planes, sizeof(planes)) == VIDEO_INVALID);
+	assert(video_call(&m, &other, &process, &target, (void *)&planes, sizeof(planes)) == VIDEO_INVALID);
+	assert(video_call(&m, &device, &process, &target, (void *)&planes, sizeof(planes)-1) == VIDEO_INVALID);
+	for (int i = 0; i < 4; ++i) {
+		struct video_request q = { .op = VIDEO_PUT, .total = 1, .token = open.token };
+		if (i != 1)
+			assert(video_call(&m, &device, &process, &target, (void *)&planes, sizeof(planes)) == VIDEO_OK);
+		h.result = i == 2 ? VIDEO_NO_COPY : VIDEO_COPIED;
+		h.stale = i == 3;
+		assert(video_call(&m, &device, &process, &q, bytes, 1) == (i == 3 ? VIDEO_REJECTED : VIDEO_OK));
+		if (i == 0) assert(!q.total && q.width == 32 && q.height == 16);
+		if (i == 1 || i == 2) {
+			assert(q.total == sizeof(bytes));
+			q.op = VIDEO_GET;
+			assert(video_call(&m, &device, &process, &q, bytes, sizeof(bytes)) == VIDEO_OK);
+		}
+	}
+	assert(!h.count && h.copied == 1 && h.reads == 2 && h.freed == 3);
+	h.stale = 0;
+	for (int full = 1; full >= 0; --full) {
+		h.full = full;
+		assert(video_call(&m, &device, &process, &open, NULL, 0) == VIDEO_OK);
+		target.token = open.token;
+		assert(video_call(&m, &device, &process, &target, (void *)&planes, sizeof(planes)) == VIDEO_OK);
+		struct video_request q = { .op = VIDEO_PUT, .total = 1, .token = open.token };
+		h.result = VIDEO_FAILED;
+		assert(video_call(&m, &device, &process, &q, bytes, 1) == (full ? VIDEO_REJECTED : VIDEO_LOST));
+		assert(h.freed == 3); // Never FREE a copy with unknown completion.
+	}
+	video_reset(&m);
+}
+
 int main(void)
 {
+	test_import();
 	struct host h = { .old = 1 };
 	struct video_mux m = { .io = &h, .transfer = simulate, .receive = receive, .alloc = allocate, .release = free };
 	struct video_request open = { .op = VIDEO_OPEN, .codec = VDEC_CODEC_VP9, .width = 32, .height = 16 };

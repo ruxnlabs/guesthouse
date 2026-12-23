@@ -11,11 +11,16 @@
 #define VIDEO_PROCESS_BYTES (64u << 20)
 #define VIDEO_POOL_BYTES (192u << 20)
 
+enum video_copy { VIDEO_COPIED, VIDEO_NO_COPY, VIDEO_FAILED };
+
 struct video_session {
 	const void *device, *process;
 	uint32_t token, host, width, height;
 	uint8_t *data;
 	uint32_t capacity, total, used, ready;
+	uint32_t surface;
+	uint64_t frame_id;
+	struct video_target target;
 };
 
 struct video_mux {
@@ -25,6 +30,8 @@ struct video_mux {
 	void *io;
 	int (*transfer)(void *io, int write, void *data, uint32_t len);
 	uint32_t (*receive)(void *io, const uint8_t **data);
+	int (*protected_import)(void *io);
+	enum video_copy (*copy)(void *io, const struct video_target *target, const struct vdec_surface_meta *meta);
 	void *(*alloc)(uint32_t len);
 	void (*release)(void *data);
 };
@@ -127,7 +134,7 @@ static uint64_t video_stamp(struct video_mux *m)
 // Only the first OPEN after acquiring the exclusive handle may reset
 // orphaned sessions. Its echoed nonce separates the previous owner's data.
 static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_t w, uint32_t h,
-				    int reset, uint32_t *host)
+				    int reset, uint32_t *host, uint32_t *surface)
 {
 	uint64_t stamp = video_stamp(m);
 	struct vdec_msg_hdr q = {
@@ -135,6 +142,7 @@ static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_
 		.pts_lo = (uint32_t)stamp, .pts_hi = (uint32_t)(stamp >> 32), .w = w, .h = h, .extra = codec,
 	}, r;
 
+	if (surface && *surface) q.session_id |= VDEC_OPEN_IOSURFACE;
 	if (!m->transfer(m->io, 1, &q, sizeof(q)) ||
 	    !(reset ? video_greeting(m, &r, stamp) : video_read(m, &r)) || r.payload_len)
 		return VIDEO_LOST;
@@ -148,6 +156,8 @@ static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_
 	// can reuse a closed id below all the live ones.
 	for (int i = 0; i < VIDEO_SESSIONS; i++)
 		if (m->sessions[i].host >= r.session_id) return VIDEO_LOST;
+	if ((r.extra & VDEC_FEAT_IOSURFACE) && !(q.session_id & VDEC_OPEN_IOSURFACE)) return VIDEO_LOST;
+	if (surface) *surface = (r.extra & VDEC_FEAT_IOSURFACE) != 0;
 	*host = r.session_id;
 	return VIDEO_OK;
 }
@@ -162,11 +172,11 @@ static enum video_result video_probe(struct video_mux *m)
 	for (int i = 0; i < VIDEO_SESSIONS; i++) used += m->sessions[i].device != NULL;
 	if (used == VIDEO_SESSIONS) return VIDEO_BUSY;
 	uint32_t host;
-	if (video_open(m, VDEC_CODEC_H264, 1280, 720, !used, &host) != VIDEO_OK || !video_close(m, host))
+	if (video_open(m, VDEC_CODEC_H264, 1280, 720, !used, &host, NULL) != VIDEO_OK || !video_close(m, host))
 		return VIDEO_LOST;
 	uint32_t profiles = VIDEO_BIT(VDEC_CODEC_H264);
 	for (unsigned i = 0; i < sizeof(codecs) / sizeof(*codecs); ++i) {
-		enum video_result rc = video_open(m, codecs[i], 1280, 720, 0, &host);
+		enum video_result rc = video_open(m, codecs[i], 1280, 720, 0, &host, NULL);
 		if (rc == VIDEO_REJECTED) continue;
 		if (rc != VIDEO_OK || !video_close(m, host)) return VIDEO_LOST;
 		profiles |= VIDEO_BIT(codecs[i]);
@@ -190,7 +200,8 @@ static enum video_result video_create(struct video_mux *m, const void *device, c
 		if (s->process == process) count++;
 	}
 	if (!slot || count >= VIDEO_PER_PROCESS) return VIDEO_BUSY;
-	enum video_result rc = video_open(m, q->codec, q->width, q->height, 0, &host);
+	uint32_t surface = q->offset == VIDEO_GPU && m->copy && m->protected_import && m->protected_import(m->io);
+	enum video_result rc = video_open(m, q->codec, q->width, q->height, 0, &host, &surface);
 	if (rc == VIDEO_REJECTED) m->profiles &= ~VIDEO_BIT(q->codec);
 	if (rc != VIDEO_OK) return rc;
 	for (;;) {
@@ -201,7 +212,8 @@ static enum video_result video_create(struct video_mux *m, const void *device, c
 		if (!used) break;
 	}
 	*slot = (struct video_session){ .device = device, .process = process, .token = m->serial,
-					.host = host, .width = q->width, .height = q->height };
+					.host = host, .width = q->width, .height = q->height, .surface = surface };
+	q->total = surface ? VIDEO_GPU : 0;
 	q->token = slot->token;
 	return VIDEO_OK;
 }
@@ -222,6 +234,37 @@ static int video_reserve(struct video_mux *m, struct video_session *s, uint32_t 
 	return 1;
 }
 
+// Must match the slots reserved for decoder images in kosm_protocol.h.
+#define VIDEO_SURFACE_BASE (0x80000000u | 16000u)
+#define VIDEO_SURFACE_SLOTS 32u
+
+static int video_surface_valid(const struct video_session *s, const struct vdec_msg_hdr *r,
+			       const struct vdec_surface_meta *v, uint64_t stamp)
+{
+	return s->surface && v->frame_id > s->frame_id && v->pts == stamp && v->iosurface_id &&
+	       v->surface_handle == r->extra && v->surface_handle - VIDEO_SURFACE_BASE < VIDEO_SURFACE_SLOTS &&
+	       v->width && v->height && v->width == r->w && v->height == r->h &&
+	       v->width <= s->width && v->height <= s->height && v->fourcc == VDEC_FOURCC_NV12 &&
+	       v->crop_w == v->width && v->crop_h == v->height && !v->status && !v->reserved &&
+	       !(v->flags & ~1u) && v->y_stride >= v->width && v->uv_stride >= ((v->width + 1u) & ~1u) &&
+	       v->y_stride <= 65536 && v->uv_stride <= 65536;
+}
+
+static int video_command(struct video_mux *m, struct video_session *s, uint32_t cmd,
+			 uint32_t surface, struct vdec_msg_hdr *r)
+{
+	struct vdec_msg_hdr q = { .magic = VDEC_MAGIC, .cmd = cmd, .session_id = s->host, .extra = surface };
+	return m->transfer(m->io, 1, &q, sizeof(q)) && video_read(m, r) && r->session_id == s->host;
+}
+
+static enum video_result video_reject(struct video_mux *m, struct video_session *s, const struct vdec_msg_hdr *r)
+{
+	if (r->payload_len || (r->cmd != VDEC_RSP_DONE && r->cmd != VDEC_RSP_ERR)) return VIDEO_LOST;
+	// Unknown session after a helper restart. All host ids can be reused.
+	if (r->cmd == VDEC_RSP_ERR && r->extra == 2) return VIDEO_LOST;
+	return video_drop(m, s) == VIDEO_OK ? VIDEO_REJECTED : VIDEO_LOST;
+}
+
 static enum video_result video_decode(struct video_mux *m, struct video_session *s, struct video_request *q)
 {
 	uint64_t stamp = video_stamp(m);
@@ -229,26 +272,49 @@ static enum video_result video_decode(struct video_mux *m, struct video_session 
 		.magic = VDEC_MAGIC, .cmd = VDEC_CMD_DECODE, .session_id = s->host, .payload_len = s->total,
 		.pts_lo = (uint32_t)stamp, .pts_hi = (uint32_t)(stamp >> 32),
 	}, r;
+	struct video_target target = s->target;
+	s->target = (struct video_target){0};
 	if (!m->transfer(m->io, 1, &req, sizeof(req)) || !m->transfer(m->io, 1, s->data, s->total) ||
 	    !video_read(m, &r) || r.session_id != s->host)
 		return VIDEO_LOST;
-	if (r.cmd == VDEC_RSP_FRAME && r.w && r.h && r.w <= VDEC_MAX_SIDE && r.h <= VDEC_MAX_SIDE &&
-	    r.payload_len == video_bytes(r.w, r.h)) {
-		int fits = r.w <= s->width && r.h <= s->height && r.payload_len <= s->capacity &&
-			   r.pts_lo == req.pts_lo && r.pts_hi == req.pts_hi;
-		if (!m->transfer(m->io, 0, fits ? s->data : NULL, r.payload_len)) return VIDEO_LOST;
-		if (fits) {
-			q->width = r.w;
-			q->height = r.h;
-			q->total = s->ready = r.payload_len;
-		}
-		if (!video_read(m, &r) || r.session_id != s->host) return VIDEO_LOST;
+
+	uint32_t surface = 0;
+	int copied = 0;
+	if (r.cmd == VDEC_RSP_SURFACE) {
+		struct vdec_surface_meta v;
+		if (r.payload_len != sizeof(v) || r.pts_lo != req.pts_lo || r.pts_hi != req.pts_hi ||
+		    !m->transfer(m->io, 0, &v, sizeof(v)) || !video_read(m, &req) ||
+		    req.session_id != s->host || req.payload_len) return VIDEO_LOST;
+		if (req.cmd != VDEC_RSP_DONE || !video_surface_valid(s, &r, &v, stamp))
+			return video_reject(m, s, &req);
+		s->frame_id = v.frame_id;
+		surface = v.surface_handle;
+		enum video_copy result = target.address[0] ? m->copy(m->io, &target, &v) : VIDEO_NO_COPY;
+		if (result == VIDEO_FAILED) return VIDEO_LOST;
+		if (result == VIDEO_COPIED) {
+			q->width = v.width;
+			q->height = v.height;
+			q->total = 0;
+			copied = 1;
+		} else if (!video_command(m, s, VDEC_CMD_READ_SURFACE, surface, &r)) return VIDEO_LOST;
 	}
-	if (r.payload_len || (r.cmd != VDEC_RSP_DONE && r.cmd != VDEC_RSP_ERR)) return VIDEO_LOST;
-	// Unknown session after a helper restart. All host ids can be reused.
-	if (r.cmd == VDEC_RSP_ERR && r.extra == 2) return VIDEO_LOST;
-	if (r.cmd == VDEC_RSP_ERR || !s->ready)
-		return video_drop(m, s) == VIDEO_OK ? VIDEO_REJECTED : VIDEO_LOST;
+	if (!copied) {
+		if (r.cmd != VDEC_RSP_FRAME) return video_reject(m, s, &r);
+		if (!r.w || !r.h || r.w > VDEC_MAX_SIDE || r.h > VDEC_MAX_SIDE ||
+		    r.payload_len != video_bytes(r.w, r.h)) return VIDEO_LOST;
+		int fits = r.w <= s->width && r.h <= s->height && r.pts_lo == (uint32_t)stamp &&
+			   r.pts_hi == (uint32_t)(stamp >> 32);
+		if (fits && r.payload_len > s->capacity) fits = video_reserve(m, s, r.payload_len);
+		if (!m->transfer(m->io, 0, fits ? s->data : NULL, r.payload_len)) return VIDEO_LOST;
+		q->width = r.w;
+		q->height = r.h;
+		q->total = s->ready = r.payload_len;
+		if (!video_read(m, &r) || r.session_id != s->host || r.payload_len) return VIDEO_LOST;
+		if (!fits || r.cmd != VDEC_RSP_DONE) return video_reject(m, s, &r);
+	}
+	// The blit has completed, or the fallback has consumed the retained image.
+	if (surface && (!video_command(m, s, VDEC_CMD_FREE_SURFACE, surface, &r) ||
+	    r.cmd != VDEC_RSP_DONE || r.payload_len || r.extra != surface)) return VIDEO_LOST;
 	s->used = s->total = 0;
 	return VIDEO_OK;
 }
@@ -270,10 +336,14 @@ static enum video_result video_call(struct video_mux *m, const void *device, con
 	if (!s) return VIDEO_INVALID;
 	if (q->op == VIDEO_CLOSE && !n) return video_drop(m, s);
 	if (!n) return VIDEO_INVALID;
+	if (q->op == VIDEO_TARGET && s->surface && n == sizeof(s->target) && !s->used) {
+		memcpy(&s->target, bytes, n);
+		return VIDEO_OK;
+	}
 	if (q->op == VIDEO_PUT) {
 		if (q->total > VDEC_MAX_AU || n > q->total || q->offset > q->total - n) return VIDEO_INVALID;
 		if (!q->offset) {
-			uint32_t size = video_bytes(s->width, s->height);
+			uint32_t size = s->surface ? 0 : video_bytes(s->width, s->height);
 			if (!video_reserve(m, s, size > q->total ? size : q->total)) return VIDEO_BUSY;
 			s->total = q->total;
 		}

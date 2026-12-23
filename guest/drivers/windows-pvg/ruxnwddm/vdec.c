@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 // Dxgkrnl captures the private escape bytes. Never follow a user pointer
 // or pass a caller's buffer, thread handle or host session id to KosmVdec.
-#include "pvg.h"
+#include "pvg_kosm.h"
 #include <bcrypt.h>
 #include "vdec_mux.h"
 
@@ -19,8 +19,12 @@ struct video_port {
 	HANDLE file;
 	PDEVICE_OBJECT display;
 	struct video_io *io;
-	ULONGLONG deadline;
+	ULONGLONG deadline, sequence;
+	RUXNWDDM_KOSM *kosm;
+	int protection;
 };
+
+#include "vdec_import.h"
 
 static void *video_alloc(uint32_t size)
 {
@@ -154,6 +158,7 @@ static void release_port(struct video_port *p)
 	if (p->file) ZwClose(p->file);
 	if (p->io) io_put(p->io, TRUE);
 	if (p->display) ObDereferenceObject(p->display);
+	if (p->protection > 0) p->protection = 0;
 	p->file = NULL;
 	p->io = NULL;
 	p->display = NULL;
@@ -162,6 +167,7 @@ static void release_port(struct video_port *p)
 static void disconnect(struct video_port *p)
 {
 	video_reset(&p->mux);
+	p->protection = 0;
 	release_port(p);
 }
 
@@ -205,6 +211,8 @@ static struct video_port *make_port(void)
 	p->mux.io = p;
 	p->mux.transfer = transfer;
 	p->mux.receive = receive;
+	p->mux.protected_import = video_protected_import;
+	p->mux.copy = video_import;
 	p->mux.alloc = video_alloc;
 	p->mux.release = video_release;
 	return p;
@@ -237,6 +245,7 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 		}
 	}
 	p->deadline = KeQueryInterruptTime() + (q->op == VIDEO_PUT ? 5000 : 500) * VIDEO_MS;
+	p->kosm = a->kosm;
 	rc = video_call(&p->mux, dev, PsGetCurrentProcess(), q, bytes, n);
 	if (rc == VIDEO_OK && q->op == VIDEO_OPEN) dev->video_used = TRUE;
 	// A probe does not keep the exclusive port away from ruxnmft.

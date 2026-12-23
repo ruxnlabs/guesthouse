@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// D3D11.1 and WDDM 2.0 decode in submission order. Only the final upload
-// into the caller's NV12 array slice needs the inner context lock.
+// D3D11.1 and WDDM 2.0 decode in submission order.
 #include "umd_inner.h"
 #include <initguid.h>
 #include <dxva.h>
@@ -52,6 +51,10 @@ struct decoder_buffer {
 	UINT size;
 };
 
+struct video_staging {
+	ID3D11Resource *planes[2];
+};
+
 struct decoder {
 	UMD_DEVICE *dev;
 	const struct decoder_profile *profile;
@@ -62,6 +65,9 @@ struct decoder {
 	UINT slice;
 	BOOL submitted;
 	BYTE *frame;
+	BOOL gpu;
+	UINT next;
+	struct video_staging staging[3];
 	struct dxva_av1 *av1;
 };
 
@@ -254,10 +260,14 @@ static void APIENTRY destroy_view(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEODECODEROU
 
 static BOOL start(struct decoder *d)
 {
+	char bytes[4];
 	d->msg->q = (struct video_request){ .op = VIDEO_OPEN, .codec = d->profile->codec,
 					   .width = d->coded_w, .height = d->coded_h };
+	if (!GetEnvironmentVariableA("RUXNUMD_DXVA_BYTES", bytes, sizeof(bytes))) d->msg->q.offset = VIDEO_GPU;
 	if (!send_request(d->dev, d->msg, 0)) return FALSE;
 	d->token = d->msg->q.token;
+	d->gpu = d->msg->q.total == VIDEO_GPU;
+	umd_log("DXVA negotiated IOSurface", d->gpu);
 	return d->token != 0;
 }
 
@@ -331,6 +341,9 @@ static void APIENTRY destroy_decoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	umd_log("DXVA destroy", 0);
 	finish_frame(d);
 	stop(d);
+	for (UINT i = 0; i < ARRAYSIZE(d->staging); ++i)
+		for (UINT plane = 0; plane < 2; ++plane)
+			if (d->staging[i].planes[plane]) ID3D11Resource_Release(d->staging[i].planes[plane]);
 	umd_free(d->av1);
 	umd_free(d->frame);
 	umd_free(d->msg);
@@ -365,24 +378,90 @@ static void APIENTRY end_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	finish_frame(d);
 }
 
+// DXMT staging textures have shared Metal buffers. Map acquires them
+// after any previous reads. Never wait for the decoder under the lock.
+static struct video_staging *map_staging(struct decoder *d, struct video_target *target)
+{
+	UMD_DEVICE *dev = d->dev;
+	struct video_staging *pair = &d->staging[d->next++ % ARRAYSIZE(d->staging)];
+	HRESULT hr = S_OK;
+	umd_lock(dev);
+	for (UINT i = 0; i < 2; ++i) {
+		if (!pair->planes[i]) {
+			D3D11_TEXTURE2D_DESC desc = {
+				.Width = (d->coded_w + i) >> i, .Height = (d->coded_h + i) >> i,
+				.MipLevels = 1, .ArraySize = 1, .Format = i ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM,
+				.SampleDesc.Count = 1, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+			};
+			umd_inner_clear_failures();
+			hr = umd_inner_checked(ID3D11Device1_CreateTexture2D(dev->inner, &desc, NULL,
+				(ID3D11Texture2D **)&pair->planes[i]), (void **)&pair->planes[i]);
+		}
+		D3D11_MAPPED_SUBRESOURCE map = {0};
+		if (SUCCEEDED(hr))
+			hr = ID3D11DeviceContext1_Map(dev->context_inner, pair->planes[i], 0,
+				D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+		if (FAILED(hr)) {
+			if (i) ID3D11DeviceContext1_Unmap(dev->context_inner, pair->planes[0], 0);
+			umd_log("DXVA staging unavailable", (UINT)hr);
+			pair = NULL;
+			break;
+		}
+		target->address[i] = (ULONG_PTR)map.pData;
+		target->pitch[i] = map.RowPitch;
+	}
+	umd_unlock(dev);
+	return pair;
+}
+
+static void unmap_staging(struct decoder *d, struct video_staging *pair, BOOL copy, UINT w, UINT h)
+{
+	UMD_DEVICE *dev = d->dev;
+	umd_lock(dev);
+	for (UINT i = 0; i < 2; ++i) {
+		ID3D11DeviceContext1_Unmap(dev->context_inner, pair->planes[i], 0);
+		if (copy) {
+			D3D11_BOX box = {0, 0, 0, (min(w, d->target.width) + i) >> i,
+					 (min(h, d->target.height) + i) >> i, 1};
+			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner,
+				i ? d->target.inner_uv : d->target.inner, d->slice, 0, 0, 0,
+				pair->planes[i], 0, &box, 0);
+		}
+	}
+	umd_unlock(dev);
+}
+
 static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 {
 	struct message *m = d->msg;
-	UINT w, h, bytes;
+	struct video_staging *pair = NULL;
 	if (!len || len > VDEC_MAX_AU) return FALSE;
-	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h));
-	if (!d->frame) return FALSE;
+	if (d->gpu) {
+		struct video_target target = {0};
+		pair = map_staging(d, &target);
+		if (pair) {
+			m->q = (struct video_request){ .op = VIDEO_TARGET, .token = d->token };
+			umd_copy(m + 1, &target, sizeof(target));
+			if (!send_request(d->dev, m, sizeof(target))) goto failed;
+		}
+	}
 	for (UINT at = 0; at < len;) {
 		UINT take = min(VIDEO_CHUNK, len - at);
 		m->q = (struct video_request){ .op = VIDEO_PUT, .token = d->token, .total = len, .offset = at };
 		umd_copy(m + 1, au + at, take);
-		if (!send_request(d->dev, m, take)) return FALSE;
+		if (!send_request(d->dev, m, take)) goto failed;
 		at += take;
 	}
-	w = m->q.width;
-	h = m->q.height;
-	bytes = m->q.total;
-	if (!w || !h || w > d->coded_w || h > d->coded_h || bytes != video_bytes(w, h)) return FALSE;
+	UINT w = m->q.width, h = m->q.height, bytes = m->q.total;
+	if (!w || !h || w > d->coded_w || h > d->coded_h) goto failed;
+	if (pair) {
+		unmap_staging(d, pair, !bytes, w, h);
+		umd_log("DXVA GPU copy", !bytes);
+		if (!bytes) return TRUE;
+	}
+	if (bytes != video_bytes(w, h)) return FALSE;
+	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h));
+	if (!d->frame) return FALSE;
 	for (UINT at = 0; at < bytes;) {
 		UINT take = min(VIDEO_CHUNK, bytes - at);
 		m->q = (struct video_request){ .op = VIDEO_GET, .token = d->token, .total = bytes, .offset = at };
@@ -392,6 +471,9 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 	}
 	umd_nv12_decoded(d->dev, &d->target, d->slice, d->frame, w, h);
 	return TRUE;
+failed:
+	if (pair) unmap_staging(d, pair, FALSE, 0, 0);
+	return FALSE;
 }
 
 static BOOL picture(struct decoder *d)
