@@ -38,6 +38,8 @@ pub enum AppMsg {
     UpdateInstalled(Result<InstallOutcome, String>),
     /// A screen window ended by itself.
     ScreenClosed(super::crash::ScreenClosed),
+    /// A viewer ended and left the machine named here with Osmose's screen size.
+    ScreenLeftLarge(String),
     QuitAfterFired,
     /// Work run off the loop thread finished, or the window was asked to close meanwhile.
     Work(crate::actions::work::Msg),

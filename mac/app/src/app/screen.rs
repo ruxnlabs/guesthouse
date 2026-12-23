@@ -61,6 +61,15 @@ impl Viewer {
                 let _ = self.tx.send(AppMsg::ScreenClosed(closed));
                 false
             }
+            Ok(Some(_)) => {
+                // Closed as it should be, but before Windows had its size back: the graphics
+                // process may take longer to answer than a quit waits. The log is in the run folder.
+                let run = self.log.as_deref().and_then(Path::parent);
+                if run.is_some_and(guesthouse_core::screen_size::left_large) {
+                    let _ = self.tx.send(AppMsg::ScreenLeftLarge(id.to_owned()));
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -276,6 +285,25 @@ mod tests {
             assert_eq!(closed.log, expected);
             assert!(!screens.reap());
             assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_viewer_that_ended_well_but_left_the_large_screen_is_told() {
+        let support = tempfile::tempdir().unwrap();
+        let run = store::run_folder(&support.path().join("Machines"), "win");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut screens = ScreenManager::default();
+        for left in [false, true] {
+            let log = run.join(SCREEN_LOG);
+            let mut viewer = Viewer::spawn(&mut Command::new("/usr/bin/true"), log, &tx).unwrap();
+            viewer.child.wait().unwrap();
+            if left {
+                fs::write(run.join("osmose-size"), b"").unwrap();
+            }
+            screens.children.insert("win".into(), viewer);
+            assert!(!screens.is_open("win"));
+            assert_eq!(matches!(rx.try_recv(), Ok(AppMsg::ScreenLeftLarge(id)) if id == "win"), left);
         }
     }
 }

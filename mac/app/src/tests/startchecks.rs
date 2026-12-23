@@ -881,7 +881,8 @@ fn app_windows_rest_start_continue_show_screen_and_older_agent_compat() {
     rig.app.agent.sent.lock().unwrap().clear();
     rig.act(UiAction::Devices(A::OpenApp("explorer.exe".into())));
     let ops = sent_ops(&rig);
-    let opening = ops.iter().find(|v| v["op"] == "app_windows" && v["state"] == "opening").expect("opening op");
+    let opening =
+        ops.iter().find(|v| v["op"] == "app_windows" && v["state"] == "opening").expect("opening op");
     let opening_id = opening["id"].as_u64().unwrap();
     let n = socket.recv(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"explorer.exe");
@@ -889,7 +890,8 @@ fn app_windows_rest_start_continue_show_screen_and_older_agent_compat() {
     // Older agent returning unknown variant for app_windows produces no error toast.
     rig.app.toast = None;
     let unknown = Response::error(opening_id, "not a request: unknown variant `app_windows`");
-    rig.app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(unknown))))));
+    rig.app
+        .handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(unknown))))));
     assert!(rig.app.toast.is_none(), "unknown variant must not show a toast: {:?}", rig.app.toast);
 
     // 5. Show Screen tells the agent Screen so the machine stays on.

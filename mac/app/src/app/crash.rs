@@ -145,12 +145,15 @@ impl App {
         if running {
             self.set_toast(text, true);
         }
-        // The viewer could not give Windows its size back.
-        let run = store::run_folder(&self.machines_dir(), &closed.machine);
+        self.give_size_back(&closed.machine);
+    }
+
+    /// Osmose's viewer is gone and could not give Windows its screen size back.
+    pub(super) fn give_size_back(&mut self, id: &str) {
+        let run = store::run_folder(&self.machines_dir(), id);
         let _ = std::fs::remove_file(run.join("apps.active"));
         if guesthouse_core::screen_size::left_large(&run)
-            && running
-            && let Some(entry) = self.entry(&closed.machine)
+            && let Some(entry) = self.entry(id).filter(|entry| entry.is_busy())
         {
             let machine = entry.machine.clone();
             std::thread::spawn(move || {

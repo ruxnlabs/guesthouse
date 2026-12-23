@@ -671,6 +671,7 @@ impl App {
             AppMsg::Work(msg) => actions::work::handle(self, msg),
             AppMsg::ReportMade(made) => actions::dialogs::report_made(self, made),
             AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
+            AppMsg::ScreenLeftLarge(id) => self.give_size_back(&id),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
                 return (false, true);
