@@ -111,7 +111,7 @@ static bool mach_import_surface(uint32_t session_id, uint64_t frame_id, int64_t 
 		msg.req.width = w;
 		msg.req.height = h;
 		msg.req.fourcc = fourcc;
-		msg.req.flags = 0;
+		msg.req.flags = VDEC_MACH_IMPORT_STRICT_BP;
 		msg.req.frame_id = frame_id;
 		msg.req.pts = (uint64_t)pts;
 		msg.req.send_ts_ns = mono_ns();

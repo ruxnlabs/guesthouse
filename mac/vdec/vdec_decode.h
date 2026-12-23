@@ -1,6 +1,82 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #pragma once
 
+static bool write_plane_rows(struct vdec_transport *io, const uint8_t *src, size_t stride,
+			     size_t row_bytes, size_t rows) {
+	if (stride == row_bytes)
+		return write_all(io, src, row_bytes * rows);
+	uint8_t chunk[65536];
+	if (row_bytes > sizeof(chunk)) {
+		for (size_t row = 0; row < rows; row++) {
+			if (!write_all(io, src + row * stride, row_bytes))
+				return false;
+		}
+		return true;
+	}
+	size_t filled = 0;
+	for (size_t row = 0; row < rows; row++) {
+		if (filled + row_bytes > sizeof(chunk)) {
+			if (!write_all(io, chunk, filled))
+				return false;
+			filled = 0;
+		}
+		memcpy(chunk + filled, src + row * stride, row_bytes);
+		filled += row_bytes;
+	}
+	return filled == 0 || write_all(io, chunk, filled);
+}
+
+/* Streams packed NV12/P010 rows directly from the locked CVPixelBuffer without allocating a
+ * full-frame staging buffer (used when output is immediate and uncompressed). */
+static void frame_write_pb_raw(struct vdec_session *s, int64_t pts, CVPixelBufferRef pb) {
+	if (s->send_err) return;
+	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		s->send_err = 1;
+		return;
+	}
+	size_t w = CVPixelBufferGetWidth(pb);
+	size_t h = CVPixelBufferGetHeight(pb);
+	size_t uv_h = (h + 1) / 2;
+	size_t bpc = pb_fourcc(pb) == VDEC_FOURCC_P010 ? 2 : 1;
+	size_t row_bytes = w * bpc;
+	size_t y_bytes = row_bytes * h;
+	size_t uv_row = chroma_row(w) * bpc;
+	size_t uv_bytes = uv_row * uv_h;
+	size_t total = y_bytes + uv_bytes;
+	const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	const uint8_t *uv_src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	bool fits = w && h && w <= VDEC_MAX_SIDE && h <= VDEC_MAX_SIDE &&
+		    CVPixelBufferGetPlaneCount(pb) == 2 && y_src && uv_src && y_stride >= row_bytes &&
+		    uv_stride >= uv_row && CVPixelBufferGetHeightOfPlane(pb, 0) >= h &&
+		    CVPixelBufferGetHeightOfPlane(pb, 1) >= uv_h;
+	if (!fits) {
+		CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+		s->send_err = 1;
+		return;
+	}
+	uint32_t extra = ((uint32_t)w & 0xffffu) | (((uint32_t)chroma_row(w) & 0xffffu) << 16);
+	s->frame_count++;
+	s->nv12_bytes += total;
+	s->payload_bytes += total;
+#ifdef VDEC_TIMING
+	if (s->timing && s->ntiming < VDEC_TIMING_MAX)
+		s->timing[s->ntiming].copied = mach_absolute_time();
+#endif
+	if (!send_hdr(s->io, VDEC_RSP_FRAME, s->id, (uint32_t)total, (uint64_t)pts, (uint32_t)w, (uint32_t)h, extra) ||
+	    !write_plane_rows(s->io, y_src, y_stride, row_bytes, h) ||
+	    !write_plane_rows(s->io, uv_src, uv_stride, uv_row, uv_h))
+		s->send_err = 1;
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+#ifdef VDEC_TIMING
+	size_t slot = s->display_order && s->ntiming > 0 ? s->ntiming - 1 : s->ntiming;
+	if (s->timing && slot < VDEC_TIMING_MAX) s->timing[slot].written = mach_absolute_time();
+#endif
+	s->last_out_pts = pts;
+	s->any_out = true;
+}
+
 static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 			const uint8_t *nv12, size_t bytes) {
 	if (s->send_err) return;
@@ -126,6 +202,10 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 			return;
 		}
 		frame_emit_iosurface(s, pts_val, pb);
+		return;
+	}
+	if (!s->display_order && (!s->lz4 || s->prefer_raw)) {
+		frame_write_pb_raw(s, pts_val, (CVPixelBufferRef)imageBuffer);
 		return;
 	}
 	size_t w = 0, h = 0, total = 0;
