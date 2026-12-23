@@ -326,16 +326,12 @@ pub fn cancel(app: &mut App, id: &str) {
 }
 
 pub fn notify_state(app: &mut App, id: &str, state: AppWindowsState) {
-    if !app.agent_connected {
-        return;
-    }
     let req = app.agent.send(Op::AppWindows { machine: id.to_owned(), state });
-    app.areas.apps.ignored_unknown.insert(req);
-}
-
-pub fn disconnected(app: &mut App) {
-    app.areas.apps.ignored_unknown.clear();
-    app.areas.apps.pending_continue.clear();
+    let ignored = &mut app.areas.apps.ignored_unknown;
+    if ignored.len() >= 256 {
+        ignored.clear();
+    }
+    ignored.insert(req);
 }
 
 /// Handles replies to Osmose rest-coordination requests. Returns `true` when the reply is
@@ -392,6 +388,9 @@ pub fn open(app: &mut App, entry: &MachineEntry, key: String) {
         let req = app.continue_machine_for_apps(id.clone());
         app.areas.apps.pending_continue.insert(req, id.clone());
     } else if entry.state == "starting" || app.areas.apps.pages.get(id).is_some_and(|p| p.looking) {
+        if entry.is_running() {
+            notify_state(app, id, AppWindowsState::Opening);
+        }
         app.areas.apps.pending.insert(id.clone(), (key, Instant::now()));
     } else if entry.is_running() {
         notify_state(app, id, AppWindowsState::Opening);

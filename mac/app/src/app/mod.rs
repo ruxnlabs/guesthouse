@@ -730,7 +730,6 @@ impl App {
                 }
                 actions::storage::disconnected(self);
                 actions::storage::disc_disconnected(self);
-                actions::apps::disconnected(self);
                 self.agent_connected = false;
                 self.restarting.clear();
                 self.agent_error = Some(why.clone());
