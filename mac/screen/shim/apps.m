@@ -25,6 +25,7 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) double ratio;
 @property(nonatomic,strong) NSTimer *resizeTimer;
 @property(nonatomic) BOOL syncing;
+@property(nonatomic) BOOL windowsRestored;
 @property(nonatomic) double pinchRemainder;
 @property(nonatomic,copy) NSString *markedText;
 @property(nonatomic) NSRange markedSelectedRange;
@@ -74,13 +75,15 @@ static NSUInteger blurGen;
 
 void GHAppsSetCursorHost(GHScreenView *view) { cursorHost = view; }
 
-// The Mac's sharpest screen, as a percentage Windows knows. Called off the main thread.
-int32_t gh_apps_backing_percent(void) {
-    __block CGFloat most = 1;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        for (NSScreen *screen in NSScreen.screens) most = MAX(most, screen.backingScaleFactor);
-    });
-    return (int32_t)MIN(most, 3) * 100;
+// The Mac's sharpest screen, as a percentage Windows knows. Read by the controller, which must not
+// wait for the main thread: at a quit that one waits for the controller.
+static _Atomic int32_t backingPercent = 100;
+int32_t gh_apps_backing_percent(void) { return backingPercent; }
+
+static void readBackingPercent(void) {
+    CGFloat most = 1;
+    for (NSScreen *screen in NSScreen.screens) most = MAX(most, screen.backingScaleFactor);
+    backingPercent = (int32_t)MIN(most, 3) * 100;
 }
 
 BOOL GHAppsActive(void) { return windows != nil; }
@@ -670,7 +673,9 @@ static BOOL isPrintableText(NSString *text) {
 }
 - (void)windowDidDeminiaturize:(NSNotification *)note {
     [self windowDidChangeOcclusionState:note];
-    if (!_syncing) ask(@"restore", _cell[@"id"]);
+    // The Dock's animation ends long after `syncing`. Asked for again, Windows would move its focus here.
+    if (!_syncing && !_windowsRestored) ask(@"restore", _cell[@"id"]);
+    _windowsRestored = NO;
 }
 - (void)windowDidResize:(NSNotification *)note {
     (void)note;
@@ -1579,7 +1584,10 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         // A layout can still carry the old state while Windows acts on a Dock click.
         if (minimized != [old[@"state"] isEqual:@"minimized"]) {
             if (minimized && !win.miniaturized) [win miniaturize:nil];
-            if (!minimized && win.miniaturized) [win deminiaturize:nil];
+            if (!minimized && win.miniaturized) {
+                view.windowsRestored = YES;
+                [win deminiaturize:nil];
+            }
         }
         if (hidden || minimized) [win.parentWindow removeChildWindow:win];
         if (hidden) [win orderOut:nil];
@@ -1626,13 +1634,14 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
         machineFolder = msg[@"folder"];
         appPins = ui->view.cb.app_pins;
     }
-    // Only the Mac's Open command may activate a background viewer.
+    // Only what a person chose on the Mac, Open or Show Screen, may activate a background viewer.
     if ([msg[@"activate"] boolValue]) {
         lastFocus = nil;
         if (NSApp.hidden) [NSApp unhide:nil];
         if (!NSApp.active) [NSApp activate];
     }
     if (msg[@"begin"]) {
+        readBackingPercent();
         watchVisibility();
         originalIcon = NSApp.applicationIconImage;
         windows = [NSMutableDictionary dictionary];
@@ -1707,7 +1716,10 @@ void gh_apps_update(GHScreenUI *ui, const char *json) {
                 BOOL minimized = [view.cell[@"state"] isEqual:@"minimized"];
                 view.syncing = YES;
                 if (minimized && !win.miniaturized) [win miniaturize:nil];
-                else if (!minimized && win.miniaturized) [win deminiaturize:nil];
+                else if (!minimized && win.miniaturized) {
+                    view.windowsRestored = YES;
+                    [win deminiaturize:nil];
+                }
                 view.syncing = NO;
             }
         }
