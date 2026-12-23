@@ -67,8 +67,8 @@ struct decoder {
 	BOOL submitted;
 	BYTE *frame;
 	BOOL gpu;
-	UINT next;
-	struct video_staging *staging[3];
+	UINT next, gpu_frames, byte_frames;
+	struct video_staging *staging[4];
 	struct dxva_av1 *av1;
 };
 
@@ -108,6 +108,11 @@ UINT umd_decoder_profiles(UMD_DEVICE *dev, BOOL refresh)
 	UINT supported = 0;
 	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) supported |= VIDEO_BIT(profiles[i].codec);
 	mask &= supported;
+	// Edge can fill its AV1 output array while waiting to resume after
+	// underflow. Keep the profile opt-in until playback recovers reliably.
+	char av1[2];
+	if (GetEnvironmentVariableA("RUXNUMD_DXVA_AV1", av1, sizeof(av1)) != 1 || av1[0] != '1')
+		mask &= ~VIDEO_BIT(VDEC_CODEC_AV1);
 	InterlockedExchange64(&dev->decoder_profiles, ((GetTickCount64() + 1000) << 8) | mask);
 	return mask;
 }
@@ -352,6 +357,12 @@ static void retire_staging(struct decoder *d, struct video_staging *pair)
 {
 	for (UINT i = 0; i < ARRAYSIZE(d->staging); ++i)
 		if (d->staging[i] == pair) d->staging[i] = NULL;
+	// The runtime unloads this DLL with its last device and would take the
+	// list along. winemetal.dll stays loaded and has its own kernel device,
+	// so a later decoder can still release the pair.
+	HMODULE self;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+			   (LPCWSTR)(void *)release_staging, &self);
 	AcquireSRWLockExclusive(&retired_lock);
 	pair->next = retired;
 	retired = pair;
@@ -397,6 +408,7 @@ static void APIENTRY destroy_decoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	struct decoder *d = hd.pDrvPrivate;
 	if (!d) return;
 	umd_log("DXVA destroy", 0);
+	umd_logf("DXVA pictures GPU %u bytes %u", d->gpu_frames, d->byte_frames);
 	finish_frame(d);
 	stop(d);
 	collect_staging(d->dev);
@@ -436,18 +448,10 @@ static void APIENTRY end_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	finish_frame(d);
 }
 
-// DXMT staging textures have shared Metal buffers. Map acquires them
-// after any previous reads. Never wait for the decoder under the lock.
-static struct video_staging *map_staging(struct decoder *d, struct video_target *target)
+static HRESULT try_staging(struct decoder *d, struct video_staging *pair, struct video_target *target)
 {
 	UMD_DEVICE *dev = d->dev;
-	if (!collect_staging(dev)) return NULL;
-	struct video_staging **slot = &d->staging[d->next++ % ARRAYSIZE(d->staging)];
-	if (!*slot) *slot = umd_alloc(sizeof(**slot));
-	struct video_staging *pair = *slot;
-	if (!pair) return NULL;
 	HRESULT hr = S_OK;
-	umd_lock(dev);
 	for (UINT i = 0; i < 2; ++i) {
 		if (!pair->planes[i]) {
 			D3D11_TEXTURE2D_DESC desc = {
@@ -465,15 +469,43 @@ static struct video_staging *map_staging(struct decoder *d, struct video_target 
 				D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
 		if (FAILED(hr)) {
 			if (i) ID3D11DeviceContext1_Unmap(dev->context_inner, pair->planes[0], 0);
-			umd_log("DXVA staging unavailable", (UINT)hr);
-			pair = NULL;
-			break;
+			return hr;
 		}
 		target->address[i] = (ULONG_PTR)map.pData;
 		target->pitch[i] = map.RowPitch;
 	}
+	return S_OK;
+}
+
+// Map only after DXMT has finished reading both planes. A burst can
+// fill the ring before the next present submits the preceding copies.
+static struct video_staging *map_staging(struct decoder *d, struct video_target *target)
+{
+	UMD_DEVICE *dev = d->dev;
+	if (!collect_staging(dev)) return NULL;
+	umd_lock(dev);
+	HRESULT hr = E_OUTOFMEMORY;
+	for (UINT pass = 0; pass < 2; ++pass) {
+		BOOL busy = FALSE;
+		for (UINT j = 0; j < ARRAYSIZE(d->staging); ++j) {
+			UINT i = d->next;
+			d->next = (i + 1) % ARRAYSIZE(d->staging);
+			struct video_staging **slot = &d->staging[i];
+			if (!*slot) *slot = umd_alloc(sizeof(**slot));
+			if (!*slot) continue;
+			hr = try_staging(d, *slot, target);
+			if (SUCCEEDED(hr)) {
+				umd_unlock(dev);
+				return *slot;
+			}
+			if (hr == DXGI_ERROR_WAS_STILL_DRAWING) busy = TRUE;
+		}
+		if (!busy || pass) break;
+		ID3D11DeviceContext1_Flush(dev->context_inner);
+	}
 	umd_unlock(dev);
-	return pair;
+	umd_log("DXVA staging unavailable", (UINT)hr);
+	return NULL;
 }
 
 static void unmap_staging(struct decoder *d, struct video_staging *pair, BOOL copy, UINT w, UINT h)
@@ -521,7 +553,10 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 	if (pair) {
 		unmap_staging(d, pair, !bytes, w, h);
 		umd_log("DXVA GPU copy", !bytes);
-		if (!bytes) return TRUE;
+		if (!bytes) {
+			d->gpu_frames++;
+			return TRUE;
+		}
 	}
 	if (bytes != video_bytes(w, h)) return FALSE;
 	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h));
@@ -534,6 +569,7 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 		at += take;
 	}
 	umd_nv12_decoded(d->dev, &d->target, d->slice, d->frame, w, h);
+	d->byte_frames++;
 	return TRUE;
 failed:
 	if (pair) unmap_staging(d, pair, FALSE, 0, 0);

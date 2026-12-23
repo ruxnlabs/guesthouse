@@ -44,7 +44,13 @@ if (Test-Path -LiteralPath vp9_4k60.vp9) {
     Test-Pictures vp9 vp9_4k60.vp9 3840 2160 120 -Switches @('--submit1')
 }
 if (Test-Path -LiteralPath av1_4k60.av1) {
-    Test-Stream av1 av1_4k60.av1 3840 2160 360
+    $previous = $env:RUXNUMD_DXVA_AV1
+    try {
+        $env:RUXNUMD_DXVA_AV1 = '1'
+        Test-Stream av1 av1_4k60.av1 3840 2160 360
+    } finally {
+        $env:RUXNUMD_DXVA_AV1 = $previous
+    }
 }
 if (Test-Path -LiteralPath h264.nal) {
     Test-Pictures h264 h264.nal 320 192 60

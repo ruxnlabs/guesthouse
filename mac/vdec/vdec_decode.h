@@ -528,8 +528,8 @@ static void session_destroy(struct vdec_session *s) {
 	async_drop(s);
 	if (s->frame_count && log_line()) {
 		if (s->iosurface) {
-			fprintf(stderr, "guesthouse-vdec: session %u: iosurface, %llu frames\n",
-				s->id, (unsigned long long)s->frame_count);
+			fprintf(stderr, "guesthouse-vdec: session %u: iosurface, %llu frames, %llu byte readbacks\n",
+				s->id, (unsigned long long)s->frame_count, (unsigned long long)s->surface_reads);
 		} else {
 			const char *mode = s->lz4 ? "lz4-capable" : "raw";
 			fprintf(stderr, "guesthouse-vdec: session %u: %s, %llu frames, %llu NV12 bytes, %llu payload bytes\n",

@@ -1,12 +1,16 @@
 # Testing Direct3D 11 video decode
 
-The graphics driver exposes VP9 profile 0, AV1 profile 0, progressive H.264 and HEVC Main in 8-bit NV12. H.264 uses short slices and supports picture order count types 0 and 2. HEVC reconstructs short-term reference sets from the DXVA list when the slice refers to the original SPS. HEVC streams with long-term references declared in the SPS are unsupported. Each codec needs a successful OPEN from the Mac helper. The first OPEN also requires a stamped RESET. The helper checks hardware support for the codec. An initial probe with a missing helper, an older one without RESET or a busy port returns no profiles. OPEN does not validate the bitstream or reserve video hardware. Configurations require nonzero dimensions up to 8192 on either axis and at most 8192 × 4352 pixels after rounding H.264 dimensions up to multiples of 16 and HEVC to multiples of 64. The helper checks the coded size and its remaining aggregate picture budget when the first picture arrives.
+The graphics driver offers VP9 profile 0, progressive H.264 and HEVC Main in 8-bit NV12 by default on supported Macs. **AV1 profile 0 is opt-in.** Edge can [run out of output slices while recovering from underflow](DXVA-PLAYBACK.md#what-stopped-after-av1-underflow). Only the exact value `1` of `RUXNUMD_DXVA_AV1` enables the profile. The Mac must also accept AV1. The setting affects only the Direct3D driver. The Media Foundation transform and Linux are independent.
+
+From a new PowerShell window run `$env:RUXNUMD_DXVA_AV1 = '1'` before starting a test program or a fresh browser profile. Child processes inherit the setting. To restore the default, run `Remove-Item Env:RUXNUMD_DXVA_AV1 -ErrorAction SilentlyContinue` and launch a new process. Existing browser processes can keep their previous setting.
+
+H.264 uses short slices and supports picture order count types 0 and 2. HEVC reconstructs short-term reference sets from the DXVA list when the slice refers to the original SPS. HEVC streams with long-term references declared in the SPS are unsupported. Each codec needs a successful OPEN from the Mac helper. The first OPEN also requires a stamped RESET. The helper checks hardware support for the codec. An initial probe with a missing helper, an older one without RESET or a busy port returns no profiles. OPEN does not validate the bitstream or reserve video hardware. Configurations require nonzero dimensions up to 8192 on either axis and at most 8192 × 4352 pixels after rounding H.264 dimensions up to multiples of 16 and HEVC to multiples of 64. The helper checks the coded size and its remaining aggregate picture budget when the first picture arrives.
 
 The miniport opens `\Device\KosmVdec` with a kernel handle. The Media Foundation transform tries the legacy named virtio-serial port first, then KosmVdec. The miniport targets KosmVdec only. The graphics process uses the runtime's device escape, including in an AppContainer. Enumeration probes all codecs again. While streaming, it borrows one free slot and leaves other sessions running. Without a free slot a new probe reports busy. Otherwise, when no decoder is active, a probe immediately releases the port. The UMD shares the result across format checks for up to one second and invalidates it on a failed escape. Creating a decoder still needs the port and a fresh stamped RESET on reacquisition. During playback the miniport holds it until its last decoder closes. A Media Foundation transform opening the port directly and Direct3D therefore take turns. The first opener keeps it. When changing clients, close the player and enumerate the profiles again.
 
-The miniport allows four sessions per process, sixteen total and one exchange at a time. A busy table refuses a new decoder. A partial input or unread picture belongs to one device, process and token. Storage is limited to 64 MiB per process and 192 MiB in total. The compressed input limit is 16 MiB. A rejected picture closes its session. An unknown host session, failed CLOSE, loss of framing or I/O timeout invalidates the connection. Opening, closing and probing have a 500 ms I/O budget, decoding five seconds. Device destruction drops the device's sessions. Power down or driver stop closes the port. The miniport allocates each buffered I/O request independently of the caller thread and cancels it at the deadline. The completion routine holds the buffer and file reference until the bus driver completes the request, even if the caller has exited. After a lost connection, start a new decoder at a key frame. A VM pause that preserves the stream and makes no power transition needs no new handshake.
+The miniport allows four sessions per process, sixteen total and one exchange at a time. A busy table refuses a new decoder. A partial input or unread picture belongs to one device, process and token. Storage is limited to 64 MiB per process and 192 MiB in total. The compressed input limit is 16 MiB. A rejected picture closes its session. An unknown host session, failed CLOSE, loss of framing or I/O timeout invalidates the connection. The initial port connection, profile probe and close each have a 500 ms I/O budget. An OPEN requesting GPU output has 2.5 seconds after connection. A decode request has five seconds. Device destruction drops the device's sessions. Power down or driver stop closes the port. The miniport allocates each buffered I/O request independently of the caller thread and cancels it at the deadline. The completion routine holds the buffer and file reference until the bus driver completes the request, even if the caller has exited. After a lost connection, start a new decoder at a key frame. A VM pause that preserves the stream and makes no power transition needs no new handshake.
 
-With the matching Mac graphics host, a Metal blit copies the NV12 IOSurface planes to staging buffers and D3D11 copies them into the selected array slice. Only compressed data and control messages cross the decoder port. The miniport keeps the surface handle, verifies that the target belongs to the calling process and waits up to 250 ms for GPU completion. An older Mac graphics host gets packed NV12. P010, encryption and downsampling remain unsupported. The Media Foundation transform has its own output path.
+With the matching Mac graphics host, a Metal blit copies the NV12 IOSurface planes to staging buffers and D3D11 copies them into the selected array slice. The miniport keeps the surface handle and verifies that the target belongs to the calling process. A capability probe normally has 250 ms, a submitted GPU copy two seconds. A gap of at least 250 ms between wakes allows one 250 ms grace interval within the original request budget. A probe timeout allows another attempt after five seconds. The driver tries four staging pairs without waiting, flushes once if busy, then retries before reading the same picture as bytes. The helper logs the number of successful byte readbacks per IOSurface session. See [import lifetime and fallback](DXVA-PLAYBACK.md#windows-iosurface-import-design). An older Mac graphics host gets packed NV12. P010, encryption and downsampling remain unsupported. The Media Foundation transform has its own output path.
 
 ## What ran in Windows
 
@@ -77,19 +81,23 @@ foreach ($file in 'ruxnwddm.sys','ruxnumd.dll','ruxnumd32.dll') {
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\d3d11vdec-check.ps1
 ```
 
+The regression script enables AV1 just for its AV1 tests when the fixture is present, then restores the previous value. To compare profile lists, run `.\d3d11vdec.exe --list` in a fresh shell, set `$env:RUXNUMD_DXVA_AV1 = '1'` and repeat the command.
+
 Expect one unencrypted configuration per supported profile at 1920 × 1080 and 3840 × 2160, raw 2 for H.264 and 1 for the others, minimum 16 surfaces, decoder-specific flags 0, NV12 output and no P010. Expect no configuration at 8192 × 8192. The check compares every visible frame with a software reference. The probe reads a single NV12 array slice through a staging texture, hashing active bytes only, Y then UV. `decode_ms` excludes CPU readback and hashing. An AV1 show-existing frame reuses an earlier slice with zero decode time.
 
 Individual tests can also run from a normal user account.
 
 ```powershell
 .\d3d11vdec.exe vp9 vp9_720p60.vp9 1280 720
+.\d3d11vdec.exe --burst vp9 vp9_720p60.vp9 1280 720 64
+$env:RUXNUMD_DXVA_AV1 = '1'
 .\d3d11vdec.exe --submit1 av1 av1_4k60.av1 3840 2160
 .\d3d11vdec.exe --two vp9 vp9_720p60.vp9 1280 720 30
 .\d3d11vdec.exe --exit vp9 vp9_720p60.vp9 1280 720
 .\d3d11vdec.exe vp9 vp9_720p60.vp9 1280 720 10
 ```
 
-`--clear` checks the contents of two decoder views after full and partial clears before decoding the first picture. `--two` starts a second process using SubmitDecoderBuffers1 and waits for both decoders to open. Compare both sequences. `--exit` deliberately terminates the first process during its third submission with code 77. The next process must open and decode. Also try pausing and resuming during playback, probing while `vtprobe.exe --play` holds the stream and after it exits, and playing a clear VP9 or AV1 clip with the browser sandbox enabled. Check the codec and selected decoder in `edge://media-internals` or `chrome://media-internals`. A profile list alone does not establish hardware playback. Discard the clone after testing to remove its temporary trust and driver changes.
+`--burst` submits up to 16 VP9 pictures before reading any of them back. It hashes each array slice in submission order before the next batch can overwrite it. `--clear` checks the contents of two decoder views after full and partial clears before decoding the first picture. `--two` starts a second process using SubmitDecoderBuffers1 and waits for both decoders to open. Compare both sequences. `--exit` deliberately terminates the first process during its third submission with code 77. The next process must open and decode. Also try pausing and resuming during playback, probing while `vtprobe.exe --play` holds the stream and after it exits, and playing a clear VP9 or AV1 clip with the browser sandbox enabled. Check the codec and selected decoder in `edge://media-internals` or `chrome://media-internals`. A profile list alone does not establish hardware playback. Discard the clone after testing to remove its temporary trust and driver changes.
 
 ## Check cancellation and recovery with Driver Verifier
 
@@ -107,6 +115,7 @@ Restart the clone. Restore the snapshot if it fails to boot. Check that the acti
 verifier /query
 Set-Location C:\dxva
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\d3d11vdec-check.ps1
+$env:RUXNUMD_DXVA_AV1 = '1'
 .\d3d11vdec.exe --two av1 av1_4k60.av1 3840 2160 360
 ```
 
@@ -143,6 +152,7 @@ For Edge, put each HTML file beside its matching WebM file and open it with a fr
 
 ```powershell
 $codec = 'vp9'
+if ($codec -eq 'av1') { $env:RUXNUMD_DXVA_AV1 = '1' }
 $url = [uri](Resolve-Path ".\$codec.html").Path
 $dir = Join-Path $env:TEMP ("dxva-" + [guid]::NewGuid())
 & 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$dir" --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --autoplay-policy=no-user-gesture-required --enable-logging "--log-file=$dir.log" '--vmodule=*/media/*=3' $url.AbsoluteUri

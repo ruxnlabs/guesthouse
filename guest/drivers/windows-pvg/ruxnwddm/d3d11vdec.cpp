@@ -249,7 +249,7 @@ struct Video {
 
 };
 
-static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool submit1, bool die)
+static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool submit1, bool die, bool burst)
 {
 	bool av1 = codec == VDEC_CODEC_AV1, h264 = codec == VDEC_CODEC_H264;
 	bool nal = h264 || codec == VDEC_CODEC_HEVC;
@@ -270,7 +270,20 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 	bool valid[slices] = {};
 	UINT shown = 0, decoded = 0;
 	double sum = 0;
-	while (shown < limit) {
+	struct Pending { UINT slice; double ms; };
+	Pending pending[slices];
+	UINT count = 0;
+	auto read_batch = [&]() {
+		for (UINT i = 0; i < count; ++i) {
+			double start = now();
+			uint64_t hash = video.read(pending[i].slice);
+			printf("%lu picture=%u slice=%u fnv1a=%016llx decode_ms=%.3f read_hash_ms=%.3f\n",
+			       GetCurrentProcessId(), shown++, pending[i].slice, hash, pending[i].ms, now() - start);
+			fflush(stdout);
+		}
+		count = 0;
+	};
+	while (shown + count < limit) {
 		UINT bytes, slice;
 		unsigned long long offset;
 		DXVA_PicParams_AV1 p = {};
@@ -349,12 +362,10 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 			valid[slice] = true;
 			if (av1 && !p.format.show_frame) continue;
 		}
-		double start = now();
-		uint64_t hash = video.read(slice);
-		printf("%lu picture=%u slice=%u fnv1a=%016llx decode_ms=%.3f read_hash_ms=%.3f\n",
-		       GetCurrentProcessId(), shown++, slice, hash, ms, now() - start);
-		fflush(stdout);
+		pending[count++] = {slice, ms};
+		if (!burst || count == slices) read_batch();
 	}
+	read_batch();
 	require(shown && decoded && !die, "input ended too soon");
 	printf("%lu: %u decoded, %u shown, %.3f ms/decode excluding readback\n",
 	       GetCurrentProcessId(), decoded, shown, sum / decoded);
@@ -364,12 +375,13 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 
 int wmain(int argc, wchar_t **argv)
 {
-	bool two = false, die = false, submit1 = false, debug = false, clear = false;
+	bool two = false, die = false, submit1 = false, debug = false, clear = false, burst = false;
 	std::wstring child;
 	int arg = 1;
 	while (arg < argc && !wcsncmp(argv[arg], L"--", 2)) {
 		if (!wcscmp(argv[arg], L"--debug")) debug = true;
 		else if (!wcscmp(argv[arg], L"--clear")) clear = true;
+		else if (!wcscmp(argv[arg], L"--burst")) burst = true;
 		else if (!wcscmp(argv[arg], L"--two")) two = true;
 		else if (!wcscmp(argv[arg], L"--exit")) die = true;
 		else if (!wcscmp(argv[arg], L"--submit1")) submit1 = true;
@@ -381,12 +393,14 @@ int wmain(int argc, wchar_t **argv)
 	v.open(debug);
 	if (arg == argc) return 0;
 	require(argc - arg == 4 || argc - arg == 5,
-		"d3d11vdec [--debug] [--clear] [--two] [--exit] [--submit1] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
+		"d3d11vdec [--debug] [--clear] [--burst] [--two] [--exit] [--submit1] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
 	UINT codec = !wcscmp(argv[arg], L"vp9") ? VDEC_CODEC_VP9 :
 		     !wcscmp(argv[arg], L"av1") ? VDEC_CODEC_AV1 :
 		     !wcscmp(argv[arg], L"h264") ? VDEC_CODEC_H264 :
 		     !wcscmp(argv[arg], L"hevc") ? VDEC_CODEC_HEVC : 0;
 	require(codec, "unknown codec");
+	// Only VP9 rotates through every slice without reusing a reference.
+	require(!burst || codec == VDEC_CODEC_VP9, "--burst needs VP9");
 	UINT w = _wtoi(argv[arg+2]), h = _wtoi(argv[arg+3]);
 	UINT limit = argc - arg == 5 ? (UINT)_wtoi(argv[arg+4]) : UINT_MAX;
 	require(video_size(w, h) && !((w | h) & 1), "expected even NV12 size");
@@ -401,6 +415,7 @@ int wmain(int argc, wchar_t **argv)
 		DWORD length = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
 		require(length && length < ARRAYSIZE(exe), "cannot get executable path");
 		std::wstring cmd = std::wstring(L"\"") + exe + L"\" --child " + name + L" --submit1";
+		if (burst) cmd += L" --burst";
 		for (int i = arg; i < argc; ++i) cmd += std::wstring(L" \"") + argv[i] + L"\"";
 		STARTUPINFOW si = {};
 		si.cb = sizeof(si);
@@ -417,7 +432,7 @@ int wmain(int argc, wchar_t **argv)
 		require(ready && SetEvent(ready), "parent vanished");
 		CloseHandle(ready);
 	}
-	play(v, codec, argv[arg+1], limit, submit1, die);
+	play(v, codec, argv[arg+1], limit, submit1, die, burst);
 	if (pi.hProcess) {
 		DWORD code;
 		require(WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0 &&

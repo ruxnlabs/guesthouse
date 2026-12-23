@@ -175,7 +175,7 @@ struct vdec_session {
 	bool lz4, prefer_raw;
 	bool iosurface;  /* zero-copy IOSurface Mach handoff to pvg-host */
 	bool ten_bit;    /* request P010 ('x420') output for a stream of 10 bits (not H.264) */
-	uint64_t frame_count, nv12_bytes, payload_bytes;
+	uint64_t frame_count, nv12_bytes, payload_bytes, surface_reads;
 	uint32_t reorder;
 	struct h264_order order;
 	struct vp9_format vp9; /* what `dec` was made for */
@@ -866,6 +866,7 @@ static void handle_client(int fd) {
 								   (uint64_t)found->pts, (uint32_t)pw, (uint32_t)ph,
 								   extra) &&
 							  write_all(&io, packed, pbytes);
+						if (ok) s->surface_reads++;
 						free(packed);
 						send_hdr(&io, ok ? VDEC_RSP_DONE : VDEC_RSP_ERR, s->id, 0, 0, 0, 0,
 							 ok ? 0 : 3);
