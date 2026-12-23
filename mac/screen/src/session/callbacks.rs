@@ -768,10 +768,17 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
         Selection::Drop(paths) => (paths, None),
         Selection::Copy { clipboard, change } => (clipboard, Some(change)),
     };
-    let to_desktop = {
+    let (to_desktop, drop_target) = {
+        let apps = s.apps.load(Ordering::Acquire);
         let model = s.cells.lock().unwrap();
         let explorers = s.explorer_cells.lock().unwrap();
-        osmose_drop_uses_desktop(s.apps.load(Ordering::Acquire), copy.is_some(), model.cells(), &explorers)
+        let to_desktop = osmose_drop_uses_desktop(apps, copy.is_some(), model.cells(), &explorers);
+        let target = if apps && copy.is_none() {
+            model.cells().iter().find(|c| c.focus).map(|c| (c.id.clone(), c.pid))
+        } else {
+            None
+        };
+        (to_desktop, target)
     };
     let mut input = s.input.lock().unwrap();
     if !input.transfers.can_start(input.key_window) {
@@ -789,11 +796,25 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
     }
     let windows = input.machine_kind == "windows";
     let bridge = input.shared_clipboard(&s.machine.folder, s.machine.clipboard.as_deref());
+    let session_weak = Arc::downgrade(&s);
+    let same_target = move || {
+        let Some((ref want_id, want_pid)) = drop_target else {
+            return true;
+        };
+        let Some(s) = session_weak.upgrade() else {
+            return false;
+        };
+        if !s.apps.load(Ordering::Acquire) {
+            return false;
+        }
+        let model = s.cells.lock().unwrap();
+        model.cells().iter().find(|c| c.focus).is_some_and(|c| c.id == *want_id && c.pid == want_pid)
+    };
     let job = match bridge {
         Some(b) if windows && b.negotiating() => {
             Err("Clipboard is connecting. Drop the files again when ready.".into())
         }
-        Some(b) if copy.is_some() || b.supports_drop() => b.prepare(paths, copy, to_desktop),
+        Some(b) if copy.is_some() || b.supports_drop() => b.prepare(paths, copy, to_desktop, same_target),
         _ if copy.is_some() => Err("Clipboard sharing unavailable".into()),
         _ => {
             let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);

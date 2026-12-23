@@ -146,7 +146,8 @@ sealed class Frames
         if (Pending && idle.ElapsedMilliseconds > BodyIdleMs) throw new IOException("Incomplete frame");
     }
 
-    public void Add(byte[] bytes, int count, Action<IDictionary<string, object>> message, Action<Item, bool> put)
+    public void Add(byte[] bytes, int count, Action<IDictionary<string, object>> message,
+        Func<long, ExplorerTarget> takeDropTarget, Action<Item, bool> put)
     {
         int at = 0;
         while (at < count)
@@ -185,7 +186,8 @@ sealed class Frames
                 !Protocol.TryGetString(data, "sha256", out sum) || sum.Length == 0)
                 throw new IOException("Invalid data header");
             item = new Item { Kind = kind, Id = id, Body = new byte[size] };
-            if (item.Kind == Item.Drop) item.Target = ExplorerTarget.Capture();
+            if (item.Kind == Item.Drop)
+                item.Target = takeDropTarget != null ? takeDropTarget(id) : ExplorerTarget.Capture();
             checksum = sum;
             offset = 0;
             age.Restart();
@@ -230,15 +232,19 @@ sealed class MacPort
     // The port thread must be able to finish a delayed read without calling the
     // window thread, which is inside WM_RENDERFORMAT with the clipboard open.
     readonly Action<long, object[]> announce;
+    readonly Action<ExplorerTarget> settleDrop;
+    long pendingDropId;
+    ExplorerTarget pendingDropTarget;
     long requestId;
     string requestKind;
     Item response;
     byte[] wantLine, receipt;
 
-    public MacPort(Func<Item, bool> fromMac, Action<long, object[]> announce)
+    public MacPort(Func<Item, bool> fromMac, Action<long, object[]> announce, Action<ExplorerTarget> settleDrop)
     {
         this.fromMac = fromMac;
         this.announce = announce;
+        this.settleDrop = settleDrop;
     }
 
     public Item Request(long id, string kind)
@@ -361,6 +367,8 @@ sealed class MacPort
                     receipt = wantLine = null;
                     FinishRequest(null);
                 }
+                pendingDropId = 0;
+                pendingDropTarget = null;
             }
             Thread.Sleep(HelloRetryMs);
         }
@@ -387,8 +395,20 @@ sealed class MacPort
         }
     }
 
+    ExplorerTarget TakeDropTarget(long id)
+    {
+        ExplorerTarget target = pendingDropTarget;
+        long pendingId = pendingDropId;
+        pendingDropTarget = null;
+        pendingDropId = 0;
+        if (target != null && pendingId == id) return target;
+        return ExplorerTarget.Capture();
+    }
+
     void Converse(OverlappedPort port)
     {
+        pendingDropId = 0;
+        pendingDropTarget = null;
         var lines = new Frames();
         var buffer = new byte[ReadBufferBytes];
         try
@@ -418,7 +438,7 @@ sealed class MacPort
                     }
                     continue;
                 }
-                lines.Add(buffer, count, h => Received(port, h), (item, valid) => {
+                lines.Add(buffer, count, h => Received(port, h), TakeDropTarget, (item, valid) => {
                     // Reserved IDs distinguish delayed replies from explicit copies, even
                     // if the application abandoned its read before the last byte arrived.
                     if (item.Id >= (1L << 48))
@@ -462,6 +482,18 @@ sealed class MacPort
                     }
                 }
             }
+        }
+        else if (message.ContainsKey("drop") && Supports(Item.Drop))
+        {
+            IDictionary<string, object> drop;
+            long id;
+            if (!Protocol.TryGetDict(message, "drop", out drop) ||
+                !Protocol.TryGetInt64(drop, "id", out id) || id < 0) return;
+            FinishRequest(null);
+            ExplorerTarget target = ExplorerTarget.Capture();
+            if (settleDrop != null) settleDrop(target);
+            pendingDropId = id;
+            pendingDropTarget = target;
         }
         else if (message.ContainsKey("offer") && Supports("mac-offer"))
         {
@@ -753,7 +785,11 @@ sealed class ClipboardWatcher : NativeWindow
                 item.Refusal = "Keep the target Explorer tab open and selected";
                 string target = item.Target.Folder();
                 item.Refusal = "Could not copy files to Windows";
-                FileTree.Place(item.Body, target, item.Target);
+                FileTree.Place(item.Body, target, item.Target, delegate {
+                    item.Refusal = "Keep the target Explorer tab open and selected";
+                }, delegate {
+                    item.Refusal = "Could not copy files to Windows";
+                });
                 return true;
             }
             if (item.Kind == Item.Files)
@@ -851,7 +887,8 @@ static class Program
                 bool accepted = false;
                 windowThread.Send(_ => accepted = watcher.Put(item), null);
                 return accepted;
-            }, (id, formats) => windowThread.Post(_ => watcher.Announce(id, formats), null));
+            }, (id, formats) => windowThread.Post(_ => watcher.Announce(id, formats), null),
+            target => windowThread.Send(_ => target.Settle(), null));
             watcher = new ClipboardWatcher(port);
             using (var edge = new MacEdge(port))
             {

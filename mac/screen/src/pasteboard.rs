@@ -125,11 +125,12 @@ impl Bridge {
         paths: Vec<PathBuf>,
         copy: Option<i64>,
         to_desktop: bool,
+        same_target: impl Fn() -> bool + Send + 'static,
     ) -> Result<Job, String> {
         if !self.focused || !policy(&self.settings).sends(if copy.is_some() { FILES } else { DROP }) {
             return Err("File sharing in this direction is off".into());
         }
-        let (kind, transfer) = match copy {
+        let (kind, transfer, reserved_id) = match copy {
             Some(cc) => {
                 let Some((count, transfer)) = self.pending_copy.take() else {
                     return Err("File copy expired".into());
@@ -137,9 +138,14 @@ impl Bridge {
                 if cc != count || cc != change() {
                     return Err("Clipboard changed".into());
                 }
-                (FILES, transfer)
+                (FILES, transfer, None)
             }
-            None => (DROP, self.port.begin_transfer(Arc::default())?),
+            None => {
+                let transfer = self.port.begin_transfer(Arc::default())?;
+                // Settle Windows' target Explorer tab/folder before packing starts.
+                let id = self.port.reserve_drop(&transfer)?;
+                (DROP, transfer, Some(id))
+            }
         };
         let port = Arc::clone(&self.port);
         self.cancel();
@@ -152,17 +158,27 @@ impl Bridge {
             "Copied to Windows"
         };
         Ok(Job::new(transfer, move |transfer| {
+            let target_changed = || !same_target();
             let cancelled =
                 || transfer.cancelled() || !port.enabled() || copy.is_some_and(|count| change() != count);
+            if target_changed() {
+                return Err("The drop target changed".into());
+            }
             if cancelled() {
                 return Err("File transfer cancelled".into());
             }
-            let data =
-                bundle::pack_cancellable(&paths, || transfer.cancelled()).map_err(|e| e.to_string())?;
+            let data = bundle::pack_cancellable(&paths, || transfer.cancelled() || target_changed())
+                .map_err(|e| if target_changed() { "The drop target changed".into() } else { e.to_string() })?;
+            if target_changed() {
+                return Err("The drop target changed".into());
+            }
             if cancelled() {
                 return Err("File transfer cancelled".into());
             }
-            let id = port.send_transfer(kind, data, transfer.clone())?;
+            let id = match reserved_id {
+                Some(id) => port.send_transfer_with_id(id, kind, data, transfer.clone())?,
+                None => port.send_transfer(kind, data, transfer.clone())?,
+            };
             transfer.wait(id, false, Duration::from_secs(30))?;
             Ok(done.into())
         }))
@@ -601,16 +617,22 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
         r#"{"clipboard":true,"clipboard_to_guest":"off"}"#,
     ] {
         std::fs::write(&settings, json).unwrap();
-        let err = bridge.prepare(vec![sample.clone()], None, false).err().unwrap();
+        let err = bridge.prepare(vec![sample.clone()], None, false, || true).err().unwrap();
         assert_eq!(err, "File sharing in this direction is off");
     }
     std::fs::write(&settings, r#"{"clipboard":true,"clipboard_drag_to_guest":true}"#).unwrap();
     for (to_desktop, expected) in [(false, "Copied to Windows"), (true, "Copied to Windows Desktop")] {
-        let job = bridge.prepare(vec![sample.clone()], None, to_desktop).unwrap();
+        let job = bridge.prepare(vec![sample.clone()], None, to_desktop, || true).unwrap();
+        // The drop-target settle line goes out immediately before packing even starts on the worker.
+        let settle_line =
+            guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+        let settle: serde_json::Value = serde_json::from_str(&settle_line).unwrap();
+        let reserved = settle["drop"]["id"].as_u64().unwrap();
         let handle = thread::spawn(move || (job.run)());
         let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
         let header: serde_json::Value = serde_json::from_str(&line).unwrap();
         let id = header["data"]["id"].as_u64().unwrap();
+        assert_eq!(id, reserved);
         let size = header["data"]["bytes"].as_u64().unwrap() as usize;
         assert_eq!(header["data"]["kind"].as_str(), Some(DROP));
         let mut body = vec![0u8; size];
@@ -618,6 +640,29 @@ fn drop_respects_drag_settings_and_reports_desktop_destination() {
         peer.write_all(format!("{{\"took\":{id}}}\n").as_bytes()).unwrap();
         assert_eq!(handle.join().unwrap().unwrap(), expected);
     }
+    // Switching the target window while packing cancels immediately with a clear message.
+    let still_same = Arc::new(AtomicBool::new(true));
+    let check_same = Arc::clone(&still_same);
+    let job = bridge.prepare(vec![sample.clone()], None, false, move || check_same.load(Ordering::Acquire)).unwrap();
+    let _settle_line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    still_same.store(false, Ordering::Release);
+    assert_eq!((job.run)().unwrap_err(), "The drop target changed");
+    // A guest refusal (e.g. Explorer tab switched during packing) surfaces clearly.
+    let job = bridge.prepare(vec![sample.clone()], None, false, || true).unwrap();
+    let settle_line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let reserved = serde_json::from_str::<serde_json::Value>(&settle_line).unwrap()["drop"]["id"].as_u64().unwrap();
+    let handle = thread::spawn(move || (job.run)());
+    let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 1 << 16).unwrap().unwrap();
+    let header: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(header["data"]["id"].as_u64(), Some(reserved));
+    let mut body = vec![0u8; header["data"]["bytes"].as_u64().unwrap() as usize];
+    reader.read_exact(&mut body).unwrap();
+    peer.write_all(
+        format!("{{\"refuse\":{{\"id\":{reserved},\"why\":\"Keep the target Explorer tab open and selected\"}}}}\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(handle.join().unwrap().unwrap_err(), "Keep the target Explorer tab open and selected");
 }
 
 #[cfg(test)]
