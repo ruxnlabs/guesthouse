@@ -959,6 +959,49 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert(strstr(recordedDrop, "gh-osmose-drop-a.txt") && strstr(recordedDrop, "gh-osmose-drop-b.txt"));
     free(recordedDrop);
     recordedDrop = NULL;
+    // Re-check #2 (round 2): clicking tab B, pressing a key, or triggering a shortcut while a drop
+    // waits for focus confirmation cancels the pending drop with "The drop target changed".
+    layout(@[unfocusedWin, popupCell]);
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    NSEvent *tabClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(90, 20)
+        modifierFlags:0 timestamp:0 windowNumber:windows[@"1"].windowNumber context:nil
+        eventNumber:1 clickCount:1 pressure:1];
+    [v mouseDown:tabClick];
+    assert(v.pendingDrop == nil && !v.notePill.hidden &&
+           [v.noteLabel.stringValue isEqual:@"The drop target changed"]);
+    layout(@[focusedWin, popupCell]);
+    assert(![v deliverPendingDropWhenReady:YES] && recordedDrop == NULL);
+    // Same when a key (e.g. Ctrl+Tab) is pressed while waiting for focus confirmation.
+    layout(@[unfocusedWin, popupCell]);
+    GHAppsSetNote(nil);
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    NSEvent *ctrlTab = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagControl timestamp:0 windowNumber:windows[@"1"].windowNumber
+        context:nil characters:@"\t" charactersIgnoringModifiers:@"\t" isARepeat:NO keyCode:0x30];
+    [v keyDown:ctrlTab];
+    assert(v.pendingDrop == nil && !v.notePill.hidden &&
+           [v.noteLabel.stringValue isEqual:@"The drop target changed"]);
+    layout(@[focusedWin, popupCell]);
+    assert(![v deliverPendingDropWhenReady:YES] && recordedDrop == NULL);
+    // Same when a shortcut (e.g. Cmd+T) is pressed while waiting for focus confirmation.
+    layout(@[unfocusedWin, popupCell]);
+    GHAppsSetNote(nil);
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    NSEvent *cmdT = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:windows[@"1"].windowNumber
+        context:nil characters:@"t" charactersIgnoringModifiers:@"t" isARepeat:NO keyCode:0x11];
+    assert([v performKeyEquivalent:cmdT]);
+    assert(v.pendingDrop == nil && !v.notePill.hidden &&
+           [v.noteLabel.stringValue isEqual:@"The drop target changed"]);
+    layout(@[focusedWin, popupCell]);
+    assert(![v deliverPendingDropWhenReady:YES] && recordedDrop == NULL);
+    // Resigning key while a drop waits also cancels with "The drop target changed".
+    layout(@[unfocusedWin, popupCell]);
+    GHAppsSetNote(nil);
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    [v windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:windows[@"1"]]];
+    assert(v.pendingDrop == nil && !v.notePill.hidden &&
+           [v.noteLabel.stringValue isEqual:@"The drop target changed"]);
     // Osmose note pill displays progress/completion notices without capturing clicks, and clears cleanly.
     GHAppsSetNote(@"Copied to Windows Desktop");
     assert(v.notePill && !v.notePill.hidden && [v.noteLabel.stringValue isEqual:@"Copied to Windows Desktop"]);

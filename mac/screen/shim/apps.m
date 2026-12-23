@@ -85,9 +85,13 @@ static NSTextField *statusLabel;
 static __weak GHScreenView *cursorHost;
 static __weak GHCellView *hoveredCell;
 static __weak GHCellView *noteCell;
+static NSUInteger appsNoteGen;
 static NSUInteger blurGen;
 static BOOL errorSheetOpen;
 static __weak NSWindow *errorSheetOwner;
+
+static void showLocalNote(NSString *note);
+static BOOL cancelPendingDropsWithReason(GHCellView *origin, NSString *reason);
 
 void GHAppsSetCursorHost(GHScreenView *view) { cursorHost = view; }
 
@@ -841,7 +845,9 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     (void)note;
     if (confirmedFocusView == self) clearConfirmedFocus();
     [self clearPendingKeys];
+    BOOL hadDrop = _pendingDrop != nil;
     [self clearPendingDrop];
+    if (hadDrop) showLocalNote(@"The drop target changed");
     [self discardMarked];
     if (lastFocus == self.window) lastFocus = nil;
     releaseGuestKeyboard(_cb);
@@ -995,6 +1001,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     if (!windows || !_cell || blocked || suspended || self.inLiveResize ||
         self.window.miniaturized || self.window.attachedSheet) return;
     if (down) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         [suppressedButtonsAfterWake removeObject:btn];
         [self activateForInput];
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
@@ -1077,6 +1084,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     if (![self canType] || ![self hasConfirmedFocus]) return;
     uint16_t code = keyCodeForShortcutChar(ch, NULL);
     if (code == 0xFFFF) return;
+    cancelPendingDropsWithReason(self, @"The drop target changed");
     [self sendChordCtrl:YES shift:NO key:code restoreFlags:NSEvent.modifierFlags];
 }
 
@@ -1089,6 +1097,7 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     [self updateMarkedPill];
     if (![self canType] || ![self hasConfirmedFocus]) return;
     if ([text isKindOfClass:NSString.class] && isPrintableText(text)) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         _textInserted = YES;
         if (altForwarded) {
             altForwarded = NO;
@@ -1133,6 +1142,11 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     if (event.modifierFlags & NSEventModifierFlagCommand) return;
     if (wakeIfPaused(self, event)) return;
     if (shouldSuppressAfterWake(event)) return;
+    if (windows && _cell && !blocked && !suspended && !self.inLiveResize &&
+        !self.window.miniaturized && !self.window.attachedSheet) {
+        cancelPendingDropsWithReason(self,
+            event.keyCode == 53 ? @"File transfer cancelled" : @"The drop target changed");
+    }
     if ([self deferKey:event]) return;
     NSEventModifierFlags mods = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
@@ -1302,6 +1316,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     }
     if (shouldSuppressAfterWake(event)) return YES;
     if (isClip) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         // Never defer a clipboard command for replay after a focus handoff.
         if ([self canType] && [self hasConfirmedFocus] && !event.isARepeat) {
             [self discardMarked];
@@ -1310,6 +1325,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         return YES;
     }
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'w') {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if (!event.isARepeat && windows && _cell && !blocked && !suspended && ![_cell[@"popup"] boolValue]) {
             [self discardMarked];
             [self.window performClose:nil];
@@ -1317,6 +1333,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         return YES;
     }
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ch == 'z') {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if ([self deferKey:event]) return YES;
         [self sendChordCtrl:YES shift:NO key:keyCodeForShortcutChar('y', NULL) restoreFlags:event.modifierFlags];
         return YES;
@@ -1326,6 +1343,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         BOOL hasShift = (mods & NSEventModifierFlagShift) != 0;
         uint16_t code = event.keyCode;
         if (code == 0x7B || code == 0x7C || code == 0x7D || code == 0x7E) {
+            cancelPendingDropsWithReason(self, @"The drop target changed");
             if ([self deferKey:event]) return YES;
             BOOL doc = (code == 0x7E || code == 0x7D);
             uint16_t target = (code == 0x7B || code == 0x7E) ? 0x73 : 0x77; // Home / End
@@ -1334,6 +1352,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
         }
         if (!hasShift && code == 0x33) {
             // Command+Backspace deletes from the caret to the start of the line.
+            cancelPendingDropsWithReason(self, @"The drop target changed");
             if ([self deferKey:event]) return YES;
             [self sendChordCtrl:NO shift:YES key:0x73 restoreFlags:0];
             [self sendChordCtrl:NO shift:NO key:0x33 restoreFlags:event.modifierFlags];
@@ -1342,6 +1361,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     }
     // Common editing, tab and document shortcuts map Command to Control in Windows.
     if (mods == NSEventModifierFlagCommand && key.length == 1 && [@"acvxzsyfntwpro" containsString:key]) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if ([self deferKey:event]) return YES;
         if (event.isARepeat && [@"wntops" containsString:key]) return YES;
         [self sendChordCtrl:YES shift:NO key:event.keyCode restoreFlags:event.modifierFlags];
@@ -1349,6 +1369,7 @@ static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
     }
     if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
         key.length == 1 && [@"acvxsfntpro" containsString:key]) {
+        cancelPendingDropsWithReason(self, @"The drop target changed");
         if ([self deferKey:event]) return YES;
         if (event.isARepeat && [@"ntops" containsString:key]) return YES;
         [self sendChordCtrl:YES shift:YES key:event.keyCode restoreFlags:event.modifierFlags];
@@ -1388,6 +1409,7 @@ static GHCellView *focusedOsmoseView(void) {
 }
 
 void GHAppsSetNote(NSString *note) {
+    appsNoteGen++;
     if (!note.length || !windows) {
         [noteCell setNote:nil];
         noteCell = nil;
@@ -1411,6 +1433,33 @@ void GHAppsSetNote(NSString *note) {
     if (noteCell && noteCell != target) [noteCell setNote:nil];
     noteCell = target;
     [target setNote:note];
+}
+
+static void showLocalNote(NSString *note) {
+    GHAppsSetNote(note);
+    NSUInteger gen = appsNoteGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (appsNoteGen == gen) GHAppsSetNote(nil);
+    });
+}
+
+static BOOL cancelPendingDropsWithReason(GHCellView *origin, NSString *reason) {
+    BOOL cancelled = NO;
+    if (origin.pendingDrop) {
+        [origin clearPendingDrop];
+        if (!noteCell) noteCell = origin;
+        cancelled = YES;
+    }
+    for (NSWindow *win in windows.allValues) {
+        GHCellView *v = viewOf(win);
+        if (v.pendingDrop) {
+            [v clearPendingDrop];
+            if (!noteCell) noteCell = v;
+            cancelled = YES;
+        }
+    }
+    if (cancelled && reason.length) showLocalNote(reason);
+    return cancelled;
 }
 
 static NSImage *menuIcon(NSImage *icon) {
@@ -1462,12 +1511,20 @@ static BOOL matchesLiveWindowItem(NSMenuItem *item, NSString **outKey, BOOL *out
 @interface GHAppMenu : NSObject <NSMenuDelegate, NSMenuItemValidation>
 @end
 @implementation GHAppMenu
-- (void)desktop:(id)sender { (void)sender; ask(@"command", @"desktop"); }
-- (void)open:(NSMenuItem *)item { ask(@"command", item.representedObject); }
+- (void)desktop:(id)sender {
+    (void)sender;
+    cancelPendingDropsWithReason(nil, @"The drop target changed");
+    ask(@"command", @"desktop");
+}
+- (void)open:(NSMenuItem *)item {
+    cancelPendingDropsWithReason(nil, @"The drop target changed");
+    ask(@"command", item.representedObject);
+}
 - (void)raise:(NSMenuItem *)item {
     NSString *key = nil;
     BOOL isCovered = NO;
     if (!matchesLiveWindowItem(item, &key, &isCovered)) return;
+    cancelPendingDropsWithReason(nil, @"The drop target changed");
     if (isCovered) {
         clearConfirmedFocus();
         if (!NSApp.active) [NSApp activate];
