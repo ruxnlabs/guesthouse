@@ -332,6 +332,7 @@
     [defaults removeObjectForKey:key];
     machineFolder = oldFolder;
     // 12. Note pill stays inside the cell view and clears when returning to the desktop.
+    layout(@[h_cell(2, 2, @{})]);
     NSUInteger h_before_note = h_visible();
     GHAppsSetNote(@"Copied to Windows Desktop");
     H_CHECK(h_visible() == h_before_note && noteCell != nil && !noteCell.notePill.hidden,

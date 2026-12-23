@@ -194,6 +194,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [NSUserDefaults.standardUserDefaults removeObjectForKey:positionsKey()];
     machineFolder = oldFolder;
     puts("A dialog follows its owner, only the program's Mac frame returns on this machine");
+}
 
 // Cursor tracking inside Osmose cells, at 1/ratio scale, leaving nothing behind on exit or removal.
 {
