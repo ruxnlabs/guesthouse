@@ -7,6 +7,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInf
 
 // the host grows the screen after 0.5 s; the new mode takes about a second more
 pub const NEWCOMER_WAIT_MS: i64 = 3000;
+const FIT_WAIT_MS: i64 = 500;
 
 // ================================================================ Placement
 /// Whether two rectangles, each (x, y, w, h), overlap.
@@ -14,11 +15,15 @@ pub fn hit((ax, ay, aw, ah): (i32, i32, i32, i32), (bx, by, bw, bh): (i32, i32, 
     ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
 }
 
-// Whether a window with no spot still waits for the screen to grow for it.
-// One that has been shown already does not go out of sight again for this.
-pub fn waiting(c: &Cell, now: i64, screen_grows: bool) -> bool {
-    // The Mac fits the row on the first report of a covered window.
-    !c.popup && !c.ever_placed && if screen_grows { now - c.born_at < NEWCOMER_WAIT_MS } else { !c.told }
+// Linux grows the screen. The Mac gets one pass to ask for a smaller
+// window, then time for Windows to take that size. Repeated requests
+// cannot push the deadline past the first half second.
+pub fn overflow_at(c: &Cell, screen_grows: bool, resizing: &[Hwnd]) -> Option<i64> {
+    if screen_grows {
+        return Some(c.born_at + NEWCOMER_WAIT_MS);
+    }
+    let first = c.told_at?;
+    Some(first + if resizing.contains(&c.src) { FIT_WAIT_MS } else { DEBOUNCE_MS })
 }
 
 // The foreground is what Windows granted, not necessarily what the host asked for.
@@ -236,7 +241,7 @@ impl Helper {
     // Place a cell: a free spot; else an overflow cell at the corner of the work area that hides the cells it lies over.
     // A popup never overflows (it would hide real cells for a moment). With no free spot, which is the case whenever a window
     // fills the screen (a maximized one does, after Unzoom), it is shown where it really is (PlaceOnSite); else it has no picture.
-    pub fn place_cell(&mut self, h: Hwnd, now: i64) {
+    pub fn place_cell(&mut self, h: Hwnd, now: i64, resizing: &[Hwnd]) {
         self.cells[h].on_site = false;
         let (popup, in_done, owner) = {
             let c = &self.cells[h];
@@ -255,9 +260,13 @@ impl Helper {
         }
         let (pack_l, pack_t) = (self.pack_l, self.pack_t);
         let c = &mut self.cells[h];
-        // A window that just came gets the screen grown for it (NeedJson counts it) before it would hide the others: as an overflow
-        // cell it closed every host window it lay over for the second the screen took to grow, and they opened again after (measured).
-        if waiting(c, now, self.screen_grows) {
+        // A held layout has not reached the Mac yet. Leave the old windows
+        // in place until the viewer has had a chance to fit the new one.
+        if !c.popup
+            && !c.ever_placed
+            && ((!self.screen_grows && self.held_back)
+                || overflow_at(c, self.screen_grows, resizing).is_none_or(|at| now < at))
+        {
             c.placed = false;
             c.overflow = false;
             return;
@@ -384,7 +393,7 @@ impl Helper {
         })
     }
 
-    pub fn place_all(&mut self, now: i64) {
+    pub fn place_all(&mut self, now: i64, resizing: &[Hwnd]) {
         // Keep the frame for restore, but give the spot to another window straight away.
         for c in self.cells.values_mut().filter(|c| c.iconic && c.placed) {
             c.placed = false;
@@ -439,13 +448,13 @@ impl Helper {
                 self.cells[h].thumb_dirty = true;
             }
         }
-        self.place_todo(now);
+        self.place_todo(now, resizing);
         if self.pack_again() {
-            self.place_todo(now);
+            self.place_todo(now, resizing);
         }
     }
 
-    pub fn place_todo(&mut self, now: i64) {
+    pub fn place_todo(&mut self, now: i64, resizing: &[Hwnd]) {
         let mut todo: Vec<(i32, Hwnd)> = self
             .cells
             .values()
@@ -457,7 +466,7 @@ impl Helper {
         }
         todo.sort_by_key(|&(order, _)| order);
         for (_, h) in todo {
-            self.place_cell(h, now);
+            self.place_cell(h, now, resizing);
             let c = &mut self.cells[h];
             c.thumb_dirty = true;
             if c.placed {
@@ -515,17 +524,11 @@ impl Helper {
         true
     }
 
-    // SetWindowPos posts a request to the other thread. A frame off screen
-    // or still on its way to the cell cannot take the clicks there yet.
-    fn ready_for_input(&self, c: &Cell) -> bool {
-        let (w, h) = c.picture_size();
-        c.park_after == 0
-            && c.frame.l >= self.vx
-            && c.frame.t >= self.vy
-            && c.frame.l <= self.vx + self.ov_w - w
-            && c.frame.t <= self.vy + self.ov_h - h
-            && c.frame.r > c.frame.l
-            && c.frame.b > c.frame.t
+    // Input follows the observed frame, even when Windows delays or refuses
+    // a move. Only a frame wholly outside the screen is unreachable.
+    fn frame_on_screen(&self, c: &Cell) -> bool {
+        c.frame.l.max(self.vx) < c.frame.r.min(self.vx + self.ov_w)
+            && c.frame.t.max(self.vy) < c.frame.b.min(self.vy + self.ov_h)
     }
 
     // Either window of an overlapping pair can be raised, including one in a regular spot.
@@ -534,13 +537,10 @@ impl Helper {
             return false;
         }
         let spot = (a.x, a.y, a.cell_w, a.cell_h);
-        if b.park_after != 0 {
-            let f = b.frame;
-            return !a.popup
-                && above(b, a)
-                && hit(spot, (f.l - self.vx, f.t - self.vy, f.r - f.l, f.b - f.t));
-        }
-        (a.overflow || b.overflow) && (a.popup || above(b, a)) && hit(spot, (b.x, b.y, b.cell_w, b.cell_h))
+        (a.overflow || b.overflow)
+            && (a.popup || above(b, a))
+            && self.frame_on_screen(b)
+            && hit(spot, (b.x, b.y, b.cell_w, b.cell_h))
     }
 
     // A separate video window can leave the keyboard with its owner. While
@@ -550,7 +550,9 @@ impl Helper {
         self.cells
             .values()
             .filter(|c| c.active && c.full_screen && c.placed && !c.iconic && c.id_settled)
-            .filter(|c| front.map_or(c.told && !c.hidden, |f| c.fg || (c.owner == f.src && c.z < f.z)))
+            .filter(|c| {
+                front.map_or(c.told_at.is_some() && !c.hidden, |f| c.fg || (c.owner == f.src && c.z < f.z))
+            })
             .min_by_key(|c| c.z)
             .map(|c| c.src)
     }
@@ -576,7 +578,7 @@ impl Helper {
                 && a.placed
                 && !a.iconic
                 && (a.full_screen
-                    || (!a.popup && !self.ready_for_input(a))
+                    || (!a.popup && !self.frame_on_screen(a))
                     || (!a.on_site && self.cells.values().any(|b| self.covered_by(a, b))));
             let a = &mut self.cells[h];
             if hid != a.hidden {

@@ -63,8 +63,22 @@ pub fn state_of(c: &Cell) -> &'static str {
     }
 }
 
+// A player can keep the keyboard on its covered owner. The Mac needs
+// the focus on the visible video to pass Space and Escape to Windows.
+pub fn layout_focus(cells: &Cells) -> Option<Hwnd> {
+    let front = cells.values().find(|c| c.active && c.fg)?;
+    if front.hidden
+        && !front.iconic
+        && !front.popup
+        && let Some(video) = cells.values().find(|c| c.full_screen && c.shown() && c.owner == front.src)
+    {
+        return Some(video.src);
+    }
+    Some(front.src)
+}
+
 /// One cell as the layout gives it, with the radius of its corners (CornerOf) and the overlay's origin.
-pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
+pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32, focus: Option<Hwnd>) {
     out.push_str(&format!("{{\"id\":\"{}\"", c.src));
     out.push_str(&format!(",\"pid\":{}", c.pid));
     out.push_str(",\"exe\":");
@@ -102,7 +116,7 @@ pub fn cell_json(out: &mut String, c: &Cell, vx: i32, vy: i32, corner: i32) {
     out.push_str(&format!(",\"rel\":{{\"x\":{rel_x},\"y\":{rel_y}}}"));
     out.push_str(&format!(",\"state\":\"{}\"", state_of(c)));
     out.push_str(&format!(",\"overflow\":{}", b(c.overflow)));
-    out.push_str(&format!(",\"focus\":{}", b(c.fg)));
+    out.push_str(&format!(",\"focus\":{}", b(focus == Some(c.src))));
     out.push_str(&format!(",\"caption\":{{\"h\":{},\"buttons_w\":{}}}", c.caption_h, c.buttons_w));
     out.push_str(&format!(
         ",\"resizable\":{}",
@@ -177,8 +191,8 @@ fn send_replies(replies: Vec<Reply<Arc<Link>>>) {
 }
 
 pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
-    if c.told || c.full_screen {
-        c.told = true;
+    if c.told_at.is_some() || c.full_screen {
+        c.told_at.get_or_insert(now);
         return true;
     }
     if c.src_w != c.still_w || c.src_h != c.still_h {
@@ -192,7 +206,7 @@ pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
     if (now - c.still_at < NEW_SIZE_STILL_MS || !whole) && now - c.born_at < NEW_SIZE_MOST_MS {
         return false;
     }
-    c.told = true;
+    c.told_at = Some(now);
     true
 }
 
@@ -251,13 +265,14 @@ impl Helper {
     // Builds the layout from the current cells and, when something in it changed, sends the whole of it again.
     pub fn layout_step(&mut self) {
         let list = layout_cells(&mut self.cells, now(), self.ov_w, self.ov_h, self.screen_grows);
+        let focus = layout_focus(&self.cells);
         let mut core = format!("\"screen\":{},\"cells\":[", screen_json(self.ov_w, self.ov_h));
         for (i, &h) in list.iter().enumerate() {
             if i > 0 {
                 core.push(',');
             }
             let c = &self.cells[h];
-            cell_json(&mut core, c, self.vx, self.vy, corner_of(c));
+            cell_json(&mut core, c, self.vx, self.vy, corner_of(c), focus);
         }
         core.push(']');
         if core != self.last_core || self.seq == 0 {
@@ -323,12 +338,21 @@ impl Helper {
         if !self.held_back || self.held(now) {
             return;
         }
-        self.held_back = false;
+        self.layout_released(now);
         self.greeting = false;
         self.scale_settled = true;
         let Some(link) = self.current().filter(|link| link.greeted()) else { return };
         self.display_step(false);
         link.send_layout(self.last_layout.clone());
+    }
+
+    pub fn layout_released(&mut self, now: i64) {
+        self.held_back = false;
+        if !self.screen_grows {
+            for c in self.cells.values_mut().filter(|c| !c.ever_placed && c.told_at.is_some()) {
+                c.told_at = Some(now);
+            }
+        }
     }
 
     // On the UI thread, so that what the host is told first is what the helper is in.
