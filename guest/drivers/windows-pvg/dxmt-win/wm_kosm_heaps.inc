@@ -52,13 +52,13 @@ static bool probe_heap_base(uint64_t size, uint64_t align, uint32_t *heap_id_out
 
 	if (!hid)
 		return false;
-	if (size + pad > (1ull << 30))
-		pad = (1ull << 30) - size;
-	total = align_up(size + pad, 65536);
-	if (total > (1ull << 30)) {
+	if (size > (1ull << 30)) {
 		wm_kosm_free_id(hid);
 		return false;
 	}
+	if (pad > (1ull << 30) - size)
+		pad = (1ull << 30) - size;
+	total = align_up(size + pad, 65536);
 	if (!create_host_heap(hid, total, 2)) {
 		wm_kosm_free_id(hid);
 		return false;
@@ -68,13 +68,49 @@ static bool probe_heap_base(uint64_t size, uint64_t align, uint32_t *heap_id_out
 		return false;
 	}
 	wm_kosm_defer_id_destroy(probe_id, wm_kosm_last_commit());
-	shift = align ? (align_up(raw_gpu, align) - raw_gpu) : 0;
-	if (shift + size > total)
+	shift = align ? (-raw_gpu & (align - 1)) : 0;
+	if (shift > total - size)
 		shift = 0;
+	if (raw_gpu > UINT64_MAX - shift) {
+		wm_kosm_defer_id_destroy(hid, wm_kosm_last_commit());
+		return false;
+	}
 	*heap_id_out = hid;
 	*total_out = total;
 	*shift_out = shift;
 	*gpu_out = raw_gpu + shift;
+	return true;
+}
+
+// Reserve before handing out a slice. Every outstanding slice (including
+// those awaiting completion) may need a retire entry. With n outstanding
+// slices there can be at most n + 1 free ranges. This makes both release
+// and reap allocation-free, even if the next commit hasn't been submitted.
+static bool priv_reserve_retire(void)
+{
+	if (priv_outstanding < priv_retire_cap)
+		return true;
+	unsigned cap = priv_retire_cap ? 2 * priv_retire_cap : 1024;
+	struct priv_retire *items = realloc(priv_retires, cap * sizeof(*items));
+
+	if (!items)
+		return false;
+	priv_retires = items;
+	priv_retire_cap = cap;
+	return true;
+}
+
+static bool priv_reserve_free(struct priv_slab *s)
+{
+	if (s->outstanding + 2 <= s->free_cap)
+		return true;
+	unsigned cap = s->free_cap ? 2 * s->free_cap : 64;
+	struct priv_block *blocks = realloc(s->free, cap * sizeof(*blocks));
+
+	if (!blocks)
+		return false;
+	s->free = blocks;
+	s->free_cap = cap;
 	return true;
 }
 
@@ -100,8 +136,6 @@ static void priv_return_block(struct priv_slab *s, uint64_t offset, uint64_t len
 		s->free[pos].length += length;
 		return;
 	}
-	if (s->free_count == MOST_PRIV_FREE)
-		return;
 	for (i = s->free_count; i > pos; i--)
 		s->free[i] = s->free[i - 1];
 	s->free[pos].offset = offset;
@@ -114,22 +148,22 @@ static void reap_priv_retires(void)
 	uint64_t done = wm_kosm_completed();
 	unsigned i = 0;
 
+	if (done < priv_earliest)
+		return;
+	priv_earliest = UINT64_MAX;
 	while (i < priv_retire_count) {
-		if (priv_retires[i].after_commit > done) {
+		struct priv_retire *r = &priv_retires[i];
+
+		if (r->after_commit > done) {
+			if (r->after_commit < priv_earliest)
+				priv_earliest = r->after_commit;
 			i++;
 			continue;
 		}
-		for (unsigned si = 0; si < MOST_PRIV_SLABS; si++) {
-			struct priv_slab *s = &priv_slabs[si];
-
-			if (s->used && s->heap_id == priv_retires[i].heap_id &&
-			    priv_retires[i].offset >= s->base_shift) {
-				priv_return_block(s, priv_retires[i].offset - s->base_shift,
-						  priv_retires[i].length);
-				break;
-			}
-		}
-		priv_retires[i] = priv_retires[--priv_retire_count];
+		priv_return_block(r->slab, r->offset, r->length);
+		r->slab->outstanding--;
+		priv_outstanding--;
+		*r = priv_retires[--priv_retire_count];
 	}
 }
 
@@ -137,28 +171,64 @@ void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len,
 {
 	if (!heap_id || !len)
 		return;
-	reap_priv_retires();
-	if (priv_retire_count < MOST_PRIV_RETIRE) {
-		priv_retires[priv_retire_count].heap_id = heap_id;
-		priv_retires[priv_retire_count].offset = offset;
-		priv_retires[priv_retire_count].length = len;
-		priv_retires[priv_retire_count].after_commit = after_commit;
-		priv_retire_count++;
+	for (unsigned si = 0; si < MOST_PRIV_SLABS; si++) {
+		struct priv_slab *s = &priv_slabs[si];
+
+		if (!s->used || s->heap_id != heap_id)
+			continue;
+		if (offset < s->base_shift || (uint64_t)offset + len > s->base_shift + s->size ||
+		    priv_retire_count >= priv_outstanding) {
+			pvg_log("FAILED: invalid private slab return heap=%u offset=%u size=%u", heap_id, offset, len);
+			return;
+		}
+		priv_retires[priv_retire_count++] = (struct priv_retire){
+			s, (uint32_t)(offset - s->base_shift), len, after_commit
+		};
+		if (after_commit < priv_earliest)
+			priv_earliest = after_commit;
+		reap_priv_retires();
+		return;
 	}
+	pvg_log("FAILED: unknown private slab %u", heap_id);
 }
 
 static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_out,
 				  uint64_t *offset_out, uint64_t *alloc_len_out)
 {
+	// Bound both alignments and all additions before rounding or scanning.
+	if (size > PRIV_SLAB_BYTES / 2 || (align != 256 && align != 65536))
+		return false;
 	uint64_t need = align_up(size ? size : 256, 256);
 
 	reap_priv_retires();
+	if (!priv_reserve_retire()) {
+		// The object lock also serializes submission. Only wait briefly
+		// for submitted work, then fall back to a dedicated buffer on OOM.
+		if (priv_retire_count && priv_earliest <= wm_kosm_last_commit())
+			wm_kosm_wait_queue(priv_earliest, 10000000ULL);
+		reap_priv_retires();
+		if (!priv_reserve_retire())
+			return false;
+	}
 
 	for (unsigned si = 0; si < MOST_PRIV_SLABS; si++) {
 		struct priv_slab *s = &priv_slabs[si];
 
-		if (!s->used)
-			continue;
+		if (!s->used) {
+			uint64_t total = 0, shift = 0, gpu = 0;
+			uint32_t hid = 0;
+
+			if (!priv_reserve_free(s) ||
+			    !probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
+				return false;
+			s->used = true;
+			s->heap_id = hid;
+			s->size = total - shift;
+			s->base_shift = shift;
+			s->base_gpu = gpu;
+			s->free_count = 1;
+			s->free[0] = (struct priv_block){ 0, s->size };
+		}
 		for (unsigned bi = 0; bi < s->free_count; bi++) {
 			uint64_t bo = s->free[bi].offset;
 			uint64_t bl = s->free[bi].length;
@@ -167,42 +237,36 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 
 			if (end > bo + bl)
 				continue;
+			if (!priv_reserve_free(s))
+				return false;
 			uint64_t rem_before = start - bo;
 			uint64_t rem_after = (bo + bl) - end;
 
-			for (unsigned j = bi; j + 1 < s->free_count; j++)
-				s->free[j] = s->free[j + 1];
-			s->free_count--;
-			if (rem_before)
-				priv_return_block(s, bo, rem_before);
-			if (rem_after)
-				priv_return_block(s, end, rem_after);
+			// A 256-byte allocation normally just advances the front.
+			if (rem_before) {
+				s->free[bi].length = rem_before;
+				if (rem_after)
+					priv_return_block(s, end, rem_after);
+			} else if (rem_after) {
+				s->free[bi] = (struct priv_block){ end, rem_after };
+			} else {
+				s->free_count--;
+				memmove(&s->free[bi], &s->free[bi + 1],
+					(s->free_count - bi) * sizeof(*s->free));
+			}
+			s->outstanding++;
+			priv_outstanding++;
 			*heap_out = s->heap_id;
 			*offset_out = s->base_shift + start;
 			*alloc_len_out = need;
 			return true;
 		}
 	}
-	if (need > PRIV_SLAB_BYTES / 2)
-		return false;
-	for (unsigned si = 0; si < MOST_PRIV_SLABS; si++) {
-		if (!priv_slabs[si].used) {
-			struct priv_slab *s = &priv_slabs[si];
-			uint64_t total = 0, shift = 0, gpu = 0;
-			uint32_t hid = 0;
+	static bool reported;
 
-			if (!probe_heap_base(PRIV_SLAB_BYTES, 65536, &hid, &total, &shift, &gpu))
-				return false;
-			s->used = true;
-			s->heap_id = hid;
-			s->size = total - shift;
-			s->base_shift = shift;
-			s->base_gpu = gpu;
-			s->free_count = 1;
-			s->free[0].offset = 0;
-			s->free[0].length = s->size;
-			return alloc_private_aligned(need, align, heap_out, offset_out, alloc_len_out);
-		}
+	if (!reported) {
+		pvg_log("kosm: all %u private slabs in use, falling back to dedicated buffers", MOST_PRIV_SLABS);
+		reported = true;
 	}
 	return false;
 }
