@@ -471,15 +471,14 @@ static CMVideoFormatDescriptionRef vp9_format_description(const struct vp9_forma
 	return st == noErr ? fmt : NULL;
 }
 
-/* VP9: a frame or a superframe. One picture comes out of it, that of its last frame, whether the
- * frame is to be shown or not: a program that is handed frames one by one keeps a hidden one for
- * the show_existing_frame that may follow. */
+/* VA-API wants even a hidden picture. A temporal unit returns only a shown one. */
 static bool decode_vp9(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts) {
 	struct vp9_format fmt = s->vp9;
 	uint8_t have = s->vp9_have;
 	s->vp9_have = 0; /* until this unit is decoded: only a whole frame helps after one that was not */
 	s->too_large = false;
-	if (!vp9_unit_read(buf, len, &fmt, &have)) return false;
+	bool show = true;
+	if (!vp9_unit_read(buf, len, &fmt, &have, s->temporal ? &show : NULL)) return false;
 	if (!s->dec || memcmp(&fmt, &s->vp9, sizeof(fmt)) != 0) {
 		CMVideoFormatDescriptionRef desc = vp9_format_description(&fmt);
 		if (!desc || !decoder_for(s, desc)) return false;
@@ -488,7 +487,10 @@ static bool decode_vp9(struct vdec_session *s, const uint8_t *buf, size_t len, u
 	/* Pictures come in the order they are shown in, and time may start again at any of them. */
 	s->cur_idr = true;
 	s->dec_err = 0;
-	if (!submit_unit(s, buf, len, pts) || s->dec_err) return false;
+	s->unseen = !show;
+	const bool ok = submit_unit(s, buf, len, pts);
+	s->unseen = false;
+	if (!ok || s->dec_err) return false;
 	s->vp9_have = have;
 	if (s->display_order) held_emit(s, 0);
 	return true;
@@ -512,24 +514,27 @@ static CMVideoFormatDescriptionRef av1_format_description(const struct av1_seque
 	return st == noErr ? fmt : NULL;
 }
 
-/* AV1: a sequence header and one frame or more. As with VP9 the picture of the last one comes out,
- * hidden or not, and after a frame that was not decoded only one that needs no other helps.
+/* AV1: a sequence header and one frame or more. After a frame that was not decoded only one
+ * that needs no other helps.
  *
  * VideoToolbox makes pictures of the size the stream says, whatever the format description does, so
  * the sizes in the stream are the ones to look at. */
 static bool decode_av1(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts) {
 	struct av1_obu sequence, frames[AV1_MAX_FRAMES];
 	struct av1_sequence q;
-	uint8_t have = s->av1_have;
-	s->av1_have = 0;
+	struct av1_slots slots = s->av1;
+	s->av1 = (struct av1_slots){0};
 	s->too_large = false;
-	const size_t n = av1_unit_read(buf, len, &sequence, frames);
+	const size_t n = av1_unit_read(buf, len, &sequence, frames, s->temporal);
 	if (!n || !av1_sequence_read(sequence.payload, sequence.payload_len, &q)) return false;
 	const bool same = s->dec && s->av1_sequence_len == sequence.whole_len &&
 			  memcmp(s->av1_sequence, sequence.whole, sequence.whole_len) == 0;
-	if (!same) have = 0;
-	for (size_t i = 0; i < n; i++)
-		if (!av1_frame_read(frames[i].payload, frames[i].payload_len, &q, &have)) return false;
+	if (!same) slots = (struct av1_slots){0};
+	bool show = true;
+	for (size_t i = 0; i < n; i++) {
+		if (!av1_frame_read(&frames[i], &q, &slots, s->temporal ? &show : NULL)) return false;
+		if (s->temporal && show && i + 1 < n) return false;
+	}
 	if (!same) {
 		s->av1_sequence_len = 0;
 		CMVideoFormatDescriptionRef desc = av1_format_description(&q, &sequence);
@@ -540,12 +545,12 @@ static bool decode_av1(struct vdec_session *s, const uint8_t *buf, size_t len, u
 	s->cur_idr = true; /* as with VP9: pictures come in the order they are shown in */
 	s->dec_err = 0;
 	for (size_t i = 0; i < n; i++) {
-		s->unseen = i + 1 < n;
+		s->unseen = i + 1 < n || !show;
 		const bool ok = submit_unit(s, frames[i].whole, frames[i].whole_len, pts);
 		s->unseen = false;
 		if (!ok || s->dec_err) return false;
 	}
-	s->av1_have = have;
+	s->av1 = slots;
 	if (s->display_order) held_emit(s, 0);
 	return true;
 }

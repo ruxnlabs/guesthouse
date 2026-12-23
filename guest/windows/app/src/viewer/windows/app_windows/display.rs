@@ -229,7 +229,7 @@ impl Helper {
     pub fn note_sizes(&mut self) {
         let read_percent = self.read_percent;
         for c in self.cells.values_mut() {
-            if c.away_w > 0 || c.popup || !c.active || c.iconic || is_zoomed(c.src) {
+            if c.away_w > 0 || c.popup || c.full_screen || !c.active || c.iconic || is_zoomed(c.src) {
                 continue;
             }
             c.away_w = c.win.r - c.win.l;

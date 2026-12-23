@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use guesthouse_core::protocol::{FAILURE_RUN, FAILURE_START, MachineState};
+use guesthouse_core::store;
 
 use super::App;
 
@@ -143,6 +144,17 @@ impl App {
         self.push_log(text.clone());
         if running {
             self.set_toast(text, true);
+        }
+        // Osmose leaves this file while it is open. The viewer could not give Windows its size back.
+        let run = store::run_folder(&self.machines_dir(), &closed.machine);
+        if std::fs::remove_file(run.join("apps.active")).is_ok()
+            && running
+            && let Some(entry) = self.entry(&closed.machine)
+        {
+            let machine = entry.machine.clone();
+            std::thread::spawn(move || {
+                let _ = guesthouse_core::screen_size::put_back(&machine);
+            });
         }
     }
 }

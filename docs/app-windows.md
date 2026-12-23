@@ -11,7 +11,7 @@ Use a Windows 11 ARM64 machine with Kosmodrom, virtio-win serial (vioser) and a 
 1. Select the Windows machine, open **Osmose** and turn on **Enable Osmose**. Start the machine, or restart it if already running. The switch is off by default and adds a private port only at the next boot.
 2. Sign in to Windows. Windows Express and driver or clipboard support updates install the bundled helper in Program Files. The Guesthouse Osmose task starts it once in each session with ordinary user rights. For older guests, **Copy Osmose Helper to Windows Desktop** is still available. Open the copy as your ordinary Windows user.
 3. Return to **Osmose** and choose **Open**. Notepad, Calculator and File Explorer are always offered. The page also reads Start menu shortcuts from the signed-in session. **Show All** includes help and uninstall shortcuts. A program must be installed in Windows. Open can start a stopped VM, which requires the helper to start at sign-in.
-4. Use the Mac title bar to move, minimize, resize or close a window. Closing asks the Windows program, so it can still ask to save. The viewer has one Dock tile per machine. Its menu lists windows and programs selected with **In Dock Menu**. The tile follows the active program’s icon when available.
+4. Use the Mac title bar to move, minimize, resize or close a window. Closing asks the Windows program, so it can still ask to save. Clicks and drags inside the Windows title bar (such as tabs and double-click to maximize) pass straight through to Windows. Scrolling works over unfocused Osmose windows, trackpad pinch zooms, and the pointer follows the guest cursor shape. The viewer has one Dock tile per machine. Its menu lists windows and programs selected with **In Dock Menu**. The tile follows the active program’s icon when available.
 5. Choose **Show Screen** in Guesthouse or the viewer’s Dock menu to leave the apps running on the Windows desktop. Switching off Osmose also returns to the desktop. To remove managed helpers see [removing Mac guest tools](mac-host.md). On upgrade, the limited logon task moves plain Startup shortcuts to the Desktop copies of `GuesthouseOsmose.exe` and `GuesthouseAppWindows.exe` into `%LOCALAPPDATA%\Guesthouse\Previous Startup`. It preserves those copies. Custom launch commands and shortcuts to other locations remain yours to manage.
 
 ### Add a Windows program to Mac Applications
@@ -21,6 +21,20 @@ Open the program once in Osmose to get its Windows icon. In Guesthouse, click **
 Opening the shortcut asks Guesthouse to start the machine if needed and open that program in Osmose. Sign in to Windows if prompted. The shortcut exits after the handoff. Running windows still share one viewer per machine. A Guesthouse badge marks the shortcut and the viewer’s Dock icon. A thin blue line marks Windows menus and other borderless popups.
 
 **Remove from Mac** removes the shortcut and leaves the Windows program installed. Turning off Osmose or moving the machine to the Trash in Guesthouse removes its shortcuts. You can add up to 128 per machine. Shortcuts belong to this Mac and library. Create new ones after moving to another Mac.
+
+### Shortcuts, menus and typing
+
+Mac shortcuts act on the front Osmose window and map to their Windows equivalents: `Command` with `A`, `C`, `V`, `X`, `Z`, `Y`, `S`, `F`, `N`, `T`, `W`, `P`, `R` and `O`, plus `Command+Shift+Z` to redo, `Command` with arrow keys for line and document ends, `Option` with arrow keys for word movement, and `Command` or `Option` with `Backspace` to erase a line or word. `Command+W` closes the current tab; `Command+Shift+W` or the red close button closes the window. `Command+Q`, `H`, `M`, `,`, `Tab` and `` ` `` stay with macOS. Shortcuts work on US, German and non-Latin keyboard layouts.
+
+The menu bar provides **File**, **Edit** and **Window** menus for the window in front. **Window** lists open and covered Windows programs and **Show Screen**.
+
+`Option` characters and dead keys type into Windows without opening Windows menu bars, and macOS input methods can commit text. This uses a text request in the Osmose helper; an older helper ignores it harmlessly until updated.
+
+### Dragging files from Finder
+
+Drag files or folders from Finder onto an Osmose window. Osmose brings the window forward, waits for Windows to focus it, and hands the drop to the clipboard helper.
+
+Dropping onto a local File Explorer window copies the items into its active tab. Dropping onto any other program copies them to the Windows Desktop, as with **Show Screen**, and shows a brief notice in the window. Drops respect the machine’s **Sharing** settings for clipboard and dragging files to the guest.
 
 ### When Osmose is waiting
 
@@ -48,9 +62,9 @@ The viewer accepts up to 32 windows including menus and dialogs, with a combined
 
 The windows share one guest monitor and a single keyboard focus. Click a window or select its title in the Dock menu to give it the keyboard. During the switch, Osmose holds the first keystrokes until Windows confirms focus. If the window loses focus or Windows does not respond within a second, Osmose discards those keystrokes.
 
-While Osmose is open, Windows has a desktop of 5120 × 2880, so that programs open at their usual size. Its scaling stays as it is, and Show Screen brings the former resolution back. Very large or numerous windows can still run out of space. If windows overlap when a program opens, Osmose asks resizable windows to fit side by side. It preserves their heights and leaves small windows and dialogs alone. The Dock menu includes programs that have yet to fit. Select a covered window there to bring it forward and try fitting the row again. Windows may enforce a larger minimum size.
+While Osmose is open, Windows has a desktop of 5120 × 2880, so that programs open at their usual size. Its scaling stays as it is, and Show Screen brings the former resolution back. Very large or numerous windows can still run out of space. If a window finds no room when its program opens, Osmose makes that window smaller and leaves the open ones as they are. Where that is not enough, all resizable windows share the room. Dialogs keep their size. The Dock menu includes programs that have yet to fit. Select a covered window there to bring it forward and try fitting the row again. Windows may enforce a larger minimum size.
 
-Osmose uses SDR. The Windows title bar remains visible inside the Mac frame. Secure and locked desktops temporarily use the whole screen. Separate Dock processes for each Windows program are not provided.
+Osmose uses SDR. The Windows title bar remains visible inside the Mac frame. Secure and locked desktops temporarily use the whole screen. Separate Dock processes for each Windows program are not provided. Input-method pre-edit text appears in a small bar at the bottom of the window rather than at the Windows text cursor.
 
 ## Linux prerequisites
 

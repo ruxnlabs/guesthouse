@@ -41,8 +41,11 @@ input.cell = editor;
 assert(keys == 5 && ups == 5);
 update(&ui,@{@"notice":NSNull.null,@"suspended":@NO});
 assert(!waiting && !suspended && windows.count == 1);
+[ui.presenter presentLayerSurface:NULL format:GH_FMT_BGRA8];
+assert(ui.presenter.metalLayer.hidden);
 update(&ui,@{@"desktop":@YES});
 assert(ui.window.visible && !waiting && !GHAppsActive());
+assert(!ui.presenter.appTargets && !ui.presenter.metalLayer.hidden && ui.presenter.pictureLayer.hidden);
 puts("Waiting, sign-in hint, pause, recovery and second desktop return OK");
 update(&ui,@{@"begin":@YES});
 NSMutableDictionary *third = [editor mutableCopy];
@@ -53,16 +56,621 @@ third[@"focus"] = @NO;
 layout(@[editor, explorer, third]);
 NSMenu *dock = GHAppsDockMenu();
 NSInteger pos = [dock indexOfItemWithRepresentedObject:@"8"];
-assert(pos >= 0 && !windows[@"8"] && ui.presenter.appTargets.count == 2);
+// The replay can run behind another app. Even then every shown cell has a crop.
+GHMetalPresenter *cellPresenter = ui.presenter;
+void (^checkTargets)(NSUInteger) = ^(NSUInteger expected) {
+    NSUInteger crops = 0, visible = 0;
+    for (NSWindow *win in windows.allValues) {
+        GHAppTarget *crop = viewOf(win).target;
+        if (!crop) continue;
+        crops++;
+        BOOL seen = win.visible && !win.miniaturized && win.onActiveSpace && !NSApp.hidden &&
+            (win.occlusionState & NSWindowOcclusionStateVisible);
+        assert([cellPresenter.appTargets containsObject:crop] == seen);
+        visible += seen;
+    }
+    assert(crops == expected && cellPresenter.appTargets.count == visible);
+};
+assert(pos >= 0 && !windows[@"8"]);
+checkTargets(2);
 int previous = focused;
 [dock performActionForItemAtIndex:pos];
 assert(focused == previous + 1 && !windows[@"8"]);
 third[@"state"] = @"shown";
 third[@"cell"] = @{@"x":@0,@"y":@800,@"w":@360,@"h":@250};
 layout(@[editor, explorer, third]);
-assert(windows[@"8"].visible && ui.presenter.appTargets.count == 3 && !covered.count);
+assert(windows[@"8"].visible && !covered.count);
+checkTargets(3);
+NSWindow *hiddenCell = windows[@"8"];
+[hiddenCell orderOut:nil];
+[viewOf(hiddenCell) windowDidChangeOcclusionState:
+    [NSNotification notificationWithName:NSWindowDidChangeOcclusionStateNotification object:hiddenCell]];
+checkTargets(3);
+assert(![cellPresenter.appTargets containsObject:viewOf(hiddenCell).target]);
+[hiddenCell orderFront:nil];
+[viewOf(hiddenCell) windowDidChangeOcclusionState:
+    [NSNotification notificationWithName:NSWindowDidChangeOcclusionStateNotification object:hiddenCell]];
+checkTargets(3);
 assert(GHAppsDockMenu().numberOfItems == 5);
 layout(@[editor, explorer]);
 assert([GHAppsDockMenu() indexOfItemWithRepresentedObject:@"8"] == -1);
 update(&ui,@{@"desktop":@YES});
 puts("Third program selectable in Dock before its first picture, then visible and removed OK");
+{
+    update(&ui, @{@"begin":@YES});
+    layout(@[editor]);
+    NSWindow *win = windows[@"2"];
+    NSMutableDictionary *iconic = [editor mutableCopy];
+    iconic[@"state"] = @"minimized";
+    iconic[@"focus"] = @NO;
+    iconic[@"cell"] = @{@"x":@0,@"y":@0,@"w":@0,@"h":@0};
+    void (^waitForDock)(BOOL) = ^(BOOL minimized) {
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:2];
+        while (win.miniaturized != minimized && limit.timeIntervalSinceNow > 0)
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        assert(win.miniaturized == minimized);
+    };
+    [win miniaturize:nil];
+    waitForDock(YES);
+    layout(@[editor]);
+    assert(win.miniaturized && !ui.presenter.appTargets.count);
+    layout(@[iconic]);
+    [win deminiaturize:nil];
+    waitForDock(NO);
+    int before = minimized;
+    layout(@[iconic]);
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+    assert(!win.miniaturized && minimized == before);
+    layout(@[editor]);
+    assert(!win.miniaturized && win.visible);
+    layout(@[iconic]);
+    waitForDock(YES);
+    update(&ui, @{@"desktop":@YES});
+    puts("A stale layout during minimize or restore leaves the Dock alone");
+}
+{
+    update(&ui, @{@"begin":@YES});
+    layout(@[editor]);
+    NSWindow *win = windows[@"2"];
+    GHCellView *view = viewOf(win);
+    NSSize original = view.bounds.size;
+    [win setContentSize:NSMakeSize(original.width + 80, original.height - 30)];
+    [view viewDidEndLiveResize];
+    assert(view.resizeTimer.valid);
+    layout(@[editor]);
+    assert(view.bounds.size.width > original.width);
+    int sent = resized;
+    [view.resizeTimer fire];
+    assert(NSEqualSizes(view.bounds.size, original) && resized == sent);
+    [win setContentSize:NSMakeSize(original.width + 60, original.height)];
+    [view viewDidEndLiveResize];
+    NSMutableDictionary *accepted = [editor mutableCopy];
+    accepted[@"cell"] = @{@"x":@0,@"y":@0,@"w":@600,@"h":@390};
+    update(&ui, @{@"scale":@150, @"screen":@{@"w":@1920, @"h":@1080}, @"cells":@[accepted]});
+    assert(!view.resizeTimer.valid && NSEqualSizes(view.bounds.size, NSMakeSize(400, 260)));
+    update(&ui, @{@"desktop":@YES});
+    puts("A refused size snaps back without a layout, a changed crop settles immediately");
+}
+{
+    NSString *oldFolder = machineFolder;
+    machineFolder = NSUUID.UUID.UUIDString;
+    NSString *firstMachine = machineFolder;
+    NSMutableDictionary *doc = [editor mutableCopy];
+    doc[@"app"] = @"C:\\Tools\\Editor.exe";
+    doc[@"resizable"] = @YES;
+    doc[@"cell"] = @{@"x":@0,@"y":@0,@"w":@700,@"h":@480};
+    NSMutableDictionary *dialog = [doc mutableCopy];
+    dialog[@"id"] = @"10";
+    dialog[@"owner"] = @"2";
+    dialog[@"focus"] = @YES;
+    dialog[@"cell"] = @{@"x":@800,@"y":@0,@"w":@300,@"h":@240};
+    doc[@"focus"] = @NO;
+    update(&ui, @{@"begin":@YES});
+    layout(@[doc]);
+    NSWindow *win = windows[@"2"];
+    NSRect area = win.screen.visibleFrame;
+    [win setFrame:NSMakeRect(NSMinX(area) + 32, NSMinY(area) + 32, 500, 350) display:NO];
+    NSRect saved = win.frame;
+    layout(@[dialog, doc]);
+    NSWindow *prompt = windows[@"10"];
+    assert(prompt.parentWindow == win && NSContainsRect(area, prompt.frame));
+    assert(fabs(NSMidX(prompt.frame) - NSMidX(win.frame)) <= 1);
+    assert(fabs(NSMidY(prompt.frame) - NSMidY(win.frame)) <= 1);
+    assert(wantedFocus == prompt && (!lastFocus || lastFocus.keyWindow || !NSApp.active));
+    layout(@[doc]);
+    assert(!positions().count);
+    update(&ui, @{@"desktop":@YES});
+    assert(NSEqualRects(savedFrame(programOf(doc)), saved));
+    machineFolder = NSUUID.UUID.UUIDString;
+    assert(NSIsEmptyRect(savedFrame(programOf(doc))));
+    machineFolder = firstMachine;
+    update(&ui, @{@"begin":@YES});
+    int calls = resized;
+    layout(@[doc]);
+    assert(NSEqualRects(windows[@"2"].frame, saved) && resized == calls + 1);
+    layout(@[doc]);
+    assert(resized == calls + 1);
+    update(&ui, @{@"desktop":@YES});
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:positionsKey()];
+    machineFolder = oldFolder;
+    puts("A dialog follows its owner, only the program's Mac frame returns on this machine");
+}
+
+// Cursor tracking inside Osmose cells, at 1/ratio scale, leaving nothing behind on exit or removal.
+{
+    update(&ui, @{@"begin":@YES});
+    update(&ui, @{@"scale":@200, @"screen":@{@"w":@1920,@"h":@1080}, @"cells":@[editor]});
+    GHCellView *cv = viewOf(windows[@"2"]);
+    assert(cv.trackingAreas.count >= 1);
+    assert(fabs([cv cursorScale] - 0.5) < 0.001);
+    assert([cv cursorInsideAtPoint:NSMakePoint(40, 40)]);
+    assert(![cv cursorInsideAtPoint:NSMakePoint(1, 40)]);
+    assert(![cv cursorInsideAtPoint:NSMakePoint(cv.bounds.size.width - 1, 40)]);
+    assert(![cv cursorInsideAtPoint:NSMakePoint(40, cv.bounds.size.height - 1)]);
+    assert([cv cursorInsideAtPoint:NSMakePoint(40, 1)]);
+    [cv updateHoveredAtPoint:NSMakePoint(40, 40)];
+    assert(hoveredCell == cv);
+    [cv updateHoveredAtPoint:NSMakePoint(1, 40)];
+    assert(hoveredCell == nil);
+    [cv updateHoveredAtPoint:NSMakePoint(40, 40)];
+    assert(hoveredCell == cv);
+    update(&ui, @{@"scale":@150, @"screen":@{@"w":@1920,@"h":@1080}, @"cells":@[editor]});
+    assert(fabs([cv cursorScale] - (1.0 / 1.5)) < 0.001);
+    update(&ui, @{@"desktop":@YES});
+    assert(hoveredCell == nil);
+    puts("Osmose cursor tracking, scale and cleanup OK");
+}
+
+// Trackpad scroll momentum phases and pinch-to-zoom accumulator.
+{
+    assert(scrollGesturePhases(NSEventPhaseMayBegin, NSEventPhaseNone) == 1);
+    assert(scrollGesturePhases(NSEventPhaseBegan, NSEventPhaseNone) == 1);
+    assert(scrollGesturePhases(NSEventPhaseChanged, NSEventPhaseNone) == 0);
+    // Finger lift must keep remainder for momentum instead of emitting End.
+    assert(scrollGesturePhases(NSEventPhaseEnded, NSEventPhaseNone) == 0);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseBegan) == 0);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseChanged) == 0);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseEnded) == 2);
+    assert(scrollGesturePhases(NSEventPhaseNone, NSEventPhaseCancelled) == 2);
+    assert(scrollGesturePhases(NSEventPhaseCancelled, NSEventPhaseNone) == 2);
+
+    double rem = 0;
+    assert(pinchSteps(&rem, NSEventPhaseBegan, 0.05) == 0);
+    assert(pinchSteps(&rem, NSEventPhaseChanged, 0.05) == 1);
+    assert(fabs(rem - 0.02) < 1e-6);
+    // Reversing drops the positive remainder.
+    assert(pinchSteps(&rem, NSEventPhaseChanged, -0.05) == 0);
+    assert(pinchSteps(&rem, NSEventPhaseChanged, -0.04) == -1);
+    assert(pinchSteps(&rem, NSEventPhaseChanged, 5.0) == 10);
+    assert(pinchSteps(&rem, NSEventPhaseEnded, 0.01) == 0 && rem == 0);
+    puts("Osmose scroll momentum and pinch accumulator OK");
+}
+
+// Clicks, shaky clicks, tab drags and double-clicks inside the Windows caption reach Windows directly.
+{
+    update(&ui, @{@"begin":@YES});
+    NSMutableDictionary *tabbed = [editor mutableCopy];
+    tabbed[@"caption"] = @{@"h":@48, @"buttons_w":@138};
+    layout(@[tabbed]);
+    NSWindow *w = windows[@"2"];
+    GHCellView *v = viewOf(w);
+    NSPoint origin = w.frame.origin;
+    CGFloat topY = v.bounds.size.height - 10; // Flipped y = 10, inside caption.h.
+    int before = clicked;
+    NSEvent *down1 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(60, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    NSEvent *jitter = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:NSMakePoint(62, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:2 clickCount:1 pressure:1];
+    NSEvent *drag = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:NSMakePoint(120, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:3 clickCount:1 pressure:1];
+    NSEvent *up1 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(120, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:4 clickCount:1 pressure:0];
+    NSEvent *down2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(160, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:5 clickCount:2 pressure:1];
+    NSEvent *up2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(160, topY)
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:6 clickCount:2 pressure:0];
+    [v mouseDown:down1];
+    assert(clicked == before + 1);
+    [v mouseDragged:jitter];
+    [v mouseDragged:drag];
+    [v mouseUp:up1];
+    [v mouseDown:down2];
+    [v mouseUp:up2];
+    assert(clicked == before + 2);
+    assert(NSEqualPoints(w.frame.origin, origin));
+    update(&ui, @{@"desktop":@YES});
+    puts("Osmose caption clicks, tab drags and double-clicks pass through OK");
+}
+
+// Sheet/resign/app-deactivation release modifiers, schedule and cancel blur, and click-to-focus syncs modifiers.
+{
+    update(&ui, @{@"begin":@YES});
+    layout(@[explorer, editor]);
+    GHCellView *v1 = viewOf(windows[@"1"]);
+    GHCellView *v2 = viewOf(windows[@"2"]);
+    [v2 updateHoveredAtPoint:NSMakePoint(40, 40)];
+    assert(hoveredCell == v2);
+    NSUInteger gen0 = blurGen;
+    NSNotification *note = [NSNotification notificationWithName:NSWindowWillBeginSheetNotification object:windows[@"2"]];
+    [v2 windowWillBeginSheet:note];
+    assert(hoveredCell == nil && blurGen == gen0 + 1 && !v2.pendingKeys);
+    // Becoming key on another Osmose window cancels the pending blur.
+    [v1 windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:windows[@"1"]]];
+    assert(blurGen == gen0 + 2);
+    // Deactivating the app clears hover and schedules blur; reactivating cancels it.
+    [v1 updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsApplicationActiveChanged(NO, v1.cb);
+    assert(hoveredCell == nil && blurGen == gen0 + 3);
+    GHAppsApplicationActiveChanged(YES, v1.cb);
+    assert(blurGen == gen0 + 4);
+    assert([v1 resignFirstResponder]);
+    // Shift+Click on an unfocused Osmose window activates and clicks cleanly.
+    int beforeClick = clicked;
+    NSEvent *shiftClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(40, 40)
+        modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:windows[@"1"].windowNumber
+        context:nil eventNumber:1 clickCount:1 pressure:1];
+    [v1 mouseDown:shiftClick];
+    assert(clicked == beforeClick + 1);
+    // While layingOut is YES, transient key/resign notifications neither request focus nor schedule blur.
+    int focBeforeLayout = focused;
+    NSUInteger blurBeforeLayout = blurGen;
+    wantedFocus = windows[@"2"];
+    lastFocus = windows[@"2"];
+    layingOut = YES;
+    [v1 windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:windows[@"1"]]];
+    [v2 windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:windows[@"2"]]];
+    layingOut = NO;
+    assert(focused == focBeforeLayout && blurGen == blurBeforeLayout && wantedFocus == windows[@"2"] && lastFocus == nil);
+    // Activating W1 updates wantedFocus so a following applyFocus cannot yank focus back to W2.
+    [v1 activateForInput];
+    assert(wantedFocus == windows[@"1"]);
+    // Refused or redirected focus and suspended notices clear pending drops and update wantedFocus.
+    v1.pendingDrop = @"[\"/tmp/drop.txt\"]";
+    update(&ui, @{@"refused":@"focus", @"id":@"1", @"pid":@1});
+    assert(v1.pendingDrop == nil);
+    v1.pendingDrop = @"[\"/tmp/drop.txt\"]";
+    update(&ui, @{@"redirected":@{@"from":@"1", @"to":@"2", @"pid":@1}});
+    assert(v1.pendingDrop == nil && wantedFocus == windows[@"2"]);
+    v2.pendingDrop = @"[\"/tmp/drop.txt\"]";
+    [v2 updateHoveredAtPoint:NSMakePoint(40, 40)];
+    update(&ui, @{@"notice":@"Paused", @"suspended":@YES});
+    assert(v2.pendingDrop == nil && hoveredCell == nil);
+    update(&ui, @{@"notice":NSNull.null, @"suspended":@NO});
+    update(&ui, @{@"desktop":@YES});
+    puts("Osmose sheet/focus release, blur scheduling and click-to-focus modifiers OK");
+}
+
+// Cmd+W vs Cmd+Shift+W, US/German/Russian shortcut resolution, Option chars and dead keys.
+{
+    TISInputSourceRef (^findLayout)(NSString *) = ^TISInputSourceRef(NSString *sourceId) {
+        NSDictionary *filter = @{(__bridge NSString *)kTISPropertyInputSourceID: sourceId};
+        CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, true);
+        TISInputSourceRef found = (list && CFArrayGetCount(list) > 0) ? (TISInputSourceRef)CFRetain(CFArrayGetValueAtIndex(list, 0)) : NULL;
+        if (list) CFRelease(list);
+        return found;
+    };
+    TISInputSourceRef usSrc = findLayout(@"com.apple.keylayout.ABC") ?: findLayout(@"com.apple.keylayout.US");
+    TISInputSourceRef deSrc = findLayout(@"com.apple.keylayout.German");
+    TISInputSourceRef ruSrc = findLayout(@"com.apple.keylayout.Russian");
+    const UCKeyboardLayout *us = layoutDataOf(usSrc);
+    const UCKeyboardLayout *de = layoutDataOf(deSrc);
+    const UCKeyboardLayout *ru = layoutDataOf(ruSrc);
+    assert(us && de && ru);
+    // Reverse lookup matches each Latin layout's Y/Z placement.
+    assert(keyCodeForShortcutChar('z', us) == 0x06 && keyCodeForShortcutChar('y', us) == 0x10);
+    assert(keyCodeForShortcutChar('z', de) == 0x10 && keyCodeForShortcutChar('y', de) == 0x06);
+    // Verify real macOS uchr Option characters and dead-key composition on US and German layouts.
+    assert(translateKeyCode(0x25, (optionKey >> 8) & 0xFF, de) == '@');
+    assert(translateKeyCode(0x17, (optionKey >> 8) & 0xFF, de) == '[');
+    assert(translateKeyCode(0x0E, (optionKey >> 8) & 0xFF, de) == 0x20AC); // €
+    assert(translateKeyCode(0x05, (optionKey >> 8) & 0xFF, us) == 0x00A9); // ©
+    {
+        // US Option+E (dead acute) then E -> é; German dead acute (0x18) then E -> é.
+        UInt32 dead = 0; UniChar out[4] = {0}; UniCharCount n = 0;
+        assert(UCKeyTranslate(us, 0x0E, kUCKeyActionDown, (optionKey >> 8) & 0xFF, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && dead != 0);
+        assert(UCKeyTranslate(us, 0x0E, kUCKeyActionDown, 0, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && n == 1 && out[0] == 0x00E9);
+        dead = 0; n = 0;
+        assert(UCKeyTranslate(de, 0x18, kUCKeyActionDown, 0, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && dead != 0);
+        assert(UCKeyTranslate(de, 0x0E, kUCKeyActionDown, 0, LMGetKbdType(), 0, &dead, 4, &n, out) == noErr && n == 1 && out[0] == 0x00E9);
+        // Russian physical keys produce Cyrillic without modifiers, yet resolve to Latin shortcuts.
+        assert(translateKeyCode(0x08, 0, ru) == 0x0441); // Cyrillic с
+    }
+    // Non-Latin Russian Cmd events resolve through the ASCII-capable layout.
+    NSEvent *ruC = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"с" charactersIgnoringModifiers:@"с" isARepeat:NO keyCode:0x08];
+    NSEvent *ruW = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"ц" charactersIgnoringModifiers:@"ц" isARepeat:NO keyCode:0x0D];
+    NSEvent *ruQ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"й" charactersIgnoringModifiers:@"й" isARepeat:NO keyCode:0x0C];
+    NSEvent *ruShiftW = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift timestamp:0
+        windowNumber:fixture.windowNumber context:nil
+        characters:@"Ц" charactersIgnoringModifiers:@"Ц" isARepeat:NO keyCode:0x0D];
+    NSEvent *deZ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"z" charactersIgnoringModifiers:@"z" isARepeat:NO keyCode:0x10];
+    assert(shortcutChar(ruC, us) == 'c' && shortcutChar(ruW, us) == 'w' && shortcutChar(ruQ, us) == 'q');
+    assert(shortcutChar(deZ, de) == 'z');
+
+    update(&ui, @{@"begin":@YES});
+    input.cell = editor;
+    int k0 = keys, u0 = ups, c0 = closed;
+    // Cmd+W sends Ctrl+W (close tab) rather than closing the window.
+    NSEvent *usW = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"w" charactersIgnoringModifiers:@"w" isARepeat:NO keyCode:0x0D];
+    assert([input performKeyEquivalent:usW] && keys == k0 + 1 && ups == u0 + 1 && closed == c0);
+    // Russian Cmd+C and Cmd+W also reach Windows; Russian Cmd+Q stays with macOS.
+    assert([input performKeyEquivalent:ruC] && keys == k0 + 2 && ups == u0 + 2);
+    assert([input performKeyEquivalent:ruW] && keys == k0 + 3 && ups == u0 + 3 && closed == c0);
+    assert(![input performKeyEquivalent:ruQ]);
+    // German Cmd+Z reaches Windows.
+    assert([input performKeyEquivalent:deZ] && keys == k0 + 4 && ups == u0 + 4);
+    // Cmd+Shift+W closes the window (even on Russian layout).
+    assert([input performKeyEquivalent:ruShiftW]);
+    // NSTextInputClient dead-key marked state and Unicode commit.
+    [input setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(input.hasMarkedText && input.markedRange.length == 1 && !input.markedPill.hidden);
+    input.textInserted = NO;
+    [input insertText:@"é" replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(!input.hasMarkedText && input.markedPill.hidden && input.textInserted);
+    input.textInserted = NO;
+    [input insertText:@"\n" replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(!input.textInserted);
+    // Option press alone does not forward LeftAlt to Windows.
+    NSEvent *optDown = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:0x3A];
+    [input flagsChanged:optDown];
+    assert(!input.altForwarded);
+    update(&ui, @{@"desktop":@YES});
+    CFRelease(usSrc); CFRelease(deSrc); CFRelease(ruSrc);
+    puts("Osmose layout shortcuts (US/German/Russian), Cmd+W, Option chars and dead keys OK");
+}
+
+// Extended Mac shortcuts (N T W P R O, Cmd/Opt arrows & Backspace, Cmd+Shift+Z), macOS-kept keys and menu bar.
+{
+    update(&ui, @{@"begin":@YES});
+    input.cell = editor;
+    int k0 = keys, u0 = ups;
+    // All 14 Cmd+<letter> shortcuts reach Windows (A C V X Z Y S F N T W P R O).
+    const struct { uint16_t code; const char *ch; } cmdLetters[] = {
+        {0x00,"a"},{0x08,"c"},{0x09,"v"},{0x07,"x"},{0x06,"z"},{0x10,"y"},{0x01,"s"},
+        {0x03,"f"},{0x2D,"n"},{0x11,"t"},{0x0D,"w"},{0x23,"p"},{0x0F,"r"},{0x1F,"o"},
+    };
+    int expected = 0;
+    for (size_t i = 0; i < sizeof(cmdLetters)/sizeof(cmdLetters[0]); i++) {
+        NSString *s = [NSString stringWithUTF8String:cmdLetters[i].ch];
+        NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+            context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:cmdLetters[i].code];
+        assert([input performKeyEquivalent:ev]);
+        expected++;
+    }
+    // Cmd+Shift+Z -> Ctrl+Y (Redo) and Cmd+Shift+S/T/N -> Ctrl+Shift+S/T/N.
+    const struct { uint16_t code; const char *ch; } shiftLetters[] = {
+        {0x06,"z"},{0x01,"s"},{0x11,"t"},{0x2D,"n"},
+    };
+    for (size_t i = 0; i < sizeof(shiftLetters)/sizeof(shiftLetters[0]); i++) {
+        NSString *s = [NSString stringWithUTF8String:shiftLetters[i].ch];
+        NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift timestamp:0
+            windowNumber:fixture.windowNumber context:nil characters:s.uppercaseString
+            charactersIgnoringModifiers:s isARepeat:NO keyCode:shiftLetters[i].code];
+        assert([input performKeyEquivalent:ev]);
+        expected++;
+    }
+    // Cmd+Arrows (and Cmd+Shift+Arrows) map to Home/End/Ctrl+Home/Ctrl+End (+Shift).
+    for (uint16_t arrow = 0x7B; arrow <= 0x7E; arrow++) {
+        for (int sh = 0; sh <= 1; sh++) {
+            NSEventModifierFlags m = NSEventModifierFlagCommand | NSEventModifierFlagNumericPad |
+                NSEventModifierFlagFunction | (sh ? NSEventModifierFlagShift : 0);
+            NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:m timestamp:0 windowNumber:fixture.windowNumber context:nil
+                characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:arrow];
+            assert([input performKeyEquivalent:ev]);
+            expected++;
+        }
+    }
+    // Cmd+Backspace sends Shift+Home then Backspace (two key presses).
+    NSEvent *cmdBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:NO keyCode:0x33];
+    assert([input performKeyEquivalent:cmdBs]);
+    expected += 2;
+    // Option+Arrows (+Shift) and Option+Backspace / Option+Delete map to Ctrl chords without forwarding Alt.
+    for (uint16_t arrow = 0x7B; arrow <= 0x7E; arrow++) {
+        for (int sh = 0; sh <= 1; sh++) {
+            NSEventModifierFlags m = NSEventModifierFlagOption | NSEventModifierFlagNumericPad |
+                NSEventModifierFlagFunction | (sh ? NSEventModifierFlagShift : 0);
+            NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:m timestamp:0 windowNumber:fixture.windowNumber context:nil
+                characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:arrow];
+            [input keyDown:ev];
+            assert(!input.altForwarded);
+            expected++;
+        }
+    }
+    NSEvent *optBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:fixture.windowNumber
+        context:nil characters:@"\x7F" charactersIgnoringModifiers:@"\x7F" isARepeat:NO keyCode:0x33];
+    NSEvent *optDel = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagOption | NSEventModifierFlagFunction timestamp:0
+        windowNumber:fixture.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@""
+        isARepeat:NO keyCode:0x75];
+    [input keyDown:optBs];
+    [input keyDown:optDel];
+    assert(!input.altForwarded);
+    expected += 2;
+    assert(keys == k0 + expected && ups == u0 + expected);
+
+    // Command+Q, H, Opt+H, M, comma, Tab and ` stay with macOS (performKeyEquivalent returns NO).
+    const struct { uint16_t code; const char *ch; NSEventModifierFlags extra; } kept[] = {
+        {0x0C,"q",0}, {0x04,"h",0}, {0x04,"h",NSEventModifierFlagOption},
+        {0x2E,"m",0}, {0x2B,",",0}, {0x30,"\t",0}, {0x32,"`",0},
+        {0x0C,"й",0}, {0x04,"р",0}, {0x2E,"ь",0},
+    };
+    for (size_t i = 0; i < sizeof(kept)/sizeof(kept[0]); i++) {
+        NSString *s = [NSString stringWithUTF8String:kept[i].ch];
+        NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand | kept[i].extra timestamp:0
+            windowNumber:fixture.windowNumber context:nil characters:s charactersIgnoringModifiers:s
+            isARepeat:NO keyCode:kept[i].code];
+        assert(![input performKeyEquivalent:ev]);
+    }
+    assert(keys == k0 + expected && ups == u0 + expected);
+
+    // Menu bar: App, File, Edit and Window menus; File toggles Close Tab vs Close Window;
+    // Window lists open (non-popup) and covered windows; menu shortcut acts on front view.
+    NSMenu *bar = GHAppsBuildMainMenu();
+    assert(bar.numberOfItems == 4);
+    NSMenu *fileMenu = [bar itemAtIndex:1].submenu;
+    NSMenu *editMenu = [bar itemAtIndex:2].submenu;
+    NSMenu *winMenu = [bar itemAtIndex:3].submenu;
+    assert([fileMenu.title isEqual:@"File"] && [editMenu.title isEqual:@"Edit"] && [winMenu.title isEqual:@"Window"]);
+    [fileMenu.delegate menuNeedsUpdate:fileMenu];
+    assert(![fileMenu itemWithTag:101].hidden);
+    assert([fileMenu itemWithTag:102].keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagShift));
+    assert([editMenu itemWithTitle:@"Undo"] && [editMenu itemWithTitle:@"Redo"] &&
+           [editMenu itemWithTitle:@"Copy"] && [editMenu itemWithTitle:@"Paste"] &&
+           [editMenu itemWithTitle:@"Send Mac Clipboard"]);
+
+    [input sendMenuShortcut:'y'];
+    assert(keys == k0 + expected + 1 && ups == u0 + expected + 1);
+
+    NSMutableDictionary *hiddenWin = [editor mutableCopy];
+    hiddenWin[@"id"] = @"9";
+    hiddenWin[@"title"] = @"Hidden Calc";
+    hiddenWin[@"state"] = @"covered";
+    hiddenWin[@"focus"] = @NO;
+    NSMutableDictionary *popupWin = [editor mutableCopy];
+    popupWin[@"id"] = @"10";
+    popupWin[@"popup"] = @YES;
+    popupWin[@"owner"] = @"2";
+    popupWin[@"focus"] = @NO;
+    layout(@[editor, explorer, hiddenWin, popupWin]);
+    [winMenu.delegate menuNeedsUpdate:winMenu];
+    assert(![winMenu itemWithTag:201].hidden);
+    assert([winMenu indexOfItemWithRepresentedObject:@"1"] >= 0);
+    assert([winMenu indexOfItemWithRepresentedObject:@"2"] >= 0);
+    assert([winMenu indexOfItemWithRepresentedObject:@"9"] >= 0);
+    assert([winMenu indexOfItemWithRepresentedObject:@"10"] == -1);
+    int foc0 = focused;
+    [winMenu performActionForItemAtIndex:[winMenu indexOfItemWithRepresentedObject:@"9"]];
+    assert(focused == foc0 + 1);
+
+    update(&ui, @{@"desktop":@YES});
+    [fileMenu.delegate menuNeedsUpdate:fileMenu];
+    [winMenu.delegate menuNeedsUpdate:winMenu];
+    assert([fileMenu itemWithTag:101].hidden);
+    assert([fileMenu itemWithTag:102].keyEquivalentModifierMask == NSEventModifierFlagCommand);
+    assert([winMenu itemWithTag:201].hidden);
+    puts("Osmose shortcuts (arrows, Backspace, Redo, kept Mac keys) and menu bar OK");
+}
+
+// Finder file drops on Osmose windows wait for Windows focus, respect pasteboard rules and show note pills.
+{
+    update(&ui, @{@"begin":@YES});
+    NSMutableDictionary *unfocusedWin = [explorer mutableCopy];
+    unfocusedWin[@"focus"] = @NO;
+    NSMutableDictionary *popupCell = [editor mutableCopy];
+    popupCell[@"id"] = @"12";
+    popupCell[@"popup"] = @YES;
+    popupCell[@"owner"] = @"1";
+    popupCell[@"focus"] = @NO;
+    layout(@[unfocusedWin, popupCell]);
+    GHCellView *v = viewOf(windows[@"1"]);
+    GHCellView *pv = viewOf(windows[@"12"]);
+    char *recordedDrop = NULL;
+    GHScreenCallbacks savedCb = v.cb;
+    GHScreenCallbacks dropCb = savedCb;
+    dropCb.ctx = &recordedDrop;
+    dropCb.on_drop_files = gh_screen_test_record_drop;
+    v.cb = dropCb;
+    assert([v.registeredDraggedTypes containsObject:NSPasteboardTypeFileURL]);
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    [board clearContents];
+    [board writeObjects:@[
+        [NSURL fileURLWithPath:@"/tmp/gh-osmose-drop-a.txt"],
+        [NSURL fileURLWithPath:@"/tmp/gh-osmose-drop-b.txt"],
+    ]];
+    // Normal Osmose cell accepts file URLs; popups, self-source, wrong mask and text-only boards do not.
+    assert([v canAcceptDropBoard:board source:nil mask:NSDragOperationCopy]);
+    assert(![v canAcceptDropBoard:board source:v mask:NSDragOperationCopy]);
+    assert(![v canAcceptDropBoard:board source:nil mask:NSDragOperationMove]);
+    assert(![pv canAcceptDropBoard:board source:nil mask:NSDragOperationCopy]);
+    NSPasteboard *textBoard = [NSPasteboard pasteboardWithUniqueName];
+    [textBoard clearContents];
+    [textBoard setString:@"plain" forType:NSPasteboardTypeString];
+    assert(![v canAcceptDropBoard:textBoard source:nil mask:NSDragOperationCopy]);
+    // Concealed pasteboards are rejected by GHShareableBoard.
+    NSPasteboard *secret = [NSPasteboard pasteboardWithUniqueName];
+    [secret clearContents];
+    NSPasteboardItem *secretItem = [NSPasteboardItem new];
+    [secretItem setString:[NSURL fileURLWithPath:@"/tmp/secret.txt"].absoluteString forType:NSPasteboardTypeFileURL];
+    [secretItem setData:[NSData data] forType:@"org.nspasteboard.ConcealedType"];
+    [secret writeObjects:@[secretItem]];
+    assert(![v dropFromBoard:secret source:nil mask:NSDragOperationCopy] && !v.pendingDrop);
+    // Drop on unfocused cell requests Windows focus and holds delivery until both host and guest focus confirm.
+    int focBefore = focused;
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy]);
+    assert(v.pendingDrop && [v.pendingDrop containsString:@"gh-osmose-drop-a.txt"]);
+    assert(focused == focBefore + 1 && recordedDrop == NULL);
+    assert(![v deliverPendingDropWhenReady:YES] && recordedDrop == NULL);
+    assert(v.pendingDrop != nil);
+    NSMutableDictionary *focusedWin = [unfocusedWin mutableCopy];
+    focusedWin[@"focus"] = @YES;
+    layout(@[focusedWin, popupCell]);
+    assert(![v deliverPendingDropWhenReady:NO] && recordedDrop == NULL);
+    assert(v.pendingDrop != nil);
+    assert([v deliverPendingDropWhenReady:YES]);
+    assert(v.pendingDrop == nil && recordedDrop != NULL);
+    assert(strstr(recordedDrop, "gh-osmose-drop-a.txt") && strstr(recordedDrop, "gh-osmose-drop-b.txt"));
+    free(recordedDrop);
+    recordedDrop = NULL;
+    // Osmose note pill displays progress/completion notices without capturing clicks, and clears cleanly.
+    GHAppsSetNote(@"Copied to Windows Desktop");
+    assert(v.notePill && !v.notePill.hidden && [v.noteLabel.stringValue isEqual:@"Copied to Windows Desktop"]);
+    assert([v.notePill hitTest:NSMakePoint(4, 4)] == nil);
+    GHAppsSetNote(nil);
+    assert(v.notePill.hidden && noteCell == nil);
+    // Covered/removed/minimizing/resizing window clears hover, note, drop and marked text.
+    layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before resize");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    v.markedText = @"´";
+    [v windowWillStartLiveResize:[NSNotification notificationWithName:NSWindowWillStartLiveResizeNotification object:windows[@"1"]]];
+    assert(hoveredCell == nil && v.pendingDrop == nil && !v.hasMarkedText);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before minimize");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    v.markedText = @"´";
+    [v windowWillMiniaturize:[NSNotification notificationWithName:NSWindowWillMiniaturizeNotification object:windows[@"1"]]];
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && !v.hasMarkedText);
+    // Covered cell clears hover, note and pending drop.
+    layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before covered");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    NSMutableDictionary *cov = [unfocusedWin mutableCopy];
+    cov[@"state"] = @"covered";
+    layout(@[cov]);
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && recordedDrop == NULL);
+    // Removing a window clears hoveredCell, noteCell, pendingDrop, wantedFocus and lastFocus.
+    layout(@[unfocusedWin]);
+    [v updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsSetNote(@"Note before remove");
+    assert([v dropFromBoard:board source:nil mask:NSDragOperationCopy] && v.pendingDrop != nil);
+    layout(@[]);
+    assert(hoveredCell == nil && noteCell == nil && v.pendingDrop == nil && wantedFocus == nil && lastFocus == nil);
+    v.cb = savedCb;
+    [board releaseGlobally];
+    [textBoard releaseGlobally];
+    [secret releaseGlobally];
+    update(&ui, @{@"desktop":@YES});
+    puts("Osmose Finder file drops, Windows focus handoff and note pill OK");
+}

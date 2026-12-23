@@ -24,25 +24,22 @@ impl Helper {
     }
 
     fn park(&mut self, h: Hwnd, now: i64) {
-        {
-            let c = &self.cells[h];
-            if !c.active || c.popup || !c.placed || c.iconic || c.cloaked {
-                return;
-            }
-            if now < c.park_after {
-                return;
-            }
-            if (is_zoomed(h) && !c.held_zoomed) || covers_screen(c) || is_hung(h) || in_move_size(h) {
-                return;
-            }
-        }
-        // the pass may have run before the window's last move was seen
-        self.read_state(h, now);
-        let (vx, vy) = (self.vx, self.vy);
         let c = &mut self.cells[h];
-        let (want_l, want_t) = (vx + c.x, vy + c.y);
+        if !c.active || c.popup || c.full_screen || !c.placed || c.iconic || c.cloaked {
+            return;
+        }
+        let (want_l, want_t) = (self.vx + c.x, self.vy + c.y);
         if c.frame.l == want_l && c.frame.t == want_t {
             c.park_tries = 0;
+            c.park_after = 0;
+            return;
+        }
+        if now < c.park_after
+            || (is_zoomed(h) && !c.held_zoomed)
+            || (self.screen_grows && covers_screen(c))
+            || is_hung(h)
+            || in_move_size(h)
+        {
             return;
         }
         c.park_tries += 1;
@@ -228,8 +225,6 @@ impl Helper {
             height,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
-        c.want_w = 0;
-        c.want_h = 0;
         c.away_w = 0;
         c.away_h = 0;
         c.move_at = now() + 1;
@@ -273,9 +268,6 @@ impl Helper {
         // a size owed from before the screen changed is not this one
         c.away_w = 0;
         c.away_h = 0;
-        // Settle takes the picture's size then, not one wanted before (see Settle)
-        c.want_w = 0;
-        c.want_h = 0;
         c.move_at = now() + 1;
         true
     }

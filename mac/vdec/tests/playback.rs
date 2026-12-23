@@ -24,6 +24,7 @@ const FLUSH: u32 = 3;
 const CLOSE: u32 = 4;
 const DRAIN: u32 = 5;
 const DISPLAY_ORDER: u32 = 1;
+const TEMPORAL: u32 = 32;
 
 impl Decoder {
     fn start(name: &str) -> Self {
@@ -240,6 +241,134 @@ fn one(decoder: &mut Decoder, id: u32, pts: i64, unit: &[u8]) -> (u32, Vec<(u32,
 fn square(frame: &(u32, u32, Vec<u8>)) -> Option<usize> {
     let row = 48 * frame.0 as usize;
     frame.2[row..row + frame.0 as usize].iter().position(|luma| *luma > 180)
+}
+
+#[test]
+fn temporal_units_return_only_shown_pictures_and_flush_forgets_slots() {
+    let mut decoder = Decoder::start("temporal");
+    for codec in [1, 3, 4] {
+        if codec == 4 && !decoder.has_av1() {
+            continue;
+        }
+        decoder.send(OPEN, DISPLAY_ORDER | TEMPORAL, 0, codec, &[]);
+        let h = decoder.reply();
+        let id = h[2];
+        assert_eq!(h[1], 0x81);
+        if codec == 1 {
+            assert_eq!(h[8], DISPLAY_ORDER);
+            assert!(decoder.command(id, CLOSE).is_empty());
+            continue;
+        }
+        assert_eq!(h[8], DISPLAY_ORDER | TEMPORAL);
+        let seq = &AV1[..AV1_SEQUENCE];
+        let key = if codec == 3 { &VP9[..54] } else { &AV1[..57] };
+        let (end, key_picture) = one(&mut decoder, id, -1, key);
+        assert_eq!((end, key_picture.len()), (0x83, 1));
+        let existing = if codec == 3 {
+            assert_eq!(one(&mut decoder, id, 1, &VP9[54..81]), (0x83, vec![]));
+            vec![0x8a]
+        } else {
+            // Same key picture with a FRAME_HEADER (79 bits and the trailing one) and TILE_GROUP.
+            let split = [seq, &[0x1a, 10], &key[14..23], &[5, 0x22, 33], &key[24..]].concat();
+            let old = decoder.open(4);
+            assert_eq!(one(&mut decoder, old, 0, &split), (0x84, vec![]));
+            assert!(decoder.command(old, CLOSE).is_empty());
+            for bad in [
+                split[..24].to_vec(), // missing tiles
+                [seq, &[0x22, 1, 0]].concat(),
+                [key, &key[AV1_SEQUENCE..]].concat(), // two presentation times
+                [seq, &[0x1a, 1, 0x88]].concat(),     // shown key frames cannot be shown again
+                [seq, &[0x32, 1, 0x88]].concat(),
+            ] {
+                assert_eq!(one(&mut decoder, id, 0, &bad), (0x84, vec![]));
+                assert_eq!(one(&mut decoder, id, 0, key).0, 0x83);
+            }
+            assert_eq!(one(&mut decoder, id, 0, &split), (0x83, key_picture));
+            let hidden = [&AV1[57..92], &AV1[92 + AV1_SEQUENCE..126]].concat();
+            assert_eq!(one(&mut decoder, id, 1, &hidden), (0x83, vec![]));
+            assert_eq!(square(&one(&mut decoder, id, 1, &AV1[126..158]).1[0]), Some(16));
+            [seq, &[0x1a, 1, 0xa8]].concat() // slot 2, the third picture
+        };
+        let (end, frames) = one(&mut decoder, id, 2, &existing);
+        assert_eq!((end, frames.len()), (0x83, 1));
+        assert_eq!(square(&frames[0]), Some(if codec == 3 { 60 } else { 20 }));
+        assert!(decoder.command(id, DRAIN).is_empty());
+        assert!(decoder.command(id, FLUSH).is_empty());
+        assert_eq!(one(&mut decoder, id, 3, &existing), (0x84, vec![]));
+        assert!(decoder.command(id, CLOSE).is_empty());
+    }
+}
+
+#[test]
+fn temporal_vp9_refuses_two_shown_frames_in_a_superframe() {
+    let mut decoder = Decoder::start("vp9-two");
+    decoder.send(OPEN, TEMPORAL, 0, 3, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, TEMPORAL));
+    let key = &VP9[..54];
+    let two = [key, key, &[0xc1, 54, 54, 0xc1]].concat();
+    assert_eq!(one(&mut decoder, h[2], 0, &two), (0x84, vec![]));
+    assert_eq!(one(&mut decoder, h[2], 1, key).1.len(), 1);
+    assert!(decoder.command(h[2], CLOSE).is_empty());
+}
+
+#[test]
+fn temporal_av1_reads_multiple_tile_groups_and_shows_a_hidden_key_once() {
+    let mut decoder = Decoder::start("av1-refs");
+    if !decoder.has_av1() {
+        return;
+    }
+    decoder.send(OPEN, TEMPORAL, 0, 4, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, TEMPORAL));
+    let id = h[2];
+
+    // libaom, 256x128, two tiles in separate groups, grey on the left and white on the right.
+    // The hidden key refreshes every slot. The two inter headers use the same tile data.
+    let seq = &[0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0xb7, 0xff, 0xf3, 0x6b, 0xe4, 0x01];
+    let key_tiles = &[
+        0x22, 0x06, 0x80, 0x01, 0xb5, 0x34, 0xcc, 0x0a, 0x22, 0x09, 0xe0, 0x01, 0xc4, 0xc7, 0xc0, 0xa9, 0xbe,
+        0x9c, 0xa0,
+    ];
+    let inter_tiles = &[0x22, 0x04, 0x80, 0x99, 0x23, 0x60, 0x22, 0x04, 0xe0, 0x99, 0x23, 0x60];
+    let hidden = [
+        seq.as_slice(),
+        &[0x1a, 0x0b, 0x0c, 0x00, 0xff, 0x33, 0xc0, 0x00, 0x00, 0x02, 0x80, 0x00, 0xa0],
+        key_tiles,
+    ]
+    .concat();
+    let show = [seq.as_slice(), &[0x1a, 1, 0x88]].concat();
+    // Short signalling names only LAST and GOLDEN (slots 0 and 1).
+    let short = [
+        seq.as_slice(),
+        &[0x1a, 0x0e, 0x30, 0x03, 0xc0, 0xa0, 0x83, 0x63, 0x80, 0x00, 0x00, 0x05, 0x00, 0x00, 0x40, 0x20],
+        inter_tiles,
+    ]
+    .concat();
+    // frame_size_override_flag and found_ref[0] take the size from slot 0.
+    let size = [
+        seq.as_slice(),
+        &[
+            0x1a, 0x10, 0x31, 0x03, 0xc0, 0x80, 0x00, 0x00, 0x86, 0xc7, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00,
+            0x80, 0x40,
+        ],
+        inter_tiles,
+    ]
+    .concat();
+    assert_eq!(one(&mut decoder, id, 0, &short), (0x84, vec![]));
+    assert_eq!(one(&mut decoder, id, 1, &hidden), (0x83, vec![]));
+    let mut pictures = vec![];
+    for (time, unit) in [(2, &show), (3, &short), (4, &size)] {
+        let (end, mut frames) = one(&mut decoder, id, time, unit);
+        assert_eq!((end, frames.len()), (0x83, 1));
+        let (w, h, nv12) = frames.remove(0);
+        assert_eq!((w, h), (256, 128));
+        assert_eq!((nv12[64], nv12[192]), (126, 235));
+        pictures.push(nv12);
+    }
+    assert!(pictures[0] == pictures[1] && pictures[1] == pictures[2]);
+    assert_eq!(one(&mut decoder, id, 5, &show), (0x84, vec![]));
+    assert!(decoder.command(id, CLOSE).is_empty());
 }
 
 #[test]
