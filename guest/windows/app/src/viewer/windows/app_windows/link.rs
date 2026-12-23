@@ -615,7 +615,8 @@ impl Platform for Win32Platform {
         show_window_async(h, SW_MINIMIZE);
     }
     fn show_restore(&mut self, h: Hwnd) {
-        show_window_async(h, SW_RESTORE);
+        // Restore without activating; ControlQueue calls give_focus only if h is still the focus intent.
+        show_window_async(h, SW_SHOWNOACTIVATE);
     }
     fn give_focus(&mut self, h: Hwnd) -> bool {
         give_focus(h)

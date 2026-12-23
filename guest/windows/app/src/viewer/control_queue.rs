@@ -39,6 +39,7 @@ pub trait Platform {
     fn foreground_window(&mut self) -> WinId;
     fn focus_target(&mut self, h: WinId) -> WinId;
     fn show_minimize(&mut self, h: WinId);
+    /// Restores a minimized window without activating it (`SW_SHOWNOACTIVATE`).
     fn show_restore(&mut self, h: WinId);
     fn give_focus(&mut self, h: WinId) -> bool;
     fn frame_size(&mut self, h: WinId) -> Option<(i32, i32)>;
@@ -437,6 +438,64 @@ mod tests {
         assert_eq!((done[0].n, done[0].ok), (1, true));
         assert_eq!(p.fg, 20);
         assert_eq!(p.focus_calls, [20]);
+    }
+
+    #[test]
+    fn restore_after_newer_focus_and_blur_never_activates_a() {
+        let mut q: ControlQueue<u32> = ControlQueue::default();
+        let mut p = FakeWin::default();
+        p.live.extend([10, 20]);
+        p.iconic.insert(10);
+        p.allow_focus.extend([10, 20]);
+
+        // Restore A while it is still minimized.
+        assert!(q.push_restore(1, 1, 10, 10, 0, 3000).is_empty());
+        assert!(q.tick(0, 60, 100, &mut p).is_empty());
+        assert_eq!(p.restore_calls, [10]);
+        assert_eq!(p.fg, 0);
+
+        // Focus B succeeds, then blur clears focus intent.
+        assert!(q.push_focus(1, 2, 20, 20, 20, 800).is_empty());
+        let done = q.tick(20, 60, 100, &mut p);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].n, done[0].ok), (2, true));
+        assert_eq!(p.fg, 20);
+        assert!(q.blur().is_empty());
+
+        // A is still minimized on the next retry: show_restore retries without activating A.
+        assert!(q.tick(60, 60, 100, &mut p).is_empty());
+        assert_eq!(p.restore_calls, [10, 10]);
+        assert_eq!(p.focus_calls, [20]);
+        assert_eq!(p.fg, 20);
+
+        // When A finally un-minimizes, restore completes without giving focus to A.
+        p.iconic.remove(&10);
+        let done = q.tick(120, 60, 100, &mut p);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].n, done[0].ok), (1, true));
+        assert_eq!(p.focus_calls, [20]);
+        assert_eq!(p.fg, 20);
+    }
+
+    #[test]
+    fn restore_activates_only_when_still_current_focus_intent() {
+        let mut q: ControlQueue<u32> = ControlQueue::default();
+        let mut p = FakeWin::default();
+        p.live.insert(10);
+        p.iconic.insert(10);
+        p.allow_focus.insert(10);
+
+        assert!(q.push_restore(1, 1, 10, 10, 0, 3000).is_empty());
+        assert!(q.tick(0, 60, 100, &mut p).is_empty());
+        assert_eq!(p.restore_calls, [10]);
+        assert!(p.focus_calls.is_empty());
+
+        p.iconic.remove(&10);
+        let done = q.tick(60, 60, 100, &mut p);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].n, done[0].ok), (1, true));
+        assert_eq!(p.focus_calls, [10]);
+        assert_eq!(p.fg, 10);
     }
 
     #[test]
