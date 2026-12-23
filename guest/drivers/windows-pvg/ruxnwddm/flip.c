@@ -24,6 +24,8 @@ NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE handle, BOOLEAN alertable, 
 
 #define VSYNC_CATCH_UP_100NS	10000LL		// the soonest the timer is re-armed for, 1 ms
 #define TICKS_PER_MS		10000LL
+#define VSYNC_CRTC		1u
+#define VSYNC_MPO2		2u
 enum { ADDRESS_MODE_CHANGE = 1, ADDRESS_FROM_CONTEXT = 2 };
 
 #define RESIZE_HANDOVER_MS	4000LL
@@ -43,13 +45,16 @@ static BOOLEAN report_vsync(PVOID context)
 	RUXNWDDM_ADAPTER *a = context;
 	DXGKARGCB_NOTIFY_INTERRUPT_DATA note;
 	DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 plane = {0};
+	UCHAR enabled = a->flip.vsync_enabled;
 
-	if (!a->flip.vsync_enabled || a->flip.stopping)
+	if (!enabled || a->flip.stopping)
 		return FALSE;
 	RtlZeroMemory(&note, sizeof(note));
 	note.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
 	note.CrtcVsync.VidPnTargetId = RUXNWDDM_TARGET_ID;
-	if (InterlockedCompareExchange(&a->flip.mpo_primary, 0, 0)) {
+	// Only when both types are armed does the current primary choose.
+	if ((enabled & VSYNC_MPO2) && (!(enabled & VSYNC_CRTC) ||
+	     InterlockedCompareExchange(&a->flip.mpo_primary, 0, 0))) {
 		plane.PresentId = InterlockedCompareExchange64(&a->flip.presented_id, 0, 0);
 		note.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
 		note.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = RUXNWDDM_TARGET_ID;
@@ -739,9 +744,7 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 		KIRQL irql;
 
 		KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
-		// One physical blank. The current primary selects the report
-		// layout, but either subscription keeps its timer running.
-		UCHAR bit = type == DXGK_INTERRUPT_CRTC_VSYNC ? 1 : 2;
+		UCHAR bit = type == DXGK_INTERRUPT_CRTC_VSYNC ? VSYNC_CRTC : VSYNC_MPO2;
 		if (enable) a->flip.vsync_enabled |= bit;
 		else a->flip.vsync_enabled &= (UCHAR)~bit;
 		vsync_update(a, TRUE);
