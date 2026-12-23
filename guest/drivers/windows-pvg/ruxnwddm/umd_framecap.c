@@ -162,7 +162,23 @@ void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
 		sleep_for(cap, (ULONGLONG)(due - now));
 		now = now_ticks();
 	}
-	cap->next = (!due || now - due >= period) ? now + period : due + period;
+	// Only the timer's own lateness is made up for, not a slow frame.
+	cap->next = (!due || now - due >= period / 8) ? now + period : due + period;
+}
+
+void umd_frame_cap_turn(struct umd_frame_cap *cap)
+{
+	if (cap && InterlockedExchange(&cap->owed, 0))
+		umd_frame_cap_wait(cap, cap->interval);
+}
+
+void umd_frame_cap_owe(struct umd_frame_cap *cap, UINT flip_interval)
+{
+	if (!cap)
+		return;
+	umd_frame_cap_turn(cap);	// two presents with no submit between
+	cap->interval = flip_interval;
+	InterlockedExchange(&cap->owed, 1);
 }
 
 void umd_frame_cap_end(struct umd_frame_cap *cap)
