@@ -53,7 +53,7 @@ int main(void)
 		for (unsigned i = 0; i < 2; ++i) {
 			memset(CVPixelBufferGetBaseAddressOfPlane(pb, i), 73 + i,
 			       CVPixelBufferGetBytesPerRowOfPlane(pb, i) * (32 >> i));
-			buffer[i] = [dev newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+			buffer[i] = [dev newBufferWithLength:4 << 20 options:MTLResourceStorageModeShared];
 			assert(buffer[i]);
 			memset(buffer[i].contents, 0, 8192);
 			region[i] = (struct kh_region){ .id = i + 1, .serial = i + 3, .refs = 1, .size = 8192,
@@ -78,14 +78,20 @@ int main(void)
 		assert(!kh_vdec_retain_iosurface(id, NULL, NULL, NULL));
 		assert(!kosm_host_vdec_plane_texture(h, id, KOSM_VDEC_PLANE_Y));
 		req.surface = id;
-		for (int i = 0; i < 6; ++i) {
+		for (int i = 0; i < 8; ++i) {
 			struct kosm_dxva_import bad = req;
 			if (i == 0) bad.stamp++;
 			if (i == 1) bad.iosurface_id++;
 			if (i == 2) bad.open_serial++;
 			if (i == 3) bad.plane[0].serial++;
 			if (i == 4) bad.plane[1].offset = 8192;
+			if (i >= 6) {
+				// Enough storage for the rows, but too wide for Metal.
+				region[0].size = buffer[0].length;
+				bad.plane[0].pitch = i == 6 ? 16388 : 65536;
+			}
 			submit(h, i == 5 ? 3 : 2, &bad);
+			region[0].size = 8192;
 			assert(atomic_load(reply) == (bad.sequence | KOSM_DXVA_REFUSED));
 			req.sequence = bad.sequence;
 		}

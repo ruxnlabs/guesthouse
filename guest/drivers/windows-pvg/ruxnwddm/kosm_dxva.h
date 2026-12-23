@@ -22,14 +22,15 @@ struct kosm_dxva_import {
 };
 
 // The destination is a mapped staging resource. Metal writes only the
-// picture's rows, starting at an offset within the buffer.
+// picture's rows, starting at an offset within the buffer. R8 blits
+// must fit the 16384-texel row limit on earlier Apple GPUs.
 static inline int kosm_dxva_fits(uint64_t capacity, uint32_t offset, uint32_t pitch,
 				 uint32_t width, uint32_t height, unsigned plane)
 {
 	uint32_t row = plane ? (width + 1u) & ~1u : width;
 	uint32_t rows = plane ? (height + 1u) / 2u : height;
 	return width && height && width <= 8192 && height <= 8192 &&
-	       pitch >= row && pitch <= 65536 && !((pitch | offset) & 3u) &&
+	       pitch >= row && pitch <= 16384 && !((pitch | offset) & 3u) &&
 	       offset <= capacity && (uint64_t)pitch * rows <= capacity - offset;
 }
 #endif

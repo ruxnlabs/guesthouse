@@ -180,6 +180,9 @@ static void test_import(void)
 	struct video_target planes = { .address = {128, 2048}, .pitch = {32, 32} };
 	uint8_t bytes[768] = {0};
 	assert(kosm_dxva_fits(1024, 512, 32, 32, 16, 0));
+	assert(kosm_dxva_fits(1u << 22, 256, 16384, 64, 32, 0));
+	assert(!kosm_dxva_fits(1u << 22, 256, 16388, 64, 32, 0));
+	assert(!kosm_dxva_fits(1u << 22, 256, 65536, 64, 32, 1));
 	assert(!kosm_dxva_fits(1023, 512, 32, 32, 16, 0));
 	assert(!kosm_dxva_fits(1024, UINT32_MAX, UINT32_MAX, 32, 16, 0));
 	assert(!kosm_dxva_fits(1024, 0, 32, 33, 15, 1));
