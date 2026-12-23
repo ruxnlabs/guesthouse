@@ -4,7 +4,8 @@
 #ifndef RUXN_KOSM_DXVA_H
 #define RUXN_KOSM_DXVA_H
 
-#define KOSM_DXVA_VERSION 0x31585644u  // DVX1
+// DVX2. A successful zero-surface probe also fences earlier imports.
+#define KOSM_DXVA_VERSION 0x32585644u
 #define KOSM_DXVA_DONE 1u
 #define KOSM_DXVA_REFUSED 2u
 #define KOSM_DXVA_FAILED 3u

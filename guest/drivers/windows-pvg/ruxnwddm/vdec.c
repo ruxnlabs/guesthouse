@@ -19,7 +19,7 @@ struct video_port {
 	HANDLE file;
 	PDEVICE_OBJECT display;
 	struct video_io *io;
-	ULONGLONG deadline, sequence;
+	ULONGLONG deadline, sequence, retry_probe;
 	RUXNWDDM_KOSM *kosm;
 	int protection;
 };
@@ -158,7 +158,7 @@ static void release_port(struct video_port *p)
 	if (p->file) ZwClose(p->file);
 	if (p->io) io_put(p->io, TRUE);
 	if (p->display) ObDereferenceObject(p->display);
-	if (p->protection > 0) p->protection = 0;
+	p->protection = 0;
 	p->file = NULL;
 	p->io = NULL;
 	p->display = NULL;
@@ -167,7 +167,6 @@ static void release_port(struct video_port *p)
 static void disconnect(struct video_port *p)
 {
 	video_reset(&p->mux);
-	p->protection = 0;
 	release_port(p);
 }
 
@@ -226,6 +225,14 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 	NTSTATUS status;
 
 	if (!a->video_online) return STATUS_DEVICE_NOT_READY;
+	// A failed PUT may already have disconnected the stream. The kernel
+	// ring can still confirm that its staging writes have finished.
+	if (q->op == VIDEO_IDLE) {
+		if (!p || n || !dev->video_used) return STATUS_INVALID_PARAMETER;
+		p->kosm = a->kosm;
+		p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
+		return video_import_probe(p) == VIDEO_COPIED ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+	}
 	if (!p || !p->file) {
 		if (n || (q->op != VIDEO_PROBE && q->op != VIDEO_OPEN)) return STATUS_INVALID_PARAMETER;
 		if (!p) {
@@ -244,7 +251,8 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 			return STATUS_DEVICE_NOT_READY;
 		}
 	}
-	p->deadline = KeQueryInterruptTime() + (q->op == VIDEO_PUT ? 5000 : 500) * VIDEO_MS;
+	ULONG ms = q->op == VIDEO_PUT ? 5000 : q->op == VIDEO_OPEN && q->offset == VIDEO_GPU ? 2500 : 500;
+	p->deadline = KeQueryInterruptTime() + ms * VIDEO_MS;
 	p->kosm = a->kosm;
 	rc = video_call(&p->mux, dev, PsGetCurrentProcess(), q, bytes, n);
 	if (rc == VIDEO_OK && q->op == VIDEO_OPEN) dev->video_used = TRUE;

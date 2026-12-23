@@ -5,6 +5,10 @@
 #include "dxva_import.h"
 #include "../../guest/drivers/windows-pvg/ruxnwddm/kosm_dxva.h"
 
+// Include detached contexts. The kernel ring orders probes after submits,
+// even if a timed-out request's reply slot has already been reused.
+static _Atomic unsigned dxva_writes;
+
 static void
 dxva_answer(struct kosm_host *h, _Atomic uint64_t *reply, uint64_t sequence, unsigned status)
 {
@@ -86,6 +90,7 @@ dxva_submit(struct kh_ctx *c, const struct kosm_dxva_import *req, _Atomic uint64
    atomic_fetch_add(&y->refs, 1);
    atomic_fetch_add(&uv->refs, 1);
    atomic_fetch_add(&c->dxva_pending, 1);
+   atomic_fetch_add(&dxva_writes, 1);
    uint64_t sequence = req->sequence;
    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
       IOSurfaceDecrementUseCount(surf);
@@ -94,6 +99,7 @@ dxva_submit(struct kh_ctx *c, const struct kosm_dxva_import *req, _Atomic uint64
       atomic_fetch_sub(&y->refs, 1);
       atomic_fetch_sub(&uv->refs, 1);
       atomic_fetch_add(&c->reap_seq, 1);
+      atomic_fetch_sub(&dxva_writes, 1);
       if (!atomic_load(&c->gone))
          dxva_answer(c->host, reply, sequence, done.status == MTLCommandBufferStatusCompleted ?
                      KOSM_DXVA_DONE : KOSM_DXVA_FAILED);
@@ -121,7 +127,8 @@ kh_dxva_import(struct kosm_host *h, uint32_t index, const uint32_t *record, uint
       pthread_mutex_lock(&g_vdec_lock);
       g_dxva_private = true;
       pthread_mutex_unlock(&g_vdec_lock);
-      dxva_answer(h, reply, req.sequence, KOSM_DXVA_DONE);
+      dxva_answer(h, reply, req.sequence, atomic_load(&dxva_writes) ?
+                  KOSM_DXVA_REFUSED : KOSM_DXVA_DONE);
       return;
    }
    @autoreleasepool {

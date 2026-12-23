@@ -26,11 +26,12 @@ static int video_submit(struct video_port *p, struct kosm_dxva_import *req, ULON
 	return NT_SUCCESS(kosm_kring_try_put(k, req, sizeof(*req)));
 }
 
-static enum video_copy video_wait(struct video_port *p)
+static enum video_copy video_wait(struct video_port *p, ULONG ms)
 {
 	RUXNWDDM_KOSM *k = p->kosm;
-	ULONGLONG qpc, start = KeQueryInterruptTimePrecise(&qpc);
-	ULONGLONG end = min(start + 250 * VIDEO_MS, p->deadline);
+	ULONGLONG qpc, last = KeQueryInterruptTimePrecise(&qpc);
+	ULONGLONG end = min(last + ms * VIDEO_MS, p->deadline);
+	BOOLEAN grace = TRUE;
 	LARGE_INTEGER nap;
 	for (;;) {
 		ULONG64 result = (ULONG64)*video_reply(k);
@@ -38,6 +39,13 @@ static enum video_copy video_wait(struct video_port *p)
 		if (result == (p->sequence | KOSM_DXVA_DONE)) return VIDEO_COPIED;
 		if (result == (p->sequence | KOSM_DXVA_REFUSED)) return VIDEO_NO_COPY;
 		ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+		// After a long gap between wakes (e.g. VM resume), give the
+		// helper one more chance within the original request deadline.
+		if (grace && now - last >= 250 * VIDEO_MS) {
+			end = min(max(end, now + 250 * VIDEO_MS), p->deadline);
+			grace = FALSE;
+		}
+		last = now;
 		if (result != p->sequence || k->stopping || kosm_helper_gone(k) || now >= end)
 			return VIDEO_FAILED;
 		// A relative sleep can last a full system tick. Vector 2
@@ -47,18 +55,30 @@ static enum video_copy video_wait(struct video_port *p)
 	}
 }
 
+static int video_import_available(RUXNWDDM_KOSM *k)
+{
+	return k && k->kb && k->dev && !k->stopping && !kosm_helper_gone(k) &&
+	       (k->dev->caps.features & KOSM_FEATURE_VDEC_IOSURFACE);
+}
+
+static enum video_copy video_import_probe(struct video_port *p)
+{
+	struct kosm_dxva_import probe = {0};
+	if (!video_import_available(p->kosm) || !video_submit(p, &probe, 0)) return VIDEO_NO_COPY;
+	return video_wait(p, 250);
+}
+
 static int video_protected_import(void *io)
 {
 	struct video_port *p = io;
-	RUXNWDDM_KOSM *k = p->kosm;
-	if (!k || !k->kb || !k->dev || k->stopping || kosm_helper_gone(k) ||
-	    !(k->dev->caps.features & KOSM_FEATURE_VDEC_IOSURFACE)) return 0;
-	if (!p->protection) {
-		struct kosm_dxva_import probe = {0};
-		if (!video_submit(p, &probe, 0)) return 0;
-		p->protection = video_wait(p) == VIDEO_COPIED ? 1 : -1;
-	}
-	return p->protection > 0;
+	if (p->protection) return video_import_available(p->kosm);
+	if (KeQueryInterruptTime() < p->retry_probe) return 0;
+	enum video_copy result = video_import_probe(p);
+	// An older host can advertise IOSurfaces but ignore the probe.
+	// A missed reply must not disable imports for the life of the adapter.
+	if (result == VIDEO_FAILED) p->retry_probe = KeQueryInterruptTime() + 5000 * VIDEO_MS;
+	p->protection = result == VIDEO_COPIED;
+	return p->protection;
 }
 
 // A staging Map can point at a suballocation. Resolve it in the kernel's
@@ -105,7 +125,7 @@ static enum video_copy video_import(void *io, const struct video_target *target,
 				video_region(ctx, target, &req, 1) && video_submit(p, &req, i);
 		ruxnwddm_unlock(&ctx->lock);
 		kosm_ctx_drop(ctx);
-		if (submitted) return video_wait(p);
+		if (submitted) return video_wait(p, 2000);
 	}
 	return VIDEO_NO_COPY;
 }

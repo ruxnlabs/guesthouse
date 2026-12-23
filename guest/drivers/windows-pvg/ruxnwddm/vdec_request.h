@@ -9,11 +9,12 @@
 #define VIDEO_CHUNK (60u << 10)
 #define VIDEO_BIT(codec) (1u << (codec))
 
-enum video_op { VIDEO_PROBE = 1, VIDEO_OPEN, VIDEO_PUT, VIDEO_GET, VIDEO_CLOSE, VIDEO_TARGET };
+enum video_op { VIDEO_PROBE = 1, VIDEO_OPEN, VIDEO_PUT, VIDEO_GET, VIDEO_CLOSE, VIDEO_TARGET, VIDEO_IDLE };
 
 // OPEN.offset requests GPU output, OPEN.total confirms it. Keep the
 // original request size so old drivers continue to return packed bytes.
-#define VIDEO_GPU 0x31555047u
+// GPU2 pairs the UMD's staging lifetime with VIDEO_IDLE in the miniport.
+#define VIDEO_GPU 0x32555047u
 
 struct video_target {
 	uint64_t address[2]; // lookup keys in the caller's GPU mappings

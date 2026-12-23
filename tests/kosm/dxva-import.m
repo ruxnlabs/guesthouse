@@ -96,16 +96,22 @@ int main(void)
 			req.sequence = bad.sequence;
 		}
 
-		// Hold the completion while the session unbinds and a newer request replaces it.
+		// A failed picture can outlive its decoder. A new probe must not
+		// authorize recycling a staging suballocation until the blit retires.
 		pthread_mutex_lock(&c->compl_lock);
 		submit(h, 2, &req);
 		assert(atomic_load(&c->dxva_pending) == 1);
 		assert(!kosm_host_vdec_unbind_iosurface(h, id));
 		assert(atomic_load(&region[0].refs) == 2 && atomic_load(&region[1].refs) == 2);
-		atomic_store(reply, req.sequence + 4);
+		req.surface = 0;
+		submit(h, 0, &req);
+		assert(atomic_load(reply) == (req.sequence | KOSM_DXVA_REFUSED));
 		pthread_mutex_unlock(&c->compl_lock);
 		drain(c);
-		assert(atomic_load(reply) == req.sequence + 4);
+		assert(atomic_load(reply) == (req.sequence | KOSM_DXVA_REFUSED));
+		submit(h, 0, &req);
+		assert(atomic_load(reply) == (req.sequence | KOSM_DXVA_DONE));
+		req.surface = id;
 		assert(!kosm_host_vdec_bind_iosurface(h, id, surf, 64, 32, KOSM_VDEC_FMT_NV12, 58));
 		submit(h, 2, &req);
 		assert(atomic_load(reply) == (req.sequence | KOSM_DXVA_REFUSED));

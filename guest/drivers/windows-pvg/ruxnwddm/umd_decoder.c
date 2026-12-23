@@ -53,6 +53,7 @@ struct decoder_buffer {
 
 struct video_staging {
 	ID3D11Resource *planes[2];
+	struct video_staging *next;
 };
 
 struct decoder {
@@ -67,7 +68,7 @@ struct decoder {
 	BYTE *frame;
 	BOOL gpu;
 	UINT next;
-	struct video_staging staging[3];
+	struct video_staging *staging[3];
 	struct dxva_av1 *av1;
 };
 
@@ -333,6 +334,63 @@ static void finish_frame(struct decoder *d)
 	d->submitted = FALSE;
 }
 
+static void release_staging(struct video_staging *pair)
+{
+	for (UINT i = 0; i < 2; ++i)
+		if (pair->planes[i]) ID3D11Resource_Release(pair->planes[i]);
+	umd_free(pair);
+}
+
+// Winemetal can recycle a shared slab range as soon as the resource
+// dies, even across D3D devices. Keep failed PUT destinations alive
+// until a kernel-ring probe after those PUTs confirms no writer remains.
+static SRWLOCK retired_lock = SRWLOCK_INIT;
+static struct video_staging *retired;
+static BOOL checking_retired;
+
+static void retire_staging(struct decoder *d, struct video_staging *pair)
+{
+	for (UINT i = 0; i < ARRAYSIZE(d->staging); ++i)
+		if (d->staging[i] == pair) d->staging[i] = NULL;
+	AcquireSRWLockExclusive(&retired_lock);
+	pair->next = retired;
+	retired = pair;
+	ReleaseSRWLockExclusive(&retired_lock);
+	umd_log("DXVA held staging after failed PUT", 1);
+}
+
+static BOOL collect_staging(UMD_DEVICE *dev)
+{
+	AcquireSRWLockExclusive(&retired_lock);
+	struct video_staging *list = retired;
+	if (!list || checking_retired) {
+		ReleaseSRWLockExclusive(&retired_lock);
+		return !list;
+	}
+	checking_retired = TRUE;
+	ReleaseSRWLockExclusive(&retired_lock);
+
+	struct message m = { .q.op = VIDEO_IDLE };
+	BOOL idle = send_request(dev, &m, 0);
+	AcquireSRWLockExclusive(&retired_lock);
+	if (idle) {
+		// New failures may have been prepended during the escape.
+		struct video_staging **link = &retired;
+		while (*link != list) link = &(*link)->next;
+		*link = NULL;
+	}
+	checking_retired = FALSE;
+	BOOL ready = !retired;
+	ReleaseSRWLockExclusive(&retired_lock);
+	while (idle && list) {
+		struct video_staging *next = list->next;
+		release_staging(list);
+		umd_log("DXVA released staging after fence", 1);
+		list = next;
+	}
+	return ready;
+}
+
 static void APIENTRY destroy_decoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 {
 	(void)h;
@@ -341,9 +399,9 @@ static void APIENTRY destroy_decoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	umd_log("DXVA destroy", 0);
 	finish_frame(d);
 	stop(d);
+	collect_staging(d->dev);
 	for (UINT i = 0; i < ARRAYSIZE(d->staging); ++i)
-		for (UINT plane = 0; plane < 2; ++plane)
-			if (d->staging[i].planes[plane]) ID3D11Resource_Release(d->staging[i].planes[plane]);
+		if (d->staging[i]) release_staging(d->staging[i]);
 	umd_free(d->av1);
 	umd_free(d->frame);
 	umd_free(d->msg);
@@ -383,7 +441,11 @@ static void APIENTRY end_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 static struct video_staging *map_staging(struct decoder *d, struct video_target *target)
 {
 	UMD_DEVICE *dev = d->dev;
-	struct video_staging *pair = &d->staging[d->next++ % ARRAYSIZE(d->staging)];
+	if (!collect_staging(dev)) return NULL;
+	struct video_staging **slot = &d->staging[d->next++ % ARRAYSIZE(d->staging)];
+	if (!*slot) *slot = umd_alloc(sizeof(**slot));
+	struct video_staging *pair = *slot;
+	if (!pair) return NULL;
 	HRESULT hr = S_OK;
 	umd_lock(dev);
 	for (UINT i = 0; i < 2; ++i) {
@@ -435,6 +497,7 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 {
 	struct message *m = d->msg;
 	struct video_staging *pair = NULL;
+	BOOL targeted = FALSE;
 	if (!len || len > VDEC_MAX_AU) return FALSE;
 	if (d->gpu) {
 		struct video_target target = {0};
@@ -443,6 +506,7 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 			m->q = (struct video_request){ .op = VIDEO_TARGET, .token = d->token };
 			umd_copy(m + 1, &target, sizeof(target));
 			if (!send_request(d->dev, m, sizeof(target))) goto failed;
+			targeted = TRUE;
 		}
 	}
 	for (UINT at = 0; at < len;) {
@@ -473,6 +537,7 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 	return TRUE;
 failed:
 	if (pair) unmap_staging(d, pair, FALSE, 0, 0);
+	if (targeted) retire_staging(d, pair);
 	return FALSE;
 }
 
