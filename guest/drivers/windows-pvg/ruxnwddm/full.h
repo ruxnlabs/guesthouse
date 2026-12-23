@@ -76,7 +76,7 @@ typedef struct _RUXNWDDM_FENCE {
 typedef struct _RUXNWDDM_FLIP {
 	BOOLEAN running;
 	volatile BOOLEAN stopping;
-	volatile BOOLEAN vsync_enabled;
+	volatile UCHAR vsync_enabled;	// one bit per ControlInterrupt type
 	KSPIN_LOCK vsync_lock;		// serializes arming, ControlInterrupt and teardown
 	BOOLEAN vsync_armed;		// includes a callback in progress
 	BOOLEAN vsync_after_idle;	// exclude the deliberate pause from frame gaps

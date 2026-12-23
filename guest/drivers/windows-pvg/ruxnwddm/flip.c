@@ -697,7 +697,11 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 		KIRQL irql;
 
 		KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
-		a->flip.vsync_enabled = enable;
+		// One physical blank. The current primary selects the report
+		// layout, but either subscription keeps its timer running.
+		UCHAR bit = type == DXGK_INTERRUPT_CRTC_VSYNC ? 1 : 2;
+		if (enable) a->flip.vsync_enabled |= bit;
+		else a->flip.vsync_enabled &= (UCHAR)~bit;
 		vsync_update(a, TRUE);
 		KeReleaseSpinLock(&a->flip.vsync_lock, irql);
 	}
