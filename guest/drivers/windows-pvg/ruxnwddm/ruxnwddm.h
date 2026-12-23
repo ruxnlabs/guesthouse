@@ -119,7 +119,7 @@ struct _RUXNWDDM_ADAPTER {
 	DXGK_DEVICE_INFO device_info;
 	BOOLEAN started;
 	KEVENT video_gate;
-	BOOLEAN video_online;
+	volatile BOOLEAN video_online;
 	struct video_port *video;
 
 	// BAR 4 as assigned: the doorbell's page, then the registers'.

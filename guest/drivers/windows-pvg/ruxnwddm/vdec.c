@@ -261,6 +261,7 @@ NTSTATUS ruxnwddm_video_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev,
 
 	if (!dev || dev->adapter != a || size < base || size - base > VIDEO_CHUNK ||
 	    KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) return STATUS_INVALID_PARAMETER;
+	if (!a->video_online) return STATUS_DEVICE_NOT_READY;
 	RtlCopyMemory(&q, header + 1, sizeof(q));
 	if (q.op == VIDEO_OPEN && (!video_size(q.width, q.height) || q.codec < VDEC_CODEC_H264 ||
 			      q.codec > VDEC_CODEC_AV1 || size != base)) return STATUS_INVALID_PARAMETER;
@@ -294,8 +295,8 @@ void ruxnwddm_video_stop(RUXNWDDM_ADAPTER *a, BOOLEAN removing)
 {
 	struct video_port *p;
 
-	KeWaitForSingleObject(&a->video_gate, Executive, KernelMode, FALSE, NULL);
 	a->video_online = FALSE;
+	KeWaitForSingleObject(&a->video_gate, Executive, KernelMode, FALSE, NULL);
 	p = a->video;
 	if (p) {
 		p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
