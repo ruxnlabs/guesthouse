@@ -1611,7 +1611,7 @@ puts("Third program selectable in Dock before its first picture, then visible an
         NSString *chars[] = {@"x", @"\uf702"};
         bool held[] = {false, false};
         NSEventModifierFlags mods = 0;
-        Stroke expected[32];
+        Stroke expected[40];
         size_t count = 0, immediate = 0;
         [input requestFocus];
         for (int step = 0; step < 12; step++) {
@@ -1669,6 +1669,51 @@ puts("Third program selectable in Dock before its first picture, then visible an
                 expected[count++] = (Stroke){code[i], false, false, mods};
             }
         }
+        // Interrupt each kind of handoff with the modifiers still held.
+        unsigned interruption = trial / 4 % 4;
+        if (interruption < 2) {
+            [input keyDown:mkKey(NSEventTypeKeyDown, 123, mods, @"\uf702", NO)];
+            expected[count++] = (Stroke){123, true, false, mods};
+            if (interruption == 0) {
+                endPrompt();
+                expected[count++] = (Stroke){123, false, false, mods};
+                drain();
+            } else {
+                // Resume and type before the main queue processes the off-thread release.
+                bridgePaused = true;
+                dispatch_semaphore_t released = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                    releaseKeyboard(NULL, false);
+                    dispatch_semaphore_signal(released);
+                });
+                assert(!dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+                assert(!bridgeCaptured && !GHAppsOwnKeyboard());
+                bridgePaused = false;
+            }
+            [input keyDown:mkKey(NSEventTypeKeyDown, 123, mods, @"\uf702", YES)];
+            [input keyUp:mkKey(NSEventTypeKeyUp, 123, mods, @"\uf702", NO)];
+        } else if (interruption == 2) {
+            layout(@[editor, popup]);
+            GHCellView *view = viewOf(windows[@"13"]);
+            [view mouseDown:mouse(NSEventTypeLeftMouseDown, mods)];
+            layout(@[editor]);
+            assert(!guest.buttons);
+            if (seed & 0x100) [view mouseUp:mouse(NSEventTypeLeftMouseUp, mods)];
+            expected[count++] = (Stroke){-1, true, false, mods};
+            expected[count++] = (Stroke){-1, false, false, mods};
+        } else {
+            [input rightMouseDown:mouse(NSEventTypeRightMouseDown, mods)];
+            input.resizing = YES;
+            [input rightMouseUp:mouse(NSEventTypeRightMouseUp, mods)];
+            input.resizing = NO;
+            expected[count++] = (Stroke){-2, true, false, mods};
+            expected[count++] = (Stroke){-2, false, false, mods};
+        }
+        [input keyDown:mkKey(NSEventTypeKeyDown, 11, mods, @"b", NO)];
+        if (interruption == 1) drain();
+        [input keyUp:mkKey(NSEventTypeKeyUp, 11, mods, @"b", NO)];
+        expected[count++] = (Stroke){11, true, false, mods};
+        expected[count++] = (Stroke){11, false, false, mods};
         if (mods & rightAlt) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, mods & ~rightAlt, @"", NO)];
         if (mods & ctrl) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, mods & shift, @"", NO)];
         if (mods & shift) [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
@@ -1687,9 +1732,11 @@ puts("Third program selectable in Dock before its first picture, then visible an
         }
         for (int i = 0; i < 128; i++) assert(!guest.held[i]);
         assert(!guest.buttons && !guest.flags);
+        assert(!sentModifiers && !downKeys.count && !pressedKeys.count && !downButtons.count);
+        assert(bridgeCaptured && GHAppsOwnKeyboard() && [input hasConfirmedFocus]);
         guest.count = 0;
     }
-    puts("Osmose 256 key, modifier, click and focus sequences OK");
+    puts("Osmose 256 keyboard, focus, pause, UAC, popup and resize sequences OK");
     releaseKeyboard(NULL, false);
     drain();
     desktop.contentView = nil;
