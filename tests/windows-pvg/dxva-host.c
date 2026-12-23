@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT
+// A socket in place of KosmVdec. Exercise the same session table, frame
+// assembly, wire requests, reply checks and download chunks as Windows.
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "dxva-types.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/vdec_mux.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_vp9.h"
+
+static int transfer(void *ctx, int writing, void *data, uint32_t len)
+{
+	int fd = *(int *)ctx;
+	while (len) {
+		uint8_t discard[4096];
+		uint32_t n = len > sizeof(discard) ? sizeof(discard) : len;
+		ssize_t done = writing ? write(fd, data, n) : read(fd, data ? data : discard, n);
+		if (done <= 0) return 0;
+		len -= done;
+		if (data) data = (uint8_t *)data + done;
+	}
+	return 1;
+}
+
+static void *allocate(uint32_t n) { return malloc(n); }
+static int fd;
+static struct video_mux m = { .io = &fd, .transfer = transfer, .alloc = allocate, .release = free };
+static uint32_t w, h, token;
+
+int begin(int socket, uint32_t codec, uint32_t width, uint32_t height)
+{
+	fd = socket;
+	w = width;
+	h = height;
+	m.stamp = 0x7123456789abcdefull;
+	struct video_request q = { .op = VIDEO_OPEN, .codec = codec, .width = w, .height = h };
+	if (video_probe(&m) || video_call(&m, &fd, &m, &q, NULL, 0)) return 0;
+	token = q.token;
+	return video_active(&m);
+}
+
+int finish(void)
+{
+	int ok = video_exit(&m, &fd) == VIDEO_OK && !video_active(&m);
+	video_reset(&m);
+	return ok;
+}
+
+static int picture(const uint8_t *unit, uint32_t len, uint8_t *nv12)
+{
+	struct video_request q = { .op = VIDEO_PUT, .total = len, .token = token };
+	for (uint32_t at = 0; at < len;) {
+		uint32_t n = len - at < VIDEO_CHUNK ? len - at : VIDEO_CHUNK;
+		q.offset = at;
+		if (video_call(&m, &fd, &m, &q, (uint8_t *)unit + at, n)) return 0;
+		at += n;
+	}
+	if (q.width != w || q.height != h || q.total != video_bytes(w, h)) return 0;
+	q.op = VIDEO_GET;
+	for (uint32_t at = 0; at < q.total;) {
+		uint32_t n = q.total - at < VIDEO_CHUNK ? q.total - at : VIDEO_CHUNK;
+		q.offset = at;
+		if (video_call(&m, &fd, &m, &q, nv12 + at, n)) return 0;
+		at += n;
+	}
+	return 1;
+}
+
+int vp9(const uint8_t *bits, uint32_t size, uint8_t *nv12)
+{
+	DXVA_PicParams_VP9 p = { .width = w, .height = h };
+	DXVA_Slice_VPx_Short s = { .SliceBytesInBuffer = size };
+	const uint8_t *au;
+	uint32_t len;
+	return dxva_vp9(&p, &s, bits, size, w, h, &au, &len) && picture(au, len, nv12);
+}

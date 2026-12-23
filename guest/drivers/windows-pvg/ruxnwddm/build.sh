@@ -170,7 +170,7 @@ fi
 # shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_framecap umd_async umd_surfsync umd_stubs umd_log umd_util umd_monitor \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
-		umd_residency umd_video umd_video_stubs \
+		umd_residency umd_video umd_video_stubs umd_decoder \
 		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_cmdqueue umd12_present \
 		umd12_stubs umd12_diag umd12_tiled umd12_remap umd12_ddi0082 umd12_cmdpool umd12_query umd12_pipelib umd12_psolog umd12_heaplog umd12_stats umd12_standin umd12_probe umd12_trace umd12_trace_views umd12_trace_rec umd12_trace_pso umd12_trace_read umd12_present_convert umd12_async; do
 	# shellcheck disable=SC2086

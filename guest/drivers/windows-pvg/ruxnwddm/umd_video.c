@@ -2,7 +2,7 @@
 //
 // Direct3D 11.1 VideoProcessor DDI (D3D11_1DDI_VIDEO_FUNCTIONS): GPU NV12/RGB
 // color conversion and scaling via DXMT's inner ID3D11Device1/Context1 with
-// zero CPU copy. Decoder/crypto/authenticated-channel slots live in umd_video_stubs.c.
+// zero CPU copy. Decoder entry points live in umd_decoder.c.
 
 #include "umd_inner.h"
 #include "umd_video_shaders.h"
@@ -673,6 +673,7 @@ static HRESULT APIENTRY retrieve_sub_object(D3D10DDI_HDEVICE device, UINT32 id, 
 		if (!vin || in_bytes < sizeof(*vin) || !vin->p11VideoDeviceFuncs)
 			return E_INVALIDARG;
 		umd_video_fill_stubs(vin->p11VideoDeviceFuncs);
+		umd_decoder_fill(vin->p11VideoDeviceFuncs, NULL);
 		fill_vp_common(vin->p11VideoDeviceFuncs);
 		return S_OK;
 	}
@@ -683,6 +684,7 @@ static HRESULT APIENTRY retrieve_sub_object(D3D10DDI_HDEVICE device, UINT32 id, 
 			return E_INVALIDARG;
 		f20 = vin->pWDDM2_0VideoDeviceFuncs;
 		umd_video_fill_wddm2_0_stubs(f20);
+		umd_decoder_fill((D3D11_1DDI_VIDEODEVICEFUNCS *)f20, f20);
 		fill_vp_common((D3D11_1DDI_VIDEODEVICEFUNCS *)f20);
 		f20->pfnCheckVideoProcessorFormatConversion = vp_check_conversion;
 		f20->pfnVideoProcessorSetOutputColorSpace1 = vp_set_out_cs1;

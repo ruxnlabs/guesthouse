@@ -81,6 +81,7 @@ typedef struct umd_device {
 	struct umd_view *bound_dsv;
 	struct umd_blt *blt;		// the copier of blt presents (umd_blt.c)
 	struct umd_async *async;	// GPU-timeline present completion (umd_async.c)
+	volatile LONG decoder_profiles;
 	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;
@@ -108,7 +109,7 @@ enum umd_blt_goes {
 // allocation. CPU-visible bytes for Map live in memory of our own.
 typedef struct umd_resource {
 	D3D10DDIRESOURCE_TYPE type;
-	UINT bind, misc, usage, cpu_access;
+	UINT bind, misc, usage, cpu_access, decoder_type;
 	UINT width, height, format;
 	SIZE_T bytes;
 	void *cpu;				// for Map
@@ -185,6 +186,8 @@ void umd_fill_stubs(void *table, SIZE_T bytes, ULONG first);
 void umd_fill_dxgi_stubs(void *table, SIZE_T bytes);
 
 // umd_video.c
+UINT umd_decoder_profiles(UMD_DEVICE *dev, BOOL refresh);
+void umd_decoder_fill(D3D11_1DDI_VIDEODEVICEFUNCS *f, D3DWDDM2_0DDI_VIDEODEVICEFUNCS *f20);
 void umd_video_init(D3D10DDIARG_CREATEDEVICE *args);
 void umd_video_destroy(UMD_DEVICE *dev);
 

@@ -312,8 +312,9 @@ void APIENTRY umd_check_format_support(D3D10DDI_HDEVICE h, DXGI_FORMAT format, U
 {
 	static volatile LONG asked[LOGGED_FORMATS];
 
-	UNREFERENCED_PARAMETER(h);
 	*caps = support_of(format);
+	if (format == DXGI_FORMAT_NV12 && umd_decoder_profiles(h.pDrvPrivate, FALSE))
+		*caps |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
 	if (*caps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)
 		*caps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
 	if (supports_uav_writes(format))
