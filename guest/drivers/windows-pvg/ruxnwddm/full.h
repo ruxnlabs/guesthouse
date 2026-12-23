@@ -123,7 +123,6 @@ typedef struct _RUXNWDDM_FLIP {
 	ULONG64 vsyncs;
 	volatile LONG64 flips;
 	volatile LONG immediate_pending;	// FlipImmediate asked for a show from DIRQL
-	volatile LONG64 last_swap_done_it;	// KeQueryInterruptTime when the helper last answered a show
 } RUXNWDDM_FLIP;
 
 // GPU virtual page to guest page, for the few pages that hold fences.
