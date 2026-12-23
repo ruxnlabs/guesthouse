@@ -91,6 +91,7 @@ BOOL GHAppsActive(void);
 BOOL GHAppWindowFocused(void);
 @class GHScreenView;
 void GHAppsSetCursorHost(GHScreenView * _Nullable view);
+void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb);
 @interface GHAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, assign) double quitAfterSecs;
 @property (nonatomic, assign, nullable) void (*onReady)(void * _Nullable);

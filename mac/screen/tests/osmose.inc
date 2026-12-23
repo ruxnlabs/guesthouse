@@ -152,3 +152,36 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"desktop":@YES});
     puts("Osmose caption clicks, tab drags and double-clicks pass through OK");
 }
+
+// Sheet/resign/app-deactivation release modifiers, schedule and cancel blur, and click-to-focus syncs modifiers.
+{
+    update(&ui, @{@"begin":@YES});
+    layout(@[explorer, editor]);
+    GHCellView *v1 = viewOf(windows[@"1"]);
+    GHCellView *v2 = viewOf(windows[@"2"]);
+    [v2 updateHoveredAtPoint:NSMakePoint(40, 40)];
+    assert(hoveredCell == v2);
+    NSUInteger gen0 = blurGen;
+    NSNotification *note = [NSNotification notificationWithName:NSWindowWillBeginSheetNotification object:windows[@"2"]];
+    [v2 windowWillBeginSheet:note];
+    assert(hoveredCell == nil && blurGen == gen0 + 1 && !v2.pendingKeys);
+    // Becoming key on another Osmose window cancels the pending blur.
+    [v1 windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:windows[@"1"]]];
+    assert(blurGen == gen0 + 2);
+    // Deactivating the app clears hover and schedules blur; reactivating cancels it.
+    [v1 updateHoveredAtPoint:NSMakePoint(40, 40)];
+    GHAppsApplicationActiveChanged(NO, v1.cb);
+    assert(hoveredCell == nil && blurGen == gen0 + 3);
+    GHAppsApplicationActiveChanged(YES, v1.cb);
+    assert(blurGen == gen0 + 4);
+    assert([v1 resignFirstResponder]);
+    // Shift+Click on an unfocused Osmose window activates and clicks cleanly.
+    int beforeClick = clicked;
+    NSEvent *shiftClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(40, 40)
+        modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:windows[@"1"].windowNumber
+        context:nil eventNumber:1 clickCount:1 pressure:1];
+    [v1 mouseDown:shiftClick];
+    assert(clicked == beforeClick + 1);
+    update(&ui, @{@"desktop":@YES});
+    puts("Osmose sheet/focus release, blur scheduling and click-to-focus modifiers OK");
+}

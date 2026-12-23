@@ -363,6 +363,7 @@ bool gh_screen_test_drag_boundary(void) {
                 GHScreenView *v = weakSelf;
                 if (!v || !v.cb.on_window_key_changed) return;
                 BOOL active = [notification.name isEqual:NSApplicationDidBecomeActiveNotification];
+                if (GHAppsActive()) GHAppsApplicationActiveChanged(active, v.cb);
                 v.cb.on_window_key_changed(v.cb.ctx, active && (focusedViewer(v.window) || GHAppWindowFocused()));
                 [v.fastInput updateFocusState];
             }];

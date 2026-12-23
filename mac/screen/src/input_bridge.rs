@@ -152,6 +152,20 @@ impl FastInputPath {
     }
 }
 
+const SYNC_MODIFIERS_CODE: u16 = 0xFFFF;
+
+fn paired_modifier(code: u16) -> Option<u16> {
+    match code {
+        0x38 => Some(0x3C),
+        0x3C => Some(0x38),
+        0x3B => Some(0x3E),
+        0x3E => Some(0x3B),
+        0x3A => Some(0x3D),
+        0x3D => Some(0x3A),
+        _ => None,
+    }
+}
+
 pub struct InputConn {
     pub input: Input,
     pub link: Arc<Link>,
@@ -210,6 +224,17 @@ impl InputConn {
             ModifierChange::None => {}
             ModifierChange::Key { qcode, linux, down } => self.link.send_key(qcode, linux, down),
             ModifierChange::Tap { qcode, linux } => self.link.send_key_tap(qcode, linux),
+        }
+        // When the whole modifier family is up, release the paired key too in case sync_modifiers
+        // pressed the opposite side from generic modifierFlags without device masks.
+        if !flag_on && let Some(peer) = paired_modifier(code) {
+            self.key(peer, false);
+        }
+    }
+
+    pub fn sync_modifiers(&mut self, flags: u64) {
+        for (qcode, linux, down) in self.input.sync_modifiers_raw(flags) {
+            self.link.send_key(qcode, linux, down);
         }
     }
 
@@ -364,7 +389,9 @@ impl InputState {
             return;
         }
         if down {
-            self.release_chord.key_down();
+            if !self.apps_active {
+                self.release_chord.key_down();
+            }
             if is_repeat {
                 return;
             }
@@ -378,7 +405,13 @@ impl InputState {
         if !self.captured {
             return;
         }
-        if self.release_chord.modifiers_changed(flags) {
+        if code == SYNC_MODIFIERS_CODE {
+            if let Some(conn) = self.conn.as_mut() {
+                conn.sync_modifiers(flags);
+            }
+            return;
+        }
+        if !self.apps_active && self.release_chord.modifiers_changed(flags) {
             self.handle_release(ui, false);
             return;
         }
@@ -627,5 +660,27 @@ mod tests {
         conn.key(0x3B, true);
         state.on_scroll(0.0, -1.0, false, 3);
         assert!(state.conn.as_ref().unwrap().input.is_key_held(0x3B));
+    }
+
+    #[test]
+    fn osmose_ignores_ctrl_option_release_chord_and_syncs_modifiers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = InputState {
+            conn: Some(InputConn::open(tmp.path().join("input.sock"))),
+            apps_active: true,
+            captured: true,
+            ..Default::default()
+        };
+        // Tapping Control+Option in Osmose must never silently drop keyboard capture.
+        state.on_flags_changed(std::ptr::null_mut(), 0x3B, MOD_CONTROL);
+        state.on_flags_changed(std::ptr::null_mut(), 0x3A, MOD_CONTROL | MOD_OPTION);
+        state.on_flags_changed(std::ptr::null_mut(), 0x3B, MOD_OPTION);
+        state.on_flags_changed(std::ptr::null_mut(), 0x3A, 0);
+        assert!(state.captured);
+        // Syncing Shift on click-to-focus presses Shift and releasing Right Shift clears Left Shift too.
+        state.on_flags_changed(std::ptr::null_mut(), SYNC_MODIFIERS_CODE, crate::chord::MOD_SHIFT);
+        assert!(state.conn.as_ref().unwrap().input.is_key_held(0x38));
+        state.on_flags_changed(std::ptr::null_mut(), 0x3C, 0);
+        assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x38));
     }
 }

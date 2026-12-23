@@ -125,6 +125,7 @@ unsafe extern "C" fn gh_apps_action(action: *const c_char, id: *const c_char, w:
     let event = match action {
         b"command" => Event::Command(id),
         b"focus" => Event::Ask(Request::Focus { id }),
+        b"blur" => Event::Ask(Request::Blur),
         b"minimize" => Event::Ask(Request::Minimize { id }),
         b"restore" => Event::Ask(Request::Restore { id }),
         b"close" => Event::Ask(Request::Close { id }),
@@ -178,6 +179,7 @@ unsafe extern "C" fn apply(raw: *mut c_void) {
                 inp.pointer_inside = false;
                 inp.apps_cursor_inside = false;
                 inp.live_resizing = false;
+                inp.release_chord = crate::chord::ReleaseChord::default();
                 if active {
                     inp.give_pointer_back(s.ui);
                     s.fast_input.set_pointer_taken(false);
@@ -903,5 +905,24 @@ mod tests {
         assert_eq!(program("menu:"), None);
         assert_eq!(program("menu:/Utilities"), None);
         assert_eq!(program("menu:Tools/Editor\0Other"), None);
+    }
+
+    #[test]
+    fn app_windows_blur_serializes_and_older_helper_refusal_is_harmless() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let mut session = Session::new(socket, program("notepad.exe").unwrap());
+        session.ask(Request::Blur).unwrap();
+        let line = control::record(&mut reader, 1024).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), json!({"t":"blur","n":1}));
+        // An older helper that does not know "blur" answers ok:false; the session continues cleanly.
+        let now = Instant::now();
+        assert!(session.connection.receive("ready", now).unwrap().is_none());
+        let hello = cells::hello_line("s1", Size { w: 1920, h: 1080 }, 150);
+        assert!(matches!(session.connection.receive(&hello, now), Ok(Some(GuestMessage::Hello(_)))));
+        let refusal = cells::answer_line(1, false, "this helper does not know the request blur");
+        let msg = session.connection.receive(&refusal, now).unwrap().unwrap();
+        let GuestMessage::Answer(a) = msg else { panic!("expected answer") };
+        assert!(!a.ok && !session.catalog.contains_key(&a.re) && !session.icons.contains_key(&a.re) && !session.launches.contains(&a.re));
     }
 }

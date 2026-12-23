@@ -18,6 +18,8 @@ extern void gh_apps_point(void *, const char *, double, double, double, double);
 @property(nonatomic) BOOL pendingKeysOverflow;
 @property(nonatomic) NSUInteger pendingKeysGen;
 - (void)clearPendingKeys;
+- (void)clearHovered;
+- (void)requestFocus;
 - (void)activateForInput;
 - (void)acceptFocus;
 @end
@@ -36,6 +38,7 @@ static NSWindow *waiting;
 static NSTextField *statusLabel;
 static __weak GHScreenView *cursorHost;
 static __weak GHCellView *hoveredCell;
+static NSUInteger blurGen;
 
 void GHAppsSetCursorHost(GHScreenView *view) { cursorHost = view; }
 
@@ -68,6 +71,35 @@ static NSImage *dockIcon(NSImage *icon) {
 
 static GHCellView *viewOf(NSWindow *window) {
     return (GHCellView *)window.contentView;
+}
+
+static void cancelBlur(void) { blurGen++; }
+
+static void scheduleBlur(void) {
+    if (!windows || blocked || suspended) return;
+    NSUInteger gen = ++blurGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (blurGen != gen || !windows || blocked || suspended) return;
+        if (!GHAppWindowFocused()) gh_apps_action("blur", "", 0, 0);
+    });
+}
+
+void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb) {
+    if (!windows) return;
+    if (!active) {
+        for (NSWindow *win in windows.allValues) [viewOf(win) clearPendingKeys];
+        [hoveredCell clearHovered];
+        if (cb.on_release_keyboard) cb.on_release_keyboard(cb.ctx, true);
+        scheduleBlur();
+        return;
+    }
+    cancelBlur();
+    if (!blocked && !suspended && GHAppWindowFocused()) {
+        GHCellView *v = viewOf(NSApp.keyWindow);
+        [NSApp.keyWindow makeFirstResponder:v];
+        if (cb.on_capture_keyboard) cb.on_capture_keyboard(cb.ctx);
+        if (![v.cell[@"focus"] boolValue]) [v requestFocus];
+    }
 }
 
 static uint32_t scrollGesturePhases(NSEventPhase phase, NSEventPhase momentum) {
@@ -241,9 +273,15 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
     [win makeFirstResponder:self];
     if (![_cell[@"focus"] boolValue] || [_cell[@"state"] isEqual:@"covered"]) [self requestFocus];
 }
+- (BOOL)resignFirstResponder {
+    [self clearPendingKeys];
+    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    return YES;
+}
 - (void)windowDidBecomeKey:(NSNotification *)note {
     (void)note;
     if (!windows || !_cell || blocked || suspended) return;
+    cancelBlur();
     [self.window makeFirstResponder:self];
     if (!_syncing) [self requestFocus];
     NSApp.applicationIconImage = dockIcon(_icon);
@@ -253,8 +291,28 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
     [self clearPendingKeys];
-    _cb.on_release_keyboard(_cb.ctx, true);
-    _cb.on_window_key_changed(_cb.ctx, false);
+    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
+    if (windows && _cell) scheduleBlur();
+}
+- (void)windowWillBeginSheet:(NSNotification *)note {
+    (void)note;
+    [self clearPendingKeys];
+    [self clearHovered];
+    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, false);
+    if (windows && _cell) scheduleBlur();
+}
+- (void)windowDidEndSheet:(NSNotification *)note {
+    (void)note;
+    if (!windows || !_cell || blocked || suspended) return;
+    if (NSApp.active && self.window.keyWindow && !self.window.attachedSheet) {
+        cancelBlur();
+        [self.window makeFirstResponder:self];
+        if (_cb.on_window_key_changed) _cb.on_window_key_changed(_cb.ctx, true);
+        if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+        if (![_cell[@"focus"] boolValue]) [self requestFocus];
+    }
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -295,10 +353,18 @@ static int pinchSteps(double *rem, NSEventPhase phase, double delta) {
 - (void)mouseDragged:(NSEvent *)event { [self point:event]; }
 - (void)rightMouseDragged:(NSEvent *)event { [self point:event]; }
 - (void)otherMouseDragged:(NSEvent *)event { [self point:event]; }
+- (void)syncModifiers:(NSEventModifierFlags)flags includeOption:(BOOL)includeOption {
+    NSEventModifierFlags mask = NSEventModifierFlagShift | NSEventModifierFlagControl | 0x0007 | 0x2000;
+    if (includeOption) mask |= NSEventModifierFlagOption | 0x0060;
+    if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, 0xFFFF, (uint64_t)(flags & mask));
+}
 - (void)button:(NSEvent *)event down:(BOOL)down {
     if (!windows || !_cell || blocked || suspended || self.window.attachedSheet) return;
-    if (down) [self activateForInput];
-    if (down) _cb.on_capture_keyboard(_cb.ctx);
+    if (down) {
+        [self activateForInput];
+        _cb.on_capture_keyboard(_cb.ctx);
+        [self syncModifiers:event.modifierFlags includeOption:YES];
+    }
     [self point:event];
     _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, down);
 }
