@@ -1,5 +1,7 @@
 # Edge playback in the Windows ARM64 guest
 
+The first set of runs compared the display timer before and after the change. For the newer packages see [vertical blank intervals](../../../tests/windows-pvg/vblank.md) and [the GPU copy measurements](#nv12-gpu-copy-packed-data-and-software).
+
 One run per desktop, clip, mode and driver on 23 December 2026, Edge 159.0.4402.78 with its sandbox enabled, Windows 11 26H2, eight virtual CPUs, MacBook Pro M6. Both desktop modes reported 60 Hz. The test-signed clone packages were 0.4.5.4 before and 0.4.5.6 after the virtual blank timer change. They used the same user-mode DLLs, helper and decoder settings. The instrumented 0.4.5.5 build was used only for the separate timing breakdown.
 
 Drops are **first second + following 23 seconds** of wall time. Media time shows how far playback had advanced at the last sample. A short media time means playback stalled. rAF is the mean number of animation callbacks per second after the first second. HW denotes `D3D11VideoDecoder` with `hardware yes` on the Mac. SW used `--disable-accelerated-video-decode` and reported `VpxVideoDecoder` or `Dav1dVideoDecoder`.
@@ -62,6 +64,76 @@ Turning the cap off did not reliably prevent underflow. At 1080p the two uncappe
 
 The separate [D3D11 reference checks](../../../tests/windows-pvg/d3d11vdec-check.ps1) passed again on the changed timer, including VP9, AV1, H.264, HEVC, simultaneous decoders and restart after process exit during submission. With readback excluded, single-process VP9 720p took 1.090 and 1.074 ms per submitted frame on the two submission paths. AV1 4K took 9.828 and 9.790 ms. These timings omit the gaps between decoder calls in Edge.
 
+## NV12 GPU copy, packed data and software
+
+These later runs used the same Edge version, desktop refresh rate, sandbox, 24-second files and Mac. Package 0.4.5.12 used the precise interrupt clock and the [kernel import](#windows-iosurface-import-design) with the original `winemetal.dll`. The graphics and video helpers stayed the same throughout. Edge used its default frame cap. We started a fresh profile in a 1200 × 820 window for each playback and rotated the order for AV1. Display counters reported no flip failures during these 30 runs. The 1080p desktop was 1920 × 1080 at 150% scaling and 5K was 5120 × 2880 at 450%.
+
+* **GPU** used `D3D11VideoDecoder` and the Mac helper reported hardware decode with IOSurfaces. This avoids sending NV12 through the stream. There are still two GPU copies. A per-picture fallback is possible, and we did not log every transfer during timing.
+* **Bytes** used the same D3D11 decoder with `RUXNUMD_DXVA_BYTES=1`. The helper reported raw NV12. A full AV1 run sent 17,915,904,000 bytes for 1,440 pictures.
+* **SW** used `Dav1dVideoDecoder` for AV1 and `VpxVideoDecoder` for VP9. There was no video helper session.
+
+Drops give the first second plus the remaining 23 seconds, followed by total video frames including drops. **Media s** is the playback position at the last sample. **Wait ms** counts time from waiting to playing within seconds 2–24, including an unfinished wait. **ms / shown** divides wall time by total frames minus drops, so it includes stalls. **Edge ms** is the mean `processingDuration` in video frame callbacks. It includes queuing and can exceed the frame interval when several frames are in flight. The [D3D11 timings](DXVA.md#gpu-copy-and-compatibility) measure individual submissions separately.
+
+The CPU columns are percentages of one logical CPU. Edge includes its GPU process, also shown separately, followed by Desktop Window Manager. The Mac processes are `guesthouse-vmm`, `guesthouse-pvg-host` and `guesthouse-vdec`. We divided process CPU time by elapsed time, using about 24.2 seconds on Windows and about 23 seconds on the Mac after skipping startup. The sampling intervals differ slightly. A stalled run can show low CPU usage.
+
+| Desktop | Clip | Path | Run | Drops 1s + rest / total | Media s | Wait ms | ms / shown | Edge ms | Edge / GPU / DWM | VMM / PVG / vdec |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1080p | VP9 720p | GPU | 1 | 4 + 2 / 1440 | 23.89 | 50 | 16.75 | 37.7 | 11.4 / 5.8 / 3.5 | 103.8 / 6.5 / 1.2 |
+| 1080p | VP9 720p | Bytes | 1 | 3 + 2 / 1440 | 23.95 | 40 | 16.72 | 27.7 | 10.1 / 6.6 / 3.2 | 118.1 / 3.4 / 1.1 |
+| 1080p | VP9 720p | SW | 1 | 3 + 1 / 1440 | 23.99 | 0 | 16.72 | 0.7 | 12.8 / 5.8 / 4.4 | 130.4 / 3.4 / 0.0 |
+| 1080p | VP9 1080p | GPU | 1 | 4 + 3 / 1440 | 23.95 | 42 | 16.76 | 29.4 | 20.3 / 11.0 / 7.1 | 67.4 / 9.7 / 1.8 |
+| 1080p | VP9 1080p | Bytes | 1 | 8 + 1 / 1439 | 23.84 | 39 | 16.79 | 30.5 | 33.7 / 23.2 / 7.1 | 81.1 / 6.3 / 4.4 |
+| 1080p | VP9 1080p | SW | 1 | 2 + 1 / 1440 | 23.99 | 0 | 16.71 | 2.8 | 47.5 / 9.4 / 6.9 | 100.4 / 5.7 / 0.0 |
+| 1080p | AV1 4K | GPU | 1 | 8 + 11 / 1389 | 23.00 | 697 | 17.52 | 65.8 | 25.5 / 13.9 / 6.8 | 67.6 / 9.9 / 2.3 |
+| 1080p | AV1 4K | GPU | 2 | 4 + 5 / 1417 | 23.51 | 310 | 17.05 | 63.1 | 17.8 / 10.4 / 4.4 | 47.3 / 8.9 / 1.8 |
+| 1080p | AV1 4K | GPU | 3 | 4 + 9 / 1409 | 23.34 | 425 | 17.19 | 64.7 | 18.8 / 11.6 / 5.0 | 50.9 / 7.6 / 1.5 |
+| 1080p | AV1 4K | Bytes | 1 | 6 + 27 / 1380 | 22.93 | 814 | 17.82 | 68.6 | 51.0 / 47.3 / 1.7 | 107.9 / 3.2 / 5.1 |
+| 1080p | AV1 4K | Bytes | 2 | 5 + 24 / 897 | 14.80 | 8862 | 27.66 | 69.5 | 36.9 / 34.6 / 1.0 | 74.4 / 2.0 / 3.2 |
+| 1080p | AV1 4K | Bytes | 3 | 7 + 33 / 1346 | 22.34 | 1430 | 18.38 | 69.6 | 47.1 / 43.9 / 1.3 | 79.9 / 2.8 / 5.1 |
+| 1080p | AV1 4K | SW | 1 | 2 + 1 / 1440 | 23.91 | 0 | 16.70 | 46.2 | 96.3 / 8.5 / 2.6 | 133.9 / 4.6 / 0.0 |
+| 1080p | AV1 4K | SW | 2 | 4 + 5 / 1440 | 23.90 | 0 | 16.77 | 47.2 | 123.3 / 12.4 / 4.6 | 169.8 / 5.2 / 0.0 |
+| 1080p | AV1 4K | SW | 3 | 3 + 1 / 1439 | 23.91 | 0 | 16.73 | 46.1 | 90.8 / 7.6 / 4.0 | 113.4 / 4.7 / 0.0 |
+| 5K | VP9 720p | GPU | 1 | 5 + 3 / 1440 | 23.91 | 49 | 16.76 | 31.2 | 5.9 / 3.7 / 5.0 | 134.5 / 5.5 / 0.8 |
+| 5K | VP9 720p | Bytes | 1 | 7 + 2 / 1440 | 23.90 | 44 | 16.77 | 32.7 | 8.8 / 6.6 / 5.6 | 130.4 / 5.7 / 1.4 |
+| 5K | VP9 720p | SW | 1 | 4 + 3 / 1440 | 23.98 | 0 | 16.75 | 0.9 | 20.6 / 7.1 / 7.3 | 121.9 / 5.1 / 0.0 |
+| 5K | VP9 1080p | GPU | 1 | 11 + 5 / 1440 | 23.89 | 15 | 16.85 | 30.1 | 22.2 / 12.3 / 15.7 | 67.2 / 9.9 / 1.8 |
+| 5K | VP9 1080p | Bytes | 1 | 5 + 1 / 1440 | 23.93 | 58 | 16.74 | 27.8 | 10.4 / 7.4 / 4.4 | 105.2 / 3.3 / 1.3 |
+| 5K | VP9 1080p | SW | 1 | 6 + 48 / 1440 | 23.98 | 0 | 17.32 | 2.4 | 46.1 / 10.5 / 9.2 | 106.2 / 5.5 / 0.0 |
+| 5K | AV1 4K | GPU | 1 | 7 + 6 / 1434 | 23.77 | 48 | 16.89 | 62.3 | 19.9 / 11.2 / 11.0 | 56.0 / 9.0 / 1.9 |
+| 5K | AV1 4K | GPU | 2 | 9 + 14 / 1416 | 23.48 | 266 | 17.23 | 65.0 | 12.6 / 7.9 / 7.9 | 48.5 / 8.9 / 1.6 |
+| 5K | AV1 4K | GPU | 3 | 6 + 13 / 1405 | 23.28 | 511 | 17.32 | 66.4 | 23.4 / 11.6 / 12.8 | 79.0 / 9.8 / 1.9 |
+| 5K | AV1 4K | Bytes | 1 | 11 + 52 / 1325 | 22.01 | 1663 | 19.03 | 71.1 | 56.9 / 50.2 / 6.5 | 116.5 / 4.9 / 6.1 |
+| 5K | AV1 4K | Bytes | 2 | 8 + 33 / 1376 | 22.80 | 960 | 17.98 | 68.7 | 50.1 / 46.8 / 5.2 | 96.8 / 3.9 / 6.0 |
+| 5K | AV1 4K | Bytes | 3 | 4 + 35 / 1353 | 22.42 | 1103 | 18.27 | 65.7 | 57.3 / 51.7 / 4.4 | 120.0 / 4.7 / 6.3 |
+| 5K | AV1 4K | SW | 1 | 9 + 7 / 1439 | 23.87 | 20 | 16.88 | 46.2 | 113.7 / 11.3 / 7.5 | 154.2 / 6.0 / 0.0 |
+| 5K | AV1 4K | SW | 2 | 12 + 2 / 1439 | 23.88 | 0 | 16.84 | 46.8 | 100.2 / 11.2 / 7.3 | 141.7 / 6.5 / 0.0 |
+| 5K | AV1 4K | SW | 3 | 8 + 1 / 1439 | 23.89 | 0 | 16.78 | 46.4 | 163.7 / 18.4 / 12.3 | 170.0 / 6.8 / 0.0 |
+
+**AV1 4K60.** On the 1080p desktop, switching from bytes to GPU copy reduced the median of three runs from 27 to 9 drops after the first second and from 18.38 to 17.19 ms per shown picture. On 5K it went from 35 to 13 drops and from 18.27 to 17.23 ms. Median Edge CPU usage fell from 47.1% to 18.8% and from 56.9% to 19.9%, respectively. Median VMM usage fell from 79.9% to 50.9% and from 116.5% to 56.0%. The graphics host used more CPU with GPU copy. The video helper used less.
+
+All six GPU runs recovered after their waits. Their media positions at 24 seconds ranged from 23.00 to 23.77 seconds. Software playback had fewer drops and reached 23.87 to 23.91 seconds, at median Edge CPU costs of 96.3% on 1080p and 113.7% on 5K. The second 1080p run with bytes stopped advancing at 14.80 seconds. It had 897 total frames after 24 seconds. The medians above include that run. Its 24 further drops are misleading in isolation because the player waited for the final 8.19 seconds.
+
+**VP9.** At 720p all paths lost one to three frames after the first second. The D3D11 submission test was faster with bytes at that size. At 1080p the GPU runs lost three and five frames after the first second on the two desktops. For the 1080p clip on 5K, bytes lost one frame after startup and software lost 48. These are single playback samples. The AV1 results do not imply that small pictures benefit as much.
+
+### What stopped after AV1 underflow
+
+A low drop count can hide an empty playback queue. In the 1080p byte run that did not resume, Edge reported `DECODER_UNDERFLOW` after 15.807 s of wall time. During seconds 17–24 the page continued to receive about 60 animation callbacks per second but received no video callbacks. The helper stopped at 901 coded pictures. AV1 picture counts include hidden references and can differ from presentation counts.
+
+We traced a separate stress run on the 1080p desktop. The same file played at 1.7× for the first four seconds and at normal speed afterwards. Edge paused for buffering nine times. At the ninth pause playback stopped at 2.780 s of media time. The renderer released 170 of 177 decoded frames. It retained seven, with presentation timestamps from 2.833 to 2.933 s. Four of 181 decode requests remained pending. There were no more decoder outputs or releases from 2.56 s until a seek at 12 s. A diagnostic build of the graphics helper logged a 3840 × 2160 luma texture with 14 array slices. It logged no texture data.
+
+We then traced GPU copy separately, starting at 2.5× for four seconds. The fourth and fifth pauses both ended when Edge held eight decoded frames. At the sixth pause it could reach only seven. The media position stayed at 1.566 s even after returning to normal speed. The page still updated at 60 Hz. The trace showed 105 outputs, 98 releases and four outstanding decoder requests. We matched the seven release tokens to media timestamps 1.633–1.733 s. All 108 Metal imports up to this point completed successfully. The next import came **10.919 seconds later**, after seeking to 12 s. Edge released all seven frames and resumed 43 ms after the seek. Playback advanced another 3.175 s over the next 3.2 s.
+
+To check the count we took the destination array slice from each luma upload in order, and the AV1 reference map from the [DXVA index](../../../tests/windows-pvg/av1-index.py) before coded picture 109. We numbered coded pictures from 1, applied show-existing records without adding a picture and matched the seven presentation timestamps to the visible pictures at 60 fps.
+
+| Owner before the seek | Coded pictures | Array slices, sorted |
+| --- | --- | --- |
+| AV1 references | 1, 66, 82, 83, 98, 99, 107, 108 | 0, 4, 5, 7, 9, 11, 12, 13 |
+| Unreleased output | 99, 100, 101, 103, 104, 105, 106 | 1, 2, 3, 5, 6, 8, 10 |
+
+Picture 99 in slice 5 was both a reference and an output. Together they occupied all 14 slices. Edge stopped submitting new pictures while the GPU had no outstanding import. These two induced stalls used tracing and faster playback, so they are excluded from the timing table. The timing runs had no per-frame trace and do not by themselves establish the same cause for every pause.
+
+This fits the following mechanism in public Chromium sources. After an underflow the [renderer](https://raw.githubusercontent.com/chromium/chromium/main/media/renderers/video_renderer_impl.cc) increases its restart threshold, normally from [four](https://raw.githubusercontent.com/chromium/chromium/main/media/base/limits.h) up to twice the [initial queue size](https://raw.githubusercontent.com/chromium/chromium/main/media/renderers/video_renderer_impl.h). Without film grain the [AV1 decoder](https://raw.githubusercontent.com/chromium/chromium/main/media/gpu/av1_decoder.cc) budgets eight reference slots and five pictures in flight. The [D3D11 decoder in Chromium 138](https://chromium.googlesource.com/chromium/src/+/refs/tags/138.0.7181.1/media/gpu/windows/d3d11_video_decoder.cc) adds a spare. Its `CanReadWithoutStalling` checks client use. `GetPicture` also checks decoder references. A picture held only as a reference can therefore look available to the first check. All 14 slots can be busy while the renderer waits for its next picture and the decoder waits for a slot. The driver cannot safely reuse a picture still held by the client or the decoder. The buffer ownership and pause are measurable. The exact branch taken in Edge 159 is an inference from Chromium source.
+
 ## Reproduce the playback test
 
 Use the [DXVA test package and source files](DXVA.md) and a fresh Edge profile per run. These commands produce 24-second local clips, with 1,440 frames at 60 fps, from the two short WebM samples. They concatenate the compressed frames before playback to avoid seeks in the browser. The 1080p case is the 720p source scaled and encoded again, so it tests the larger picture size on the same content.
@@ -105,4 +177,4 @@ The receiving D3D11 texture and its views stay in place. VideoToolbox chooses th
 
 **One picture.** The UMD maps a pair of writable staging textures, R8 and RG8. It identifies the mappings and row pitches to the miniport. Those addresses are lookup keys only. Resolve the entire destination against live GPU regions of the calling process, excluding command storage, and send context and region IDs, serials, offsets and pitches. Validate layout and bounds again on the Mac. Consume the helper's surface metadata and terminal reply under the existing session checks. Match the retained slot and per-picture stamp atomically before encoding a Metal blit. A stale ID cannot authorize a different generation. The graphics host pins the IOSurface independently of its slot, holds both destination regions, and reports completion only after both planes finish. Then the miniport sends `FREE_SURFACE`. The UMD unmaps and queues both copies into the chosen array slice on the same inner D3D context as subsequent reads. Mapping again orders reuse after earlier GPU reads. Keep device locks out of the wait.
 
-**Failures.** Bound the wait and allow one outstanding picture per session. A refusal before submission can use `READ_SURFACE` on the same retained picture and then free it. Never replay a compressed unit. With 16 sessions and a single synchronous stream a healthy client cannot fill the 32-slot table. Backpressure fails the affected decoder. A killed process loses its sessions at device destruction. An unknown ID, timeout or lost stream invalidates the connection. Stop and power down close it. A new owner resets the stream. No uncertain copy is explicitly freed as complete. The Metal completion owns its source use count and destination pins through cancellation, session teardown or helper death. Start a replacement decoder at a key frame. P010 is outside this path.
+**Failures.** Bound the wait and allow one outstanding picture per session. A refusal before submission can use `READ_SURFACE` on the same retained picture and then free it. Never replay a compressed unit. With 16 sessions and a single synchronous stream a healthy client cannot fill the 32-slot table. Backpressure fails the affected decoder. A killed process loses its sessions at device destruction. An unknown ID, timeout or lost stream invalidates the connection. Stop and power down close it. A new owner resets the stream. No uncertain copy is explicitly freed as complete. The Metal completion owns its source use count and destination pins through cancellation, session teardown or helper death. Start a replacement decoder at a key frame. If the graphics host reaches its context close deadline with an unfinished blit, it keeps that context and withholds the close acknowledgement. The pages stay pinned until the host exits. This trades memory for safety in a GPU hang. P010 is outside this path.
