@@ -336,6 +336,68 @@ puts("Third program selectable in Dock before its first picture, then visible an
     update(&ui, @{@"notice":@"Paused", @"suspended":@YES});
     assert(v2.pendingDrop == nil && hoveredCell == nil);
     update(&ui, @{@"notice":NSNull.null, @"suspended":@NO});
+    // Reviewer #1: File -> Close Tab on unfocused B must be disabled when offered and must not fire
+    // Ctrl+W while Windows still has focus on A.
+    layout(@[explorer, editor]); // explorer ("1", focus=NO), editor ("2", focus=YES)
+    v1 = viewOf(windows[@"1"]);
+    v2 = viewOf(windows[@"2"]);
+    int kMenu0 = keys, uMenu0 = ups;
+    NSMenu *chkBar = GHAppsBuildMainMenu();
+    NSMenuItem *closeTabItem = [[chkBar itemAtIndex:1].submenu itemWithTag:101];
+    assert(closeTabItem != nil);
+    NSWindow *savedWin1 = windows[@"1"];
+    [fixture orderFront:nil];
+    windows[@"1"] = fixture;
+    input.cell = explorer; // Unfocused window B in a key fixture.
+    assert(focusedOsmoseViewInWindow(fixture) == nil);
+    assert(![menuTarget validateMenuItem:closeTabItem]);
+    [input sendMenuShortcut:'w'];
+    assert(keys == kMenu0 && ups == uMenu0);
+    // Once B has confirmed focus, both offering and sending succeed.
+    NSMutableDictionary *focusedB = [explorer mutableCopy];
+    focusedB[@"focus"] = @YES;
+    input.cell = focusedB;
+    assert(focusedOsmoseViewInWindow(fixture) == input);
+    [input sendMenuShortcut:'w'];
+    assert(keys == kMenu0 + 1 && ups == uMenu0 + 1);
+    windows[@"1"] = savedWin1;
+    [fixture orderOut:nil];
+    // Reviewer #2: Option-click unfocused B, release Option before focus confirms -> Alt releases at once.
+    NSEvent *optClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(40, 40)
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:windows[@"1"].windowNumber
+        context:nil eventNumber:1 clickCount:1 pressure:1];
+    [v1 mouseDown:optClick];
+    assert(v1.altForwarded && lastFlagCode == 0xFFFF && (lastFlagVal & NSEventModifierFlagOption));
+    int flagsBeforeUp = flagEvents;
+    NSEvent *optUp = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:windows[@"1"].windowNumber context:nil
+        characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58];
+    [v1 flagsChanged:optUp];
+    assert(!v1.altForwarded && flagEvents == flagsBeforeUp + 1 &&
+           lastFlagCode == 58 && !(lastFlagVal & NSEventModifierFlagOption));
+    [v1 clearPendingKeys];
+    // Reviewer #3: A has focus, hand-over to B begins, Windows accepts B and A is chosen again before
+    // a layout arrives -> A's cached focus was dropped immediately, so A requests focus and defers keys.
+    layout(@[explorer, editor]);
+    v1 = viewOf(windows[@"1"]);
+    v2 = viewOf(windows[@"2"]);
+    assert([v2.cell[@"focus"] boolValue] && ![v1.cell[@"focus"] boolValue]);
+    [v1 requestFocus];
+    assert(![v2.cell[@"focus"] boolValue]);
+    int focBeforeBack = focused;
+    [v2 requestFocus];
+    assert(focused == focBeforeBack + 1 && v2.pendingKeys != nil);
+    [v2 clearPendingKeys];
+    // Typing in A before a layout confirms A must defer instead of leaking into B.
+    input.cell = v2.cell;
+    int kLeak0 = keys;
+    NSEvent *aKey = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:fixture.windowNumber context:nil
+        characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0x00];
+    [input keyDown:aKey];
+    assert(keys == kLeak0 && input.pendingKeys.count == 1);
+    [input clearPendingKeys];
+    [v1 clearPendingKeys];
     update(&ui, @{@"desktop":@YES});
     puts("Osmose sheet/focus release, blur scheduling and click-to-focus modifiers OK");
 }

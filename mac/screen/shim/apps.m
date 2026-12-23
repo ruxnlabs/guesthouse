@@ -213,12 +213,26 @@ static void watchVisibility(void) {
 
 static void cancelBlur(void) { blurGen++; }
 
+static void clearCachedFocus(void) {
+    for (NSWindow *win in windows.allValues) {
+        GHCellView *v = viewOf(win);
+        if ([v.cell[@"focus"] boolValue]) {
+            NSMutableDictionary *copy = [v.cell mutableCopy];
+            copy[@"focus"] = @NO;
+            v.cell = copy;
+        }
+    }
+}
+
 static void scheduleBlur(void) {
     if (!windows || blocked || suspended) return;
     NSUInteger gen = ++blurGen;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (blurGen != gen || !windows || blocked || suspended) return;
-        if (!GHAppWindowFocused()) gh_apps_action("blur", "", 0, 0);
+        if (!GHAppWindowFocused()) {
+            clearCachedFocus();
+            gh_apps_action("blur", "", 0, 0);
+        }
     });
 }
 
@@ -634,6 +648,7 @@ static BOOL isPrintableText(NSString *text) {
 - (void)requestFocus {
     if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue] || _pendingKeys || _pendingKeysOverflow) return;
     if (![_cell[@"focus"] boolValue]) {
+        clearCachedFocus();
         _pendingKeys = [NSMutableArray array];
         _pendingKeysOverflow = NO;
         NSUInteger gen = ++_pendingKeysGen;
@@ -722,6 +737,7 @@ static BOOL isPrintableText(NSString *text) {
     [self discardMarked];
     [self clearHovered];
     [self setNote:nil];
+    if ([_cell[@"focus"] boolValue]) clearCachedFocus();
     if (lastFocus == self.window) lastFocus = nil;
     if (!_syncing) ask(@"minimize", _cell[@"id"]);
 }
@@ -741,7 +757,10 @@ static BOOL isPrintableText(NSString *text) {
 - (void)windowDidDeminiaturize:(NSNotification *)note {
     [self windowDidChangeOcclusionState:note];
     // The Dock's animation ends long after `syncing`. Asked for again, Windows would move its focus here.
-    if (!_syncing && !_windowsRestored) ask(@"restore", _cell[@"id"]);
+    if (!_syncing && !_windowsRestored) {
+        clearCachedFocus();
+        ask(@"restore", _cell[@"id"]);
+    }
     _windowsRestored = NO;
 }
 - (void)windowDidResize:(NSNotification *)note {
@@ -813,7 +832,7 @@ static BOOL isPrintableText(NSString *text) {
     if (down) {
         [self activateForInput];
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
-        if (event.modifierFlags & NSEventModifierFlagOption) _altForwarded = YES;
+        _altForwarded = (event.modifierFlags & NSEventModifierFlagOption) != 0;
         [self syncModifiers:event.modifierFlags includeOption:YES];
     }
     [self point:event];
@@ -876,7 +895,7 @@ static BOOL isPrintableText(NSString *text) {
     }
 }
 - (void)sendChordCtrl:(BOOL)ctrl shift:(BOOL)shift key:(uint16_t)code restoreFlags:(NSEventModifierFlags)flags {
-    if (code == 0xFFFF) return;
+    if (code == 0xFFFF || ![self canType] || ![_cell[@"focus"] boolValue]) return;
     NSEventModifierFlags want = (ctrl ? NSEventModifierFlagControl : 0) | (shift ? NSEventModifierFlagShift : 0);
     [self syncModifiers:want includeOption:NO];
     if (_cb.on_key) {
@@ -887,10 +906,9 @@ static BOOL isPrintableText(NSString *text) {
 }
 
 - (void)sendMenuShortcut:(unichar)ch {
-    if (!windows || !_cell || blocked || suspended || [_cell[@"popup"] boolValue]) return;
+    if (![self canType] || ![_cell[@"focus"] boolValue]) return;
     uint16_t code = keyCodeForShortcutChar(ch, NULL);
     if (code == 0xFFFF) return;
-    if (![_cell[@"focus"] boolValue]) [self requestFocus];
     [self sendChordCtrl:YES shift:NO key:code restoreFlags:NSEvent.modifierFlags];
 }
 
@@ -989,21 +1007,53 @@ static BOOL isPrintableText(NSString *text) {
     }
     if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, false, false);
 }
+static BOOL modifierReleased(uint16_t code, NSEventModifierFlags flags) {
+    if (code == 56) return !(flags & NSEventModifierFlagShift) || ((flags & 0x0006) && !(flags & 0x0002));
+    if (code == 60) return !(flags & NSEventModifierFlagShift) || ((flags & 0x0006) && !(flags & 0x0004));
+    if (code == 59) return !(flags & NSEventModifierFlagControl) || ((flags & 0x2001) && !(flags & 0x0001));
+    if (code == 62) return !(flags & NSEventModifierFlagControl) || ((flags & 0x2001) && !(flags & 0x2000));
+    if (code == 58) return !(flags & NSEventModifierFlagOption) || ((flags & 0x0060) && !(flags & 0x0020));
+    if (code == 61) return !(flags & NSEventModifierFlagOption) || ((flags & 0x0060) && !(flags & 0x0040));
+    return NO;
+}
 - (void)flagsChanged:(NSEvent *)event {
-    if (event.keyCode == 54 || event.keyCode == 55) return;
-    if (event.keyCode == 58 || event.keyCode == 61) {
-        if (event.modifierFlags & NSEventModifierFlagOption) {
-            if (!(event.modifierFlags & NSEventModifierFlagControl)) return;
-            _altForwarded = YES;
-            if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+    uint16_t code = event.keyCode;
+    if (code == 54 || code == 55) return;
+    NSEventModifierFlags flags = event.modifierFlags;
+    BOOL releasing = modifierReleased(code, flags);
+    if (code == 58 || code == 61) {
+        if (!releasing) {
+            if (!(flags & NSEventModifierFlagControl)) return;
+            if (![self deferKey:event]) {
+                _altForwarded = YES;
+                if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
+            }
             return;
         }
-        if (!_altForwarded) return;
-        _altForwarded = NO;
-        if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+        if (_altForwarded) {
+            if (!(flags & NSEventModifierFlagOption)) _altForwarded = NO;
+            // Never defer releasing a modifier that was already sent to Windows.
+            if (windows && _cell && !blocked && !suspended && _cb.on_flags_changed) {
+                _cb.on_flags_changed(_cb.ctx, code, flags);
+            }
+        }
+        if (_pendingKeys && !_pendingKeysOverflow) {
+            if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
+            else { _pendingKeys = nil; _pendingKeysOverflow = YES; }
+        }
         return;
     }
-    if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, event.modifierFlags);
+    if (releasing) {
+        if (windows && _cell && !blocked && !suspended && _cb.on_flags_changed) {
+            _cb.on_flags_changed(_cb.ctx, code, flags);
+        }
+        if (_pendingKeys && !_pendingKeysOverflow) {
+            if (_pendingKeys.count < 64) [_pendingKeys addObject:event];
+            else { _pendingKeys = nil; _pendingKeysOverflow = YES; }
+        }
+        return;
+    }
+    if (![self deferKey:event] && _cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, code, flags);
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if (event.type != NSEventTypeKeyDown) return NO;
@@ -1023,7 +1073,7 @@ static BOOL isPrintableText(NSString *text) {
     }
     if (GHClipboardShortcut(event.modifierFlags, key)) {
         // Never defer a clipboard command for replay after a focus handoff.
-        if (!blocked && !event.isARepeat && [_cell[@"focus"] boolValue] && self.window.firstResponder == self)
+        if ([self canType] && [_cell[@"focus"] boolValue] && !event.isARepeat)
             GHSendClipboard(self.window, _cb);
         return YES;
     }
@@ -1095,6 +1145,17 @@ static GHCellView *frontOsmoseView(void) {
     return v;
 }
 
+static GHCellView *focusedOsmoseViewInWindow(NSWindow *w) {
+    if (!windows || blocked || suspended || !w || !w.visible || w.miniaturized || w.attachedSheet ||
+        ![windows.allValues containsObject:w]) return nil;
+    GHCellView *v = viewOf(w);
+    return (v && [v canType] && [v.cell[@"focus"] boolValue]) ? v : nil;
+}
+
+static GHCellView *focusedOsmoseView(void) {
+    return focusedOsmoseViewInWindow(NSApp.keyWindow ?: NSApp.mainWindow);
+}
+
 void GHAppsSetNote(NSString *note) {
     if (!note.length || !windows) {
         [noteCell setNote:nil];
@@ -1140,6 +1201,7 @@ static NSString *menuTitle(NSString *title);
     NSString *key = item.representedObject;
     if (![key isKindOfClass:NSString.class] || !key.length) return;
     if (covered[key]) {
+        clearCachedFocus();
         if (!NSApp.active) [NSApp activate];
         ask(@"focus", key);
     } else {
@@ -1158,7 +1220,7 @@ static NSString *menuTitle(NSString *title);
     }
 }
 - (void)sendShortcut:(NSMenuItem *)item {
-    GHCellView *v = frontOsmoseView();
+    GHCellView *v = focusedOsmoseView();
     NSString *spec = item.representedObject;
     if (v && [spec isKindOfClass:NSString.class] && spec.length) {
         [v sendMenuShortcut:[spec characterAtIndex:0]];
@@ -1166,9 +1228,9 @@ static NSString *menuTitle(NSString *title);
 }
 - (void)sendMacClipboard:(id)sender {
     (void)sender;
-    GHCellView *v = frontOsmoseView();
+    GHCellView *v = focusedOsmoseView();
     if (v) {
-        if ([v.cell[@"focus"] boolValue]) GHSendClipboard(v.window, v.cb);
+        GHSendClipboard(v.window, v.cb);
         return;
     }
     if (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet) {
@@ -1176,9 +1238,9 @@ static NSString *menuTitle(NSString *title);
     }
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    if (item.action == @selector(sendShortcut:)) return frontOsmoseView() != nil;
+    if (item.action == @selector(sendShortcut:)) return focusedOsmoseView() != nil;
     if (item.action == @selector(sendMacClipboard:)) {
-        return frontOsmoseView() != nil ||
+        return focusedOsmoseView() != nil ||
                (!GHAppsActive() && cursorHost && cursorHost.window.keyWindow && !cursorHost.window.attachedSheet);
     }
     if (item.action == @selector(desktop:)) return GHAppsActive();
