@@ -64,7 +64,7 @@ If the kernel does not match the bundled module, the guest can keep using `simpl
 
 - There is no stable release yet, only nightly builds. The nightly builds are signed with a Developer ID and notarised. Automatic installs download the published Windows or Linux guest driver packages.
 - Windows 11 ARM64 Express opens Microsoft’s download page and checks the ISO you select. Complete licence and account prompts inside Windows. See [the Windows install guide](../docs/mac-host.md#a-windows-install).
-- There is no video encode for a guest. Windows [Direct3D 11 decode](../guest/drivers/windows-pvg/DXVA.md) is limited to 8-bit NV12 for progressive H.264 and profile 0 of VP9 and AV1, each offered only after the Mac accepts the codec. The graphics driver and the Media Foundation transform take turns owning the exclusive stream.
+- There is no video encode for a guest. Windows [Direct3D 11 decode](../guest/drivers/windows-pvg/DXVA.md) is limited to 8-bit NV12 for progressive H.264, HEVC Main and profile 0 of VP9 and AV1, each offered only after the Mac accepts the codec. The graphics driver and the Media Foundation transform take turns owning the exclusive stream.
 - A snapshot of a running machine. A machine has to be turned off to take one or go back to one, and its disk has to be on an APFS volume with its folder.
 - An install doesn't set a guest up for sound yet. A Fedora guest sees the card and has no driver for it until `kernel-modules` is installed for its kernel, as Fedora's cloud image leaves the sound drivers out, and it has no sound server.
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.

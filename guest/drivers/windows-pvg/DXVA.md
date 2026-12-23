@@ -1,6 +1,6 @@
 # Testing Direct3D 11 video decode
 
-The graphics driver exposes VP9 profile 0, AV1 profile 0 and progressive H.264 in 8-bit NV12. H.264 uses short slices and supports picture order count types 0 and 2. Each needs a successful OPEN from the Mac helper after a stamped RESET. The helper checks hardware support for the codec. A missing helper, an older one without RESET or a busy port leaves the device with no profiles. OPEN does not validate the bitstream or reserve video hardware. Configurations require nonzero dimensions up to 8192 on either axis and at most 8192 × 4352 pixels. The helper checks the coded size and its remaining aggregate picture budget when the first picture arrives.
+The graphics driver exposes VP9 profile 0, AV1 profile 0, progressive H.264 and HEVC Main in 8-bit NV12. H.264 uses short slices and supports picture order count types 0 and 2. HEVC reconstructs short-term reference sets from the DXVA list when the slice refers to the original SPS. HEVC streams with long-term references declared in the SPS are unsupported. Each codec needs a successful OPEN from the Mac helper. The first OPEN also requires a stamped RESET. The helper checks hardware support for the codec. A missing helper, an older one without RESET or a busy port leaves the device with no profiles. OPEN does not validate the bitstream or reserve video hardware. Configurations require nonzero dimensions up to 8192 on either axis and at most 8192 × 4352 pixels after rounding H.264 dimensions up to multiples of 16 and HEVC to multiples of 64. The helper checks the coded size and its remaining aggregate picture budget when the first picture arrives.
 
 The miniport opens `\Device\KosmVdec` with a kernel handle. The graphics process uses the runtime's device escape, including in an AppContainer. A probe releases the port immediately. During playback the miniport holds it until its last decoder closes. A Media Foundation transform opening the port directly and Direct3D therefore take turns. The first opener keeps it. Close the player and query again in a fresh process when changing clients.
 
@@ -54,7 +54,7 @@ Individual tests can also run from a normal user account.
 
 ## Reproduce the reference files on macOS
 
-Start at the repository root with `ROOT` pointing at the build root, `S` at the samples and `FFMPEG` at FFmpeg with the trace_headers bitstream filter. Use Python 3.10 or later with PyAV, NumPy, libvpx, dav1d and libx264. The VP9 and AV1 files each have a sibling `.idx` with byte offset, length and presentation time per packet. `av1-index.py` extracts picture parameters and tile positions for fixed-size, single-tile test clips. The driver accepts multiple tiles. The AV1 sidecar begins with DXA1 and two little-endian 32-bit dimensions, then a 32-bit file offset, 32-bit length and a 912-byte DXVA picture per record. A zero length selects an existing view.
+Start at the repository root with `ROOT` pointing at the build root, `S` at the samples and `FFMPEG` at FFmpeg with the trace_headers bitstream filter. Use Python 3.10 or later with PyAV, NumPy, libvpx, dav1d, libx264 and libx265. The VP9 and AV1 files each have a sibling `.idx` with byte offset, length and presentation time per packet. `av1-index.py` extracts picture parameters and tile positions for fixed-size, single-tile test clips. The driver accepts multiple tiles. The AV1 sidecar begins with DXA1 and two little-endian 32-bit dimensions, then a 32-bit file offset, 32-bit length and a 912-byte DXVA picture per record. A zero length selects an existing view.
 
 ```sh
 D=guest/drivers/windows-pvg/ruxnwddm
@@ -67,6 +67,7 @@ cc -std=c17 -O2 -Wall -Wextra -Werror -idirafter "$inc" -dynamiclib "$T/dxva-hos
 python3 "$T/dxva-host.py" "$ROOT" "$S/vp9_720p60.vp9" 1280 720
 python3 "$T/dxva-host.py" "$ROOT" "$S/av1_4k60.av1" 3840 2160 "$ROOT/av1_4k60.av1.dxva"
 python3 "$T/dxva-nal.py" "$ROOT" h264
+python3 "$T/dxva-nal.py" "$ROOT" hevc "$FFMPEG"
 for test in vdec-mux dxva-mutate; do
     cc -std=c17 -O1 -g -Wall -Wextra -Werror -idirafter "$inc" -fsanitize=address,undefined \
        -fno-sanitize-recover=all "$T/$test.c" -o "$ROOT/$test"
@@ -74,4 +75,4 @@ for test in vdec-mux dxva-mutate; do
 done
 ```
 
-The harness substitutes a local socket for the Windows kernel transport. It compares all visible NV12 bytes, including show-existing frames, and writes FNV-1a hashes into `ROOT`. For the two example clips the first and last hashes are `414be6d21388feb6` and `e0f2d1dfe01cee7c` (120 VP9 pictures), `050c691807c436cc` and `cac7275ceb64a5cb` (360 AV1 pictures). The comparison does not exercise the Windows runtime or the texture upload.
+The harness substitutes a local socket for the Windows kernel transport. It compares all visible NV12 bytes, including show-existing frames, and writes FNV-1a hashes into `ROOT`. For the two example clips the first and last hashes are `414be6d21388feb6` and `e0f2d1dfe01cee7c` (120 VP9 pictures), `050c691807c436cc` and `cac7275ceb64a5cb` (360 AV1 pictures). The short-slice tests encode 60 pictures with each encoder and use constructed DXVA parameters for those settings. The HEVC test also moves each short-term reference set into the DXVA picture list and replaces the set in the slice with an index. The comparison does not exercise the Windows runtime or the texture upload.

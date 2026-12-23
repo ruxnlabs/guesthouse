@@ -263,6 +263,7 @@ static inline void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writ
 	bs_put_bit(&rbsp, 0);
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t vps_hdr[2] = { (uint8_t)(32u << 1), 0x01 };
+	if (rbsp.oom) sets->oom = true;
 	bs_emit_nal(sets, vps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
@@ -314,6 +315,7 @@ static inline void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writ
 	bs_put_bit(&rbsp, 0); /* sps_extension_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t sps_hdr[2] = { (uint8_t)(33u << 1), 0x01 };
+	if (rbsp.oom) sets->oom = true;
 	bs_emit_nal(sets, sps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 
@@ -375,6 +377,7 @@ static inline void synth_hevc_vps_sps_pps(struct bs_writer *sets, struct bs_writ
 	bs_put_bit(&rbsp, 0); /* pps_extension_present_flag */
 	bs_put_rbsp_trailing(&rbsp);
 	uint8_t pps_hdr[2] = { (uint8_t)(34u << 1), 0x01 };
+	if (rbsp.oom) pps->oom = true;
 	bs_emit_nal(pps, pps_hdr, 2, rbsp.buf, rbsp.len);
 	bs_free(&rbsp);
 }

@@ -30,9 +30,56 @@ def packets(name, width, height):
     yield from enc.encode(None)
 
 
-def check(lib, fd, name):
+def headers(ffmpeg, stream):
+    result = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-threads", "1",
+                             "-f", "hevc", "-i", "-", "-c:v", "copy", "-bsf:v", "trace_headers",
+                             "-f", "null", "-"], input=b"".join(map(bytes, stream)), capture_output=True, check=True)
+    records = []
+    for line in result.stderr.decode().splitlines():
+        if "Slice Segment Header" in line:
+            records.append({})
+        elif records and " = " in line and "trace_headers" in line:
+            _, _, _, at, field, *rest = line.split()
+            records[-1].setdefault(field, (int(at), int(rest[-1])))
+    assert len(records) == len(stream)
+    return records
+
+
+def use_sps(nal, fields, refs):
+    # Express the same short-term reference set by index instead of in
+    # the slice. The driver's only source for it is now the DXVA list.
+    if "short_term_ref_pic_set_sps_flag" not in fields:
+        return nal
+    start, flag = fields["short_term_ref_pic_set_sps_flag"]
+    assert not flag
+    end = fields["slice_temporal_mvp_enabled_flag"][0]
+    alignment = fields["alignment_bit_equal_to_one"][0]
+    i = 0
+    for side, label in enumerate(("negative", "positive")):
+        distance = 0
+        for j in range(fields[f"num_{label}_pics"][1]):
+            distance += fields[f"delta_poc_s{side}_minus1[{j}]"][1] + 1
+            assert i < 15
+            refs[i] = distance if side else -distance
+            refs[i+15] = fields[f"used_by_curr_pic_s{side}_flag[{j}]"][1]
+            i += 1
+    plain = nal.replace(b"\x00\x00\x03", b"\x00\x00")
+    header = "".join(f"{n:08b}" for n in plain[:alignment//8+1])
+    header = header[:start] + "1" + header[end:alignment+1]
+    header += "0" * (-len(header) % 8)
+    data = int(header, 2).to_bytes(len(header)//8, "big") + plain[alignment//8+1:]
+    out = bytearray()
+    for b in data:
+        if b <= 3 and out[-2:] == b"\x00\x00":
+            out.append(3)
+        out.append(b)
+    return bytes(out)
+
+
+def check(lib, fd, name, ffmpeg=None):
     width, height = 320, 192
     stream = list(packets(name, width, height))
+    fields = headers(ffmpeg, stream) if ffmpeg else None
     ref = av.CodecContext.create(name, "r")
     ref.thread_count = 1
     original = [f for p in stream for f in ref.decode(p)] + ref.decode(None)
@@ -43,10 +90,13 @@ def check(lib, fd, name):
         data = bytearray()
         ctrl = bytearray()
         units = re.split(b"\x00\x00\x00?\x01", bytes(packet))
+        refs = (c.c_int32 * 30)() if fields else None
         last = 0
         for nal in units:
             if not nal or ((nal[0] & 31) not in (1, 5) if name == "h264" else (nal[0] >> 1) > 31):
                 continue
+            if fields:
+                nal = use_sps(nal, fields[i], refs)
             at = len(data)
             data.extend(b"\x00\x00\x01" + nal)
             last = len(data) - at
@@ -55,10 +105,11 @@ def check(lib, fd, name):
         extra = -len(data) % 128
         struct.pack_into("<I", ctrl, len(ctrl)-6, last + extra)
         data.extend(bytes(extra))
-        assert getattr(lib, name)(bytes(ctrl), len(ctrl)//10, bytes(data), len(data), frame), i
+        args = bytes(ctrl), len(ctrl)//10, bytes(data), len(data), frame
+        assert (lib.h264(*args) if name == "h264" else lib.hevc(*args, refs)), i
         assert frame.raw == original[packet.pts].to_ndarray(format="nv12").tobytes(), (i, packet.pts)
     assert lib.finish()
-    print(name, len(stream), "pictures identical to", ref.name)
+    print(name, "with SPS reference sets" if fields else "short slices", len(stream), "pictures identical to", ref.name)
 
 
 if __name__ == "__main__":
@@ -73,6 +124,8 @@ if __name__ == "__main__":
         try:
             with server.accept()[0] as port:
                 check(lib, port.fileno(), sys.argv[2])
+                if sys.argv[2] == "hevc" and len(sys.argv) > 3:
+                    check(lib, port.fileno(), sys.argv[2], sys.argv[3])
         finally:
             helper.terminate()
             helper.wait(timeout=5)

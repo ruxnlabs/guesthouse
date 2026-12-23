@@ -14,7 +14,7 @@ static void *resize_bytes(void *buf, size_t size)
 #define BS_REALLOC resize_bytes
 #define BS_FREE umd_free
 #include "dxva_av1.h"
-#include "dxva_nal.h"
+#include "dxva_hevc.h"
 
 struct decoder_profile {
 	const GUID *guid;
@@ -26,6 +26,8 @@ static const struct decoder_profile profiles[] = {
 	{ &DXVA_ModeVP9_VLD_Profile0, VDEC_CODEC_VP9, sizeof(DXVA_PicParams_VP9), sizeof(DXVA_Slice_VPx_Short), 0 },
 	{ &DXVA_ModeH264_E, VDEC_CODEC_H264, sizeof(DXVA_PicParams_H264),
 	  DXVA_MAX_SLICES * sizeof(DXVA_Slice_H264_Short), sizeof(DXVA_Qmatrix_H264) },
+	{ &DXVA_ModeHEVC_VLD_Main, VDEC_CODEC_HEVC, sizeof(DXVA_PicParams_HEVC),
+	  DXVA_MAX_SLICES * sizeof(DXVA_Slice_HEVC_Short), sizeof(DXVA_Qmatrix_HEVC) },
 };
 
 static const D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE types[] = {
@@ -116,7 +118,9 @@ static const struct decoder_profile *lookup(UMD_DEVICE *dev, const GUID *guid)
 
 static UINT coded_size(const struct decoder_profile *p, UINT dimension)
 {
-	return p->codec == VDEC_CODEC_H264 ? (dimension + 15u) & ~15u : dimension;
+	if (p->codec == VDEC_CODEC_H264) return (dimension + 15u) & ~15u;
+	if (p->codec == VDEC_CODEC_HEVC) return (dimension + 63u) & ~63u;
+	return dimension;
 }
 
 static BOOL supports_size(const struct decoder_profile *p, UINT w, UINT h)
@@ -378,27 +382,27 @@ static BOOL picture(struct decoder *d)
 		return b[0].size == sizeof(DXVA_PicParams_VP9) && b[1].size == sizeof(DXVA_Slice_VPx_Short) &&
 		       dxva_vp9((void *)b[0].data, (void *)b[1].data, b[2].data, b[2].size, d->w, d->h, &unit, &len) &&
 		       decode(d, unit, len);
-	if (d->profile->codec == VDEC_CODEC_H264 && b[0].size == sizeof(DXVA_PicParams_H264) &&
-	    b[3].size == sizeof(DXVA_Qmatrix_H264) && b[1].size % sizeof(DXVA_Slice_H264_Short) == 0) {
-		struct bs_writer au = {0};
-		BOOL ok = dxva_h264_build(&au, (void *)b[0].data, (void *)b[3].data, (void *)b[1].data,
-					   b[1].size / sizeof(DXVA_Slice_H264_Short), b[2].data, b[2].size,
-					   d->coded_w, d->coded_h) && decode(d, au.buf, (UINT)au.len);
-		bs_free(&au);
-		return ok;
-	}
-	if (d->profile->codec == VDEC_CODEC_AV1 && b[0].size == sizeof(DXVA_PicParams_AV1) &&
-	    b[1].size % sizeof(DXVA_Tile_AV1) == 0) {
-		struct bs_writer au = {0};
+	if (b[0].size != d->profile->picture_bytes ||
+	    (b[3].data && b[3].size != d->profile->matrix_bytes)) return FALSE;
+	struct bs_writer au = {0};
+	BOOL ok = FALSE;
+	if (d->profile->codec == VDEC_CODEC_H264 && b[3].data && !(b[1].size % sizeof(DXVA_Slice_H264_Short)))
+		ok = dxva_h264_build(&au, (void *)b[0].data, (void *)b[3].data, (void *)b[1].data,
+				     b[1].size / sizeof(DXVA_Slice_H264_Short), b[2].data, b[2].size,
+				     d->coded_w, d->coded_h);
+	if (d->profile->codec == VDEC_CODEC_HEVC && !(b[1].size % sizeof(DXVA_Slice_HEVC_Short)))
+		ok = dxva_hevc_build(&au, (void *)b[0].data, (void *)b[3].data, (void *)b[1].data,
+				     b[1].size / sizeof(DXVA_Slice_HEVC_Short), b[2].data, b[2].size,
+				     d->coded_w, d->coded_h);
+	if (d->profile->codec == VDEC_CODEC_AV1 && !(b[1].size % sizeof(DXVA_Tile_AV1))) {
 		if (!d->av1) d->av1 = umd_alloc(sizeof(*d->av1));
 		if (!d->av1) return FALSE;
-		BOOL ok = dxva_av1_build(d->av1, &au, (void *)b[0].data, (void *)b[1].data,
-					  b[1].size / sizeof(DXVA_Tile_AV1), b[2].data, b[2].size, d->w, d->h) &&
-			  decode(d, au.buf, (UINT)au.len);
-		bs_free(&au);
-		return ok;
+		ok = dxva_av1_build(d->av1, &au, (void *)b[0].data, (void *)b[1].data,
+				    b[1].size / sizeof(DXVA_Tile_AV1), b[2].data, b[2].size, d->w, d->h);
 	}
-	return FALSE;
+	ok = ok && decode(d, au.buf, (UINT)au.len);
+	bs_free(&au);
+	return ok;
 }
 
 // Submissions can be split. Snapshot each range before the runtime can
@@ -426,8 +430,13 @@ static HRESULT submit(UMD_DEVICE *dev, struct decoder *d, UINT n,
 		d->buffers[idx].size = size;
 		umd_copy(d->buffers[idx].data, (BYTE *)r->cpu + offset, size);
 	}
-	for (UINT i = 0; i < buffer_count(d->profile); i++)
+	for (UINT i = 0; i < 3; i++)
 		if (!d->buffers[i].data) return S_OK;
+	if (d->profile->matrix_bytes && !d->buffers[3].data) {
+		// HEVC clients omit the matrix when scaling lists are off.
+		if (d->profile->codec != VDEC_CODEC_HEVC || d->buffers[0].size != sizeof(DXVA_PicParams_HEVC) ||
+		    ((const DXVA_PicParams_HEVC *)d->buffers[0].data)->scaling_list_enabled_flag) return S_OK;
+	}
 	if (!picture(d)) {
 		stop(d);
 		return E_FAIL;

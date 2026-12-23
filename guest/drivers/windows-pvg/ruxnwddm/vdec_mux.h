@@ -144,7 +144,7 @@ static enum video_result video_open(struct video_mux *m, uint32_t codec, uint32_
 
 static enum video_result video_probe(struct video_mux *m)
 {
-	static const uint32_t codecs[] = { VDEC_CODEC_VP9, VDEC_CODEC_AV1 };
+	static const uint32_t codecs[] = { VDEC_CODEC_VP9, VDEC_CODEC_AV1, VDEC_CODEC_HEVC };
 
 	// H.264 is a mandatory codec. An unsupported optional codec replies
 	// with an unstamped ERR, which cannot identify the new owner.

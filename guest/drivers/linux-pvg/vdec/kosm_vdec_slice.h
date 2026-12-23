@@ -97,6 +97,7 @@ static void bs_copy_bits(struct bs_writer *w, struct bs_reader *r, size_t bits) 
 
 struct slice_fix {
 	uint32_t pps_id;	/* the PPS the slice names */
+	uint32_t hevc_type;
 	bool b_slice;
 	bool rewrite;
 	size_t cut_at;		/* the bits [cut_at, cut_end) of the NAL give way */
@@ -209,7 +210,7 @@ static inline bool hevc_slice_look(const uint8_t *nal, size_t len, const VAPictu
 		if (dependent) return !r.bad && fix->pps_id < 64u;	/* the rest is the slice's before it */
 	}
 	br_u(&r, p->num_extra_slice_header_bits);
-	br_ue(&r);						/* slice_type */
+	fix->hevc_type = br_ue(&r);
 	if (p->slice_parsing_fields.bits.output_flag_present_flag) br_u(&r, 1);
 	if (nal_type != 19 && nal_type != 20) {			/* not an IDR */
 		br_u(&r, p->log2_max_pic_order_cnt_lsb_minus4 + 4u);
@@ -271,12 +272,9 @@ static void hevc_put_ref_pic_set(struct bs_writer *w, const VAPictureParameterBu
 }
 
 /* The slice with its reference picture set written out, as a whole NAL. */
-static inline bool hevc_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t len,
+static bool hevc_rewrite_plain(struct bs_writer *au, const uint8_t *plain, size_t n,
 			       const VAPictureParameterBufferHEVC *p, size_t data_byte,
 			       const struct slice_fix *fix) {
-	uint8_t *plain = BS_REALLOC(NULL, len);
-	if (!plain) return false;
-	size_t n = nal_unescape(plain, len, nal, len);
 	struct bs_reader r = { .buf = plain, .bits = n * 8u };
 	struct bs_writer w;
 	bs_init(&w);
@@ -299,6 +297,16 @@ static inline bool hevc_slice_rewrite(struct bs_writer *au, const uint8_t *nal, 
 	}
 	if (ok) bs_emit_nal(au, w.buf, 2, w.buf + 2, w.len - 2);
 	bs_free(&w);
+	return ok;
+}
+
+static inline bool hevc_slice_rewrite(struct bs_writer *au, const uint8_t *nal, size_t len,
+			       const VAPictureParameterBufferHEVC *p, size_t data_byte,
+			       const struct slice_fix *fix) {
+	uint8_t *plain = BS_REALLOC(NULL, len);
+	if (!plain) return false;
+	size_t n = nal_unescape(plain, len, nal, len);
+	bool ok = hevc_rewrite_plain(au, plain, n, p, data_byte, fix);
 	BS_FREE(plain);
 	return ok;
 }

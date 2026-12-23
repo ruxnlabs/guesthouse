@@ -8,6 +8,11 @@
 #include "../../guest/drivers/windows-pvg/ruxnwddm/vdec_mux.h"
 #include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_vp9.h"
 #include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_av1.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_hevc.h"
+
+_Static_assert(sizeof(DXVA_PicParams_AV1) == 912 && offsetof(DXVA_PicParams_AV1, format) == 284, "AV1 record layout");
+_Static_assert(offsetof(DXVA_PicParams_AV1, CurrPicTextureIndex) == 16, "AV1 texture index");
+_Static_assert(sizeof(DXVA_Slice_H264_Short) == 10 && sizeof(DXVA_Slice_HEVC_Short) == 10, "slice layout");
 static struct dxva_av1 a;
 
 static int transfer(void *ctx, int writing, void *data, uint32_t len)
@@ -103,7 +108,6 @@ uint64_t reference_hash(const uint8_t *bytes, uint32_t len)
 	return hash;
 }
 
-#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_nal.h"
 // SPS and PPS of the progressive High test stream made in dxva-nal.py.
 int h264(const DXVA_Slice_H264_Short *s, uint32_t count, const uint8_t *bits, uint32_t size, uint8_t *nv12)
 {
@@ -123,6 +127,41 @@ int h264(const DXVA_Slice_H264_Short *s, uint32_t count, const uint8_t *bits, ui
 	d.deblocking_filter_control_present_flag = 1;
 	struct bs_writer au = {0};
 	int ok = dxva_h264_build(&au, &d, &q, s, count, bits, size, w, h) && picture(au.buf, au.len, nv12);
+	bs_free(&au);
+	return ok;
+}
+
+int hevc(const DXVA_Slice_HEVC_Short *s, uint32_t count, const uint8_t *bits, uint32_t size,
+	 uint8_t *nv12, const int32_t *refs)
+{
+	DXVA_PicParams_HEVC d = {0};
+	d.PicWidthInMinCbsY = w / 8;
+	d.PicHeightInMinCbsY = h / 8;
+	d.chroma_format_idc = 1;
+	d.log2_max_pic_order_cnt_lsb_minus4 = d.sps_max_dec_pic_buffering_minus1 = 4;
+	d.log2_diff_max_min_luma_coding_block_size = d.log2_diff_max_min_transform_block_size = 3;
+	d.sample_adaptive_offset_enabled_flag = d.sps_temporal_mvp_enabled_flag = 1;
+	d.strong_intra_smoothing_enabled_flag = d.sign_data_hiding_enabled_flag = 1;
+	d.cu_qp_delta_enabled_flag = d.diff_cu_qp_delta_depth = 1;
+	d.weighted_pred_flag = d.pps_loop_filter_across_slices_enabled_flag = 1;
+	if (refs) {
+		d.num_short_term_ref_pic_sets = 1;
+		memset(d.RefPicList, 0xff, sizeof(d.RefPicList));
+		memset(d.RefPicSetStCurrBefore, 0xff, sizeof(d.RefPicSetStCurrBefore));
+		memset(d.RefPicSetStCurrAfter, 0xff, sizeof(d.RefPicSetStCurrAfter));
+		memset(d.RefPicSetLtCurr, 0xff, sizeof(d.RefPicSetLtCurr));
+		unsigned neg = 0, pos = 0;
+		for (int i = 0; i < 15 && refs[i]; ++i) {
+			d.RefPicList[i].bPicEntry = (uint8_t)i;
+			d.PicOrderCntValList[i] = refs[i];
+			if (!refs[i + 15]) continue;
+			if (refs[i] < 0 && neg < 8) d.RefPicSetStCurrBefore[neg++] = (uint8_t)i;
+			else if (refs[i] > 0 && pos < 8) d.RefPicSetStCurrAfter[pos++] = (uint8_t)i;
+			else return 0;
+		}
+	}
+	struct bs_writer au = {0};
+	int ok = dxva_hevc_build(&au, &d, NULL, s, count, bits, size, w, h) && picture(au.buf, au.len, nv12);
 	bs_free(&au);
 	return ok;
 }

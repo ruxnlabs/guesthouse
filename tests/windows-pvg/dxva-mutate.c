@@ -6,7 +6,7 @@
 #include "dxva-types.h"
 #include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_vp9.h"
 #include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_av1.h"
-#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_nal.h"
+#include "../../guest/drivers/windows-pvg/ruxnwddm/dxva_hevc.h"
 
 static uint32_t seed = 0x34654387u;
 static uint32_t random_word(void)
@@ -87,9 +87,34 @@ int main(void)
 		bits[0] = (i & 2) ? 0x65 : 0x41;
 		dxva_h264_build(&au, &h264, &m, &slice, 1, bits, sizeof(bits), 128, 96);
 		bs_free(&au);
+		DXVA_PicParams_HEVC hevc = {0};
+		DXVA_Qmatrix_HEVC iq;
+		DXVA_Slice_HEVC_Short hs = { .SliceBytesInBuffer = sizeof(bits) };
+		memset(&iq, 16, sizeof(iq));
+		hevc.chroma_format_idc = 1;
+		hevc.PicWidthInMinCbsY = 16;
+		hevc.PicHeightInMinCbsY = 12;
+		hevc.log2_diff_max_min_luma_coding_block_size = 3;
+		hevc.num_short_term_ref_pic_sets = i & 1;
+		hevc.scaling_list_enabled_flag = (i >> 1) & 1;
+		hevc.weighted_pred_flag = hevc.weighted_bipred_flag = 1;
+		hevc.sample_adaptive_offset_enabled_flag = hevc.sps_temporal_mvp_enabled_flag = 1;
+		memset(hevc.RefPicSetStCurrBefore, 0xff, 8);
+		memset(hevc.RefPicSetStCurrAfter, 0xff, 8);
+		memset(hevc.RefPicSetLtCurr, 0xff, 8);
+		hevc.RefPicSetStCurrBefore[0] = 0;
+		hevc.PicOrderCntValList[0] = -1;
+		if (i & 4) mutate(&hs, sizeof(hs));
+		mutate(&hevc, sizeof(hevc));
+		mutate(&iq, sizeof(iq));
+		bits[0] = 2;
+		bits[1] = 1;
+		if (i % 3) bits[2] = 0xd0;
+		dxva_hevc_build(&au, &hevc, &iq, &hs, 1, bits, sizeof(bits), 128, 96);
+		bs_free(&au);
 		bits[0] = 0x82;
 	}
 	av1_forget(&a.state);
 	assert(written > 1000);
-	printf("250000 VP9, AV1 and H.264 mutations, %u AV1 units written\n", written);
+	printf("250000 VP9, AV1, H.264 and HEVC mutations, %u AV1 units written\n", written);
 }

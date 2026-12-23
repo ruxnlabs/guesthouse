@@ -286,7 +286,7 @@ static void nv12_upload_slice(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, cons
 void umd_nv12_decoded(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const BYTE *data, UINT w, UINT h)
 {
 	D3D10_DDI_BOX box = {0};
-	// A progressive H.264 picture can include macroblock padding.
+	// H.264 and HEVC can include padding to a coding block.
 	box.right = min(w, dst->width);
 	box.bottom = min(h, dst->height);
 	box.back = 1;

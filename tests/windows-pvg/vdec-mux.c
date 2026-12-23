@@ -97,7 +97,8 @@ int main(void)
 	h.old = 0;
 	h.prefix = 2;
 	h.av1_missing = 1;
-	assert(video_probe(&m) == VIDEO_OK && !h.count && m.profiles == (VIDEO_BIT(VDEC_CODEC_VP9) | VIDEO_BIT(VDEC_CODEC_H264)));
+	assert(video_probe(&m) == VIDEO_OK && !h.count);
+	assert(m.profiles == (VIDEO_BIT(VDEC_CODEC_VP9) | VIDEO_BIT(VDEC_CODEC_H264) | VIDEO_BIT(VDEC_CODEC_HEVC)));
 	video_reset(&m);
 	h.av1_missing = 0;
 	assert(video_probe(&m) == VIDEO_OK && !h.count && (m.profiles & VIDEO_BIT(VDEC_CODEC_AV1)));
