@@ -340,7 +340,9 @@ impl NvmeStats {
     #[inline]
     pub(super) fn enter_op(&self) {
         let cur = self.inflight_ops.fetch_add(1, Ordering::Relaxed) + 1;
-        self.peak_inflight_ops.fetch_max(cur, Ordering::Relaxed);
+        if cur > self.peak_inflight_ops.load(Ordering::Relaxed) {
+            self.peak_inflight_ops.fetch_max(cur, Ordering::Relaxed);
+        }
     }
 
     #[inline]

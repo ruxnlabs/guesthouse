@@ -281,6 +281,7 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	KeInitializeSpinLock(&ctx->wait_lock);
 	InitializeListHead(&ctx->waiter_list);
 	InitializeListHead(&ctx->binds);
+	InitializeListHead(&ctx->close_link);
 	InitializeListHead(&ctx->reap_link);
 	ctx->refs = 1;
 	ctx->queues = queues;
@@ -755,7 +756,10 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 	ctx_unmap_block(ctx);
 
 	kosm_ctx_hold(ctx);
-	kosm_reap_add_ctx(kosm, ctx);
+	if (close_sent || kosm_helper_gone(kosm))
+		kosm_reap_add_ctx(kosm, ctx);
+	else
+		kosm_reap_add_pending_close(kosm, ctx);
 	kosm_ctx_drop(ctx);
 }
 

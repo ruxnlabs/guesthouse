@@ -139,13 +139,11 @@ static void sleep_for(struct umd_frame_cap *cap, ULONGLONG ticks)
 	Sleep((DWORD)(ticks * 1000 / ticks_a_second));
 }
 
-void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
+static void wait_locked(struct umd_frame_cap *cap, UINT flip_interval, LONGLONG catchup_div)
 {
 	LONGLONG now, period, due;
 	UINT fps;
 
-	if (!cap)
-		return;
 	InitOnceExecuteOnce(&setting_once, read_setting, NULL, NULL);
 	if (!setting)
 		return;
@@ -162,29 +160,57 @@ void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
 		sleep_for(cap, (ULONGLONG)(due - now));
 		now = now_ticks();
 	}
-	// Only the timer's own lateness is made up for, not a slow frame.
-	cap->next = (!due || now - due >= period / 8) ? now + period : due + period;
+	// D3D12 only makes up for the timer's own lateness, not a slow frame; D3D11 keeps period.
+	cap->next = (!due || now - due >= period / catchup_div) ? now + period : due + period;
+}
+
+void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
+{
+	if (!cap)
+		return;
+	AcquireSRWLockExclusive(&cap->lock);
+	wait_locked(cap, flip_interval, 1);
+	ReleaseSRWLockExclusive(&cap->lock);
 }
 
 void umd_frame_cap_turn(struct umd_frame_cap *cap)
 {
-	if (cap && InterlockedExchange(&cap->owed, 0))
-		umd_frame_cap_wait(cap, cap->interval);
+	if (!cap)
+		return;
+	AcquireSRWLockExclusive(&cap->lock);
+	if (cap->owed) {
+		UINT interval = cap->interval;
+
+		cap->owed = 0;
+		wait_locked(cap, interval, 8);
+	}
+	ReleaseSRWLockExclusive(&cap->lock);
 }
 
 void umd_frame_cap_owe(struct umd_frame_cap *cap, UINT flip_interval)
 {
 	if (!cap)
 		return;
-	umd_frame_cap_turn(cap);	// two presents with no submit between
+	AcquireSRWLockExclusive(&cap->lock);
+	if (cap->owed) {
+		UINT prev = cap->interval;
+
+		cap->owed = 0;
+		wait_locked(cap, prev, 8);	// two presents with no submit between
+	}
 	cap->interval = flip_interval;
-	InterlockedExchange(&cap->owed, 1);
+	cap->owed = 1;
+	ReleaseSRWLockExclusive(&cap->lock);
 }
 
 void umd_frame_cap_end(struct umd_frame_cap *cap)
 {
-	if (cap && cap->timer) {
+	if (!cap)
+		return;
+	AcquireSRWLockExclusive(&cap->lock);
+	if (cap->timer) {
 		CloseHandle(cap->timer);
 		cap->timer = NULL;
 	}
+	ReleaseSRWLockExclusive(&cap->lock);
 }

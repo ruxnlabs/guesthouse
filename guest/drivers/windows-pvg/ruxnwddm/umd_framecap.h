@@ -11,10 +11,11 @@
 
 // One a presenting device (Direct3D 11) or queue (Direct3D 12).
 struct umd_frame_cap {
-	LONGLONG next;		// QPC ticks: when the next present may go; 0 before the first
-	HANDLE timer;		// a high-resolution waitable timer, made at the first wait
-	volatile LONG owed;	// D3D12: a present went out, its wait is still due
-	UINT interval;		// that present's flip interval
+	SRWLOCK lock;	// serializes next, timer, owed, and interval across threads (SRWLOCK_INIT == 0)
+	LONGLONG next;	// QPC ticks: when the next present may go; 0 before the first
+	HANDLE timer;	// a high-resolution waitable timer, made at the first wait
+	LONG owed;	// D3D12: a present went out, its wait is still due
+	UINT interval;	// that present's flip interval
 };
 
 // flip_interval is the present's DXGI_DDI_FLIP_INTERVAL_TYPE.

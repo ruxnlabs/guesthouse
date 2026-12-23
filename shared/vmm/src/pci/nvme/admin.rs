@@ -175,7 +175,10 @@ impl NvmeCore {
         let iv = ((cmd.dw11 >> 16) & 0xffff) as u16;
         let prp1 = cmd.prp1;
 
-        let cc = self.ctrl.lock().unwrap().cc;
+        let (cc, max_cqs) = {
+            let st = self.ctrl.lock().unwrap();
+            (st.cc, st.negotiated_ncq)
+        };
         let iosqes = (cc >> CC_IOSQES_SHIFT) & CC_IOSQES_MASK;
         let iocqes = (cc >> CC_IOCQES_SHIFT) & CC_IOCQES_MASK;
         if (iosqes != 0 && iosqes != 6) || (iocqes != 0 && iocqes != 4) {
@@ -206,6 +209,10 @@ impl NvmeCore {
         {
             let mut db = self.doorbells.write().unwrap();
             if db.cqs[idx].is_some() {
+                return NVME_INVALID_QID | NVME_DNR;
+            }
+            let active_cqs = db.cqs[1..].iter().flatten().count();
+            if active_cqs >= usize::from(max_cqs) {
                 return NVME_INVALID_QID | NVME_DNR;
             }
             db.cqs[idx] = Some(Arc::new(CompletionQueue::new(
@@ -278,9 +285,14 @@ impl NvmeCore {
 
         let sq_idx = usize::from(sqid);
         let cq_idx = usize::from(cqid);
+        let max_sqs = self.ctrl.lock().unwrap().negotiated_nsq;
         let cq = {
             let db = self.doorbells.read().unwrap();
             if db.io_sqs[sq_idx].is_some() {
+                return NVME_INVALID_QID | NVME_DNR;
+            }
+            let active_sqs = db.io_sqs[1..].iter().flatten().count();
+            if active_sqs >= usize::from(max_sqs) {
                 return NVME_INVALID_QID | NVME_DNR;
             }
             let Some(ref cq) = db.cqs[cq_idx] else {

@@ -871,6 +871,32 @@ fn fid_number_of_queues_clamps_independently_and_resets() {
     assert_eq!(h.nvme.core.stats.fid07_granted_nsq.load(Ordering::Relaxed), 3);
     assert_eq!(h.nvme.core.stats.fid07_granted_ncq.load(Ordering::Relaxed), 2);
 
+    // Enforce negotiated CQ limit (2 granted on a 4-queue controller).
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ1_GPA, 0, 1 | (7 << 16), 0x3 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ2_GPA, 0, 2 | (7 << 16), 0x3 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ2_GPA + 0x1000, 0, 3 | (7 << 16), 0x3 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_INVALID_QID | NVME_DNR);
+
+    // Enforce negotiated SQ limit (3 granted on a 4-queue controller) and reuse after delete.
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ1_GPA, 0, 1 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) = h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA, 0, 2 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA + 0x1000, 0, 3 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA + 0x2000, 0, 4 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_INVALID_QID | NVME_DNR);
+    let (_, st) = h.submit_admin(ADM_DELETE_IO_SQ, 0, 0, 0, 1, 0, 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+    let (_, st) =
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ2_GPA + 0x2000, 0, 4 | (7 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+
     // Controller reset restores default max queues.
     h.reg_write(REG_CC, 4, 0);
     h.enable_controller(0);

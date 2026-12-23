@@ -173,8 +173,9 @@ impl IrqCoordinator {
     #[inline]
     fn try_raise_msix(&self, vector: u16) -> bool {
         if self.msix.is_enabled() {
-            self.stats.msix_irqs.fetch_add(1, Ordering::Relaxed);
-            self.msix.raise(vector, self.irq_sink.as_ref());
+            if self.msix.raise(vector, self.irq_sink.as_ref()) {
+                self.stats.msix_irqs.fetch_add(1, Ordering::Relaxed);
+            }
             true
         } else {
             false

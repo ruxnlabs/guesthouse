@@ -305,74 +305,157 @@ fn pending_ipv6_syn_defers_syn_ack_handles_dup_rst_and_timeout() {
 
 #[test]
 fn idle_hostfwd_connection_survives_300s_reaper() {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::socket::tcp::State as TcpState;
+    use smoltcp::wire::{
+        EthernetFrame, EthernetProtocol, EthernetRepr, Ipv4Packet, Ipv4Repr, IpProtocol,
+        TcpControl, TcpPacket, TcpRepr,
+    };
+
+    fn make_ipv4_tcp(
+        src_mac: EthernetAddress,
+        dst_mac: EthernetAddress,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: Option<u32>,
+        control: TcpControl,
+    ) -> Vec<u8> {
+        let tcp = TcpRepr {
+            src_port,
+            dst_port,
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|a| smoltcp::wire::TcpSeqNumber(a as i32)),
+            window_len: 16384,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: src_ip.into(),
+            dst_addr: dst_ip.into(),
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let eth = EthernetRepr { src_addr: src_mac, dst_addr: dst_mac, ethertype: EthernetProtocol::Ipv4 };
+        let mut buf = vec![0u8; eth.buffer_len() + ip.buffer_len() + tcp.buffer_len()];
+        let mut ef = EthernetFrame::new_unchecked(&mut buf);
+        eth.emit(&mut ef);
+        let mut ipf = Ipv4Packet::new_unchecked(ef.payload_mut());
+        ip.emit(&mut ipf, &ChecksumCapabilities::default());
+        let mut tpf = TcpPacket::new_unchecked(ipf.payload_mut());
+        tcp.emit(&mut tpf, &ip.src_addr.into(), &ip.dst_addr.into(), &ChecksumCapabilities::default());
+        buf
+    }
+
+    fn establish(
+        nat: &mut Nat,
+        guest_port: u16,
+        gw_port: u16,
+        is_hostfwd: bool,
+    ) -> (usize, smoltcp::iface::SocketHandle) {
+        let mut sock = super::smol::new_smoltcp_tcp_socket(16 * 1024);
+        let remote = IpEndpoint::new(IpAddress::Ipv4(crate::net::dhcp_dns::GUEST_IPV4), guest_port);
+        let local = IpEndpoint::new(IpAddress::Ipv4(crate::net::dhcp_dns::GW_IPV4), gw_port);
+        sock.connect(nat.engine.iface.context(), remote, local).unwrap();
+        let sh = nat.engine.sockets.add(sock);
+        let id = nat.engine.alloc_id();
+        let tuple = TcpFourTuple {
+            guest_ip: IpAddr::V4(crate::net::dhcp_dns::GUEST_IPV4),
+            guest_port,
+            remote_ip: IpAddr::V4(crate::net::dhcp_dns::GW_IPV4),
+            remote_port: gw_port,
+        };
+        nat.engine.tcp_tuples.insert(tuple, id);
+        nat.engine.tcp_conns.insert(
+            id,
+            TcpConn {
+                smol_handle: sh,
+                host_fd: None,
+                tuple,
+                buf_bytes: 0,
+                connecting: false,
+                pending_syn: None,
+                is_hostfwd,
+                expected_unix_uid: None,
+                read_armed: false,
+                write_armed: false,
+                host_eof: false,
+                guest_eof: false,
+                in_ready_queue: false,
+                dns_filter: None,
+                last_activity: Instant::now(),
+            },
+        );
+        // Drive 3-way handshake: SYN (from NAT) -> SYN-ACK (from guest) -> ACK (from NAT).
+        let syns = nat.answers();
+        let syn_seq = syns
+            .iter()
+            .find_map(|f| {
+                let ef = EthernetFrame::new_checked(f).ok()?;
+                if ef.ethertype() != EthernetProtocol::Ipv4 {
+                    return None;
+                }
+                let ip = Ipv4Packet::new_checked(ef.payload()).ok()?;
+                if ip.next_header() != IpProtocol::Tcp {
+                    return None;
+                }
+                let tp = TcpPacket::new_checked(ip.payload()).ok()?;
+                if tp.dst_port() == guest_port && tp.src_port() == gw_port && tp.syn() {
+                    Some(tp.seq_number().0 as u32)
+                } else {
+                    None
+                }
+            })
+            .expect("expected outbound SYN from smoltcp");
+        let syn_ack = make_ipv4_tcp(
+            nat.engine.guest_mac,
+            GW_MAC,
+            crate::net::dhcp_dns::GUEST_IPV4,
+            crate::net::dhcp_dns::GW_IPV4,
+            guest_port,
+            gw_port,
+            1000,
+            Some(syn_seq.wrapping_add(1)),
+            TcpControl::Syn,
+        );
+        nat.engine.process_guest_frame(&syn_ack);
+        let _ = nat.answers();
+        assert_eq!(
+            nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(sh).state(),
+            TcpState::Established
+        );
+        (id, sh)
+    }
+
     let mut nat = Nat::new(true);
-    let mut sock = super::smol::new_smoltcp_tcp_socket(16 * 1024);
-    let remote = IpEndpoint::new(IpAddress::Ipv4(crate::net::dhcp_dns::GUEST_IPV4), 22);
-    let local = IpEndpoint::new(IpAddress::Ipv4(crate::net::dhcp_dns::GW_IPV4), 45_000);
-    sock.connect(nat.engine.iface.context(), remote, local).unwrap();
-    let sh = nat.engine.sockets.add(sock);
-    let id = nat.engine.alloc_id();
-    let tuple = TcpFourTuple {
-        guest_ip: IpAddr::V4(crate::net::dhcp_dns::GUEST_IPV4),
-        guest_port: 22,
-        remote_ip: IpAddr::V4(crate::net::dhcp_dns::GW_IPV4),
-        remote_port: 45_000,
-    };
-    nat.engine.tcp_tuples.insert(tuple, id);
-    nat.engine.tcp_conns.insert(
-        id,
-        TcpConn {
-            smol_handle: sh,
-            host_fd: None,
-            tuple,
-            buf_bytes: 0,
-            connecting: false,
-            pending_syn: None,
-            is_hostfwd: true,
-            expected_unix_uid: None,
-            read_armed: false,
-            write_armed: false,
-            host_eof: false,
-            guest_eof: false,
-            in_ready_queue: false,
-            dns_filter: None,
-            last_activity: Instant::now() - Duration::from_secs(360),
-        },
+    let (hostfwd_id, hostfwd_sh) = establish(&mut nat, 22, 45_000, true);
+    let (normal_id, normal_sh) = establish(&mut nat, 8080, 45_001, false);
+    assert_eq!(
+        nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(hostfwd_sh).keep_alive(),
+        Some(smoltcp::time::Duration::from_secs(30))
     );
-    // Verify ESTABLISHED hostfwd survives 360s idle while non-hostfwd is aborted at 300s.
-    let mut sock2 = super::smol::new_smoltcp_tcp_socket(16 * 1024);
-    let _ = sock2.listen(IpEndpoint::new(IpAddress::Ipv4(crate::net::dhcp_dns::GW_IPV4), 8080));
-    let sh2 = nat.engine.sockets.add(sock2);
-    let id2 = nat.engine.alloc_id();
-    let tuple2 = TcpFourTuple {
-        guest_ip: IpAddr::V4(crate::net::dhcp_dns::GUEST_IPV4),
-        guest_port: 55_000,
-        remote_ip: IpAddr::V4(crate::net::dhcp_dns::GW_IPV4),
-        remote_port: 8080,
-    };
-    nat.engine.tcp_tuples.insert(tuple2, id2);
-    nat.engine.tcp_conns.insert(
-        id2,
-        TcpConn {
-            smol_handle: sh2,
-            host_fd: None,
-            tuple: tuple2,
-            buf_bytes: 0,
-            connecting: false,
-            pending_syn: None,
-            is_hostfwd: false,
-            expected_unix_uid: None,
-            read_armed: false,
-            write_armed: false,
-            host_eof: false,
-            guest_eof: false,
-            in_ready_queue: false,
-            dns_filter: None,
-            last_activity: Instant::now() - Duration::from_secs(360),
-        },
+    assert_eq!(
+        nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(normal_sh).keep_alive(),
+        Some(smoltcp::time::Duration::from_secs(30))
     );
-    assert!(nat.engine.tcp_conns[&id].is_hostfwd);
-    assert!(!nat.engine.tcp_conns[&id2].is_hostfwd);
+
+    let aged = Instant::now() - Duration::from_secs(360);
+    nat.engine.tcp_conns.get_mut(&hostfwd_id).unwrap().last_activity = aged;
+    nat.engine.tcp_conns.get_mut(&normal_id).unwrap().last_activity = aged;
     nat.engine.reap_closed_tcp();
-    assert!(!nat.engine.tcp_conns.contains_key(&id2));
+
+    assert!(nat.engine.tcp_conns.contains_key(&hostfwd_id), "hostfwd ESTABLISHED must survive 360s idle");
+    assert_eq!(
+        nat.engine.sockets.get::<smoltcp::socket::tcp::Socket>(hostfwd_sh).state(),
+        TcpState::Established
+    );
+    assert!(!nat.engine.tcp_conns.contains_key(&normal_id), "non-hostfwd ESTABLISHED must be reaped at 300s");
 }

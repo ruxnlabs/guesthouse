@@ -571,7 +571,6 @@ fn net_bridge_worker_main(
     let mut tx_frame = Vec::with_capacity(buf_cap);
     let mut rx_frame = Vec::with_capacity(buf_cap);
     let mut held_tx: Option<u16> = None;
-    let mut retried_tx = false;
     let mut has_pending_rx = false;
 
     while !stop.load(Ordering::Acquire) {
@@ -602,7 +601,6 @@ fn net_bridge_worker_main(
                 break;
             }
             tx_q.push_used_no_notify(&mem, head, 0);
-            retried_tx = false;
             tx_count += 1;
         }
         if tx_count > 0 && tx_q.should_notify_since(&mem, old_tx_used) {
@@ -640,21 +638,29 @@ fn net_bridge_worker_main(
             break;
         }
 
-        // 3. Re-arm coalesced helper RX IRQs + VirtIO EVENT_IDX and verify no late TX/RX arrived
-        //    before blocking (Dekker protocol: 0 lost wakeups, 0 idle wakeups/s).
+        // 3. Re-arm coalesced helper RX/TX-drain IRQs + VirtIO EVENT_IDX and recheck any
+        //    held TX frame before blocking (Dekker protocol: 0 lost wakeups, 0 idle wakeups/s).
         bridge.arm_rx_irq();
         tx_q.arm_notification(&mem);
         rx_q.arm_notification(&mem);
-        let retry_tx = held_tx.is_some() && !std::mem::replace(&mut retried_tx, true);
+        if let Some(head) = held_tx {
+            if bridge.push_frame(&tx_frame[VIRTIO_NET_HDR_LEN..]) != FramePush::Full {
+                held_tx = None;
+                let retry_old_used = tx_q.next_used;
+                tx_q.push_used_no_notify(&mem, head, 0);
+                if tx_q.should_notify_since(&mem, retry_old_used) {
+                    interrupt.notify_queue(1);
+                }
+                continue;
+            }
+        }
         if tx_count >= TX_BATCH_LIMIT
             || rx_count >= RX_BATCH_LIMIT
-            || retry_tx
             || (held_tx.is_none() && tx_q.has_avail(&mem))
             || ((has_pending_rx || bridge.has_rx_frames()) && rx_q.has_avail(&mem))
         {
             continue;
         }
-        retried_tx = false;
 
         let _ = kq.wait(&mut events, None);
     }
