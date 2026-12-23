@@ -16,10 +16,16 @@
 - (NSWindowOcclusionState)occlusionState { return self.coveredForTest ? 0 : NSWindowOcclusionStateVisible; }
 @end
 
-@interface GHFixtureWindow : NSWindow
+static int fixtureSendKeyUps;
+@interface GHFixtureWindow : NSPanel
 @end
 @implementation GHFixtureWindow
 - (BOOL)isKeyWindow { return YES; }
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyUp) fixtureSendKeyUps++;
+    [super sendEvent:event];
+}
 @end
 
 @interface TestView : NSView
@@ -30,7 +36,8 @@
 
 static int repaints;
 static BOOL anyCells;
-static int resized, focused, closed, minimized, restored, clicked, keys, ups, wakes;
+static int resized, focused, closed, minimized, restored, clicked, keys, keyPresses, ups, wakes;
+static bool lastKeyRepeat;
 static int flagEvents, pointEvents;
 static uint16_t lastFlagCode;
 static uint64_t lastFlagVal;
@@ -80,8 +87,14 @@ static void on_scroll(void *ctx, double dx, double dy, bool p, uint32_t g) { (vo
 static void on_ptr_in(void *ctx, bool in, double x, double y) { (void)ctx; (void)in; (void)x; (void)y; }
 static void click(void *ctx, int button, bool down) { (void)ctx; (void)button; if (down) clicked++; }
 static void key(void *ctx, uint16_t code, bool down, bool repeat) {
-    (void)ctx; (void)code; (void)repeat;
-    if (down) keys++; else ups++;
+    (void)ctx; (void)code;
+    if (down) {
+        keys++;
+        lastKeyRepeat = repeat;
+        if (!repeat) keyPresses++;
+    } else {
+        ups++;
+    }
 }
 static char *on_pins(const char *folder) { (void)folder; return strdup("{}"); }
 
@@ -156,8 +169,11 @@ int main(void) {
         layout(@[explorer, editor]);
         NSWindow *b = windows[@"2"];
 
-        GHFixtureWindow *fixture = [[GHFixtureWindow alloc] initWithContentRect:NSMakeRect(0, 0, 250, 100)
-            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        GHFixtureWindow *fixture = [[GHFixtureWindow alloc] initWithContentRect:NSMakeRect(-10000, -10000, 250, 100)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        fixture.becomesKeyOnlyIfNeeded = NO;
+        fixture.alphaValue = 0;
         fixture.releasedWhenClosed = NO;
         GHCellView *input = [[GHCellView alloc] initWithFrame:fixture.contentView.bounds];
         input.cb = tv.cb;
@@ -171,7 +187,8 @@ int main(void) {
 #include "osmose.inc"
 #include "osmose_hostile.inc"
 #else
-        (void)b; (void)fixture; (void)input; (void)wakes;
+        (void)b; (void)fixture; (void)input; (void)wakes; (void)keyPresses; (void)lastKeyRepeat;
+        (void)fixtureSendKeyUps;
         (void)flagEvents; (void)pointEvents; (void)lastFlagCode; (void)lastFlagVal;
         (void)lastPointX; (void)lastPointY; (void)lastPointW; (void)lastPointH;
 #endif
