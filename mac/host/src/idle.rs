@@ -93,17 +93,18 @@ fn next_sync_id() -> u64 {
 type GuestSignals = (Signal<Input>, Signal<u32>, Signal<Vec<PowerRequest>>, Option<Signal<u64>>);
 
 fn parse_guest_idle(socket: &Path) -> GuestSignals {
-    let reply = match guest_channel::call(socket, &json!({ "op": "idle", "sync_id": next_sync_id() }), RPC_TIMEOUT) {
-        Ok(reply) => reply,
-        Err(why) => {
-            return (
-                Err(Unread::new(&why)),
-                Err(Unread::new(&why)),
-                Err(Unread::new(&why)),
-                Some(Err(Unread::new(&why))),
-            );
-        }
-    };
+    let reply =
+        match guest_channel::call(socket, &json!({ "op": "idle", "sync_id": next_sync_id() }), RPC_TIMEOUT) {
+            Ok(reply) => reply,
+            Err(why) => {
+                return (
+                    Err(Unread::new(&why)),
+                    Err(Unread::new(&why)),
+                    Err(Unread::new(&why)),
+                    Some(Err(Unread::new(&why))),
+                );
+            }
+        };
     let (input, sessions, power, network) = parse_guest_reply(&reply);
     let network = network.unwrap_or_else(|| query_guest_network(socket));
     (input, sessions, power, Some(network))
@@ -131,9 +132,7 @@ fn parse_guest_reply(reply: &Value) -> GuestSignals {
     let power = parse_power(&power_lines);
 
     let network = reply.get("network_bytes").map(|value| {
-        value
-            .as_u64()
-            .ok_or_else(|| Unread::new("the guest agent did not report valid network traffic"))
+        value.as_u64().ok_or_else(|| Unread::new("the guest agent did not report valid network traffic"))
     });
 
     (input, sessions, power, network)
@@ -163,7 +162,11 @@ fn parse_network_report(text: &str) -> Signal<u64> {
 
 /// Reads the host CPU and guest signals for `id`, sampling CPU before talking to the guest so
 /// the guest's answer does not count as its own load. Returns `(guest_label, reading)`.
-pub fn read_idle(machines: &Path, id: &str, sample_window: Duration) -> Result<(String, IdleReading), String> {
+pub fn read_idle(
+    machines: &Path,
+    id: &str,
+    sample_window: Duration,
+) -> Result<(String, IdleReading), String> {
     let machine = store::find(machines, id)?;
     let (guest_kind, guest_label) = if machine.kind == WINDOWS {
         (GuestKind::Windows, "a Windows guest")

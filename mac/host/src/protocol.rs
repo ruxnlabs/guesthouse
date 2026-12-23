@@ -2,8 +2,8 @@
 //! The words the app and the agent speak: one JSON object per line, in both directions, the
 //! same over the Unix socket and over XPC (which carries each line as a string). Version 1.
 
-use crate::state::Status;
 pub use crate::rest::ContinueFor;
+use crate::state::Status;
 use serde::{Deserialize, Serialize};
 
 /// Osmose viewer or launch state reported to the agent for automatic rest.
@@ -662,8 +662,8 @@ mod tests {
         let cont =
             parse_request(r#"{"v":1,"id":2,"op":"continue","machine":"w","for_apps":"open_app"}"#).unwrap();
         assert_eq!(cont.op, Op::Continue { machine: "w".into(), for_apps: Some(ContinueFor::OpenApp) });
-        let wake =
-            parse_request(r#"{"v":1,"id":3,"op":"continue","machine":"w","for_apps":"wake_window"}"#).unwrap();
+        let wake = parse_request(r#"{"v":1,"id":3,"op":"continue","machine":"w","for_apps":"wake_window"}"#)
+            .unwrap();
         assert_eq!(wake.op, Op::Continue { machine: "w".into(), for_apps: Some(ContinueFor::WakeWindow) });
         for (word, want) in [
             ("empty", AppWindowsState::Empty),

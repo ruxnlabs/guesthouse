@@ -335,17 +335,32 @@ impl Input {
             let want_left = (flags & left_mask) != 0;
             let want_right = (flags & right_mask) != 0;
             if want_left || want_right {
-                if want_left && !has_left && let Some((q, l)) = self.key_change(left, true) {
+                if want_left
+                    && !has_left
+                    && let Some((q, l)) = self.key_change(left, true)
+                {
                     out.push((q, l, true));
-                } else if !want_left && has_left && let Some((q, l)) = self.key_change(left, false) {
+                } else if !want_left
+                    && has_left
+                    && let Some((q, l)) = self.key_change(left, false)
+                {
                     out.push((q, l, false));
                 }
-                if want_right && !has_right && let Some((q, l)) = self.key_change(right, true) {
+                if want_right
+                    && !has_right
+                    && let Some((q, l)) = self.key_change(right, true)
+                {
                     out.push((q, l, true));
-                } else if !want_right && has_right && let Some((q, l)) = self.key_change(right, false) {
+                } else if !want_right
+                    && has_right
+                    && let Some((q, l)) = self.key_change(right, false)
+                {
                     out.push((q, l, false));
                 }
-            } else if !has_left && !has_right && let Some((q, l)) = self.key_change(left, true) {
+            } else if !has_left
+                && !has_right
+                && let Some((q, l)) = self.key_change(left, true)
+            {
                 out.push((q, l, true));
             }
         }

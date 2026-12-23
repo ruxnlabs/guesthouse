@@ -203,7 +203,8 @@ impl Agent {
                 && !slot.resume_pending
                 && !slot.install.is_running()
                 && !slot.snapshotting;
-            let after = rest::after_last_window(machine.on_close, slot.for_apps, slot.install.is_running(), true);
+            let after =
+                rest::after_last_window(machine.on_close, slot.for_apps, slot.install.is_running(), true);
             let may_commit = still_eligible
                 && after != After::Nothing
                 && slot.rest.finish_check(epoch, now, wait, STALE_AFTER, true);
