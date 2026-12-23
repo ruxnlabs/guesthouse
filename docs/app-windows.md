@@ -44,11 +44,11 @@ The viewer consumes one rmframes subscription and uses one Metal command buffer 
 
 ### Mac limits
 
-The viewer accepts up to 32 windows including menus and dialogs, with a combined visible area of 16,777,216 guest pixels and a maximum monitor dimension of 8192 pixels. If a layout exceeds these limits, use **Show Screen** to close unused windows before trying again. The Start menu list holds up to 2048 entries and the Dock menu up to 64 pinned shortcuts per machine.
+The viewer accepts up to 32 windows including menus and dialogs, with a combined visible area of 29,491,200 guest pixels (twice the largest desktop) and a maximum monitor dimension of 8192 pixels. If a layout exceeds these limits, use **Show Screen** to close unused windows before trying again. The Start menu list holds up to 2048 entries and the Dock menu up to 64 pinned shortcuts per machine.
 
 The windows share one guest monitor and a single keyboard focus. Click a window or select its title in the Dock menu to give it the keyboard. During the switch, Osmose holds the first keystrokes until Windows confirms focus. If the window loses focus or Windows does not respond within a second, Osmose discards those keystrokes.
 
-Very large or numerous windows can run out of space. The viewer keeps the current Windows resolution and DPI. If windows overlap when a program opens, Osmose asks resizable windows to fit side by side. It preserves their heights and leaves small windows and dialogs alone. The Dock menu includes programs that have yet to fit. Select a covered window there to bring it forward and try fitting the row again. Windows may enforce a larger minimum size. For more room, set a larger resolution in Show Screen first.
+While Osmose is open, Windows has a desktop of 5120 × 2880, so that programs open at their usual size. Its scaling stays as it is, and Show Screen brings the former resolution back. Very large or numerous windows can still run out of space. If windows overlap when a program opens, Osmose asks resizable windows to fit side by side. It preserves their heights and leaves small windows and dialogs alone. The Dock menu includes programs that have yet to fit. Select a covered window there to bring it forward and try fitting the row again. Windows may enforce a larger minimum size.
 
 Osmose uses SDR. The Windows title bar remains visible inside the Mac frame. Secure and locked desktops temporarily use the whole screen. Separate Dock processes for each Windows program are not provided.
 

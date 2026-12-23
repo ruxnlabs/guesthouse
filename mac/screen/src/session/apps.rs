@@ -4,6 +4,7 @@
 use super::*;
 use cells::{Desktop, GuestMessage, Launch, Model, Request, Size, Surface};
 use guesthouse_core::app_windows as control;
+use guesthouse_core::screen_size::{self, Told};
 use guesthouse_window_cells_core as cells;
 use serde_json::json;
 use std::io::{BufReader, Write};
@@ -14,10 +15,12 @@ use std::sync::{OnceLock, mpsc};
 
 mod connection;
 mod layout;
+mod pack;
 use connection::{Connection, Notice, Phase};
 
 unsafe extern "C" {
     fn gh_apps_update(ui: GHScreenUIPtr, json: *const c_char);
+    fn gh_apps_backing_percent() -> i32;
 }
 
 enum Event {
@@ -30,6 +33,8 @@ enum Event {
 
 const MAX_LAUNCHES: usize = 16;
 const MAX_EVENTS: usize = 64;
+// How long a program waits for the larger desktop and its scaling. Windows sizes it by what it finds.
+const ROOM_WAIT: Duration = Duration::from_secs(3);
 static EVENTS: OnceLock<mpsc::SyncSender<Event>> = OnceLock::new();
 static RETURN_TO_DESKTOP: AtomicBool = AtomicBool::new(false);
 
@@ -193,10 +198,30 @@ fn reader(stream: UnixStream, seq: u64, tx: mpsc::SyncSender<Event>) {
     });
 }
 
+// Off this thread: the graphics process may take seconds to answer. Without an answer the
+// windows share the desktop there is.
+fn desktop_size(s: &Arc<ScreenSession>, change: fn(&store::Machine) -> Result<Told, String>) {
+    let id = s.machine.id.clone();
+    thread::spawn(move || {
+        if let Some(machine) = store::default_folder().and_then(|m| store::find(&m, &id).ok())
+            && let Err(e) = change(&machine)
+        {
+            eprintln!("guesthouse-screen: Osmose could not change the desktop's size: {e}");
+        }
+    });
+}
+
+fn roomy(screen: Size) -> bool {
+    (screen.w as u32, screen.h as u32) == screen_size::MOST_PIXELS
+}
+
 struct Session {
     socket: UnixStream,
     model: Model,
     pending: Vec<Request>,
+    room: Option<Instant>,
+    percent: u32,
+    scaled: bool,
     number: u64,
     icons: HashMap<u64, (String, u32)>,
     connection: Connection,
@@ -212,6 +237,9 @@ impl Session {
             socket,
             model: Model::new(),
             pending: vec![req],
+            room: None,
+            percent: 0,
+            scaled: false,
             number: 0,
             icons: HashMap::new(),
             connection: Connection::new(Instant::now()),
@@ -226,12 +254,36 @@ impl Session {
         if self.pending.len() + self.launches.len() + self.catalog.len() >= MAX_LAUNCHES {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        if self.model.session().is_some() {
+        if self.model.session().is_some() && self.room.is_none() {
             self.start_program(req)
         } else {
             self.pending.push(req);
             Ok(())
         }
+    }
+
+    // Windows picks 450 % for the larger desktop by itself, which would leave no more room than
+    // before. At the Mac's own scaling a guest pixel is a Mac pixel. The helper keeps it and gives
+    // the former one back at the end.
+    fn fit_scale(&mut self) -> std::io::Result<()> {
+        if self.scaled || !roomy(self.model.screen()) {
+            return Ok(());
+        }
+        self.scaled = true;
+        self.ask(Request::Scale { percent: self.percent })
+    }
+
+    // Once the desktop has its size and scaling, or has not in time.
+    fn start_pending(&mut self, now: Instant) -> std::io::Result<()> {
+        let ready = roomy(self.model.screen()) && self.model.scale_percent() == self.percent;
+        if self.room.is_some_and(|until| now < until && !ready) {
+            return Ok(());
+        }
+        self.room = None;
+        for req in std::mem::take(&mut self.pending) {
+            self.start_program(req)?;
+        }
+        Ok(())
     }
 
     // A saved shortcut (including the Dock menu) may outlive its Start menu entry.
@@ -287,17 +339,22 @@ impl Session {
                 self.model.hello(&hello);
                 self.ask(Request::Can { maximize: true })?;
                 self.ask(Request::Layout)?;
-                for req in std::mem::take(&mut self.pending) {
-                    self.start_program(req)?;
-                }
+                self.percent = unsafe { gh_apps_backing_percent() } as u32;
+                self.room = Some(Instant::now() + ROOM_WAIT);
+                desktop_size(s, screen_size::make_room);
+                self.fit_scale()?;
             }
             GuestMessage::Display(display) => {
                 self.model.display(&display);
+                self.fit_scale()?;
+                self.start_pending(Instant::now())?;
             }
             GuestMessage::Layout(mut layout) => {
                 layout::prepare(&mut layout)?;
                 self.opened.add(&self.model, &layout, Instant::now())?;
                 let changes = self.model.layout(&layout).changes;
+                self.fit_scale()?;
+                self.start_pending(Instant::now())?;
                 self.icons
                     .retain(|_, (id, pid)| self.model.get(id).is_some_and(|c| !c.popup && c.pid == *pid));
                 if changes
@@ -381,24 +438,36 @@ fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32) -> Vec<Request> {
     }
     // Reserve fixed widths first. Small windows keep their width and leave
     // the rest for larger ones. The allowance includes the helper's cell gap.
+    const ALLOWANCE: i32 = 8;
+    let percent = scale.clamp(100, 500) as i32;
     let count = main.len() as i32;
-    let mut free = screen.w - 8 * count;
-    let minimum = if count == 2 { 320 } else { 320 * scale.clamp(100, 500) as i32 / 100 };
+    let mut free = screen.w - ALLOWANCE * count;
+    let minimum = if count == 2 { 320 } else { 320 * percent / 100 };
     main.sort_by_key(|c| (c.resizable, c.frame.w));
+    let mut row = None;
     for (i, c) in main.iter().enumerate() {
         let w = free / (count - i as i32);
         if c.resizable && c.frame.w > w {
-            if w < minimum {
-                return vec![];
-            }
-            return main[i..]
-                .iter()
-                .map(|one| Request::Resize { id: one.id.clone(), w, h: one.frame.h })
-                .collect();
+            row = Some(w);
+            break;
         }
         free -= c.frame.w;
     }
-    vec![]
+    let Some(row) = row else { return vec![] };
+    // Where their heights allow more than one row, the windows can stay wider. The helper has them
+    // in the order of the layout, and keeps clear of the taskbar.
+    let sizes: Vec<_> = cells
+        .iter()
+        .filter(|c| main.iter().any(|m| m.id == c.id))
+        .map(|c| (c.frame.w + ALLOWANCE, c.frame.h + ALLOWANCE, c.resizable))
+        .collect();
+    let rows = pack::widest(&sizes, screen.w, screen.h - 48 * percent / 100, minimum + ALLOWANCE)
+        .map(|w| w - ALLOWANCE);
+    let Some(widest) = rows.max((row >= minimum).then_some(row)) else { return vec![] };
+    main.iter()
+        .filter(|c| c.resizable && c.frame.w > widest)
+        .map(|c| Request::Resize { id: c.id.clone(), w: widest, h: c.frame.h })
+        .collect()
 }
 
 fn reveal_for_focus(screen: Size, cells: &[cells::Cell], scale: u32, id: &str) -> Vec<Request> {
@@ -529,6 +598,9 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                 if let Some(notice) = sess.connection.tick(now, paused)? {
                     update(&s, json!({"notice":notice.text(),"suspended":notice.suspended()}));
                 }
+                if sess.connection.phase == Phase::Running {
+                    sess.start_pending(now)?;
+                }
                 if sess.connection.ping_due(now) {
                     writeln!(sess.socket, "ping")?;
                 }
@@ -554,6 +626,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
             }
             let _ = std::fs::remove_file(&active);
             s.apps.store(false, Ordering::Release);
+            desktop_size(&s, screen_size::put_back);
             let _ = post(&s, json!({"desktop":true,"error":error}), Some(Model::new())).recv();
             next = reopen.take().map(Event::Command);
         }
@@ -578,6 +651,42 @@ mod tests {
         assert!(session.launch(req.clone()).is_err());
         session.launches.remove(&1);
         session.launch(req).unwrap();
+    }
+
+    #[test]
+    fn app_windows_first_program_waits_for_the_larger_desktop_but_not_for_long() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(peer);
+        let now = Instant::now();
+        let hello = |w, h| cells::Hello { session: "1".into(), screen: Size { w, h }, scale: 200 };
+        let mut session = Session::new(socket, program("calc.exe").unwrap());
+        session.model.hello(&hello(1920, 1080));
+        session.room = Some(now + ROOM_WAIT);
+        session.percent = 200;
+        session.fit_scale().unwrap();
+        session.start_pending(now).unwrap();
+        session.launch(program("notepad.exe").unwrap()).unwrap();
+        assert_eq!(session.pending.len(), 2);
+        // The size comes first, with a scaling of Windows' own choice.
+        session.model.hello(&cells::Hello { scale: 450, ..hello(5120, 2880) });
+        for _ in 0..2 {
+            session.fit_scale().unwrap();
+        }
+        session.start_pending(now).unwrap();
+        assert_eq!(session.pending.len(), 2);
+        assert_eq!(control::record(&mut reader, 1024).unwrap(), Request::Scale { percent: 200 }.line(1));
+        session.model.hello(&hello(5120, 2880));
+        session.start_pending(now).unwrap();
+        for name in ["calc.exe", "notepad.exe"] {
+            assert!(control::record(&mut reader, 1024).unwrap().contains(name));
+        }
+        session.model.hello(&hello(1920, 1080));
+        session.launch(program("explorer.exe").unwrap()).unwrap();
+        assert!(control::record(&mut reader, 1024).unwrap().contains("explorer.exe"));
+        session.room = Some(now + ROOM_WAIT);
+        session.launch(program("calc.exe").unwrap()).unwrap();
+        session.start_pending(now + ROOM_WAIT).unwrap();
+        assert!(session.pending.is_empty() && session.room.is_none());
     }
 
     #[test]
@@ -686,7 +795,7 @@ mod tests {
 
     #[test]
     fn app_windows_share_one_row_without_growing_small_or_resizing_fixed_windows() {
-        let screen = Size { w: 2560, h: 1440 };
+        let mut screen = Size { w: 2560, h: 1080 };
         let mut row: Vec<_> = (1..=4).map(|id| cells::Cell { id: id.to_string(), ..notepad() }).collect();
         row[0].frame.w = 360;
         row[1].frame.w = 700;
@@ -701,6 +810,10 @@ mod tests {
                 Request::Resize { id: "4".into(), w: 734, h: 701 },
             ]
         );
+        // Two rows hold them as they are.
+        screen.h = 1440;
+        assert!(reveal_for_focus(screen, &row, 150, "3").is_empty());
+        screen.h = 1080;
         assert!(fit_row(screen, &row, 250).is_empty());
         row[2].state = cells::State::Shown;
         assert!(fit_row(screen, &row, 150).is_empty());

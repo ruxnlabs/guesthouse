@@ -36,6 +36,15 @@ static NSString *connectionNotice;
 static NSWindow *waiting;
 static NSTextField *statusLabel;
 
+// The Mac's sharpest screen, as a percentage Windows knows. Called off the main thread.
+int32_t gh_apps_backing_percent(void) {
+    __block CGFloat most = 1;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        for (NSScreen *screen in NSScreen.screens) most = MAX(most, screen.backingScaleFactor);
+    });
+    return (int32_t)MIN(most, 3) * 100;
+}
+
 BOOL GHAppsActive(void) { return windows != nil; }
 BOOL GHAppWindowFocused(void) {
     return !blocked && NSApp.active && NSApp.keyWindow && !NSApp.keyWindow.attachedSheet &&
@@ -328,7 +337,7 @@ static void showStatus(NSString *text) {
 static void refreshStatus(void) {
     if (connectionNotice) showStatus(connectionNotice);
     else if (blocked || windows.count > 0) showStatus(nil);
-    else if (covered.count) showStatus(@"Choose a window in the Dock menu. For more room, use Show Screen to increase the Windows resolution.");
+    else if (covered.count) showStatus(@"Choose a window in the Dock menu. For more room, close or minimize another one.");
     else showStatus(@"No windows yet. Open a program in Guesthouse or use the Dock menu.");
 }
 

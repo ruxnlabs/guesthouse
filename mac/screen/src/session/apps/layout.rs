@@ -9,7 +9,8 @@ use std::time::Instant;
 
 pub(super) const MAX_WINDOWS: usize = 32;
 const MAX_SIDE: i32 = 8192;
-const MAX_PIXELS: i64 = 16 * 1024 * 1024;
+// The largest desktop twice: windows lie side by side on it, menus and dialogs on top.
+const MAX_PIXELS: i64 = 2 * 5120 * 2880;
 
 fn valid_handle(id: &str) -> bool {
     !id.starts_with('0') && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<i64>().is_ok()
@@ -231,11 +232,16 @@ mod tests {
         first.focus = false;
         layout.cells =
             (1..=MAX_WINDOWS).map(|i| cells::Cell { id: i.to_string(), ..first.clone() }).collect();
-        assert!(prepare(&mut layout).is_err());
-        for c in &mut layout.cells {
-            c.cell.w = 100;
-        }
         prepare(&mut layout).unwrap();
+        let mut large = Layout { screen: Size { w: 5120, h: 2880 }, ..layout.clone() };
+        for c in &mut large.cells {
+            c.cell = cells::Rect { x: 0, y: 0, w: 5120, h: 2880 };
+            c.frame = c.cell;
+        }
+        large.cells.truncate(3);
+        assert!(prepare(&mut large).is_err());
+        large.cells.truncate(2);
+        prepare(&mut large).unwrap();
         layout.cells.push(first);
         assert!(prepare(&mut layout).is_err());
     }

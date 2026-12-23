@@ -167,6 +167,33 @@ pub fn tell(machine: &crate::store::Machine, wanted: Wanted) -> Result<Told, Str
     Ok(told)
 }
 
+/// The mode Osmose gives a guest: the largest one, at the refresh rate the screen has.
+fn roomy_mode(modes: &[String]) -> String {
+    let hz = modes.first().and_then(|mode| guesthouse_helper_mac::modes::parse(mode));
+    let hz = hz.map_or(DEFAULT_REFRESH_HZ, |(_, _, hz)| hz);
+    format!("{}x{}@{hz}", MOST_PIXELS.0, MOST_PIXELS.1)
+}
+
+/// Gives a running guest the largest screen. Osmose shows every window from this one screen, side
+/// by side, and squeezes them when it is small. Not kept for the next start: `put_back` ends it.
+pub fn make_room(machine: &crate::store::Machine) -> Result<Told, String> {
+    let Some(launch) = &machine.launch else {
+        return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
+    };
+    let mode = roomy_mode(&launch.modes);
+    let modes = crate::store::modes_for_window(Path::new(&machine.folder), &mode);
+    send(&machine.id, &launch.host_control, &modes)
+}
+
+/// Gives the guest the screen it would start with again. `machine` has to be read anew: the
+/// screen's window may have kept another size since the viewer began.
+pub fn put_back(machine: &crate::store::Machine) -> Result<Told, String> {
+    match &machine.launch {
+        Some(launch) => send(&machine.id, &launch.host_control, &launch.modes),
+        None => Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into())),
+    }
+}
+
 /// The longest answer taken from the graphics process. Its answers are a few numbers.
 const LONGEST_ANSWER: usize = 64 * 1024;
 
@@ -192,6 +219,13 @@ mod tests {
         record("screen-size-test", first).unwrap();
         record("screen-size-test", second).unwrap();
         assert_eq!(last("screen-size-test"), Some(second));
+    }
+
+    #[test]
+    fn osmose_gets_the_largest_screen_at_the_rate_the_guest_has() {
+        assert_eq!(roomy_mode(&["1920x1080@120".into(), "640x480@60".into()]), "5120x2880@120");
+        assert_eq!(roomy_mode(&["nonsense".into()]), "5120x2880@60");
+        assert_eq!(roomy_mode(&[]), "5120x2880@60");
     }
 
     #[test]
