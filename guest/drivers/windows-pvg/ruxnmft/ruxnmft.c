@@ -16,6 +16,7 @@ typedef BOOL (*vdec_frame_cb)(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
 			      BYTE *nv12, uint32_t nv12_bytes);
 struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 			    const void *extradata, uint32_t extra_len);
+BOOL vdec_probe(struct vdec_conn *c, uint32_t codec);
 BOOL vdec_decode(struct vdec_conn *c, const void *au, uint32_t len, uint64_t pts, uint64_t dur,
 		 vdec_frame_cb on_frame, void *ctx);
 BOOL vdec_drain(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx);
@@ -239,7 +240,7 @@ static BOOL temporal(uint32_t codec)
 /* OPEN checks both the hardware and the version of the helper. The port has only one owner. */
 static BOOL available(struct ruxn_mft *m, uint32_t codec)
 {
-	if (m && m->conn) return m->codec == codec;
+	if (m->conn) return m->codec == codec || vdec_probe(m->conn, codec);
 	struct vdec_conn *c = vdec_open(codec, 0, 0, NULL, 0);
 	if (!c) return FALSE;
 	vdec_close(c);

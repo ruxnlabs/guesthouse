@@ -107,11 +107,11 @@ static BOOL send_hdr(struct vdec_conn *c, uint32_t cmd, uint32_t sid, uint32_t p
 	return write_exact(c, &hdr, sizeof(hdr));
 }
 
-static void close_session(struct vdec_conn *c)
+static BOOL close_session(struct vdec_conn *c, uint32_t id)
 {
 	struct vdec_msg_hdr rsp;
-	if (send_hdr(c, VDEC_CMD_CLOSE, c->session_id, 0, 0, 0, 0, 0))
-		read_exact(c, &rsp, sizeof(rsp));
+	return send_hdr(c, VDEC_CMD_CLOSE, id, 0, 0, 0, 0, 0) && read_exact(c, &rsp, sizeof(rsp)) &&
+		rsp.magic == VDEC_MAGIC && rsp.cmd == VDEC_RSP_DONE && rsp.session_id == id && !rsp.payload_len;
 }
 
 struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
@@ -162,7 +162,7 @@ struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 	c->session_id = rsp.session_id;
 	if (temporal && !(rsp.extra & VDEC_FEAT_TEMPORAL)) {
 		c->deadline = GetTickCount64() + CLOSE_MS;
-		close_session(c);
+		close_session(c, c->session_id);
 		goto failed;
 	}
 	c->features = rsp.extra & (VDEC_FEAT_DISPLAY_ORDER | VDEC_FEAT_LZ4);
@@ -202,7 +202,7 @@ static BOOL read_frames(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx)
 		 * until CLOSE, even when Windows drops its handle to the port. */
 		if (rsp.cmd == VDEC_RSP_ERR && !rsp.payload_len) {
 			c->rejected = rsp.extra == 3 || rsp.extra == VDEC_ERR_TOO_LARGE;
-			close_session(c);
+			close_session(c, c->session_id);
 			return FALSE;
 		}
 		BOOL compressed = rsp.cmd == VDEC_RSP_LZ4 && (c->features & VDEC_FEAT_LZ4);
@@ -254,6 +254,27 @@ static BOOL finish(struct vdec_conn *c, BOOL ok)
 	}
 	LeaveCriticalSection(&c->lock);
 	return ok;
+}
+
+/* Test another input type on the port we already own. OPEN without RESET keeps
+ * the current decoder and all of its references. Even an old helper can grant
+ * the temporary session without the requested feature, so close it either way. */
+BOOL vdec_probe(struct vdec_conn *c, uint32_t codec)
+{
+	if (c->pipe == INVALID_HANDLE_VALUE) return FALSE;
+	EnterCriticalSection(&c->lock);
+	c->deadline = GetTickCount64() + COMMAND_MS;
+	struct vdec_msg_hdr rsp;
+	if (!send_hdr(c, VDEC_CMD_OPEN, VDEC_OPEN_TEMPORAL, 0, 0, 0, 0, codec) ||
+	    !read_exact(c, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC || rsp.payload_len)
+		return finish(c, FALSE);
+	if (rsp.cmd == VDEC_RSP_ERR && !rsp.session_id) {
+		LeaveCriticalSection(&c->lock);
+		return FALSE;
+	}
+	if (rsp.cmd != VDEC_RSP_OK || !rsp.session_id || rsp.session_id == c->session_id)
+		return finish(c, FALSE);
+	return finish(c, close_session(c, rsp.session_id)) && (rsp.extra & VDEC_FEAT_TEMPORAL);
 }
 
 /* One access unit. With display order it may answer with no frame yet, or with several. */
@@ -308,7 +329,7 @@ void vdec_close(struct vdec_conn *c)
 	if (c->pipe != INVALID_HANDLE_VALUE) {
 		EnterCriticalSection(&c->lock);
 		c->deadline = GetTickCount64() + CLOSE_MS;
-		close_session(c);
+		close_session(c, c->session_id);
 		CloseHandle(c->pipe);
 		c->pipe = INVALID_HANDLE_VALUE;
 		LeaveCriticalSection(&c->lock);

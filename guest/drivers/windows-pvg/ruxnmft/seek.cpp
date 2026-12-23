@@ -81,6 +81,11 @@ static HRESULT seek(IClassFactory *factory, const BYTE *clip, bool record)
 	// Two untimed hidden frames. Refusing an untimed key of another size must keep their slots.
 	if (SUCCEEDED(hr)) hr = send_sample(mft.Get(), clip + 69, 23, -1);
 	if (SUCCEEDED(hr)) hr = send_sample(mft.Get(), clip + 104, 22, -1);
+	ComPtr<IMFMediaType> vp9;
+	if (SUCCEEDED(hr)) hr = MFCreateMediaType(&vp9);
+	if (SUCCEEDED(hr)) hr = vp9->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+	if (SUCCEEDED(hr)) hr = vp9->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_VP90);
+	if (SUCCEEDED(hr)) hr = mft->SetInputType(0, vp9.Get(), MFT_SET_TYPE_TEST_ONLY);
 	if (SUCCEEDED(hr) && send_sample(mft.Get(), clip + 223, 42, -1, true) != MF_E_NO_SAMPLE_TIMESTAMP)
 		hr = E_FAIL;
 	if (SUCCEEDED(hr)) hr = send_sample(mft.Get(), clip + 138, 20, 30);
