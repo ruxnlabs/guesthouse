@@ -128,7 +128,8 @@ struct vdec_session {
 	struct vdec_transport *io;
 	int send_err;
 	int dec_err; /* VideoToolbox had no picture for the unit */
-	bool unseen; /* the frame being decoded is not its unit's last: its picture is dropped */
+	bool unseen; /* decode for the reference slots only */
+	bool temporal; /* VP9 and AV1: return only a shown picture */
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
 	 * won't precede the next queued picture. Use the SPS reorder depth. */
@@ -143,7 +144,7 @@ struct vdec_session {
 	uint8_t vp9_have;      /* the reference slots that hold a picture */
 	uint8_t av1_sequence[AV1_MAX_SEQUENCE]; /* the header `dec` was made for */
 	size_t av1_sequence_len;
-	uint8_t av1_have;      /* as vp9_have */
+	struct av1_slots av1;
 	struct vdec_held held[MAX_HELD];
 	size_t nheld;
 	struct vdec_exported exported[VDEC_MACH_MAX_SLOTS];
@@ -710,6 +711,8 @@ static void handle_client(int fd) {
 			/* An older guest sends 0 here and keeps frames in decode order, one DECODE's own. */
 			slot->lz4 = (hdr.session_id & VDEC_OPEN_LZ4) != 0;
 			slot->display_order = (hdr.session_id & VDEC_OPEN_DISPLAY_ORDER) != 0;
+			slot->temporal = (hdr.session_id & VDEC_OPEN_TEMPORAL) &&
+					 (slot->codec == VDEC_CODEC_VP9 || slot->codec == VDEC_CODEC_AV1);
 			if ((hdr.session_id & VDEC_OPEN_IOSURFACE) != 0 && mach_connect(false)) {
 				slot->iosurface = true;
 				slot->lz4 = false; /* zero-copy IOSurface mode never sends raw/LZ4 frames */
@@ -724,6 +727,7 @@ static void handle_client(int fd) {
 			uint32_t granted = (slot->display_order ? VDEC_FEAT_DISPLAY_ORDER : 0) |
 					   (slot->lz4 ? VDEC_FEAT_LZ4 : 0) |
 					   (reset ? VDEC_FEAT_RESET : 0) |
+					   (slot->temporal ? VDEC_FEAT_TEMPORAL : 0) |
 					   (slot->iosurface ? VDEC_FEAT_IOSURFACE : 0) |
 					   (slot->ten_bit ? VDEC_FEAT_10BIT : 0);
 			send_hdr(&io, VDEC_RSP_OK, slot->id, 0, reset ? pts : 0, slot->width, slot->height, granted);
@@ -765,6 +769,10 @@ static void handle_client(int fd) {
 				/* A seek: frames still held are dropped, as an MFT drops its output. */
 				if (s->dec) VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
 				held_drop(s);
+				if (s->temporal) {
+					s->vp9_have = 0;
+					s->av1 = (struct av1_slots){0};
+				}
 				s->order.consecutive = false;
 				send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
 			} else if (hdr.cmd == VDEC_CMD_FREE_SURFACE && s->iosurface) {
