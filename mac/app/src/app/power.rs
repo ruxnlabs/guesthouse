@@ -71,6 +71,7 @@ impl App {
             scale,
             refresh_hz,
             share_program,
+            for_apps: false,
         });
     }
 
@@ -92,7 +93,7 @@ impl App {
     }
 
     pub fn continue_machine(&mut self, machine: String) {
-        self.agent.send(Op::Continue { machine });
+        self.agent.send(Op::Continue { machine, for_apps: None });
     }
 
     pub fn shutdown_machine(&mut self, machine_id: &str) {

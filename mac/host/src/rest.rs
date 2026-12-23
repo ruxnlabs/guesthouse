@@ -252,6 +252,11 @@ impl Tracker {
         }
         true
     }
+
+    #[cfg(test)]
+    pub fn is_checking(&self) -> bool {
+        self.checking.is_some()
+    }
 }
 
 #[cfg(test)]

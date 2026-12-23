@@ -50,6 +50,7 @@ impl Agent {
                 slot.run += 1;
                 slot.status = Some(status.clone().unwrap_or(Status::Unresponsive));
                 slot.pid = Some(pid.clone());
+                slot.for_apps = crate::rest::read_note(&run_dir, &id);
                 // An agent that is not signed may know a graphics process from requests only, and
                 // none names one when the guest restarts: it goes on with the one the machine has.
                 let host = super::guard::started_program(&run_dir);
