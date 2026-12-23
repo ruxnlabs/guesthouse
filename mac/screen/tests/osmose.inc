@@ -1128,3 +1128,206 @@ puts("Third program selectable in Dock before its first picture, then visible an
     assert(!vmPaused && !waiting);
     puts("Paused Osmose titles, wake-on-click/key and empty-paused status OK");
 }
+
+// Full key and modifier matrix: plain keys, shortcuts, kept Mac keys, Shift/Control/Option/
+// Control+Option/Command/CapsLock across confirmed, pending, refused, Command-held, and before/after wake.
+{
+    update(&ui, @{@"begin":@YES});
+    NSWindow *savedW2 = windows[@"2"];
+    layout(@[editor]);
+    savedW2 = windows[@"2"];
+    [fixture makeKeyAndOrderFront:nil];
+    [fixture makeFirstResponder:input];
+    windows[@"2"] = fixture;
+    input.cell = editor;
+    setConfirmedFocus(input);
+
+    NSEvent *(^mkKey)(NSEventType, uint16_t, NSEventModifierFlags, NSString *, BOOL) =
+        ^NSEvent *(NSEventType t, uint16_t code, NSEventModifierFlags f, NSString *ch, BOOL rep) {
+            return [NSEvent keyEventWithType:t location:NSZeroPoint modifierFlags:f timestamp:0
+                windowNumber:fixture.windowNumber context:nil characters:ch
+                charactersIgnoringModifiers:ch isARepeat:rep keyCode:code];
+        };
+
+    // 1. Plain key down / repeat / up (no Command) across confirmed, pending->confirm, refused.
+    {
+        int k0 = keys, kp0 = keyPresses, u0 = ups;
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", NO)];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", YES)];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyUp, 0x00, 0, @"a", NO)];
+        assert(keys == k0 + 2 && keyPresses == kp0 + 1 && lastKeyRepeat && ups == u0 + 1 && downKeys.count == 0);
+        // Pending -> confirm (no Command): down + up queued and replayed.
+        clearConfirmedFocus();
+        [input requestFocus];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", NO)];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyUp, 0x00, 0, @"a", NO)];
+        assert(keys == k0 + 2 && ups == u0 + 1 && input.pendingKeys.count == 2);
+        setConfirmedFocus(input);
+        [input acceptFocus];
+        assert(keys == k0 + 3 && keyPresses == kp0 + 2 && ups == u0 + 2 && downKeys.count == 0);
+        // Pending -> refused (no Command): discarded.
+        clearConfirmedFocus();
+        [input requestFocus];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", NO)];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyUp, 0x00, 0, @"a", NO)];
+        update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
+        assert(keys == k0 + 3 && ups == u0 + 2 && !input.pendingKeys && downKeys.count == 0);
+    }
+
+    // 2. Mapped shortcut (Cmd+C) and Option+Left across pending->confirm and refused; kept Cmd+, across pending/refused.
+    {
+        int k0 = keys, u0 = ups;
+        clearConfirmedFocus();
+        [input requestFocus];
+        NSEvent *cmdC = mkKey(NSEventTypeKeyDown, 0x08, NSEventModifierFlagCommand, @"c", NO);
+        NSEvent *cmdComma = mkKey(NSEventTypeKeyDown, 0x2B, NSEventModifierFlagCommand, @",", NO);
+        NSEvent *optLeft = mkKey(NSEventTypeKeyDown, 0x7B,
+            NSEventModifierFlagOption | NSEventModifierFlagNumericPad | NSEventModifierFlagFunction, @"", NO);
+        NSEvent *leftUp = mkKey(NSEventTypeKeyUp, 0x7B,
+            NSEventModifierFlagNumericPad | NSEventModifierFlagFunction, @"", NO);
+        assert([input performKeyEquivalent:cmdC]);
+        assert(![input performKeyEquivalent:cmdComma]);
+        [input keyDown:cmdComma]; // consumed, not queued
+        [input keyDown:optLeft];
+        [input keyUp:leftUp];
+        assert(keys == k0 && ups == u0 && input.pendingKeys.count == 3);
+        setConfirmedFocus(input);
+        [input acceptFocus];
+        // Cmd+C sends Ctrl+C (1 down + 1 up); Option+Left sends Ctrl+Left (1 down + 1 up); leftUp is a no-op.
+        assert(keys == k0 + 2 && ups == u0 + 2 && downKeys.count == 0);
+        // Refused discards queued Option+Left and Cmd+C; kept Cmd+, never queues.
+        clearConfirmedFocus();
+        [input requestFocus];
+        assert([input performKeyEquivalent:cmdC]);
+        assert(![input performKeyEquivalent:cmdComma]);
+        [input keyDown:optLeft];
+        update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
+        assert(keys == k0 + 2 && ups == u0 + 2 && !input.pendingKeys && downKeys.count == 0);
+    }
+
+    // 3. Modifiers: Shift (L/R), Control (L/R), Option alone, Control+Option, Command (L/R), CapsLock
+    // across confirmed (with & without Command held), pending->confirm (with & without click sync), and refused.
+    {
+        setConfirmedFocus(input);
+        int f0 = flagEvents;
+        // Command L (55) and R (54) never forward.
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 55, NSEventModifierFlagCommand, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 54, NSEventModifierFlagCommand, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 55, 0, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 54, 0, @"", NO)];
+        assert(flagEvents == f0 && downModifiers.count == 0);
+        // Option L (58) and R (61) alone never forward (confirmed, with Command, pending, refused).
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagOption | 0x0020, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, NSEventModifierFlagOption | NSEventModifierFlagCommand | 0x0040, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, 0, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 61, 0, @"", NO)];
+        assert(flagEvents == f0 && !altForwarded && downModifiers.count == 0);
+        // Shift L (56) + Shift R (60): holding both, releasing one keeps the other; Command held does not break release.
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 60, NSEventModifierFlagShift | 0x0002 | 0x0004, @"", NO)];
+        assert(flagEvents == f0 + 2 && [downModifiers containsObject:@(56)] && [downModifiers containsObject:@(60)]);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | NSEventModifierFlagCommand | 0x0004, @"", NO)];
+        assert(flagEvents == f0 + 3 && ![downModifiers containsObject:@(56)] && [downModifiers containsObject:@(60)]);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 60, NSEventModifierFlagCommand, @"", NO)];
+        assert(flagEvents == f0 + 4 && downModifiers.count == 0);
+        // Control + Option confirmed (with Command held on release): Alt forwarded only with Control, released cleanly.
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagControl | 0x0001, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagControl | NSEventModifierFlagOption | 0x0001 | 0x0020, @"", NO)];
+        assert(altForwarded && [downModifiers containsObject:@(59)] && [downModifiers containsObject:@(58)]);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagOption | NSEventModifierFlagCommand | 0x0020, @"", NO)];
+        assert(altForwarded && ![downModifiers containsObject:@(59)] && [downModifiers containsObject:@(58)]);
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagCommand, @"", NO)];
+        assert(!altForwarded && downModifiers.count == 0);
+        // Caps Lock (57): confirmed sends tap, pending queues & replays, refused discards.
+        int fc0 = flagEvents;
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 57, NSEventModifierFlagCapsLock, @"", NO)];
+        assert(flagEvents == fc0 + 1 && lastFlagCode == 57 && downModifiers.count == 0);
+        clearConfirmedFocus();
+        [input requestFocus];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 57, NSEventModifierFlagCapsLock, @"", NO)];
+        assert(flagEvents == fc0 + 1 && input.pendingKeys.count == 1);
+        setConfirmedFocus(input);
+        [input acceptFocus];
+        assert(flagEvents == fc0 + 2 && lastFlagCode == 57);
+        clearConfirmedFocus();
+        [input requestFocus];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 57, NSEventModifierFlagCapsLock, @"", NO)];
+        update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
+        assert(flagEvents == fc0 + 2 && !input.pendingKeys);
+        // Pending Shift + Control+Option -> confirm (idempotent with click sync) and refused (click-synced still releases!).
+        clearConfirmedFocus();
+        [input requestFocus];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagShift | NSEventModifierFlagControl | 0x0002 | 0x0001, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption | 0x0002 | 0x0001 | 0x0020, @"", NO)];
+        NSEvent *modClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(20, 20)
+            modifierFlags:NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption | 0x0002 | 0x0001 | 0x0020
+            timestamp:0 windowNumber:fixture.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+        [input mouseDown:modClick];
+        assert(altForwarded && [downModifiers containsObject:@(56)] &&
+               [downModifiers containsObject:@(59)] && [downModifiers containsObject:@(58)]);
+        int fPre = flagEvents;
+        setConfirmedFocus(input);
+        [input acceptFocus];
+        assert(flagEvents == fPre && downModifiers.count == 3);
+        // Release all three cleanly.
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagShift | NSEventModifierFlagControl | 0x0002 | 0x0001, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagShift | 0x0002, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+        assert(!altForwarded && downModifiers.count == 0);
+        // Refused focus after a Shift+Option click still releases both modifiers when let go.
+        clearConfirmedFocus();
+        [input requestFocus];
+        NSEvent *soClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(20, 20)
+            modifierFlags:NSEventModifierFlagShift | NSEventModifierFlagOption | 0x0002 | 0x0020
+            timestamp:0 windowNumber:fixture.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+        [input mouseDown:soClick];
+        update(&ui, @{@"refused":@"focus", @"id":@"2", @"pid":@2});
+        assert(![input hasConfirmedFocus] && altForwarded &&
+               [downModifiers containsObject:@(56)] && [downModifiers containsObject:@(58)]);
+        int fRefRel = flagEvents;
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagShift | 0x0002, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+        assert(flagEvents == fRefRel + 2 && !altForwarded && downModifiers.count == 0);
+    }
+
+    // 4. Before & after wake: modifiers do not wake; plain key repeat while paused does not double-wake;
+    // held plain key repeat after wake stays blocked until released (even with Command held via [NSApp sendEvent:]),
+    // then fresh press and modifiers work again.
+    {
+        setConfirmedFocus(input);
+        update(&ui, @{@"notice":@"Windows is paused.", @"suspended":@YES, @"paused":@YES});
+        int w0 = wakes, k0 = keys, f0 = flagEvents;
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 59, NSEventModifierFlagControl | 0x0001, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 58, NSEventModifierFlagOption | 0x0020, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 57, NSEventModifierFlagCapsLock, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 55, NSEventModifierFlagCommand, @"", NO)];
+        assert(wakes == w0 && flagEvents == f0 && downModifiers.count == 0);
+        // Plain A wakes once; repeat A while paused does not wake again.
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", NO)];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", YES)];
+        assert(wakes == w0 + 1 && keys == k0);
+        // Resume with unchanged layout -> focus requested automatically.
+        int foc0 = focused;
+        update(&ui, @{@"notice":NSNull.null, @"suspended":@NO, @"paused":@NO});
+        assert(focused == foc0 + 1 && input.pendingKeys != nil);
+        [input clearPendingKeys];
+        setConfirmedFocus(input);
+        // Held A repeat stays suppressed after wake until released (even with Command held).
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", YES)];
+        assert(keys == k0);
+        [NSApp sendEvent:mkKey(NSEventTypeKeyUp, 0x00, NSEventModifierFlagCommand, @"a", NO)];
+        // Fresh A press + up and Shift down + up work after wake.
+        [NSApp sendEvent:mkKey(NSEventTypeKeyDown, 0x00, 0, @"a", NO)];
+        [NSApp sendEvent:mkKey(NSEventTypeKeyUp, 0x00, 0, @"a", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, NSEventModifierFlagShift | 0x0002, @"", NO)];
+        [input flagsChanged:mkKey(NSEventTypeFlagsChanged, 56, 0, @"", NO)];
+        assert(keys == k0 + 1 && flagEvents == f0 + 2 && downKeys.count == 0 && downModifiers.count == 0);
+    }
+
+    windows[@"2"] = savedW2;
+    [fixture orderOut:nil];
+    update(&ui, @{@"desktop":@YES});
+    puts("Osmose full key and modifier matrix OK");
+}
