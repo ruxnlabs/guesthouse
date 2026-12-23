@@ -144,10 +144,15 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 
 static void session_destroy(struct vdec_session *s) {
 	if (s->frame_count && log_line()) {
-		const char *mode = s->iosurface ? "iosurface" : (s->lz4 ? "lz4" : "raw");
-		fprintf(stderr, "guesthouse-vdec: session %u: %s, %llu frames, %llu NV12 bytes, %llu payload bytes\n",
-			s->id, mode, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
-			(unsigned long long)s->payload_bytes);
+		if (s->iosurface) {
+			fprintf(stderr, "guesthouse-vdec: session %u: iosurface, %llu frames\n",
+				s->id, (unsigned long long)s->frame_count);
+		} else {
+			const char *mode = s->lz4 ? "lz4-capable" : "raw";
+			fprintf(stderr, "guesthouse-vdec: session %u: %s, %llu frames, %llu NV12 bytes, %llu payload bytes\n",
+				s->id, mode, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
+				(unsigned long long)s->payload_bytes);
+		}
 	}
 #ifdef VDEC_TIMING
 	if (s->timing) {

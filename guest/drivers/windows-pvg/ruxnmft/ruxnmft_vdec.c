@@ -28,6 +28,7 @@ struct kosm_stream_info {
 
 struct port_io {
 	OVERLAPPED op;
+	struct kosm_stream_info info;
 	BYTE data[65536];
 };
 
@@ -159,11 +160,10 @@ struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 	c->io = calloc(1, sizeof(*c->io));
 	if (!c->io || !(c->io->op.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL))) goto failed;
 	{
-		struct kosm_stream_info info;
 		DWORD got = 0;
 		ResetEvent(c->io->op.hEvent);
 		BOOL qok = DeviceIoControl(h, IOCTL_KOSM_STREAM_GET_INFO, NULL, 0,
-					   &info, sizeof(info), &got, &c->io->op);
+					   &c->io->info, sizeof(c->io->info), &got, &c->io->op);
 		if (!qok && GetLastError() == ERROR_IO_PENDING) {
 			ULONGLONG now = GetTickCount64();
 			DWORD left = now < c->deadline ? (DWORD)(c->deadline - now) : 0;
@@ -175,7 +175,7 @@ struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 			}
 			qok = GetOverlappedResult(h, &c->io->op, &got, FALSE);
 		}
-		if (qok && got == sizeof(info) && info.rx_ring_size > 0)
+		if (qok && got == sizeof(c->io->info) && c->io->info.rx_ring_size > 0)
 			c->kosm_stream = TRUE;
 		ResetEvent(c->io->op.hEvent);
 	}
