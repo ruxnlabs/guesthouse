@@ -106,6 +106,7 @@ pub fn run(key: String, reader: Option<std::io::BufReader<super::serial::Port>>)
         jobs: Mutex::new(Some(sender)),
     });
     let mut helper = Helper::new(shared.clone(), session_id(), std::process::id());
+    helper.screen_grows = reader.is_none();
     helper.fit_to_screen_values();
     let Some(window) = create_overlay(&helper) else { return 1 };
     helper.hwnd = window;

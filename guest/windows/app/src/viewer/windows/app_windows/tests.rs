@@ -191,6 +191,59 @@ fn a_cell_not_whole_waits_at_most_the_limit() {
 const NEW_SIZE_STILL_MS_FOR_TEST: i64 = super::link::NEW_SIZE_STILL_MS;
 
 #[test]
+fn the_mac_can_fit_a_newcomer_while_linux_grows_the_screen() {
+    use super::work::first_check;
+    for grows in [false, true] {
+        let mut helper = helper();
+        helper.screen_grows = grows;
+        helper.cells.insert(cell(1, 800, 500));
+        let mut new = cell(2, 800, 500);
+        new.born_at = 5000;
+        new.in_done = true;
+        new.id_settled = true;
+        new.fg = true;
+        new.frame = Rect { l: 50, t: 60, r: 850, b: 560 };
+        helper.cells.insert(new);
+        helper.place_all(5000);
+        assert!(layout_cells(&mut helper.cells, 5000, 1000, 800, grows).is_empty());
+        assert_eq!(first_check(&helper.cells[2], 5000, grows), Some(if grows { 3000 } else { 200 }));
+        let list = layout_cells(&mut helper.cells, 5200, 1000, 800, grows);
+        if grows {
+            assert!(list.is_empty());
+            assert_eq!(first_check(&helper.cells[2], 5200, grows), Some(2800));
+            helper.place_all(7999);
+            assert!(!helper.cells[2].placed);
+            helper.place_all(8000);
+        } else {
+            assert_eq!(list, [2]);
+            assert_eq!(state_of(&helper.cells[2]), "covered");
+            assert_eq!(state_of(&helper.cells[1]), "shown");
+            assert_eq!(first_check(&helper.cells[2], 5200, grows), Some(DEBOUNCE_MS));
+            helper.place_all(5200 + DEBOUNCE_MS);
+        }
+        helper.update_hidden();
+        assert_eq!(state_of(&helper.cells[2]), "shown");
+        assert_eq!(first_check(&helper.cells[2], 8000, grows), None);
+    }
+}
+
+#[test]
+fn no_stability_timer_until_the_first_size_or_after_it_settled() {
+    use super::work::first_check;
+    let mut c = cell(1, 300, 200);
+    c.born_at = 5000;
+    c.ever_placed = true;
+    c.in_done = true;
+    assert_eq!(first_check(&c, 5000, false), None);
+    c.id_settled = true;
+    assert_eq!(first_check(&c, 5000, false), None);
+    c.cell_w = 250;
+    assert!(!still(&mut c, 5000, 1000, 800));
+    assert_eq!(first_check(&c, 5200, false), Some(1300));
+    assert_eq!(first_check(&c, 6500, false), None);
+}
+
+#[test]
 fn the_layout_takes_popups_only_with_their_windows() {
     let mut cells = Cells::default();
     let mut window = cell(10, 300, 200);
@@ -218,10 +271,10 @@ fn the_layout_takes_popups_only_with_their_windows() {
     for c in [stray_child, popup_of_popup, window, popup, stray] {
         cells.insert(c);
     }
-    assert_eq!(layout_cells(&mut cells, 0, 1000, 800), vec![12, 10, 11]);
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), vec![12, 10, 11]);
     // the window goes, and its popups with it
     cells[10].active = false;
-    assert_eq!(layout_cells(&mut cells, 0, 1000, 800), Vec::<Hwnd>::new());
+    assert_eq!(layout_cells(&mut cells, 0, 1000, 800, true), Vec::<Hwnd>::new());
 }
 
 // ================================================================ The cells' order
@@ -311,7 +364,7 @@ fn either_fixed_window_can_come_to_the_front() {
         helper.cells.insert(c);
     }
     helper.cells.insert(cell(3, 150, 100));
-    helper.place_all();
+    helper.place_all(0);
     assert!(helper.cells[2].overflow);
     helper.cells[2].fg = true;
     helper.cells[1].stamp = 3;
@@ -338,11 +391,11 @@ fn minimizing_either_window_frees_its_spot_and_hides_its_picture() {
             c.fg = h == 2;
             helper.cells.insert(c);
         }
-        helper.place_all();
+        helper.place_all(0);
         helper.update_hidden();
         helper.cells[minimized].thumb_dirty = false;
         helper.cells[minimized].iconic = true;
-        helper.place_all();
+        helper.place_all(0);
         helper.update_hidden();
         let c = &helper.cells[minimized];
         assert_eq!(state_of(c), "minimized");
@@ -353,7 +406,7 @@ fn minimizing_either_window_frees_its_spot_and_hides_its_picture() {
         helper.cells[minimized].iconic = false;
         helper.cells[minimized].fg = true;
         helper.cells[3 - minimized].fg = false;
-        helper.place_all();
+        helper.place_all(0);
         helper.update_hidden();
         assert_eq!(state_of(&helper.cells[minimized]), "shown");
     }

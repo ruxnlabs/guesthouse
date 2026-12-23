@@ -171,12 +171,15 @@ pub fn still(c: &mut Cell, now: i64, ov_w: i32, ov_h: i32) -> bool {
 }
 
 /// The cells the layout tells of, in their order of coming.
-// A popup waits until its margins are known, and a window until it has had a place (see Waiting): one the host heard of
-// first with no place opened as a 1x1 host window, and stayed so (measured with Word).
-pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32) -> Vec<Hwnd> {
+// Linux needs a first spot or it can open a 1x1 window. The Mac can already fit a
+// covered window by its frame, while the other pictures are still in place.
+pub fn layout_cells(cells: &mut Cells, now: i64, ov_w: i32, ov_h: i32, screen_grows: bool) -> Vec<Hwnd> {
     let mut list: Vec<(i32, Hwnd)> = Vec::new();
     for c in cells.values_mut() {
-        if c.active && c.in_done && c.id_settled && (c.popup || (c.ever_placed && still(c, now, ov_w, ov_h)))
+        if c.active
+            && c.in_done
+            && c.id_settled
+            && (c.popup || ((c.ever_placed || !screen_grows) && still(c, now, ov_w, ov_h)))
         {
             list.push((c.order, c.src));
         }
@@ -205,7 +208,7 @@ impl Helper {
 
     // Builds the layout from the current cells and, when something in it changed, sends the whole of it again.
     pub fn layout_step(&mut self) {
-        let list = layout_cells(&mut self.cells, now(), self.ov_w, self.ov_h);
+        let list = layout_cells(&mut self.cells, now(), self.ov_w, self.ov_h, self.screen_grows);
         let mut core = format!("\"screen\":{},\"cells\":[", screen_json(self.ov_w, self.ov_h));
         for (i, &h) in list.iter().enumerate() {
             if i > 0 {

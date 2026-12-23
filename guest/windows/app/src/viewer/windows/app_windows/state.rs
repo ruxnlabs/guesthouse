@@ -499,6 +499,8 @@ pub struct Helper {
     pub exe_names_at: i64,
     pub pending: Vec<Pending>,
     pub session: String,
+    // The TCP host can grow the desktop to fit a new window.
+    pub screen_grows: bool,
     // virtual screen origin and size = overlay
     pub vx: i32,
     pub vy: i32,
@@ -570,6 +572,7 @@ impl Helper {
             exe_names_at: 0,
             pending: Vec::new(),
             session,
+            screen_grows: true,
             vx: 0,
             vy: 0,
             ov_w: 0,

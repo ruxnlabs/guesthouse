@@ -16,8 +16,9 @@ pub fn hit((ax, ay, aw, ah): (i32, i32, i32, i32), (bx, by, bw, bh): (i32, i32, 
 
 // Whether a window with no spot still waits for the screen to grow for it.
 // One that has been shown already does not go out of sight again for this.
-pub fn waiting(c: &Cell, now: i64) -> bool {
-    !c.popup && !c.ever_placed && now - c.born_at < NEWCOMER_WAIT_MS
+pub fn waiting(c: &Cell, now: i64, screen_grows: bool) -> bool {
+    // The Mac fits the row on the first report of a covered window.
+    !c.popup && !c.ever_placed && if screen_grows { now - c.born_at < NEWCOMER_WAIT_MS } else { !c.told }
 }
 
 // The foreground is what Windows granted, not necessarily what the host asked for.
@@ -259,7 +260,7 @@ impl Helper {
     // Place a cell: a free spot; else an overflow cell at the corner of the work area that hides the cells it lies over.
     // A popup never overflows (it would hide real cells for a moment). With no free spot, which is the case whenever a window
     // fills the screen (a maximized one does, after Unzoom), it is shown where it really is (PlaceOnSite); else it has no picture.
-    pub fn place_cell(&mut self, h: Hwnd) {
+    pub fn place_cell(&mut self, h: Hwnd, now: i64) {
         self.cells[h].on_site = false;
         let (popup, in_done, owner) = {
             let c = &self.cells[h];
@@ -280,7 +281,7 @@ impl Helper {
         let c = &mut self.cells[h];
         // A window that just came gets the screen grown for it (NeedJson counts it) before it would hide the others: as an overflow
         // cell it closed every host window it lay over for the second the screen took to grow, and they opened again after (measured).
-        if !c.popup && waiting(c, now()) {
+        if waiting(c, now, self.screen_grows) {
             c.placed = false;
             c.overflow = false;
             return;
@@ -402,7 +403,7 @@ impl Helper {
         })
     }
 
-    pub fn place_all(&mut self) {
+    pub fn place_all(&mut self, now: i64) {
         // Keep the frame for restore, but give the spot to another window straight away.
         for c in self.cells.values_mut().filter(|c| c.iconic && c.placed) {
             c.placed = false;
@@ -444,13 +445,13 @@ impl Helper {
                 self.cells[h].thumb_dirty = true;
             }
         }
-        self.place_todo();
+        self.place_todo(now);
         if self.pack_again() {
-            self.place_todo();
+            self.place_todo(now);
         }
     }
 
-    pub fn place_todo(&mut self) {
+    pub fn place_todo(&mut self, now: i64) {
         let mut todo: Vec<(i32, Hwnd)> = self
             .cells
             .values()
@@ -462,7 +463,7 @@ impl Helper {
         }
         todo.sort_by_key(|&(order, _)| order);
         for (_, h) in todo {
-            self.place_cell(h);
+            self.place_cell(h, now);
             let c = &mut self.cells[h];
             c.thumb_dirty = true;
             if c.placed {

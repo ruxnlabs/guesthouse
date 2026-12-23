@@ -1,8 +1,33 @@
 //! The work pass: one coalesced pass over the cells, and the fast pass inside it.
 
+use super::link::{NEW_SIZE_MOST_MS, NEW_SIZE_STILL_MS};
 use super::native::*;
-use super::place::{NEWCOMER_WAIT_MS, waiting};
+use super::place::NEWCOMER_WAIT_MS;
 use super::state::*;
+
+// Still starts its clock only once the window qualifies for the layout.
+pub fn first_check(c: &Cell, now: i64, screen_grows: bool) -> Option<i64> {
+    if !c.active || c.popup || c.iconic {
+        return None;
+    }
+    if !c.ever_placed {
+        if screen_grows {
+            let left = c.born_at + NEWCOMER_WAIT_MS - now;
+            return (left > 0).then_some(left);
+        }
+        if c.told {
+            // Give the Mac one pass to fit the row, then show even a fixed-size window.
+            return Some(DEBOUNCE_MS);
+        }
+    }
+    if c.told || c.still_w == 0 || !c.id_settled || !c.in_done {
+        return None;
+    }
+    let limit = c.born_at + NEW_SIZE_MOST_MS;
+    let stable = c.still_at + NEW_SIZE_STILL_MS;
+    let due = if stable > now { stable.min(limit) } else { limit };
+    (due > now).then_some(due - now)
+}
 
 impl Helper {
     // ================================================================ Work: one coalesced pass
@@ -52,7 +77,7 @@ impl Helper {
         }
         let mut next = self.fast_pass(now);
         self.settle(now);
-        self.place_all();
+        self.place_all(now);
         self.update_hidden();
         self.apply_thumbs();
         self.measure_insets(now);
@@ -90,12 +115,8 @@ impl Helper {
             if c.park_after > now {
                 next = next.min(c.park_after - now);
             }
-            if c.active && !c.placed && waiting(c, now) {
-                next = next.min((c.born_at + NEWCOMER_WAIT_MS - now).max(1));
-            }
-            // Only as long as Still waits at the most: a window the host is not told of for another reason is not looked at a hundred times a second.
-            if c.active && !c.popup && !c.told && now - c.born_at <= super::link::NEW_SIZE_MOST_MS {
-                next = next.min((c.still_at + super::link::NEW_SIZE_STILL_MS - now).max(10));
+            if let Some(delay) = first_check(c, now, self.screen_grows) {
+                next = next.min(delay);
             }
             if c.pre != 0 && c.in_done {
                 next = next.min((c.pre_until - now).max(10));
