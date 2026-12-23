@@ -26,6 +26,8 @@ The Microsoft VP9 and AV1 extensions clear output views while starting up. The o
 
 Edge 159.0.4402.78 played the local WebM files to the end with the browser sandbox enabled and a fresh profile for each file. Edge's DevTools Media events reported `kVideoDecoderName=D3D11VideoDecoder` and `kIsPlatformVideoDecoder=true` for both. The helper logged `hardware yes` in decode order for VP9 at 1280 × 720 and AV1 at 3840 × 2160. In that run the page reported 36 dropped frames out of 120 for VP9 and 58 out of 360 for AV1. The checks established decoder selection and reached the end of playback. They did not compare the browser's displayed pixels with the reference or establish smooth 60 fps presentation.
 
+The [24-second playback measurements](DXVA-PLAYBACK.md) compare hardware and software decoding, separate the first second, and cover both 1080p and 5K desktops. They also describe the proposed IOSurface path.
+
 ## Test in a disposable Windows ARM64 clone
 
 Use a clone with the matching full Kosmodrom graphics package and KosmStream already installed. Leave the host application, bus driver, Media Foundation registration, port permissions and the other graphics DLLs as they are. Reserve the files below for that clone. No signing key or kit file needs to cross machines.
