@@ -558,8 +558,8 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 			return TRUE;
 		}
 	}
-	if (bytes != video_bytes(w, h)) return FALSE;
-	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h));
+	if (bytes != video_bytes(w, h, 0)) return FALSE;
+	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h, 0));
 	if (!d->frame) return FALSE;
 	for (UINT at = 0; at < bytes;) {
 		UINT take = min(VIDEO_CHUNK, bytes - at);

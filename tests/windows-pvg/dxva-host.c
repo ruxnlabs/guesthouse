@@ -71,7 +71,7 @@ static int picture(const uint8_t *unit, uint32_t len, uint8_t *nv12)
 		if (video_call(&m, &fd, &m, &q, (uint8_t *)unit + at, n)) return 0;
 		at += n;
 	}
-	if (q.width != w || q.height != h || q.total != video_bytes(w, h)) return 0;
+	if (q.width != w || q.height != h || q.total != video_bytes(w, h, 0)) return 0;
 	q.op = VIDEO_GET;
 	for (uint32_t at = 0; at < q.total;) {
 		uint32_t n = q.total - at < VIDEO_CHUNK ? q.total - at : VIDEO_CHUNK;
@@ -190,7 +190,7 @@ int owners(int socket, uint32_t width, uint32_t height, const uint8_t *key, uint
 	for (int i = 2; i < 16; ++i) {
 		q = (struct video_request){ .op = VIDEO_PUT, .total = bytes, .token = tokens[i] };
 		if (video_call(&m, devices + i, processes + i/4, &q, (uint8_t *)key, bytes)) return 0;
-		if (q.total != video_bytes(width, height)) return 0;
+		if (q.total != video_bytes(width, height, 0)) return 0;
 		if (i == 15) {
 			q.op = VIDEO_GET;
 			for (uint32_t at = 0; at < q.total;) {

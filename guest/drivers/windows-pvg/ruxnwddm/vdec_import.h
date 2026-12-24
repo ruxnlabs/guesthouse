@@ -68,6 +68,15 @@ static enum video_copy video_import_probe(struct video_port *p)
 	return video_wait(p, 250);
 }
 
+static NTSTATUS video_idle_check(struct video_port *p)
+{
+	if (KeQueryInterruptTime() < p->retry_idle) return STATUS_DEVICE_BUSY;
+	enum video_copy result = video_import_probe(p);
+	if (result == VIDEO_FAILED) p->retry_idle = KeQueryInterruptTime() + 5000 * VIDEO_MS;
+	else p->retry_idle = 0;
+	return result == VIDEO_COPIED ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+}
+
 static int video_protected_import(void *io)
 {
 	struct video_port *p = io;
@@ -93,7 +102,8 @@ static int video_region(RUXNWDDM_KOSM_CTX *ctx, const struct video_target *targe
 		uint64_t va = (ULONG_PTR)r->user_va, at = target->address[i];
 		if (at < va || at - va >= r->size || at - va > UINT32_MAX) continue;
 		uint32_t off = (uint32_t)(at - va);
-		if (!kosm_dxva_fits(r->size, off, target->pitch[i], req->width, req->height, i)) return 0;
+		if (!kosm_dxva_fits(r->size, off, target->pitch[i], req->width, req->height, i, req->format))
+			return 0;
 		req->plane[i] = (struct kosm_dxva_plane){ j, r->serial, off, target->pitch[i] };
 		return 1;
 	}
@@ -105,11 +115,14 @@ static enum video_copy video_import(void *io, const struct video_target *target,
 {
 	struct video_port *p = io;
 	RUXNWDDM_KOSM *k = p->kosm;
+	if (!k || p->protection <= 0 || !target->address[1] ||
+	    (meta->fourcc != VDEC_FOURCC_NV12 && meta->fourcc != VDEC_FOURCC_P010))
+		return VIDEO_NO_COPY;
 	struct kosm_dxva_import req = {
 		.stamp = meta->pts, .surface = meta->surface_handle, .iosurface_id = meta->iosurface_id,
-		.width = meta->width, .height = meta->height
+		.width = meta->width, .height = meta->height,
+		.format = meta->fourcc == VDEC_FOURCC_P010 ? KOSM_DXVA_P010 : KOSM_DXVA_NV12
 	};
-	if (!k || p->protection <= 0 || !target->address[1]) return VIDEO_NO_COPY;
 	for (ULONG i = 0; i < KOSM_MAX_CONTEXTS; ++i) {
 		KIRQL irql;
 		KeAcquireSpinLock(&k->ctx_lock, &irql);

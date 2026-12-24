@@ -19,7 +19,7 @@ struct video_port {
 	HANDLE file;
 	PDEVICE_OBJECT display;
 	struct video_io *io;
-	ULONGLONG deadline, sequence, retry_probe;
+	ULONGLONG deadline, sequence, retry_probe, retry_idle;
 	RUXNWDDM_KOSM *kosm;
 	int protection;
 };
@@ -231,7 +231,7 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 		if (!p || n || !dev->video_used) return STATUS_INVALID_PARAMETER;
 		p->kosm = a->kosm;
 		p->deadline = KeQueryInterruptTime() + 500 * VIDEO_MS;
-		return video_import_probe(p) == VIDEO_COPIED ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+		return video_idle_check(p);
 	}
 	if (!p || !p->file) {
 		if (n || (q->op != VIDEO_PROBE && q->op != VIDEO_OPEN)) return STATUS_INVALID_PARAMETER;
@@ -280,8 +280,14 @@ NTSTATUS ruxnwddm_video_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev,
 	    KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) return STATUS_INVALID_PARAMETER;
 	if (!a->video_online) return STATUS_DEVICE_NOT_READY;
 	RtlCopyMemory(&q, header + 1, sizeof(q));
-	if (q.op == VIDEO_OPEN && (!video_size(q.width, q.height) || q.codec < VDEC_CODEC_H264 ||
-			      q.codec > VDEC_CODEC_AV1 || size != base)) return STATUS_INVALID_PARAMETER;
+	if (q.op == VIDEO_OPEN) {
+		uint32_t codec = q.codec & VIDEO_CODEC_MASK;
+		uint32_t flags = q.codec & ~VIDEO_CODEC_MASK;
+		if (!video_size(q.width, q.height) || codec < VDEC_CODEC_H264 || codec > VDEC_CODEC_AV1 ||
+		    (flags & ~VIDEO_CODEC_10BIT) || ((flags & VIDEO_CODEC_10BIT) && codec == VDEC_CODEC_H264) ||
+		    size != base)
+			return STATUS_INVALID_PARAMETER;
+	}
 	timeout.QuadPart = -5000 * VIDEO_MS;
 	if (KeWaitForSingleObject(&a->video_gate, Executive, KernelMode, FALSE, &timeout) != STATUS_SUCCESS)
 		return STATUS_IO_TIMEOUT;
