@@ -2,7 +2,7 @@
 //! On-demand audio manager thread (`kosm-audio-mgr`).
 
 #[cfg(target_os = "macos")]
-use super::coreaudio::CoreAudioOutput;
+use super::coreaudio::{CoreAudioOutput, DefaultOutputListener};
 use super::mic::MicIngest;
 use super::render::{
     AudioShm, CaptureRingState, PacingClock, PlaybackRenderState, clamp_audio_period, clamp_audio_rate,
@@ -15,7 +15,7 @@ use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_NUM_QUEUES, KOSM_AUDIO_PLAYBACK_RING_OFF,
     KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_IRQ_ALWAYS,
 };
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -104,12 +104,41 @@ impl ControlSync {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaybackRunMode {
     Stopped,
     #[cfg(target_os = "macos")]
     CoreAudio,
     SoftwareSink,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputSwitchAction {
+    None,
+    InvalidateStoppedUnit,
+    RecreateCoreAudio,
+}
+
+#[cfg(target_os = "macos")]
+fn plan_output_switch_action(
+    backend_pref: BackendPreference,
+    playback_mode: PlaybackRunMode,
+    device_changed: bool,
+) -> OutputSwitchAction {
+    if !device_changed {
+        return OutputSwitchAction::None;
+    }
+    match backend_pref {
+        BackendPreference::CoreAudioWithFallback => match playback_mode {
+            PlaybackRunMode::Stopped => OutputSwitchAction::InvalidateStoppedUnit,
+            PlaybackRunMode::CoreAudio | PlaybackRunMode::SoftwareSink => {
+                OutputSwitchAction::RecreateCoreAudio
+            }
+        },
+        #[cfg(test)]
+        BackendPreference::SoftwareSinkOnly => OutputSwitchAction::None,
+    }
 }
 
 pub(super) struct ManagerRuntime {
@@ -121,6 +150,8 @@ pub(super) struct ManagerRuntime {
     pub(super) silence_timeout_ns: u64,
     #[cfg(target_os = "macos")]
     coreaudio: Option<CoreAudioOutput>,
+    #[cfg(target_os = "macos")]
+    output_listener: Option<DefaultOutputListener>,
     playback_mode: PlaybackRunMode,
     sw_pb_pace: PacingClock,
     sw_scratch: Vec<f32>,
@@ -141,6 +172,23 @@ impl ManagerRuntime {
         silence_timeout_ns: u64,
         now_ns: u64,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        let output_listener = match backend_pref {
+            BackendPreference::CoreAudioWithFallback => match DefaultOutputListener::register() {
+                Ok(listener) => Some(listener),
+                Err(status) => {
+                    static LOGGED_LISTENER_ERR: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_LISTENER_ERR.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "kosm-audio: default output listener registration failed (OSStatus {status})"
+                        );
+                    }
+                    None
+                }
+            },
+            #[cfg(test)]
+            BackendPreference::SoftwareSinkOnly => None,
+        };
         Self {
             shm,
             callbacks,
@@ -150,6 +198,8 @@ impl ManagerRuntime {
             silence_timeout_ns,
             #[cfg(target_os = "macos")]
             coreaudio: None,
+            #[cfg(target_os = "macos")]
+            output_listener,
             playback_mode: PlaybackRunMode::Stopped,
             sw_pb_pace: PacingClock::new(now_ns),
             sw_scratch: Vec::new(),
@@ -187,15 +237,7 @@ impl ManagerRuntime {
     }
 
     #[cfg(target_os = "macos")]
-    fn try_start_coreaudio(&mut self) -> bool {
-        if let Some(ref mut au) = self.coreaudio {
-            if au.start().is_ok() {
-                return true;
-            }
-            // Device may have changed; recreate once before falling back.
-            self.coreaudio = None;
-        }
-
+    fn create_and_start_coreaudio(&mut self) -> bool {
         let state_ptr = Arc::as_ptr(&self.render_state);
         // SAFETY: `self.render_state` is owned by `ManagerRuntime` and dropped strictly
         // after `self.coreaudio` is dropped in `shutdown()`.
@@ -211,6 +253,60 @@ impl ManagerRuntime {
         } else {
             drop(au);
             false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_start_coreaudio(&mut self) -> bool {
+        if self.output_listener.as_ref().is_some_and(DefaultOutputListener::take_changed) {
+            self.coreaudio = None;
+        }
+        if let Some(ref mut au) = self.coreaudio {
+            if au.start().is_ok() {
+                return true;
+            }
+            // Device may have changed; recreate once before falling back.
+            self.coreaudio = None;
+        }
+        self.create_and_start_coreaudio()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn recreate_coreaudio(&mut self) -> bool {
+        // Stop and dispose the existing AudioUnit before binding to the new default device.
+        self.coreaudio = None;
+        self.create_and_start_coreaudio()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_default_output_change(&mut self, now_ns: u64) {
+        let device_changed = self.output_listener.as_ref().is_some_and(DefaultOutputListener::take_changed);
+        self.apply_output_device_change(device_changed, now_ns, Self::recreate_coreaudio);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_output_device_change(
+        &mut self,
+        device_changed: bool,
+        now_ns: u64,
+        recreate: impl FnOnce(&mut Self) -> bool,
+    ) {
+        match plan_output_switch_action(self.backend_pref, self.playback_mode, device_changed) {
+            OutputSwitchAction::None => {}
+            OutputSwitchAction::InvalidateStoppedUnit => {
+                self.coreaudio = None;
+            }
+            OutputSwitchAction::RecreateCoreAudio => {
+                if recreate(self) {
+                    self.playback_mode = PlaybackRunMode::CoreAudio;
+                } else {
+                    self.coreaudio = None;
+                    if self.playback_mode != PlaybackRunMode::SoftwareSink {
+                        self.sw_pb_pace.reset(now_ns);
+                    }
+                    self.playback_mode = PlaybackRunMode::SoftwareSink;
+                }
+            }
         }
     }
 
@@ -342,6 +438,9 @@ impl ManagerRuntime {
 
         let now_ns = self.render_state.now_ns();
 
+        #[cfg(target_os = "macos")]
+        self.handle_default_output_change(now_ns);
+
         // Advance software playback pacing sink when active.
         if self.playback_mode == PlaybackRunMode::SoftwareSink {
             let mut frames_due = self
@@ -439,6 +538,7 @@ impl ManagerRuntime {
         self.stop_capture();
         #[cfg(target_os = "macos")]
         {
+            self.output_listener = None;
             self.coreaudio = None;
         }
     }
@@ -551,4 +651,148 @@ pub(super) fn audio_manager_loop(
 
     rt.shutdown();
     ctrl_sync.mark_exited();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::audio::render::MonotonicClock;
+    use crate::shm::ShmRegion;
+    use guesthouse_kosm_bus_proto::KOSM_BUS_BAR4_AUDIO_SIZE;
+    use std::path::Path;
+
+    fn test_runtime(backend_pref: BackendPreference) -> ManagerRuntime {
+        let shm = Arc::new(
+            ShmRegion::create_anonymous_unlinked(
+                Path::new("/tmp"),
+                "kosm-audio-mgr-switch",
+                KOSM_BUS_BAR4_AUDIO_SIZE as usize,
+            )
+            .expect("create anonymous audio shm"),
+        );
+        let audio_shm = AudioShm::Region(shm);
+        let callbacks = Arc::new(HostCallbacks::default());
+        let pb_irq_pipe = Arc::new(PipePair::new().expect("create pb_irq_pipe"));
+        let clock = MonotonicClock::new();
+        let now_ns = clock.now_ns();
+        let render_state = Arc::new(PlaybackRenderState::new(
+            audio_shm.clone(),
+            Arc::clone(&callbacks),
+            pb_irq_pipe,
+            clock,
+            48_000,
+            2,
+            255,
+            true,
+        ));
+        ManagerRuntime::new(
+            audio_shm,
+            callbacks,
+            render_state,
+            false,
+            backend_pref,
+            SILENCE_TIMEOUT_NS,
+            now_ns,
+        )
+    }
+
+    #[test]
+    fn default_output_device_change_restart_and_fallback_transitions() {
+        assert_eq!(
+            plan_output_switch_action(
+                BackendPreference::CoreAudioWithFallback,
+                PlaybackRunMode::CoreAudio,
+                false,
+            ),
+            OutputSwitchAction::None
+        );
+        assert_eq!(
+            plan_output_switch_action(
+                BackendPreference::CoreAudioWithFallback,
+                PlaybackRunMode::Stopped,
+                true,
+            ),
+            OutputSwitchAction::InvalidateStoppedUnit
+        );
+        assert_eq!(
+            plan_output_switch_action(
+                BackendPreference::CoreAudioWithFallback,
+                PlaybackRunMode::CoreAudio,
+                true,
+            ),
+            OutputSwitchAction::RecreateCoreAudio
+        );
+        assert_eq!(
+            plan_output_switch_action(
+                BackendPreference::CoreAudioWithFallback,
+                PlaybackRunMode::SoftwareSink,
+                true,
+            ),
+            OutputSwitchAction::RecreateCoreAudio
+        );
+        assert_eq!(
+            plan_output_switch_action(
+                BackendPreference::SoftwareSinkOnly,
+                PlaybackRunMode::SoftwareSink,
+                true,
+            ),
+            OutputSwitchAction::None
+        );
+
+        let mut rt = test_runtime(BackendPreference::CoreAudioWithFallback);
+        let t0 = rt.render_state.now_ns();
+
+        // Stopped + device change: stays Stopped and does not invoke recreate.
+        let mut calls = 0usize;
+        rt.apply_output_device_change(true, t0, |_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 0);
+        assert_eq!(rt.playback_mode, PlaybackRunMode::Stopped);
+
+        // Running in CoreAudio + no change: no-op.
+        rt.playback_mode = PlaybackRunMode::CoreAudio;
+        rt.apply_output_device_change(false, t0, |_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 0);
+        assert_eq!(rt.playback_mode, PlaybackRunMode::CoreAudio);
+
+        // Running in CoreAudio + device change + recreate succeeds: restarts immediately in CoreAudio.
+        rt.apply_output_device_change(true, t0, |_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(rt.playback_mode, PlaybackRunMode::CoreAudio);
+
+        // Running in CoreAudio + device change + recreate fails: falls back cleanly to SoftwareSink.
+        rt.apply_output_device_change(true, t0 + 1_000_000, |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(rt.playback_mode, PlaybackRunMode::SoftwareSink);
+
+        // Running in SoftwareSink fallback + later device change + recreate succeeds: returns to CoreAudio.
+        rt.apply_output_device_change(true, t0 + 2_000_000, |_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(rt.playback_mode, PlaybackRunMode::CoreAudio);
+
+        // SoftwareSinkOnly never attempts CoreAudio recreation on device change.
+        let mut sw_rt = test_runtime(BackendPreference::SoftwareSinkOnly);
+        sw_rt.playback_mode = PlaybackRunMode::SoftwareSink;
+        let mut sw_calls = 0usize;
+        sw_rt.apply_output_device_change(true, t0, |_| {
+            sw_calls += 1;
+            true
+        });
+        assert_eq!(sw_calls, 0);
+        assert_eq!(sw_rt.playback_mode, PlaybackRunMode::SoftwareSink);
+    }
 }

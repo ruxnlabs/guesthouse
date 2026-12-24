@@ -6,6 +6,8 @@ use guesthouse_kosm_bus_proto::KOSM_AUDIO_DEFAULT_PERIOD_FRAMES;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::ptr;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const fn fourcc(bytes: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*bytes)
@@ -16,6 +18,11 @@ const K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT: u32 = fourcc(b"def ");
 const K_AUDIO_UNIT_MANUFACTURER_APPLE: u32 = fourcc(b"appl");
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = fourcc(b"lpcm");
 const K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
+const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = fourcc(b"dOut");
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = fourcc(b"glob");
+const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectID = 1;
 
 const K_AUDIO_UNIT_SCOPE_GLOBAL: u32 = 0;
 const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
@@ -32,7 +39,28 @@ const OS_STATUS_NO_ERR: OSStatus = 0;
 type AudioComponent = *mut c_void;
 type AudioComponentInstance = *mut c_void;
 type AudioUnit = AudioComponentInstance;
+type AudioObjectID = u32;
 pub(super) type OSStatus = i32;
+
+#[repr(C)]
+struct AudioObjectPropertyAddress {
+    m_selector: u32,
+    m_scope: u32,
+    m_element: u32,
+}
+
+const DEFAULT_OUTPUT_PROPERTY_ADDRESS: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
+    m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+    m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+};
+
+type AudioObjectPropertyListenerProc = unsafe extern "C" fn(
+    in_object_id: AudioObjectID,
+    in_number_addresses: u32,
+    in_addresses: *const AudioObjectPropertyAddress,
+    in_client_data: *mut c_void,
+) -> OSStatus;
 
 #[repr(C)]
 struct AudioComponentDescription {
@@ -106,6 +134,65 @@ unsafe extern "C" {
     fn AudioUnitUninitialize(in_unit: AudioUnit) -> OSStatus;
     fn AudioOutputUnitStart(ci: AudioUnit) -> OSStatus;
     fn AudioOutputUnitStop(ci: AudioUnit) -> OSStatus;
+    fn AudioObjectAddPropertyListener(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_listener: AudioObjectPropertyListenerProc,
+        in_client_data: *mut c_void,
+    ) -> OSStatus;
+}
+
+static DEFAULT_OUTPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_OUTPUT_LISTENER_REG: OnceLock<Result<(), OSStatus>> = OnceLock::new();
+
+/// CoreAudio system default-output device change listener.
+///
+/// Registers a single process-wide `AudioObjectPropertyListenerProc` on
+/// `kAudioObjectSystemObject` for `kAudioHardwarePropertyDefaultOutputDevice`
+/// backed by a `'static` generation counter, so CoreAudio's notification thread
+/// can never race with instance teardown. Each listener tracks its own cursor.
+pub(super) struct DefaultOutputListener {
+    last_seen: AtomicU64,
+}
+
+impl DefaultOutputListener {
+    /// Registers (once per process) and returns a cursor for macOS default output device changes.
+    pub(super) fn register() -> Result<Self, OSStatus> {
+        let reg = *DEFAULT_OUTPUT_LISTENER_REG.get_or_init(|| {
+            // SAFETY: `DEFAULT_OUTPUT_PROPERTY_ADDRESS` has `'static` lifetime,
+            // `default_output_changed_callback` matches `AudioObjectPropertyListenerProc`,
+            // and `in_client_data` is null (callback increments a `'static` atomic).
+            let rc = unsafe {
+                AudioObjectAddPropertyListener(
+                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                    &DEFAULT_OUTPUT_PROPERTY_ADDRESS,
+                    default_output_changed_callback,
+                    ptr::null_mut(),
+                )
+            };
+            if rc == OS_STATUS_NO_ERR { Ok(()) } else { Err(rc) }
+        });
+        reg?;
+        Ok(Self { last_seen: AtomicU64::new(DEFAULT_OUTPUT_GENERATION.load(Ordering::Acquire)) })
+    }
+
+    pub(super) fn take_changed(&self) -> bool {
+        let generation = DEFAULT_OUTPUT_GENERATION.load(Ordering::Acquire);
+        self.last_seen.swap(generation, Ordering::AcqRel) != generation
+    }
+}
+
+/// CoreAudio property listener callback for default output device changes.
+///
+/// Performs ZERO locks, ZERO heap allocations, and ZERO CoreAudio calls.
+unsafe extern "C" fn default_output_changed_callback(
+    _in_object_id: AudioObjectID,
+    _in_number_addresses: u32,
+    _in_addresses: *const AudioObjectPropertyAddress,
+    _in_client_data: *mut c_void,
+) -> OSStatus {
+    DEFAULT_OUTPUT_GENERATION.fetch_add(1, Ordering::Release);
+    OS_STATUS_NO_ERR
 }
 
 /// CoreAudio `DefaultOutput` wrapper owned exclusively by `kosm-audio-mgr`.
@@ -338,4 +425,39 @@ unsafe extern "C" fn coreaudio_render_callback(
     }
 
     OS_STATUS_NO_ERR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_output_listener_register_signal_and_drop() {
+        match (DefaultOutputListener::register(), DefaultOutputListener::register()) {
+            (Ok(first), Ok(second)) => {
+                assert!(!first.take_changed(), "first listener must start clean");
+                assert!(!second.take_changed(), "second listener must start clean");
+
+                // Simulate CoreAudio invoking the property listener on a default-device switch.
+                // SAFETY: Callback ignores `in_client_data` and increments a `'static` atomic.
+                let rc = unsafe {
+                    default_output_changed_callback(
+                        K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                        1,
+                        &DEFAULT_OUTPUT_PROPERTY_ADDRESS,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, OS_STATUS_NO_ERR);
+                assert!(first.take_changed(), "first listener must observe generation bump");
+                assert!(!first.take_changed(), "first listener must reset after take_changed");
+                assert!(second.take_changed(), "second listener must observe generation bump independently");
+                assert!(!second.take_changed(), "second listener must reset after take_changed");
+            }
+            (Err(status), _) | (_, Err(status)) => {
+                // Gracefully allow headless Macs without an active CoreAudio HAL session.
+                assert_ne!(status, OS_STATUS_NO_ERR);
+            }
+        }
+    }
 }
