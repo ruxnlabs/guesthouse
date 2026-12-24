@@ -15,19 +15,60 @@ static void *resize_bytes(void *buf, size_t size)
 #include "dxva_av1.h"
 #include "dxva_hevc.h"
 
+#define PROFILE_8BIT 1u
+#define PROFILE_10BIT 2u
+#define VIDEO_STATUS_DEVICE_BUSY 0x80000011u
+
 struct decoder_profile {
 	const GUID *guid;
-	UINT codec, picture_bytes, slice_bytes, matrix_bytes;
+	UINT codec, depths, picture_bytes, slice_bytes, matrix_bytes;
 };
 
 static const struct decoder_profile profiles[] = {
-	{ &DXVA_ModeAV1_VLD_Profile0, VDEC_CODEC_AV1, sizeof(DXVA_PicParams_AV1), DXVA_AV1_TILES * sizeof(DXVA_Tile_AV1), 0 },
-	{ &DXVA_ModeVP9_VLD_Profile0, VDEC_CODEC_VP9, sizeof(DXVA_PicParams_VP9), sizeof(DXVA_Slice_VPx_Short), 0 },
-	{ &DXVA_ModeH264_E, VDEC_CODEC_H264, sizeof(DXVA_PicParams_H264),
-	  DXVA_MAX_SLICES * sizeof(DXVA_Slice_H264_Short), sizeof(DXVA_Qmatrix_H264) },
-	{ &DXVA_ModeHEVC_VLD_Main, VDEC_CODEC_HEVC, sizeof(DXVA_PicParams_HEVC),
-	  DXVA_MAX_SLICES * sizeof(DXVA_Slice_HEVC_Short), sizeof(DXVA_Qmatrix_HEVC) },
+	{ &DXVA_ModeAV1_VLD_Profile0, VDEC_CODEC_AV1, PROFILE_8BIT | PROFILE_10BIT,
+	  sizeof(DXVA_PicParams_AV1), DXVA_AV1_TILES * sizeof(DXVA_Tile_AV1), 0 },
+	{ &DXVA_ModeVP9_VLD_Profile0, VDEC_CODEC_VP9, PROFILE_8BIT,
+	  sizeof(DXVA_PicParams_VP9), sizeof(DXVA_Slice_VPx_Short), 0 },
+	{ &DXVA_ModeVP9_VLD_10bit_Profile2, VDEC_CODEC_VP9, PROFILE_10BIT,
+	  sizeof(DXVA_PicParams_VP9), sizeof(DXVA_Slice_VPx_Short), 0 },
+	{ &DXVA_ModeH264_E, VDEC_CODEC_H264, PROFILE_8BIT,
+	  sizeof(DXVA_PicParams_H264), DXVA_MAX_SLICES * sizeof(DXVA_Slice_H264_Short), sizeof(DXVA_Qmatrix_H264) },
+	{ &DXVA_ModeHEVC_VLD_Main, VDEC_CODEC_HEVC, PROFILE_8BIT,
+	  sizeof(DXVA_PicParams_HEVC), DXVA_MAX_SLICES * sizeof(DXVA_Slice_HEVC_Short), sizeof(DXVA_Qmatrix_HEVC) },
+	{ &DXVA_ModeHEVC_VLD_Main10, VDEC_CODEC_HEVC, PROFILE_10BIT,
+	  sizeof(DXVA_PicParams_HEVC), DXVA_MAX_SLICES * sizeof(DXVA_Slice_HEVC_Short), sizeof(DXVA_Qmatrix_HEVC) },
 };
+
+static UINT profile_mask(const struct decoder_profile *p)
+{
+	UINT bits = 0;
+	if (p->depths & PROFILE_8BIT) bits |= VIDEO_BIT(p->codec);
+	if (p->depths & PROFILE_10BIT) bits |= VIDEO_BIT_10(p->codec);
+	return bits;
+}
+
+static UINT profile_depth_bit(const struct decoder_profile *p, DXGI_FORMAT fmt)
+{
+	if (fmt == DXGI_FORMAT_NV12 && (p->depths & PROFILE_8BIT)) return VIDEO_BIT(p->codec);
+	if (fmt == DXGI_FORMAT_P010 && (p->depths & PROFILE_10BIT)) return VIDEO_BIT_10(p->codec);
+	return 0;
+}
+
+static DXGI_FORMAT decoder_plane_format(DXGI_FORMAT format, UINT plane)
+{
+	return umd_yuv_plane_format(format, plane != 0);
+}
+
+static D3D11_BOX decoder_plane_box(UINT w, UINT h, UINT target_w, UINT target_h, UINT plane)
+{
+	UINT cw = min(w, target_w), ch = min(h, target_h);
+	return (D3D11_BOX){ 0, 0, 0, (cw + plane) >> plane, (ch + plane) >> plane, 1 };
+}
+
+static UINT decoder_frame_bytes(DXGI_FORMAT format, UINT w, UINT h)
+{
+	return video_bytes(w, h, format == DXGI_FORMAT_P010);
+}
 
 static const D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE types[] = {
 	D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,
@@ -59,6 +100,8 @@ struct video_staging {
 struct decoder {
 	UMD_DEVICE *dev;
 	const struct decoder_profile *profile;
+	DXGI_FORMAT format;
+	BOOL ten_bit;
 	UINT w, h, coded_w, coded_h, token;
 	struct message *msg;
 	struct decoder_buffer buffers[ARRAYSIZE(types)];
@@ -66,6 +109,7 @@ struct decoder {
 	UINT slice;
 	BOOL submitted;
 	BYTE *frame;
+	UINT frame_cap;
 	BOOL gpu;
 	UINT next, gpu_frames, byte_frames;
 	struct video_staging *staging[4];
@@ -88,6 +132,8 @@ static BOOL send_request(UMD_DEVICE *dev, struct message *msg, UINT bytes)
 	esc.pPrivateDriverData = msg;
 	esc.PrivateDriverDataSize = sizeof(*msg) + bytes;
 	HRESULT hr = dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc);
+	if (SUCCEEDED(hr) && msg->header.status == VIDEO_STATUS_DEVICE_BUSY)
+		return FALSE;
 	if (FAILED(hr) || msg->header.status) {
 		InterlockedExchange64(&dev->decoder_profiles, 0);
 		umd_log("video escape failed", ((ULONG64)(ULONG)hr << 32) | msg->header.status);
@@ -102,26 +148,37 @@ UINT umd_decoder_profiles(UMD_DEVICE *dev, BOOL refresh)
 	// Share one probe across a burst of format checks, including misses.
 	// A new enumeration always refreshes, even on an existing device.
 	ULONG64 cached = InterlockedCompareExchange64(&dev->decoder_profiles, 0, 0);
-	if (!refresh && GetTickCount64() < (cached >> 8)) return (UINT)(cached & 0xff);
+	if (!refresh && GetTickCount64() < (cached >> 16)) return (UINT)(cached & 0xffffu);
 	struct message msg = { .q.op = VIDEO_PROBE };
-	UINT mask = send_request(dev, &msg, 0) ? msg.q.codec : 0;
+	BOOL ok = send_request(dev, &msg, 0);
+	if (!ok && msg.header.status == VIDEO_STATUS_DEVICE_BUSY)
+		return (UINT)(cached & 0xffffu);
+	UINT mask = ok ? msg.q.codec : 0;
 	UINT supported = 0;
-	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) supported |= VIDEO_BIT(profiles[i].codec);
+	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) supported |= profile_mask(&profiles[i]);
 	mask &= supported;
 	// Edge can fill its AV1 output array while waiting to resume after
 	// underflow. Keep the profile opt-in until playback recovers reliably.
 	char av1[2];
 	if (GetEnvironmentVariableA("RUXNUMD_DXVA_AV1", av1, sizeof(av1)) != 1 || av1[0] != '1')
-		mask &= ~VIDEO_BIT(VDEC_CODEC_AV1);
-	InterlockedExchange64(&dev->decoder_profiles, ((GetTickCount64() + 1000) << 8) | mask);
+		mask &= ~(VIDEO_BIT(VDEC_CODEC_AV1) | VIDEO_BIT_10(VDEC_CODEC_AV1));
+	InterlockedExchange64(&dev->decoder_profiles, ((GetTickCount64() + 1000) << 16) | (mask & 0xffffu));
 	return mask;
 }
 
-static const struct decoder_profile *lookup(UMD_DEVICE *dev, const GUID *guid)
+static const struct decoder_profile *lookup_profile(UMD_DEVICE *dev, const GUID *guid)
 {
 	UINT mask = umd_decoder_profiles(dev, FALSE);
 	for (UINT i = 0; i < ARRAYSIZE(profiles); i++)
-		if ((mask & VIDEO_BIT(profiles[i].codec)) && same(guid, profiles[i].guid)) return &profiles[i];
+		if ((mask & profile_mask(&profiles[i])) && same(guid, profiles[i].guid)) return &profiles[i];
+	return NULL;
+}
+
+static const struct decoder_profile *lookup_format(UMD_DEVICE *dev, const GUID *guid, DXGI_FORMAT fmt)
+{
+	UINT mask = umd_decoder_profiles(dev, FALSE);
+	for (UINT i = 0; i < ARRAYSIZE(profiles); i++)
+		if ((mask & profile_depth_bit(&profiles[i], fmt)) && same(guid, profiles[i].guid)) return &profiles[i];
 	return NULL;
 }
 
@@ -139,15 +196,15 @@ static BOOL supports_size(const struct decoder_profile *p, UINT w, UINT h)
 
 static const struct decoder_profile *configuration(UMD_DEVICE *dev, const D3D11_1DDI_VIDEO_DECODER_DESC *d)
 {
-	if (!d || d->OutputFormat != DXGI_FORMAT_NV12) return NULL;
-	const struct decoder_profile *p = lookup(dev, &d->Guid);
+	if (!d) return NULL;
+	const struct decoder_profile *p = lookup_format(dev, &d->Guid, d->OutputFormat);
 	return supports_size(p, d->SampleWidth, d->SampleHeight) ? p : NULL;
 }
 
 static void APIENTRY profile_count(D3D10DDI_HDEVICE h, UINT *count)
 {
 	UINT mask = umd_decoder_profiles(umd_device(h), TRUE), n = 0;
-	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) n += !!(mask & VIDEO_BIT(profiles[i].codec));
+	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) n += !!(mask & profile_mask(&profiles[i]));
 	if (count) *count = n;
 	umd_log("DXVA profile count", n);
 }
@@ -157,7 +214,7 @@ static void APIENTRY profile_at(D3D10DDI_HDEVICE h, UINT idx, GUID *guid)
 	UINT mask = umd_decoder_profiles(umd_device(h), FALSE);
 	if (!guid) return;
 	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) {
-		if ((mask & VIDEO_BIT(profiles[i].codec)) && !idx--) {
+		if ((mask & profile_mask(&profiles[i])) && !idx--) {
 			*guid = *profiles[i].guid;
 			umd_log("DXVA profile", guid->Data1);
 			return;
@@ -168,7 +225,7 @@ static void APIENTRY profile_at(D3D10DDI_HDEVICE h, UINT idx, GUID *guid)
 
 static void APIENTRY check_format(D3D10DDI_HDEVICE h, const GUID *guid, DXGI_FORMAT fmt, BOOL *supported)
 {
-	if (supported) *supported = fmt == DXGI_FORMAT_NV12 && lookup(umd_device(h), guid);
+	if (supported) *supported = lookup_format(umd_device(h), guid, fmt) != NULL;
 }
 
 static void APIENTRY config_count(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODER_DESC *d, UINT *count)
@@ -200,7 +257,7 @@ static void APIENTRY query_caps(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILI
 	if (query == D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_CAPS) {
 		D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS *c = data;
 		if (size < sizeof(*c)) return;
-		c->Caps = supports_size(lookup(umd_device(h), &c->DecodeProfile), c->SampleWidth, c->SampleHeight) &&
+		c->Caps = supports_size(lookup_profile(umd_device(h), &c->DecodeProfile), c->SampleWidth, c->SampleHeight) &&
 			  (!c->pCryptoType || same(c->pCryptoType, &DXVA_NoEncrypt))
 			? 0 : D3DWDDM2_0DDI_VIDEO_DECODER_CAP_UNSUPPORTED;
 	} else if (query == D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_DOWNSAMPLING &&
@@ -251,9 +308,9 @@ static HRESULT APIENTRY create_view(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREA
 	UMD_RESOURCE *r = d ? d->hDrvResource.pDrvPrivate : NULL;
 	if (d && r) umd_logf("DXVA view first %u count %u bind %x", d->FirstArraySlice, d->ArraySize, r->bind);
 	if (!v || !r || !r->inner || !r->inner_uv || !(r->bind & D3D11_DDI_BIND_DECODER) ||
-	    r->format != DXGI_FORMAT_NV12 || d->FirstArraySlice >= r->array_size || d->ArraySize != 1 ||
+	    !umd_is_yuv420(r->format) || d->FirstArraySlice >= r->array_size || d->ArraySize != 1 ||
 	    d->MipSlice || r->mip_levels != 1 || r->samples != 1) return E_INVALIDARG;
-	const struct decoder_profile *p = lookup(umd_device(h), &d->DecodeProfile);
+	const struct decoder_profile *p = lookup_format(umd_device(h), &d->DecodeProfile, (DXGI_FORMAT)r->format);
 	if (!p) return E_INVALIDARG;
 	*v = (struct umd_video_view){ r, 0, d->FirstArraySlice, 1, p->codec };
 	return S_OK;
@@ -267,8 +324,12 @@ static void APIENTRY destroy_view(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEODECODEROU
 static BOOL start(struct decoder *d)
 {
 	char bytes[4];
-	d->msg->q = (struct video_request){ .op = VIDEO_OPEN, .codec = d->profile->codec,
-					   .width = d->coded_w, .height = d->coded_h };
+	d->msg->q = (struct video_request){
+		.op = VIDEO_OPEN,
+		.codec = d->profile->codec | (d->ten_bit ? VIDEO_CODEC_10BIT : 0u),
+		.width = d->coded_w,
+		.height = d->coded_h,
+	};
 	if (!GetEnvironmentVariableA("RUXNUMD_DXVA_BYTES", bytes, sizeof(bytes))) d->msg->q.offset = VIDEO_GPU;
 	if (!send_request(d->dev, d->msg, 0)) return FALSE;
 	d->token = d->msg->q.token;
@@ -309,6 +370,8 @@ static HRESULT APIENTRY create_decoder(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_C
 		umd_log("DXVA unexpected config", args->Config.ConfigBitstreamRaw);
 		return E_INVALIDARG;
 	}
+	d->format = args->Desc.OutputFormat;
+	d->ten_bit = d->format == DXGI_FORMAT_P010;
 	d->w = args->Desc.SampleWidth;
 	d->h = args->Desc.SampleHeight;
 	d->coded_w = coded_size(d->profile, d->w);
@@ -316,7 +379,7 @@ static HRESULT APIENTRY create_decoder(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_C
 	d->msg = umd_alloc(sizeof(*d->msg) + VIDEO_CHUNK);
 	if (!d->msg) return E_OUTOFMEMORY;
 	if (start(d)) {
-		umd_log("DXVA opened codec", d->profile->codec);
+		umd_log("DXVA opened codec", d->profile->codec | (d->ten_bit ? VIDEO_CODEC_10BIT : 0u));
 		return S_OK;
 	}
 	umd_log("DXVA open failed", d->profile->codec);
@@ -355,14 +418,22 @@ static BOOL checking_retired;
 
 static void retire_staging(struct decoder *d, struct video_staging *pair)
 {
+	static volatile LONG dll_pinned;
 	for (UINT i = 0; i < ARRAYSIZE(d->staging); ++i)
 		if (d->staging[i] == pair) d->staging[i] = NULL;
 	// The runtime unloads this DLL with its last device and would take the
 	// list along. winemetal.dll stays loaded and has its own kernel device,
 	// so a later decoder can still release the pair.
-	HMODULE self;
-	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-			   (LPCWSTR)(void *)release_staging, &self);
+	if (!InterlockedCompareExchange(&dll_pinned, 0, 0)) {
+		HMODULE self = NULL;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+				       (LPCWSTR)(void *)release_staging, &self)) {
+			InterlockedExchange(&dll_pinned, 1);
+		} else {
+			umd_log("DXVA pin DLL failed", GetLastError());
+			d->gpu = FALSE;
+		}
+	}
 	AcquireSRWLockExclusive(&retired_lock);
 	pair->next = retired;
 	retired = pair;
@@ -426,10 +497,12 @@ static HRESULT APIENTRY begin_frame(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd,
 	umd_log("DXVA begin", 0);
 	struct umd_video_view *v = bf ? bf->hOutputView.pDrvPrivate : NULL;
 	if (!d || d->dev != umd_device(h) || d->target.inner || !v || !v->res ||
-	    v->codec != d->profile->codec || bf->ContentKeySize || bf->pContentKey ||
+	    v->codec != d->profile->codec || v->res->format != (UINT)d->format ||
+	    bf->ContentKeySize || bf->pContentKey ||
 	    v->res->width < d->w || v->res->height < d->h) return E_INVALIDARG;
 	if (!d->token && !start(d)) return E_FAIL;
 	d->slice = v->first_array;
+	d->target.format = v->res->format;
 	d->target.width = v->res->width;
 	d->target.height = v->res->height;
 	d->target.inner = v->res->inner;
@@ -456,7 +529,7 @@ static HRESULT try_staging(struct decoder *d, struct video_staging *pair, struct
 		if (!pair->planes[i]) {
 			D3D11_TEXTURE2D_DESC desc = {
 				.Width = (d->coded_w + i) >> i, .Height = (d->coded_h + i) >> i,
-				.MipLevels = 1, .ArraySize = 1, .Format = i ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM,
+				.MipLevels = 1, .ArraySize = 1, .Format = decoder_plane_format(d->format, i),
 				.SampleDesc.Count = 1, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
 			};
 			umd_inner_clear_failures();
@@ -515,8 +588,7 @@ static void unmap_staging(struct decoder *d, struct video_staging *pair, BOOL co
 	for (UINT i = 0; i < 2; ++i) {
 		ID3D11DeviceContext1_Unmap(dev->context_inner, pair->planes[i], 0);
 		if (copy) {
-			D3D11_BOX box = {0, 0, 0, (min(w, d->target.width) + i) >> i,
-					 (min(h, d->target.height) + i) >> i, 1};
+			D3D11_BOX box = decoder_plane_box(w, h, d->target.width, d->target.height, i);
 			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner,
 				i ? d->target.inner_uv : d->target.inner, d->slice, 0, 0, 0,
 				pair->planes[i], 0, &box, 0);
@@ -558,8 +630,12 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 			return TRUE;
 		}
 	}
-	if (bytes != video_bytes(w, h, 0)) return FALSE;
-	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h, 0));
+	if (!bytes || bytes != decoder_frame_bytes(d->format, w, h)) return FALSE;
+	if (bytes > d->frame_cap) {
+		umd_free(d->frame);
+		d->frame = umd_alloc(bytes);
+		d->frame_cap = d->frame ? bytes : 0;
+	}
 	if (!d->frame) return FALSE;
 	for (UINT at = 0; at < bytes;) {
 		UINT take = min(VIDEO_CHUNK, bytes - at);
@@ -584,25 +660,28 @@ static BOOL picture(struct decoder *d)
 	struct decoder_buffer *b = d->buffers;
 	if (d->profile->codec == VDEC_CODEC_VP9)
 		return b[0].size == sizeof(DXVA_PicParams_VP9) && b[1].size == sizeof(DXVA_Slice_VPx_Short) &&
-		       dxva_vp9((void *)b[0].data, (void *)b[1].data, b[2].data, b[2].size, d->w, d->h, 0, &unit, &len) &&
+		       dxva_vp9((void *)b[0].data, (void *)b[1].data, b[2].data, b[2].size, d->w, d->h,
+				d->ten_bit ? 1 : 0, &unit, &len) &&
 		       decode(d, unit, len);
 	if (b[0].size != d->profile->picture_bytes ||
 	    (b[3].data && b[3].size != d->profile->matrix_bytes)) return FALSE;
 	struct bs_writer au = {0};
 	BOOL ok = FALSE;
-	if (d->profile->codec == VDEC_CODEC_H264 && b[3].data && !(b[1].size % sizeof(DXVA_Slice_H264_Short)))
+	if (d->profile->codec == VDEC_CODEC_H264 && !d->ten_bit && b[3].data &&
+	    !(b[1].size % sizeof(DXVA_Slice_H264_Short)))
 		ok = dxva_h264_build(&au, (void *)b[0].data, (void *)b[3].data, (void *)b[1].data,
 				     b[1].size / sizeof(DXVA_Slice_H264_Short), b[2].data, b[2].size,
 				     d->coded_w, d->coded_h);
 	if (d->profile->codec == VDEC_CODEC_HEVC && !(b[1].size % sizeof(DXVA_Slice_HEVC_Short)))
 		ok = dxva_hevc_build(&au, (void *)b[0].data, (void *)b[3].data, (void *)b[1].data,
 				     b[1].size / sizeof(DXVA_Slice_HEVC_Short), b[2].data, b[2].size,
-				     d->coded_w, d->coded_h, false);
+				     d->coded_w, d->coded_h, d->ten_bit != 0);
 	if (d->profile->codec == VDEC_CODEC_AV1 && !(b[1].size % sizeof(DXVA_Tile_AV1))) {
 		if (!d->av1) d->av1 = umd_alloc(sizeof(*d->av1));
 		if (!d->av1) return FALSE;
 		ok = dxva_av1_build(d->av1, &au, (void *)b[0].data, (void *)b[1].data,
-				    b[1].size / sizeof(DXVA_Tile_AV1), b[2].data, b[2].size, d->w, d->h, false);
+				    b[1].size / sizeof(DXVA_Tile_AV1), b[2].data, b[2].size,
+				    d->w, d->h, d->ten_bit != 0);
 	}
 	ok = ok && decode(d, au.buf, (UINT)au.len);
 	bs_free(&au);
