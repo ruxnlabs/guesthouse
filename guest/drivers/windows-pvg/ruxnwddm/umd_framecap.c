@@ -26,6 +26,9 @@
 // picture decoded between two presents, and a queue that ran empty was never
 // refilled (AV1 at 4K60). A program that is always early still gets one frame
 // a period.
+//
+// The turns are the swap chain's, not the device's: Edge shows a page and the
+// video on it with two chains of one device, which would share the rate.
 
 #include "umd.h"
 #include "umd_framecap.h"
@@ -148,7 +151,7 @@ static void sleep_for(struct umd_frame_cap *cap, ULONGLONG ticks)
 	Sleep((DWORD)(ticks * 1000 / ticks_a_second));
 }
 
-static void wait_locked(struct umd_frame_cap *cap, UINT flip_interval, BOOL d3d12)
+static void wait_locked(struct umd_frame_cap *cap, LONGLONG *turn, UINT flip_interval, BOOL d3d12)
 {
 	LONGLONG now, period, wait;
 	UINT fps;
@@ -158,27 +161,27 @@ static void wait_locked(struct umd_frame_cap *cap, UINT flip_interval, BOOL d3d1
 		return;
 	if (flip_interval != DXGI_DDI_FLIP_INTERVAL_IMMEDIATE &&
 	    flip_interval != DXGI_DDI_FLIP_INTERVAL_IMMEDIATE_ALLOW_TEARING) {
-		cap->next = 0;
+		*turn = 0;
 		return;
 	}
 	now = now_ticks();
 	fps = setting == CAP_DISPLAY ? display_rate(now) : setting;
 	period = (LONGLONG)(ticks_a_second / fps);
-	wait = frame_turn_wait(now, cap->next, d3d12 ? 0 : 2 * period);
+	wait = frame_turn_wait(now, *turn, d3d12 ? 0 : 2 * period);
 	if (wait) {
 		sleep_for(cap, (ULONGLONG)wait);
 		now = now_ticks();
 	}
 	// D3D12 only makes up for the timer's own lateness, not a slow frame.
-	cap->next = frame_turn_next(now, cap->next, period, d3d12 ? period >> 3 : period);
+	*turn = frame_turn_next(now, *turn, period, d3d12 ? period >> 3 : period);
 }
 
-void umd_frame_cap_wait(struct umd_frame_cap *cap, UINT flip_interval)
+void umd_frame_cap_wait(struct umd_frame_cap *cap, LONGLONG *turn, UINT flip_interval)
 {
 	if (!cap)
 		return;
 	AcquireSRWLockExclusive(&cap->lock);
-	wait_locked(cap, flip_interval, FALSE);
+	wait_locked(cap, turn ? turn : &cap->next, flip_interval, FALSE);
 	ReleaseSRWLockExclusive(&cap->lock);
 }
 
@@ -191,7 +194,7 @@ void umd_frame_cap_turn(struct umd_frame_cap *cap)
 		UINT interval = cap->interval;
 
 		cap->owed = 0;
-		wait_locked(cap, interval, TRUE);
+		wait_locked(cap, &cap->next, interval, TRUE);
 	}
 	ReleaseSRWLockExclusive(&cap->lock);
 }
@@ -205,7 +208,7 @@ void umd_frame_cap_owe(struct umd_frame_cap *cap, UINT flip_interval)
 		UINT prev = cap->interval;
 
 		cap->owed = 0;
-		wait_locked(cap, prev, TRUE);	// two presents with no submit between
+		wait_locked(cap, &cap->next, prev, TRUE);	// two presents with no submit between
 	}
 	cap->interval = flip_interval;
 	cap->owed = 1;
