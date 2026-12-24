@@ -279,6 +279,7 @@ pub struct InputState {
     pub cursor_shown: bool,
     pub release_chord: ReleaseChord,
     pub last_pointer_xy: (f64, f64),
+    pub fine_wheel: crate::session::FineWheel,
     pub machine_kind: String,
     pub machine_name: String,
     pub system_name: String,
@@ -399,8 +400,23 @@ impl InputState {
             return;
         }
         let g = Gesture::from_code(gesture);
+        if self.apps_active && precise && crate::session::fine_wheel() {
+            let (up, left) = self.fine_wheel.add(dx, dy, g);
+            if (up, left) != (0, 0) && !crate::session::turn_wheel(up, left) {
+                self.turn_notches(up, left);
+            }
+            return;
+        }
         if let Some(conn) = self.conn.as_mut() {
             conn.scroll(dx, dy, precise, g);
+        }
+    }
+
+    /// Parts of a notch the helper did not take, gathered into whole ones.
+    pub fn turn_notches(&mut self, up: i32, left: i32) {
+        let (dx, dy) = crate::session::FineWheel::points(up, left);
+        if let Some(conn) = self.conn.as_mut() {
+            conn.scroll(dx, dy, true, Gesture::During);
         }
     }
 

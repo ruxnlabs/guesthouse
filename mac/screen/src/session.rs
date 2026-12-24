@@ -21,6 +21,7 @@ use crate::ffi::{
 };
 use crate::input_bridge::{FastInputPath, InputConn, InputState};
 mod apps;
+pub(crate) use apps::{FineWheel, fine_wheel, turn_wheel};
 mod callbacks;
 use crate::pipeline::metal::MetalState;
 use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};

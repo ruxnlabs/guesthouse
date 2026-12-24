@@ -407,8 +407,11 @@ impl Helper {
         let kind = text(r, "t");
         // A side connection looks and starts programs. What changes a window belongs to the driving connection.
         if link.side
-            && ["focus", "blur", "text", "minimize", "restore", "resize", "close", "scale", "screen", "can"]
-                .contains(&kind.as_str())
+            && [
+                "focus", "blur", "text", "wheel", "minimize", "restore", "resize", "close", "scale",
+                "screen", "can",
+            ]
+            .contains(&kind.as_str())
         {
             answer(link, n, false, &format!("a side connection cannot {kind} a window"));
             return;
@@ -429,6 +432,7 @@ impl Helper {
                 answer(link, n, true, "");
             }
             "text" => self.type_text(link, n, r),
+            "wheel" => self.turn_wheel(link, n, r),
             "minimize" => self.wait(link, n, "minimize", r),
             "restore" => self.wait(link, n, "restore", r),
             "resize" => self.wait(link, n, "resize", r),

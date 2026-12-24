@@ -20,6 +20,17 @@ use std::sync::{Arc, Mutex};
 
 mod connection;
 
+#[test]
+fn a_trackpads_turn_keeps_its_size_and_direction() {
+    use super::wheel::turns;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL};
+    assert_eq!(turns(-7, 0), Some(vec![(MOUSEEVENTF_WHEEL, -7)]));
+    assert_eq!(turns(3, 2), Some(vec![(MOUSEEVENTF_WHEEL, 3), (MOUSEEVENTF_HWHEEL, -2)]));
+    assert_eq!(turns(0, 0), Some(vec![]));
+    assert_eq!(turns(6001, 0), None);
+    assert_eq!(turns(0, i64::MIN + 1), None);
+}
+
 fn quoted(s: &str) -> String {
     let mut out = String::new();
     js(&mut out, s);

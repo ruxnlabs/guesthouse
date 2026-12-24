@@ -22,10 +22,13 @@ pub(super) mod layout;
 mod pack;
 mod rest;
 mod size;
+mod wheel;
 use connection::{Connection, Notice, Phase};
 use controls::*;
 use fit::*;
 use size::*;
+use wheel::Wheels;
+pub(crate) use wheel::{FineWheel, fine_wheel, turn_wheel};
 
 unsafe extern "C" {
     fn gh_apps_update(ui: GHScreenUIPtr, json: *const c_char);
@@ -37,6 +40,7 @@ enum Event {
     Ask(Request),
     AskFocus(String, u64),
     AskBlur(u64),
+    Wheel(i32, i32),
     Line(u64, String, mpsc::Sender<()>),
     Gone(u64),
     Wake,
@@ -408,6 +412,7 @@ struct Session {
     number: u64,
     icons: PendingIcons,
     controls: Controls,
+    wheels: Wheels,
     connection: Connection,
     opened: layout::Opened,
     ending: Option<Instant>,
@@ -430,6 +435,7 @@ impl Session {
             number: 0,
             icons: PendingIcons::default(),
             controls: Controls::default(),
+            wheels: Wheels::new(),
             connection: Connection::new(Instant::now()),
             opened: layout::Opened::new(Instant::now()),
             ending: None,
@@ -562,6 +568,8 @@ impl Session {
             GuestMessage::Hello(hello) => {
                 self.model.hello(&hello);
                 self.ask(Request::Can { maximize: true })?;
+                self.ask(Request::Wheel { up: 0, left: 0 })?;
+                self.wheels.probed(self.number);
                 self.ask(Request::Layout)?;
                 self.percent = unsafe { gh_apps_backing_percent() } as u32;
                 self.room = Some(Instant::now() + ROOM_WAIT);
@@ -622,6 +630,12 @@ impl Session {
                 return Ok(());
             }
             GuestMessage::Answer(a) => {
+                if let Some(refused) = self.wheels.answer(a.re, a.ok) {
+                    if let Some((up, left)) = refused {
+                        s.input.lock().unwrap().turn_notches(up, left);
+                    }
+                    return Ok(());
+                }
                 if let Some(id) = self.catalog.remove(&a.re) {
                     if let Some(error) = self.launch_from_catalog(&id, a)?
                         && self.errors.allow(Instant::now())
@@ -811,6 +825,18 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         && sess.model.desktop_now() == Desktop::Normal
                     {
                         sess.ask_user(Request::Blur)?
+                    }
+                }
+                Some(Event::Wheel(up, left)) => {
+                    if let Some(sess) = &mut session
+                        && sess.ending.is_none()
+                        && !paused
+                        && !sess.connection.notice.suspended()
+                        && sess.connection.phase == Phase::Running
+                        && sess.model.desktop_now() == Desktop::Normal
+                    {
+                        sess.ask(Request::Wheel { up, left })?;
+                        sess.wheels.sent(sess.number, up, left);
                     }
                 }
                 Some(Event::Ask(req)) => {
