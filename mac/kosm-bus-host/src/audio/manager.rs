@@ -15,7 +15,9 @@ use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_NUM_QUEUES, KOSM_AUDIO_PLAYBACK_RING_OFF,
     KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_IRQ_ALWAYS,
 };
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
