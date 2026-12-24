@@ -120,8 +120,8 @@ typedef struct umd_resource {
 
 	// The drawing way: the inner resource, its shape, and its views.
 	struct ID3D11Resource *inner;
-	struct ID3D11Resource *inner_uv;	// UV plane (R8G8) for planar NV12
-	struct umd_nv12_readback *readback;	// lazy staging planes for NV12 downloads
+	struct ID3D11Resource *inner_uv;	// UV plane (R8G8/R16G16) for planar NV12/P010
+	struct umd_nv12_readback *readback;	// lazy staging planes for NV12/P010 downloads
 	struct ID3D11Resource *display;	// BGRA8 surface copy for non-BGRA primaries
 	UINT mip_levels, array_size, depth, samples;
 	ULONG64 surface_token;		// displayed surface (ruxnwddm_umd.h)
