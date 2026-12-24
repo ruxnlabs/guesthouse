@@ -10,7 +10,7 @@ function Test-Pictures {
     if ($expected.Count -lt $Count) { throw "Too few reference pictures in $Stream.hashes" }
     $seen = @{}
     & .\d3d11vdec.exe @Switches $Codec $Stream $Width $Height $Count | ForEach-Object {
-        Write-Host $_
+        Write-Output $_
         if ($_ -match '^(\d+) picture=(\d+) slice=\d+ fnv1a=([0-9a-f]{16}) ') {
             $processId = $Matches[1]
             $picture = [int]$Matches[2]
@@ -78,4 +78,4 @@ if (Test-Path -LiteralPath hevc10_4k60.nal) {
     Test-Pictures hevc hevc10_4k60.nal 3840 2160 60 -Switches @('--10bit')
     Test-Pictures hevc hevc10_4k60.nal 3840 2160 60 -Switches @('--10bit', '--submit1')
 }
-Write-Host 'All requested pictures matched.'
+Write-Output 'All requested pictures matched.'

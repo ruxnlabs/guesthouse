@@ -39,7 +39,7 @@ $next = 1 + [int]$part.Value
 if ($next -gt 65535) { throw 'No higher test revision available.' }
 $text = $text.Remove($part.Index, $part.Length).Insert($part.Index, [string]$next)
 [IO.File]::WriteAllText($path, $text, $encoding)
-Write-Host "Prepared clone revision $next"
+Write-Output "Prepared clone revision $next"
 $catalog = Join-Path $package 'ruxnwddm-full.cat'
 if (Test-Path -LiteralPath $catalog) { Remove-Item -LiteralPath $catalog -Force }
 foreach ($name in $changed) {
@@ -64,4 +64,4 @@ function Set-TestSignature {
 foreach ($name in $changed) { Set-TestSignature (Join-Path $package $name) }
 New-FileCatalog -Path $package -CatalogFilePath $catalog -CatalogVersion 2.0 | Out-Null
 Set-TestSignature $catalog
-Write-Host "Prepared $package with temporary certificate $($signer.Thumbprint)"
+Write-Output "Prepared $package with temporary certificate $($signer.Thumbprint)"
