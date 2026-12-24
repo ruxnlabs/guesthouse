@@ -81,7 +81,7 @@ typedef struct umd_device {
 	struct umd_view *bound_dsv;
 	struct umd_blt *blt;		// the copier of blt presents (umd_blt.c)
 	struct umd_async *async;	// GPU-timeline present completion (umd_async.c)
-	volatile LONG64 decoder_profiles;	// expiry (ms) and low byte of codec bits
+	volatile LONG64 decoder_profiles;	// expiry (ms) and low 16 bits of codec/depth mask
 	void *decoders;			// umd_decoder.c: pictures may still be on their way
 	BOOL settling;			// one of them goes into its texture
 	BOOL decoder_sampled;		// shaders see a decoder's texture: any use waits for all
@@ -123,8 +123,8 @@ typedef struct umd_resource {
 
 	// The drawing way: the inner resource, its shape, and its views.
 	struct ID3D11Resource *inner;
-	struct ID3D11Resource *inner_uv;	// UV plane (R8G8) for planar NV12
-	struct umd_nv12_readback *readback;	// lazy staging planes for NV12 downloads
+	struct ID3D11Resource *inner_uv;	// UV plane (R8G8/R16G16) for planar NV12/P010
+	struct umd_nv12_readback *readback;	// lazy staging planes for NV12/P010 downloads
 	struct ID3D11Resource *display;	// BGRA8 surface copy for non-BGRA primaries
 	UINT mip_levels, array_size, depth, samples;
 	ULONG64 surface_token;		// displayed surface (ruxnwddm_umd.h)

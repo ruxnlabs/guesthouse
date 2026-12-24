@@ -51,11 +51,15 @@ static void unlink_view(UMD_VIEW *v)
 	v->resource = NULL;
 }
 
-static BOOL is_nv12_uv_format(DXGI_FORMAT format)
+static BOOL is_yuv_uv_format(DXGI_FORMAT res_format, DXGI_FORMAT view_format)
 {
-	return format == DXGI_FORMAT_R8G8_UNORM || format == DXGI_FORMAT_R8G8_UINT ||
-	       format == DXGI_FORMAT_R8G8_SNORM || format == DXGI_FORMAT_R8G8_SINT ||
-	       format == DXGI_FORMAT_R8G8_TYPELESS;
+	if (res_format == DXGI_FORMAT_P010)
+		return view_format == DXGI_FORMAT_R16G16_UNORM || view_format == DXGI_FORMAT_R16G16_UINT ||
+		       view_format == DXGI_FORMAT_R16G16_SNORM || view_format == DXGI_FORMAT_R16G16_SINT ||
+		       view_format == DXGI_FORMAT_R16G16_TYPELESS;
+	return view_format == DXGI_FORMAT_R8G8_UNORM || view_format == DXGI_FORMAT_R8G8_UINT ||
+	       view_format == DXGI_FORMAT_R8G8_SNORM || view_format == DXGI_FORMAT_R8G8_SINT ||
+	       view_format == DXGI_FORMAT_R8G8_TYPELESS;
 }
 
 static ID3D11Resource *view_inner(const UMD_VIEW *v)
@@ -80,7 +84,7 @@ static ID3D11Resource *view_inner(const UMD_VIEW *v)
 		fmt = DXGI_FORMAT_UNKNOWN;
 		break;
 	}
-	return is_nv12_uv_format(fmt) ? v->resource->inner_uv : v->resource->inner;
+	return is_yuv_uv_format((DXGI_FORMAT)v->resource->format, fmt) ? v->resource->inner_uv : v->resource->inner;
 }
 
 // Makes the inner view from the description kept; also after a rotation.
@@ -520,11 +524,13 @@ static void APIENTRY clear_dsv(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILVIEW hv
 	umd_unlock(dev);
 }
 
-// For NV12 the DDI passes integer Y, U and V in floats. The two
-// textures behind the video view use normalized components.
-static FLOAT nv12_clear_value(FLOAT value)
+// For NV12 (0..255) and P010 (0..65535) the DDI passes integer Y, U and V
+// in floats. The two textures behind the video view use normalized components.
+static FLOAT yuv_clear_value(UINT format, FLOAT value)
 {
-	return !(value > 0) ? 0 : value >= 255 ? 1 : (UINT)value / 255.0f;
+	FLOAT scale = format == DXGI_FORMAT_P010 ? 65535.0f : 255.0f;
+
+	return !(value > 0) ? 0 : value >= scale ? 1 : (UINT)value / scale;
 }
 
 static void clear_video_plane(UMD_DEVICE *dev, const struct umd_video_view *view, BOOL uv,
@@ -535,8 +541,8 @@ static void clear_video_plane(UMD_DEVICE *dev, const struct umd_video_view *view
 	ID3D11RenderTargetView *rtv = NULL;
 	ID3D11Resource *plane = uv ? r->inner_uv : r->inner;
 	if (!plane) return;
-	desc.Format = r->format == DXGI_FORMAT_NV12 ? (uv ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM)
-						    : (DXGI_FORMAT)r->format;
+	desc.Format = umd_is_yuv420(r->format) ? umd_yuv_plane_format(r->format, uv)
+					       : (DXGI_FORMAT)r->format;
 	if (r->array_size > 1) {
 		desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
 		desc.Texture2DArray.MipSlice = view->mip_slice;
@@ -577,9 +583,9 @@ static void clear_video_view(UMD_DEVICE *dev, const struct umd_video_view *view,
 	umd_lock(dev);
 	for (UINT i = 0; i < view->array_size; i++)
 		umd_decoder_ready(dev, r, view->first_array + i);
-	if (r->format == DXGI_FORMAT_NV12) {
-		FLOAT y[4] = {nv12_clear_value(colour[0])};
-		FLOAT uv[4] = {nv12_clear_value(colour[1]), nv12_clear_value(colour[2])};
+	if (umd_is_yuv420(r->format)) {
+		FLOAT y[4] = { yuv_clear_value(r->format, colour[0]) };
+		FLOAT uv[4] = { yuv_clear_value(r->format, colour[1]), yuv_clear_value(r->format, colour[2]) };
 		clear_video_plane(dev, view, FALSE, y, rects, count);
 		clear_video_plane(dev, view, TRUE, uv, rects, count);
 	} else {

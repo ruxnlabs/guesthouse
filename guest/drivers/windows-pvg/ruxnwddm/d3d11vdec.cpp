@@ -71,7 +71,11 @@ struct Video {
 	ComPtr<ID3D11VideoDecoder> decoder;
 	ComPtr<ID3D11Texture2D> array, staging;
 	ComPtr<ID3D11VideoDecoderOutputView> views[slices];
-	UINT width, height;
+	UINT width = 0, height = 0;
+	bool ten_bit = false;
+
+	DXGI_FORMAT format() const { return ten_bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12; }
+	UINT bpc() const { return ten_bit ? 2u : 1u; }
 
 	void open(bool debug)
 	{
@@ -93,11 +97,13 @@ struct Video {
 		if (debug) CHECK(device.As(&debug_queue));
 		CHECK(device.As(&vd));
 		CHECK(context.As(&vc));
-		UINT mask;
+		UINT mask = 0, mask10 = 0;
 		CHECK(device->CheckFormatSupport(DXGI_FORMAT_NV12, &mask));
+		CHECK(device->CheckFormatSupport(DXGI_FORMAT_P010, &mask10));
 		UINT n = vd->GetVideoDecoderProfileCount();
-		printf("%lu: feature level %x, NV12 %08x, decoder output %u, %u profiles\n",
-		       GetCurrentProcessId(), level, mask, !!(mask & D3D11_FORMAT_SUPPORT_DECODER_OUTPUT), n);
+		printf("%lu: feature level %x, NV12 %08x (decoder %u), P010 %08x (decoder %u), %u profiles\n",
+		       GetCurrentProcessId(), level, mask, !!(mask & D3D11_FORMAT_SUPPORT_DECODER_OUTPUT),
+		       mask10, !!(mask10 & D3D11_FORMAT_SUPPORT_DECODER_OUTPUT), n);
 		for (UINT i = 0; i < n; ++i) {
 			GUID g;
 			CHECK(vd->GetVideoDecoderProfile(i, &g));
@@ -108,33 +114,41 @@ struct Video {
 			StringFromGUID2(g, guid, ARRAYSIZE(guid));
 			printf("  %ls NV12=%d P010=%d\n", guid, nv12, p010);
 			const UINT sizes[][2] = {{1920,1080}, {3840,2160}, {8192,4352}, {8192,8192}};
-			for (const auto &size : sizes) {
-				D3D11_VIDEO_DECODER_DESC d = {g, size[0], size[1], DXGI_FORMAT_NV12};
-				UINT count = 0, caps = 0;
-				HRESULT hr = vd->GetVideoDecoderConfigCount(&d, &count);
-				DXGI_RATIONAL rate = {60,1};
-				HRESULT caps_hr = vd->GetVideoDecoderCaps(&g, size[0], size[1], &rate, 0, nullptr, &caps);
-				printf("    %ux%u configs=%u (%08lx) caps=%x (%08lx)\n",
-				       size[0], size[1], count, hr, caps, caps_hr);
-				for (UINT k = 0; k < count; ++k) {
-					D3D11_VIDEO_DECODER_CONFIG cfg;
-					CHECK(vd->GetVideoDecoderConfig(&d, k, &cfg));
-					printf("      raw=%u min=%u specific=%04x clear=%d\n", cfg.ConfigBitstreamRaw,
-					       cfg.ConfigMinRenderTargetBuffCount, cfg.ConfigDecoderSpecific,
-					       cfg.guidConfigBitstreamEncryption == DXVA_NoEncrypt);
+			const DXGI_FORMAT fmts[2] = {DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+			for (UINT f = 0; f < 2; ++f) {
+				if (f == 0 && !nv12 && p010) continue;
+				if (f == 1 && !p010) continue;
+				for (const auto &size : sizes) {
+					D3D11_VIDEO_DECODER_DESC d = {g, size[0], size[1], fmts[f]};
+					UINT count = 0, caps = 0;
+					HRESULT hr = vd->GetVideoDecoderConfigCount(&d, &count);
+					DXGI_RATIONAL rate = {60,1};
+					HRESULT caps_hr = vd->GetVideoDecoderCaps(&g, size[0], size[1], &rate, 0, nullptr, &caps);
+					printf("    %s %ux%u configs=%u (%08lx) caps=%x (%08lx)\n",
+					       f ? "P010" : "NV12", size[0], size[1], count, hr, caps, caps_hr);
+					for (UINT k = 0; k < count; ++k) {
+						D3D11_VIDEO_DECODER_CONFIG cfg;
+						CHECK(vd->GetVideoDecoderConfig(&d, k, &cfg));
+						printf("      raw=%u min=%u specific=%04x clear=%d\n", cfg.ConfigBitstreamRaw,
+						       cfg.ConfigMinRenderTargetBuffCount, cfg.ConfigDecoderSpecific,
+						       cfg.guidConfigBitstreamEncryption == DXVA_NoEncrypt);
+					}
 				}
 			}
 		}
 	}
 
-	void create(UINT codec, UINT w, UINT h)
+	void create(UINT codec, UINT w, UINT h, bool ten)
 	{
+		require(!ten || codec != VDEC_CODEC_H264, "H.264 has no 10-bit profile");
 		width = w;
 		height = h;
+		ten_bit = ten;
 		GUID g = codec == VDEC_CODEC_AV1 ? DXVA_ModeAV1_VLD_Profile0 :
-			 codec == VDEC_CODEC_VP9 ? DXVA_ModeVP9_VLD_Profile0 :
-			 codec == VDEC_CODEC_H264 ? DXVA_ModeH264_E : DXVA_ModeHEVC_VLD_Main;
-		D3D11_VIDEO_DECODER_DESC desc = {g, w, h, DXGI_FORMAT_NV12};
+			 codec == VDEC_CODEC_VP9 ? (ten ? DXVA_ModeVP9_VLD_10bit_Profile2 : DXVA_ModeVP9_VLD_Profile0) :
+			 codec == VDEC_CODEC_H264 ? DXVA_ModeH264_E :
+			 (ten ? DXVA_ModeHEVC_VLD_Main10 : DXVA_ModeHEVC_VLD_Main);
+		D3D11_VIDEO_DECODER_DESC desc = {g, w, h, format()};
 		D3D11_VIDEO_DECODER_CONFIG cfg;
 		CHECK(vd->GetVideoDecoderConfig(&desc, 0, &cfg));
 		require(cfg.ConfigBitstreamRaw == (codec == VDEC_CODEC_H264 ? 2u : 1u) && !(cfg.ConfigDecoderSpecific & 0x4000) &&
@@ -145,7 +159,7 @@ struct Video {
 		t.Height = (h + 15) & ~15u;
 		t.MipLevels = t.SampleDesc.Count = 1;
 		t.ArraySize = slices;
-		t.Format = DXGI_FORMAT_NV12;
+		t.Format = format();
 		t.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
 		t.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 		CHECK(device->CreateTexture2D(&t, nullptr, &array));
@@ -210,12 +224,13 @@ struct Video {
 		context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, array.Get(), slice, nullptr);
 		D3D11_MAPPED_SUBRESOURCE map;
 		CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map));
-		require(map.pData && map.RowPitch >= width, "bad NV12 pitch");
+		UINT row_bytes = width * bpc();
+		require(map.pData && map.RowPitch >= row_bytes, "bad YUV pitch");
 		uint64_t hash = 14695981039346656037ull;
 		for (UINT row = 0; row < height + height / 2; ++row) {
 			UINT y = row < height ? row : ((height + 15) & ~15u) + row - height;
 			const BYTE *p = (BYTE *)map.pData + (size_t)y * map.RowPitch;
-			for (UINT col = 0; col < width; ++col) hash = (hash ^ p[col]) * 1099511628211ull;
+			for (UINT col = 0; col < row_bytes; ++col) hash = (hash ^ p[col]) * 1099511628211ull;
 		}
 		context->Unmap(staging.Get(), 0);
 		return hash;
@@ -226,7 +241,10 @@ struct Video {
 	{
 		ComPtr<ID3D11DeviceContext1> c;
 		CHECK(context.As(&c));
-		const FLOAT black[4] = {16, 128, 128, 255}, tint[4] = {93, 182, 75, 255};
+		const FLOAT black8[4] = {16, 128, 128, 255}, tint8[4] = {93, 182, 75, 255};
+		const FLOAT black10[4] = {4096, 32768, 32768, 65535}, tint10[4] = {23808, 46656, 19264, 65535};
+		const FLOAT *black = ten_bit ? black10 : black8;
+		const FLOAT *tint = ten_bit ? tint10 : tint8;
 		const D3D11_RECT rect = {2, 4, 10, 12};
 		require(width >= 10 && height >= 12, "clear test requires at least 10x12");
 		c->ClearView(views[0].Get(), black, nullptr, 0);
@@ -238,13 +256,76 @@ struct Video {
 				LONG y = row < height ? row : (row - height) * 2;
 				for (LONG x = 0; x < (LONG)width; ++x) {
 					bool patch = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
-					BYTE b = (BYTE)(slice || patch ? tint : black)[row < height ? 0 : 1 + x % 2];
-					hash = (hash ^ b) * 1099511628211ull;
+					UINT val = (UINT)(slice || patch ? tint : black)[row < height ? 0 : 1 + x % 2];
+					if (ten_bit) {
+						hash = (hash ^ (BYTE)(val & 0xffu)) * 1099511628211ull;
+						hash = (hash ^ (BYTE)((val >> 8) & 0xffu)) * 1099511628211ull;
+					} else {
+						hash = (hash ^ (BYTE)val) * 1099511628211ull;
+					}
 				}
 			}
 			require(read(slice) == hash, slice ? "full video clear failed" : "partial video clear failed");
 		}
-		puts("decoder ClearView matched both NV12 array slices");
+		printf("decoder ClearView matched both %s array slices\n", ten_bit ? "P010" : "NV12");
+	}
+
+	// Verify Chromium-style Y/UV plane SRVs and VideoProcessor colour-space answers.
+	void check_vp(bool p010)
+	{
+		DXGI_FORMAT fmt = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+		ComPtr<ID3D11Texture2D> src = array;
+		UINT arr = slices;
+		if (!src) {
+			arr = 2;
+			D3D11_TEXTURE2D_DESC td = {};
+			td.Width = td.Height = 64;
+			td.MipLevels = td.SampleDesc.Count = 1;
+			td.ArraySize = arr;
+			td.Format = fmt;
+			td.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+			CHECK(device->CreateTexture2D(&td, nullptr, &src));
+		}
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+		sd.Texture2DArray.MostDetailedMip = 0;
+		sd.Texture2DArray.MipLevels = 1;
+		sd.Texture2DArray.FirstArraySlice = 0;
+		sd.Texture2DArray.ArraySize = 1;
+		ComPtr<ID3D11ShaderResourceView> y_srv, uv_srv;
+		sd.Format = p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+		CHECK(device->CreateShaderResourceView(src.Get(), &sd, &y_srv));
+		sd.Format = p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+		CHECK(device->CreateShaderResourceView(src.Get(), &sd, &uv_srv));
+
+		D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd = {};
+		cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+		cd.InputWidth = cd.OutputWidth = 64;
+		cd.InputHeight = cd.OutputHeight = 64;
+		cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+		ComPtr<ID3D11VideoProcessorEnumerator> vpe;
+		ComPtr<ID3D11VideoProcessorEnumerator1> vpe1;
+		CHECK(vd->CreateVideoProcessorEnumerator(&cd, &vpe));
+		CHECK(vpe.As(&vpe1));
+		UINT sup = 0;
+		CHECK(vpe->CheckVideoProcessorFormat(fmt, &sup));
+		require((sup & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) &&
+			!(sup & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT), "unexpected VP format support");
+		BOOL sdr = FALSE, pq_sdr = TRUE, hlg_sdr = TRUE, pq_pq = FALSE;
+		CHECK(vpe1->CheckVideoProcessorFormatConversion(
+			fmt, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+			DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &sdr));
+		CHECK(vpe1->CheckVideoProcessorFormatConversion(
+			fmt, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+			DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &pq_sdr));
+		CHECK(vpe1->CheckVideoProcessorFormatConversion(
+			fmt, DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
+			DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &hlg_sdr));
+		CHECK(vpe1->CheckVideoProcessorFormatConversion(
+			fmt, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+			DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &pq_pq));
+		require(sdr && !pq_sdr && !hlg_sdr && pq_pq, "unexpected VP colour-space conversion support");
+		printf("%s plane SRVs and VP colour-space checks passed\n", p010 ? "P010" : "NV12");
 	}
 
 };
@@ -369,6 +450,11 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 				v.height = video.height;
 				v.CurrPic.Index7Bits = slice;
 				v.subsampling_x = v.subsampling_y = 1;
+				if (video.ten_bit) {
+					v.profile = 2;
+					v.BitDepthMinus8Luma = 2;
+					v.BitDepthMinus8Chroma = 2;
+				}
 				v.frame_type = (stream[0] >> 2) & 1;
 				v.show_frame = (stream[0] >> 1) & 1;
 				v.StatusReportFeedbackNumber = decoded + 1;
@@ -399,6 +485,7 @@ int wmain(int argc, wchar_t **argv)
 {
 	bool two = false, die = false, submit1 = false, debug = false, clear = false, burst = false;
 	UINT rounds = 1;
+	bool ten_bit = false, vp = false;
 	std::wstring child;
 	int arg = 1;
 	while (arg < argc && !wcsncmp(argv[arg], L"--", 2)) {
@@ -409,15 +496,20 @@ int wmain(int argc, wchar_t **argv)
 		else if (!wcscmp(argv[arg], L"--exit")) die = true;
 		else if (!wcscmp(argv[arg], L"--submit1")) submit1 = true;
 		else if (!wcscmp(argv[arg], L"--rounds") && arg + 1 < argc) rounds = (UINT)_wtoi(argv[++arg]);
+		else if (!wcscmp(argv[arg], L"--10bit")) ten_bit = true;
+		else if (!wcscmp(argv[arg], L"--vp")) vp = true;
 		else if (!wcscmp(argv[arg], L"--child") && arg + 1 < argc) child = argv[++arg];
 		else if (wcscmp(argv[arg], L"--list")) return 2;
 		arg++;
 	}
 	Video v;
 	v.open(debug);
-	if (arg == argc) return 0;
+	if (arg == argc) {
+		if (vp) v.check_vp(ten_bit);
+		return 0;
+	}
 	require(argc - arg == 4 || argc - arg == 5,
-		"d3d11vdec [--debug] [--clear] [--burst] [--two] [--exit] [--submit1] [--rounds N] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
+		"d3d11vdec [--debug] [--clear] [--vp] [--10bit] [--burst] [--two] [--exit] [--submit1] [--rounds N] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
 	UINT codec = !wcscmp(argv[arg], L"vp9") ? VDEC_CODEC_VP9 :
 		     !wcscmp(argv[arg], L"av1") ? VDEC_CODEC_AV1 :
 		     !wcscmp(argv[arg], L"h264") ? VDEC_CODEC_H264 :
@@ -427,9 +519,10 @@ int wmain(int argc, wchar_t **argv)
 	require(!burst || codec == VDEC_CODEC_VP9, "--burst needs VP9");
 	UINT w = _wtoi(argv[arg+2]), h = _wtoi(argv[arg+3]);
 	UINT limit = argc - arg == 5 ? (UINT)_wtoi(argv[arg+4]) : UINT_MAX;
-	require(video_size(w, h) && !((w | h) & 1), "expected even NV12 size");
-	v.create(codec, w, h);
+	require(video_size(w, h) && !((w | h) & 1), "expected even YUV size");
+	v.create(codec, w, h, ten_bit);
 	if (clear) v.check_clear();
+	if (vp) v.check_vp(ten_bit);
 	PROCESS_INFORMATION pi = {};
 	if (two && child.empty()) {
 		std::wstring name = L"Local\\d3d11vdec-" + std::to_wstring(GetCurrentProcessId());
@@ -440,6 +533,7 @@ int wmain(int argc, wchar_t **argv)
 		require(length && length < ARRAYSIZE(exe), "cannot get executable path");
 		std::wstring cmd = std::wstring(L"\"") + exe + L"\" --child " + name + L" --submit1";
 		if (burst) cmd += L" --burst";
+		if (ten_bit) cmd += L" --10bit";
 		for (int i = arg; i < argc; ++i) cmd += std::wstring(L" \"") + argv[i] + L"\"";
 		STARTUPINFOW si = {};
 		si.cb = sizeof(si);

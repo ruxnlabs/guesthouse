@@ -44,6 +44,8 @@ cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/frame-turn.c" -o "$wo
 "$work/frame-turn"
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-queue.c" -o "$work/video-queue"
 "$work/video-queue"
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-colorspace.c" -lm -o "$work/video-colorspace"
+"$work/video-colorspace"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.

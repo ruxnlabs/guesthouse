@@ -73,9 +73,9 @@ static bool dxva_uniform_tiles(uint32_t sbs, uint32_t count, const uint16_t *min
 	return true;
 }
 
-static bool dxva_av1_params(VADecPictureParameterBufferAV1 *p, const DXVA_PicParams_AV1 *d)
+static bool dxva_av1_params(VADecPictureParameterBufferAV1 *p, const DXVA_PicParams_AV1 *d, bool ten_bit)
 {
-	if (d->seq_profile || d->bitdepth != 8 || d->format.mono_chrome ||
+	if (d->seq_profile || d->bitdepth != (ten_bit ? 10 : 8) || d->format.mono_chrome ||
 	    !d->format.subsampling_x || !d->format.subsampling_y || d->order_hint_bits > 8 ||
 	    d->CurrPicTextureIndex == 0xff || !video_size(d->max_width, d->max_height) ||
 	    !d->width || d->width > d->max_width || !d->height || d->height > d->max_height ||
@@ -83,6 +83,7 @@ static bool dxva_av1_params(VADecPictureParameterBufferAV1 *p, const DXVA_PicPar
 		return false;
 
 	memset(p, 0, sizeof(*p));
+	p->bit_depth_idx = ten_bit ? 1 : 0;
 	p->frame_width_minus1 = (uint16_t)(d->width - 1);
 	p->frame_height_minus1 = (uint16_t)(d->height - 1);
 	p->matrix_coefficients = 2;
@@ -206,15 +207,15 @@ static bool dxva_av1_params(VADecPictureParameterBufferAV1 *p, const DXVA_PicPar
 	p->seg_info.segment_info_fields.bits.temporal_update = d->segmentation.temporal_update;
 	memcpy(p->seg_info.feature_data, d->segmentation.feature_data, sizeof(p->seg_info.feature_data));
 	dxva_grain(&p->film_grain_info, d);
-	return av1_fits(p, false);
+	return av1_fits(p, ten_bit);
 }
 
 static bool dxva_av1_build(struct dxva_av1 *a, struct bs_writer *au, const DXVA_PicParams_AV1 *d,
 			   const DXVA_Tile_AV1 *s, uint32_t count, const uint8_t *bits, uint32_t size,
-			   uint32_t w, uint32_t h)
+			   uint32_t w, uint32_t h, bool ten_bit)
 {
 	if (count > DXVA_AV1_TILES || size > VDEC_MAX_AU || d->width > w || d->height > h ||
-	    count != (uint32_t)d->tiles.cols * d->tiles.rows || !dxva_av1_params(&a->params, d))
+	    count != (uint32_t)d->tiles.cols * d->tiles.rows || !dxva_av1_params(&a->params, d, ten_bit))
 		return false;
 	uint32_t end = 0;
 	for (uint32_t i = 0; i < count; ++i) {

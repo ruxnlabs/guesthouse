@@ -109,6 +109,28 @@ struct umd_video_view {
 void umd_decoder_ready(UMD_DEVICE *dev, const UMD_RESOURCE *r, UINT slice);
 
 // umd_resource_inner.c
+static __forceinline BOOL umd_is_yuv420(UINT format)
+{
+	return format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010;
+}
+
+static __forceinline UINT umd_yuv_bpc(UINT format)
+{
+	return format == DXGI_FORMAT_P010 ? 2u : 1u;
+}
+
+static __forceinline DXGI_FORMAT umd_yuv_plane_format(UINT format, BOOL uv)
+{
+	if (format == DXGI_FORMAT_P010)
+		return uv ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM;
+	return uv ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+}
+
+static __forceinline UINT umd_yuv_uv_dim(UINT dim)
+{
+	return dim > 1 ? (dim + 1u) / 2u : 1u;
+}
+
 void umd_fill_resources(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 void umd_nv12_decoded(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const BYTE *data, UINT w, UINT h);
 void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src);

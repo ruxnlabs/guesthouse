@@ -117,7 +117,7 @@ static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_H
 		umd_sync_read(dev, sr->surface_token);
 	if (!dr->opened && dr->surface_token)
 		umd_sync_write(dev, dr->surface_token);
-	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
+	if (umd_is_yuv420(dr->format) || umd_is_yuv420(sr->format)) {
 		umd_nv12_copy(dev, dr, sr);
 		return;
 	}
@@ -142,7 +142,7 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UIN
 		umd_sync_read(dev, sr->surface_token);
 	if (!dr->opened && dr->surface_token)
 		umd_sync_write(dev, dr->surface_token);
-	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
+	if (umd_is_yuv420(dr->format) || umd_is_yuv420(sr->format)) {
 		umd_nv12_copy_region(dev, dr, dst_sub, x, y, sr, src_sub, box, flags);
 		return;
 	}
@@ -164,7 +164,7 @@ static void APIENTRY update(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT sub
 		return;
 	if (dev->stats.id)
 		InterlockedIncrement(&dev->stats.updates);
-	if (dr->format == DXGI_FORMAT_NV12) {
+	if (umd_is_yuv420(dr->format)) {
 		umd_nv12_update(dev, dr, sub, box, data, row_pitch, flags);
 		return;
 	}

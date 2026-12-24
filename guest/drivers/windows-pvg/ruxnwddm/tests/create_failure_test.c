@@ -11,6 +11,7 @@
 
 static int held;		// textures not yet let go
 static int made, fail_at;	// the number of the texture that cannot be made, 0 for none
+static DXGI_FORMAT made_formats[4];
 static int errors, deallocated;
 static BOOL no_allocation, lost;
 
@@ -25,6 +26,8 @@ static HRESULT STDMETHODCALLTYPE create_texture(ID3D11Device1 *d, const D3D11_TE
 	static ID3D11Texture2DVtbl calls = { .Release = release };
 	static ID3D11Texture2D texture = { &calls };
 
+	if (made < 4)
+		made_formats[made] = desc->Format;
 	if (++made == fail_at)
 		return E_OUTOFMEMORY;
 	held++;
@@ -128,6 +131,13 @@ int test_entry(void)
 	CHECK(!held && !deallocated);
 	no_allocation = FALSE;
 
+	// P010 splits into R16_UNORM and R16G16_UNORM, then cleans up on failure.
+	create(DXGI_FORMAT_P010, 0, 0, NULL);
+	CHECK(!errors && made == 2 && held == 2 &&
+	      made_formats[0] == DXGI_FORMAT_R16_UNORM && made_formats[1] == DXGI_FORMAT_R16G16_UNORM);
+	destroy_resource(hdevice, hresource);
+	CHECK(!held);
+
 	// No texture to show it through.
 	fail_at = 2;
 	create(DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, &primary);
@@ -135,12 +145,20 @@ int test_entry(void)
 	// No second plane, with a CPU copy.
 	create(DXGI_FORMAT_NV12, 0, D3D10_DDI_CPU_ACCESS_WRITE, NULL);
 	CHECK(errors == 1 && made == 2 && !held && !resource.cpu);
+	create(DXGI_FORMAT_P010, 0, D3D10_DDI_CPU_ACCESS_WRITE, NULL);
+	CHECK(errors == 1 && made == 2 && !held && !resource.cpu);
 	fail_at = 0;
 
 	// Both planes made, then found lost.
 	lost = TRUE;
 	create(DXGI_FORMAT_NV12, 0, D3D10_DDI_CPU_ACCESS_WRITE, NULL);
 	CHECK(errors == 1 && made == 2 && !held && !resource.cpu);
+	create(DXGI_FORMAT_P010, 0, D3D10_DDI_CPU_ACCESS_WRITE, NULL);
+	CHECK(errors == 1 && made == 2 && !held && !resource.cpu);
+	held = made = errors = 0;
+	open_resource(hdevice, &open, hresource, runtime);
+	CHECK(errors == 1 && made == 2 && !held);
+	info.format = DXGI_FORMAT_P010;
 	held = made = errors = 0;
 	open_resource(hdevice, &open, hresource, runtime);
 	CHECK(errors == 1 && made == 2 && !held);
