@@ -577,6 +577,9 @@ KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_admin_page, reserved_tail) == 512, "
 #ifndef KOSM_INPUT_CAP_VIRTIO
 #define KOSM_INPUT_CAP_VIRTIO               (1u << 3)
 #endif
+#ifndef KOSM_INPUT_CAP_HI_RES_WHEEL
+#define KOSM_INPUT_CAP_HI_RES_WHEEL         (1u << 4)
+#endif
 
 /* Input event encoding constants (matching mac/host/src/input_ring.rs) */
 #ifndef KOSM_INPUT_ABS_MIN
@@ -624,6 +627,10 @@ KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_admin_page, reserved_tail) == 512, "
 #define KOSM_INPUT_KIND_SYNC                7u
 #define KOSM_INPUT_KIND_REL_XY              8u
 #define KOSM_INPUT_KIND_ABS_XY              9u
+#endif
+/* High-res wheel: code = KOSM_INPUT_WHEEL_{VERTICAL,HORIZONTAL}, value = signed 1/120th-notch delta (+120 = 1 notch up/right, -120 = 1 notch down/left) */
+#ifndef KOSM_INPUT_KIND_WHEEL_HI_RES
+#define KOSM_INPUT_KIND_WHEEL_HI_RES        10u
 #endif
 
 #ifndef KOSM_INPUT_BTN_LEFT

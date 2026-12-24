@@ -246,3 +246,36 @@ fn prefers_kosm_bus_shm_ahead_of_legacy_ring_and_coalesces_irq_state() {
     assert!(!writer.is_alive());
     assert!(writer.push(RingEvent::sync()).is_err());
 }
+
+#[test]
+fn hi_res_wheel_capability_and_event_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+    let server = FakeKosmInputServer::create(
+        shm_path.clone(),
+        KOSM_BUS_INPUT_DEFAULT_CAPACITY,
+        KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+    )
+    .unwrap();
+
+    let mut writer = InputRingWriter::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path)).unwrap();
+    assert!(!writer.supports_hi_res_wheel());
+
+    server.header().caps.store(
+        KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD | KOSM_INPUT_CAP_HI_RES_WHEEL,
+        Ordering::Release,
+    );
+    assert!(writer.supports_hi_res_wheel());
+
+    assert!(writer.push(RingEvent::wheel_hi_res(KOSM_INPUT_WHEEL_VERTICAL, 24)).unwrap());
+    assert!(writer.push(RingEvent::wheel_hi_res(KOSM_INPUT_WHEEL_HORIZONTAL, -12)).unwrap());
+
+    let drained = server.drain();
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].kind, KIND_WHEEL_HI_RES);
+    assert_eq!(drained[0].flags, KOSM_INPUT_FLAG_SYNC);
+    assert_eq!((drained[0].code, drained[0].value), (KOSM_INPUT_WHEEL_VERTICAL, 24));
+    assert_eq!(drained[1].kind, KIND_WHEEL_HI_RES);
+    assert_eq!(drained[1].flags, KOSM_INPUT_FLAG_SYNC);
+    assert_eq!((drained[1].code, drained[1].value), (KOSM_INPUT_WHEEL_HORIZONTAL, -12));
+}

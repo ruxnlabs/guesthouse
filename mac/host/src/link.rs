@@ -13,9 +13,10 @@ mod fallback;
 
 use crate::input::{Button, Pointer};
 use crate::input_ring::{
-    self, InputRingWriter, KOSM_INPUT_WHEEL_HORIZONTAL, KOSM_INPUT_WHEEL_VERTICAL, RingEvent,
+    self, InputRingWriter, KOSM_INPUT_FLAG_SYNC, KOSM_INPUT_WHEEL_HORIZONTAL, KOSM_INPUT_WHEEL_VERTICAL,
+    RingEvent,
 };
-use crate::scroll::Notches;
+use crate::scroll::{HiResNotches, Notches};
 use fallback::{ControlClient, FallbackEvent, SharedFallback, control_socket_for, flush_fallback};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -47,6 +48,7 @@ struct SharedRing {
     active: AtomicBool,
     guest_ready: AtomicBool,
     has_mouse: AtomicBool,
+    hi_res_wheel: AtomicBool,
     wanted_pointer: AtomicU8,
     writer: Mutex<Option<InputRingWriter>>,
 }
@@ -57,6 +59,7 @@ impl SharedRing {
             active: AtomicBool::new(false),
             guest_ready: AtomicBool::new(false),
             has_mouse: AtomicBool::new(false),
+            hi_res_wheel: AtomicBool::new(false),
             wanted_pointer: AtomicU8::new(0),
             writer: Mutex::new(None),
         }
@@ -78,6 +81,7 @@ impl SharedRing {
             return (false, false);
         };
         let mouse = writer.has_mouse();
+        let hi_res = writer.supports_hi_res_wheel();
         let ready = writer.guest_ready();
         let wanted = self.wanted();
         if ready && wanted != Pointer::default() {
@@ -86,6 +90,7 @@ impl SharedRing {
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(writer);
         self.has_mouse.store(mouse, Ordering::Release);
+        self.hi_res_wheel.store(hi_res, Ordering::Release);
         self.guest_ready.store(ready, Ordering::Release);
         self.active.store(true, Ordering::Release);
         (true, ready)
@@ -97,6 +102,7 @@ impl SharedRing {
             self.active.store(false, Ordering::Release);
             self.guest_ready.store(false, Ordering::Release);
             self.has_mouse.store(false, Ordering::Release);
+            self.hi_res_wheel.store(false, Ordering::Release);
             return (false, false);
         };
         if !writer.is_alive() {
@@ -104,6 +110,7 @@ impl SharedRing {
             self.active.store(false, Ordering::Release);
             self.guest_ready.store(false, Ordering::Release);
             self.has_mouse.store(false, Ordering::Release);
+            self.hi_res_wheel.store(false, Ordering::Release);
             return (false, false);
         }
         let was_ready = self.guest_ready.load(Ordering::Acquire);
@@ -117,6 +124,7 @@ impl SharedRing {
         }
         self.guest_ready.store(ready, Ordering::Release);
         self.has_mouse.store(writer.has_mouse(), Ordering::Release);
+        self.hi_res_wheel.store(writer.supports_hi_res_wheel(), Ordering::Release);
         (true, ready)
     }
 
@@ -128,10 +136,16 @@ impl SharedRing {
         let Some(writer) = guard.as_ref() else {
             self.active.store(false, Ordering::Release);
             self.guest_ready.store(false, Ordering::Release);
+            self.has_mouse.store(false, Ordering::Release);
+            self.hi_res_wheel.store(false, Ordering::Release);
             return false;
         };
         let ready = writer.guest_ready();
-        self.guest_ready.store(ready, Ordering::Release);
+        let was_ready = self.guest_ready.swap(ready, Ordering::AcqRel);
+        if ready && !was_ready {
+            self.has_mouse.store(writer.has_mouse(), Ordering::Release);
+            self.hi_res_wheel.store(writer.supports_hi_res_wheel(), Ordering::Release);
+        }
         ready
     }
 
@@ -145,11 +159,17 @@ impl SharedRing {
         let Some(writer) = guard.as_mut() else {
             self.active.store(false, Ordering::Release);
             self.guest_ready.store(false, Ordering::Release);
+            self.has_mouse.store(false, Ordering::Release);
+            self.hi_res_wheel.store(false, Ordering::Release);
             return (false, false);
         };
         match writer.try_push_batch_if_ready(events) {
             Ok(Some(_)) => {
                 let was_ready = self.guest_ready.swap(true, Ordering::AcqRel);
+                if !was_ready {
+                    self.has_mouse.store(writer.has_mouse(), Ordering::Release);
+                    self.hi_res_wheel.store(writer.supports_hi_res_wheel(), Ordering::Release);
+                }
                 (true, !was_ready)
             }
             Ok(None) => {
@@ -161,6 +181,49 @@ impl SharedRing {
                 self.active.store(false, Ordering::Release);
                 self.guest_ready.store(false, Ordering::Release);
                 self.has_mouse.store(false, Ordering::Release);
+                self.hi_res_wheel.store(false, Ordering::Release);
+                (false, false)
+            }
+        }
+    }
+
+    /// Writes high-resolution wheel events directly to the ring only if attached, guest-ready,
+    /// and the guest advertises `KOSM_INPUT_CAP_HI_RES_WHEEL`.
+    fn try_push_hi_res(&self, events: &[RingEvent]) -> (bool, bool) {
+        if !self.active.load(Ordering::Acquire) {
+            return (false, false);
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = guard.as_mut() else {
+            self.active.store(false, Ordering::Release);
+            self.guest_ready.store(false, Ordering::Release);
+            self.has_mouse.store(false, Ordering::Release);
+            self.hi_res_wheel.store(false, Ordering::Release);
+            return (false, false);
+        };
+        let hi_res = writer.supports_hi_res_wheel();
+        self.hi_res_wheel.store(hi_res, Ordering::Release);
+        if !hi_res {
+            return (false, false);
+        }
+        match writer.try_push_batch_if_ready(events) {
+            Ok(Some(_)) => {
+                let was_ready = self.guest_ready.swap(true, Ordering::AcqRel);
+                if !was_ready {
+                    self.has_mouse.store(writer.has_mouse(), Ordering::Release);
+                }
+                (true, !was_ready)
+            }
+            Ok(None) => {
+                self.guest_ready.store(false, Ordering::Release);
+                (false, false)
+            }
+            Err(_) => {
+                *guard = None;
+                self.active.store(false, Ordering::Release);
+                self.guest_ready.store(false, Ordering::Release);
+                self.has_mouse.store(false, Ordering::Release);
+                self.hi_res_wheel.store(false, Ordering::Release);
                 (false, false)
             }
         }
@@ -312,6 +375,39 @@ impl Link {
         self.enqueue_fallback_slice(&fb[..fn_]);
     }
 
+    /// Sends high-resolution (1/120th-notch) wheel deltas directly over the binary ring.
+    /// Returns `false` if the ring is unavailable, not guest-ready, or the guest does not
+    /// advertise `KOSM_INPUT_CAP_HI_RES_WHEEL`.
+    pub fn send_wheel_hi_res(&self, delta: HiResNotches) -> bool {
+        if delta.up == 0 && delta.left == 0 {
+            return true;
+        }
+        let mut batch = [RingEvent::default(); 2];
+        let mut n = 0usize;
+        if delta.up != 0 {
+            let mut ev = RingEvent::wheel_hi_res(KOSM_INPUT_WHEEL_VERTICAL, delta.up);
+            if delta.left != 0 {
+                ev.flags &= !KOSM_INPUT_FLAG_SYNC;
+            }
+            batch[n] = ev;
+            n += 1;
+        }
+        if delta.left != 0 {
+            // `HiResNotches.left > 0` means wheel-left; ring horizontal axis uses + = right, - = left.
+            batch[n] = RingEvent::wheel_hi_res(KOSM_INPUT_WHEEL_HORIZONTAL, delta.left.saturating_neg());
+            n += 1;
+        }
+        let (pushed, became_ready) = self.ring.try_push_hi_res(&batch[..n]);
+        if became_ready {
+            let wanted = self.ring.wanted();
+            if wanted != Pointer::default() {
+                let _ = self.ring.try_push(&[RingEvent::pointer_target(wanted == Pointer::Mouse)]);
+            }
+            let _ = self.sender.send(Message::DisconnectFallback);
+        }
+        pushed
+    }
+
     /// Sends a single key press/release via the binary ring or `vmm.sock` fallback.
     pub fn send_key(&self, _qcode: &'static str, linux_code: u16, down: bool) {
         if self.try_push_ring(&[RingEvent::key(linux_code, down, true)]) {
@@ -384,6 +480,13 @@ impl Link {
         self.ring.active.load(Ordering::Acquire)
             && self.ring.guest_ready.load(Ordering::Acquire)
             && self.ring.has_mouse.load(Ordering::Acquire)
+    }
+
+    /// Whether the attached, guest-ready input ring advertises high-resolution wheel support.
+    pub fn supports_hi_res_wheel(&self) -> bool {
+        self.ring.active.load(Ordering::Acquire)
+            && self.ring.guest_ready.load(Ordering::Acquire)
+            && self.ring.hi_res_wheel.load(Ordering::Acquire)
     }
 
     /// Which pointer buttons and the wheel go to from here on.
@@ -793,5 +896,59 @@ mod tests {
             crate::guesthouse_input_key(input, 0x00, true);
             crate::guesthouse_input_close(input);
         }
+    }
+
+    #[test]
+    fn hi_res_wheel_tracks_capability_and_delivers_events() {
+        use crate::input_ring::test_support::FakeKosmInputServer;
+        use crate::input_ring::{
+            KIND_WHEEL_HI_RES, KOSM_BUS_INPUT_SHM_FILE, KOSM_INPUT_CAP_HI_RES_WHEEL, KOSM_IRQ_ALWAYS,
+            KOSM_IRQ_ARMED,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("input.sock");
+        let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+        let server = FakeKosmInputServer::create(
+            shm_path,
+            input_ring::KOSM_BUS_INPUT_DEFAULT_CAPACITY,
+            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD | KOSM_INPUT_CAP_HI_RES_WHEEL,
+        )
+        .unwrap();
+
+        // While unarmed (KOSM_IRQ_ALWAYS), supports_hi_res_wheel is false and non-zero sends fail.
+        server.header().irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+        let link = Link::open(sock_path);
+        assert!(!link.supports_hi_res_wheel());
+        assert!(link.send_wheel_hi_res(HiResNotches::default()));
+        assert!(!link.send_wheel_hi_res(HiResNotches { up: 12, left: 0 }));
+
+        // Once armed, hi-res wheel events flow over the ring.
+        server.header().irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+        assert!(link.send_wheel_hi_res(HiResNotches { up: 24, left: 12 }));
+        assert!(link.supports_hi_res_wheel());
+        assert!(link.send_wheel_hi_res(HiResNotches::default()));
+        let evs = server.drain();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(
+            (evs[0].kind, evs[0].flags, evs[0].code, evs[0].value),
+            (KIND_WHEEL_HI_RES, 0, KOSM_INPUT_WHEEL_VERTICAL, 24)
+        );
+        assert_eq!(
+            (evs[1].kind, evs[1].flags, evs[1].code, evs[1].value),
+            (KIND_WHEEL_HI_RES, KOSM_INPUT_FLAG_SYNC, KOSM_INPUT_WHEEL_HORIZONTAL, -12)
+        );
+
+        // Dropping the capability bit live rejects subsequent hi-res sends cleanly.
+        server.header().caps.store(KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET, Ordering::Release);
+        assert!(!link.send_wheel_hi_res(HiResNotches { up: 8, left: 0 }));
+        assert!(!link.supports_hi_res_wheel());
+        assert!(server.drain().is_empty());
+
+        // Missing ring returns false for non-zero deltas and supports_hi_res_wheel.
+        let absent = Link::open(dir.path().join("missing/input.sock"));
+        assert!(!absent.supports_hi_res_wheel());
+        assert!(absent.send_wheel_hi_res(HiResNotches::default()));
+        assert!(!absent.send_wheel_hi_res(HiResNotches { up: 4, left: 0 }));
     }
 }

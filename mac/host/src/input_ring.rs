@@ -353,6 +353,11 @@ impl InputRingWriter {
         (self.capabilities() & KOSM_INPUT_CAP_MOUSE) != 0
     }
 
+    /// True if the consumer advertises high-resolution (1/120th-notch) wheel support.
+    pub fn supports_hi_res_wheel(&self) -> bool {
+        (self.capabilities() & KOSM_INPUT_CAP_HI_RES_WHEEL) != 0
+    }
+
     pub fn capacity(&self) -> u32 {
         self.capacity
     }
