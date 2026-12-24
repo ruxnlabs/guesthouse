@@ -34,6 +34,8 @@ cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/bitstream.c" -o "$wor
 (cd "$root/mac/vdec/tests" && "$work/bitstream")
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-output.c" -o "$work/video-output"
 "$work/video-output"
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-colorspace.c" -lm -o "$work/video-colorspace"
+"$work/video-colorspace"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
