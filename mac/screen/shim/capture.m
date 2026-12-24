@@ -2,8 +2,15 @@
 #import "media_shim.h"
 #import "../../host/include/guesthouse_core.h"
 #import <AVFoundation/AVFoundation.h>
+#import <CoreAudio/CoreAudio.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <QuartzCore/QuartzCore.h>
+
+static const AudioObjectPropertyAddress kDefaultInputAddress = {
+    kAudioHardwarePropertyDefaultInputDevice,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+};
 
 static NSString *consumeCoreError(char *error) {
     if (!error) return nil;
@@ -28,9 +35,12 @@ static NSString *consumeCoreError(char *error) {
     NSString *_notice;
     dispatch_queue_t _queue;
     AVCaptureSession *_session;
+    AVCaptureDevice *_currentDevice;
+    AVCaptureDeviceInput *_currentInput;
     AVCaptureDeviceRotationCoordinator *_rotation;
     AVCaptureConnection *_videoConnection;
     id _runtimeObserver, _disconnectObserver;
+    AudioObjectPropertyListenerBlock _defaultInputBlock;
     GuesthouseCamera *_cameraLink;
     GuesthouseMicrophone *_micLink;
     VTPixelTransferSessionRef _transfer;
@@ -151,21 +161,15 @@ static NSString *consumeCoreError(char *error) {
         return @"The Mac could not use this capture input.";
     }
     [_session addInput:input];
+    _currentDevice = device;
+    _currentInput = input;
     if (![_session canAddOutput:output]) {
         [_session commitConfiguration];
         return @"The Mac could not configure capture output.";
     }
     [_session addOutput:output];
     if (_camera) {
-        _videoConnection = [output connectionWithMediaType:AVMediaTypeVideo];
-        if (_videoConnection.isVideoMirroringSupported) {
-            _videoConnection.automaticallyAdjustsVideoMirroring = NO;
-            _videoConnection.videoMirrored = NO;
-        }
-        _rotation = [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:device previewLayer:nil];
-        [self updateRotation];
-        [_rotation addObserver:self forKeyPath:@"videoRotationAngleForHorizonLevelCapture"
-                       options:0 context:NULL];
+        [self configureVideoForDevice:device output:output];
     }
     [_session commitConfiguration];
     if (_camera) {
@@ -187,14 +191,131 @@ static NSString *consumeCoreError(char *error) {
     _runtimeObserver = [center addObserverForName:AVCaptureSessionRuntimeErrorNotification object:session
             queue:nil usingBlock:^(NSNotification *note) {
         NSError *cause = note.userInfo[AVCaptureSessionErrorKey];
+        if ([cause.domain isEqualToString:AVFoundationErrorDomain] &&
+            cause.code == AVErrorDeviceWasDisconnected) {
+            [weakSelf rebindInputForSession:session
+                             fallbackReason:cause.localizedDescription ?: @"The Mac capture device was disconnected."];
+            return;
+        }
         [weakSelf failSession:session reason:cause.localizedDescription ?: @"Capture stopped."];
     }];
-    _disconnectObserver = [center addObserverForName:AVCaptureDeviceWasDisconnectedNotification object:device
-            queue:nil usingBlock:^(__unused NSNotification *note) {
-        [weakSelf failSession:session reason:@"The Mac capture device was disconnected."];
-    }];
+    [self observeDisconnectForDevice:device session:session];
+    if (!_camera) {
+        _defaultInputBlock = ^(__unused UInt32 count, __unused const AudioObjectPropertyAddress *addresses) {
+            [weakSelf rebindInputForSession:session fallbackReason:@"No Mac microphone is available."];
+        };
+        if (AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kDefaultInputAddress,
+                                                _queue, _defaultInputBlock) != noErr) {
+            _defaultInputBlock = nil;
+        }
+    }
     [_session startRunning];
     return _session.isRunning ? nil : @"The Mac capture device did not start.";
+}
+
+- (void)configureVideoForDevice:(AVCaptureDevice *)device output:(AVCaptureOutput *)output {
+    if (_rotation) [_rotation removeObserver:self forKeyPath:@"videoRotationAngleForHorizonLevelCapture"];
+    _rotation = nil;
+    _videoConnection = [output connectionWithMediaType:AVMediaTypeVideo];
+    if (_videoConnection.isVideoMirroringSupported) {
+        _videoConnection.automaticallyAdjustsVideoMirroring = NO;
+        _videoConnection.videoMirrored = NO;
+    }
+    _rotation = [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:device previewLayer:nil];
+    [self updateRotation];
+    [_rotation addObserver:self forKeyPath:@"videoRotationAngleForHorizonLevelCapture"
+                   options:0 context:NULL];
+}
+
+- (void)observeDisconnectForDevice:(AVCaptureDevice *)device session:(AVCaptureSession *)session {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    if (_disconnectObserver) [center removeObserver:_disconnectObserver];
+    __weak GHPeripheralCapture *weakSelf = self;
+    _disconnectObserver = [center addObserverForName:AVCaptureDeviceWasDisconnectedNotification object:device
+            queue:nil usingBlock:^(__unused NSNotification *note) {
+        [weakSelf rebindInputForSession:session fallbackReason:@"The Mac capture device was disconnected."];
+    }];
+}
+
+- (AVCaptureDevice *)connectedDefaultDeviceForType:(AVMediaType)type {
+    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:type];
+    if (device && device.isConnected) return device;
+    NSArray<AVCaptureDeviceType> *types = [type isEqualToString:AVMediaTypeVideo]
+        ? @[AVCaptureDeviceTypeBuiltInWideAngleCamera,
+            AVCaptureDeviceTypeExternal,
+            AVCaptureDeviceTypeContinuityCamera]
+        : @[AVCaptureDeviceTypeMicrophone];
+    AVCaptureDeviceDiscoverySession *discovery =
+        [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                               mediaType:type
+                                                                position:AVCaptureDevicePositionUnspecified];
+    for (AVCaptureDevice *candidate in discovery.devices) {
+        if (candidate.isConnected) return candidate;
+    }
+    return nil;
+}
+
+- (void)rebindInputForSession:(AVCaptureSession *)session fallbackReason:(NSString *)fallbackReason {
+    dispatch_async(_queue, ^{
+        if (self.isClosed || self->_session != session) return;
+        AVMediaType type = self->_camera ? AVMediaTypeVideo : AVMediaTypeAudio;
+        AVCaptureDevice *next = [self connectedDefaultDeviceForType:type];
+        if (!next) { [self finish:fallbackReason]; return; }
+        if (self->_currentDevice && self->_currentDevice.isConnected &&
+            [next.uniqueID isEqualToString:self->_currentDevice.uniqueID]) {
+            if (!self->_session.isRunning) [self->_session startRunning];
+            if (!self->_session.isRunning) [self finish:fallbackReason];
+            return;
+        }
+        NSError *error = nil;
+        AVCaptureDeviceInput *newInput = [AVCaptureDeviceInput deviceInputWithDevice:next error:&error];
+        if (!newInput) {
+            [self finish:error.localizedDescription ?: @"The Mac capture device could not be opened."];
+            return;
+        }
+        [self->_session beginConfiguration];
+        if (self->_currentInput) [self->_session removeInput:self->_currentInput];
+        AVCaptureSessionPreset prevPreset = self->_session.sessionPreset;
+        if (self->_camera) {
+            if ([next supportsAVCaptureSessionPreset:AVCaptureSessionPreset640x480] &&
+                [self->_session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+                self->_session.sessionPreset = AVCaptureSessionPreset640x480;
+            } else if ([self->_session canSetSessionPreset:AVCaptureSessionPresetHigh]) {
+                self->_session.sessionPreset = AVCaptureSessionPresetHigh;
+            }
+        }
+        if (![self->_session canAddInput:newInput]) {
+            if (self->_camera && [self->_session canSetSessionPreset:prevPreset]) {
+                self->_session.sessionPreset = prevPreset;
+            }
+            if (self->_currentInput && [self->_session canAddInput:self->_currentInput]) {
+                [self->_session addInput:self->_currentInput];
+            }
+            [self->_session commitConfiguration];
+            [self finish:@"The Mac could not use the new capture input."];
+            return;
+        }
+        [self->_session addInput:newInput];
+        self->_currentDevice = next;
+        self->_currentInput = newInput;
+        if (self->_camera) {
+            AVCaptureOutput *videoOutput = nil;
+            for (AVCaptureOutput *output in self->_session.outputs) {
+                if ([output isKindOfClass:AVCaptureVideoDataOutput.class]) {
+                    videoOutput = output;
+                    break;
+                }
+            }
+            [self configureVideoForDevice:next output:videoOutput];
+        }
+        [self->_session commitConfiguration];
+        [self observeDisconnectForDevice:next session:session];
+        if (!self->_session.isRunning) [self->_session startRunning];
+        if (!self->_session.isRunning) {
+            [self finish:fallbackReason];
+            return;
+        }
+    });
 }
 
 - (void)failSession:(AVCaptureSession *)session reason:(NSString *)reason {
@@ -268,6 +389,11 @@ static NSString *consumeCoreError(char *error) {
 }
 
 - (void)finish:(NSString *)reason {
+    if (_defaultInputBlock) {
+        AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kDefaultInputAddress,
+                                               _queue, _defaultInputBlock);
+        _defaultInputBlock = nil;
+    }
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     if (_runtimeObserver) [center removeObserver:_runtimeObserver];
     if (_disconnectObserver) [center removeObserver:_disconnectObserver];
@@ -283,6 +409,8 @@ static NSString *consumeCoreError(char *error) {
     }
     if (_session.isRunning) [_session stopRunning];
     _session = nil;
+    _currentDevice = nil;
+    _currentInput = nil;
     if (_destination) CVPixelBufferRelease(_destination);
     _destination = NULL;
     if (_transfer) { VTPixelTransferSessionInvalidate(_transfer); CFRelease(_transfer); }
