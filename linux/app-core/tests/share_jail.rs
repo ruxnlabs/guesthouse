@@ -5,7 +5,7 @@
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_jail::Support;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IoSliceMut, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ const BIG: usize = 5 << 20;
 enum Way {
     /// Every one to a server beside this program, which ends with it.
     Socket(PathBuf, Child),
+    Channel(Mutex<UnixStream>, Child),
     /// Each to a server of its own, as QEMU's user network starts it.
     Qemu(Mutex<Vec<Child>>),
 }
@@ -37,13 +38,25 @@ fn command(folder: &Scratch, access: &str) -> Command {
     command
 }
 
-/// The same folder on both ways.
-fn both_ways(access: &'static str) -> [Shared; 2] {
-    [true, false].map(|on_a_socket| {
+/// The same folder on the native channel, a named listener and QEMU.
+fn all_ways(access: &'static str) -> [Shared; 3] {
+    [0, 1, 2].map(|way| {
         let folder = Scratch::new();
         folder.write("shared/notes.txt", "for the guest");
         folder.write("shared/big", vec![b'b'; BIG]);
-        if !on_a_socket {
+        if way == 0 {
+            let (net, server) = UnixStream::pair().unwrap();
+            net.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut program = command(&folder, access)
+                .args(["--serve", "", &std::process::id().to_string()])
+                .stdin(Stdio::from(OwnedFd::from(server)))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            program.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+            return Shared { folder, access, way: Way::Channel(Mutex::new(net), program) };
+        }
+        if way == 1 {
             return Shared { folder, access, way: Way::Qemu(Mutex::default()) };
         }
         let socket = folder.path("share.sock");
@@ -63,7 +76,7 @@ fn both_ways(access: &'static str) -> [Shared; 2] {
 impl Drop for Shared {
     fn drop(&mut self) {
         let programs = match &mut self.way {
-            Way::Socket(_, program) => std::slice::from_mut(program),
+            Way::Socket(_, program) | Way::Channel(_, program) => std::slice::from_mut(program),
             Way::Qemu(servers) => servers.get_mut().unwrap(),
         };
         for program in programs {
@@ -81,6 +94,21 @@ impl Shared {
     /// A connection of the guest's, and the server's pid.
     fn connect(&self) -> (UnixStream, u32) {
         let servers = match &self.way {
+            Way::Channel(net, program) => {
+                use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+                let mut net = net.lock().unwrap();
+                let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                let mut control = RecvAncillaryBuffer::new(&mut space);
+                let mut data = [0];
+                recvmsg(&*net, &mut [IoSliceMut::new(&mut data)], &mut control, RecvFlags::CMSG_CLOEXEC)
+                    .unwrap();
+                assert_eq!(data, *b"+");
+                let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() else {
+                    panic!("no connection");
+                };
+                net.write_all(b"+").unwrap();
+                return (UnixStream::from(fds.next().unwrap()), program.id());
+            }
             Way::Socket(socket, _) => {
                 let stream = UnixStream::connect(socket).unwrap();
                 let pid = rustix::net::sockopt::socket_peercred(&stream).unwrap().pid;
@@ -134,7 +162,7 @@ fn listed(folder: &Path) -> Vec<String> {
 
 #[test]
 fn a_guest_can_do_all_it_does_to_a_folder_it_may_change() {
-    for shared in both_ways("read-write") {
+    for shared in all_ways("read-write") {
         let big = vec![b'n'; BIG];
         assert_eq!(shared.ask("GET", "big", "", b"").1.len(), BIG);
         assert_eq!(shared.ask("GET", "notes.txt", "Range: bytes=4-6\r\n", b""), (206, b"the".to_vec()));
@@ -166,7 +194,7 @@ fn a_guest_can_do_all_it_does_to_a_folder_it_may_change() {
 
 #[test]
 fn a_file_keeps_the_times_the_guest_gives_it() {
-    for shared in both_ways("read-write") {
+    for shared in all_ways("read-write") {
         assert_eq!(shared.does("PROPPATCH", "notes.txt", "", TIMES), 207);
         let modified = fs::metadata(shared.path("notes.txt")).unwrap().modified().unwrap();
         assert_eq!(modified, UNIX_EPOCH + Duration::from_secs(1_234_567_890));
@@ -175,7 +203,7 @@ fn a_file_keeps_the_times_the_guest_gives_it() {
 
 #[test]
 fn a_guest_can_read_a_folder_it_may_only_read_and_changes_nothing() {
-    for shared in both_ways("read-only") {
+    for shared in all_ways("read-only") {
         assert_eq!(shared.ask("GET", "big", "", b"").1.len(), BIG);
         assert_eq!(shared.does("PROPFIND", "", "Depth: 1\r\n", b""), 207);
         assert_eq!(shared.does("LOCK", "notes.txt", "", b""), 200);
@@ -193,7 +221,7 @@ fn a_guest_can_read_a_folder_it_may_only_read_and_changes_nothing() {
 /// More than one worker at once, whose memory the C library then keeps apart.
 #[test]
 fn a_burst_of_connections_is_served() {
-    for shared in both_ways("read-only") {
+    for shared in all_ways("read-only") {
         std::thread::scope(|scope| {
             for _ in 0..40 {
                 scope.spawn(|| assert_eq!(shared.ask("GET", "big", "", b"").1.len(), BIG));
@@ -208,7 +236,7 @@ fn whoever_answers_a_guest_is_in_the_filter() {
         return;
     }
     for access in ["read-only", "read-write"] {
-        for shared in both_ways(access) {
+        for shared in all_ways(access) {
             let (mut stream, pid) = shared.connect();
             stream
                 .write_all(format!("GET /{KEY}/notes.txt HTTP/1.1\r\nHost: 10.0.2.4\r\n\r\n").as_bytes())

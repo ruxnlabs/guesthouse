@@ -10,6 +10,8 @@ pub mod ffi;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod audio;
+#[cfg(target_os = "linux")]
+mod descriptor;
 /// The descriptors of this host, under the same names on all of them.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod fd {

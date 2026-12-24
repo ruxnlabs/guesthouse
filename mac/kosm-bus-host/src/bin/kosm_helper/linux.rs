@@ -33,7 +33,7 @@ Subcommands:
                  [--bridge|--bridge-interface <ifname>] [--tap-fd <fd>]
                  [--bridge-helper <path>]
                  [--hostfwd <tcp|udp:host:guest>]... [--guestfwd <ip:port:sock>]...
-                 [--restrict <0|1>] [--only-through <ifname> --dns <ip> [--ipv6 <0|1>]]
+                 [--share-channel <ip:port:fd>] [--restrict <0|1>] [--only-through <ifname> --dns <ip> [--ipv6 <0|1>]]
                  [--require-sandbox <0|1>] [--detached|--no-pdeathsig]
   usb-helper     --sock|--socket <path> [--require-sandbox <0|1>] [--detached|--no-pdeathsig]
   swtpm-jail     --bin <swtpm> --state-dir <dir> --sock|--socket <sock> --log <log>

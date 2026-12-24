@@ -9,7 +9,7 @@ pub mod vmm;
 
 pub use daemon::daemon;
 pub use qemu::{qemu, tpm};
-pub use share_server::share_server;
+pub use share_server::{share_channel, share_server};
 pub use vmm::{
     kosm_audio_helper, kosm_fs_supervisor, kosm_net_helper, kosm_net_helper_bridged,
     kosm_net_helper_only_through, kosm_net_helper_with_guestfwd, kosm_swtpm, kosm_usb_helper, nvfwd_sensord,
@@ -267,6 +267,8 @@ mod tests {
             ("virgl_worker_software", virgl_worker_software()),
             ("share_server(false)", share_server(false)),
             ("share_server(true)", share_server(true)),
+            ("share_channel(false)", share_channel(false)),
+            ("share_channel(true)", share_channel(true)),
         ];
         for (name, filter) in &all_filters {
             assert!(seccomp::ready(filter).is_ok(), "{name} failed BPF compilation");

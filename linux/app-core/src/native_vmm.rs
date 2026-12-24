@@ -482,14 +482,11 @@ impl NativeVmmLaunchPlan {
             ));
         }
 
-        let (has_helper, jailed) = (binaries.kosm_helper.is_some(), !machine.start_without_jail);
-        let share_problem = share::problem(plan, &guest_reach, has_helper, jailed);
+        let share_problem = share::problem(plan, &guest_reach, binaries.kosm_helper.is_some());
         // Windows' agent says itself that the folder didn't come, and an install needs none.
         if let Some(problem) = share_problem.as_ref().filter(|_| !is_windows && !machine.installing) {
             return Err(Failure::new(problem));
         }
-
-        let folder_served = has_helper && plan.share.is_some() && share_problem.is_none();
 
         let mut helpers = Vec::new();
         let mut net_sock: Option<PathBuf> = None;
@@ -535,8 +532,7 @@ impl NativeVmmLaunchPlan {
             && (!audio_enabled || audio_sock.is_some())
             && (!fs_enabled || fs_sock.is_some());
         // "Start without a jail" is for a kernel that can't jail the machine. On any other it is jailed all
-        // the same, as with QEMU: each program then goes by what the kernel can do. Only the network helper
-        // may go without where there is a shared folder, and the row says so.
+        // the same, as with QEMU: each program then goes by what the kernel can do.
         let jail_off = machine.start_without_jail && (host.landlock_abi < JAIL_ABI || !host.seccomp);
         let jailed = helpers_cover_all && !jail_off;
         let require_sandbox = jailed && !machine.start_without_jail;
@@ -840,10 +836,6 @@ impl NativeVmmLaunchPlan {
                 launch.jail_note = crate::jailing::WITHOUT_NAMESPACES.to_owned();
             }
             launch.jail_note = crate::jailing::with_what_it_lacks(launch.jail_note, plan, host.landlock_abi);
-            if folder_served && share::costs_the_helper_its_jail(machine, host.landlock_abi) {
-                let so_far = if launch.jail_note.is_empty() { "Jailed." } else { &launch.jail_note };
-                launch.jail_note = format!("{so_far} {}", share::HELPER_UNJAILED);
-            }
         }
         // One pool for all of it, as with QEMU, whose own threads do what the helpers do here. A vCPU with
         // a CPU of its own then moves there itself (`--cpu-pin`).

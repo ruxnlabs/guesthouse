@@ -20,6 +20,8 @@ pub(super) enum TcpTarget {
     V4(Ipv4Addr, u16),
     V6(SocketAddrV6),
     Unix(PathBuf),
+    #[cfg(target_os = "linux")]
+    Share(crate::net::helper::share::ShareChannel),
 }
 
 pub(super) fn configure_tcp_stream_fd(fd: RawFd) -> io::Result<()> {
@@ -140,6 +142,8 @@ pub(super) fn open_tcp_client(
             }
         }
         TcpTarget::Unix(path) => open_unix_client(&path),
+        #[cfg(target_os = "linux")]
+        TcpTarget::Share(channel) => channel.take().map(|fd| (fd, false)),
     }
 }
 

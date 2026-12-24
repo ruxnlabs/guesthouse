@@ -5,7 +5,7 @@ use crate::{MOST_QUIET, Share};
 use rustix::io::Errno;
 use rustix::process::{Resource, getrlimit, setrlimit};
 use std::io::{self, ErrorKind};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -48,9 +48,17 @@ pub(crate) fn after_refused(error: &io::Error) -> Option<Duration> {
 /// Serves every connection to `listener` until the listener fails. Each connection gets a
 /// worker with its own parser, reader and writer; they share the folder and its policy.
 pub fn serve_listener(share: Share, listener: &UnixListener) -> io::Result<()> {
+    serve_connections(share, listener.incoming())
+}
+
+/// Apply the same worker and idle limits to connections handed over on a private channel.
+pub fn serve_connections(
+    share: Share,
+    incoming: impl Iterator<Item = io::Result<UnixStream>>,
+) -> io::Result<()> {
     raise_handle_limit();
     let share = Arc::new(share);
-    for incoming in listener.incoming() {
+    for incoming in incoming {
         let stream = match incoming {
             Ok(stream) => stream,
             Err(error) => {

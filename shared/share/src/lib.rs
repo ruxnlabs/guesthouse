@@ -20,7 +20,7 @@ mod listing;
 mod server;
 
 #[cfg(unix)]
-pub use listener::serve_listener;
+pub use listener::{serve_connections, serve_listener};
 #[cfg(unix)]
 pub use server::{SelectedFolder, Share, limit_quiet, run_stdio, run_stdio_confined};
 

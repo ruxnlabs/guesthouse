@@ -22,7 +22,7 @@ fn parses_net_flags_and_rejects_invalid_tap_fds() {
     assert!(parse_guestfwd("10.0.2.100:0:/tmp/webdav.sock").is_err());
 
     for bad in [-1, 0, 1, 2, 999_999] {
-        assert!(validate_and_adopt_tap_fd(bad).is_err(), "fd {bad} must be rejected");
+        assert!(validate_and_adopt_fd("--tap-fd", bad).is_err(), "fd {bad} must be rejected");
     }
 }
 
@@ -35,6 +35,7 @@ fn the_guests_reach_is_read_and_contradictions_are_refused() {
     };
     assert_eq!(parse(""), Ok(ReachArgs::Anywhere));
     assert_eq!(parse("--restrict 0"), Ok(ReachArgs::Anywhere));
+    assert_eq!(parse("--share-channel 10.0.2.4:80:3"), Ok(ReachArgs::Anywhere));
     assert_eq!(parse("--restrict 1 --hostfwd tcp:1:2"), Ok(ReachArgs::HostOnly));
     let held =
         |ipv6| ReachArgs::OnlyThrough { interface: "wg0".into(), ipv6, dns: IpAddr::from([10, 64, 0, 1]) };
@@ -42,6 +43,11 @@ fn the_guests_reach_is_read_and_contradictions_are_refused() {
     assert_eq!(parse("--only-through wg0 --dns 10.64.0.1 --ipv6 1"), Ok(held(true)));
 
     for refused in [
+        "--share-channel 10.0.2.4:80:3 --restrict 1",
+        "--share-channel 10.0.2.4:80:3 --tap-fd 3",
+        "--share-channel 10.0.2.4:80:3 --bridge br0",
+        "--share-channel 10.0.2.4:80:3 --guestfwd 10.0.2.4:80:/run/share.sock",
+        "--share-channel 10.0.2.4:0:3",
         "--only-through wg0",
         "--only-through wg0 --dns nobody",
         "--only-through a-name-too-long-for-linux --dns 10.64.0.1",

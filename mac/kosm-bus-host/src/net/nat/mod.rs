@@ -56,6 +56,8 @@ use crate::net::egress::{
     DNS_PORT, EgressPolicy, HostIpSnapshot, NatBudget, current_nofile_limit, discover_upstream_dns,
     snapshot_host_ips,
 };
+#[cfg(target_os = "linux")]
+use crate::net::helper::share::ShareChannel;
 use crate::net::reach::Reach;
 use crate::net::ring::{NetRingSet, NetTxRings};
 use crate::os_poll::Poller;
@@ -148,6 +150,8 @@ pub(super) struct NetEnvironment {
     nofile: usize,
     refresh: bool,
     reach: Reach,
+    #[cfg(target_os = "linux")]
+    pub(super) share: Option<ShareChannel>,
     #[cfg(any(target_os = "linux", windows))]
     watch: Option<Arc<AddressWatch>>,
 }
@@ -160,6 +164,8 @@ impl NetEnvironment {
             nofile: current_nofile_limit(),
             refresh,
             reach: Reach::Anywhere,
+            #[cfg(target_os = "linux")]
+            share: None,
             #[cfg(any(target_os = "linux", windows))]
             watch: None,
         }
@@ -220,6 +226,8 @@ pub(crate) struct NetEngine {
     guest_mac: EthernetAddress,
     guest_ipv6: Option<Ipv6Addr>,
     guest_fwds: Vec<NetGuestFwd>,
+    #[cfg(target_os = "linux")]
+    share: Option<ShareChannel>,
     guest_fwd_ips: Vec<Ipv4Addr>,
 
     /// Of the clock that the connections with the guest go by.
@@ -354,8 +362,9 @@ impl NetEngine {
         let mut dev = SmolShmDevice::new(mtu as usize, rx_rings, tcp_tx_csum);
         let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_micros(0));
 
-        let guest_fwd_ips: Vec<Ipv4Addr> =
-            cfg.guest_fwds.iter().map(|g| Ipv4Addr::from_bits(g.guest_ipv4)).collect();
+        let guest_fwd_ips = cfg.guest_fwds.iter().map(|g| Ipv4Addr::from_bits(g.guest_ipv4));
+        #[cfg(target_os = "linux")]
+        let guest_fwd_ips = guest_fwd_ips.chain(environment.share.iter().map(|s| *s.address.ip()));
 
         let egress =
             EgressPolicy::from_snapshot(cfg.host_loopback, environment.host_ips, environment.refresh);
@@ -382,7 +391,9 @@ impl NetEngine {
             guest_mac,
             guest_ipv6: None,
             guest_fwds: cfg.guest_fwds.clone(),
-            guest_fwd_ips,
+            guest_fwd_ips: guest_fwd_ips.collect(),
+            #[cfg(target_os = "linux")]
+            share: environment.share,
             start_time: ConnectionInstant::now(),
             ip_id: 1,
             next_id: 1,
