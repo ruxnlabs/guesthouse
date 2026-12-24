@@ -78,7 +78,12 @@ static NTSTATUS video_complete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
 	return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t len)
+enum { TRY_OK, TRY_CANCELLED, TRY_FAILED };
+
+// How long a request may sleep before it is asked again.
+#define VIDEO_TRY (250 * VIDEO_MS)
+
+static int try_exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t len, uint32_t *moved)
 {
 	struct video_io *io = p->io;
 	PDEVICE_OBJECT target = IoGetRelatedDeviceObject(io->object);
@@ -88,14 +93,15 @@ static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t l
 	PIRP irp;
 	LARGE_INTEGER left;
 	LONGLONG remaining;
+	int result = TRY_FAILED;
 
-	if (KeQueryInterruptTime() >= p->deadline || !(target->Flags & DO_BUFFERED_IO)) return 0;
+	if (KeQueryInterruptTime() >= p->deadline || !(target->Flags & DO_BUFFERED_IO)) return TRY_FAILED;
 	op = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*op), VIDEO_TAG);
-	if (!op) return 0;
+	if (!op) return TRY_FAILED;
 	irp = IoAllocateIrp(target->StackSize, FALSE);
 	if (!irp) {
 		video_release(op);
-		return 0;
+		return TRY_FAILED;
 	}
 	op->refs = 1;
 	op->io = io;
@@ -113,20 +119,54 @@ static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t l
 	else stack->Parameters.Read.Length = take;
 	if (!NT_SUCCESS(IoSetCompletionRoutineEx(p->display, irp, video_complete, op, TRUE, TRUE, TRUE))) {
 		operation_put(op);
-		return 0;
+		return TRY_FAILED;
 	}
 	InterlockedIncrement(&io->refs);
 	InterlockedIncrement(&op->refs);
 	IoCallDriver(target, irp);
 	remaining = (LONGLONG)(p->deadline - KeQueryInterruptTime());
-	left.QuadPart = remaining > 0 ? -remaining : 0;
-	if (KeWaitForSingleObject(&op->done, Executive, KernelMode, FALSE, &left) != STATUS_SUCCESS) {
+	left.QuadPart = remaining > 0 ? -min(remaining, VIDEO_TRY) : 0;
+	NTSTATUS wait = KeWaitForSingleObject(&op->done, Executive, KernelMode, FALSE, &left);
+	if (wait != STATUS_SUCCESS) {
 		IoCancelIrp(irp);
-	} else if (NT_SUCCESS(irp->IoStatus.Status) && irp->IoStatus.Information <= take) {
-		transferred = (ULONG)irp->IoStatus.Information;
+		// The buffer is free again only once the bus driver let go of it.
+		left.QuadPart = -100 * VIDEO_MS;
+		wait = KeWaitForSingleObject(&op->done, Executive, KernelMode, FALSE, &left);
+	}
+	if (wait == STATUS_SUCCESS) {
+		if (NT_SUCCESS(irp->IoStatus.Status) && irp->IoStatus.Information <= take) {
+			transferred = (ULONG)irp->IoStatus.Information;
+			if (transferred) result = TRY_OK;
+		} else if (irp->IoStatus.Status == STATUS_CANCELLED && !irp->IoStatus.Information) {
+			result = TRY_CANCELLED;
+		}
+		if (result == TRY_FAILED)
+			ruxnwddm_klog_event("video port", write, take, irp->IoStatus.Information, irp->IoStatus.Status);
+	} else {
+		ruxnwddm_klog_event("video port: not cancelled", write, take, 0, wait);
 	}
 	operation_put(op);
-	return transferred;
+	*moved = transferred;
+	return result;
+}
+
+// A bus driver before the fix in kosm_stream_win_io.h can leave a request
+// asleep with its bytes in the ring. Asked again it finds them.
+static uint32_t exchange(struct video_port *p, int write, UCHAR *ptr, uint32_t len)
+{
+	uint32_t moved = 0;
+	for (ULONG n = 1;; ++n) {
+		ULONGLONG start = KeQueryInterruptTime();
+		int result = try_exchange(p, write, ptr, len, &moved);
+		if (n > 1 && result != TRY_CANCELLED)
+			ruxnwddm_klog_event("video port: asked again (write, times, us)", write, n,
+					    (KeQueryInterruptTime() - start) / 10, result);
+		if (result != TRY_CANCELLED) return result == TRY_OK ? moved : 0;
+		if (KeQueryInterruptTime() >= p->deadline) {
+			ruxnwddm_klog_event("video port: no answer (write, wanted, times)", write, len, n, 0);
+			return 0;
+		}
+	}
 }
 
 static uint32_t receive(void *ctx, const uint8_t **data)
@@ -257,6 +297,8 @@ static NTSTATUS perform(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, struct video_
 	rc = video_call(&p->mux, dev, PsGetCurrentProcess(), q, bytes, n);
 	if (rc == VIDEO_OK && q->op == VIDEO_OPEN) dev->video_used = TRUE;
 	// A probe does not keep the exclusive port away from ruxnmft.
+	if (rc != VIDEO_OK)
+		ruxnwddm_klog_event("video request failed (op, offset, total)", q->op, q->offset, q->total, rc);
 	if (rc == VIDEO_LOST) disconnect(p);
 	else if (!video_active(&p->mux)) release_port(p);
 	switch (rc) {
@@ -283,8 +325,10 @@ NTSTATUS ruxnwddm_video_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev,
 	if (q.op == VIDEO_OPEN && (!video_size(q.width, q.height) || q.codec < VDEC_CODEC_H264 ||
 			      q.codec > VDEC_CODEC_AV1 || size != base)) return STATUS_INVALID_PARAMETER;
 	timeout.QuadPart = -5000 * VIDEO_MS;
-	if (KeWaitForSingleObject(&a->video_gate, Executive, KernelMode, FALSE, &timeout) != STATUS_SUCCESS)
+	if (KeWaitForSingleObject(&a->video_gate, Executive, KernelMode, FALSE, &timeout) != STATUS_SUCCESS) {
+		ruxnwddm_klog_event("video gate held for 5 s (op)", q.op, 0, 0, STATUS_IO_TIMEOUT);
 		return STATUS_IO_TIMEOUT;
+	}
 	status = perform(a, dev, &q, (UCHAR *)header + base, size - base);
 	KeSetEvent(&a->video_gate, IO_NO_INCREMENT, FALSE);
 	RtlCopyMemory(header + 1, &q, sizeof(q));

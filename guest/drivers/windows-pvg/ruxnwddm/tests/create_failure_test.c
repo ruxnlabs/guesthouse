@@ -71,6 +71,7 @@ BOOL umd_inner_surface_next(UINT width, UINT height) { return TRUE; }
 ULONG64 umd_inner_surface_token(void) { return 7; }
 HRESULT umd_runtime_error(HRESULT hr) { return hr; }
 void umd_lock(UMD_DEVICE *dev) { }
+void umd_decoder_ready(UMD_DEVICE *dev, const UMD_RESOURCE *r, UINT slice) { }
 void umd_unlock(UMD_DEVICE *dev) { }
 void umd_make_resident(UMD_DEVICE *dev, D3DKMT_HANDLE allocation) { }
 void umd_note(UMD_DEVICE *dev, unsigned int what, unsigned int value) { }

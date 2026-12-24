@@ -230,6 +230,8 @@ ULONG64 umd_inner_surface_token(void)
 void umd_lock(UMD_DEVICE *dev)
 {
 	EnterCriticalSection(&dev->lock);
+	if (dev->decoder_sampled)
+		umd_decoder_ready(dev, NULL, UMD_ALL_SLICES);
 }
 
 void umd_unlock(UMD_DEVICE *dev)

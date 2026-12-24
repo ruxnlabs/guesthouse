@@ -22,6 +22,9 @@
 # 7. The frame cap holds a program that draws too fast and leaves alone one
 #    that presents once a refresh with some jitter.
 #
+# 8. Decoder jobs come back in order, and one that fails takes the pictures
+#    after it along.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -39,6 +42,8 @@ cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-output.c" -o "$
 "$work/video-output"
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/frame-turn.c" -o "$work/frame-turn"
 "$work/frame-turn"
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-queue.c" -o "$work/video-queue"
+"$work/video-queue"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.

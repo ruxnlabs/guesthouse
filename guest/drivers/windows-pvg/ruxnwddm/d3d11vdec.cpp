@@ -249,7 +249,8 @@ struct Video {
 
 };
 
-static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool submit1, bool die, bool burst)
+static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool submit1, bool die, bool burst,
+		 UINT rounds)
 {
 	bool av1 = codec == VDEC_CODEC_AV1, h264 = codec == VDEC_CODEC_H264;
 	bool nal = h264 || codec == VDEC_CODEC_HEVC;
@@ -268,7 +269,7 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 	}
 	std::vector<BYTE> stream, controls;
 	bool valid[slices] = {};
-	UINT shown = 0, decoded = 0;
+	UINT shown = 0, decoded = 0, last = 0;
 	double sum = 0;
 	struct Pending { UINT slice; double ms; };
 	Pending pending[slices];
@@ -283,7 +284,25 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 		}
 		count = 0;
 	};
+	// Rounds before the last read back only their last picture.
+	const long first = ftell(idx);
+	uint64_t expected = 0;
+	double worst = 0;
 	while (shown + count < limit) {
+		int next = rounds > 1 ? fgetc(idx) : 0;
+		while (rounds > 1 && codec == VDEC_CODEC_VP9 && (next == '\n' || next == '\r')) next = fgetc(idx);
+		if (next == EOF) {
+			uint64_t hash = video.read(last);
+			require(!expected || hash == expected, "a round ended with another picture");
+			expected = hash;
+			printf("round with %u left: %u decoded, longest submit %.3f ms\n", --rounds, decoded, worst);
+			fflush(stdout);
+			clearerr(file);
+			fseek(idx, first, SEEK_SET);
+			worst = 0;
+			continue;
+		}
+		if (rounds > 1) ungetc(next, idx);
 		UINT bytes, slice;
 		unsigned long long offset;
 		DXVA_PicParams_AV1 p = {};
@@ -360,8 +379,11 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 			sum += ms;
 			decoded++;
 			valid[slice] = true;
+			if (ms > worst) worst = ms;
 			if (av1 && !p.format.show_frame) continue;
 		}
+		last = slice;
+		if (rounds > 1) continue;
 		pending[count++] = {slice, ms};
 		if (!burst || count == slices) read_batch();
 	}
@@ -376,6 +398,7 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 int wmain(int argc, wchar_t **argv)
 {
 	bool two = false, die = false, submit1 = false, debug = false, clear = false, burst = false;
+	UINT rounds = 1;
 	std::wstring child;
 	int arg = 1;
 	while (arg < argc && !wcsncmp(argv[arg], L"--", 2)) {
@@ -385,6 +408,7 @@ int wmain(int argc, wchar_t **argv)
 		else if (!wcscmp(argv[arg], L"--two")) two = true;
 		else if (!wcscmp(argv[arg], L"--exit")) die = true;
 		else if (!wcscmp(argv[arg], L"--submit1")) submit1 = true;
+		else if (!wcscmp(argv[arg], L"--rounds") && arg + 1 < argc) rounds = (UINT)_wtoi(argv[++arg]);
 		else if (!wcscmp(argv[arg], L"--child") && arg + 1 < argc) child = argv[++arg];
 		else if (wcscmp(argv[arg], L"--list")) return 2;
 		arg++;
@@ -393,7 +417,7 @@ int wmain(int argc, wchar_t **argv)
 	v.open(debug);
 	if (arg == argc) return 0;
 	require(argc - arg == 4 || argc - arg == 5,
-		"d3d11vdec [--debug] [--clear] [--burst] [--two] [--exit] [--submit1] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
+		"d3d11vdec [--debug] [--clear] [--burst] [--two] [--exit] [--submit1] [--rounds N] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
 	UINT codec = !wcscmp(argv[arg], L"vp9") ? VDEC_CODEC_VP9 :
 		     !wcscmp(argv[arg], L"av1") ? VDEC_CODEC_AV1 :
 		     !wcscmp(argv[arg], L"h264") ? VDEC_CODEC_H264 :
@@ -432,7 +456,7 @@ int wmain(int argc, wchar_t **argv)
 		require(ready && SetEvent(ready), "parent vanished");
 		CloseHandle(ready);
 	}
-	play(v, codec, argv[arg+1], limit, submit1, die, burst);
+	play(v, codec, argv[arg+1], limit, submit1, die, burst, rounds);
 	if (pi.hProcess) {
 		DWORD code;
 		require(WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0 &&

@@ -82,6 +82,9 @@ typedef struct umd_device {
 	struct umd_blt *blt;		// the copier of blt presents (umd_blt.c)
 	struct umd_async *async;	// GPU-timeline present completion (umd_async.c)
 	volatile LONG64 decoder_profiles;	// expiry (ms) and low byte of codec bits
+	void *decoders;			// umd_decoder.c: pictures may still be on their way
+	BOOL settling;			// one of them goes into its texture
+	BOOL decoder_sampled;		// shaders see a decoder's texture: any use waits for all
 	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;

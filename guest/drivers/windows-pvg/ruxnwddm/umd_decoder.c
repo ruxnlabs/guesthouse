@@ -4,6 +4,7 @@
 #include <initguid.h>
 #include <dxva.h>
 #include "dxva_vp9.h"
+#include "video_queue.h"
 
 static void *resize_bytes(void *buf, size_t size)
 {
@@ -54,6 +55,23 @@ struct decoder_buffer {
 struct video_staging {
 	ID3D11Resource *planes[2];
 	struct video_staging *next;
+	BOOL queued;	// mapped for a job
+};
+
+// A burst of AV1 has five pictures. Leave room for the copies before it.
+#define DECODER_JOBS 8
+
+struct decode_job {
+	struct video_job base;
+	UMD_RESOURCE target;		// holds both inner textures
+	UINT slice;
+	struct video_staging *pair;
+	struct video_target map;
+	BOOL targeted;			// the miniport may write to the pair
+	UINT w, h, bytes;		// bytes 0: the picture is in the pair
+	BYTE *frame;
+	UINT len;
+	BYTE au[];
 };
 
 struct decoder {
@@ -64,13 +82,18 @@ struct decoder {
 	struct decoder_buffer buffers[ARRAYSIZE(types)];
 	UMD_RESOURCE target;
 	UINT slice;
-	BOOL submitted;
-	BYTE *frame;
+	BOOL submitted, failed;
+	void *volatile frame;		// a buffer for packed pictures, when no job has it
 	BOOL gpu;
 	UINT next, gpu_frames, byte_frames;
-	struct video_staging *staging[4];
+	struct video_staging *staging[DECODER_JOBS];
 	struct dxva_av1 *av1;
+	struct video_queue queue;	// its thread uses msg while a job is out
+	struct decoder *sibling;
 };
+
+static BOOL run_job(void *owner, struct video_job *base);
+static void settle(struct decoder *d);
 
 static BOOL same(const GUID *a, const GUID *b)
 {
@@ -279,6 +302,8 @@ static BOOL start(struct decoder *d)
 
 static void stop(struct decoder *d)
 {
+	settle(d);
+	d->failed = FALSE;
 	if (d->av1) av1_forget(&d->av1->state);
 	if (!d->token) return;
 	d->msg->q = (struct video_request){ .op = VIDEO_CLOSE, .token = d->token };
@@ -316,7 +341,14 @@ static HRESULT APIENTRY create_decoder(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_C
 	d->msg = umd_alloc(sizeof(*d->msg) + VIDEO_CHUNK);
 	if (!d->msg) return E_OUTOFMEMORY;
 	if (start(d)) {
+		char sync[4];
 		umd_log("DXVA opened codec", d->profile->codec);
+		video_queue_start(&d->queue, d, run_job,
+				  !GetEnvironmentVariableA("RUXNUMD_DXVA_SYNC", sync, sizeof(sync)));
+		umd_lock(d->dev);
+		d->sibling = d->dev->decoders;
+		d->dev->decoders = d;
+		umd_unlock(d->dev);
 		return S_OK;
 	}
 	umd_log("DXVA open failed", d->profile->codec);
@@ -408,9 +440,17 @@ static void APIENTRY destroy_decoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE hd)
 	struct decoder *d = hd.pDrvPrivate;
 	if (!d) return;
 	umd_log("DXVA destroy", 0);
-	umd_logf("DXVA pictures GPU %u bytes %u", d->gpu_frames, d->byte_frames);
 	finish_frame(d);
 	stop(d);
+	video_queue_end(&d->queue);
+	umd_lock(d->dev);
+	for (struct decoder **link = (struct decoder **)&d->dev->decoders; *link; link = &(*link)->sibling)
+		if (*link == d) {
+			*link = d->sibling;
+			break;
+		}
+	umd_unlock(d->dev);
+	umd_logf("DXVA pictures GPU %u bytes %u", d->gpu_frames, d->byte_frames);
 	collect_staging(d->dev);
 	for (UINT i = 0; i < ARRAYSIZE(d->staging); ++i)
 		if (d->staging[i]) release_staging(d->staging[i]);
@@ -477,13 +517,74 @@ static HRESULT try_staging(struct decoder *d, struct video_staging *pair, struct
 	return S_OK;
 }
 
+static void unmap_staging(UMD_DEVICE *dev, const struct decode_job *job, BOOL copy)
+{
+	for (UINT i = 0; i < 2; ++i) {
+		ID3D11DeviceContext1_Unmap(dev->context_inner, job->pair->planes[i], 0);
+		if (copy) {
+			D3D11_BOX box = {0, 0, 0, (min(job->w, job->target.width) + i) >> i,
+					 (min(job->h, job->target.height) + i) >> i, 1};
+			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner,
+				i ? job->target.inner_uv : job->target.inner, job->slice, 0, 0, 0,
+				job->pair->planes[i], 0, &box, 0);
+		}
+	}
+}
+
+// Puts the oldest picture into its texture, in the order of submission and
+// on the caller's thread, the only one to use the context. Under umd_lock.
+static BOOL settle_one(struct decoder *d, BOOL wait)
+{
+	UMD_DEVICE *dev = d->dev;
+	struct decode_job *job = (struct decode_job *)video_queue_take(&d->queue, wait);
+	if (!job) return FALSE;
+	BOOL ok = job->base.ok;
+	dev->settling = TRUE;
+	if (job->pair) {
+		unmap_staging(dev, job, ok && !job->bytes);
+		job->pair->queued = FALSE;
+		if (!ok && job->targeted) retire_staging(d, job->pair);
+	}
+	if (ok && job->bytes) umd_nv12_decoded(dev, &job->target, job->slice, job->frame, job->w, job->h);
+	dev->settling = FALSE;
+	if (ok && job->bytes) d->byte_frames++;
+	else if (ok) d->gpu_frames++;
+	else d->failed = TRUE;
+	if (job->frame && InterlockedCompareExchangePointer(&d->frame, job->frame, NULL)) umd_free(job->frame);
+	ID3D11Resource_Release(job->target.inner);
+	ID3D11Resource_Release(job->target.inner_uv);
+	umd_free(job);
+	return TRUE;
+}
+
+static void settle(struct decoder *d)
+{
+	umd_lock(d->dev);
+	while (settle_one(d, TRUE)) { }
+	umd_unlock(d->dev);
+}
+
+// Before anything reads or writes a decoded texture: the pictures up to the
+// last one submitted for this slice. Under umd_lock.
+void umd_decoder_ready(UMD_DEVICE *dev, const UMD_RESOURCE *r, UINT slice)
+{
+	if (dev->settling) return;
+	for (struct decoder *d = dev->decoders; d; d = d->sibling) {
+		UINT n = 0, upto = 0;
+		for (struct video_job *j = d->queue.first; j; j = j->next) {
+			const struct decode_job *job = (const struct decode_job *)j;
+			++n;
+			if (!r || (job->target.inner == r->inner && (slice == UMD_ALL_SLICES || slice == job->slice)))
+				upto = n;
+		}
+		while (upto--) settle_one(d, TRUE);
+	}
+}
+
 // Map only after DXMT has finished reading both planes. A burst can
 // fill the ring before the next present submits the preceding copies.
 static struct video_staging *map_staging(struct decoder *d, struct video_target *target)
 {
-	UMD_DEVICE *dev = d->dev;
-	if (!collect_staging(dev)) return NULL;
-	umd_lock(dev);
 	HRESULT hr = E_OUTOFMEMORY;
 	for (UINT pass = 0; pass < 2; ++pass) {
 		BOOL busy = FALSE;
@@ -492,89 +593,95 @@ static struct video_staging *map_staging(struct decoder *d, struct video_target 
 			d->next = (i + 1) % ARRAYSIZE(d->staging);
 			struct video_staging **slot = &d->staging[i];
 			if (!*slot) *slot = umd_alloc(sizeof(**slot));
-			if (!*slot) continue;
+			if (!*slot || (*slot)->queued) continue;
 			hr = try_staging(d, *slot, target);
 			if (SUCCEEDED(hr)) {
-				umd_unlock(dev);
+				(*slot)->queued = TRUE;
 				return *slot;
 			}
 			if (hr == DXGI_ERROR_WAS_STILL_DRAWING) busy = TRUE;
 		}
 		if (!busy || pass) break;
-		ID3D11DeviceContext1_Flush(dev->context_inner);
+		ID3D11DeviceContext1_Flush(d->dev->context_inner);
 	}
-	umd_unlock(dev);
 	umd_log("DXVA staging unavailable", (UINT)hr);
 	return NULL;
 }
 
-static void unmap_staging(struct decoder *d, struct video_staging *pair, BOOL copy, UINT w, UINT h)
+// On the decoder's thread. No use of the inner context in here.
+static BOOL run_job(void *owner, struct video_job *base)
 {
-	UMD_DEVICE *dev = d->dev;
-	umd_lock(dev);
-	for (UINT i = 0; i < 2; ++i) {
-		ID3D11DeviceContext1_Unmap(dev->context_inner, pair->planes[i], 0);
-		if (copy) {
-			D3D11_BOX box = {0, 0, 0, (min(w, d->target.width) + i) >> i,
-					 (min(h, d->target.height) + i) >> i, 1};
-			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner,
-				i ? d->target.inner_uv : d->target.inner, d->slice, 0, 0, 0,
-				pair->planes[i], 0, &box, 0);
-		}
-	}
-	umd_unlock(dev);
-}
-
-static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
-{
+	struct decoder *d = owner;
+	struct decode_job *job = (struct decode_job *)base;
 	struct message *m = d->msg;
-	struct video_staging *pair = NULL;
-	BOOL targeted = FALSE;
-	if (!len || len > VDEC_MAX_AU) return FALSE;
-	if (d->gpu) {
-		struct video_target target = {0};
-		pair = map_staging(d, &target);
-		if (pair) {
-			m->q = (struct video_request){ .op = VIDEO_TARGET, .token = d->token };
-			umd_copy(m + 1, &target, sizeof(target));
-			if (!send_request(d->dev, m, sizeof(target))) goto failed;
-			targeted = TRUE;
-		}
+	if (job->pair) {
+		m->q = (struct video_request){ .op = VIDEO_TARGET, .token = d->token };
+		umd_copy(m + 1, &job->map, sizeof(job->map));
+		if (!send_request(d->dev, m, sizeof(job->map))) return FALSE;
+		job->targeted = TRUE;
 	}
-	for (UINT at = 0; at < len;) {
-		UINT take = min(VIDEO_CHUNK, len - at);
-		m->q = (struct video_request){ .op = VIDEO_PUT, .token = d->token, .total = len, .offset = at };
-		umd_copy(m + 1, au + at, take);
-		if (!send_request(d->dev, m, take)) goto failed;
+	for (UINT at = 0; at < job->len;) {
+		UINT take = min(VIDEO_CHUNK, job->len - at);
+		m->q = (struct video_request){ .op = VIDEO_PUT, .token = d->token, .total = job->len, .offset = at };
+		umd_copy(m + 1, job->au + at, take);
+		if (!send_request(d->dev, m, take)) return FALSE;
 		at += take;
 	}
-	UINT w = m->q.width, h = m->q.height, bytes = m->q.total;
-	if (!w || !h || w > d->coded_w || h > d->coded_h) goto failed;
-	if (pair) {
-		unmap_staging(d, pair, !bytes, w, h);
-		umd_log("DXVA GPU copy", !bytes);
-		if (!bytes) {
-			d->gpu_frames++;
-			return TRUE;
-		}
-	}
-	if (bytes != video_bytes(w, h)) return FALSE;
-	if (!d->frame) d->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h));
-	if (!d->frame) return FALSE;
+	job->w = m->q.width;
+	job->h = m->q.height;
+	UINT bytes = m->q.total;
+	if (!job->w || !job->h || job->w > d->coded_w || job->h > d->coded_h) return FALSE;
+	umd_log("DXVA GPU copy", job->pair && !bytes);
+	if (job->pair && !bytes) return TRUE;
+	if (bytes != video_bytes(job->w, job->h)) return FALSE;
+	job->bytes = bytes;
+	job->frame = InterlockedExchangePointer(&d->frame, NULL);
+	if (!job->frame) job->frame = umd_alloc(video_bytes(d->coded_w, d->coded_h));
+	if (!job->frame) return FALSE;
 	for (UINT at = 0; at < bytes;) {
 		UINT take = min(VIDEO_CHUNK, bytes - at);
 		m->q = (struct video_request){ .op = VIDEO_GET, .token = d->token, .total = bytes, .offset = at };
 		if (!send_request(d->dev, m, take)) return FALSE;
-		umd_copy(d->frame + at, m + 1, take);
+		umd_copy(job->frame + at, m + 1, take);
 		at += take;
 	}
-	umd_nv12_decoded(d->dev, &d->target, d->slice, d->frame, w, h);
-	d->byte_frames++;
 	return TRUE;
-failed:
-	if (pair) unmap_staging(d, pair, FALSE, 0, 0);
-	if (targeted) retire_staging(d, pair);
-	return FALSE;
+}
+
+// Hands the picture to the decoder's thread. Edge decodes and presents on
+// one thread and submits up to five AV1 pictures at once, so waiting here
+// delays the pictures it shows. Without GPU copies only one buffer goes
+// round, and the caller waits. A picture that fails ends the next submit.
+static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
+{
+	UMD_DEVICE *dev = d->dev;
+	if (!len || len > VDEC_MAX_AU) return FALSE;
+	struct decode_job *job = umd_alloc(sizeof(*job) + len);
+	if (!job) return FALSE;
+	umd_zero(job, sizeof(*job));
+	umd_copy(job->au, au, len);
+	job->len = len;
+	job->slice = d->slice;
+	job->target.width = d->target.width;
+	job->target.height = d->target.height;
+	job->target.inner = d->target.inner;
+	job->target.inner_uv = d->target.inner_uv;
+	BOOL staging = d->gpu && collect_staging(dev);
+	umd_lock(dev);
+	while (settle_one(d, d->queue.count >= DECODER_JOBS)) { }
+	BOOL ok = !d->failed;
+	if (ok) {
+		ID3D11Resource_AddRef(job->target.inner);
+		ID3D11Resource_AddRef(job->target.inner_uv);
+		if (staging) job->pair = map_staging(d, &job->map);
+		video_queue_push(&d->queue, &job->base);
+		if (!d->gpu || !d->queue.thread) while (settle_one(d, TRUE)) { }
+		ok = !d->failed;
+	} else {
+		umd_free(job);
+	}
+	umd_unlock(dev);
+	return ok;
 }
 
 static BOOL picture(struct decoder *d)

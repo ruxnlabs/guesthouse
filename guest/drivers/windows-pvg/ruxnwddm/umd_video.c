@@ -510,6 +510,7 @@ static HRESULT APIENTRY vp_blt(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR hv
 		if (!streams[i].Enable) continue;
 		iv = streams[i].hInputSurface.pDrvPrivate;
 		if (!iv || !iv->res || !iv->res->inner) continue;
+		umd_decoder_ready(dev, iv->res, iv->first_array);
 		sw = (FLOAT)(iv->res->width >> iv->mip_slice); if (sw < 1.0f) sw = 1.0f;
 		sh = (FLOAT)(iv->res->height >> iv->mip_slice); if (sh < 1.0f) sh = 1.0f;
 		sr.left = 0; sr.top = 0; sr.right = (LONG)sw; sr.bottom = (LONG)sh;

@@ -46,8 +46,11 @@ static enum video_copy video_wait(struct video_port *p, ULONG ms)
 			grace = FALSE;
 		}
 		last = now;
-		if (result != p->sequence || k->stopping || kosm_helper_gone(k) || now >= end)
+		if (result != p->sequence || k->stopping || kosm_helper_gone(k) || now >= end) {
+			ruxnwddm_klog_event("video import (sequence, reply, late us)", p->sequence, result,
+					    now >= end ? (now - end) / 10 : 0, k->stopping | kosm_helper_gone(k) << 1);
 			return VIDEO_FAILED;
+		}
 		// A relative sleep can last a full system tick. Vector 2
 		// wakes us on completion. Only the matching reply counts.
 		nap.QuadPart = -(LONGLONG)min(end - now, 16 * VIDEO_MS);

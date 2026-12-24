@@ -131,6 +131,8 @@ static void make(UMD_DEVICE *dev, UMD_VIEW *v, UMD_RESOURCE *r, UINT kind, const
 	// Under the lock: creates come from any thread (free threaded,
 	// umd_adapter.c) while a present walks the resource's views.
 	umd_lock(dev);
+	if (r && (r->bind & D3D11_DDI_BIND_DECODER))
+		dev->decoder_sampled = TRUE;
 	link_view(v, r, kind);
 	hr = umd_view_remake(dev, v);
 	if (SUCCEEDED(hr) && kind == UMD_VIEW_RENDER_TARGET && r && r->surface_token)
@@ -573,6 +575,8 @@ static void clear_video_view(UMD_DEVICE *dev, const struct umd_video_view *view,
 	    !view->array_size || view->array_size > r->array_size - view->first_array) return;
 	if (!r->opened && r->surface_token) umd_sync_write(dev, r->surface_token);
 	umd_lock(dev);
+	for (UINT i = 0; i < view->array_size; i++)
+		umd_decoder_ready(dev, r, view->first_array + i);
 	if (r->format == DXGI_FORMAT_NV12) {
 		FLOAT y[4] = {nv12_clear_value(colour[0])};
 		FLOAT uv[4] = {nv12_clear_value(colour[1]), nv12_clear_value(colour[2])};

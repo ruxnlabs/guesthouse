@@ -104,6 +104,10 @@ struct umd_video_view {
 	UINT codec;
 };
 
+// umd_decoder.c
+#define UMD_ALL_SLICES ~0u
+void umd_decoder_ready(UMD_DEVICE *dev, const UMD_RESOURCE *r, UINT slice);
+
 // umd_resource_inner.c
 void umd_fill_resources(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 void umd_nv12_decoded(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const BYTE *data, UINT w, UINT h);

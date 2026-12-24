@@ -276,6 +276,7 @@ static void nv12_upload_planes(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, con
 static void nv12_upload_slice(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
 			      const VOID *data, UINT row_pitch, UINT flags)
 {
+	umd_decoder_ready(dev, dst, sub);
 	if (data)
 		nv12_upload_planes(dev, dst, sub, box, data, row_pitch,
 				   (const BYTE *)data + (SIZE_T)row_pitch * dst->height, row_pitch, flags);
@@ -807,6 +808,7 @@ void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src)
 		if (SUCCEEDED(hr)) {
 			struct umd_nv12_readback *rb = dst->readback;
 
+			umd_decoder_ready(dev, src, UMD_ALL_SLICES);
 			ID3D11DeviceContext1_CopyResource(dev->context_inner, rb->y, src->inner);
 			ID3D11DeviceContext1_CopyResource(dev->context_inner, rb->uv, src->inner_uv);
 			for (i = 0; i < count; i++)
@@ -830,6 +832,8 @@ void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src)
 	}
 	if (src->inner && src->inner_uv && dst->inner && dst->inner_uv) {
 		umd_lock(dev);
+		umd_decoder_ready(dev, src, UMD_ALL_SLICES);
+		umd_decoder_ready(dev, dst, UMD_ALL_SLICES);
 		ID3D11DeviceContext1_CopyResource(dev->context_inner, dst->inner, src->inner);
 		ID3D11DeviceContext1_CopyResource(dev->context_inner, dst->inner_uv, src->inner_uv);
 		umd_unlock(dev);
@@ -910,6 +914,7 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 		ybox = (D3D11_BOX){ x, y, 0, x + w, y + h, 1 };
 		uvbox = (D3D11_BOX){ x / 2u, y / 2u, 0, x / 2u + uw, y / 2u + uh, 1 };
 		umd_lock(dev);
+		umd_decoder_ready(dev, dst, dst_sub);
 		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner, dst_sub, &ybox,
 							ysrc, spitch, 0, flags);
 		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner_uv, dst_sub, &uvbox,
@@ -927,6 +932,7 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 		if (SUCCEEDED(hr)) {
 			struct umd_nv12_readback *rb = dst->readback;
 
+			umd_decoder_ready(dev, src, src_sub);
 			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, rb->y, dst_sub, 0, 0, 0,
 								    src->inner, src_sub, &ybox, flags);
 			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, rb->uv, dst_sub, 0, 0, 0,
@@ -939,6 +945,8 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 		return;
 	}
 	umd_lock(dev);
+	umd_decoder_ready(dev, src, src_sub);
+	umd_decoder_ready(dev, dst, dst_sub);
 	ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, dst->inner, dst_sub, x, y, 0,
 						    src->inner, src_sub, box ? &ybox : NULL, flags);
 	ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, dst->inner_uv, dst_sub, x / 2u,
