@@ -1,8 +1,8 @@
 # Testing Direct3D 11 video decode
 
-The graphics driver offers VP9 profile 0 (NV12), VP9 profile 2 (`DXVA_ModeVP9_VLD_10bit_Profile2`, P010), progressive H.264 (NV12), HEVC Main (NV12) and HEVC Main10 (`DXVA_ModeHEVC_VLD_Main10`, P010) by default on supported Macs. **AV1 profile 0 (`DXVA_ModeAV1_VLD_Profile0`, NV12 and/or P010) is opt-in.** Edge can [run out of output slices while recovering from underflow](DXVA-PLAYBACK.md#what-stopped-after-av1-underflow). Only the exact value `1` of `RUXNUMD_DXVA_AV1` enables the profile (for both 8-bit and 10-bit). The Mac must also accept the codec and bit depth. The setting affects only the Direct3D driver. The Media Foundation transform and Linux are independent.
+The graphics driver offers VP9 profile 0 (NV12), VP9 profile 2 (`DXVA_ModeVP9_VLD_10bit_Profile2`, P010), progressive H.264 (NV12), HEVC Main (NV12) and HEVC Main10 (`DXVA_ModeHEVC_VLD_Main10`, P010) by default on supported Macs. AV1 profile 0 (`DXVA_ModeAV1_VLD_Profile0`, NV12 and P010) is offered as well where the Mac decodes it. The Mac must accept the codec and bit depth. `RUXNUMD_DXVA_AV1=0` in a program's environment leaves AV1 out, for a comparison with software decoding. The setting affects only the Direct3D driver. The Media Foundation transform and Linux are independent.
 
-From a new PowerShell window run `$env:RUXNUMD_DXVA_AV1 = '1'` before starting a test program or a fresh browser profile. Child processes inherit the setting. To restore the default, run `Remove-Item Env:RUXNUMD_DXVA_AV1 -ErrorAction SilentlyContinue` and launch a new process. Existing browser processes can keep their previous setting.
+A submit hands the picture to a thread of the decoder and returns. The driver writes a texture slice before anything reads or writes it, in the order of submission. A picture that fails ends the next submit, and its slice keeps what was in it. `RUXNUMD_DXVA_SYNC=1` waits in each submit instead. The miniport asks the video port again when it has slept for 250 ms and names a failed step in the kernel log (`SandboxLog`, `wddmtool klog`).
 
 H.264 uses short slices and supports picture order count types 0 and 2 (8-bit NV12 only). HEVC Main and Main10 reconstruct short-term reference sets from the DXVA list when the slice refers to the original SPS; streams with long-term references declared in the SPS are unsupported. Each codec and bit depth needs a successful OPEN from the Mac helper (`VDEC_OPEN_10BIT` must be granted with `VDEC_FEAT_10BIT` for P010; 10-bit is probed separately per codec so a Mac can refuse 10-bit for one codec while offering 8-bit). An older user-mode DLL ignores the 10-bit probe bits and uses 8-bit NV12; an older miniport exposes no 10-bit bits and refuses unknown codec flags. Bitstream headers are checked against the session's depth: 8-bit decoders refuse 10-bit inputs and 10-bit decoders refuse 8-bit or 12-bit inputs. The first OPEN also requires a stamped RESET. The helper checks hardware support for the codec. An initial probe with a missing helper, an older one without RESET or a busy port returns no profiles. OPEN does not validate the bitstream or reserve video hardware. Configurations require nonzero dimensions up to 8192 on either axis and at most 8192 × 4352 pixels after rounding H.264 dimensions up to multiples of 16 and HEVC to multiples of 64. The helper checks the coded size and its remaining aggregate picture budget when the first picture arrives.
 
@@ -59,7 +59,7 @@ The same driver also ran an animated window through a 2.5 s VM pause. A diagnost
 
 ### 10-bit P010 (live Windows results still to be measured)
 
-Live Windows 11 ARM64 VM results for 10-bit P010 decode (VP9 profile 2, AV1 10-bit, HEVC Main10), DVX3 GPU copy vs packed P010 timings, P010 `ClearView`, P010 `VideoProcessorBlt`, `dxva-reader.exe --p010`, and Edge 10-bit playback are **still to be measured** once paired with the Mac 10-bit helper and DVX3 graphics host.
+On 24 December 2026 package 0.4.5.18 ran in the clone with the matching helper and graphics host. `d3d11vdec.exe` compared the first 10 to 20 pictures of each clip with the software reference: VP9, AV1, H.264 and HEVC in 8 bits, and VP9 profile 2, AV1 and HEVC Main10 in 10 bits at 320 × 192 and 3840 × 2160. All matched, also with two processes, after clears, and as read by a pixel shader that was bound before the submit (`--sample`). The whole 10-bit regression script and Driver Verifier have not run on this package. Edge played 10-bit AV1 and VP9 at 4K60 through hardware sessions, with the picture checked by eye. Nobody has tried PQ or HLG video.
 
 On macOS, the Windows driver build (ARM64/ARM64X/WoW64 + miniport + probes), `check-driver-sources.sh` (including `video-colorspace.c`), sanitized `vdec-mux` and `dxva-mutate` (8-bit and 10-bit), and the wire-level `dxva-host.py --sim --10bit` / `dxva-nal.py --sim hevc10` harnesses against the simulated `vdec_proto.h` helper (`vdec_sim.py`) verified picture-by-picture P010 identity against FFmpeg/dav1d for both small (320 × 192) and 4K60 (3840 × 2160) VP9 profile 2, AV1 10-bit and HEVC Main10 clips.
 
@@ -93,7 +93,7 @@ foreach ($file in 'ruxnwddm.sys','ruxnumd.dll','ruxnumd32.dll') {
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\d3d11vdec-check.ps1
 ```
 
-The regression script enables AV1 just for its AV1 tests when the fixture is present, then restores the previous value. To compare profile lists, run `.\d3d11vdec.exe --list` in a fresh shell, set `$env:RUXNUMD_DXVA_AV1 = '1'` and repeat the command.
+To compare profile lists, run `.\d3d11vdec.exe --list` in a fresh shell, set `$env:RUXNUMD_DXVA_AV1 = '0'` and repeat the command.
 
 Expect one unencrypted configuration per supported profile at 1920 × 1080 and 3840 × 2160, raw 2 for H.264 and 1 for the others, minimum 16 surfaces, decoder-specific flags 0, NV12 for 8-bit profiles, P010 for VP9 profile 2 and HEVC Main10, and both NV12 and P010 for AV1 profile 0 when the Mac grants 10-bit. Expect no configuration at 8192 × 8192. The check compares every visible frame with a software reference. The probe reads a single NV12 or P010 array slice through a staging texture, hashing active bytes only, Y then UV (1 byte/sample for NV12, 2 bytes/sample little-endian for P010). `decode_ms` excludes CPU readback and hashing. An AV1 show-existing frame reuses an earlier slice with zero decode time.
 
@@ -105,7 +105,6 @@ Individual tests can also run from a normal user account.
 .\d3d11vdec.exe --10bit --clear --vp vp9 vp9_p2_small.vp9 320 192 60
 .\d3d11vdec.exe --10bit vp9 vp9_p2_4k60.vp9 3840 2160 60
 .\d3d11vdec.exe --10bit hevc hevc10.nal 320 192 60
-$env:RUXNUMD_DXVA_AV1 = '1'
 .\d3d11vdec.exe --submit1 av1 av1_4k60.av1 3840 2160
 .\d3d11vdec.exe --10bit --submit1 av1 av1_10bit_4k60.av1 3840 2160 60
 .\d3d11vdec.exe --two vp9 vp9_720p60.vp9 1280 720 30
@@ -131,7 +130,6 @@ Restart the clone. Restore the snapshot if it fails to boot. Check that the acti
 verifier /query
 Set-Location C:\dxva
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\d3d11vdec-check.ps1
-$env:RUXNUMD_DXVA_AV1 = '1'
 .\d3d11vdec.exe --two av1 av1_4k60.av1 3840 2160 360
 ```
 
@@ -168,7 +166,6 @@ For Edge, put each HTML file beside its matching WebM file and open it with a fr
 
 ```powershell
 $codec = 'vp9'
-if ($codec -eq 'av1') { $env:RUXNUMD_DXVA_AV1 = '1' }
 $url = [uri](Resolve-Path ".\$codec.html").Path
 $dir = Join-Path $env:TEMP ("dxva-" + [guid]::NewGuid())
 & 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$dir" --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --autoplay-policy=no-user-gesture-required --enable-logging "--log-file=$dir.log" '--vmodule=*/media/*=3' $url.AbsoluteUri

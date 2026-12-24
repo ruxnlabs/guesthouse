@@ -156,8 +156,7 @@ $page = ([uri](Resolve-Path .\dxva-playback.html).Path).AbsoluteUri + '#vp720'
 $opts = @("--user-data-dir=$profile", '--no-first-run', '--no-default-browser-check',
           '--disable-sync', '--disable-background-networking', '--disable-component-update',
           '--window-size=1200,820', '--window-position=20,20', '--new-window')
-# To test AV1 hardware decode, change the page fragment to #av4k and uncomment
-# $env:RUXNUMD_DXVA_AV1 = "1"
+# To test AV1, change the page fragment to #av4k.
 # For packed NV12 only, uncomment the following line in a fresh shell.
 # $env:RUXNUMD_DXVA_BYTES = "1"
 # For software decode only, uncomment the following line.
@@ -197,4 +196,22 @@ Package 0.4.5.14 tries four staging pairs and flushes once before it reads a pic
 | 1080p | AV1 4K | SW | 2 | 8 + 1 / 1438 | 23.87 | 0 | 0 | — | 16.80 | 45.9 | 98.8 / 8.8 / 3.0 | 127.9 / 4.3 / 0.0 |
 | 1080p | AV1 4K | SW | 3 | 4 + 1 / 1440 | 23.91 | 0 | 0 | — | 16.73 | 46.2 | 102.5 / 9.7 / 4.3 | 122.7 / 4.2 / 0.0 |
 
-No picture went through the byte path. AV1 hardware runs still underflowed 5, 0 and 3 times, against 5 to 9 times in the runs before, and waited up to 887 ms. Software decoding did not underflow. The spread between runs is large, and the stall with all 14 slices taken was not provoked again here. **AV1 stays opt-in.** VP9 played with two drops after the first second and a single wait of 49 ms.
+No picture went through the byte path. AV1 hardware runs still underflowed 5, 0 and 3 times, against 5 to 9 times in the runs before, and waited up to 887 ms. Software decoding did not underflow. The spread between runs is large, and the stall with all 14 slices taken was not provoked again here. VP9 played with two drops after the first second and a single wait of 49 ms.
+
+## What held AV1 back
+
+Edge decodes, composites and presents on one thread. A browser trace of package 0.4.5.14 showed 7.7 ms on average in each present, up to 54 ms. It was the Direct3D 11 [frame cap](ruxnwddm/umd_framecap.c). After one slow frame it held every later present to a row of turns that had moved back, so that one picture was decoded between two presents and an empty queue was never refilled. With the cap off the same present took 0.24 ms. A present may now go two periods early, and each swap chain has turns of its own. A program that draws as fast as it can still gets 60 frames a second.
+
+The driver also decodes on a [thread of its own](ruxnwddm/video_queue.h). Handing over a picture takes about 0.01 ms instead of 4 ms.
+
+| AV1 4K60 in Edge, 1080p desktop | Package | Drops after the first second | Waits | Errors |
+| --- | --- | --- | ---: | ---: |
+| 24 s, four runs | 0.4.5.15 | 1, 6, 1, 1 | 1 | 0 |
+| 200 s, video alone | 0.4.5.16 | stopped at 168 s | 0 | 1 |
+| 200 s, with an animation | 0.4.5.16 | 9 in all | 0 | 0 |
+| 200 s, video alone | 0.4.5.17 | 8 in all | 0 | 0 |
+| 200 s, with an animation | 0.4.5.17 | 4 in all | 0 | 0 |
+| 1,500 s, with builds on the Mac | 0.4.5.17 | 20 in all of 90,012 | 0 | 0 |
+| 24 s | 0.4.5.18 | 0 | 0 | 0 |
+
+The one stop came before the decoder thread. The Mac had answered every picture, and the player gave up about five seconds later, the miniport's limit for one picture. It has not come back in 1,900 s of playback and 160,000 pictures without a browser, and its cause is not known. The miniport now asks the port again after 250 ms and logs it.

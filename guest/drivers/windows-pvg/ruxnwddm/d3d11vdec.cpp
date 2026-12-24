@@ -256,7 +256,7 @@ struct Video {
 		if (!drawn) {
 			static const char code[] =
 				"Texture2DArray<float> t : register(t0);"
-				"float4 vs(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }"
+				"float4 vs(uint i : SV_VertexID) : SV_Position { return float4(i == 2 ? 3 : -1, i == 1 ? 3 : -1, 0, 1); }"
 				"float4 ps(float4 p : SV_Position) : SV_Target { return t.Load(int4(p.xy, 0, 0)); }";
 			HMODULE dll = LoadLibraryW(L"d3dcompiler_47.dll");
 			require(dll != nullptr, "no d3dcompiler_47.dll");
@@ -300,9 +300,15 @@ struct Video {
 		D3D11_MAPPED_SUBRESOURCE a, b;
 		CHECK(context->Map(drawn_staging.Get(), 0, D3D11_MAP_READ, 0, &a));
 		CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &b));
-		for (UINT y = 0; y < height; ++y)
-			require(!memcmp((BYTE *)a.pData + (size_t)y * a.RowPitch, (BYTE *)b.pData + (size_t)y * b.RowPitch,
-					width * bpc()), "a shader saw another picture");
+		UINT wrong = 0;
+		for (UINT y = 0; y < height; ++y) {
+			const BYTE *p = (BYTE *)a.pData + (size_t)y * a.RowPitch, *q = (BYTE *)b.pData + (size_t)y * b.RowPitch;
+			for (UINT x = 0; x < width * bpc(); ++x)
+				if (p[x] != q[x] && !wrong++)
+					fprintf(stderr, "slice %u, first at byte %u of row %u: %u, not %u\n", slice, x, y, p[x], q[x]);
+		}
+		if (wrong) fprintf(stderr, "%u of %u bytes differ\n", wrong, width * height * bpc());
+		require(!wrong, "a shader saw another picture");
 		context->Unmap(staging.Get(), 0);
 		context->Unmap(drawn_staging.Get(), 0);
 	}
