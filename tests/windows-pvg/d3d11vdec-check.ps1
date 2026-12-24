@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+# Run in the clone beside d3d11vdec.exe, the samples and the reference hashes.
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
+
+function Test-Pictures {
+    param([string]$Codec, [string]$Stream, [int]$Width, [int]$Height,
+          [int]$Count, [string[]]$Switches = @())
+    $expected = @(Get-Content -LiteralPath "$Stream.hashes")
+    if ($expected.Count -lt $Count) { throw "Too few reference pictures in $Stream.hashes" }
+    $seen = @{}
+    & .\d3d11vdec.exe @Switches $Codec $Stream $Width $Height $Count | ForEach-Object {
+        Write-Host $_
+        if ($_ -match '^(\d+) picture=(\d+) slice=\d+ fnv1a=([0-9a-f]{16}) ') {
+            $processId = $Matches[1]
+            $picture = [int]$Matches[2]
+            if ($picture -ne [int]$seen[$processId] -or $Matches[3] -ne $expected[$picture]) {
+                throw "Unexpected picture $picture in process $processId"
+            }
+            $seen[$processId] = $picture + 1
+        }
+    }
+    if ($LASTEXITCODE) { throw "d3d11vdec failed with $LASTEXITCODE" }
+    $processes = if ($Switches -contains '--two') { 2 } else { 1 }
+    if ($seen.Count -ne $processes) { throw "Expected $processes decoders" }
+    foreach ($n in $seen.Values) {
+        if ($n -ne $Count) { throw "Received $n of $Count pictures" }
+    }
+}
+
+function Test-Stream {
+    param([string]$Codec, [string]$Stream, [int]$Width, [int]$Height, [int]$Count)
+    Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--clear')
+    Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--submit1')
+    Test-Pictures $Codec $Stream $Width $Height $Count -Switches @('--two')
+    & .\d3d11vdec.exe --exit $Codec $Stream $Width $Height
+    if ($LASTEXITCODE -ne 77) { throw "Expected deliberate exit 77, got $LASTEXITCODE" }
+    Test-Pictures $Codec $Stream $Width $Height 10 -Switches @('--submit1')
+}
+
+Test-Stream vp9 vp9_720p60.vp9 1280 720 120
+if (Test-Path -LiteralPath vp9_4k60.vp9) {
+    Test-Pictures vp9 vp9_4k60.vp9 3840 2160 120
+    Test-Pictures vp9 vp9_4k60.vp9 3840 2160 120 -Switches @('--submit1')
+}
+if (Test-Path -LiteralPath av1_4k60.av1) {
+    $previous = $env:RUXNUMD_DXVA_AV1
+    try {
+        $env:RUXNUMD_DXVA_AV1 = '1'
+        Test-Stream av1 av1_4k60.av1 3840 2160 360
+    } finally {
+        $env:RUXNUMD_DXVA_AV1 = $previous
+    }
+}
+if (Test-Path -LiteralPath h264.nal) {
+    Test-Pictures h264 h264.nal 320 192 60
+}
+if (Test-Path -LiteralPath hevc.nal) {
+    Test-Pictures hevc hevc.nal 320 192 60
+    Test-Pictures hevc hevc-sps.nal 320 192 60 -Switches @('--submit1')
+}
+Write-Host 'All requested pictures matched.'

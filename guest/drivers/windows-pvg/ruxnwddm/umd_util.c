@@ -74,3 +74,11 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 	UNREFERENCED_PARAMETER(reserved);
 	return TRUE;
 }
+
+int memcmp(const void *left, const void *right, size_t n)
+{
+	const BYTE *a = left, *b = right;
+	for (size_t i = 0; i < n; i++)
+		if (a[i] != b[i]) return a[i] - b[i];
+	return 0;
+}

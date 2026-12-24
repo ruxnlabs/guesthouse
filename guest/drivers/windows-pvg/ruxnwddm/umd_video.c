@@ -2,7 +2,7 @@
 //
 // Direct3D 11.1 VideoProcessor DDI (D3D11_1DDI_VIDEO_FUNCTIONS): GPU NV12/RGB
 // color conversion and scaling via DXMT's inner ID3D11Device1/Context1 with
-// zero CPU copy. Decoder/crypto/authenticated-channel slots live in umd_video_stubs.c.
+// zero CPU copy. Decoder entry points live in umd_decoder.c.
 
 #include "umd_inner.h"
 #include "umd_video_shaders.h"
@@ -44,16 +44,6 @@ struct umd_vp {
 	D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE out_cs;
 	D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE alpha_fill;
 	struct umd_vp_stream_state streams[VP_MAX_STREAMS];
-};
-
-struct umd_vp_input_view {
-	UMD_RESOURCE *res;
-	UINT fourcc, mip_slice, first_array, array_size;
-};
-
-struct umd_vp_output_view {
-	UMD_RESOURCE *res;
-	UINT mip_slice, first_array, array_size;
 };
 
 struct vp_vs_cb { FLOAT src_rect[4]; FLOAT dst_rect[4]; };
@@ -274,19 +264,19 @@ static void APIENTRY vp_set_stream_rotation(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDE
 static SIZE_T APIENTRY vp_calc_iv_size(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *d)
 {
 	UNREFERENCED_PARAMETER(h); UNREFERENCED_PARAMETER(d);
-	return sizeof(struct umd_vp_input_view);
+	return sizeof(struct umd_video_view);
 }
 
 static HRESULT APIENTRY vp_create_iv(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *d,
 				     D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW hiv, D3D11_1DDI_HRTVIDEOPROCESSORINPUTVIEW hrt)
 {
-	struct umd_vp_input_view *v = hiv.pDrvPrivate;
+	struct umd_video_view *v = hiv.pDrvPrivate;
 	UNREFERENCED_PARAMETER(h); UNREFERENCED_PARAMETER(hrt);
 	if (!d || !v) return E_INVALIDARG;
 	v->res = d->hDrvResource.pDrvPrivate;
 	if (!v->res || !v->res->inner || !vp_input_format_ok((DXGI_FORMAT)v->res->format)) return E_INVALIDARG;
 	if (v->res->format == DXGI_FORMAT_NV12 && !v->res->inner_uv) return E_INVALIDARG;
-	v->fourcc = d->FourCC;
+	v->codec = 0;
 	v->mip_slice = d->MipSlice;
 	v->first_array = d->FirstArraySlice;
 	v->array_size = d->ArraySize ? d->ArraySize : 1;
@@ -301,17 +291,18 @@ static void APIENTRY vp_destroy_iv(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSO
 static SIZE_T APIENTRY vp_calc_ov_size(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *d)
 {
 	UNREFERENCED_PARAMETER(h); UNREFERENCED_PARAMETER(d);
-	return sizeof(struct umd_vp_output_view);
+	return sizeof(struct umd_video_view);
 }
 
 static HRESULT APIENTRY vp_create_ov(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEOPROCESSOROUTPUTVIEW *d,
 				     D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW hov, D3D11_1DDI_HRTVIDEOPROCESSOROUTPUTVIEW hrt)
 {
-	struct umd_vp_output_view *v = hov.pDrvPrivate;
+	struct umd_video_view *v = hov.pDrvPrivate;
 	UNREFERENCED_PARAMETER(h); UNREFERENCED_PARAMETER(hrt);
 	if (!d || !v) return E_INVALIDARG;
 	v->res = d->hDrvResource.pDrvPrivate;
 	if (!v->res || !v->res->inner || !vp_output_format_ok((DXGI_FORMAT)v->res->format)) return E_INVALIDARG;
+	v->codec = 0;
 	v->mip_slice = d->MipSlice;
 	v->first_array = d->FirstArraySlice;
 	v->array_size = d->ArraySize ? d->ArraySize : 1;
@@ -419,7 +410,7 @@ static HRESULT APIENTRY vp_blt(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR hv
 {
 	UMD_DEVICE *dev = umd_device(h);
 	struct umd_vp *vp = hvp.pDrvPrivate;
-	struct umd_vp_output_view *ov = hov.pDrvPrivate;
+	struct umd_video_view *ov = hov.pDrvPrivate;
 	struct umd_video_state *v;
 	ID3D11RenderTargetView *rtv = NULL;
 	D3D11_RENDER_TARGET_VIEW_DESC rtd;
@@ -510,7 +501,7 @@ static HRESULT APIENTRY vp_blt(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR hv
 	ID3D11DeviceContext1_OMSetBlendState(dev->context_inner, v->bs, NULL, 0xffffffffu);
 
 	for (i = 0; i < num_streams && i < VP_MAX_STREAMS; i++) {
-		struct umd_vp_input_view *iv;
+		struct umd_video_view *iv;
 		const struct umd_vp_stream_state *st = &vp->streams[i];
 		ID3D11ShaderResourceView *srvs[3] = { NULL, NULL, NULL };
 		struct vp_vs_cb vcb; struct vp_ps_cb pcb;
@@ -673,6 +664,7 @@ static HRESULT APIENTRY retrieve_sub_object(D3D10DDI_HDEVICE device, UINT32 id, 
 		if (!vin || in_bytes < sizeof(*vin) || !vin->p11VideoDeviceFuncs)
 			return E_INVALIDARG;
 		umd_video_fill_stubs(vin->p11VideoDeviceFuncs);
+		umd_decoder_fill(vin->p11VideoDeviceFuncs, NULL);
 		fill_vp_common(vin->p11VideoDeviceFuncs);
 		return S_OK;
 	}
@@ -683,6 +675,7 @@ static HRESULT APIENTRY retrieve_sub_object(D3D10DDI_HDEVICE device, UINT32 id, 
 			return E_INVALIDARG;
 		f20 = vin->pWDDM2_0VideoDeviceFuncs;
 		umd_video_fill_wddm2_0_stubs(f20);
+		umd_decoder_fill((D3D11_1DDI_VIDEODEVICEFUNCS *)f20, f20);
 		fill_vp_common((D3D11_1DDI_VIDEODEVICEFUNCS *)f20);
 		f20->pfnCheckVideoProcessorFormatConversion = vp_check_conversion;
 		f20->pfnVideoProcessorSetOutputColorSpace1 = vp_set_out_cs1;

@@ -97,8 +97,16 @@ void umd_unlock(UMD_DEVICE *dev);
 HRESULT umd_runtime_error(HRESULT hr);
 void umd_error(UMD_DEVICE *dev, HRESULT hr, const char *what);
 
+// Video DDIs pass these to ClearView alongside ordinary UMD_VIEWs.
+struct umd_video_view {
+	UMD_RESOURCE *res;
+	UINT mip_slice, first_array, array_size;
+	UINT codec;
+};
+
 // umd_resource_inner.c
 void umd_fill_resources(D3DWDDM2_0DDI_DEVICEFUNCS *f);
+void umd_nv12_decoded(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const BYTE *data, UINT w, UINT h);
 void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src);
 void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT x, UINT y,
 			  UMD_RESOURCE *src, UINT src_sub, const D3D10_DDI_BOX *box, UINT flags);

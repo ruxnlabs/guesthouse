@@ -28,6 +28,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
 
+cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/vdec-mux.c" -o "$work/vdec-mux"
+"$work/vdec-mux"
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/bitstream.c" -o "$work/bitstream"
 (cd "$root/mac/vdec/tests" && "$work/bitstream")
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-output.c" -o "$work/video-output"
@@ -65,6 +67,7 @@ headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' | sort)
 grep -h '^[[:space:]]*#[[:space:]]*include' $sources $headers |
 	sed 's/^[^<"]*[<"]\([^>"]*\)[>"].*/\1/' | sort -u | while read -r header; do
 	[ -n "$header" ] || continue
+	case "$header" in ../*) continue ;; esac
 	mkdir -p "$work/stubs/$(dirname "$header")"
 	[ -e "$work/stubs/$header" ] || : > "$work/stubs/$header"
 done

@@ -243,14 +243,13 @@ static void nv12_copy_init(UMD_RESOURCE *r, const D3D11_SUBRESOURCE_DATA *data)
 	}
 }
 
-static void nv12_upload_slice(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
-			      const VOID *data, UINT row_pitch, UINT flags)
+static void nv12_upload_planes(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
+			      const VOID *data, UINT row_pitch, const BYTE *uv_src, UINT uv_pitch, UINT flags)
 {
 	D3D11_BOX ybox, uvbox;
 	const BYTE *src = (const BYTE *)data;
 	UINT l = box ? box->left : 0, t = box ? box->top : 0;
 	UINT r = box ? (UINT)box->right : dst->width, b = box ? (UINT)box->bottom : dst->height;
-	const BYTE *uv_src;
 
 	if (!dst->inner || !dst->inner_uv || !src || !row_pitch)
 		return;
@@ -268,11 +267,32 @@ static void nv12_upload_slice(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, cons
 	uvbox.right = (r + 1u) / 2u;
 	uvbox.bottom = (b + 1u) / 2u;
 	uvbox.back = 1;
-	uv_src = src + (SIZE_T)row_pitch * dst->height;
 	ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner, sub, box ? &ybox : NULL, src,
 						row_pitch, 0, flags);
 	ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner_uv, sub, box ? &uvbox : NULL,
-						uv_src, row_pitch, 0, flags);
+						uv_src, uv_pitch, 0, flags);
+}
+
+static void nv12_upload_slice(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
+			      const VOID *data, UINT row_pitch, UINT flags)
+{
+	if (data)
+		nv12_upload_planes(dev, dst, sub, box, data, row_pitch,
+				   (const BYTE *)data + (SIZE_T)row_pitch * dst->height, row_pitch, flags);
+}
+
+// A packed reply can be smaller than the aligned output texture. The
+// chroma row of an odd-width frame has one byte more than the luma row.
+void umd_nv12_decoded(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const BYTE *data, UINT w, UINT h)
+{
+	D3D10_DDI_BOX box = {0};
+	// H.264 and HEVC can include padding to a coding block.
+	box.right = min(w, dst->width);
+	box.bottom = min(h, dst->height);
+	box.back = 1;
+	umd_lock(dev);
+	nv12_upload_planes(dev, dst, sub, &box, data, w, data + (SIZE_T)w * h, (w + 1) & ~1u, 0);
+	umd_unlock(dev);
 }
 
 static HRESULT make_nv12_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, D3D11_USAGE usage, UINT bind, UINT cpu,
@@ -301,7 +321,8 @@ static HRESULT make_nv12_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, D3D11_USAGE usa
 	y.Format = DXGI_FORMAT_R8_UNORM;
 	y.SampleDesc.Count = 1;
 	y.Usage = D3D11_USAGE_DEFAULT;
-	y.BindFlags = (bind & ~D3D11_BIND_DECODER) | D3D11_BIND_SHADER_RESOURCE;
+	// Video ClearView needs an RTV on each plane, including decoder-only arrays.
+	y.BindFlags = (bind & ~D3D11_BIND_DECODER) | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
 	hr = ID3D11Device1_CreateTexture2D(dev->inner, &y, NULL, (ID3D11Texture2D **)&r->inner);
 	if (FAILED(hr))
 		return hr;
@@ -477,6 +498,23 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 	r->bytes = (SIZE_T)r->width * r->height *
 		   (r->type == D3D10DDIRESOURCE_BUFFER ? 1 : surface_bpp(r->format));
 
+	if (r->bind & D3D11_DDI_BIND_DECODER)
+		umd_log("DXVA resource dimension,type,usage,width", ((ULONG64)r->type << 56) |
+			((ULONG64)args->DecoderBufferType << 48) | ((ULONG64)r->usage << 32) | r->width);
+	if ((r->type == D3D10DDIRESOURCE_BUFFER || r->type == D3D11DDIRESOURCE_BUFFEREX) &&
+	    (r->bind & D3D11_DDI_BIND_DECODER)) {
+		// The runtime maps these buffers and submits their contents to
+		// the decoder. No inner GPU buffer is involved.
+		r->decoder_type = args->DecoderBufferType;
+		r->bytes = r->width;
+		r->cpu = umd_alloc(r->bytes);
+		if (!r->cpu)
+			umd_error(dev, E_OUTOFMEMORY, "Decoder buffer");
+		else
+			InterlockedIncrement((volatile LONG *)&dev->resources);
+		return;
+	}
+
 	umd_lock(dev);
 	// Asked just before the texture is made, in this thread: winemetal
 	// takes the request with the next texture of this size.
@@ -632,6 +670,12 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 	D3D11_MAPPED_SUBRESOURCE m;
 	HRESULT hr;
 
+	if (r->cpu && !r->inner && (r->bind & D3D11_DDI_BIND_DECODER) &&
+	    (r->type == D3D10DDIRESOURCE_BUFFER || r->type == D3D11DDIRESOURCE_BUFFEREX)) {
+		mapped->pData = r->cpu;
+		mapped->RowPitch = mapped->DepthPitch = r->width;
+		return;
+	}
 	if (r->format == DXGI_FORMAT_NV12 && r->cpu) {
 		SIZE_T sbytes;
 		UINT pitch;

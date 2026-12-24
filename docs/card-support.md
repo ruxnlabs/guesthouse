@@ -163,4 +163,4 @@ Mac hosts are a nightly preview requiring Apple silicon and macOS 27. Windows 11
 
 On Windows 11 ARM, the desktop, Direct3D 9, Direct3D 11, Direct3D 12, Vulkan and OpenGL work. These were tested on a Mac mini (M4). OpenCL is unknown.
 
-The Guesthouse Graphics package includes a Media Foundation decoder. Programs that use it can have the Mac decode H.264, HEVC, VP9 in profiles 0 and 2 and, from M3 on, AV1 in profile 0. Output is NV12. There is no DXVA decoder or hardware video encode.
+The Guesthouse Graphics package includes a Media Foundation decoder. Programs that use it can have the Mac decode H.264, HEVC, VP9 in profiles 0 and 2 and, from M3 on, AV1 in profile 0. Output is NV12. The Windows graphics driver also includes [Direct3D 11 video decode](../guest/drivers/windows-pvg/DXVA.md) for progressive H.264, HEVC Main and profile 0 of VP9 and AV1 in 8-bit NV12. There is no hardware video encode.

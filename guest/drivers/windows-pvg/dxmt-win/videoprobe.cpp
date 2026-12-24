@@ -164,8 +164,13 @@ int main(void)
 
 	UINT profs = video->GetVideoDecoderProfileCount();
 	printf("decoder profiles: %u\n", profs);
-	if (profs != 0)
-		failed = 1;
+	for (UINT i = 0; i < profs; ++i) {
+		GUID guid;
+		BOOL supported = FALSE;
+		if (FAILED(video->GetVideoDecoderProfile(i, &guid)) ||
+		    FAILED(video->CheckVideoDecoderFormat(&guid, DXGI_FORMAT_NV12, &supported)) || !supported)
+			failed = 1;
+	}
 
 	ZeroMemory(&desc, sizeof(desc));
 	desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;

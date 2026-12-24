@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::io::coalesce_lba_ranges;
+use super::queues::{SqWake, parse_poll_us};
 use super::regs::*;
 use super::tests::*;
 use crate::gic::IrqEvent;
@@ -42,6 +43,192 @@ pub(super) fn create_io_q1(h: &mut NvmeTestHarness, entries: u16) {
         0,
     );
     assert_eq!(st, NVME_SUCCESS);
+}
+
+#[test]
+fn poll_us_is_off_by_default_and_capped() {
+    for (value, ns) in [
+        (None, 0),
+        (Some("0"), 0),
+        (Some("50"), 50_000),
+        (Some("200"), 200_000),
+        (Some("999"), 200_000),
+        (Some("abc"), 0),
+    ] {
+        assert_eq!(parse_poll_us(value), ns, "{value:?}");
+    }
+}
+
+#[test]
+fn sq_wake_polls_tail_without_a_condvar_notification() {
+    // Allow scheduler slack beyond the production cap. A missed poll would
+    // block until request_stop because the tail store deliberately skips kick.
+    let wake = SqWake::with_poll_ns(1_000_000_000);
+    let ready = Barrier::new(2);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.wait();
+            tx.send(wake.wait_for_work(0)).unwrap();
+        });
+        ready.wait();
+        thread::sleep(Duration::from_millis(1));
+        wake.tail.store(3, Ordering::Release);
+        let result = rx.recv_timeout(Duration::from_millis(500));
+        wake.request_stop();
+        assert_eq!(result.unwrap(), Some(3));
+        assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn sq_wake_poll_miss_skips_sixteen_waits_then_retries() {
+    let off = SqWake::with_poll_ns(0);
+    off.kick(1);
+    assert_eq!(off.poll_tail(0), None);
+    assert_eq!(off.poll_skip.load(Ordering::Relaxed), 0);
+
+    let wake = SqWake::with_poll_ns(1);
+    assert_eq!(wake.poll_tail(0), None);
+    assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 16);
+    wake.kick(1);
+    for remaining in (0..16).rev() {
+        assert_eq!(wake.poll_tail(0), None);
+        assert_eq!(wake.poll_skip.load(Ordering::Relaxed), remaining);
+    }
+    assert_eq!(wake.poll_tail(0), Some(1));
+    assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn sq_wake_stop_interrupts_poll_without_backoff() {
+    let wake = SqWake::with_poll_ns(1_000_000_000);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(1));
+            wake.request_stop();
+        });
+        assert_eq!(wake.poll_tail(0), None);
+        assert!(wake.is_stopped());
+        assert_eq!(wake.poll_skip.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn nvme_depth_buckets_are_opt_in_and_include_both_endpoints() {
+    for (stats, enabled) in [(NvmeStats::disabled(), false), (NvmeStats::new(), true)] {
+        for depth in 1..=10 {
+            stats.record_unreaped(depth);
+        }
+        for depth in [1, 1, 2, 3, 4, 7, 8, u16::MAX] {
+            stats.record_sq_avail(depth);
+        }
+        let unreaped = stats.unreaped_cq.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let avail = stats.sq_avail.each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(unreaped, if enabled { [1, 2, 4, 3] } else { [0; 4] });
+        assert_eq!(avail, if enabled { [2, 2, 2, 2] } else { [0; 4] });
+        let expected = if enabled {
+            "inline_unreaped[1/2-3/4-7/8+]=1/2/4/3 sq_avail[1/2-3/4-7/8+]=2/2/2/2"
+        } else {
+            "inline_unreaped[1/2-3/4-7/8+]=0/0/0/0 sq_avail[1/2-3/4-7/8+]=0/0/0/0"
+        };
+        assert!(stats.summary("test").contains(expected));
+    }
+}
+
+#[test]
+fn disabling_nvme_stats_preserves_io_and_leaves_counters_zero() {
+    for (stats, enabled) in [(NvmeStats::disabled(), false), (NvmeStats::new(), true)] {
+        let mut h = NvmeTestHarness::with_stats(1, stats);
+        h.enable_controller(0);
+        // Negotiate one queue pair on INTx, then use MSI-X for queue creation and I/O.
+        assert_eq!(
+            h.submit_admin(ADM_SET_FEATURES, 0, 0, 0, u32::from(FID_NUMBER_OF_QUEUES), 0, 0, 0),
+            (0, NVME_SUCCESS)
+        );
+        h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+        create_io_q1(&mut h, 16);
+
+        let (mut tail, mut head, mut phase) = (0, 0, 1);
+        let mut submit = |opcode, prp1, prp2, dw12| {
+            let cid = tail + 1;
+            h.write_sqe(IO_SQ1_GPA, tail, opcode, cid, 1, prp1, prp2, 0, 0, dw12, 0);
+            tail += 1;
+            h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(tail));
+            assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut head, &mut phase, 16), (cid, 0, NVME_SUCCESS));
+        };
+
+        // The first write runs inline. FUA and FLUSH always go through the pool.
+        let mut total = 0;
+        for pages in [1u64, 2, 32] {
+            let len = pages * 4096;
+            total += len;
+            let data = vec![pages as u8; len as usize];
+            h.mem.write_bytes(WR_DATA_BASE, &data).unwrap();
+            let nlb = (len / 512 - 1) as u32;
+            for (opcode, base) in [(IO_WRITE, WR_DATA_BASE), (IO_READ, RD_DATA_BASE)] {
+                let prp2 = match pages {
+                    1 => 0,
+                    2 => base + 4096,
+                    _ => {
+                        for i in 1..pages {
+                            h.mem.write_u64_le(PRP_LIST1_GPA + (i - 1) * 8, base + i * 4096).unwrap();
+                        }
+                        PRP_LIST1_GPA
+                    }
+                };
+                let fua = if opcode == IO_WRITE && pages == 32 { 1 << 30 } else { 0 };
+                submit(opcode, base, prp2, nlb | fua);
+            }
+            let mut got = vec![0; data.len()];
+            h.mem.read_bytes(RD_DATA_BASE, &mut got).unwrap();
+            assert_eq!(got, data);
+        }
+        submit(IO_FLUSH, 0, 0, 0);
+        assert!(h.nvme.shutdown()); // Join workers before inspecting dispatch and IRQ counts.
+        assert_eq!((h.nvme.rd_bytes(), h.nvme.wr_bytes()), (total, total));
+
+        let s = &h.nvme.core.stats;
+        assert_eq!(s.is_enabled(), enabled);
+        assert_eq!(s.has_activity(), enabled);
+        assert_eq!(s.inflight_ops.load(Ordering::Relaxed), 0);
+        // Each command was submitted alone and reaped before the next doorbell.
+        let inline = s.inline_dispatches.load(Ordering::Relaxed);
+        assert_eq!(s.unreaped_cq.each_ref().map(|n| n.load(Ordering::Relaxed)), [inline, 0, 0, 0]);
+        // Never more than one command waits, but a stalled worker's pool batch can take the next
+        // one too, so there may be fewer dispatch rounds than the seven commands.
+        let samples: u64 = s.sq_avail.iter().map(|n| n.load(Ordering::Relaxed)).sum();
+        let rounds = if enabled { 1..=7 } else { 0..=0 };
+        assert!(rounds.contains(&samples), "sq_avail samples: {samples}");
+        assert_eq!(s.sq_avail[0].load(Ordering::Relaxed), samples);
+        for counter in [
+            &s.created_sq,
+            &s.created_cq,
+            &s.fid07_req_nsq,
+            &s.fid07_req_ncq,
+            &s.fid07_granted_nsq,
+            &s.fid07_granted_ncq,
+        ] {
+            assert_eq!(counter.load(Ordering::Relaxed), u32::from(enabled));
+        }
+        for counter in [
+            &s.fua_writes,
+            &s.flush_cmds,
+            &s.rd_le4k,
+            &s.rd_5k_64k,
+            &s.rd_gt64k,
+            &s.wr_le4k,
+            &s.wr_5k_64k,
+            &s.wr_gt64k,
+        ] {
+            assert_eq!(counter.load(Ordering::Relaxed), u64::from(enabled));
+        }
+        for counter in
+            [&s.intx_irqs, &s.msix_irqs, &s.inline_dispatches, &s.pool_dispatches, &s.peak_inflight_ops]
+        {
+            assert_eq!(counter.load(Ordering::Relaxed) > 0, enabled);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -665,4 +852,150 @@ fn perf_15_nvme_dsm_coalescing_4k_geometry_and_vwc_feature() {
     assert_eq!((dw0, st), (0, NVME_SUCCESS));
     fence(Ordering::SeqCst);
     h2.nvme.shutdown();
+}
+
+struct StaggeredReadBackend {
+    state: Mutex<StaggeredState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct StaggeredState {
+    read1_entered: bool,
+    read1_release: bool,
+    read2_entered: bool,
+    overlap_arrived: usize,
+    overlap_ok: bool,
+}
+
+impl StaggeredReadBackend {
+    fn new() -> Self {
+        Self { state: Mutex::new(StaggeredState::default()), cv: Condvar::new() }
+    }
+}
+
+impl BlockBackend for StaggeredReadBackend {
+    fn capacity_bytes(&self) -> u64 {
+        DISK_SIZE
+    }
+    fn logical_block_size(&self) -> u32 {
+        512
+    }
+    fn physical_block_size(&self) -> u32 {
+        4096
+    }
+    fn discard_granularity(&self) -> u32 {
+        4096
+    }
+    fn writeback(&self) -> bool {
+        true
+    }
+    fn read_only(&self) -> bool {
+        false
+    }
+    fn serial(&self) -> &str {
+        "nvme-stag0"
+    }
+    unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
+        let idx = offset / 4096;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if idx == 1 {
+            let mut st = self.state.lock().unwrap();
+            st.read1_entered = true;
+            self.cv.notify_all();
+            while !st.read1_release {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting to release read 1");
+                st = self.cv.wait_timeout(st, rem).unwrap().0;
+            }
+        } else if idx == 2 || idx == 3 {
+            let mut st = self.state.lock().unwrap();
+            if idx == 2 {
+                st.read2_entered = true;
+            }
+            st.overlap_arrived += 1;
+            if st.overlap_arrived == 2 {
+                st.overlap_ok = true;
+            }
+            self.cv.notify_all();
+            while st.overlap_arrived < 2 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "staggered reads serialized instead of overlapping on pool");
+                st = self.cv.wait_timeout(st, rem).unwrap().0;
+            }
+        }
+        for &(ptr, len) in slices.iter() {
+            // SAFETY: caller validated `[ptr, ptr + len)` inside GuestMemory.
+            unsafe { core::ptr::write_bytes(ptr, idx as u8, len) };
+        }
+        Ok(())
+    }
+    unsafe fn writev(&self, _offset: u64, _slices: &[(*const u8, usize)]) -> io::Result<()> {
+        Ok(())
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn write_zeroes(&self, _offset: u64, _len: u64, _unmap: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn staggered_doorbell_reads_overlap_on_worker_pool() {
+    let backend = Arc::new(StaggeredReadBackend::new());
+    let mut h = NvmeTestHarness::with_backend(4, Arc::clone(&backend) as Arc<dyn BlockBackend>);
+    h.enable_controller(0);
+    h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+    create_io_q1(&mut h, 64);
+
+    let mut sq_tail = 0u16;
+    let mut cq_head = 0u16;
+    let mut cq_phase = 1u16;
+
+    // Kick read 1 (enters inline fast path and pauses in backend).
+    h.write_sqe(IO_SQ1_GPA, sq_tail, IO_READ, 1, 1, RD_DATA_BASE, 0, 8, 0, 7, 0);
+    sq_tail += 1;
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    {
+        let mut st = backend.state.lock().unwrap();
+        while !st.read1_entered {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "read 1 never entered backend");
+            st = backend.cv.wait_timeout(st, rem).unwrap().0;
+        }
+        // Kick read 2 while read 1 is still in flight, then release read 1.
+        h.write_sqe(IO_SQ1_GPA, sq_tail, IO_READ, 2, 1, RD_DATA_BASE + 4096, 0, 16, 0, 7, 0);
+        sq_tail += 1;
+        h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+        st.read1_release = true;
+        backend.cv.notify_all();
+
+        // Wait until read 2 enters pool worker 1, then kick read 3 so both overlap.
+        while !st.read2_entered {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "read 2 never entered backend");
+            st = backend.cv.wait_timeout(st, rem).unwrap().0;
+        }
+        h.write_sqe(IO_SQ1_GPA, sq_tail, IO_READ, 3, 1, RD_DATA_BASE + 8192, 0, 24, 0, 7, 0);
+        sq_tail += 1;
+        h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+    }
+
+    let mut seen = [false; 3];
+    for _ in 0..3 {
+        let (cid, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64);
+        assert_eq!(status, NVME_SUCCESS);
+        seen[usize::from(cid - 1)] = true;
+    }
+    assert!(seen.iter().all(|&s| s));
+    assert!(backend.state.lock().unwrap().overlap_ok);
+    assert!(h.nvme.core.stats.pool_dispatches.load(Ordering::Relaxed) >= 2);
+    assert!(h.nvme.core.stats.peak_inflight_ops.load(Ordering::Relaxed) >= 2);
+    h.nvme.shutdown();
 }

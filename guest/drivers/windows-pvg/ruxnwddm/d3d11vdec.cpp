@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MIT
+// One adapter and one D3D11 device per process. Exercise decoder output
+// views, staging readback and both ways of submitting the decoder buffers.
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11_1.h>
+#include <d3d11sdklayers.h>
+#include <initguid.h>
+#include <dxva.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "vdec_request.h"
+
+using Microsoft::WRL::ComPtr;
+static_assert(sizeof(DXVA_PicParams_AV1) == 912 && sizeof(DXVA_Tile_AV1) == 16);
+static_assert(sizeof(DXVA_PicParams_VP9) == 208 && sizeof(DXVA_Slice_VPx_Short) == 10);
+
+static ComPtr<ID3D11InfoQueue> debug_queue;
+
+static void debug_messages()
+{
+	if (!debug_queue) return;
+	UINT64 n = debug_queue->GetNumStoredMessagesAllowedByRetrievalFilter();
+	for (UINT64 i = n > 12 ? n - 12 : 0; i < n; ++i) {
+		SIZE_T bytes = 0;
+		if (FAILED(debug_queue->GetMessage(i, nullptr, &bytes)) || !bytes) continue;
+		std::vector<BYTE> buffer(bytes);
+		auto message = reinterpret_cast<D3D11_MESSAGE *>(buffer.data());
+		if (SUCCEEDED(debug_queue->GetMessage(i, message, &bytes)))
+			fprintf(stderr, "D3D11 %u %s\n", message->ID, message->pDescription);
+	}
+}
+
+static void check(HRESULT hr, const char *what)
+{
+	if (FAILED(hr)) {
+		debug_messages();
+		fprintf(stderr, "%lu: %s failed: %08lx\n", GetCurrentProcessId(), what, hr);
+		exit(1);
+	}
+}
+#define CHECK(call) check((call), #call)
+
+static void require(bool condition, const char *what)
+{
+	if (!condition) {
+		fprintf(stderr, "%lu: %s\n", GetCurrentProcessId(), what);
+		exit(1);
+	}
+}
+
+static double now()
+{
+	LARGE_INTEGER q, freq;
+	QueryPerformanceCounter(&q);
+	QueryPerformanceFrequency(&freq);
+	return 1000. * q.QuadPart / freq.QuadPart;
+}
+
+static constexpr UINT slices = 16;
+
+struct Video {
+	ComPtr<ID3D11Device> device;
+	ComPtr<ID3D11DeviceContext> context;
+	ComPtr<ID3D11VideoDevice1> vd;
+	ComPtr<ID3D11VideoContext1> vc;
+	ComPtr<ID3D11VideoDecoder> decoder;
+	ComPtr<ID3D11Texture2D> array, staging;
+	ComPtr<ID3D11VideoDecoderOutputView> views[slices];
+	UINT width, height;
+
+	void open(bool debug)
+	{
+		ComPtr<IDXGIFactory1> factory;
+		ComPtr<IDXGIAdapter1> adapter;
+		CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+		for (UINT i = 0;; i++) {
+			CHECK(factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()));
+			DXGI_ADAPTER_DESC1 desc;
+			CHECK(adapter->GetDesc1(&desc));
+			if (desc.VendorId == 0x1af4 && desc.DeviceId == 0x10f1) break;
+		}
+		D3D_FEATURE_LEVEL level;
+		const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+		CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+					D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+					(debug ? D3D11_CREATE_DEVICE_DEBUG : 0),
+					levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &device, &level, &context));
+		if (debug) CHECK(device.As(&debug_queue));
+		CHECK(device.As(&vd));
+		CHECK(context.As(&vc));
+		UINT mask;
+		CHECK(device->CheckFormatSupport(DXGI_FORMAT_NV12, &mask));
+		UINT n = vd->GetVideoDecoderProfileCount();
+		printf("%lu: feature level %x, NV12 %08x, decoder output %u, %u profiles\n",
+		       GetCurrentProcessId(), level, mask, !!(mask & D3D11_FORMAT_SUPPORT_DECODER_OUTPUT), n);
+		for (UINT i = 0; i < n; ++i) {
+			GUID g;
+			CHECK(vd->GetVideoDecoderProfile(i, &g));
+			BOOL nv12 = FALSE, p010 = FALSE;
+			CHECK(vd->CheckVideoDecoderFormat(&g, DXGI_FORMAT_NV12, &nv12));
+			CHECK(vd->CheckVideoDecoderFormat(&g, DXGI_FORMAT_P010, &p010));
+			WCHAR guid[40];
+			StringFromGUID2(g, guid, ARRAYSIZE(guid));
+			printf("  %ls NV12=%d P010=%d\n", guid, nv12, p010);
+			const UINT sizes[][2] = {{1920,1080}, {3840,2160}, {8192,4352}, {8192,8192}};
+			for (const auto &size : sizes) {
+				D3D11_VIDEO_DECODER_DESC d = {g, size[0], size[1], DXGI_FORMAT_NV12};
+				UINT count = 0, caps = 0;
+				HRESULT hr = vd->GetVideoDecoderConfigCount(&d, &count);
+				DXGI_RATIONAL rate = {60,1};
+				HRESULT caps_hr = vd->GetVideoDecoderCaps(&g, size[0], size[1], &rate, 0, nullptr, &caps);
+				printf("    %ux%u configs=%u (%08lx) caps=%x (%08lx)\n",
+				       size[0], size[1], count, hr, caps, caps_hr);
+				for (UINT k = 0; k < count; ++k) {
+					D3D11_VIDEO_DECODER_CONFIG cfg;
+					CHECK(vd->GetVideoDecoderConfig(&d, k, &cfg));
+					printf("      raw=%u min=%u specific=%04x clear=%d\n", cfg.ConfigBitstreamRaw,
+					       cfg.ConfigMinRenderTargetBuffCount, cfg.ConfigDecoderSpecific,
+					       cfg.guidConfigBitstreamEncryption == DXVA_NoEncrypt);
+				}
+			}
+		}
+	}
+
+	void create(UINT codec, UINT w, UINT h)
+	{
+		width = w;
+		height = h;
+		GUID g = codec == VDEC_CODEC_AV1 ? DXVA_ModeAV1_VLD_Profile0 :
+			 codec == VDEC_CODEC_VP9 ? DXVA_ModeVP9_VLD_Profile0 :
+			 codec == VDEC_CODEC_H264 ? DXVA_ModeH264_E : DXVA_ModeHEVC_VLD_Main;
+		D3D11_VIDEO_DECODER_DESC desc = {g, w, h, DXGI_FORMAT_NV12};
+		D3D11_VIDEO_DECODER_CONFIG cfg;
+		CHECK(vd->GetVideoDecoderConfig(&desc, 0, &cfg));
+		require(cfg.ConfigBitstreamRaw == (codec == VDEC_CODEC_H264 ? 2u : 1u) && !(cfg.ConfigDecoderSpecific & 0x4000) &&
+			cfg.guidConfigBitstreamEncryption == DXVA_NoEncrypt, "unexpected decoder configuration");
+		CHECK(vd->CreateVideoDecoder(&desc, &cfg, &decoder));
+		D3D11_TEXTURE2D_DESC t = {};
+		t.Width = (w + 15) & ~15u;
+		t.Height = (h + 15) & ~15u;
+		t.MipLevels = t.SampleDesc.Count = 1;
+		t.ArraySize = slices;
+		t.Format = DXGI_FORMAT_NV12;
+		t.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+		t.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+		CHECK(device->CreateTexture2D(&t, nullptr, &array));
+		for (UINT i = 0; i < slices; ++i) {
+			D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC v = {};
+			v.DecodeProfile = g;
+			v.ViewDimension = D3D11_VDOV_DIMENSION_TEXTURE2D;
+			v.Texture2D.ArraySlice = i;
+			CHECK(vd->CreateVideoDecoderOutputView(array.Get(), &v, &views[i]));
+		}
+		t.ArraySize = 1;
+		t.Usage = D3D11_USAGE_STAGING;
+		t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		t.BindFlags = t.MiscFlags = 0;
+		CHECK(device->CreateTexture2D(&t, nullptr, &staging));
+	}
+
+	void decode(UINT slice, const void *pp, UINT params, const void *control, UINT ctrl,
+		    const BYTE *stream, UINT bytes, bool submit1, bool die, const DXVA_Qmatrix_H264 *matrix = nullptr)
+	{
+		CHECK(vc->DecoderBeginFrame(decoder.Get(), views[slice].Get(), 0, nullptr));
+		const D3D11_VIDEO_DECODER_BUFFER_TYPE types[] = {
+			D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,
+			D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL,
+			D3D11_VIDEO_DECODER_BUFFER_BITSTREAM,
+			D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX,
+		};
+		const void *data[] = {pp, control, stream, matrix};
+		const UINT sizes[] = {params, ctrl, bytes, sizeof(*matrix)};
+		const UINT count = matrix ? 4 : 3;
+		D3D11_VIDEO_DECODER_BUFFER_DESC desc[4] = {};
+		D3D11_VIDEO_DECODER_BUFFER_DESC1 d1[4] = {};
+		for (UINT i = 0; i < count; i++) {
+			UINT cap;
+			void *p;
+			CHECK(vc->GetDecoderBuffer(decoder.Get(), types[i], &cap, &p));
+			require(p && sizes[i] <= cap, "decoder buffer too small");
+			memcpy(p, data[i], sizes[i]);
+			CHECK(vc->ReleaseDecoderBuffer(decoder.Get(), types[i]));
+			desc[i].BufferType = d1[i].BufferType = types[i];
+			desc[i].DataSize = d1[i].DataSize = sizes[i];
+		}
+		if (die) {
+			printf("terminating during submit without closing the decoder (exit 77)\n");
+			fflush(stdout);
+			HANDLE killer = CreateThread(nullptr, 0, [](void *) -> DWORD {
+				Sleep(1);
+				TerminateProcess(GetCurrentProcess(), 77);
+				return 0;
+			}, nullptr, 0, nullptr);
+			require(killer != nullptr, "CreateThread failed");
+			CloseHandle(killer);
+		}
+		if (submit1) CHECK(vc->SubmitDecoderBuffers1(decoder.Get(), count, d1));
+		else CHECK(vc->SubmitDecoderBuffers(decoder.Get(), count, desc));
+		if (die) TerminateProcess(GetCurrentProcess(), 77);
+		CHECK(vc->DecoderEndFrame(decoder.Get()));
+	}
+
+	uint64_t read(UINT slice)
+	{
+		context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, array.Get(), slice, nullptr);
+		D3D11_MAPPED_SUBRESOURCE map;
+		CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map));
+		require(map.pData && map.RowPitch >= width, "bad NV12 pitch");
+		uint64_t hash = 14695981039346656037ull;
+		for (UINT row = 0; row < height + height / 2; ++row) {
+			UINT y = row < height ? row : ((height + 15) & ~15u) + row - height;
+			const BYTE *p = (BYTE *)map.pData + (size_t)y * map.RowPitch;
+			for (UINT col = 0; col < width; ++col) hash = (hash ^ p[col]) * 1099511628211ull;
+		}
+		context->Unmap(staging.Get(), 0);
+		return hash;
+	}
+	// Media Foundation clears decoder views before submitting a picture.
+	// Use different chroma components to detect swapped planes and strides.
+	void check_clear()
+	{
+		ComPtr<ID3D11DeviceContext1> c;
+		CHECK(context.As(&c));
+		const FLOAT black[4] = {16, 128, 128, 255}, tint[4] = {93, 182, 75, 255};
+		const D3D11_RECT rect = {2, 4, 10, 12};
+		require(width >= 10 && height >= 12, "clear test requires at least 10x12");
+		c->ClearView(views[0].Get(), black, nullptr, 0);
+		c->ClearView(views[1].Get(), tint, nullptr, 0);
+		c->ClearView(views[0].Get(), tint, &rect, 1);
+		for (UINT slice = 0; slice < 2; ++slice) {
+			uint64_t hash = 14695981039346656037ull;
+			for (UINT row = 0; row < height + height / 2; ++row) {
+				LONG y = row < height ? row : (row - height) * 2;
+				for (LONG x = 0; x < (LONG)width; ++x) {
+					bool patch = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+					BYTE b = (BYTE)(slice || patch ? tint : black)[row < height ? 0 : 1 + x % 2];
+					hash = (hash ^ b) * 1099511628211ull;
+				}
+			}
+			require(read(slice) == hash, slice ? "full video clear failed" : "partial video clear failed");
+		}
+		puts("decoder ClearView matched both NV12 array slices");
+	}
+
+};
+
+static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool submit1, bool die, bool burst)
+{
+	bool av1 = codec == VDEC_CODEC_AV1, h264 = codec == VDEC_CODEC_H264;
+	bool nal = h264 || codec == VDEC_CODEC_HEVC;
+	FILE *file = _wfopen(path, L"rb");
+	std::wstring side = std::wstring(path) + (codec == VDEC_CODEC_VP9 ? L".idx" : L".dxva");
+	FILE *idx = _wfopen(side.c_str(), L"rb");
+	require(file && idx, "cannot open stream or index");
+	if (av1) {
+		UINT header[3];
+		require(fread(header, sizeof(header), 1, idx) && header[0] == 0x31415844u &&
+			header[1] == video.width && header[2] == video.height, "bad AV1 index");
+	} else if (nal) {
+		UINT header[4];
+		require(fread(header, sizeof(header), 1, idx) && header[0] == 0x314e5844u &&
+			header[1] == video.width && header[2] == video.height && header[3] == codec, "bad NAL index");
+	}
+	std::vector<BYTE> stream, controls;
+	bool valid[slices] = {};
+	UINT shown = 0, decoded = 0;
+	double sum = 0;
+	struct Pending { UINT slice; double ms; };
+	Pending pending[slices];
+	UINT count = 0;
+	auto read_batch = [&]() {
+		for (UINT i = 0; i < count; ++i) {
+			double start = now();
+			uint64_t hash = video.read(pending[i].slice);
+			printf("%lu picture=%u slice=%u fnv1a=%016llx decode_ms=%.3f read_hash_ms=%.3f\n",
+			       GetCurrentProcessId(), shown++, pending[i].slice, hash, pending[i].ms, now() - start);
+			fflush(stdout);
+		}
+		count = 0;
+	};
+	while (shown + count < limit) {
+		UINT bytes, slice;
+		unsigned long long offset;
+		DXVA_PicParams_AV1 p = {};
+		DXVA_PicParams_H264 avc = {};
+		DXVA_PicParams_HEVC hevc = {};
+		void *picture = h264 ? static_cast<void *>(&avc) : static_cast<void *>(&hevc);
+		UINT pp_size = h264 ? sizeof(avc) : sizeof(hevc);
+		if (nal) {
+			UINT record[4];
+			size_t got = fread(record, 1, sizeof(record), idx);
+			if (!got && feof(idx)) break;
+			require(got == sizeof(record) && record[1] && record[2] == pp_size && record[3] &&
+				record[3] <= 1024 * 10 && !(record[3] % 10), "bad NAL record");
+			offset = record[0];
+			bytes = record[1];
+			controls.resize(record[3]);
+			require(fread(picture, pp_size, 1, idx) && fread(controls.data(), record[3], 1, idx),
+				"short NAL record");
+			slice = decoded % slices;
+			if (h264) {
+				avc.CurrPic.bPicEntry = slice;
+				avc.StatusReportFeedbackNumber = decoded + 1;
+			} else {
+				hevc.CurrPic.bPicEntry = slice;
+				hevc.StatusReportFeedbackNumber = decoded + 1;
+			}
+		} else if (av1) {
+			UINT at;
+			size_t got = fread(&at, 1, sizeof(at), idx);
+			if (!got && feof(idx)) break;
+			require(got == sizeof(at), "short AV1 offset");
+			offset = at;
+			require(fread(&bytes, sizeof(bytes), 1, idx) && fread(&p, sizeof(p), 1, idx), "short AV1 record");
+			slice = p.CurrPicTextureIndex;
+			require(slice < slices && (bytes || valid[slice]), "invalid AV1 slice");
+		} else {
+			unsigned long long pts;
+			int n = fscanf(idx, "%llu %u %llu", &offset, &bytes, &pts);
+			if (n == EOF && feof(idx)) break;
+			require(n == 3 && bytes, "bad VP9 index");
+			slice = decoded % slices;
+		}
+		double ms = 0;
+		if (bytes) {
+			require(bytes <= VDEC_MAX_AU && offset <= INT64_MAX &&
+				!_fseeki64(file, offset, SEEK_SET), "bad frame range");
+			stream.resize((bytes + 127) & ~127u);
+			require(fread(stream.data(), 1, bytes, file) == bytes, "short frame");
+			memset(stream.data() + bytes, 0, stream.size() - bytes);
+			double start = now();
+			bool kill = die && decoded == 2;
+			if (nal) {
+				// dxva-nal.py uses flat H.264 scaling lists and no HEVC lists.
+				DXVA_Qmatrix_H264 matrix;
+				memset(&matrix, 16, sizeof(matrix));
+				video.decode(slice, picture, pp_size, controls.data(), controls.size(), stream.data(),
+					     stream.size(), submit1, kill, h264 ? &matrix : nullptr);
+			} else if (av1) {
+				DXVA_Tile_AV1 tile = {0, bytes, 0, 0, 0, 255, 0};
+				video.decode(slice, &p, sizeof(p), &tile, sizeof(tile), stream.data(), stream.size(), submit1, kill);
+			} else {
+				DXVA_PicParams_VP9 v = {};
+				v.width = video.width;
+				v.height = video.height;
+				v.CurrPic.Index7Bits = slice;
+				v.subsampling_x = v.subsampling_y = 1;
+				v.frame_type = (stream[0] >> 2) & 1;
+				v.show_frame = (stream[0] >> 1) & 1;
+				v.StatusReportFeedbackNumber = decoded + 1;
+				DXVA_Slice_VPx_Short control = {0, (UINT)stream.size(), 0};
+				video.decode(slice, &v, sizeof(v), &control, sizeof(control), stream.data(), stream.size(), submit1, kill);
+			}
+			ms = now() - start;
+			sum += ms;
+			decoded++;
+			valid[slice] = true;
+			if (av1 && !p.format.show_frame) continue;
+		}
+		pending[count++] = {slice, ms};
+		if (!burst || count == slices) read_batch();
+	}
+	read_batch();
+	require(shown && decoded && !die, "input ended too soon");
+	printf("%lu: %u decoded, %u shown, %.3f ms/decode excluding readback\n",
+	       GetCurrentProcessId(), decoded, shown, sum / decoded);
+	fclose(idx);
+	fclose(file);
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+	bool two = false, die = false, submit1 = false, debug = false, clear = false, burst = false;
+	std::wstring child;
+	int arg = 1;
+	while (arg < argc && !wcsncmp(argv[arg], L"--", 2)) {
+		if (!wcscmp(argv[arg], L"--debug")) debug = true;
+		else if (!wcscmp(argv[arg], L"--clear")) clear = true;
+		else if (!wcscmp(argv[arg], L"--burst")) burst = true;
+		else if (!wcscmp(argv[arg], L"--two")) two = true;
+		else if (!wcscmp(argv[arg], L"--exit")) die = true;
+		else if (!wcscmp(argv[arg], L"--submit1")) submit1 = true;
+		else if (!wcscmp(argv[arg], L"--child") && arg + 1 < argc) child = argv[++arg];
+		else if (wcscmp(argv[arg], L"--list")) return 2;
+		arg++;
+	}
+	Video v;
+	v.open(debug);
+	if (arg == argc) return 0;
+	require(argc - arg == 4 || argc - arg == 5,
+		"d3d11vdec [--debug] [--clear] [--burst] [--two] [--exit] [--submit1] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
+	UINT codec = !wcscmp(argv[arg], L"vp9") ? VDEC_CODEC_VP9 :
+		     !wcscmp(argv[arg], L"av1") ? VDEC_CODEC_AV1 :
+		     !wcscmp(argv[arg], L"h264") ? VDEC_CODEC_H264 :
+		     !wcscmp(argv[arg], L"hevc") ? VDEC_CODEC_HEVC : 0;
+	require(codec, "unknown codec");
+	// Only VP9 rotates through every slice without reusing a reference.
+	require(!burst || codec == VDEC_CODEC_VP9, "--burst needs VP9");
+	UINT w = _wtoi(argv[arg+2]), h = _wtoi(argv[arg+3]);
+	UINT limit = argc - arg == 5 ? (UINT)_wtoi(argv[arg+4]) : UINT_MAX;
+	require(video_size(w, h) && !((w | h) & 1), "expected even NV12 size");
+	v.create(codec, w, h);
+	if (clear) v.check_clear();
+	PROCESS_INFORMATION pi = {};
+	if (two && child.empty()) {
+		std::wstring name = L"Local\\d3d11vdec-" + std::to_wstring(GetCurrentProcessId());
+		HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
+		require(ready && GetLastError() != ERROR_ALREADY_EXISTS, "CreateEvent failed");
+		WCHAR exe[32768];
+		DWORD length = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+		require(length && length < ARRAYSIZE(exe), "cannot get executable path");
+		std::wstring cmd = std::wstring(L"\"") + exe + L"\" --child " + name + L" --submit1";
+		if (burst) cmd += L" --burst";
+		for (int i = arg; i < argc; ++i) cmd += std::wstring(L" \"") + argv[i] + L"\"";
+		STARTUPINFOW si = {};
+		si.cb = sizeof(si);
+		// Inherit stdout so a redirected run can check both sequences.
+		fflush(stdout);
+		require(CreateProcessW(exe, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi),
+			"child did not start");
+		CloseHandle(pi.hThread);
+		HANDLE handles[] = {ready, pi.hProcess};
+		require(WaitForMultipleObjects(2, handles, FALSE, 30000) == WAIT_OBJECT_0, "child decoder did not open");
+		CloseHandle(ready);
+	} else if (!child.empty()) {
+		HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, child.c_str());
+		require(ready && SetEvent(ready), "parent vanished");
+		CloseHandle(ready);
+	}
+	play(v, codec, argv[arg+1], limit, submit1, die, burst);
+	if (pi.hProcess) {
+		DWORD code;
+		require(WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0 &&
+			GetExitCodeProcess(pi.hProcess, &code) && !code, "child decode failed");
+		CloseHandle(pi.hProcess);
+	}
+	return 0;
+}
