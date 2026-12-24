@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <d3d11_1.h>
 #include <d3d11sdklayers.h>
+#include <d3d10.h>
+#include <d3dcompiler.h>
 #include <initguid.h>
 #include <dxva.h>
 #include <wrl/client.h>
@@ -97,6 +99,11 @@ struct Video {
 		if (debug) CHECK(device.As(&debug_queue));
 		CHECK(device.As(&vd));
 		CHECK(context.As(&vc));
+		// As browsers and Media Foundation do. The runtime then holds a
+		// lock of its own while the driver waits for its decoder thread.
+		ComPtr<ID3D10Multithread> mt;
+		CHECK(device.As(&mt));
+		mt->SetMultithreadProtected(TRUE);
 		UINT mask = 0, mask10 = 0;
 		CHECK(device->CheckFormatSupport(DXGI_FORMAT_NV12, &mask));
 		CHECK(device->CheckFormatSupport(DXGI_FORMAT_P010, &mask10));
@@ -235,6 +242,71 @@ struct Video {
 		context->Unmap(staging.Get(), 0);
 		return hash;
 	}
+	// A pixel shader reads the luma of one slice. Bound before the picture
+	// is submitted and drawn right after, it must see the new picture.
+	ComPtr<ID3D11Texture2D> drawn, drawn_staging;
+	ComPtr<ID3D11RenderTargetView> target;
+	ComPtr<ID3D11VertexShader> vs;
+	ComPtr<ID3D11PixelShader> ps;
+	UINT sampled = slices;
+
+	void bind_sample(UINT slice)
+	{
+		const DXGI_FORMAT luma = ten_bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+		if (!drawn) {
+			static const char code[] =
+				"Texture2DArray<float> t : register(t0);"
+				"float4 vs(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }"
+				"float4 ps(float4 p : SV_Position) : SV_Target { return t.Load(int4(p.xy, 0, 0)); }";
+			HMODULE dll = LoadLibraryW(L"d3dcompiler_47.dll");
+			require(dll != nullptr, "no d3dcompiler_47.dll");
+			auto compile = reinterpret_cast<decltype(&D3DCompile)>(reinterpret_cast<void *>(GetProcAddress(dll, "D3DCompile")));
+			ComPtr<ID3DBlob> v, p;
+			CHECK(compile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &v, nullptr));
+			CHECK(compile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &p, nullptr));
+			CHECK(device->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs));
+			CHECK(device->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &ps));
+			D3D11_TEXTURE2D_DESC t = {width, height, 1, 1, luma, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+			CHECK(device->CreateTexture2D(&t, nullptr, &drawn));
+			CHECK(device->CreateRenderTargetView(drawn.Get(), nullptr, &target));
+			t.BindFlags = 0;
+			t.Usage = D3D11_USAGE_STAGING;
+			t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			CHECK(device->CreateTexture2D(&t, nullptr, &drawn_staging));
+			D3D11_VIEWPORT port = {0.f, 0.f, (float)width, (float)height, 0.f, 1.f};
+			context->RSSetViewports(1, &port);
+			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			context->VSSetShader(vs.Get(), nullptr, 0);
+			context->PSSetShader(ps.Get(), nullptr, 0);
+			context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+		}
+		if (sampled == slice) return;
+		D3D11_SHADER_RESOURCE_VIEW_DESC d = {};
+		d.Format = luma;
+		d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+		d.Texture2DArray = {0, 1, slice, 1};
+		ComPtr<ID3D11ShaderResourceView> srv;
+		CHECK(device->CreateShaderResourceView(array.Get(), &d, &srv));
+		context->PSSetShaderResources(0, 1, srv.GetAddressOf());
+		sampled = slice;
+	}
+
+	void check_sample(UINT slice)
+	{
+		bind_sample(slice);
+		context->Draw(3, 0);
+		context->CopyResource(drawn_staging.Get(), drawn.Get());
+		context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, array.Get(), slice, nullptr);
+		D3D11_MAPPED_SUBRESOURCE a, b;
+		CHECK(context->Map(drawn_staging.Get(), 0, D3D11_MAP_READ, 0, &a));
+		CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &b));
+		for (UINT y = 0; y < height; ++y)
+			require(!memcmp((BYTE *)a.pData + (size_t)y * a.RowPitch, (BYTE *)b.pData + (size_t)y * b.RowPitch,
+					width * bpc()), "a shader saw another picture");
+		context->Unmap(staging.Get(), 0);
+		context->Unmap(drawn_staging.Get(), 0);
+	}
+
 	// Media Foundation clears decoder views before submitting a picture.
 	// Use different chroma components to detect swapped planes and strides.
 	void check_clear()
@@ -331,7 +403,7 @@ struct Video {
 };
 
 static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool submit1, bool die, bool burst,
-		 UINT rounds)
+		 bool sample, UINT rounds)
 {
 	bool av1 = codec == VDEC_CODEC_AV1, h264 = codec == VDEC_CODEC_H264;
 	bool nal = h264 || codec == VDEC_CODEC_HEVC;
@@ -357,6 +429,7 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 	UINT count = 0;
 	auto read_batch = [&]() {
 		for (UINT i = 0; i < count; ++i) {
+			if (sample) video.check_sample(pending[i].slice);
 			double start = now();
 			uint64_t hash = video.read(pending[i].slice);
 			printf("%lu picture=%u slice=%u fnv1a=%016llx decode_ms=%.3f read_hash_ms=%.3f\n",
@@ -435,6 +508,7 @@ static void play(Video &video, UINT codec, const wchar_t *path, UINT limit, bool
 			memset(stream.data() + bytes, 0, stream.size() - bytes);
 			double start = now();
 			bool kill = die && decoded == 2;
+			if (sample && !burst) video.bind_sample(slice);
 			if (nal) {
 				// dxva-nal.py uses flat H.264 scaling lists and no HEVC lists.
 				DXVA_Qmatrix_H264 matrix;
@@ -485,7 +559,7 @@ int wmain(int argc, wchar_t **argv)
 {
 	bool two = false, die = false, submit1 = false, debug = false, clear = false, burst = false;
 	UINT rounds = 1;
-	bool ten_bit = false, vp = false;
+	bool ten_bit = false, vp = false, sample = false;
 	std::wstring child;
 	int arg = 1;
 	while (arg < argc && !wcsncmp(argv[arg], L"--", 2)) {
@@ -498,6 +572,7 @@ int wmain(int argc, wchar_t **argv)
 		else if (!wcscmp(argv[arg], L"--rounds") && arg + 1 < argc) rounds = (UINT)_wtoi(argv[++arg]);
 		else if (!wcscmp(argv[arg], L"--10bit")) ten_bit = true;
 		else if (!wcscmp(argv[arg], L"--vp")) vp = true;
+		else if (!wcscmp(argv[arg], L"--sample")) sample = true;
 		else if (!wcscmp(argv[arg], L"--child") && arg + 1 < argc) child = argv[++arg];
 		else if (wcscmp(argv[arg], L"--list")) return 2;
 		arg++;
@@ -509,7 +584,7 @@ int wmain(int argc, wchar_t **argv)
 		return 0;
 	}
 	require(argc - arg == 4 || argc - arg == 5,
-		"d3d11vdec [--debug] [--clear] [--vp] [--10bit] [--burst] [--two] [--exit] [--submit1] [--rounds N] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
+		"d3d11vdec [--debug] [--clear] [--vp] [--10bit] [--burst] [--two] [--exit] [--submit1] [--sample] [--rounds N] vp9|av1|h264|hevc FILE WIDTH HEIGHT [SHOWN]");
 	UINT codec = !wcscmp(argv[arg], L"vp9") ? VDEC_CODEC_VP9 :
 		     !wcscmp(argv[arg], L"av1") ? VDEC_CODEC_AV1 :
 		     !wcscmp(argv[arg], L"h264") ? VDEC_CODEC_H264 :
@@ -550,7 +625,7 @@ int wmain(int argc, wchar_t **argv)
 		require(ready && SetEvent(ready), "parent vanished");
 		CloseHandle(ready);
 	}
-	play(v, codec, argv[arg+1], limit, submit1, die, burst, rounds);
+	play(v, codec, argv[arg+1], limit, submit1, die, burst, sample, rounds);
 	if (pi.hProcess) {
 		DWORD code;
 		require(WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0 &&

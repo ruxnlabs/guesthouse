@@ -240,8 +240,8 @@ static VOID KosmStreamDrainPendingQueues(PKOSM_STREAM_CHANNEL Ch)
 	WDFREQUEST req;
 	NTSTATUS status;
 
-	/* An epoch can come before the channel's device is made. */
-	if (!Ch->IoLock)
+	/* An epoch can come while the channel's device is made. This queue is the last part of it. */
+	if (!Ch->PendingWriteQueue)
 		return;
 
 	/* Drain parked overlapped read requests while RX ring has bytes or host closed */

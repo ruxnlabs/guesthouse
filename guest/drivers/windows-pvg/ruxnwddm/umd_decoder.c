@@ -179,10 +179,9 @@ UINT umd_decoder_profiles(UMD_DEVICE *dev, BOOL refresh)
 	UINT supported = 0;
 	for (UINT i = 0; i < ARRAYSIZE(profiles); i++) supported |= profile_mask(&profiles[i]);
 	mask &= supported;
-	// Edge can fill its AV1 output array while waiting to resume after
-	// underflow. Keep the profile opt-in until playback recovers reliably.
+	// AV1 alone can be left out, for a comparison with software decoding.
 	char av1[2];
-	if (GetEnvironmentVariableA("RUXNUMD_DXVA_AV1", av1, sizeof(av1)) != 1 || av1[0] != '1')
+	if (GetEnvironmentVariableA("RUXNUMD_DXVA_AV1", av1, sizeof(av1)) == 1 && av1[0] == '0')
 		mask &= ~(VIDEO_BIT(VDEC_CODEC_AV1) | VIDEO_BIT_10(VDEC_CODEC_AV1));
 	InterlockedExchange64(&dev->decoder_profiles, ((GetTickCount64() + 1000) << 16) | (mask & 0xffffu));
 	return mask;
@@ -635,21 +634,24 @@ static void settle(struct decoder *d)
 	umd_unlock(d->dev);
 }
 
-// Before anything reads or writes a decoded texture: the pictures up to the
-// last one submitted for this slice. Under umd_lock.
+// The pictures up to the last one submitted for this slice.
+static void settle_slice(struct decoder *d, const UMD_RESOURCE *r, UINT slice)
+{
+	UINT n = 0, upto = 0;
+	for (struct video_job *j = d->queue.first; j; j = j->next) {
+		const struct decode_job *job = (const struct decode_job *)j;
+		++n;
+		if (!r || (job->target.inner == r->inner && (slice == UMD_ALL_SLICES || slice == job->slice)))
+			upto = n;
+	}
+	while (upto--) settle_one(d, TRUE);
+}
+
+// Before anything reads or writes a decoded texture. Under umd_lock.
 void umd_decoder_ready(UMD_DEVICE *dev, const UMD_RESOURCE *r, UINT slice)
 {
 	if (dev->settling) return;
-	for (struct decoder *d = dev->decoders; d; d = d->sibling) {
-		UINT n = 0, upto = 0;
-		for (struct video_job *j = d->queue.first; j; j = j->next) {
-			const struct decode_job *job = (const struct decode_job *)j;
-			++n;
-			if (!r || (job->target.inner == r->inner && (slice == UMD_ALL_SLICES || slice == job->slice)))
-				upto = n;
-		}
-		while (upto--) settle_one(d, TRUE);
-	}
+	for (struct decoder *d = dev->decoders; d; d = d->sibling) settle_slice(d, r, slice);
 }
 
 // Map only after DXMT has finished reading both planes. A burst can
@@ -721,8 +723,9 @@ static BOOL run_job(void *owner, struct video_job *base)
 
 // Hands the picture to the decoder's thread. Edge decodes and presents on
 // one thread and submits up to five AV1 pictures at once, so waiting here
-// delays the pictures it shows. Without GPU copies only one buffer goes
-// round, and the caller waits. A picture that fails ends the next submit.
+// delays the pictures it shows. A picture that comes as bytes is waited for,
+// so that only one such buffer goes round. One that fails ends the next
+// submit, and its slice keeps what was in it.
 static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 {
 	UMD_DEVICE *dev = d->dev;
@@ -739,15 +742,19 @@ static BOOL decode(struct decoder *d, const BYTE *au, UINT len)
 	job->target.inner = d->target.inner;
 	job->target.inner_uv = d->target.inner_uv;
 	BOOL staging = d->gpu && collect_staging(dev);
-	umd_lock(dev);
+	// Not umd_lock, which can wait for every picture.
+	EnterCriticalSection(&dev->lock);
 	while (settle_one(d, d->queue.count >= DECODER_JOBS)) { }
+	// Another decoder's older picture for this slice goes in first.
+	for (struct decoder *other = dev->decoders; other; other = other->sibling)
+		if (other != d) settle_slice(other, &d->target, d->slice);
 	BOOL ok = !d->failed;
 	if (ok) {
 		ID3D11Resource_AddRef(job->target.inner);
 		ID3D11Resource_AddRef(job->target.inner_uv);
 		if (staging) job->pair = map_staging(d, &job->map);
 		video_queue_push(&d->queue, &job->base);
-		if (!d->gpu || !d->queue.thread) while (settle_one(d, TRUE)) { }
+		if (!job->pair) while (settle_one(d, TRUE)) { }
 		ok = !d->failed;
 	} else {
 		umd_free(job);

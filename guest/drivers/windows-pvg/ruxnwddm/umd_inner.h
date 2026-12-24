@@ -107,6 +107,7 @@ struct umd_video_view {
 // umd_decoder.c
 #define UMD_ALL_SLICES ~0u
 void umd_decoder_ready(UMD_DEVICE *dev, const UMD_RESOURCE *r, UINT slice);
+void umd_decoder_bound(UMD_DEVICE *dev, BOOL compute);
 
 // umd_resource_inner.c
 static __forceinline BOOL umd_is_yuv420(UINT format)

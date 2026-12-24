@@ -189,7 +189,9 @@ static inline BOOL vp_conversion_supported(DXGI_FORMAT in_fmt, D3DDDI_COLOR_SPAC
 	if (!vp_input_format_ok(in_fmt) || !vp_output_format_ok(out_fmt))
 		return FALSE;
 	if (!vp_is_yuv_format(in_fmt)) {
-		if (in_cs != out_cs || !vp_is_full_rgb_space(in_cs))
+		// An sRGB view on one side only would convert the values.
+		if (in_cs != out_cs || !vp_is_full_rgb_space(in_cs) ||
+		    vp_is_srgb_format(in_fmt) != vp_is_srgb_format(out_fmt))
 			return FALSE;
 		if ((in_cs == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
 		     in_cs == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ||

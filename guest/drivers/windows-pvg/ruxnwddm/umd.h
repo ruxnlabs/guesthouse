@@ -84,7 +84,10 @@ typedef struct umd_device {
 	volatile LONG64 decoder_profiles;	// expiry (ms) and low 16 bits of codec/depth mask
 	void *decoders;			// umd_decoder.c: pictures may still be on their way
 	BOOL settling;			// one of them goes into its texture
-	BOOL decoder_sampled;		// shaders see a decoder's texture: any use waits for all
+	BOOL decoder_drawn;		// a decoder's texture has a view to write to: any use waits for all
+	// Decoded slices in the first pixel and compute shader slots. A draw waits for these alone.
+	struct umd_view *bound_decoded[2][16];
+	UINT bound_decoded_mask[2];
 	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;

@@ -135,8 +135,8 @@ static void make(UMD_DEVICE *dev, UMD_VIEW *v, UMD_RESOURCE *r, UINT kind, const
 	// Under the lock: creates come from any thread (free threaded,
 	// umd_adapter.c) while a present walks the resource's views.
 	umd_lock(dev);
-	if (r && (r->bind & D3D11_DDI_BIND_DECODER))
-		dev->decoder_sampled = TRUE;
+	if (r && (r->bind & D3D11_DDI_BIND_DECODER) && kind != UMD_VIEW_SHADER_RESOURCE)
+		dev->decoder_drawn = TRUE;
 	link_view(v, r, kind);
 	hr = umd_view_remake(dev, v);
 	if (SUCCEEDED(hr) && kind == UMD_VIEW_RENDER_TARGET && r && r->surface_token)
@@ -340,6 +340,11 @@ static void destroy(D3D10DDI_HDEVICE h, UMD_VIEW *v)
 			dev->bound_rtvs[i] = NULL;
 	if (dev->bound_dsv == v)
 		dev->bound_dsv = NULL;
+	for (UINT i = 0; i < 32; i++)
+		if (dev->bound_decoded[i / 16][i % 16] == v) {
+			dev->bound_decoded[i / 16][i % 16] = NULL;
+			dev->bound_decoded_mask[i / 16] &= ~(1u << i % 16);
+		}
 	unlink_view(v);
 	if (v->inner) {
 		ID3D11View_Release(v->inner);
@@ -430,6 +435,51 @@ void umd_view_rebind(UMD_DEVICE *dev)
 						(ID3D11DepthStencilView *)inner_of(dev->bound_dsv));
 }
 
+// Notes the decoded pictures a shader will read. Other stages and slots are
+// not told apart: from the first one on any use of the context waits.
+static void bind_decoded(UMD_DEVICE *dev, UINT stage, UINT start, UINT count,
+			 const D3D10DDI_HSHADERRESOURCEVIEW *srvs)
+{
+	const BOOL compute = stage == UMD_STAGE_COMPUTE, told = compute || stage == UMD_STAGE_PIXEL;
+
+	for (UINT i = 0; i < count; i++) {
+		UMD_VIEW *v = view_of(srvs[i].pDrvPrivate);
+		const BOOL decoded = v && v->resource && (v->resource->bind & D3D11_DDI_BIND_DECODER);
+		const UINT slot = start + i;
+
+		if (told && slot < 16) {
+			dev->bound_decoded[compute][slot] = decoded ? v : NULL;
+			dev->bound_decoded_mask[compute] &= ~(1u << slot);
+			dev->bound_decoded_mask[compute] |= (UINT)decoded << slot;
+		} else if (decoded) {
+			dev->decoder_drawn = TRUE;
+		}
+	}
+}
+
+void umd_decoder_bound(UMD_DEVICE *dev, BOOL compute)
+{
+	const UINT mask = dev->bound_decoded_mask[compute];
+
+	if (!dev->decoders)
+		return;
+	for (UINT slot = 0; slot < 16; slot++) {
+		const UMD_VIEW *v = mask & 1u << slot ? dev->bound_decoded[compute][slot] : NULL;
+
+		if (!v)
+			continue;
+		if (v->desc.srv.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
+			umd_decoder_ready(dev, v->resource, 0);
+			continue;
+		}
+		const UINT first = v->desc.srv.Texture2DArray.FirstArraySlice;
+		const UINT most = v->resource->array_size > first ? v->resource->array_size - first : 0;
+		const UINT n = min(v->desc.srv.Texture2DArray.ArraySize, most);
+		for (UINT i = 0; i < n; i++)
+			umd_decoder_ready(dev, v->resource, first + i);
+	}
+}
+
 // The shader resources of one stage.
 static void set_srvs(D3D10DDI_HDEVICE h, UINT stage, UINT start, UINT count,
 		     const D3D10DDI_HSHADERRESOURCEVIEW *srvs)
@@ -451,6 +501,7 @@ static void set_srvs(D3D10DDI_HDEVICE h, UINT stage, UINT start, UINT count,
 			umd_sync_read(dev, tok);
 	}
 	umd_lock(dev);
+	bind_decoded(dev, stage, start, count, srvs);
 	if (stage == UMD_STAGE_PIXEL) {
 		for (i = 0; i < count && start + i < 16; i++) {
 			UMD_VIEW *v = view_of(srvs[i].pDrvPrivate);
