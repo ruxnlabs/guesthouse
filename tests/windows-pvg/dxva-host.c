@@ -38,20 +38,41 @@ static uint32_t receive(void *ctx, const uint8_t **data)
 }
 
 static void *allocate(uint32_t n) { return malloc(n); }
-static int fd;
+static int fd, ten;
 static struct video_mux m = { .io = &fd, .transfer = transfer, .receive = receive, .alloc = allocate, .release = free };
 static uint32_t w, h, token;
 
-int begin(int socket, uint32_t codec, uint32_t width, uint32_t height)
+uint32_t probe(int socket)
+{
+	fd = socket;
+	m.stamp = 0x7123456789abcdefull;
+	if (video_probe(&m)) return 0;
+	struct video_request q = { .op = VIDEO_PROBE };
+	if (video_call(&m, &fd, &m, &q, NULL, 0)) return 0;
+	return q.codec;
+}
+
+int begin_fmt(int socket, uint32_t codec, uint32_t width, uint32_t height, int ten_bit)
 {
 	fd = socket;
 	w = width;
 	h = height;
+	ten = ten_bit ? 1 : 0;
 	m.stamp = 0x7123456789abcdefull;
-	struct video_request q = { .op = VIDEO_OPEN, .codec = codec, .width = w, .height = h };
+	struct video_request q = {
+		.op = VIDEO_OPEN,
+		.codec = codec | (ten ? VIDEO_CODEC_10BIT : 0u),
+		.width = w,
+		.height = h,
+	};
 	if (video_probe(&m) || video_call(&m, &fd, &m, &q, NULL, 0)) return 0;
 	token = q.token;
 	return video_active(&m);
+}
+
+int begin(int socket, uint32_t codec, uint32_t width, uint32_t height)
+{
+	return begin_fmt(socket, codec, width, height, 0);
 }
 
 int finish(void)
@@ -59,10 +80,11 @@ int finish(void)
 	int ok = video_exit(&m, &fd) == VIDEO_OK && !video_active(&m);
 	av1_forget(&a.state);
 	video_reset(&m);
+	ten = 0;
 	return ok;
 }
 
-static int picture(const uint8_t *unit, uint32_t len, uint8_t *nv12)
+static int picture(const uint8_t *unit, uint32_t len, uint8_t *out)
 {
 	struct video_request q = { .op = VIDEO_PUT, .total = len, .token = token };
 	for (uint32_t at = 0; at < len;) {
@@ -71,31 +93,36 @@ static int picture(const uint8_t *unit, uint32_t len, uint8_t *nv12)
 		if (video_call(&m, &fd, &m, &q, (uint8_t *)unit + at, n)) return 0;
 		at += n;
 	}
-	if (q.width != w || q.height != h || q.total != video_bytes(w, h, 0)) return 0;
+	if (q.width != w || q.height != h || q.total != video_bytes(w, h, ten)) return 0;
 	q.op = VIDEO_GET;
 	for (uint32_t at = 0; at < q.total;) {
 		uint32_t n = q.total - at < VIDEO_CHUNK ? q.total - at : VIDEO_CHUNK;
 		q.offset = at;
-		if (video_call(&m, &fd, &m, &q, nv12 + at, n)) return 0;
+		if (video_call(&m, &fd, &m, &q, out + at, n)) return 0;
 		at += n;
 	}
 	return 1;
 }
 
-int vp9(const uint8_t *bits, uint32_t size, uint8_t *nv12)
+int vp9(const uint8_t *bits, uint32_t size, uint8_t *out)
 {
-	DXVA_PicParams_VP9 p = { .width = w, .height = h };
+	DXVA_PicParams_VP9 p = {
+		.width = w, .height = h,
+		.profile = ten ? 2 : 0,
+		.BitDepthMinus8Luma = ten ? 2 : 0,
+		.BitDepthMinus8Chroma = ten ? 2 : 0,
+	};
 	DXVA_Slice_VPx_Short s = { .SliceBytesInBuffer = size };
 	const uint8_t *au;
 	uint32_t len;
-	return dxva_vp9(&p, &s, bits, size, w, h, 0, &au, &len) && picture(au, len, nv12);
+	return dxva_vp9(&p, &s, bits, size, w, h, ten, &au, &len) && picture(au, len, out);
 }
 
 int av1(const DXVA_PicParams_AV1 *p, const DXVA_Tile_AV1 *tiles, uint32_t count,
-	const uint8_t *bits, uint32_t size, uint8_t *nv12)
+	const uint8_t *bits, uint32_t size, uint8_t *out)
 {
 	struct bs_writer au = {0};
-	int ok = dxva_av1_build(&a, &au, p, tiles, count, bits, size, w, h, false) && picture(au.buf, au.len, nv12);
+	int ok = dxva_av1_build(&a, &au, p, tiles, count, bits, size, w, h, ten != 0) && picture(au.buf, au.len, out);
 	bs_free(&au);
 	return ok;
 }
@@ -133,12 +160,14 @@ int h264(const DXVA_Slice_H264_Short *s, uint32_t count, const uint8_t *bits, ui
 }
 
 int hevc(const DXVA_Slice_HEVC_Short *s, uint32_t count, const uint8_t *bits, uint32_t size,
-	 uint8_t *nv12, DXVA_PicParams_HEVC *params, const int32_t *refs)
+	 uint8_t *out, DXVA_PicParams_HEVC *params, const int32_t *refs)
 {
 	DXVA_PicParams_HEVC d = {0};
 	d.PicWidthInMinCbsY = w / 8;
 	d.PicHeightInMinCbsY = h / 8;
 	d.chroma_format_idc = 1;
+	d.bit_depth_luma_minus8 = ten ? 2 : 0;
+	d.bit_depth_chroma_minus8 = ten ? 2 : 0;
 	d.log2_max_pic_order_cnt_lsb_minus4 = d.sps_max_dec_pic_buffering_minus1 = 4;
 	d.log2_diff_max_min_luma_coding_block_size = d.log2_diff_max_min_transform_block_size = 3;
 	d.sample_adaptive_offset_enabled_flag = d.sps_temporal_mvp_enabled_flag = 1;
@@ -162,7 +191,7 @@ int hevc(const DXVA_Slice_HEVC_Short *s, uint32_t count, const uint8_t *bits, ui
 		}
 	}
 	struct bs_writer au = {0};
-	int ok = dxva_hevc_build(&au, &d, NULL, s, count, bits, size, w, h, false) && picture(au.buf, au.len, nv12);
+	int ok = dxva_hevc_build(&au, &d, NULL, s, count, bits, size, w, h, ten != 0) && picture(au.buf, au.len, out);
 	bs_free(&au);
 	*params = d;
 	return ok ? (int)sizeof(d) : 0;

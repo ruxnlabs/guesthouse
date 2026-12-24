@@ -79,7 +79,8 @@ def picture(seq, f, num, slots, width, height, *, grid=False):
                 if key not in ("delta_q_present", "delta_q_res"))):
         raise ValueError(f"Unsupported test syntax at picture {num}")
     cur = next(i for i in range(16) if i not in slots)
-    struct.pack_into("<4I6B", p, 0, width, height, width, height, cur, 8, 8, 0, 1, 1)
+    bitdepth = 10 if seq.get("high_bitdepth") else 8
+    struct.pack_into("<4I6B", p, 0, width, height, width, height, cur, 8, bitdepth, 0, 1, 1)
     sb = 128 if seq["use_128x128_superblock"] else 64
     if grid:
         struct.pack_into("<BBH", p, 20, 2, 2, f["context_update_tile_id"])
@@ -133,10 +134,10 @@ def build(ffmpeg, path, width, height, destination):
     for _, end, tile, f in trace(ffmpeg, path, width, height):
         if f["obu_type"] == 1:
             seq = f
-            if (seq["seq_profile"] or seq["high_bitdepth"] or seq["mono_chrome"] or
+            if (seq["seq_profile"] or seq.get("twelve_bit") or seq["mono_chrome"] or
                     seq["film_grain_params_present"] or seq["max_frame_width_minus_1"] + 1 != width or
                     seq["max_frame_height_minus_1"] + 1 != height):
-                raise ValueError("Expected fixed-size AV1 Main, 8-bit 4:2:0 without grain")
+                raise ValueError("Expected fixed-size AV1 Main, 8/10-bit 4:2:0 without grain")
         elif f["obu_type"] in (3, 6):
             pp = picture(seq, f, count, slots, width, height)
             size = 0 if f["show_existing_frame"] else end - tile

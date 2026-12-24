@@ -16,7 +16,7 @@ using Microsoft::WRL::ComPtr;
 #define CHECK(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) { \
 	printf("%s failed %08lx\n", #call, hr_); return hr_; } } while (0)
 
-static HRESULT run(const wchar_t *path, bool manager)
+static HRESULT run(const wchar_t *path, bool manager, bool p010)
 {
 	ComPtr<IMFAttributes> attrs;
 	ComPtr<ID3D11Device> device;
@@ -44,7 +44,7 @@ static HRESULT run(const wchar_t *path, bool manager)
 	CHECK(reader->SetStreamSelection(stream, TRUE));
 	CHECK(MFCreateMediaType(&out));
 	CHECK(out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-	CHECK(out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
+	CHECK(out->SetGUID(MF_MT_SUBTYPE, p010 ? MFVideoFormat_P010 : MFVideoFormat_NV12));
 	CHECK(reader->SetCurrentMediaType(stream, nullptr, out.Get()));
 	ComPtr<IMFSourceReaderEx> ex;
 	CHECK(reader.As(&ex));
@@ -90,9 +90,15 @@ static HRESULT run(const wchar_t *path, bool manager)
 
 int wmain(int argc, wchar_t **argv)
 {
-	if (argc < 2 || argc > 3 || (argc == 3 && wcscmp(argv[2], L"--no-manager"))) return 2;
+	bool manager = true, p010 = false;
+	if (argc < 2) return 2;
+	for (int i = 2; i < argc; ++i) {
+		if (!wcscmp(argv[i], L"--no-manager")) manager = false;
+		else if (!wcscmp(argv[i], L"--p010")) p010 = true;
+		else return 2;
+	}
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || FAILED(MFStartup(MF_VERSION))) return 1;
-	HRESULT result = run(argv[1], argc == 2);
+	HRESULT result = run(argv[1], manager, p010);
 	MFShutdown();
 	CoUninitialize();
 	return FAILED(result);
