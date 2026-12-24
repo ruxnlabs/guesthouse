@@ -2,6 +2,8 @@
 //
 // The decoder's job queue (video_queue.h) on the host, over pthreads.
 
+#define _DEFAULT_SOURCE	// usleep and clock_gettime with -std=c17 on Linux
+
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>

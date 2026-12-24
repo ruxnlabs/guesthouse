@@ -6,6 +6,7 @@
  * a read or a write, after its last look at the ring. The request must not
  * stay parked. Built and run by build.sh --syntax-check.
  */
+#define _DEFAULT_SOURCE	/* usleep with -std=c11 on Linux */
 #include "../src/kosm_stream_win.c"
 
 #include <pthread.h>
