@@ -23,7 +23,12 @@ const DECODE: u32 = 2;
 const FLUSH: u32 = 3;
 const CLOSE: u32 = 4;
 const DRAIN: u32 = 5;
+const FREE_SURFACE: u32 = 6;
+const READ_SURFACE: u32 = 7;
 const DISPLAY_ORDER: u32 = 1;
+const LZ4: u32 = 2;
+const IOSURFACE: u32 = 8;
+const TEN_BIT: u32 = 16;
 const TEMPORAL: u32 = 32;
 const RESET: u32 = 4;
 
@@ -260,6 +265,139 @@ const VP9_AT: [usize; 5] = [0, 54, 103, 119, 177];
 const AV1: &[u8] = include_bytes!("hidden.av1");
 const AV1_AT: [usize; 8] = [0, 57, 92, 126, 158, 190, 223, 265];
 const AV1_SEQUENCE: usize = 12;
+
+// FNV-1a of FFmpeg's software decode (-pix_fmt p010le -f rawvideo).
+// The VP9 and AV1 streams are single IVF packets without their container headers.
+const P010: [(u32, &[u8], u64); 3] = [
+    (2, include_bytes!("main10.hevc"), 0x82a3_2d99_3c10_e325),
+    (3, include_bytes!("profile2.vp9"), 0xaa35_c395_f050_e325),
+    (4, include_bytes!("main10.av1"), 0xe0e3_7892_8ef3_9042),
+];
+
+fn packed_picture(decoder: &mut Decoder, id: u32, width: u32, height: u32, sample: u32) -> Vec<u8> {
+    let h = decoder.reply();
+    assert_eq!((h[1], h[2], h[4], h[5], h[6], h[7]), (0x82, id, 42, 0, width, height));
+    let y = width * sample;
+    let uv = width.div_ceil(2) * 2 * sample;
+    assert_eq!((h[8] & 0xffff, h[8] >> 16), (y, uv));
+    assert_eq!(h[3], y * height + uv * height.div_ceil(2));
+    let mut bytes = vec![0; h[3] as usize];
+    decoder.1.read_exact(&mut bytes).unwrap();
+    assert!(decoder.frames(id).is_empty());
+    bytes
+}
+
+fn check_p010(decoder: &mut Decoder, id: u32, expected: u64) {
+    let bytes = packed_picture(decoder, id, 192, 128, 2);
+    let hash =
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    assert_eq!(hash, expected);
+}
+
+#[test]
+fn p010_rows_keep_their_depth_across_a_change_of_stream() {
+    let mut decoder = Decoder::start("p010");
+    decoder.send(OPEN, TEN_BIT, 0, 1, &[]);
+    let h = decoder.reply();
+    assert_eq!((h[1], h[8]), (0x81, 0)); // H.264
+    assert!(decoder.command(h[2], CLOSE).is_empty());
+    for (codec, clip, expected) in P010 {
+        if codec == 4 && !decoder.has_av1() {
+            continue;
+        }
+        let eight = match codec {
+            2 => &HEVC[..200],
+            3 => &VP9[..VP9_AT[1]],
+            _ => &AV1[..AV1_AT[1]],
+        };
+        // The helper has no surface service here. LZ4 is only negotiated for NV12.
+        for flags in [TEN_BIT, TEN_BIT | DISPLAY_ORDER, TEN_BIT | IOSURFACE | LZ4] {
+            decoder.send(OPEN, flags, 0, codec, &[]);
+            let h = decoder.reply();
+            assert_eq!((h[1], h[8]), (0x81, flags & (TEN_BIT | DISPLAY_ORDER)));
+            let id = h[2];
+            decoder.send(DECODE, id, 42, 0, clip);
+            check_p010(&mut decoder, id, expected);
+            decoder.send(DECODE, id, 42, 0, eight);
+            let converted = packed_picture(&mut decoder, id, 128, 96, 2);
+            let other = decoder.open(codec);
+            decoder.send(DECODE, other, 42, 0, eight);
+            let nv12 = packed_picture(&mut decoder, other, 128, 96, 1);
+            for (&p, b) in converted.as_chunks::<2>().0.iter().zip(nv12) {
+                let v = u16::from_le_bytes(p);
+                assert_eq!(v & 63, 0);
+                assert!((v >> 6).abs_diff(u16::from(b) * 4) <= 3);
+            }
+            assert!(decoder.command(other, CLOSE).is_empty());
+            decoder.send(DECODE, id, 42, 0, clip);
+            check_p010(&mut decoder, id, expected);
+            assert!(decoder.command(id, CLOSE).is_empty());
+        }
+    }
+}
+
+#[test]
+fn p010_surface_readback_matches_the_software_decoder() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let receiver =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("receiver-{}", std::process::id()));
+    let mut clang = Command::new("xcrun");
+    clang.current_dir(here).arg("clang").args([
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fobjc-arc",
+        "-I../pvg-host/shim",
+    ]);
+    clang.args([
+        "tests/receiver.c",
+        "../pvg-host/shim/vdec_import.m",
+        "../pvg-host/shim/rmframes/rmframes_peer.c",
+    ]);
+    for framework in ["Foundation", "IOSurface", "Security"] {
+        clang.args(["-framework", framework]);
+    }
+    assert!(clang.arg("-o").arg(&receiver).status().unwrap().success());
+    let service = format!("guesthouse.p010-{}.vdec", std::process::id());
+    let mut host =
+        Command::new(&receiver).arg(&service).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    host.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+    let mut decoder = Decoder::launch("p010-surface", Stdio::inherit(), |c| {
+        c.args(["--vdec-service", &service]);
+    })
+    .0;
+    for (codec, clip, expected) in P010 {
+        if codec == 4 && !decoder.has_av1() {
+            continue;
+        }
+        decoder.send(OPEN, IOSURFACE | TEN_BIT, 0, codec, &[]);
+        let h = decoder.reply();
+        assert_eq!((h[1], h[8]), (0x81, IOSURFACE | TEN_BIT));
+        let id = h[2];
+        decoder.send(DECODE, id, 42, 0, clip);
+        let h = decoder.reply();
+        assert_eq!((h[1], h[2], h[3], h[4], h[6], h[7]), (0x86, id, 64, 42, 192, 128));
+        let mut meta = [[0; 4]; 16];
+        decoder.1.read_exact(meta.as_flattened_mut()).unwrap();
+        let data = meta.map(u32::from_le_bytes);
+        let handle = h[8];
+        assert_eq!(&data[4..10], &[handle, 192, 128, u32::from_le_bytes(*b"P010"), 0, 2]);
+        assert!(data[10] >= 384 && data[11] >= 384);
+        assert!(decoder.frames(id).is_empty());
+        decoder.send(READ_SURFACE, id, 0, handle, &[]);
+        check_p010(&mut decoder, id, expected);
+        decoder.send(FREE_SURFACE, id, 0, handle, &[]);
+        assert!(decoder.frames(id).is_empty());
+        decoder.send(READ_SURFACE, id, 0, handle, &[]);
+        let h = decoder.reply();
+        assert_eq!((h[1], h[2], h[3], h[8]), (0x84, id, 0, 2));
+        assert!(decoder.command(id, CLOSE).is_empty());
+    }
+    drop(decoder);
+    assert!(host.wait().unwrap().success());
+    std::fs::remove_file(receiver).unwrap();
+}
 
 /// One DECODE: the command of its last answer and the frames before it.
 fn one(decoder: &mut Decoder, id: u32, pts: i64, unit: &[u8]) -> (u32, Vec<(u32, u32, Vec<u8>)>) {
@@ -835,20 +973,22 @@ static mach_msg_return_t fake_msg(mach_msg_header_t *, mach_msg_option_t, mach_m
 static const char *g_name;
 
 /* VideoToolbox: four units go in, then all four end, the last one first and the first one last. */
-enum how { FINE, BAD, REFUSED, DROPPED, LOST };
+enum how { FINE, BAD, REFUSED, DROPPED, LOST, WRONG_DEPTH };
 struct unit { void *ref; CMTime pts; int n; };
 static VTDecompressionOutputCallbackRecord g_cb;
 static struct unit g_inside[MAX_ASYNC_INFLIGHT];
-static int g_ninside, g_taken;
+static int g_ninside, g_taken, g_waits;
 static enum how g_how[128];
 static int64_t g_pts[128];
 
 static void end_unit(struct unit u) {
 	CVPixelBufferRef pb = NULL;
 	if (g_how[u.n] == LOST) return;
-	if (g_how[u.n] == FINE) {
+	if (g_how[u.n] == FINE || g_how[u.n] == WRONG_DEPTH) {
+		OSType fmt = g_how[u.n] == WRONG_DEPTH ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+						      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 		NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{} };
-		CHECK(CVPixelBufferCreate(NULL, 64 + 2 * (size_t)u.n, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+		CHECK(CVPixelBufferCreate(NULL, 64 + 2 * (size_t)u.n, 64, fmt,
 					  (__bridge CFDictionaryRef)attrs, &pb) == kCVReturnSuccess);
 	}
 	g_cb.decompressionOutputCallback(g_cb.decompressionOutputRefCon, u.ref, pb ? noErr : kVTVideoDecoderBadDataErr,
@@ -871,10 +1011,10 @@ static OSStatus fake_decode(VTDecompressionSessionRef dec, CMSampleBufferRef sb,
 	g_pts[n] = pts.value;
 	if (g_how[n] == REFUSED) return kVTVideoDecoderBadDataErr;
 	if (g_how[n] == DROPPED) {
-		*info = kVTDecodeInfo_FrameDropped;
+		if (info) *info = kVTDecodeInfo_FrameDropped;
 		return noErr;
 	}
-	*info = kVTDecodeInfo_Asynchronous;
+	if (info) *info = kVTDecodeInfo_Asynchronous;
 	CHECK(g_ninside < MAX_ASYNC_INFLIGHT);
 	g_inside[g_ninside++] = (struct unit){ ref, pts, n };
 	if (g_ninside == 4) {
@@ -887,6 +1027,7 @@ static OSStatus fake_decode(VTDecompressionSessionRef dec, CMSampleBufferRef sb,
 
 static OSStatus fake_wait(VTDecompressionSessionRef dec) {
 	(void)dec;
+	g_waits++;
 	while (g_ninside > 0) end_unit(g_inside[--g_ninside]);
 	return noErr;
 }
@@ -991,6 +1132,59 @@ static void came(const int *n, int count) {
 }
 #define CAME(...) came((const int[]){ __VA_ARGS__ }, sizeof((const int[]){ __VA_ARGS__ }) / sizeof(int))
 
+static void packed_rows(void) {
+	g_name = "packed rows";
+	struct vdec_layout l = frame_layout(8192, 4352, true);
+	CHECK(l.strides == 0x40004000 && l.bytes == 106954752);
+	l = frame_layout(193, 129, true);
+	CHECK(l.y_row == 386 && l.uv_row == 388 && l.uv_h == 65 && l.bytes == 386 * 129 + 388 * 65);
+	CHECK(!frame_layout(8193, 1, true).bytes && !frame_layout(1, 8193, true).bytes);
+}
+
+static void a_picture_of_the_wrong_depth(void) {
+	start("wrong depth");
+	g_how[0] = WRONG_DEPTH;
+	idr(0);
+	idr(1);
+	just(VDEC_CMD_DRAIN);
+	run(3);
+	CHECK(g_answer[0].err == 3 && !g_answer[0].frames);
+	CHECK(!g_answer[1].err && !g_answer[2].err);
+	CAME(1);
+}
+
+static void av1_waits_once_for_the_whole_unit(void) {
+	g_name = "AV1 unit";
+	struct vdec_session *s = calloc(1, sizeof(*s));
+	/* Only the sample buffer needs a format. The fake decoder works on any Mac. */
+	s->codec = VDEC_CODEC_H264;
+	CHECK(parse_and_decode(s, g_clip, 166, 0, false) && ensure_decoder(s));
+	s->codec = VDEC_CODEC_AV1;
+	s->display_order = true;
+	struct av1_obu frames[AV1_MAX_FRAMES];
+	for (int i = 0; i < AV1_MAX_FRAMES; i++)
+		frames[i] = (struct av1_obu){ .whole = g_clip, .whole_len = 1 };
+	const enum how failures[][2] = {
+		{ BAD, FINE }, { LOST, FINE }, { FINE, REFUSED }, { WRONG_DEPTH, FINE }, { FINE, DROPPED },
+	};
+	for (size_t i = 0; i < sizeof(failures) / sizeof(*failures); i++) {
+		g_waits = g_taken = 0;
+		memcpy(g_how, failures[i], sizeof(failures[i]));
+		CHECK(!av1_submit_frames(s, frames, 2, 1, true));
+		CHECK(g_waits == 1 && g_ninside == 0 && !s->nheld);
+	}
+	g_waits = g_taken = 0;
+	memset(g_how, 0, sizeof(g_how));
+	CHECK(av1_submit_frames(s, frames, 2, (uint64_t)-7, true));
+	CHECK(g_waits == 1 && g_taken == 2 && !g_ninside);
+	CHECK(s->nheld == 1 && s->held[0].w == 66 && s->held[0].pts == -7);
+	held_drop(s);
+	CHECK(av1_submit_frames(s, frames, AV1_MAX_FRAMES, 3, false));
+	CHECK(g_waits == 2 && !g_ninside && !s->nheld);
+	session_destroy(s);
+	free(s);
+}
+
 static void units_that_end_out_of_order(void) {
 	start("out of order");
 	idr(0);
@@ -1089,6 +1283,9 @@ int main(int argc, char **argv) {
 	CHECK(f && fread(g_clip, 1, sizeof(g_clip), f) == sizeof(g_clip));
 	fclose(f);
 	g_vdec_service = "none";
+	packed_rows();
+	av1_waits_once_for_the_whole_unit();
+	a_picture_of_the_wrong_depth();
 	units_that_end_out_of_order();
 	units_without_a_picture();
 	a_host_without_room();

@@ -26,7 +26,7 @@ dxva_target(struct kh_ctx *c, const struct kosm_dxva_import *req, unsigned i)
    if (!r || r->serial != p->serial || !r->buffer ||
        (r->kind != KOSM_REGION_GUEST && r->kind != KOSM_REGION_PAGES) ||
        (r->flags & KOSM_REGION_STREAMS) ||
-       !kosm_dxva_fits(r->size, p->offset, p->pitch, req->width, req->height, i))
+       !kosm_dxva_fits(r->size, p->offset, p->pitch, req->width, req->height, i, req->format))
       return NULL;
    return r;
 }
@@ -34,6 +34,7 @@ dxva_target(struct kh_ctx *c, const struct kosm_dxva_import *req, unsigned i)
 static bool
 dxva_submit(struct kh_ctx *c, const struct kosm_dxva_import *req, _Atomic uint64_t *reply)
 {
+   const uint32_t fourcc = req->format == KOSM_DXVA_P010 ? KOSM_VDEC_FMT_P010 : KOSM_VDEC_FMT_NV12;
    const int idx = slot_index_of(req->surface);
    if (idx < 0 || !c || c->open_serial != req->open_serial || c->vk ||
        atomic_load(&c->refused) || atomic_load(&c->dxva_pending))
@@ -47,7 +48,7 @@ dxva_submit(struct kh_ctx *c, const struct kosm_dxva_import *req, _Atomic uint64
    pthread_mutex_lock(&g_vdec_lock);
    const struct kh_vdec_entry *e = &g_vdec_slots[idx];
    if (!g_dxva_private || !e->live || !e->tex_y || !e->tex_uv || !e->iosurface ||
-       e->fourcc != KOSM_VDEC_FMT_NV12 || e->surface_id != req->surface ||
+       e->fourcc != fourcc || e->surface_id != req->surface ||
        e->pts != req->stamp || e->iosurface_id != req->iosurface_id ||
        e->width != req->width || e->height != req->height) {
       pthread_mutex_unlock(&g_vdec_lock);
@@ -118,11 +119,15 @@ kh_dxva_import(struct kosm_host *h, uint32_t index, const uint32_t *record, uint
        h->kring - (uint8_t *)h->kb < KOSM_KERNEL_BLOCK_MOST + sizeof(uint64_t))
       return;
    memcpy(&req, record, sizeof(req));
-   if (req.version != KOSM_DXVA_VERSION || req.reserved || !req.sequence || (req.sequence & 3))
+   if (req.version != KOSM_DXVA_VERSION || !req.sequence || (req.sequence & 3))
       return;
    _Atomic uint64_t *reply = (_Atomic uint64_t *)((uint8_t *)h->kb + KOSM_KERNEL_BLOCK_MOST);
    if (atomic_load_explicit(reply, memory_order_acquire) != req.sequence)
       return;
+   if (req.format != KOSM_DXVA_NV12 && req.format != KOSM_DXVA_P010) {
+      dxva_answer(h, reply, req.sequence, KOSM_DXVA_REFUSED);
+      return;
+   }
    if (!req.surface) {
       pthread_mutex_lock(&g_vdec_lock);
       g_dxva_private = true;
