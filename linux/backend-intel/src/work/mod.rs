@@ -8,6 +8,7 @@
 //! their way out, and [`moves`] for an allocation's contents on its first lock. [`choices`] holds
 //! what the card has yet to confirm.
 
+mod a380;
 mod bans;
 pub mod blits;
 #[cfg(test)]
@@ -43,6 +44,9 @@ pub use queues::Refused;
 
 /// See the module documentation.
 pub struct CardWork {
+    /// Opt-in until more drivers have been checked against the same layout.
+    a380_prefix: bool,
+    prefixed_submissions: u64,
     xe: Box<dyn Xe + Send>,
     stage: Stage,
     placements: Placements,
@@ -102,6 +106,9 @@ impl CardWork {
         let clock_engine = crate::xe::plan::one_engine_per_class(&card.engines).first().copied();
         let rate = card.main_gt().map_or(0, |gt| gt.reference_clock);
         Some(Self {
+            a380_prefix: card.pci.device == 0x56a5
+                && std::env::var("GUESTHOUSE_A380_PREFIX").as_deref() == Ok("1"),
+            prefixed_submissions: 0,
             xe,
             stage,
             placements: Placements::of(&card.regions)?,
