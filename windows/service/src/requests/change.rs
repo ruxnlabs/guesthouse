@@ -2,6 +2,7 @@
 //! user asking, and given to it from its next start.
 
 use super::*;
+use guesthouse_host_windows::firmware_state::{refusal_on_hyper_v, refusal_on_the_own};
 
 impl<W: Work> Service<W> {
     /// Gives a stopped machine what `wanted` says from its next start. A Windows guest's disk
@@ -24,11 +25,25 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&wanted.shares) {
             return Answer::Refused { reason };
         }
-        let (before, shared_before, mode_before) = {
+        let (before, shared_before, mode_before, backend_before) = {
             let entries = self.machines.lock();
-            let settings = &entries[&name].settings;
-            (settings.card.clone(), settings.shares.clone(), settings.network_mode.clone())
+            let Some(entry) = entries.get(&name) else { return no_machine(asked) };
+            let settings = &entry.settings;
+            let (card, shares) = (settings.card.clone(), settings.shares.clone());
+            (card, shares, settings.network_mode.clone(), settings.vmm_backend)
         };
+        // Asked only when it's turned on, so a machine that has it on a PC that can't run it any more
+        // still takes other changes.
+        if wanted.vmm_backend == VmmBackend::Native && backend_before != VmmBackend::Native {
+            let native = self.work.native_vmm();
+            if !native.available {
+                let unsaid = || "Guesthouse's own VMM isn't ready to run machines yet.".into();
+                return Answer::Refused { reason: native.reason.unwrap_or_else(unsaid) };
+            }
+            if let Err(reason) = refusal_on_the_own(&self.machines.store.disk(&name)) {
+                return Answer::Refused { reason };
+            }
+        }
         // A mode is checked only when it changes, as a card is: an adapter that's gone since needn't
         // stop a change of memory.
         if wanted.network_mode != mode_before
@@ -76,7 +91,19 @@ impl<W: Work> Service<W> {
         }
         let saved = {
             let mut entries = self.machines.lock();
-            // This PC's ports are the machines' together: one is one machine's forward only.
+            // This PC's ports are the machines' together: one is one machine's forward or SSH port only.
+            // A forward from before that was so may stay, and its machine's next start says that it isn't made.
+            // The checks above take a while, and the machine may have been deleted meanwhile.
+            let Some(own) = entries.get(&name).map(|entry| &entry.settings) else { return no_machine(asked) };
+            let kept = &own.forwards;
+            let new = |port: u16| {
+                wanted.forwards.iter().any(|forward| forward.host_port == port && !kept.contains(forward))
+            };
+            if let Some(port) = own.ssh_port.filter(|port| new(*port)) {
+                return Answer::Refused {
+                    reason: format!("This PC's port {port} is {name}'s own SSH port. Forward another one."),
+                };
+            }
             let asker = connection.asker();
             for (other, entry) in entries.iter().filter(|(other, _)| **other != name) {
                 let other = if asker.may_use(entry) { other.as_str() } else { "another machine" };
@@ -90,8 +117,13 @@ impl<W: Work> Service<W> {
                         ),
                     };
                 }
+                if let Some(port) = entry.settings.ssh_port.filter(|port| new(*port)) {
+                    return Answer::Refused {
+                        reason: format!("This PC's port {port} is {other}'s SSH port. Forward another one."),
+                    };
+                }
             }
-            let entry = entries.get_mut(&name).expect("found just now");
+            let entry = entries.get_mut(&name).expect("found above");
             if !entry.idle() {
                 return Answer::Refused {
                     reason: format!("{name} is {}. Its settings change while it's off.", busy_words(entry)),
@@ -114,6 +146,7 @@ impl<W: Work> Service<W> {
                 network_mode: wanted.network_mode,
                 forwards: wanted.forwards,
                 nested_virtualization: wanted.nested_virtualization,
+                vmm_backend: wanted.vmm_backend,
                 ..entry.settings.clone()
             };
             if changed == entry.settings {
@@ -158,6 +191,9 @@ impl<W: Work> Service<W> {
         if saved.nested_virtualization {
             words.push_str(", nested virtualization");
         }
+        if saved.vmm_backend == VmmBackend::Native {
+            words.push_str(", Guesthouse's own VMM in place of Hyper-V");
+        }
         if saved.shares.is_empty() {
             words.push_str(", and no shared folder.");
         } else {
@@ -172,6 +208,14 @@ impl<W: Work> Service<W> {
             words.push_str(&format!(", and {}.", shared.join(", ")));
         }
         self.machines.tell(&name, Event::Note(words));
+        // It can always be taken off the own VMM, but Hyper-V won't start it if that one has run it. That is said
+        // now, and not only then.
+        if saved.vmm_backend == VmmBackend::HyperV
+            && backend_before == VmmBackend::Native
+            && let Err(reason) = refusal_on_hyper_v(&self.machines.store.disk(&name))
+        {
+            self.machines.tell(&name, Event::Problem(reason));
+        }
         Answer::Ok
     }
 }

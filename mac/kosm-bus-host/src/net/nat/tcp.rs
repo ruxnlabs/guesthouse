@@ -2,20 +2,21 @@
 //! TCP transparent proxy, wire-validated DNS-over-TCP proxy, `hostfwd` TCP accept,
 //! `guestfwd` Unix bridge, and zero-copy pumping.
 
-use super::NetEngine;
 use super::dns_tcp::DnsTcpFilter;
 use super::smol::{ip_addr_to_smol, new_smoltcp_tcp_socket};
-use super::sockets::{TcpTarget, configure_tcp_stream_fd, open_tcp_client};
-use super::tags::{TAG_TCP_CONN, make_tag};
+use super::sockets::{
+    PeerUid, TcpTarget, accept_tcp, configure_tcp_stream_fd, connect_result, end_sending, open_tcp_client,
+    own_uid, recv_some, send_some, verify_peer_uid,
+};
+use super::tags::{TAG_HOSTFWD_TCP, TAG_TCP_CONN, make_tag};
+use super::{ConnectionInstant, NetEngine};
+use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
-use crate::shm::verify_peer_uid;
 use smoltcp::iface::{PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{self, State as TcpState};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::io;
-use std::mem::size_of;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,12 @@ const TCP_PUMP_BURST: usize = 1024 * 1024;
 pub(super) const TCP_HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shorter outbound IPv6 connect deadline so unreachable host IPv6 fails fast to IPv4.
 pub(super) const TCP_CONNECT_TIMEOUT_V6: Duration = Duration::from_secs(3);
+/// How long nothing has to have moved on a connection before it goes for another one that needs its place. Only the
+/// one that was quiet for longest does.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// And before it goes in any case. RFC 5382 asks for two hours and four minutes at least. A shell or a database
+/// that nobody uses for a while would be cut off otherwise. A guest that has gone is noticed much sooner.
+pub(super) const TCP_FORGOTTEN_TIMEOUT: Duration = Duration::from_secs(2 * 3600 + 4 * 60);
 
 pub(super) struct PendingSyn {
     pub(super) frame: Box<[u8]>,
@@ -62,14 +68,15 @@ pub(super) struct TcpConn {
     pub(super) connecting: bool,
     pub(super) pending_syn: Option<PendingSyn>,
     pub(super) is_hostfwd: bool,
-    pub(super) expected_unix_uid: Option<libc::uid_t>,
+    pub(super) expected_unix_uid: Option<PeerUid>,
     pub(super) read_armed: bool,
     pub(super) write_armed: bool,
     pub(super) host_eof: bool,
     pub(super) guest_eof: bool,
     pub(super) in_ready_queue: bool,
     pub(super) dns_filter: Option<DnsTcpFilter>,
-    pub(super) last_activity: Instant,
+    /// The guest is as silent as the PC while that sleeps, which doesn't count.
+    pub(super) last_activity: ConnectionInstant,
 }
 
 impl TcpConn {
@@ -80,6 +87,11 @@ impl TcpConn {
         let state = sockets.get::<tcp::Socket>(self.smol_handle).state();
         matches!(state, TcpState::Listen | TcpState::SynSent | TcpState::SynReceived)
     }
+}
+
+/// Whether a call on a socket only has to be made again, later or at once.
+pub(super) fn is_passing(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
 }
 
 pub(super) struct HostFwdTcpListener {
@@ -107,19 +119,54 @@ impl NetEngine {
         }
     }
 
-    fn has_tcp_capacity(&mut self, per_dir_buf: usize) -> bool {
-        let needs = per_dir_buf * 2;
-        if self.tcp_conns.len() < self.budget.max_tcp
+    fn has_tcp_slot(&self, per_dir_buf: usize) -> bool {
+        self.tcp_conns.len() < self.budget.max_tcp
             && self.total_nat_sockets() < self.budget.total_sockets
-            && self.tcp_buf_bytes.saturating_add(needs) <= MAX_TOTAL_TCP_BUF_BYTES
-        {
+            && self.tcp_buf_bytes.saturating_add(per_dir_buf * 2) <= MAX_TOTAL_TCP_BUF_BYTES
+    }
+
+    fn has_tcp_capacity(&mut self, per_dir_buf: usize) -> bool {
+        if self.has_tcp_slot(per_dir_buf) {
             return true;
         }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
-        self.tcp_conns.len() < self.budget.max_tcp
-            && self.total_nat_sockets() < self.budget.total_sockets
-            && self.tcp_buf_bytes.saturating_add(needs) <= MAX_TOTAL_TCP_BUF_BYTES
+        if !self.has_tcp_slot(per_dir_buf) {
+            self.cut_the_quietest_tcp();
+        }
+        self.has_tcp_slot(per_dir_buf)
+    }
+
+    /// Makes one place. A forward's connection keeps its own.
+    fn cut_the_quietest_tcp(&mut self) {
+        let others = self.tcp_conns.iter().filter(|(_, conn)| !conn.is_hostfwd);
+        let quietest = others.map(|(&id, conn)| (conn.last_activity.elapsed(), id)).max();
+        if let Some((idle, id)) = quietest
+            && idle >= TCP_IDLE_TIMEOUT
+        {
+            self.abort_and_remove_tcp_conn(id);
+        }
+    }
+
+    /// Leaves new connections to the forwards in their listeners' backlogs. Nothing can be done for them
+    /// while the guest holds every slot, and a listener that stays ready would end each sleep at once.
+    fn pause_forwards(&mut self) {
+        for (idx, listener) in self.hostfwd_tcp.iter().enumerate() {
+            self.kq.disable_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx));
+        }
+        self.forwards_paused = true;
+    }
+
+    /// Looks at the listeners again once there is a slot. Slots only come back in a turn of the loop, which
+    /// asks for this before it sleeps.
+    pub(super) fn resume_forwards(&mut self) {
+        if !self.forwards_paused || !self.has_tcp_slot(self.tcp_buffer_size()) {
+            return;
+        }
+        for (idx, listener) in self.hostfwd_tcp.iter().enumerate() {
+            let _ = self.kq.add_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx));
+        }
+        self.forwards_paused = false;
     }
 
     /// Marks TCP connection `id` for O(1) pumping on this loop turn (deduplicated via flag).
@@ -211,7 +258,7 @@ impl NetEngine {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: Some(DnsTcpFilter::new(upstream)),
-                last_activity: Instant::now(),
+                last_activity: ConnectionInstant::now(),
             },
         );
         self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
@@ -237,7 +284,9 @@ impl NetEngine {
         let isn = u32::from_be_bytes([tcp_hdr[4], tcp_hdr[5], tcp_hdr[6], tcp_hdr[7]]);
 
         if let Some(&id) = self.tcp_tuples.get(&tuple) {
-            if let Some(pending_isn) = self.tcp_conns.get(&id).and_then(|c| c.pending_syn.as_ref().map(|p| p.isn)) {
+            if let Some(pending_isn) =
+                self.tcp_conns.get(&id).and_then(|c| c.pending_syn.as_ref().map(|p| p.isn))
+            {
                 if is_rst {
                     self.remove_tcp_conn(id);
                     return;
@@ -271,8 +320,7 @@ impl NetEngine {
             return;
         }
 
-        // SAFETY: `geteuid` has no preconditions and never fails.
-        let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(|| unsafe { libc::geteuid() });
+        let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(own_uid);
 
         let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface()) {
             Ok(pair) => pair,
@@ -342,7 +390,7 @@ impl NetEngine {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: None,
-                last_activity: now,
+                last_activity: ConnectionInstant::now(),
             },
         );
         self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
@@ -373,19 +421,14 @@ impl NetEngine {
         loop {
             let buf_sz = self.tcp_buffer_size();
             if !self.has_tcp_capacity(buf_sz) {
+                self.pause_forwards();
                 break;
             }
-            // SAFETY: null sockaddr/len is valid for `accept`.
-            let raw = unsafe { libc::accept(listen_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
-            if raw < 0 {
-                let err = io::Error::last_os_error().raw_os_error();
-                if err == Some(libc::EINTR) {
-                    continue;
-                }
-                break;
-            }
-            // SAFETY: `raw` is a newly accepted socket fd.
-            let host_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let host_fd = match accept_tcp(listen_fd) {
+                Ok(host_fd) => host_fd,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
             if configure_tcp_stream_fd(host_fd.as_raw_fd()).is_err() {
                 continue;
             }
@@ -432,7 +475,7 @@ impl NetEngine {
                     guest_eof: false,
                     in_ready_queue: false,
                     dns_filter: None,
-                    last_activity: Instant::now(),
+                    last_activity: ConnectionInstant::now(),
                 },
             );
             self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
@@ -449,18 +492,7 @@ impl NetEngine {
         };
 
         if conn.connecting && writable {
-            let mut so_err: libc::c_int = 0;
-            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: `so_err` is valid mutable `c_int` of length `len`.
-            let rc = unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&mut so_err as *mut libc::c_int).cast(),
-                    &mut len,
-                )
-            };
+            let connected = connect_result(fd);
             self.kq.delete_write(fd);
             conn.write_armed = false;
             conn.connecting = false;
@@ -469,7 +501,7 @@ impl NetEngine {
             let tuple = conn.tuple;
             let expected_uid = conn.expected_unix_uid;
 
-            if rc < 0 || so_err != 0 {
+            if connected.is_err() {
                 // Async connect failed: release slot and feed saved SYN without listener so
                 // smoltcp replies immediately with TCP RST (or abort if already listening).
                 if let Some(p) = pending {
@@ -510,7 +542,7 @@ impl NetEngine {
                     && let Some(c) = self.tcp_conns.get_mut(&id)
                 {
                     c.read_armed = true;
-                    c.last_activity = Instant::now();
+                    c.last_activity = ConnectionInstant::now();
                 }
                 if matches!(tuple.guest_ip, IpAddr::V4(_)) {
                     self.refresh_guest_neighbor(false);
@@ -582,20 +614,12 @@ impl NetEngine {
                 if buf.is_empty() {
                     return (0, ());
                 }
-                // SAFETY: `fd` is a valid non-blocking stream socket with SO_NOSIGPIPE; `buf` is readable.
-                let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), crate::shm::SEND_FLAGS) };
-                if n > 0 {
-                    wrote = n as usize;
-                    (wrote, ())
-                } else if n < 0 {
-                    match io::Error::last_os_error().raw_os_error() {
-                        Some(libc::EAGAIN) | Some(libc::EINTR) => would_block = true,
-                        _ => fatal = true,
-                    }
-                    (0, ())
-                } else {
-                    (0, ())
+                match send_some(fd, buf) {
+                    Ok(n) => wrote = n,
+                    Err(err) if is_passing(&err) => would_block = true,
+                    Err(_) => fatal = true,
                 }
+                (wrote, ())
             });
             if fatal {
                 break;
@@ -603,7 +627,7 @@ impl NetEngine {
             if wrote > 0 {
                 sent_to_host += wrote;
                 progress = true;
-                conn.last_activity = Instant::now();
+                conn.last_activity = ConnectionInstant::now();
             }
             if would_block {
                 if !conn.write_armed && self.kq.add_write(fd, tag).is_ok() {
@@ -636,8 +660,7 @@ impl NetEngine {
                 | TcpState::Closed
         );
         if guest_closed_write && !sock.can_recv() && !conn.guest_eof {
-            // SAFETY: `fd` is an open stream socket owned by `conn`.
-            unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+            end_sending(fd);
             conn.guest_eof = true;
             progress = true;
         }
@@ -655,21 +678,13 @@ impl NetEngine {
                         if buf.is_empty() {
                             return (0, ());
                         }
-                        // SAFETY: `fd` is a valid non-blocking stream socket; `buf` is writable.
-                        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-                        if n > 0 {
-                            got = n as usize;
-                            (got, ())
-                        } else if n == 0 {
-                            eof = true;
-                            (0, ())
-                        } else {
-                            match io::Error::last_os_error().raw_os_error() {
-                                Some(libc::EAGAIN) | Some(libc::EINTR) => would_block = true,
-                                _ => fatal = true,
-                            }
-                            (0, ())
+                        match recv_some(fd, buf) {
+                            Ok(0) => eof = true,
+                            Ok(n) => got = n,
+                            Err(err) if is_passing(&err) => would_block = true,
+                            Err(_) => fatal = true,
                         }
+                        (got, ())
                     });
                     if fatal {
                         break;
@@ -677,7 +692,7 @@ impl NetEngine {
                     if got > 0 {
                         read_from_host += got;
                         progress = true;
-                        conn.last_activity = Instant::now();
+                        conn.last_activity = ConnectionInstant::now();
                     }
                     if eof {
                         conn.host_eof = true;
@@ -754,7 +769,7 @@ impl NetEngine {
         for (&id, conn) in &self.tcp_conns {
             let sock = self.sockets.get::<tcp::Socket>(conn.smol_handle);
             let state = sock.state();
-            let idle = now.saturating_duration_since(conn.last_activity);
+            let idle = conn.last_activity.elapsed();
             let is_pending = conn.pending_syn.is_some();
             let clean_done = !is_pending
                 && (state == TcpState::Closed
@@ -767,7 +782,7 @@ impl NetEngine {
                     && idle >= TCP_HALF_OPEN_TIMEOUT
             };
             let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
-            let stale_idle = !conn.is_hostfwd && idle >= TCP_IDLE_TIMEOUT;
+            let stale_idle = !conn.is_hostfwd && idle >= TCP_FORGOTTEN_TIMEOUT;
             if clean_done {
                 to_remove.push((id, false));
             } else if half_open_expired || dns_idle_expired || stale_idle {
@@ -789,6 +804,10 @@ impl NetEngine {
         }
         to_remove.clear();
         self.reap_tcp_scratch = to_remove;
+        // A connection waits in a forward's backlog.
+        if self.forwards_paused && !self.has_tcp_slot(self.tcp_buffer_size()) {
+            self.cut_the_quietest_tcp();
+        }
     }
 
     pub(super) fn abort_and_remove_tcp_conn(&mut self, id: usize) {
@@ -818,7 +837,7 @@ impl NetEngine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::net::nat::NetStats;
@@ -921,7 +940,7 @@ mod tests {
                 guest_eof: false,
                 in_ready_queue: false,
                 dns_filter: None,
-                last_activity: Instant::now(),
+                last_activity: ConnectionInstant::now(),
             },
         );
 

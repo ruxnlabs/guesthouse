@@ -13,6 +13,8 @@ pub mod pl011;
 pub mod pl031;
 pub mod ramfb;
 pub mod tpm_crb;
+#[cfg(windows)]
+pub mod uefi_vars;
 pub mod vmbus;
 
 pub use acpi_ged::{ACPI_GED_EVT_PWRBTN, AcpiGed};
@@ -20,4 +22,8 @@ pub use fw_cfg::FwCfg;
 pub use ged::Ged;
 pub use pl011::Pl011;
 pub use pl031::Pl031;
-pub use tpm_crb::{BuiltinTpm2Backend, SwtpmBackend, TpmBackend, TpmCrb};
+#[cfg(unix)]
+pub use tpm_crb::SwtpmBackend;
+#[cfg(windows)]
+pub use tpm_crb::TpmProcess;
+pub use tpm_crb::{BuiltinTpm2Backend, TpmBackend, TpmCrb, make_full_tpm_state};

@@ -1,6 +1,9 @@
 //! What making and running a machine are given. The command line fills these from its options, and
 //! the service from what an app window asks for.
 
+/// Which partitions of which of the host's drives.
+pub use guesthouse_control::DriveSource as DriveChoice;
+use guesthouse_control::{Forward, VmmBackend};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -70,6 +73,13 @@ pub struct BootSettings {
     /// `ExposeVirtualizationExtensions`.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// What runs it.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
     pub network: bool,
     /// Whether the guest's serial port is read in the jail, as it always should be.
     pub jail: bool,
@@ -97,6 +107,14 @@ pub struct BootSettings {
     /// while it runs. None has no such port.
     #[serde(default)]
     pub ssh_port: Option<u16>,
+    /// The ports of this PC that Guesthouse's own VMM listens on for the guest. For a machine on Hyper-V
+    /// the service makes them itself, once the guest has an address.
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
+    /// Whether other devices may view its screen, which the service passes on to it. It's here for
+    /// Guesthouse's own VMM, which refuses the machine for it.
+    #[serde(default)]
+    pub remote_view: bool,
     /// This PC's own addresses, which a Windows guest lets reach its Remote Desktop and its screen's
     /// port, and no other. With None the guest knows none, and those rules let nobody in.
     #[serde(default)]
@@ -105,13 +123,6 @@ pub struct BootSettings {
     /// on a Windows host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<DriveChoice>,
-}
-
-/// Which partitions of which of the host's drives, by Windows' numbers for them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DriveChoice {
-    pub drive: u32,
-    pub partitions: Vec<u32>,
 }
 
 fn on() -> bool {
@@ -141,6 +152,7 @@ impl BootSettings {
             processors: 4,
             tpm: true,
             nested_virtualization: false,
+            vmm_backend: VmmBackend::HyperV,
             network: true,
             jail: true,
             gpu: GpuChoice::Default,
@@ -151,6 +163,8 @@ impl BootSettings {
             shares: Vec::new(),
             bridge: None,
             ssh_port: None,
+            forwards: Vec::new(),
+            remote_view: false,
             host_addresses: None,
             drive: None,
         }

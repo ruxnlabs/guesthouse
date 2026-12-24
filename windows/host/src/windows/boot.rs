@@ -3,10 +3,13 @@
 //! gives a GPU only to a running machine. It stays until the machine stops, as the machine stops
 //! when its last handle closes, or until its time is up.
 
+use super::reader::{GRACE, read_to_the_end};
 use super::{
-    absolute, chosen_card, linux, machine, need_elevation, print_guest_report, refresh_windows_disk,
+    absolute, chosen_card, hold_when_released, linux, machine, need_elevation, print_guest_report,
+    refresh_windows_disk,
 };
 use crate::events::{Sink, State};
+use crate::firmware_state::{NewOnHyperV, refusal_on_hyper_v};
 use crate::guest::linux::install_finished;
 use crate::guest::{SHUTDOWN_LINE, report_done};
 use crate::guest_ctl::{GuestCtl, LineWriter, read_lines};
@@ -26,7 +29,7 @@ use guesthouse_hcs::worker;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use std::io::{ErrorKind, PipeReader, Read, Write};
 use std::os::windows::io::OwnedHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -94,6 +97,12 @@ pub fn boot_with(
         sink.state(State::Off);
         return ran;
     }
+    // Before anything of the machine's is touched, as this would make it a new, empty file for them.
+    if let Err(refused) = refusal_on_hyper_v(&settings.disk) {
+        ctl.end();
+        sink.state(State::Off);
+        return Err(refused);
+    }
     // A Windows guest's first boot ends once it's set up and the machine boots again, as only a
     // boot that starts with the guest set up has the card, and so a screen in the viewer.
     let ran = loop {
@@ -109,6 +118,31 @@ pub fn boot_with(
     ran
 }
 
+/// Whether a guest says with this line that it's set up.
+pub(super) fn says_set_up(guest: Guest, line: &str) -> bool {
+    match guest {
+        Guest::Linux => install_finished(line),
+        // Its report only runs once Windows has finished setting itself up.
+        Guest::Windows => report_done(line),
+    }
+}
+
+/// Keeps that the guest is set up, in the record as it is on the disk now, as that can have changed since the start.
+pub(super) fn keep_set_up(disk: &Path) -> Result<(), String> {
+    let kept = Record::load(disk)?;
+    Record { installed: true, ..kept }.save(disk)
+}
+
+/// Stops the machine called `name` if an earlier run left it.
+pub(super) fn end_earlier(name: &str, sink: &dyn Sink) {
+    if let Some(earlier) = ComputeSystem::open(name) {
+        sink.note(format!("A machine called {name} is still there from an earlier run. Stopping it."));
+        if let Err(error) = earlier.terminate() {
+            sink.problem(format!("{error}"));
+        }
+    }
+}
+
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 fn run(
     settings: &BootSettings,
@@ -119,22 +153,15 @@ fn run(
     need_elevation()?;
     let disk = absolute(&settings.disk)?;
     // A snapshot cut short by a crash is finished or undone first, so the disk is there to boot.
-    crate::snapshots::repair(&disk)?;
+    crate::snapshots::repair(&disk, &super::RealDisks)?;
     if !disk.is_file() {
         return Err(format!("There is no disk at {}. prepare makes one.", disk.display()));
     }
     let card = chosen_card(&settings.gpu)?;
     // A machine left from an earlier run still has the disk open, so it goes before the disk is
     // attached for the driver.
-    if let Some(earlier) = ComputeSystem::open(&settings.name) {
-        sink.note(format!(
-            "A machine called {} is still there from an earlier run. Stopping it.",
-            settings.name
-        ));
-        if let Err(error) = earlier.terminate() {
-            sink.problem(format!("{error}"));
-        }
-    }
+    end_earlier(&settings.name, sink.as_ref());
+    hold_when_released(&disk)?;
     // A shared folder that has gone isn't worth not booting for, so the machine boots without it.
     let mut shares: Vec<_> = settings
         .shares
@@ -208,6 +235,7 @@ fn run(
         serial::pipe_tag().map_err(|error| format!("This boot's pipes couldn't be named: {error}"))?;
     let mut machine = machine(settings, disk, &record, adapter, pipe_tag);
     machine.shares = shares;
+    let new = NewOnHyperV::before(&machine.disk)?;
     system::ensure_guest_state_file(&machine.guest_state_path()).map_err(|error| error.to_string())?;
     system::ensure_runtime_state_file(&machine.runtime_state_path()).map_err(|error| error.to_string())?;
     let mut opened = vec![machine.disk.clone(), machine.guest_state_path(), machine.runtime_state_path()];
@@ -224,6 +252,7 @@ fn run(
         format!("{error}\n\nThe document sent:\n{sent}")
     })?;
     running.start().map_err(|error| error.to_string())?;
+    new.runs();
     sink.note(format!("{} started.", machine.name));
     if !machine.console_access.is_empty() {
         sink.note(format!("Its console is Remote Desktop on {}.", machine.console_pipe()));
@@ -293,11 +322,6 @@ fn run(
             line_sink.note("The guest has reported, so it's asked to shut down.");
             line_stop.store(true, Ordering::SeqCst);
         }
-        let set_up = match record.guest {
-            Guest::Linux => install_finished(line),
-            // Its report only runs once Windows has finished setting itself up.
-            Guest::Windows => report_done(line),
-        };
         // Each change is made to the record as it is on the disk now, so neither undoes the other.
         if let Some(fingerprint) = crate::screen::fingerprint_in(line) {
             match Record::keep_screen(&disk, fingerprint, &mut screen_kept) {
@@ -306,10 +330,9 @@ fn run(
                 Err(error) => line_sink.problem(error),
             }
         }
-        if set_up && !record.installed && !marked {
+        if says_set_up(record.guest, line) && !record.installed && !marked {
             marked = true;
-            let kept = Record::load(&disk).and_then(|kept| Record { installed: true, ..kept }.save(&disk));
-            match kept {
+            match keep_set_up(&disk) {
                 Ok(()) if restarts => {
                     line_sink.note("The guest is set up. It restarts now, and has its card from then on.");
                     line_for_card.store(true, Ordering::SeqCst);
@@ -556,9 +579,10 @@ fn print_serial(
         }
         match relay(Reading(port)) {
             Ok((jailed, lines)) => {
-                read_lines(lines, &mut on_line, sink.as_ref(), ctl);
-                ctl.detach();
-                let _ = jailed.wait();
+                read_to_the_end(&jailed, ended, GRACE, || {
+                    read_lines(lines, &mut on_line, sink.as_ref(), ctl);
+                    ctl.detach();
+                });
             }
             Err(error) => {
                 ctl.detach();
@@ -632,7 +656,7 @@ fn open_port(
 
 /// The serial relay, started in its jail, and the end of its output. What the guest writes is
 /// copied to its input as it comes, on a thread of its own, until the port closes.
-fn relay(mut port: Reading) -> std::io::Result<(Jailed, PipeReader)> {
+pub(super) fn relay(mut port: impl Read + Send + 'static) -> std::io::Result<(Jailed, PipeReader)> {
     let program = std::env::current_exe()?.with_file_name(RELAY);
     let (lines, relay_output) = std::io::pipe()?;
     let (relay_input, mut to_relay) = std::io::pipe()?;

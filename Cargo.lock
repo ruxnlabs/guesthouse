@@ -2568,6 +2568,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-firmware-store"
+version = "0.24.0"
+
+[[package]]
 name = "guesthouse-frame-socket"
 version = "0.24.0"
 dependencies = [
@@ -2635,6 +2639,7 @@ dependencies = [
 name = "guesthouse-hcs"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-jail",
  "guesthouse-vm-control-core",
  "serde",
  "serde_json",
@@ -2696,16 +2701,21 @@ dependencies = [
  "guesthouse-answers-core",
  "guesthouse-control",
  "guesthouse-drive-layout",
+ "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-hcs",
  "guesthouse-iscsi-target",
  "guesthouse-jail",
+ "guesthouse-kosm-bus-host",
  "guesthouse-remote-view-core",
  "guesthouse-serial-words-core",
  "guesthouse-snapshot-core",
+ "guesthouse-tpm",
+ "guesthouse-vmm",
  "if-addrs 0.16.0",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2765,6 +2775,9 @@ dependencies = [
  "guesthouse-kosm-bus-proto",
  "libc",
  "smoltcp",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2988,12 +3001,16 @@ dependencies = [
  "guesthouse-catalog-core",
  "guesthouse-control",
  "guesthouse-download-core",
+ "guesthouse-firmware-store",
  "guesthouse-frames-core",
  "guesthouse-hcs",
  "guesthouse-host-windows",
  "guesthouse-relay",
  "guesthouse-remote-view-core",
+ "guesthouse-screen-windows",
  "guesthouse-update-check",
+ "guesthouse-vm-control-core",
+ "guesthouse-vmm",
  "serde",
  "serde_json",
  "sha2",
@@ -3034,6 +3051,26 @@ version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "guesthouse-tpm"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "guesthouse-tpm-program"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-tpm",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -3101,13 +3138,16 @@ version = "0.24.0"
 name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-firmware-store",
  "guesthouse-frame-socket",
+ "guesthouse-frames-core",
  "guesthouse-gpu-worker-proto",
  "guesthouse-hvf-sys",
  "guesthouse-jail",
  "guesthouse-kosm-bus-host",
  "guesthouse-kosm-bus-proto",
  "guesthouse-nbd-server",
+ "guesthouse-tpm",
  "guesthouse-transport",
  "io-uring",
  "kvm-bindings",
@@ -3117,6 +3157,8 @@ dependencies = [
  "serde_json",
  "smoltcp",
  "tempfile",
+ "windows 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -8,15 +8,39 @@
 //! A hand-over, little endian: "GHVH", a u16 version, the VM's runtime ID (16 bytes), the
 //! machine's name (u16 length, UTF-8), then the guest's screen socket and the session helper's
 //! (each a u32 length and the protocol information; 0 for none).
+//!
+//! A machine on Guesthouse's own VMM has no such sockets, but two pipes, for the picture and for the input. A
+//! VMM in its container lets no program of the user's at them, and puts the pictures in memory. So the service
+//! opens both, and puts them and that memory into the viewer's process. Last come their numbers there (each a
+//! u64, 0 for none).
+//!
+//! A VMM without a container puts each picture's handle into the process that opened the pipe, so its viewer
+//! opens them itself. For that one the VMM's process (a u32, 0 for none) and the names of the two pipes (each a
+//! u16 length, UTF-8) come before those numbers.
 
 use std::io::Read;
 
 /// The most bytes of one socket's protocol information this takes (a WSAPROTOCOL_INFOW is 628).
 const MOST_SHARED: usize = 4096;
-/// The most bytes of one record: two sockets' information and a name.
-const MOST_RECORD: usize = 2 * MOST_SHARED + 64 * 1024 + 64;
+/// The most bytes of one record: two sockets' information, the names of two pipes and the machine's.
+const MOST_RECORD: usize = 2 * MOST_SHARED + 3 * 64 * 1024 + 64;
 const MAGIC: &[u8; 4] = b"GHVH";
-const VERSION: u16 = 2;
+const VERSION: u16 = 4;
+
+/// How a viewer reaches Guesthouse's own VMM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnVmm {
+    /// By handles that are in the viewer's process already, and its to close.
+    Open {
+        frames: u64,
+        /// Not there for a viewer that only looks.
+        input: Option<u64>,
+        /// Where the pictures are, to be read only (`guesthouse_frames_core::memory`).
+        memory: u64,
+    },
+    /// By the names of its pipes. One that another process than this serves is let go.
+    Named { process: u32, frames: String, input: String },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handoff {
@@ -26,6 +50,8 @@ pub struct Handoff {
     pub screen: Option<Vec<u8>>,
     /// A Windows guest's session helper, when it answered.
     pub helper: Option<Vec<u8>>,
+    /// In place of both, for a machine that doesn't run on Hyper-V.
+    pub own_vmm: Option<OwnVmm>,
 }
 
 impl Handoff {
@@ -33,14 +59,23 @@ impl Handoff {
         let mut bytes = MAGIC.to_vec();
         bytes.extend(VERSION.to_le_bytes());
         bytes.extend(self.vm.to_le_bytes());
-        let name = &self.name.as_bytes()[..self.name.len().min(u16::MAX as usize)];
-        bytes.extend((name.len() as u16).to_le_bytes());
-        bytes.extend(name);
+        push_text(&mut bytes, &self.name);
         for shared in [self.screen.as_ref(), self.helper.as_ref()] {
             let shared = shared.map_or(&[][..], Vec::as_slice);
             bytes.extend((shared.len() as u32).to_le_bytes());
             bytes.extend(shared);
         }
+        let (named, open) = match &self.own_vmm {
+            None => ((0, "", ""), [0; 3]),
+            Some(OwnVmm::Named { process, frames, input }) => ((*process, &frames[..], &input[..]), [0; 3]),
+            Some(OwnVmm::Open { frames, input, memory }) => {
+                ((0, "", ""), [*frames, input.unwrap_or(0), *memory])
+            }
+        };
+        bytes.extend(named.0.to_le_bytes());
+        push_text(&mut bytes, named.1);
+        push_text(&mut bytes, named.2);
+        bytes.extend(open.iter().flat_map(|handle| handle.to_le_bytes()));
         bytes
     }
 
@@ -84,8 +119,7 @@ impl Handoff {
             return Err(format!("a hand-over of version {version}, and this is {VERSION}"));
         }
         let vm = u128::from_le_bytes(take(16)?.try_into().expect("sixteen"));
-        let name_length = u16::from_le_bytes(take(2)?.try_into().expect("two")) as usize;
-        let name = String::from_utf8(take(name_length)?.to_vec()).map_err(|_| "the name isn't UTF-8")?;
+        let name = text(&mut take)?;
         let mut shared = || -> Result<Option<Vec<u8>>, String> {
             let length = u32::from_le_bytes(take(4)?.try_into().expect("four")) as usize;
             if length > MOST_SHARED {
@@ -95,8 +129,32 @@ impl Handoff {
         };
         let screen = shared()?;
         let helper = shared()?;
-        Ok(Self { vm, name, screen, helper })
+        let process = u32::from_le_bytes(take(4)?.try_into().expect("four"));
+        let named = OwnVmm::Named { process, frames: text(&mut take)?, input: text(&mut take)? };
+        let mut handle =
+            || -> Result<u64, String> { Ok(u64::from_le_bytes(take(8)?.try_into().expect("eight"))) };
+        let handles: [u64; 3] = [handle()?, handle()?, handle()?];
+        let own_vmm = match handles {
+            _ if process != 0 => Some(named),
+            [0, 0, 0] => None,
+            [frames, input, memory] if frames != 0 && memory != 0 => {
+                Some(OwnVmm::Open { frames, input: Some(input).filter(|input| *input != 0), memory })
+            }
+            _ => return Err("a part of the VMM isn't there".into()),
+        };
+        Ok(Self { vm, name, screen, helper, own_vmm })
     }
+}
+
+fn push_text(bytes: &mut Vec<u8>, text: &str) {
+    let text = &text.as_bytes()[..text.len().min(u16::MAX as usize)];
+    bytes.extend((text.len() as u16).to_le_bytes());
+    bytes.extend(text);
+}
+
+fn text<'a>(take: &mut impl FnMut(usize) -> Result<&'a [u8], String>) -> Result<String, String> {
+    let length = u16::from_le_bytes(take(2)?.try_into().expect("two"));
+    String::from_utf8(take(length.into())?.to_vec()).map_err(|_| "a name isn't UTF-8".into())
 }
 
 #[cfg(test)]
@@ -110,17 +168,28 @@ mod tests {
             name: "win".into(),
             screen: Some(vec![1; 628]),
             helper: Some(vec![2; 628]),
+            own_vmm: None,
         };
         assert_eq!(Handoff::decode(&handoff.encode()), Ok(handoff.clone()));
         let linux = Handoff { helper: None, ..handoff.clone() };
         assert_eq!(Handoff::decode(&linux.encode()), Ok(linux));
+        let named = OwnVmm::Named { process: 7, frames: r"\\.\pipe\f".into(), input: r"\\.\pipe\i".into() };
+        let open = OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: u64::MAX };
+        let only_looks = OwnVmm::Open { frames: 0x1a4, input: None, memory: 0x1a8 };
+        for vmm in [named, open, only_looks] {
+            let own = Handoff { screen: None, helper: None, own_vmm: Some(vmm), ..handoff.clone() };
+            assert_eq!(Handoff::decode(&own.encode()), Ok(own));
+        }
+        let half = OwnVmm::Open { frames: 0x1a4, input: Some(0x1a8), memory: 0 };
+        let half = Handoff { own_vmm: Some(half), ..handoff.clone() };
+        assert!(Handoff::decode(&half.encode()).is_err());
         let booting = Handoff { screen: None, helper: None, ..handoff };
         assert_eq!(Handoff::decode(&booting.encode()), Ok(booting));
     }
 
     #[test]
     fn records_follow_one_another_until_the_input_closes() {
-        let first = Handoff { vm: 7, name: "gpudesk".into(), screen: None, helper: None };
+        let first = Handoff { vm: 7, name: "gpudesk".into(), screen: None, helper: None, own_vmm: None };
         let later = Handoff { screen: Some(vec![3; 628]), ..first.clone() };
         let mut input = first.record();
         input.extend(later.record());
@@ -134,11 +203,14 @@ mod tests {
     fn what_isnt_one_is_refused() {
         assert!(Handoff::decode(b"GHVH").is_err());
         assert!(Handoff::decode(b"nope").is_err());
-        let mut long = Handoff { vm: 1, name: "x".into(), screen: Some(vec![0; 8]), helper: None }.encode();
-        let at = long.len() - 8 - 4 - 4;
+        let mut long =
+            Handoff { vm: 1, name: "x".into(), screen: Some(vec![0; 8]), helper: None, own_vmm: None }
+                .encode();
+        // After it come the helper's length, the VMM's process, the lengths of its two names and three handles.
+        let at = long.len() - 8 - 4 - (4 + 4 + 2 + 2 + 3 * 8);
         long[at..at + 4].copy_from_slice(&(MOST_SHARED as u32 + 1).to_le_bytes());
         assert!(Handoff::decode(&long).is_err());
-        let mut cut = Handoff { vm: 1, name: "x".into(), screen: None, helper: None }.record();
+        let mut cut = Handoff { vm: 1, name: "x".into(), screen: None, helper: None, own_vmm: None }.record();
         cut.pop();
         assert!(Handoff::read_record(&mut cut.as_slice()).is_err());
         let huge = (MOST_RECORD as u32 + 1).to_le_bytes();

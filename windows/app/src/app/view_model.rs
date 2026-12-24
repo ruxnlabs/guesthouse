@@ -1,6 +1,8 @@
 //! Maps live backend [`Main`] state into pure [`guesthouse_ui::AppModel`] snapshots.
 
-use guesthouse_control::{Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System};
+use guesthouse_control::{
+    Card, HyperV, Machine, NetworkMode, SnapshotInfo, State, Support, System, VmmBackend,
+};
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, GuestKind, HardwareDraftVm, MachineIcon, MachineStatus, MachineVm,
     NetworkDraftVm, OverviewBannerVm, PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm,
@@ -374,6 +376,10 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         gpu_modes.push(c.name.clone());
     }
     gpu_modes.push("None".to_owned());
+    let native = draft.map_or(m.vmm_backend, |d| d.vmm_backend) == VmmBackend::Native;
+    let own_vmm = main.status().map(|status| &status.native_vmm);
+    let can_be_native = own_vmm.is_some_and(|own| own.available);
+    let native_refused = own_vmm.filter(|own| !own.available).and_then(|own| own.reason.clone());
 
     HardwareDraftVm {
         memory_gb: mem_gb,
@@ -390,6 +396,13 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         show_tpm: m.system == System::Windows,
         tpm: draft.map_or(m.tpm, |d| d.tpm),
         nested_virtualization: draft.map_or(m.nested_virtualization, |d| d.nested_virtualization),
+        // One that is on it can always be taken off it.
+        show_native: can_be_native
+            || native_refused.is_some()
+            || native
+            || m.vmm_backend == VmmBackend::Native,
+        native,
+        native_refused,
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit,
@@ -525,9 +538,11 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         drive_can_remove,
         drive_can_recheck,
     ) = if let Some(source) = &m.drive {
-        let parts: Vec<String> = source.partitions.iter().map(u32::to_string).collect();
-        let summary =
-            format!("Partitions {} of drive {}, read and written in place.", parts.join(", "), source.drive);
+        let summary = if source.identity.is_some() {
+            format!("Starts from {}, read and written in place.", source.words())
+        } else {
+            format!("Starts from {}. Confirm the drive before the next start.", source.words())
+        };
         let off = can_edit && m.working.is_none();
         let found = main.form.drive_checks.of(source);
         let (badge, line, tone, supported, known) = match found {
@@ -561,7 +576,7 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
             ),
             None => (None, Some("Not checked yet.".to_owned()), 0, false, false),
         };
-        (Some(summary), badge, line, tone, off && supported, off && known, off)
+        (Some(summary), badge, line, tone, off && supported, off && known, off && source.identity.is_some())
     } else {
         (None, None, None, 0, false, false, false)
     };
@@ -595,5 +610,7 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         drive_can_setup,
         drive_can_remove,
         drive_can_recheck,
+        drive_can_confirm: m.drive.is_some() && can_edit && m.working.is_none(),
+        drive_unconfirmed: m.drive.as_ref().is_some_and(|source| source.identity.is_none()),
     }
 }

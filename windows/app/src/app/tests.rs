@@ -1,6 +1,7 @@
 use super::*;
-use guesthouse_control::{Forward, Share, SnapshotInfo};
+use guesthouse_control::{Forward, MachineSettings, NativeVmm, Share, SnapshotInfo, VmmBackend};
 
+mod drives;
 mod news;
 mod pages;
 mod stopping;
@@ -24,6 +25,7 @@ fn machine() -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: Some(128),
         folder: PathBuf::new(),
@@ -152,6 +154,40 @@ fn nested_virtualization_starts_off_and_turning_it_on_is_a_change() {
 }
 
 #[test]
+fn a_machine_is_put_on_the_native_backend_and_back_by_its_switch() {
+    use guesthouse_ui::UiAction;
+
+    let mut main = test_main(vec![machine()]);
+    let shown = |main: &Main| {
+        let hardware = view_model::build(main).machines[0].hardware.clone();
+        (hardware.show_native, hardware.native, hardware.dirty)
+    };
+    assert_eq!(shown(&main), (false, false, false), "a service that runs none on it has no switch");
+    // Where only this PC hasn't what it takes, the switch is there and says what that is.
+    let refused = |main: &Main| view_model::build(main).machines[0].hardware.native_refused.clone();
+    let why = Some("there is no OVMF_CODE.fd".to_owned());
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: false, reason: why.clone() };
+    assert_eq!((shown(&main), refused(&main)), ((true, false, false), why));
+    main.seen.as_mut().unwrap().native_vmm = NativeVmm { available: true, reason: None };
+    assert_eq!((shown(&main), refused(&main)), ((true, false, false), None));
+
+    main.handle_ui_action(UiAction::HardwareToggleNative);
+    assert_eq!(shown(&main), (true, true, true));
+    let asked = main.draft.as_ref().unwrap().settings().unwrap();
+    assert_eq!(asked, MachineSettings { vmm_backend: VmmBackend::Native, ..forms::settings_of(&machine()) });
+    main.handle_ui_action(UiAction::SaveHardware);
+    assert_eq!(main.machine().unwrap().vmm_backend, VmmBackend::Native);
+
+    // A PC that can't run it any more still lets it be taken off.
+    main.seen.as_mut().unwrap().native_vmm.available = false;
+    assert_eq!(shown(&main), (true, true, false));
+    main.handle_ui_action(UiAction::HardwareToggleNative);
+    assert_eq!(shown(&main), (true, false, true));
+    main.handle_ui_action(UiAction::SaveHardware);
+    assert_eq!(shown(&main), (false, false, false));
+}
+
+#[test]
 fn turning_dlss_off_is_a_change() {
     let machine = machine();
     let mut draft = Draft::of(&machine);
@@ -210,7 +246,7 @@ fn a_machine_from_a_drive_needs_a_name_and_partitions_of_one_drive() {
     form.choose_partition(1, 2, true);
     form.choose_partition(1, 1, true);
     let machine = form.machine().unwrap();
-    assert_eq!(machine.drive, Some(guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] }));
+    assert_eq!(machine.drive, Some(guesthouse_control::DriveSource::numbered(1, &[1, 2])));
     assert_eq!(machine.card, form.card, "the card chosen, used if the system has the guest drivers");
     // A partition of another drive starts the choice again.
     form.choose_partition(2, 3, true);
@@ -424,6 +460,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         force_ask: None,
         stops_sent: Vec::new(),
         drive_ask: None,
+        drive_confirm: None,
         updates: Updates::new(false, guesthouse_control::WINDOWS_VERSION),
         updater: Arc::new(crate::system::Network::new(None)),
         look_stop: Arc::new(AtomicBool::new(false)),
@@ -470,6 +507,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         machines,
         cards: Vec::new(),
         bridging: Bridging::default(),
+        native_vmm: NativeVmm::default(),
     };
     main.take_status(Ok(status));
     main

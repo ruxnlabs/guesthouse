@@ -9,7 +9,7 @@ mod codec;
 mod link;
 mod stream;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use self::codec::Codec;
 pub use self::codec::Format;
@@ -62,6 +62,8 @@ const NO_SOFT_RESET: u16 = 1 << 3;
 /// so neither may wait.
 pub trait SoundEnd: Send + Sync {
     fn play(&self, format: Format, samples: &[u8]);
+    /// The guest starts to record, or goes on after a pause. What was heard before that is not for it.
+    fn begin_recording(&self) {}
     /// `samples` is silence. It stays that where there is nothing to give.
     fn record(&self, format: Format, samples: &mut [u8]);
 }
@@ -386,6 +388,13 @@ impl Shared {
         while !st.is_ending {
             st = match self.step(&mut st, Instant::now()) {
                 None => self.changed.wait(st).unwrap_or_else(|e| e.into_inner()),
+                // Windows ends the wait below up to 16 ms late, and a sleep in time. So a change is seen
+                // after the sleep, which is a few milliseconds.
+                Some(wait) if cfg!(windows) => {
+                    drop(st);
+                    thread::sleep(wait);
+                    self.lock()
+                }
                 Some(wait) => self.changed.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0,
             };
         }
@@ -443,6 +452,11 @@ impl HdaPci {
             *thread = Some(thread::Builder::new().name("hda".into()).spawn(move || shared.run())?);
         }
         Ok(())
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.shared.lock().is_paused
     }
 
     /// While the machine is paused its rings stand still, or the last of its sound would go round and round.

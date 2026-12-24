@@ -7,9 +7,11 @@ mod guest_buffers;
 
 use super::proto::{le16, le32, le64};
 use super::*;
+use crate::os::RawObject;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use connection::check_resampled_offers;
-use std::os::fd::RawFd;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use std::{fs::File, io::Write, os::fd::AsRawFd};
 
@@ -27,9 +29,13 @@ struct Synic {
     replies: Mutex<VecDeque<Vec<u8>>>,
     events: Mutex<Vec<(u32, u16)>>,
     slot_busy: AtomicBool,
+    /// The guest takes neither messages nor signals.
+    sint_off: AtomicBool,
+    /// How often something was sent while it was off.
+    refused: AtomicUsize,
     single_slot: AtomicBool,
     eventfd_supported: AtomicBool,
-    eventfd: Mutex<Option<(u32, RawFd)>>,
+    eventfd: Mutex<Option<(u32, RawObject)>>,
     #[cfg(target_os = "linux")]
     message_irq: Option<(File, File)>,
 }
@@ -42,6 +48,10 @@ impl SynicBackend for Synic {
     fn post_message(&self, vp: u32, sint: u8, ty: u32, bytes: &[u8]) -> Result<(), VmmError> {
         assert_eq!((vp, sint, ty), (1, 2, 1));
         assert!(bytes.len() <= 240);
+        if self.sint_off.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(VmmError::NoDevice);
+        }
         if self.slot_busy.load(Ordering::Acquire) {
             return Err(VmmError::Busy);
         }
@@ -55,17 +65,21 @@ impl SynicBackend for Synic {
     }
 
     #[cfg(target_os = "linux")]
-    fn eom_resample_fds(&self) -> Vec<(u32, RawFd)> {
+    fn eom_resample_fds(&self) -> Vec<(u32, RawObject)> {
         self.message_irq.iter().map(|(_, resample)| (1, resample.as_raw_fd())).collect()
     }
 
     fn signal_event_flag(&self, vp: u32, sint: u8, flag: u16) -> Result<(), VmmError> {
         assert_eq!(sint, 2);
+        if self.sint_off.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(VmmError::NoDevice);
+        }
         self.events.lock().unwrap().push((vp, flag));
         Ok(())
     }
 
-    fn register_eventfd(&self, id: u32, fd: RawFd) -> Result<(), VmmError> {
+    fn register_eventfd(&self, id: u32, fd: RawObject) -> Result<(), VmmError> {
         if !self.eventfd_supported.load(Ordering::Acquire) {
             return Err(VmmError::unsupported("no eventfd"));
         }
@@ -73,7 +87,7 @@ impl SynicBackend for Synic {
         Ok(())
     }
 
-    fn unregister_eventfd(&self, id: u32, fd: RawFd) -> Result<(), VmmError> {
+    fn unregister_eventfd(&self, id: u32, fd: RawObject) -> Result<(), VmmError> {
         assert_eq!(self.eventfd.lock().unwrap().take(), Some((id, fd)));
         Ok(())
     }
@@ -92,6 +106,17 @@ struct Device {
     notified: std::sync::Condvar,
     closes: Mutex<usize>,
     fail_open: AtomicBool,
+}
+
+impl Device {
+    /// The worker gets to a signal a little after it.
+    #[cfg(any(target_os = "linux", windows))]
+    fn wait_for_notifications(&self, count: usize) {
+        let soon = std::time::Duration::from_secs(2);
+        let notifications = self.notifications.lock().unwrap();
+        let (now, _) = self.notified.wait_timeout_while(notifications, soon, |n| *n < count).unwrap();
+        assert_eq!(*now, count);
+    }
 }
 
 impl VmbusDevice for Device {
@@ -437,6 +462,88 @@ fn full_ring_pending_send_recovery_mask_and_padding() {
     assert_eq!(g.synic.events.lock().unwrap().len(), 3);
 }
 
+/// A guest can have the interrupt masked just when the host is done with a ring. The packet is there all the same,
+/// and the guest hears of it with the next.
+#[test]
+fn a_signal_that_is_not_delivered_breaks_no_ring_and_is_made_up_for() {
+    type Moves = fn(&VmbusChannelHandle) -> Result<bool, VmmError>;
+    let packets: [Moves; 3] = [
+        |channel| channel.send_inband(b"x", 1, false),
+        |channel| channel.send_transfer_pages(1, 7, &[BufferRange { offset: 0, len: 8 }], b"x"),
+        |channel| channel.try_recv_packet().map(|packet| packet.is_some()),
+    ];
+    for moves in packets {
+        let g = Guest::new();
+        let channel = g.opened(0x50003);
+        let signals = || g.synic.events.lock().unwrap().len();
+        g.tx(0, &packet(6, &[], b"request!", 1, 0));
+        // It waits for nearly all of its ring, which is there after this packet.
+        g.mem.write_u32_le(TX + 12, 8184).unwrap();
+
+        g.synic.sint_off.store(true, Ordering::Release);
+        assert_eq!(moves(&channel), Ok(true));
+        assert_eq!(channel.try_recv_packet().map(|_| ()), Ok(()));
+        g.synic.sint_off.store(false, Ordering::Release);
+        assert_eq!(signals(), 0);
+
+        // The guest has read nothing meanwhile, so none of these is a reason for a signal.
+        for _ in 0..2 {
+            assert_eq!(channel.try_recv_packet(), Ok(None));
+            assert_eq!(signals(), 1, "it hears of it once");
+        }
+    }
+}
+
+/// Nothing else happens after the guest has the interrupt back: no packet, no message and no call.
+#[test]
+fn what_came_while_the_interrupt_was_masked_is_given_again() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    g.bridge.start_workers().unwrap();
+    let signals = || g.synic.events.lock().unwrap().len();
+    let replies = || g.synic.replies.lock().unwrap().len();
+    for round in 1..=2 {
+        g.synic.sint_off.store(true, Ordering::Release);
+        // The ring has to be empty, or the packet needs no signal.
+        let sent = g.mem.read_u32_le(RX).unwrap();
+        g.mem.write_u32_le(RX + 4, sent).unwrap();
+        assert_eq!(channel.send_inband(b"x", 1, false), Ok(true));
+        g.post(&message(3, &[]));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((signals(), replies()), (round - 1, 0));
+        g.synic.sint_off.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (signals(), replies()) != (round, 2) {
+            assert!(Instant::now() < deadline, "{} signals and {} replies", signals(), replies());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        g.reply(1);
+        g.reply(4);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!((signals(), replies()), (2, 0), "each once");
+}
+
+#[test]
+fn a_guest_that_never_takes_the_interrupt_is_seldom_asked() {
+    let g = Guest::new();
+    let channel = g.opened(0x50003);
+    g.bridge.start_workers().unwrap();
+    g.synic.sint_off.store(true, Ordering::Release);
+    assert_eq!(channel.send_inband(b"x", 1, false), Ok(true));
+    g.post(&message(3, &[]));
+    std::thread::sleep(Duration::from_millis(500));
+    // Twice at first, and then both after 1, 2, 4 and so on up to 256 milliseconds, once more for the second.
+    let refused = g.synic.refused.load(Ordering::Relaxed);
+    assert!((4..=24).contains(&refused), "{refused} times");
+    // Nothing is left to give after these.
+    g.bridge.reset();
+    std::thread::sleep(Duration::from_millis(300));
+    let refused = g.synic.refused.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(g.synic.refused.load(Ordering::Relaxed), refused);
+}
+
 #[test]
 fn corrupt_indices_and_descriptors_do_not_advance_the_consumer() {
     let g = Guest::new();
@@ -533,11 +640,28 @@ fn slow_inlined_signal_event_dispatches_without_dereferencing_the_connection_id(
     assert_eq!(*g.device.notifications.lock().unwrap(), 1);
 }
 
-#[cfg(target_os = "linux")]
+/// The Windows hypervisor leaves it to us to set the event. However often that is, the worker sees it once.
+#[cfg(windows)]
+#[test]
+fn a_signal_that_comes_to_us_is_left_to_the_worker() {
+    let g = Guest::new();
+    g.synic.eventfd_supported.store(true, Ordering::Release);
+    let _channel = g.opened(0x50003);
+    let (_, event) = g.synic.eventfd.lock().unwrap().unwrap();
+    for _ in 0..1000 {
+        assert_eq!(g.hypercall(0x1005d, 1), HV_STATUS_SUCCESS);
+    }
+    assert_eq!(*g.device.notifications.lock().unwrap(), 0);
+    assert!(crate::os::take_event(event) && !crate::os::take_event(event));
+    g.bridge.start_workers().unwrap();
+    assert_eq!(g.hypercall(0x1005d, 1), HV_STATUS_SUCCESS);
+    g.device.wait_for_notifications(1);
+    g.bridge.shutdown();
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn eventfd_worker_drains_counter_reopens_and_joins() {
-    use std::time::Duration;
-
     let g = Guest::new();
     g.synic.eventfd_supported.store(true, Ordering::Release);
     let first = g.opened(0x50003);
@@ -546,16 +670,15 @@ fn eventfd_worker_drains_counter_reopens_and_joins() {
     for i in 1..=2 {
         let (id, fd) = g.synic.eventfd.lock().unwrap().unwrap();
         assert_eq!(id, 1);
-        let count = 9u64.to_ne_bytes();
-        // SAFETY: fd is borrowed while the binding remains open and count has eight bytes.
-        assert_eq!(unsafe { libc::write(fd, count.as_ptr().cast(), 8) }, 8);
-        let (n, _) = g
-            .device
-            .notified
-            .wait_timeout_while(g.device.notifications.lock().unwrap(), Duration::from_secs(2), |n| *n < i)
-            .unwrap();
-        assert_eq!(*n, i);
-        drop(n);
+        #[cfg(target_os = "linux")]
+        {
+            let count = 9u64.to_ne_bytes();
+            // SAFETY: fd is borrowed while the binding remains open and count has eight bytes.
+            assert_eq!(unsafe { libc::write(fd, count.as_ptr().cast(), 8) }, 8);
+        }
+        #[cfg(windows)]
+        crate::os::signal_event(fd).unwrap();
+        g.device.wait_for_notifications(i);
         if i == 1 {
             g.post(&message(7, &[1]));
             assert!(!first.is_open());
@@ -570,7 +693,7 @@ fn eventfd_worker_drains_counter_reopens_and_joins() {
         }
     }
     assert_eq!(g.hypercall(0x1005d, 1), 0);
-    assert_eq!(*g.device.notifications.lock().unwrap(), 3);
+    g.device.wait_for_notifications(3);
     g.bridge.shutdown();
     assert!(g.synic.eventfd.lock().unwrap().is_none());
     assert_eq!(Arc::strong_count(&g.bridge.bus), 1);

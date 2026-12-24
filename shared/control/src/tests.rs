@@ -55,6 +55,7 @@ fn requests_are_tagged_by_what_they_ask() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(
         older,
@@ -199,6 +200,7 @@ fn a_change_carries_the_settings_and_an_older_status_reads_with_defaults() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: true,
+        vmm_backend: VmmBackend::HyperV,
     };
     let value = serde_json::to_value(Request::Change { name: "win".into(), settings }).unwrap();
     assert_eq!(value["ask"], json!("change"));
@@ -435,7 +437,7 @@ fn a_machine_that_needs_an_owner_is_listed_so_and_assigned_by_name_and_account()
 
 #[test]
 fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
-    let ask = Request::DriveCheck { source: DriveSource { drive: 1, partitions: vec![1, 2] } };
+    let ask = Request::DriveCheck { source: DriveSource::numbered(1, &[1, 2]) };
     assert_eq!(
         serde_json::to_value(&ask).unwrap(),
         json!({"ask": "drive_check", "source": {"drive": 1, "partitions": [1, 2]}})

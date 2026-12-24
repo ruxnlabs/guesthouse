@@ -3,9 +3,11 @@
 //! (`INQUIRY`, `READ_CAPACITY(10)`, multi-TRB `READ(10)`, live eject/swap), and USB HID
 //! Keyboard + Tablet parked Interrupt IN completion.
 
+use super::device::{SetupPacket, TransferResult, UsbDevice};
 use super::regs::*;
 use super::trb::Trb;
 use super::{XhciConfig, XhciPci};
+use crate::control::MAX_INPUT_EVENTS_PER_RPC;
 use crate::gic::FakeIrqSink;
 use crate::layout::RAM_BASE;
 use crate::mem::GuestMemory;
@@ -30,7 +32,7 @@ pub(super) const DATA_BUF: u64 = RAM_BASE + 0x20000;
 const DATA_BUF2: u64 = RAM_BASE + 0x21000;
 
 pub(super) struct Harness {
-    pub(super) xhci: XhciPci,
+    pub(super) xhci: Arc<XhciPci>,
     pub(super) mem: Arc<GuestMemory>,
     pub(super) irq: Arc<FakeIrqSink>,
     pub(super) cmd_off: u64,
@@ -64,7 +66,11 @@ impl Harness {
             relative_mouse,
         };
         let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq.clone()).unwrap();
+        (Self::on(xhci.into(), mem, irq), tmp)
+    }
 
+    /// Set up one that is there, as a guest's driver does.
+    fn on(xhci: Arc<XhciPci>, mem: Arc<GuestMemory>, irq: Arc<FakeIrqSink>) -> Self {
         // Program ERST (1 segment, 64 TRBs).
         let mut erst_ent = [0u8; 16];
         erst_ent[0..8].copy_from_slice(&EVT_RING.to_le_bytes());
@@ -78,7 +84,7 @@ impl Harness {
         xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IE));
         xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS | USBCMD_INTE));
 
-        (Self { xhci, mem, irq, cmd_off: 0, evt_off: 0 }, tmp)
+        Self { xhci, mem, irq, cmd_off: 0, evt_off: 0 }
     }
 
     pub(super) fn push_cmd(&mut self, trb: Trb) {
@@ -213,6 +219,39 @@ impl Harness {
     }
 }
 
+/// A guest's driver for the keyboard (port 1) or the tablet (port 2) of a machine.
+#[cfg(windows)]
+pub(crate) struct HidDriver {
+    harness: Harness,
+    slot: u8,
+    asked: u64,
+}
+
+#[cfg(windows)]
+impl HidDriver {
+    pub(crate) fn new(xhci: Arc<XhciPci>, mem: Arc<GuestMemory>, port: u8) -> Self {
+        let mut harness = Harness::on(xhci, mem, Arc::new(FakeIrqSink::new()));
+        let slot = harness.setup_slot(port);
+        harness.configure_eps(slot, 1 << 3, true, false);
+        // SET_CONFIGURATION = 1.
+        harness.send_ep0_in(slot, [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], 0);
+        Self { harness, slot, asked: 0 }
+    }
+
+    /// Ask for a report, and wait until there is one.
+    pub(crate) fn report<const LEN: usize>(&mut self) -> [u8; LEN] {
+        let h = &mut self.harness;
+        let request = Trb { param: DATA_BUF, status: LEN as u32, control: (TRB_NORMAL << 10) | (1 << 5) | 1 };
+        assert!(request.write(&h.mem, EP1_IN_RING + self.asked * 16));
+        self.asked += 1;
+        h.xhci.bar_write(0, DBOFF + u64::from(self.slot) * 4, 4, 3);
+        assert_eq!((h.wait_evt().status >> 24) & 0xff, CC_SUCCESS);
+        let mut report = [0; LEN];
+        h.mem.read_bytes(DATA_BUF, &mut report).unwrap();
+        report
+    }
+}
+
 #[test]
 fn enumerates_ports_and_reads_usb_cdrom_via_bot() {
     let mut iso = vec![0u8; 4096];
@@ -309,12 +348,16 @@ fn hid_keyboard_and_tablet_park_and_complete_on_input() {
     assert!(h.next_evt().is_none());
 
     // Inject pointer move + left button click -> wakes parked TD and writes 6-byte report.
-    assert!(h.xhci.inject_input(&[
-        VmmInputEvent::Abs { axis: 0, value: 1234 },
-        VmmInputEvent::Abs { axis: 1, value: 5678 },
-        VmmInputEvent::Button { code: 0x110, down: true },
-        VmmInputEvent::Sync,
-    ]));
+    assert!(
+        h.xhci
+            .inject_input(&[
+                VmmInputEvent::Abs { axis: 0, value: 1234 },
+                VmmInputEvent::Abs { axis: 1, value: 5678 },
+                VmmInputEvent::Button { code: 0x110, down: true },
+                VmmInputEvent::Sync,
+            ])
+            .unwrap()
+    );
     let ev = h.next_evt().expect("tablet report evt");
     assert_eq!((ev.status >> 24) & 0xff, CC_SUCCESS);
     let mut rep = [0u8; 6];
@@ -323,6 +366,72 @@ fn hid_keyboard_and_tablet_park_and_complete_on_input() {
     assert_eq!(u16::from_le_bytes([rep[1], rep[2]]), 1234);
     assert_eq!(u16::from_le_bytes([rep[3], rep[4]]), 5678);
     assert_eq!(rep[5], 0);
+}
+
+const fn key(code: u16, down: bool) -> VmmInputEvent {
+    VmmInputEvent::Key { code, down }
+}
+
+/// A controller whose keyboard the guest has set up.
+pub(crate) fn with_a_keyboard() -> Arc<XhciPci> {
+    let xhci = Harness::new(None).0.xhci;
+    let set_configuration = SetupPacket::from_bytes([0x00, 0x09, 0x01, 0, 0, 0, 0, 0]);
+    let _ = xhci.core.state.lock().unwrap().keyboard.handle_control(set_configuration, &[]);
+    assert!(xhci.has_keyboard_ready());
+    xhci
+}
+
+/// The keyboard's next report, as the guest's request gets it.
+fn report(xhci: &XhciPci) -> Option<Vec<u8>> {
+    match xhci.core.state.lock().unwrap().keyboard.handle_transfer(0x81, &[], 8) {
+        TransferResult::Complete(report) => Some(report),
+        _ => None,
+    }
+}
+
+const A: u16 = 30;
+const B: u16 = 48;
+const SHIFT: u16 = 42;
+
+/// Text comes in faster than a busy guest takes it. Whoever sends it has to hear of that, or letters are missing.
+#[test]
+fn keys_that_dont_fit_are_refused_and_no_other_is_lost() {
+    let xhci = with_a_keyboard();
+    let tap = |code| xhci.inject_input(&[key(code, true), key(code, false)]);
+    let mut taken = 0;
+    while taken < 1000 && tap([A, B][taken % 2]).unwrap_or(false) {
+        taken += 1;
+    }
+    assert_eq!(taken, 64, "a guest that takes nothing gets no more than that");
+    assert!(xhci.inject_key(A).is_err());
+    // Two reports later there is room for one more key, which waits its turn.
+    let mut reports = vec![report(&xhci).unwrap(), report(&xhci).unwrap()];
+    assert_eq!((tap(A), tap(B).is_err()), (Ok(true), true));
+    reports.extend(std::iter::from_fn(|| report(&xhci)));
+    let keys: Vec<u8> = reports.iter().map(|report| report[2]).collect();
+    assert_eq!(keys, [[4, 0, 5, 0].repeat(32), vec![4, 0]].concat());
+
+    // However large one batch may be, it fits once the guest is there.
+    let whole = [key(A, true), key(A, false)].repeat(MAX_INPUT_EVENTS_PER_RPC / 2);
+    assert_eq!(xhci.inject_input(&whole), Ok(true));
+    assert_eq!(std::iter::from_fn(|| report(&xhci)).count(), whole.len());
+}
+
+/// Worse than a letter that is missing is one that never ends.
+#[test]
+fn a_key_is_let_go_however_far_behind_the_guest_is() {
+    let xhci = with_a_keyboard();
+    xhci.inject_input(&[key(SHIFT, true), key(A, true)]).unwrap();
+    let mut taps = (0..1000).map(|_| xhci.inject_input(&[key(B, true), key(B, false)]));
+    assert!(taps.any(|tap| tap.is_err()), "there is no end to what it takes");
+    // Refused as a whole, so that it can be sent again. Nothing of it is in the guest's reports.
+    assert!(xhci.inject_input(&[key(A, false), key(B, true)]).is_err());
+    for _ in 0..1000 {
+        assert_eq!(xhci.inject_input(&[key(A, false), key(SHIFT, false), VmmInputEvent::Sync]), Ok(true));
+    }
+    let reports: Vec<_> = std::iter::from_fn(|| report(&xhci)).collect();
+    assert_eq!(reports[reports.len() - 3..], [[2, 0, 4, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0, 0], [0; 8]]);
+    assert!(reports.len() <= MAX_INPUT_EVENTS_PER_RPC + 2, "to let go twice is not news: {}", reports.len());
 }
 
 #[test]
@@ -336,7 +445,7 @@ fn a_relative_mouse_is_a_port_of_its_own_and_has_the_buttons_once_it_moves_or_is
     assert_eq!(ports(&h), port_count(true, MORE_USB2_PORTS));
     assert_eq!(h.xhci.bar_read(0, XECP_OFFSET + 0x20, 4), 0x0200_0002);
     // Before the guest has set it up, what is meant for it goes to nobody.
-    assert!(!h.xhci.inject_input(&[Rel { axis: 0, value: 3 }]));
+    assert!(!h.xhci.inject_input(&[Rel { axis: 0, value: 3 }]).unwrap());
 
     let slot_id = h.setup_slot(PORT_HID_MOUSE as u8);
     h.configure_eps(slot_id, 1 << 3, true, false);
@@ -353,17 +462,17 @@ fn a_relative_mouse_is_a_port_of_its_own_and_has_the_buttons_once_it_moves_or_is
         h.mem.read_bytes(DATA_BUF, &mut bytes).unwrap();
         Some(bytes)
     };
-    assert!(h.xhci.inject_input(&[Rel { axis: 0, value: 200 }, Rel { axis: 1, value: -2 }]));
+    assert!(h.xhci.inject_input(&[Rel { axis: 0, value: 200 }, Rel { axis: 1, value: -2 }]).unwrap());
     assert_eq!(report(&mut h), Some([0, 127, 254, 0]));
     assert_eq!(report(&mut h), Some([0, 73, 0, 0]));
-    assert!(h.xhci.inject_input(&[Button { code: 2, down: true }, Wheel { axis: 0, value: 1 }]));
+    assert!(h.xhci.inject_input(&[Button { code: 2, down: true }, Wheel { axis: 0, value: 1 }]).unwrap());
     assert_eq!(report(&mut h), Some([2, 0, 0, 1]));
     // Back to the tablet with the button held: it is let go here, and the tablet has the next one.
     h.xhci.select_pointer(false);
     assert_eq!(report(&mut h), Some([0; 4]));
-    assert!(!h.xhci.inject_input(&[Button { code: 0, down: true }, Abs { axis: 0, value: 1 }]));
+    assert!(!h.xhci.inject_input(&[Button { code: 0, down: true }, Abs { axis: 0, value: 1 }]).unwrap());
     h.xhci.select_pointer(true);
-    assert!(h.xhci.inject_input(&[Button { code: 0, down: true }]));
+    assert!(h.xhci.inject_input(&[Button { code: 0, down: true }]).unwrap());
     assert_eq!(report(&mut h), Some([1, 0, 0, 0]));
     h.xhci.release_all_input();
     assert_eq!(report(&mut h), Some([0; 4]));
@@ -526,7 +635,55 @@ fn bot_failed_data_in_emits_zlp_before_csw() {
 }
 
 #[test]
-fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
+fn uvc_camera_negotiates_probe_and_frames_yuy2_in_bulk() {
+    use super::camera::{CAMERA_FRAME_BYTES, UsbUvcCamera};
+    use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
+
+    let mut cam = UsbUvcCamera::new();
+    let dev_res = cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0]), &[]);
+    assert!(matches!(dev_res, ControlResult::DataIn(ref b) if b.len() == 18 && b[8] == 0xf4 && b[9] == 0x46));
+    let cfg_res = cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x02, 0, 0, 0xff, 0]), &[]);
+    assert!(matches!(cfg_res, ControlResult::DataIn(ref b) if b.len() == 159));
+    let probe = cam.handle_control(SetupPacket::from_bytes([0xa1, 0x81, 0x00, 0x01, 0x01, 0x00, 26, 0]), &[]);
+    let probe_bytes = match probe {
+        ControlResult::DataIn(b) => b,
+        other => panic!("unexpected probe reply: {other:?}"),
+    };
+    assert_eq!(probe_bytes.len(), 26);
+    assert_eq!(u32::from_le_bytes(probe_bytes[18..22].try_into().unwrap()), CAMERA_FRAME_BYTES as u32);
+    assert_eq!(
+        cam.handle_control(
+            SetupPacket::from_bytes([0x21, 0x01, 0x00, 0x02, 0x01, 0x00, 26, 0]),
+            &probe_bytes
+        ),
+        ControlResult::Ack
+    );
+    assert_eq!(cam.handle_transfer(0x81, &[], 512), TransferResult::Nak);
+
+    let mut frame = vec![0x5au8; CAMERA_FRAME_BYTES];
+    frame[0] = 0x11;
+    frame[CAMERA_FRAME_BYTES - 1] = 0x99;
+    cam.push_frame(frame);
+    let mut collected = Vec::with_capacity(CAMERA_FRAME_BYTES);
+    let mut saw_eof = false;
+    while !saw_eof {
+        match cam.handle_transfer(0x81, &[], 4096) {
+            TransferResult::Complete(chunk) => {
+                assert_eq!(chunk[0], 2);
+                saw_eof = (chunk[1] & 0x02) != 0;
+                collected.extend_from_slice(&chunk[2..]);
+            }
+            other => panic!("expected frame chunk, got {other:?}"),
+        }
+    }
+    assert_eq!(collected.len(), CAMERA_FRAME_BYTES);
+    assert_eq!(collected[0], 0x11);
+    assert_eq!(collected[CAMERA_FRAME_BYTES - 1], 0x99);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_viewer_on_the_camera_socket_plugs_the_camera_in_and_out() {
     use super::camera::{CAMERA_FRAME_BYTES, CameraSocketServer};
     use std::io::Write as _;
     use std::os::unix::net::UnixStream;
@@ -577,55 +734,6 @@ fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_ne!(xhci.bar_read(0, p3_off, 4) as u32 & PORTSC_CCS, 0);
-
-    // Direct unit check on UVC control descriptors, probe/commit, and bulk frame framing.
-    {
-        use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
-        let mut cam = super::camera::UsbUvcCamera::new();
-        let dev_res = cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0]), &[]);
-        assert!(
-            matches!(dev_res, ControlResult::DataIn(ref b) if b.len() == 18 && b[8] == 0xf4 && b[9] == 0x46)
-        );
-        let cfg_res =
-            cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x02, 0, 0, 0xff, 0]), &[]);
-        assert!(matches!(cfg_res, ControlResult::DataIn(ref b) if b.len() == 159));
-        let probe =
-            cam.handle_control(SetupPacket::from_bytes([0xa1, 0x81, 0x00, 0x01, 0x01, 0x00, 26, 0]), &[]);
-        let probe_bytes = match probe {
-            ControlResult::DataIn(b) => b,
-            other => panic!("unexpected probe reply: {other:?}"),
-        };
-        assert_eq!(probe_bytes.len(), 26);
-        assert_eq!(u32::from_le_bytes(probe_bytes[18..22].try_into().unwrap()), CAMERA_FRAME_BYTES as u32);
-        assert_eq!(
-            cam.handle_control(
-                SetupPacket::from_bytes([0x21, 0x01, 0x00, 0x02, 0x01, 0x00, 26, 0]),
-                &probe_bytes
-            ),
-            ControlResult::Ack
-        );
-        assert_eq!(cam.handle_transfer(0x81, &[], 512), TransferResult::Nak);
-
-        let mut frame = vec![0x5au8; CAMERA_FRAME_BYTES];
-        frame[0] = 0x11;
-        frame[CAMERA_FRAME_BYTES - 1] = 0x99;
-        cam.push_frame(frame);
-        let mut collected = Vec::with_capacity(CAMERA_FRAME_BYTES);
-        let mut saw_eof = false;
-        while !saw_eof {
-            match cam.handle_transfer(0x81, &[], 4096) {
-                TransferResult::Complete(chunk) => {
-                    assert_eq!(chunk[0], 2);
-                    saw_eof = (chunk[1] & 0x02) != 0;
-                    collected.extend_from_slice(&chunk[2..]);
-                }
-                other => panic!("expected frame chunk, got {other:?}"),
-            }
-        }
-        assert_eq!(collected.len(), CAMERA_FRAME_BYTES);
-        assert_eq!(collected[0], 0x11);
-        assert_eq!(collected[CAMERA_FRAME_BYTES - 1], 0x99);
-    }
 
     // Stream one full frame over camera.sock, verify disconnect detaches Port 3 cleanly.
     let frame = vec![0x33u8; CAMERA_FRAME_BYTES];

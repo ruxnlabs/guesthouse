@@ -2,20 +2,23 @@
 //! Unprivileged non-blocking BSD socket creation, configuration, and datagram I/O helpers.
 
 use crate::net::reach::OutboundInterface;
-use crate::shm::{c_path, set_cloexec, set_nonblock, set_nosigpipe, verify_peer_uid};
+pub(super) use crate::shm::verify_peer_uid;
+use crate::shm::{c_path, set_cloexec, set_nonblock, set_nosigpipe};
 use std::io;
 use std::mem::size_of;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+pub(super) use libc::uid_t as PeerUid;
 
 /// Host BSD socket SO_SNDBUF / SO_RCVBUF hint (1 MiB).
 const HOST_SOCK_BUF_BYTES: libc::c_int = 1024 * 1024;
 
 pub(super) enum TcpTarget {
     V4(Ipv4Addr, u16),
-    V6(Ipv6Addr, u16),
+    V6(SocketAddrV6),
     Unix(PathBuf),
 }
 
@@ -106,7 +109,7 @@ pub(super) fn open_tcp_client(
                 if err.raw_os_error() == Some(libc::EINPROGRESS) { Ok((fd, true)) } else { Err(err) }
             }
         }
-        TcpTarget::V6(ip, port) => {
+        TcpTarget::V6(address) => {
             let fd = open_outbound(libc::AF_INET6, libc::SOCK_STREAM, 0, only_through)?;
             configure_tcp_stream_fd(fd.as_raw_fd())?;
 
@@ -117,8 +120,9 @@ pub(super) fn open_tcp_client(
                 sa.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
             }
             sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_port = port.to_be();
-            sa.sin6_addr = libc::in6_addr { s6_addr: ip.octets() };
+            sa.sin6_port = address.port().to_be();
+            sa.sin6_addr = libc::in6_addr { s6_addr: address.ip().octets() };
+            sa.sin6_scope_id = address.scope_id();
 
             // SAFETY: `sa` is initialized for `sizeof(sockaddr_in6)` bytes.
             let rc = unsafe {
@@ -140,9 +144,7 @@ pub(super) fn open_tcp_client(
 }
 
 fn open_unix_client(path: &Path) -> io::Result<(OwnedFd, bool)> {
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let my_uid = unsafe { libc::geteuid() };
-    open_unix_client_with_expected_uid(path, my_uid)
+    open_unix_client_with_expected_uid(path, own_uid())
 }
 
 pub(super) fn open_unix_client_with_expected_uid(
@@ -313,6 +315,61 @@ pub(super) fn open_icmp_v4_dgram(only_through: Option<&OutboundInterface>) -> io
     set_cloexec(fd.as_raw_fd())?;
     set_nonblock(fd.as_raw_fd())?;
     Ok(fd)
+}
+
+/// The next connection to `listener`. Whoever takes it configures it.
+pub(super) fn accept_tcp(listener: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: null sockaddr/len is valid for `accept`.
+    let raw = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly accepted socket fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// How a connection that was still being made turned out.
+pub(super) fn connect_result(fd: RawFd) -> io::Result<()> {
+    let mut so_err: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `so_err` is valid mutable `c_int` of length `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut so_err as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if so_err == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(so_err)) }
+}
+
+pub(super) fn send_some(fd: RawFd, data: &[u8]) -> io::Result<usize> {
+    // SAFETY: `data` is readable for its length, and a peer that has gone raises no signal.
+    let n = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), crate::shm::SEND_FLAGS) };
+    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+pub(super) fn recv_some(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is writable for its length.
+    let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+/// Tells the peer that nothing more comes, and still reads.
+pub(super) fn end_sending(fd: RawFd) {
+    // SAFETY: `shutdown` takes only scalar arguments.
+    unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+}
+
+/// The user this process runs as, which the peer of a Unix socket has to be too.
+pub(super) fn own_uid() -> PeerUid {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
 }
 
 pub(super) fn sendto_addr(fd: RawFd, data: &[u8], addr: SocketAddr) -> io::Result<usize> {

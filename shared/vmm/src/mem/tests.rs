@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
+use crate::os::SUPERPAGE_ALIGN;
 
 #[test]
 fn atomic_guest_copies_and_zero_preserve_unaligned_edges() {
@@ -24,6 +25,18 @@ fn atomic_guest_copies_and_zero_preserve_unaligned_edges() {
             assert_eq!(actual, expected);
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn zero_all_clears_both_spans() {
+    let mem = GuestMemory::new_split(0, 32 << 20, 1 << 32, 64 << 20).unwrap();
+    let ends = [0, (32 << 20) - 8, 1 << 32, (1 << 32) + (32 << 20) - 8];
+    for gpa in ends {
+        mem.write_u64_le(gpa, u64::MAX).unwrap();
+    }
+    assert_eq!(mem.zero_all(), 64 << 20);
+    assert_eq!(ends.map(|gpa| mem.read_u64_le(gpa)), [Some(0); 4]);
 }
 
 #[cfg(target_os = "linux")]
@@ -53,7 +66,7 @@ fn zero_all_clears_both_spans_without_allocating_untouched_or_ballooned_pages() 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn zero_all_waits_for_a_transfer_in_flight() {
     let mem = Arc::new(GuestMemory::new_shm(0, host_page_size()).unwrap());
@@ -90,6 +103,7 @@ fn shm_guest_memory_read_write_bounds_and_slices() {
     assert_eq!(mem.size(), size);
     assert_eq!(mem.end_ipa(), RAM_BASE + size as u64);
     assert_eq!((mem.host_ptr() as usize) % host_page_size(), 0);
+    #[cfg(unix)]
     assert!(mem.as_raw_fd() >= 0);
 
     // Read/write bytes & unaligned little-endian values (exercising atomic head/word/tail paths).
@@ -229,6 +243,7 @@ fn discard_range_handles_resident_and_non_resident_pages_on_shm() {
     assert!(mem.discard_range(RAM_BASE + size as u64, host_page_size()).is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn file_backed_guest_memory_in_temp_dir() {
     let dir = tempfile::tempdir().unwrap();
@@ -243,33 +258,22 @@ fn default_guest_memory_supports_shared_fd_mapping_and_discard() {
     let mem = GuestMemory::new(size).expect("anonymous shared memory allocation");
     assert_eq!(mem.base_ipa(), RAM_BASE);
 
-    // Simulate a peer process mapping the shared SHM fd received via SCM_RIGHTS.
-    // SAFETY: `mem.as_raw_fd()` is an open shared memory fd sized to `size` bytes.
-    let peer_ptr = unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            mem.as_raw_fd(),
-            0,
-        )
-    };
-    assert_ne!(peer_ptr, libc::MAP_FAILED);
+    // Simulate a peer process mapping the shared memory it was handed.
+    // SAFETY: it is open and has `size` bytes.
+    let peer = unsafe { crate::os::map_guest_ram(mem.as_raw_object(), size) }.unwrap();
 
     mem.write_u64_le(RAM_BASE + 0x40, 0xfeed_face_cafe_beef).unwrap();
-    // SAFETY: `peer_ptr` maps the same `size`-byte SHM object as `mem`.
-    let observed = unsafe { core::ptr::read_unaligned(peer_ptr.cast::<u8>().add(0x40).cast::<u64>()) };
+    // SAFETY: `peer` maps the same `size`-byte object as `mem`.
+    let observed = unsafe { core::ptr::read_unaligned(peer.as_ptr().add(0x40).cast::<u64>()) };
     assert_eq!(u64::from_le(observed), 0xfeed_face_cafe_beef);
 
-    // SAFETY: clean up peer test mapping.
-    unsafe {
-        libc::munmap(peer_ptr, size);
-    }
+    // SAFETY: nothing uses the peer's mapping any more.
+    unsafe { crate::os::unmap_guest_ram(peer, size) };
 
     assert_eq!(mem.discard_range(RAM_BASE, size), Some(size));
 }
 
+#[cfg(unix)]
 #[test]
 fn shm_and_file_backed_guest_memory_set_fd_cloexec() {
     let shm_mem = GuestMemory::new_shm(RAM_BASE, 2 * host_page_size()).unwrap();
@@ -318,8 +322,11 @@ fn guest_memory_superpage_2mib_alignment_and_shm_roundtrip() {
     );
     // Verify edges of the trimmed mapping are readable/writable, FD_CLOEXEC is set,
     // SCM_RIGHTS peer mapping sees writes, and discard_range succeeds cleanly.
-    let flags = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_GETFD) };
-    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    #[cfg(unix)]
+    {
+        let flags = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
     mem.write_u64_le(RAM_BASE, 0x0102_0304_0506_0708).unwrap();
     mem.write_u64_le(RAM_BASE + size as u64 - 8, 0xfeed_face_dead_beef).unwrap();
     assert_eq!(mem.read_u64_le(RAM_BASE), Some(0x0102_0304_0506_0708));
@@ -385,4 +392,32 @@ fn guest_memory_from_sealed_memfd_split_validates_seals_and_size() {
     let unsealed_fd = unsafe { OwnedFd::from_raw_fd(raw) };
     assert_eq!(unsafe { libc::ftruncate(raw, total_size as libc::off_t) }, 0);
     assert!(GuestMemory::from_sealed_memfd_split(0, low_limit, high_base, total_size, unsealed_fd).is_err());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_place_that_is_watched_shows_what_is_written_and_its_memory_is_not_closed_meanwhile() {
+    let page = host_page_size();
+    let mem = Arc::new(GuestMemory::new_shm(0, page).unwrap());
+    let watched = mem.u16_at(6).unwrap();
+    for written in [1u16, 0x00ff, 0x0100] {
+        mem.write_bytes(6, &written.to_le_bytes()).unwrap();
+        assert_eq!(u16::from_le(watched.load(Ordering::Relaxed)), written);
+    }
+    let closing = {
+        let mem = Arc::clone(&mem);
+        std::thread::spawn(move || {
+            mem.set_smm_dma_exclusions(false, Some((0, 4096)));
+            mem.drain_inflight_dma();
+        })
+    };
+    while !mem.dma_drain_pending() {
+        std::thread::yield_now();
+    }
+    assert!(mem.u16_at(6).is_none(), "it is closed for who comes now");
+    assert!(!closing.is_finished());
+    drop(watched);
+    closing.join().unwrap();
+    mem.set_smm_dma_exclusions(false, None);
+    assert!(mem.u16_at(7).is_none() && mem.u16_at(page as u64).is_none());
 }

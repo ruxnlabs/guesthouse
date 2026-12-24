@@ -40,7 +40,8 @@
 
 use guesthouse_control::client::Unreached;
 use guesthouse_control::{
-    AdapterInfo, Bridging, Card, CardInfo, Forward, HyperV, Machine, NetworkMode, SnapshotInfo, State, System,
+    AdapterInfo, Bridging, Card, CardInfo, Forward, HyperV, Machine, NativeVmm, NetworkMode, SnapshotInfo,
+    State, System, VmmBackend,
 };
 use guesthouse_ui::ThemeFlavor;
 
@@ -575,6 +576,7 @@ fn status() -> Status {
             Vec::new()
         },
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
         ssh_port: (system == System::Linux).then_some(2201),
         size_gb: Some(256),
         folder: std::path::PathBuf::from(r"C:\ProgramData\Guesthouse\machines"),
@@ -647,6 +649,7 @@ fn status() -> Status {
             ],
             hyper_v: HyperV::On,
         },
+        native_vmm: NativeVmm { available: true, reason: None },
     }
 }
 
@@ -733,6 +736,7 @@ fn new_machine(main: &mut Main, state: &str) {
                 kind: kind.to_owned(),
                 name: String::new(),
                 mounted: mounted.iter().map(|at| (*at).to_owned()).collect(),
+                ..HostPartition::default()
             };
             main.form.drives = Some(Ok(vec![HostDrive {
                 number: 1,
@@ -743,7 +747,7 @@ fn new_machine(main: &mut Main, state: &str) {
                     partition(2, 1_000_204_886_016, "Linux root", &[]),
                     partition(3, 999_656_177_664, "Windows data", &["E:"]),
                 ],
-                windows: false,
+                ..HostDrive::default()
             }]));
             main.form.choose_partition(1, 1, true);
         }

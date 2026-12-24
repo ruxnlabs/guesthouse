@@ -2,7 +2,10 @@
 //! sends with a failure, which says far more than the code does.
 
 use std::fmt;
-use windows_sys::Win32::Foundation::{E_ACCESSDENIED, ERROR_ACCESS_DENIED, GetLastError, WIN32_ERROR};
+use windows_sys::Win32::Foundation::{
+    E_ACCESSDENIED, ERROR_ACCESS_DENIED, ERROR_FILE_CORRUPT, ERROR_VHD_CHILD_PARENT_ID_MISMATCH,
+    GetLastError, WIN32_ERROR,
+};
 use windows_sys::core::HRESULT;
 
 #[derive(Debug)]
@@ -19,7 +22,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 const FACILITY_WIN32: u32 = 7;
 
 pub(crate) fn hresult_from_win32(error: WIN32_ERROR) -> HRESULT {
-    if error == 0 { 0 } else { ((error & 0xFFFF) | (FACILITY_WIN32 << 16) | 0x8000_0000) as HRESULT }
+    // Those of virtual disks are HRESULTs already. Folded, "another parent" would read as "out of memory".
+    if error as HRESULT <= 0 {
+        return error as HRESULT;
+    }
+    ((error & 0xFFFF) | (FACILITY_WIN32 << 16) | 0x8000_0000) as HRESULT
 }
 
 impl Error {
@@ -41,6 +48,21 @@ impl Error {
 
     pub fn access_denied(&self) -> bool {
         self.code == E_ACCESSDENIED || self.code == hresult_from_win32(ERROR_ACCESS_DENIED)
+    }
+
+    /// Whether it's Win32's `error`.
+    pub(crate) fn is_win32(&self, error: WIN32_ERROR) -> bool {
+        self.code == hresult_from_win32(error)
+    }
+
+    /// Whether a file was read and what it holds is damaged, or isn't what it should be.
+    pub fn is_damaged(&self) -> bool {
+        self.code == hresult_from_win32(ERROR_FILE_CORRUPT)
+    }
+
+    /// Whether a differencing disk didn't open as its parent has another identity than the one it names.
+    pub fn parent_is_another(&self) -> bool {
+        self.code == ERROR_VHD_CHILD_PARENT_ID_MISMATCH as HRESULT
     }
 }
 

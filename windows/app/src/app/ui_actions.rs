@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use guesthouse_control::{Card, NetworkMode};
+use guesthouse_control::{Card, NetworkMode, VmmBackend};
 use guesthouse_ui::{TextFieldId, UiAction};
 
 use super::*;
@@ -149,6 +149,12 @@ impl Main {
             UiAction::HardwareToggleNested => {
                 self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
             }
+            UiAction::HardwareToggleNative => self.edit(|d| {
+                d.vmm_backend = match d.vmm_backend {
+                    VmmBackend::HyperV => VmmBackend::Native,
+                    VmmBackend::Native => VmmBackend::HyperV,
+                }
+            }),
             UiAction::UndoMachineSettings => self.update(Message::UndoSettings),
             UiAction::SaveHardware => self.save_settings(),
             UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),
@@ -208,6 +214,11 @@ impl Main {
             UiAction::AskDriveSetup { remove } => {
                 if let Some(name) = self.selected.clone() {
                     self.drive_message(drive_setup::DriveMessage::Ask(name, remove));
+                }
+            }
+            UiAction::ConfirmDrive => {
+                if let Some(name) = self.selected.clone() {
+                    self.drive_message(drive_setup::DriveMessage::AskConfirm(name));
                 }
             }
             UiAction::RecheckDrive => {
@@ -315,6 +326,8 @@ impl Main {
             self.update(Message::DeleteAnswered(confirmed));
         } else if self.force_ask.is_some() {
             self.update(Message::ForceStopAnswered(confirmed));
+        } else if self.drive_confirm.is_some() {
+            self.drive_message(drive_setup::DriveMessage::ConfirmAnswered(confirmed));
         } else if self.drive_ask.is_some() {
             self.drive_message(drive_setup::DriveMessage::Answered(confirmed));
         } else if self.snapshot_ask.is_some() {

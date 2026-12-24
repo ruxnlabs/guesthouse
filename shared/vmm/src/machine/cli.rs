@@ -3,7 +3,7 @@
 
 use super::{
     BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskCowMode, DiskSpec,
-    GuestOs, HypervMode, MachineConfig, SmmMode,
+    GuestOs, HypervMode, MachineConfig, NetCard, SmmMode,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
@@ -20,7 +20,13 @@ const DEFAULT_WINDOWS_PVG_SLOT: u8 = 0x06;
 pub enum CliParseOutcome {
     Version,
     Help,
-    ProbeKvm { json: bool },
+    ProbeKvm {
+        json: bool,
+    },
+    /// Make the state of a new built-in TPM in this file.
+    NewTpmState(PathBuf),
+    /// The same for a full one.
+    NewFullTpmState(PathBuf),
     Run(Box<MachineConfig>),
 }
 
@@ -82,6 +88,17 @@ impl MachineConfig {
                 }
                 "--code" => cfg.code_path = PathBuf::from(next_val("--code", &mut iter)?),
                 "--vars" => cfg.vars_path = PathBuf::from(next_val("--vars", &mut iter)?),
+                "--uefi-vars" => {
+                    cfg.uefi_vars = Some(PathBuf::from(next_val("--uefi-vars", &mut iter)?));
+                }
+                "--secure-boot" => {
+                    cfg.secure_boot.on =
+                        parse_bool_flag("--secure-boot", &next_val("--secure-boot", &mut iter)?)?;
+                }
+                "--unlock-secure-boot-keys" => {
+                    let v = next_val("--unlock-secure-boot-keys", &mut iter)?;
+                    cfg.secure_boot.keys_unlocked = parse_bool_flag("--unlock-secure-boot-keys", &v)?;
+                }
                 "--disk" => {
                     cfg.disks.push(DiskSpec::from_path(PathBuf::from(next_val("--disk", &mut iter)?)))
                 }
@@ -136,6 +153,7 @@ impl MachineConfig {
                     let v = next_val("--no-net", &mut iter)?;
                     cfg.no_net = parse_bool_flag("--no-net", &v)?;
                 }
+                "--net-card" => cfg.net_card = NetCard::parse(&next_val("--net-card", &mut iter)?)?,
                 "--mac" => {
                     let v = next_val("--mac", &mut iter)?;
                     cfg.mac = parse_mac(&v)?;
@@ -206,6 +224,22 @@ impl MachineConfig {
                 "--tpm-builtin" => {
                     let v = next_val("--tpm-builtin", &mut iter)?;
                     tpm_builtin_opt = Some(parse_bool_flag("--tpm-builtin", &v)?);
+                }
+                "--tpm-program" => {
+                    cfg.tpm_program = Some(PathBuf::from(next_val("--tpm-program", &mut iter)?));
+                }
+                "--tpm-handles" => {
+                    cfg.tpm_handles = Some(next_val("--tpm-handles", &mut iter)?);
+                }
+                "--tpm-state" => {
+                    cfg.tpm_state = Some(PathBuf::from(next_val("--tpm-state", &mut iter)?));
+                }
+                "--new-tpm-state" => {
+                    return Ok(CliParseOutcome::NewTpmState(next_val("--new-tpm-state", &mut iter)?.into()));
+                }
+                "--new-full-tpm-state" => {
+                    let path = next_val("--new-full-tpm-state", &mut iter)?;
+                    return Ok(CliParseOutcome::NewFullTpmState(path.into()));
                 }
                 "--pvg-slot" => {
                     let v = next_val("--pvg-slot", &mut iter)?;
@@ -283,6 +317,13 @@ impl MachineConfig {
                     let v = next_val("--net-host-loopback", &mut iter)?;
                     cfg.net_host_loopback = parse_bool_flag("--net-host-loopback", &v)?;
                 }
+                "--net-restrict" => {
+                    let v = next_val("--net-restrict", &mut iter)?;
+                    cfg.net_restrict = parse_bool_flag("--net-restrict", &v)?;
+                }
+                "--net-helper-handles" => {
+                    cfg.net_helper_handles = Some(next_val("--net-helper-handles", &mut iter)?);
+                }
                 "--net-guestfwd" => {
                     let v = next_val("--net-guestfwd", &mut iter)?;
                     cfg.net_guestfwds.push(parse_net_guestfwd(&v)?);
@@ -334,6 +375,11 @@ impl MachineConfig {
                 }
                 "--frame-sock" => {
                     cfg.frame_sock = Some(PathBuf::from(next_val("--frame-sock", &mut iter)?));
+                }
+                "--frame-memory" => {
+                    let v = next_val("--frame-memory", &mut iter)?;
+                    let number = v.parse().map_err(|e| format!("invalid --frame-memory '{v}': {e}"))?;
+                    cfg.frame_memory = Some(number);
                 }
                 "--kvm-fd" => {
                     let v = next_val("--kvm-fd", &mut iter)?;
@@ -574,9 +620,16 @@ Options:
   --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
-  --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
+  --uefi-vars <path>              Such a file kept outside of the guest, for firmware built with QEMU_PV_VARS
+                                  (Windows hosts only, instead of --vars)
+  --secure-boot <0|1>             With --uefi-vars: whether Secure Boot is on, once there is a platform key. The
+                                  guest can't change it (default: 1)
+  --unlock-secure-boot-keys <0|1> With --uefi-vars: let the firmware's setup screen change the keys without a
+                                  signature, until this process ends (default: 0)
+  --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
-                                  \"cow\", \"flush\" and, for a host drive left open, {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\" are Linux only
+                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
+                                  for a host drive left open, is Linux only
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
@@ -593,6 +646,8 @@ Options:
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)
   --no-net <0|1>                  Disable networking (omit 00:01.0 virtio-net-pci; default: 0)
+  --net-card <virtio|hyperv>      The guest's network card. Windows brings a driver along for hyperv, which is on
+                                  the VMBus and needs --hyperv (Windows, default: virtio)
   --mac <xx:xx:xx:xx:xx:xx>       Guest MAC address
   --hostfwd <tcp|udp:host:guest>  Forward 127.0.0.1:host -> 10.0.2.15:guest (repeatable)
   --mtu <bytes>                   NIC MTU (default: 32768 with Kosm-Net, else 1500)
@@ -600,9 +655,21 @@ Options:
   --fw-cfg-file <opt/...=path>    Register fw_cfg file loaded pre-jail with O_NOFOLLOW, <= 1 MiB (repeatable)
   --fw-cfg-string <opt/...=val>   Register fw_cfg string entry under opt/ (repeatable)
   --tso <0|1>                     Enable Apple Silicon ACTLR_EL1.EnTSO (default: 1)
-  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1)
+  --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, not there on Windows)
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
   --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
+  --tpm-program <path>            Attach the full TPM 2.0, which Windows guests need: guesthouse-tpm.exe, started
+                                  for this machine in a jail of its own (Windows hosts only). It needs
+                                  --tpm-state, with a file that --new-full-tpm-state made, and doesn't go with
+                                  --require-sandbox 1, which takes --tpm-handles
+  --tpm-handles <list>            Handles of a full TPM that is running already, by number (Windows)
+  --tpm-state <path>              Keep the TPM's state in this file from one start to the next
+                                  (Windows hosts only; the file has to be there, see --new-tpm-state). It is
+                                  refused if other accounts may open it. An old copy put back in its place
+                                  isn't noticed: the TPM is then again what it was
+  --new-tpm-state <path>          Make that file for a new built-in TPM and exit. One that is there is left
+                                  alone. Only the system, administrators and its owner may open it
+  --new-full-tpm-state <path>     The same for --tpm-program. Neither TPM can read the other's file
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
   --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
   --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd
@@ -624,6 +691,8 @@ Options:
   --fs-cache-ms <ms>              Kosm-FS metadata cache timeout in ms (default: 5000)
   --net-queues <N>                Kosm-Net queue pairs (1..=4, default: 2)
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
+  --net-restrict <0|1>            Let the guest reach nothing and only answer forwards (Windows, default: 0)
+  --net-helper-handles <list>     Handles of a net helper that is running already, by number (Windows)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
   --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
   --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)
@@ -631,18 +700,24 @@ Options:
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
   --console-log <path>            Serial console log file path (up to 16 MiB; on Linux with its newest end, on a Mac appended to)
-  --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid)
+  --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid); on Windows COM1
+                                  on a pipe, by its full name, \\\\.\\pipe\\...
   --virtio-serial <0|1>           Linux: attach a virtio-serial-pci controller, also without a port (default: 0)
   --virtio-serial-port <name=sock> Linux: named port on that controller, served on a Unix socket (0600; repeatable)
-  --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock)
+  --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock); on Windows a pipe's
+                                  full name, and no default
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
-  --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0)
+  --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0);
+                                  on Windows it also has to be started in a container of its own
   --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)
   --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
-  --disk-cow <mode>               Throwaway disk CoW mode, Linux only: off | auto | reflink | overlay (default: off).
+  --disk-cow <mode>               Throwaway disk CoW mode, not on macOS: off | auto | reflink | overlay (default: off).
                                   Writes go to a nameless file beside the image, or to a disk spec's \"scratch_fd\"
-  --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid)
-  --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path
+  --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid); on Windows
+                                  a pipe's full name
+  --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path; on Windows a pipe's full name,
+                                  for the firmware's and the boot's picture
+  --frame-memory <number>         Handle of the memory that viewers read the picture from (Windows, in a sandbox)
   --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
   --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
   --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation

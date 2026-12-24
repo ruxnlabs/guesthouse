@@ -94,20 +94,19 @@ pub(super) struct Contact {
 }
 
 impl Bus {
-    pub fn drain(&mut self, synic: &dyn SynicBackend) -> Result<(), u16> {
+    /// Send what waits for the guest, as far as there is room. No call of the guest fails for what is left: its own
+    /// message was carried out before this. Says whether the guest has the interrupt masked or turned off. It won't
+    /// tell when it takes messages again, so somebody has to try later. After [`VmmError::Busy`] it does tell.
+    #[must_use]
+    pub fn drain(&mut self, synic: &dyn SynicBackend) -> bool {
         while let Some((vp, msg)) = self.pending.front() {
             match synic.post_message(*vp, VMBUS_MESSAGE_SINT, HV_MESSAGE_TYPE_VMBUS, msg) {
-                Ok(()) => {
-                    self.pending.pop_front();
-                }
-                Err(VmmError::Busy) => break,
-                Err(_) => {
-                    self.pending.pop_front();
-                    return Err(HV_STATUS_INVALID_PARAMETER);
-                }
+                Err(VmmError::Busy) => return false,
+                Err(VmmError::NoDevice) => return true,
+                _ => drop(self.pending.pop_front()),
             }
         }
-        Ok(())
+        false
     }
 
     fn offered(&self, relid: u32) -> bool {
@@ -181,6 +180,8 @@ impl Bus {
             open_id: le32(msg, 12),
             gpadl,
             vp,
+            buffers: self.gpadls.ready(),
+            late: self.late.clone(),
             user_data: msg[28..148].try_into().unwrap(),
         };
         offer.open = Some(Binding::open(
@@ -304,10 +305,11 @@ impl VmbusBridge {
 
     pub(super) fn hypercall(&self, call: HypercallInfo) -> Result<(), u16> {
         let fast = call.input & FAST != 0;
-        if call.input >> 17 != 0 {
-            return Err(HV_STATUS_INVALID_HYPERCALL_INPUT);
-        }
         match call.input as u16 {
+            // Only for the calls there are. Any other is unknown, whatever else its input says.
+            HVCALL_POST_MESSAGE | HVCALL_SIGNAL_EVENT if call.input >> 17 != 0 => {
+                Err(HV_STATUS_INVALID_HYPERCALL_INPUT)
+            }
             HVCALL_POST_MESSAGE => {
                 if fast {
                     return Err(HV_STATUS_INVALID_HYPERCALL_INPUT);
@@ -326,7 +328,10 @@ impl VmbusBridge {
                     return Err(HV_STATUS_INVALID_CONNECTION_ID);
                 }
                 bus.control(self, connection, &post[16..16 + size])?;
-                bus.drain(self.synic.as_ref())
+                if bus.drain(self.synic.as_ref()) {
+                    bus.late.ask();
+                }
+                Ok(())
             }
             HVCALL_SIGNAL_EVENT => {
                 let input = if fast || call.signal_event_inlined {
@@ -341,7 +346,7 @@ impl VmbusBridge {
                     self.bus.lock().unwrap().binding(input as u32).ok_or(HV_STATUS_INVALID_CONNECTION_ID)?;
                 // KVM normally consumes registered events in-kernel. Any
                 // signal exiting to userspace still needs to reach the device.
-                binding.notify();
+                binding.signal();
                 Ok(())
             }
             _ => Err(HV_STATUS_INVALID_HYPERCALL_CODE),

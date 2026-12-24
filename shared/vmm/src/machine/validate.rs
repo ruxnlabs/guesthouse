@@ -43,7 +43,7 @@ impl MachineConfig {
             let label = self.ipa_bits.unwrap_or(crate::layout::IPA_BITS);
             return Err(format!("--memory-mb {} exceeds {label}-bit IPA RAM ceiling", self.memory_mb));
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         {
             if self.kernel.is_none() && self.code_path.as_os_str().is_empty() {
                 return Err("either --kernel <bzImage> or --code <OVMF_CODE.fd> is required".to_string());
@@ -63,7 +63,10 @@ impl MachineConfig {
                 );
             }
         }
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(not(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(windows, target_arch = "x86_64")
+        )))]
         {
             if self.code_path.as_os_str().is_empty() {
                 return Err("--code <edk2-aarch64-code.fd> is required".to_string());
@@ -71,6 +74,17 @@ impl MachineConfig {
             if self.vars_path.as_os_str().is_empty() {
                 return Err("--vars <vars.fd> is required".to_string());
             }
+        }
+        if self.uefi_vars.is_some() {
+            if !cfg!(windows) {
+                return Err("--uefi-vars is there on Windows hosts only".to_string());
+            }
+            if self.kernel.is_some() || !self.vars_path.as_os_str().is_empty() {
+                return Err("--uefi-vars takes the place of --vars and needs --code".to_string());
+            }
+        } else if self.secure_boot != SecureBoot::default() {
+            // Without that device nobody would follow them.
+            return Err("--secure-boot and --unlock-secure-boot-keys need --uefi-vars".to_string());
         }
         if let Some(ref spec) = self.cpu_pin
             && spec.trim().is_empty()
@@ -231,12 +245,20 @@ impl MachineConfig {
         {
             return Err("--frame-sock path must not be empty".to_string());
         }
+        if self.frame_memory.is_some() {
+            if !cfg!(windows) {
+                return Err("--frame-memory is only taken on Windows".to_string());
+            }
+            if self.frame_sock.is_none() {
+                return Err("--frame-memory requires --frame-sock <path>".to_string());
+            }
+        }
         if let Some(ref p) = self.input_sock {
             if p.as_os_str().is_empty() {
                 return Err("--input-sock path must not be empty".to_string());
             }
-            if !cfg!(target_os = "linux") {
-                return Err("--input-sock is only served on Linux".to_string());
+            if !cfg!(any(target_os = "linux", windows)) {
+                return Err("--input-sock is only served on Linux and Windows".to_string());
             }
         }
         if !(1..=31).contains(&self.pvg_slot) {
@@ -249,6 +271,77 @@ impl MachineConfig {
         }
         if self.tpm_socket.is_some() && self.tpm_builtin {
             return Err("--tpm-socket and --tpm-builtin 1 are mutually exclusive".to_string());
+        }
+        if self.net_restrict && !cfg!(windows) {
+            return Err(
+                "--net-restrict is only taken on Windows, elsewhere the net helper has it".to_string()
+            );
+        }
+        if self.tpm_handles.is_some() {
+            if !cfg!(windows) {
+                return Err("--tpm-handles is only taken on Windows".to_string());
+            }
+            let others = [
+                ("--tpm-program", self.tpm_program.is_some()),
+                ("--tpm-builtin 1", self.tpm_builtin),
+                ("--tpm-socket", self.tpm_socket.is_some()),
+                // Its state is nothing the VMM should know of.
+                ("--tpm-state", self.tpm_state.is_some()),
+            ];
+            if let Some((option, _)) = others.iter().find(|(_, there)| *there) {
+                return Err(format!("--tpm-handles conflicts with {option}"));
+            }
+        }
+        if self.tpm_program.is_some() {
+            if self.tpm_builtin || self.tpm_socket.is_some() {
+                return Err("--tpm-program is a TPM of its own, and goes with neither --tpm-builtin 1 nor \
+                     --tpm-socket"
+                    .to_string());
+            }
+            if self.tpm_state.is_none() {
+                return Err(
+                    "--tpm-program needs --tpm-state. Its file is made with --new-full-tpm-state".to_string()
+                );
+            }
+            if self.require_sandbox {
+                return Err(
+                    "--tpm-program doesn't go with --require-sandbox 1: that takes a container, and in one \
+                     the VMM can start no other program. Whoever starts it there starts the TPM too, and hands \
+                     it over with --tpm-handles"
+                        .to_string(),
+                );
+            }
+        } else if self.tpm_state.is_some() && !self.tpm_builtin {
+            return Err("--tpm-state needs --tpm-builtin 1 or --tpm-program".to_string());
+        }
+        if self.tpm_state.is_some() && !cfg!(windows) {
+            return Err("--tpm-state is only there on Windows: nothing keeps a second VM off the file \
+                 elsewhere"
+                .to_string());
+        }
+        if self.net_helper_handles.is_some() {
+            if !cfg!(windows) {
+                return Err("--net-helper-handles is only taken on Windows".to_string());
+            }
+            // Its helper was told these when it was started.
+            let told = [
+                ("--hostfwd", !self.hostfwds.is_empty()),
+                ("--net-restrict 1", self.net_restrict),
+                ("--net-host-loopback 1", self.net_host_loopback),
+                ("--no-net 1", self.no_net),
+                ("--kosm-bus containing 'net'", self.kosm_net_active()),
+            ];
+            if let Some((option, _)) = told.iter().find(|(_, there)| *there) {
+                return Err(format!("--net-helper-handles conflicts with {option}"));
+            }
+        }
+        if self.net_card == NetCard::HyperV {
+            if !cfg!(windows) {
+                return Err("--net-card hyperv is only there on Windows yet".to_string());
+            }
+            if !self.hyperv_enabled() {
+                return Err("--net-card hyperv is on Hyper-V's VMBus, and needs --hyperv on".to_string());
+            }
         }
         if self.no_net && self.kosm_net_active() {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
@@ -327,8 +420,9 @@ impl MachineConfig {
         if self.sound_microphone && self.sound_sock.is_none() {
             return Err("--sound-microphone 1 requires --sound-sock <path>".to_string());
         }
-        if self.sound_sock.is_some() && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err("--sound-sock is for x86_64 Linux hosts only".to_string());
+        if self.sound_sock.is_some() && !cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows)))
+        {
+            return Err("--sound-sock is for x86_64 Linux and Windows hosts only".to_string());
         }
         self.virtio_serial.validate()?;
         match (&self.link_net_helper_sock, self.link_net_mac) {

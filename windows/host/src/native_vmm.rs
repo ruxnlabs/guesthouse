@@ -1,0 +1,381 @@
+//! A machine on Guesthouse's own VMM, `guesthouse-vmm`, in place of Hyper-V: its command line, the files it's
+//! let at and the network it needs, and what of the machine's settings the VMM has nothing for on Windows yet.
+//! A machine is refused rather than started without something its settings promise.
+//!
+//! `windows::native_vmm` starts it. Nothing here does, so it builds and is tested on every system.
+
+use crate::firmware_state::{Held, variables};
+use crate::machine::Guest;
+use crate::record::{Record, files_disk};
+use crate::settings::{BootSettings, GpuChoice};
+use crate::snapshots;
+use serde_json::json;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(test)]
+mod tests;
+
+/// The most processors the VMM has for a guest.
+const MOST_PROCESSORS: u32 = 64;
+/// Where a Linux guest's sshd listens on its network.
+const SSH: u16 = 22;
+
+/// Which TPM a Windows guest has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tpm {
+    /// The small one that is built into the VMM. Windows makes no keys in it.
+    BuiltIn,
+    /// The full one, which is a program of its own.
+    Full,
+}
+
+/// How the name of a TPM's state ends.
+pub const TPM_STATE: &str = "tpm";
+
+/// Where the TPM of the machine with this disk keeps its state. That of its Hyper-V one is with the firmware's.
+pub fn tpm_state(disk: &Path) -> PathBuf {
+    disk.with_extension(TPM_STATE)
+}
+
+/// What a guest starts from. It's the same for every machine, and is where Windows lets every container read it,
+/// as the VMM's own program has to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    Firmware(Firmware),
+    /// A Linux kernel, without firmware.
+    Kernel {
+        kernel: PathBuf,
+        initrd: PathBuf,
+        append: String,
+    },
+}
+
+/// The UEFI firmware, as raw images. It's one that leaves its variables to the VMM, as they would be the guest's
+/// to change otherwise, with Secure Boot's keys among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Firmware {
+    pub code: PathBuf,
+    /// The variables that a new machine begins with: none, and Secure Boot's keys.
+    pub empty: PathBuf,
+    pub with_keys: PathBuf,
+}
+
+impl Firmware {
+    /// The one in `folder`, by the names that `windows/firmware/build.ps1` gives its files.
+    pub fn in_folder(folder: &Path) -> Self {
+        Self {
+            code: folder.join("OVMF_CODE.fd"),
+            empty: folder.join("OVMF_VARS.fd"),
+            with_keys: folder.join("OVMF_VARS.secboot.fd"),
+        }
+    }
+
+    /// The variables that a new machine begins with. A machine gets a copy of its own.
+    pub fn first_variables(&self, guest: Guest) -> &Path {
+        if has_secure_boot(guest) { &self.with_keys } else { &self.empty }
+    }
+}
+
+/// Windows has Secure Boot, and Linux hasn't, as on Hyper-V.
+fn has_secure_boot(guest: Guest) -> bool {
+    guest == Guest::Windows
+}
+
+/// Whether the guest can't do without Hyper-V's own devices. Windows brings a driver along for the network card among
+/// them and none for virtio's. Linux only gets the one that keeps its clock right, where this PC can give it that.
+fn needs_hyper_vs_devices(guest: Guest) -> bool {
+    guest == Guest::Windows
+}
+
+/// Where pipes are.
+pub const PIPES: &str = r"\\.\pipe\";
+/// Where a program in a container makes its own, which others open by another name.
+pub const PIPES_INSIDE: &str = r"\\.\pipe\LOCAL\";
+/// What a machine's pipes are called there, where no other machine's are.
+const INSIDE: &str = "machine";
+
+/// The pipes of a running machine, by their full names. The VMM serves them all but the sound's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pipes {
+    /// Where it's asked how it does, and told what to do.
+    pub control: String,
+    /// The guest's picture, for the viewer.
+    pub frames: String,
+    /// The viewer's keyboard and pointer.
+    pub input: String,
+    /// Where the sound helper waits for the VMM.
+    pub sound: String,
+}
+
+impl Pipes {
+    /// Those of the machine called `name`, below `place`. With a new `tag` each time the VMM starts, nobody
+    /// can have taken them, nor wait at one of an earlier start. All their names are made here, as a VMM in a
+    /// container makes them in a place that others know by another name.
+    pub fn new(place: &str, name: &str, tag: &str) -> Self {
+        let pipe = |what| format!("{place}{name}-{what}-{tag}");
+        Self { control: pipe("vmm"), frames: pipe("frames"), input: pipe("input"), sound: pipe("sound") }
+    }
+
+    /// The same for a VMM in a container, whose pipes are at `place`. The sound helper is in none, so its pipe
+    /// is where it always is.
+    pub fn in_a_container(place: &str, name: &str, tag: &str) -> Self {
+        Self { sound: Self::new(PIPES, name, tag).sound, ..Self::new(place, INSIDE, tag) }
+    }
+
+    /// What the VMM's command line has besides for those it serves.
+    pub fn words(&self) -> [&str; 6] {
+        ["--frame-sock", &self.frames, "--input-sock", &self.input, "--vmm-sock", &self.control]
+    }
+
+    /// What it has besides once the sound helper is there. A machine runs without sound if it isn't.
+    pub fn sound_words(&self) -> [&str; 2] {
+        ["--sound-sock", &self.sound]
+    }
+
+    /// The sound helper's command line, for a VMM in `container` if it's in one. It gets no microphone, as
+    /// nobody was asked for one.
+    pub fn sound_helper_line<'a>(&'a self, name: &'a str, container: Option<&'a str>) -> Vec<&'a str> {
+        let container = container.map(|container| ["--container", container]);
+        let line = ["sound-helper", "--sock", &self.sound, "--name", name];
+        line.into_iter().chain(container.into_iter().flatten()).collect()
+    }
+}
+
+/// What the VMM is told beside a machine's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub start: Option<Start>,
+    /// Who has the firmware's variables and the TPM's state of the machine.
+    pub held: Held,
+    /// The one that made the state beside the machine's disk, or makes it for a new machine.
+    pub tpm: Option<Tpm>,
+    /// Whether this PC's Windows can give a guest Hyper-V's own devices.
+    pub can_have_hyper_vs_devices: bool,
+    /// Whether it's started in a jail, where it gets at the machine's files and nothing else.
+    pub has_few_rights: bool,
+    /// Where the VMM keeps what the guest writes on its serial port.
+    pub console_log: PathBuf,
+}
+
+/// What the VMM does with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Reads,
+    Changes,
+}
+
+/// What it takes to run a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Needs {
+    /// The VMM's command line, all but its [`Pipes`] and what its jail has it say.
+    pub line: Vec<OsString>,
+    /// The machine's own files, all that the VMM is let at. They are made by the service, and are in the
+    /// machine's folder, as it's the service that lets a guest's program at them, which may change any file.
+    pub files: Vec<(PathBuf, Use)>,
+    pub network: Option<GuestNetwork>,
+    /// The state of the full TPM, which is another program beside the VMM. It's for that one alone, and so isn't
+    /// among the files.
+    pub tpm: Option<PathBuf>,
+}
+
+/// The guest's network, which another program beside the VMM is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestNetwork {
+    /// Its card's address, which the VMM is told too.
+    pub mac: [u8; 6],
+    /// The ports of this PC that lead to one of the guest's, for this PC alone.
+    pub forwards: Vec<(u16, u16)>,
+}
+
+/// What the VMM needs to run the machine `settings` and `record` describe, or everything that keeps it from
+/// that, in words for the person.
+pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Result<Needs, String> {
+    let missing = missing(settings, record, launch);
+    let start = match &launch.start {
+        Some(start) if missing.is_empty() => start,
+        _ => {
+            let has_lost_its_tpm = has_a_tpm(settings, record) && launch.tpm.is_none();
+            let instead = match launch.held {
+                Held::Own if !has_lost_its_tpm => {
+                    "Hyper-V can't run it instead, as its firmware's settings aren't in a file of Hyper-V's."
+                }
+                Held::Own | Held::Lost => {
+                    "Hyper-V can't run it instead. Going back to a snapshot from after its first start brings back \
+                     what isn't there any more, or putting it beside the disk again."
+                }
+                Held::Nobody | Held::HyperV | Held::Unknown => {
+                    "Turn off Native Backend on its Hardware page, and Hyper-V runs it as before."
+                }
+            };
+            return Err(format!(
+                "Guesthouse's own VMM can't run this machine yet: {}. {instead}",
+                missing.join("; ")
+            ));
+        }
+    };
+    let (mut line, mut files) = (Vec::new(), Vec::new());
+    let mut push = |option: &str, value: OsString| line.extend([option.into(), value]);
+    let mut lets_at = |file: &Path, how: Use| files.push((file.to_owned(), how));
+    push("--guest", if record.guest == Guest::Windows { "windows" } else { "linux" }.into());
+    push("--cpus", settings.processors.to_string().into());
+    push("--memory-mb", settings.memory_mb.to_string().into());
+    // Without it nothing sets the guest's clock after the PC slept, or after a pause.
+    push("--hyperv", if launch.can_have_hyper_vs_devices { "on" } else { "off" }.into());
+    // It runs no guest if it finds that anything of its jail is missing.
+    push("--require-sandbox", "1".into());
+    match start {
+        Start::Firmware(firmware) => {
+            let variables = variables(&settings.disk);
+            push("--code", (&firmware.code).into());
+            push("--uefi-vars", (&variables).into());
+            push("--secure-boot", if has_secure_boot(record.guest) { "1" } else { "0" }.into());
+            // The first disk and no other. The files disk of a Linux guest that is set up still has what starts
+            // its installer, which would empty the machine's own.
+            push("--boot-order", "hd,cd".into());
+            lets_at(&variables, Use::Changes);
+        }
+        Start::Kernel { kernel, initrd, append } => {
+            push("--kernel", kernel.into());
+            push("--initrd", initrd.into());
+            push("--append", append.into());
+        }
+    }
+    // A disk that is made on a snapshot says itself where that is. The VMM is let at the one that it's known to
+    // be made on, whatever it says, as a guest that took a VMM over can have written that.
+    for snapshot in snapshots::chain(&settings.disk)? {
+        lets_at(&snapshot, Use::Reads);
+    }
+    for (disk, read_only) in disks(settings, record) {
+        lets_at(&disk, if read_only { Use::Reads } else { Use::Changes });
+        let path = disk.to_str().ok_or_else(|| format!("{} isn't written in Unicode.", disk.display()))?;
+        push("--disk-spec", json!({"path": path, "read_only": read_only}).to_string().into());
+    }
+    if let Some(installer) = record.installer.as_ref().filter(|_| !record.installed) {
+        push("--cdrom", installer.into());
+        lets_at(installer, Use::Reads);
+    }
+    let tpm = launch.tpm.filter(|_| has_a_tpm(settings, record)).map(|tpm| (tpm, tpm_state(&settings.disk)));
+    if let Some((Tpm::BuiltIn, state)) = &tpm {
+        push("--tpm-builtin", "1".into());
+        push("--tpm-state", state.into());
+        lets_at(state, Use::Changes);
+    }
+    let tpm = tpm.and_then(|(tpm, state)| (tpm == Tpm::Full).then_some(state));
+    let network = if settings.network {
+        let written = record.mac.as_deref().unwrap_or_default();
+        let mac = address(written)
+            .ok_or_else(|| format!("{written:?} isn't an address that a network card can have."))?;
+        push("--mac", written.replace('-', ":").into());
+        if needs_hyper_vs_devices(record.guest) {
+            push("--net-card", "hyperv".into());
+        }
+        Some(GuestNetwork { mac, forwards: forwards(settings, record) })
+    } else {
+        push("--no-net", "1".into());
+        None
+    };
+    // With a keyboard and a tablet on USB, which the viewer's go to.
+    push("--xhci", "1".into());
+    push("--console-log", (&launch.console_log).into());
+    lets_at(&launch.console_log, Use::Changes);
+    if let Some((file, _)) = files.iter().find(|(file, _)| !is_beside(file, &settings.disk)) {
+        return Err(format!("{} isn't in the machine's folder, so the VMM isn't let at it.", file.display()));
+    }
+    Ok(Needs { line, files, network, tpm })
+}
+
+/// A Linux guest has none on Hyper-V either, whatever its settings say.
+pub fn has_a_tpm(settings: &BootSettings, record: &Record) -> bool {
+    record.guest == Guest::Windows && settings.tpm
+}
+
+/// Whether `file` is in the folder that `disk` is in, or in one there.
+fn is_beside(file: &Path, disk: &Path) -> bool {
+    let inside = disk.parent().and_then(|folder| file.strip_prefix(folder).ok());
+    inside.is_some_and(|inside| inside.components().all(|part| matches!(part, Component::Normal(_))))
+}
+
+/// A network card's address, of six bytes with a dash between each two.
+fn address(written: &str) -> Option<[u8; 6]> {
+    let bytes = written.split('-').map(|byte| u8::from_str_radix(byte, 16));
+    bytes.collect::<Result<Vec<u8>, _>>().ok()?.try_into().ok()
+}
+
+/// What keeps the VMM from running the machine on Windows. Each goes from here once the VMM has it.
+fn missing(settings: &BootSettings, record: &Record, launch: &Launch) -> Vec<String> {
+    let too_many = format!("it has more than {MOST_PROCESSORS} processors");
+    let has_firmware = matches!(launch.start, Some(Start::Firmware(_)));
+    [
+        (settings.drive.is_some(), "it starts from this PC's own partitions"),
+        (
+            launch.held == Held::HyperV,
+            "it has run on Hyper-V, which has its firmware's settings and its TPM in a file that only Hyper-V reads",
+        ),
+        (
+            has_firmware && matches!(launch.held, Held::Lost | Held::Unknown),
+            "the file with its firmware's settings isn't beside its disk, and it isn't started with new ones \
+             unless it never ran",
+        ),
+        (
+            is_setting_up(record) && (record.installer.is_none() || !has_files_disk(settings)),
+            "it isn't set up yet, and its installer isn't there",
+        ),
+        (settings.gpu != GpuChoice::None, "it has a graphics card"),
+        (settings.bridge.is_some(), "it's bridged onto a network of this PC's"),
+        (!settings.shares.is_empty(), "it shares folders of this PC's"),
+        (settings.remote_view, "other devices may view its screen"),
+        // No new one takes the place of the one with Windows' keys. That of Hyper-V is named above.
+        (
+            has_a_tpm(settings, record) && launch.tpm.is_none() && launch.held != Held::HyperV,
+            "it has a TPM, which would forget the keys that Windows keeps in it",
+        ),
+        (
+            needs_hyper_vs_devices(record.guest) && !launch.can_have_hyper_vs_devices,
+            "this version of Windows is too old to give it Hyper-V's network card and clock, which Windows needs \
+             there",
+        ),
+        (settings.nested_virtualization, "it may run virtual machines of its own"),
+        (settings.processors > MOST_PROCESSORS, &too_many),
+        (launch.start.is_none(), "the firmware that starts a machine, with Secure Boot, isn't there"),
+        (
+            !launch.has_few_rights,
+            "it would run with all the rights that Guesthouse's service has on this PC, which a program that \
+             breaks out of the guest would have then",
+        ),
+    ]
+    .into_iter()
+    .filter(|(there, _)| *there)
+    .map(|(_, what)| what.to_owned())
+    .collect()
+}
+
+/// The machine's own disk, and a Linux guest's files disk, which it only reads. That one is the first until the
+/// guest is set up, as the machine starts from the first, and what starts the installer is on it. Each installer
+/// takes the largest disk for the machine's own.
+fn disks(settings: &BootSettings, record: &Record) -> Vec<(PathBuf, bool)> {
+    let mut disks = vec![(settings.disk.clone(), false)];
+    if has_files_disk(settings) {
+        let place = if is_setting_up(record) { 0 } else { 1 };
+        disks.insert(place, (files_disk(&settings.disk), true));
+    }
+    disks
+}
+
+#[allow(clippy::disallowed_methods)] // the host's own file beside the machine's disk
+fn has_files_disk(settings: &BootSettings) -> bool {
+    files_disk(&settings.disk).is_file()
+}
+
+/// Whether this start is for a Linux guest's installer, which turns the machine off when it's done.
+pub fn is_setting_up(record: &Record) -> bool {
+    record.guest == Guest::Linux && !record.installed
+}
+
+/// The ports of this PC that lead to one of the guest's. They are listened on for the guest's network, on the
+/// loopback alone. A Linux guest's SSH is one of them, as there is no Hyper-V socket to reach it on.
+fn forwards(settings: &BootSettings, record: &Record) -> Vec<(u16, u16)> {
+    let ssh = settings.ssh_port.filter(|_| record.guest == Guest::Linux).map(|port| (port, SSH));
+    let others = settings.forwards.iter().map(|forward| (forward.host_port, forward.guest_port));
+    ssh.into_iter().chain(others).collect()
+}

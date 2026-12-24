@@ -8,8 +8,9 @@ use crate::store::{Settings, Store, empty, usable_name};
 use disk_tree::{copy_tree, remove_disks, tree};
 use guesthouse_control::report::pieces;
 use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NetworkMode,
-    NewMachine, Request, Share, State, forwards_refusal, shares_refusal, user_problem, valid_edition,
+    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NativeVmm,
+    NetworkMode, NewMachine, Request, Share, State, VmmBackend, forwards_refusal, shares_refusal,
+    user_problem, valid_edition,
 };
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
@@ -18,9 +19,9 @@ use guesthouse_host_windows::network::Network;
 use guesthouse_host_windows::record::Record;
 use guesthouse_host_windows::settings::{self as host_settings, BootSettings, GpuChoice, PrepareSettings};
 use guesthouse_host_windows::snapshots::{self, Disks};
-use guesthouse_host_windows::ssh;
 use guesthouse_remote_view_core::pairing::Event as PairingEvent;
 use guesthouse_remote_view_core::session::Sessions;
+use ssh_port::keep_port;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -61,7 +62,11 @@ pub trait Work: Send + Sync + 'static {
     ) -> Result<(), String>;
     /// The cards that can be shared with a guest.
     fn cards(&self) -> Vec<CardInfo>;
-    /// Stops at once the machine HCS knows by `id`, if there is one.
+    /// Whether machines can be given Guesthouse's own VMM here.
+    fn native_vmm(&self) -> NativeVmm {
+        NativeVmm::default()
+    }
+    /// Stops at once the machine known by `id`, if there is one, whatever runs it.
     fn end(&self, id: &str);
     /// The owner of the file or folder at `path`, as a SID.
     fn files_owner(&self, path: &Path) -> Option<String>;
@@ -242,8 +247,10 @@ impl<W: Work> Service<W> {
                 continue;
             }
             // A snapshot a crash cut short is finished or undone before anything uses the disk.
-            if let Err(error) = snapshots::repair(&machines.store.disk(&name)) {
-                eprintln!("{name}'s snapshots couldn't be put right: {error}");
+            match snapshots::repair(&machines.store.disk(&name), work.disks()) {
+                Ok(true) => work.log(&format!("{name}'s disk opens again. Work on it had been cut off.")),
+                Ok(false) => {}
+                Err(error) => eprintln!("{name}'s snapshots couldn't be put right: {error}"),
             }
             // A machine from before its disk's size was kept has it read once. One started from a
             // drive has no disk of its own (seen: a failed read logged at each start).
@@ -311,6 +318,7 @@ impl<W: Work> Service<W> {
             Request::Status => self.status(&asker),
             Request::Drives => self.drives(&asker),
             Request::DriveCheck { source } => self.drive_check(&source, &asker),
+            Request::ConfirmDrive { name, source } => self.confirm_drive(&name, &source, &asker),
             Request::DriveSetupPlan { name, remove } => self.drive_setup_plan(&name, remove, &asker),
             Request::DriveSetup { name, remove } => self.drive_setup(&name, remove, &asker),
             Request::Create { machine } => return self.create(machine, connection),
@@ -352,13 +360,8 @@ impl<W: Work> Service<W> {
     /// Asks every running machine's guest to shut down, waits up to `grace` for them, and stops
     /// the rest at once, for when the service itself stops.
     pub fn stop_all(&self, grace: Duration) {
-        for entry in self.machines.lock().values() {
-            if let Some(stop) = &entry.stop {
-                stop.store(true, Ordering::SeqCst);
-            }
-        }
         let until = Instant::now() + grace;
-        while Instant::now() < until && self.machines.lock().values().any(|entry| entry.stop.is_some()) {
+        while self.ask_all_to_stop() && Instant::now() < until {
             thread::sleep(Duration::from_millis(250));
         }
         let left: Vec<String> = self
@@ -376,6 +379,23 @@ impl<W: Work> Service<W> {
         while Instant::now() < until && self.machines.lock().values().any(|entry| entry.stop.is_some()) {
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Asks the guest of each machine that runs to shut down, but for one that is doing so already: asked
+    /// again, that would be ended at once. One that shuts down only to start again, as Windows does on Hyper-V
+    /// for its card, is asked once it has. Says whether any machine still runs.
+    fn ask_all_to_stop(&self) -> bool {
+        let mut any = false;
+        for entry in self.machines.lock().values_mut() {
+            let Some(stop) = &entry.stop else { continue };
+            any = true;
+            let stopping = matches!(entry.state, State::Stopping | State::StoppingStalled);
+            if !entry.asked_to_stop && !stopping {
+                entry.asked_to_stop = true;
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+        any
     }
 
     fn cards(&self) -> Vec<CardInfo> {
@@ -442,7 +462,7 @@ impl<W: Work> Service<W> {
         let ctl = GuestCtl::new();
         {
             let mut entries = self.machines.lock();
-            let entry = entries.get_mut(&name).expect("found just now");
+            let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
             if !entry.idle() {
                 return Answer::Refused { reason: format!("{name} is {}.", busy_words(entry)) };
             }
@@ -454,6 +474,7 @@ impl<W: Work> Service<W> {
                 };
             }
             entry.stop = Some(Arc::clone(&stop));
+            entry.asked_to_stop = false;
             entry.ctl = Some(ctl.clone());
             entry.boot_addresses = Vec::new();
             entry.removed_told = false;
@@ -465,7 +486,10 @@ impl<W: Work> Service<W> {
         let store = &self.machines.store;
         let disk = store.disk(&name);
         drop_installer(store, &name, &disk);
-        let entry_settings = self.machines.lock()[&name].settings.clone();
+        let (entry_settings, remote_view) = {
+            let entries = self.machines.lock();
+            (entries[&name].settings.clone(), entries[&name].remote_view.allow_remote_view)
+        };
         // Each share is checked again at every start, as whoever is starting the machine, and held
         // open while it runs: what was checked when it was chosen could have been put in a link's
         // place since, and the boot gives the folder to the machine as the system. One refused
@@ -507,18 +531,18 @@ impl<W: Work> Service<W> {
             nvapi_wrapper: entry_settings.nvapi_wrapper,
             tpm: entry_settings.tpm,
             nested_virtualization: entry_settings.nested_virtualization,
+            vmm_backend: entry_settings.vmm_backend,
             network: entry_settings.network,
             shares,
+            forwards: forwards::forwards_of_its_vmm(&entry_settings),
+            remote_view,
             bridge: match &entry_settings.network_mode {
                 NetworkMode::Shared => None,
                 NetworkMode::Bridged { adapter } => Some(adapter.clone()),
             },
             // Only this PC may reach the guest's screen, whichever network it's on.
             host_addresses: Some(host_addresses.clone()),
-            drive: entry_settings.drive.as_ref().map(|source| host_settings::DriveChoice {
-                drive: source.drive,
-                partitions: source.partitions.clone(),
-            }),
+            drive: entry_settings.drive.clone(),
             ..BootSettings::new(&vm_id(&name), disk)
         };
         if settings.bridge.is_some() && !entry_settings.forwards.is_empty() {
@@ -572,10 +596,12 @@ impl<W: Work> Service<W> {
 
     fn stop(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
-        let entries = self.machines.lock();
-        match &entries[&name].stop {
+        let mut entries = self.machines.lock();
+        let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
+        match &entry.stop {
             Some(stop) => {
                 stop.store(true, Ordering::SeqCst);
+                entry.asked_to_stop = true;
                 Answer::Ok
             }
             None => Answer::Refused { reason: format!("{name} isn't running.") },
@@ -585,7 +611,9 @@ impl<W: Work> Service<W> {
     /// Stops a running machine at once. Its boot sees it stopped and ends as for any stop.
     fn end(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
-        if self.machines.lock()[&name].stop.is_none() {
+        let running = self.machines.lock().get(&name).map(|entry| entry.stop.is_some());
+        let Some(running) = running else { return no_machine(asked) };
+        if !running {
             return Answer::Refused { reason: format!("{name} isn't running.") };
         }
         self.machines.tell(&name, Event::Note("Stopping it at once, as asked.".into()));
@@ -596,7 +624,7 @@ impl<W: Work> Service<W> {
     fn delete(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         let mut entries = self.machines.lock();
-        let entry = &entries[&name];
+        let Some(entry) = entries.get(&name) else { return no_machine(asked) };
         if !entry.idle() {
             return Answer::Refused { reason: format!("{name} is {}. Stop it first.", busy_words(entry)) };
         }
@@ -622,7 +650,7 @@ impl<W: Work> Service<W> {
             };
         }
         let mut entries = self.machines.lock();
-        let entry = entries.get_mut(&name).expect("found just now");
+        let Some(entry) = entries.get_mut(&name) else { return no_machine(asked) };
         if !entry.idle() {
             return Answer::Refused { reason: format!("{name} is {}. Stop it first.", busy_words(entry)) };
         }
@@ -740,7 +768,8 @@ impl<W: Work> Service<W> {
     ) -> Answer {
         {
             let mut entries = self.machines.lock();
-            let entry = entries.get_mut(name).expect("found by the caller");
+            // The caller found it, and it may have been deleted since.
+            let Some(entry) = entries.get_mut(name) else { return no_machine(name) };
             if !entry.idle() {
                 return Answer::Refused {
                     reason: format!("{name} is {}. Stop it first.", busy_words(entry)),
@@ -800,48 +829,6 @@ impl<W: Work> Service<W> {
     }
 }
 
-/// The port on this PC's loopback an Ubuntu guest's SSH is reached on, and what to say if it's
-/// new. A machine keeps the one it has while it's free to listen on, and is given another when it
-/// isn't, which no other machine keeps either: the lowest from `ssh::PORTS` up. It's kept in the
-/// machine's settings. A Windows guest has none.
-fn keep_port<W: Work>(machines: &Machines, work: &W, name: &str) -> (Option<u16>, Option<String>) {
-    let linux = Record::load(&machines.store.disk(name)).unwrap_or_default().guest == Guest::Linux;
-    if !linux {
-        return (None, None);
-    }
-    let mut entries = machines.lock();
-    let Some(before) = entries.get(name).map(|entry| entry.settings.ssh_port) else { return (None, None) };
-    let others: Vec<u16> = entries
-        .iter()
-        .filter(|(other, _)| other.as_str() != name)
-        .filter_map(|(_, entry)| entry.settings.ssh_port)
-        .collect();
-    let usable = |port: u16| !others.contains(&port) && work.port_free(port);
-    let Some(port) = before.filter(|port| usable(*port)).or_else(|| ssh::ports().find(|port| usable(*port)))
-    else {
-        return (
-            None,
-            Some(
-                "There is no free port on this PC's loopback for its SSH, so there's none this boot.".into(),
-            ),
-        );
-    };
-    if before == Some(port) {
-        return (before, None);
-    }
-    let entry = entries.get_mut(name).expect("found just now");
-    entry.settings.ssh_port = Some(port);
-    let kept = machines.store.save(name, &entry.settings);
-    let mut said = match before {
-        Some(busy) => format!("Port {busy} on this PC's loopback was busy, so its SSH is on {port} now."),
-        None => format!("Its SSH is on port {port} of this PC's loopback."),
-    };
-    if let Err(error) = kept {
-        said.push_str(&format!(" The port couldn't be kept: {error}"));
-    }
-    (Some(port), Some(said))
-}
-
 fn gpu_choice(card: &Card) -> GpuChoice {
     match card {
         Card::Default => GpuChoice::Default,
@@ -896,8 +883,14 @@ fn send_text(connection: &mut dyn Connection, name: &str, text: &str) -> io::Res
     Ok(())
 }
 
+/// Also the answer for one deleted since the request found it: only a machine that is running, or that
+/// something is being done to, can't be deleted meanwhile.
 fn no_machine(name: &str) -> Answer {
-    Answer::Refused { reason: format!("There is no machine called {name}.") }
+    Answer::Refused { reason: no_machine_words(name) }
+}
+
+fn no_machine_words(name: &str) -> String {
+    format!("There is no machine called {name}.")
 }
 
 /// A machine's state in the service's words: its common word, in lower case, as it's said mid-way.
@@ -983,6 +976,7 @@ mod owners;
 mod pairing;
 mod remote_view;
 mod screens;
+mod ssh_port;
 mod status;
 
 #[cfg(test)]

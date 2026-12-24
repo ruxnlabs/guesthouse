@@ -25,6 +25,9 @@ struct Pretend {
     /// The bytes free wherever a machine is moved to. Plenty, unless it says.
     free_space: Option<u64>,
     disks: FileDisks,
+    /// The disks are Windows' own, and not the files that stand in for them.
+    #[cfg(windows)]
+    real_disks: bool,
     /// remoteman's host in the guest, at the far end of its serial port.
     remoteman: Arc<Remoteman>,
     /// The service's log.
@@ -36,7 +39,18 @@ struct Pretend {
     profiles: Vec<String>,
     /// Each drive machine readied to be set up (or have the setup taken out).
     drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
+    /// The PC's drives, if they aren't `drive::two_drives`.
+    drives_now: Mutex<Option<Vec<guesthouse_control::HostDrive>>>,
+    /// Run once while a drive's system is looked at, for what comes in between.
+    during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Whether this PC has Guesthouse's own VMM. It hasn't, unless a test says.
+    native_vmm: NativeVmm,
+    /// Runs its machines for real, where a test says how.
+    boots: Option<Box<Boots>>,
 }
+
+type Boots =
+    dyn Fn(&BootSettings, Arc<dyn Sink>, Arc<AtomicBool>, GuestCtl) -> Result<(), String> + Send + Sync;
 
 /// The user who asks, in these tests, but where one says otherwise.
 const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -145,41 +159,22 @@ impl LineWriter for Port {
 }
 
 impl Work for Pretend {
-    /// One drive like the owner's: an EFI and a Linux partition, and Windows' own mounted at X:.
+    fn native_vmm(&self) -> NativeVmm {
+        self.native_vmm.clone()
+    }
+
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
-        let partition = |number: u32, kind: &str, mounted: &[&str]| guesthouse_control::HostPartition {
-            number,
-            size: 1 << 30,
-            kind: kind.into(),
-            name: String::new(),
-            mounted: mounted.iter().map(|point| point.to_string()).collect(),
-        };
-        vec![
-            guesthouse_control::HostDrive {
-                number: 1,
-                name: "Some SSD".into(),
-                size: 2 << 40,
-                partitions: vec![
-                    partition(1, "EFI system", &[]),
-                    partition(2, "Linux root", &[]),
-                    partition(3, "Windows data", &["X:\\"]),
-                ],
-                windows: false,
-            },
-            guesthouse_control::HostDrive {
-                number: 0,
-                name: "Windows' SSD".into(),
-                size: 2 << 40,
-                partitions: vec![partition(1, "EFI system", &[]), partition(3, "Windows data", &["C:\\"])],
-                windows: true,
-            },
-        ]
+        self.drives_now.lock().unwrap().clone().unwrap_or_else(drive::two_drives)
     }
 
     fn drive_check(
         &self,
         source: &guesthouse_control::DriveSource,
     ) -> Result<guesthouse_host_windows::drive_setup::check::Found, String> {
+        let between = self.during_check.lock().unwrap().take();
+        if let Some(between) = between {
+            between();
+        }
         Ok(drive_setup::owners_arch(source))
     }
 
@@ -221,6 +216,9 @@ impl Work for Pretend {
         ctl: GuestCtl,
     ) -> Result<(), String> {
         self.booted.lock().unwrap().push(settings.clone());
+        if let Some(boots) = &self.boots {
+            return boots(settings, sink, stop, ctl);
+        }
         sink.console(&format!(r"\\.\pipe\{}-{}-console", settings.name, self.booted.lock().unwrap().len()));
         sink.state(State::Running);
         ctl.attach(Arc::new(Port { remoteman: Arc::clone(&self.remoteman), ctl: ctl.clone() }), true);
@@ -262,7 +260,12 @@ impl Work for Pretend {
         owner.map(str::to_owned).into_iter().collect()
     }
 
-    fn grow(&self, _: &Path, size_gb: u64) -> Result<(), String> {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn grow(&self, disk: &Path, size_gb: u64) -> Result<(), String> {
+        #[cfg(windows)]
+        if self.real_disks {
+            return guesthouse_host_windows::windows::grow_own_disk(disk, size_gb);
+        }
         self.grown.lock().unwrap().push(size_gb);
         Ok(())
     }
@@ -272,6 +275,10 @@ impl Work for Pretend {
     }
 
     fn disks(&self) -> &dyn Disks {
+        #[cfg(windows)]
+        if self.real_disks {
+            return &guesthouse_host_windows::windows::RealDisks;
+        }
         &self.disks
     }
 
@@ -361,6 +368,8 @@ impl Drop for Relay {
 struct FileDisks {
     /// Telling a disk where its parent is fails, as it can with a disk that can't be opened.
     fail_set_parent: AtomicBool,
+    /// The copies that nobody else may read, by name.
+    secrets: Mutex<Vec<String>>,
 }
 
 impl Disks for FileDisks {
@@ -373,6 +382,35 @@ impl Disks for FileDisks {
         Ok(())
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        Ok(self.parent_of(child)? == parent)
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.knows(child, parent)
+    }
+
+    fn know_again(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+        let text = fs::read_to_string(disk).map_err(|error| error.to_string())?;
+        if text.starts_with("on ") { Err(format!("{} names a parent", disk.display())) } else { Ok(()) }
+    }
+
+    fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn is_unreadable(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn is_damaged(&self, _: &Path) -> bool {
+        false
+    }
+
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
         if self.fail_set_parent.load(Ordering::SeqCst) {
             return Err(format!("{} can't be opened to be told its parent.", child.display()));
@@ -383,6 +421,11 @@ impl Disks for FileDisks {
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
         let text = fs::read_to_string(child).map_err(|error| error.to_string())?;
         text.strip_prefix("on ").map(PathBuf::from).ok_or_else(|| "it has no parent".into())
+    }
+
+    fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        self.secrets.lock().unwrap().push(to.file_name().unwrap().to_string_lossy().into_owned());
+        fs::copy(from, to).map(drop).map_err(|error| error.to_string())
     }
 }
 
@@ -477,7 +520,9 @@ fn status(service: &Arc<Service<Pretend>>) -> Vec<Machine> {
 }
 
 fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
-    for _ in 0..400 {
+    let started = std::time::Instant::now();
+    // Far more than it takes even on a busy PC.
+    while started.elapsed() < Duration::from_secs(120) {
         if service
             .machines()
             .lock()
@@ -488,7 +533,7 @@ fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    panic!("{name} never became {state:?}");
+    panic!("{name} never became {state:?}: {:?}", network::log(service, name));
 }
 
 #[test]
@@ -652,6 +697,7 @@ fn settings_change_while_off_are_kept_and_reach_the_next_boot() {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     };
     assert_eq!(change(service, wanted.clone()), [Answer::Ok]);
     let machine = &status(service)[0];
@@ -683,6 +729,7 @@ fn hardware(memory_mb: u64, card: Card) -> MachineSettings {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
     }
 }
 
@@ -892,14 +939,22 @@ fn turning_the_network_off_forgets_the_guests_address() {
 }
 
 mod create;
+mod deleted_meanwhile;
 mod drive;
 mod drive_setup;
 mod fetch;
 mod hyper_v;
 mod image;
 mod mcp;
+mod native_vmm;
+#[cfg(windows)]
+mod native_vmm_live;
+#[cfg(windows)]
+mod native_vmm_live_disks;
 mod nested;
 mod network;
+#[cfg(windows)]
+mod new_machine_live;
 mod owners;
 mod pairing;
 mod places;
@@ -915,4 +970,5 @@ mod snapshots;
 mod viewer;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
+mod stop_all;
 use network::FakeNet;

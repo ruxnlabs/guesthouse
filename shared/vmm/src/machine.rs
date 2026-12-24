@@ -24,6 +24,9 @@ mod linux_control_target;
 mod linux_x86_64;
 #[cfg(target_os = "linux")]
 mod net_cards;
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+mod q35;
+mod run_dir;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
 mod slots;
@@ -32,6 +35,8 @@ mod tests;
 #[cfg(test)]
 mod topology_tests;
 mod validate;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows_x86_64;
 
 use crate::devices::vmbus::VmbusGuid;
 use crate::layout::host_page_size;
@@ -46,15 +51,15 @@ use kosm_bus_host::{KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetGuestFwd, Ne
 pub use linux_aarch64::Machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux_x86_64::Machine;
+pub use run_dir::validate_or_create_run_dir;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use runtime::Machine;
 pub(crate) use slots::PciSlotPlan;
 #[cfg(test)]
 pub(crate) use slots::extra_disk_bdf;
-use std::fs::{self, DirBuilder, Permissions};
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use windows_x86_64::Machine;
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_VMBUS_MMIO_BASE: u64 = crate::devices::gpupv::GPUPV_VMBUS_WINDOW_BASE;
@@ -180,6 +185,23 @@ impl SmmMode {
     }
 }
 
+/// What the host decides about Secure Boot, for `--uefi-vars`. Nothing in the guest can change it, not even the
+/// firmware.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SecureBoot {
+    /// Whether it is on, once there is a platform key.
+    pub on: bool,
+    /// Whether the firmware's setup screen may change the keys without a signature, for as long as this process runs.
+    /// Any other program could too that Secure Boot lets start before the system.
+    pub keys_unlocked: bool,
+}
+
+impl Default for SecureBoot {
+    fn default() -> Self {
+        Self { on: true, keys_unlocked: false }
+    }
+}
+
 /// x86_64 Hyper-V enlightenments and VMBus policy (`--hyperv [auto|on|off]`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum HypervMode {
@@ -201,6 +223,26 @@ impl HypervMode {
             "on" | "1" | "true" | "yes" => Ok(Self::On),
             "off" | "0" | "false" | "no" => Ok(Self::Off),
             other => Err(format!("invalid --hyperv '{other}' (expected auto, on, or off)")),
+        }
+    }
+}
+
+/// The network card of a guest without Kosm-Net (`--net-card <virtio|hyperv>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum NetCard {
+    #[default]
+    Virtio,
+    /// The one on Hyper-V's VMBus, which Windows brings a driver along for. On a Windows host alone.
+    HyperV,
+}
+
+impl NetCard {
+    /// Parse a `--net-card` value (`"virtio"` or `"hyperv"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "virtio" => Ok(Self::Virtio),
+            "hyperv" => Ok(Self::HyperV),
+            other => Err(format!("invalid --net-card '{other}' (expected virtio or hyperv)")),
         }
     }
 }
@@ -255,6 +297,10 @@ pub struct MachineConfig {
     pub ipa_bits: Option<u32>,
     pub code_path: PathBuf,
     pub vars_path: PathBuf,
+    /// Instead of `vars_path`, on Windows: this process keeps the variables, and the guest can only ask for them.
+    pub uefi_vars: Option<PathBuf>,
+    /// What only the host decides about them. The guest's firmware can't.
+    pub secure_boot: SecureBoot,
     pub disks: Vec<DiskSpec>,
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
@@ -273,6 +319,7 @@ pub struct MachineConfig {
     pub disk_nocache: bool,
     pub ram_swap_mb: u64,
     pub no_net: bool,
+    pub net_card: NetCard,
     pub mac: [u8; 6],
     pub hostfwds: Vec<NetHostFwd>,
     pub mtu: u16,
@@ -287,6 +334,13 @@ pub struct MachineConfig {
     pub pid_file: Option<PathBuf>,
     pub tpm_socket: Option<PathBuf>,
     pub tpm_builtin: bool,
+    /// The full TPM, a program that is started for this machine (`windows/tpm`).
+    pub tpm_program: Option<PathBuf>,
+    /// The full TPM that whoever started this process started for it, as `TpmHandles` says it. The VMM starts none
+    /// then, which it couldn't in a container, and knows nothing of its state. A Windows host only.
+    pub tpm_handles: Option<String>,
+    /// Where the TPM keeps its state. Without it, each start has a new one, which only the built-in one can be.
+    pub tpm_state: Option<PathBuf>,
     pub pvg_slot: u8,
     pub pvg_socket: Option<PathBuf>,
     pub pvg_rom: Option<PathBuf>,
@@ -313,6 +367,12 @@ pub struct MachineConfig {
     pub fs_cache_ms: u32,
     pub net_queues: u16,
     pub net_host_loopback: bool,
+    /// The guest reaches nothing by itself, not even its host, and only answers what the forwards bring it. A
+    /// Windows host only, as elsewhere the net helper is told.
+    pub net_restrict: bool,
+    /// The net helper that whoever started this process started for it, as `StartedNetHelper` says it. The VMM
+    /// starts none then, which it couldn't in a container. A Windows host only.
+    pub net_helper_handles: Option<String>,
     pub net_guestfwds: Vec<NetGuestFwd>,
     pub audio_rate: u32,
     pub audio_channels: u16,
@@ -329,6 +389,10 @@ pub struct MachineConfig {
     pub disk_cow: DiskCowMode,
     /// Optional Linux `guesthouse-frame-socket` path for `ramfb` boot display (`--frame-sock <path>`).
     pub frame_sock: Option<PathBuf>,
+    /// The memory that whoever started this process made for the guest's pictures, by the number of its handle.
+    /// Without it a viewer gets a graphics card's textures, which a VMM in a sandbox can't make. A Windows host
+    /// only.
+    pub frame_memory: Option<usize>,
     /// Where the VM's window sends its keyboard and pointer, in QMP's words (`--input-sock <path>`, Linux).
     pub input_sock: Option<PathBuf>,
     /// Optional pre-opened `/dev/kvm` descriptor passed by a launcher (`--kvm-fd <fd>`).
@@ -396,6 +460,8 @@ impl Default for MachineConfig {
             ipa_bits: None,
             code_path: PathBuf::new(),
             vars_path: PathBuf::new(),
+            uefi_vars: None,
+            secure_boot: SecureBoot::default(),
             disks: Vec::new(),
             cdrom: None,
             answer_disc: None,
@@ -414,6 +480,7 @@ impl Default for MachineConfig {
             disk_nocache: false,
             ram_swap_mb: 0,
             no_net: false,
+            net_card: NetCard::default(),
             mac: DEFAULT_GUEST_MAC,
             hostfwds: Vec::new(),
             mtu: DEFAULT_VIRTIO_NET_MTU,
@@ -427,6 +494,9 @@ impl Default for MachineConfig {
             pid_file: None,
             tpm_socket: None,
             tpm_builtin: false,
+            tpm_program: None,
+            tpm_handles: None,
+            tpm_state: None,
             pvg_slot: DEFAULT_LINUX_PVG_SLOT,
             pvg_socket: None,
             pvg_rom: None,
@@ -449,18 +519,22 @@ impl Default for MachineConfig {
             fs_cache_ms: DEFAULT_FS_CACHE_MS,
             net_queues: DEFAULT_NET_QUEUES,
             net_host_loopback: false,
+            net_restrict: false,
+            net_helper_handles: None,
             net_guestfwds: Vec::new(),
             audio_rate: DEFAULT_AUDIO_RATE,
             audio_channels: DEFAULT_AUDIO_CHANNELS,
             audio_volume: DEFAULT_AUDIO_VOLUME,
             audio_muted: false,
             audio_capture: false,
-            balloon: true,
+            // Windows can't take single pages of a guest's RAM back, so there it would be of no use.
+            balloon: !cfg!(windows),
             require_sandbox: false,
             cpu_pin: None,
             halt_poll_ns: None,
             disk_cow: DiskCowMode::Off,
             frame_sock: None,
+            frame_memory: None,
             input_sock: None,
             kvm_fd: None,
             no_namespaces: false,
@@ -518,9 +592,12 @@ impl MachineConfig {
         (self.kosm_bus_service_mask() & KOSM_BUS_HOST_SVC_NET) != 0
     }
 
-    /// Whether a TPM 2.0 CRB device (`swtpm` socket or built-in emulator) is enabled.
+    /// Whether a TPM 2.0 CRB device (`swtpm` socket, the built-in one or the full one) is enabled.
     pub fn tpm_enabled(&self) -> bool {
-        self.tpm_socket.is_some() || self.tpm_builtin
+        self.tpm_socket.is_some()
+            || self.tpm_builtin
+            || self.tpm_program.is_some()
+            || self.tpm_handles.is_some()
     }
 
     /// Whether any `--gpupv-*` option has been configured.
@@ -604,60 +681,4 @@ impl MachineConfig {
             None
         }
     }
-}
-
-/// Validate an existing `run_dir` (refusing symlinks, foreign owners, or group/other access)
-/// or create it with owner-only `0700` permissions.
-pub fn validate_or_create_run_dir(run_dir: &Path) -> Result<(), String> {
-    if run_dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let meta = match fs::symlink_metadata(run_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(run_dir)
-                .map_err(|e| format!("create run_dir {}: {e}", run_dir.display()))?;
-            fs::set_permissions(run_dir, Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod 0700 run_dir {}: {e}", run_dir.display()))?;
-            fs::symlink_metadata(run_dir).map_err(|e| format!("stat run_dir {}: {e}", run_dir.display()))?
-        }
-        Err(err) => return Err(format!("stat run_dir {}: {err}", run_dir.display())),
-    };
-
-    if meta.file_type().is_symlink() {
-        return Err(format!("run_dir {} must not be a symlink", run_dir.display()));
-    }
-    if !meta.is_dir() {
-        return Err(format!("run_dir {} is not a directory", run_dir.display()));
-    }
-
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let expected_uid = unsafe { libc::geteuid() };
-    if meta.uid() != expected_uid {
-        return Err(format!(
-            "run_dir {} is owned by uid {}, expected {expected_uid}",
-            run_dir.display(),
-            meta.uid()
-        ));
-    }
-
-    let perms = meta.mode() & 0o777;
-    if (perms & 0o077) != 0 {
-        return Err(format!(
-            "run_dir {} has insecure permissions {:04o} (group/other access forbidden; expected 0700)",
-            run_dir.display(),
-            perms
-        ));
-    }
-    if (perms & 0o700) != 0o700 {
-        return Err(format!(
-            "run_dir {} has insufficient owner permissions {:04o} (expected 0700)",
-            run_dir.display(),
-            perms
-        ));
-    }
-    Ok(())
 }

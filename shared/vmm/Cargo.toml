@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-vmm"
-description = "Native Rust virtual machine monitor (Apple Hypervisor.framework on macOS, KVM on Linux)."
+description = "Native Rust virtual machine monitor (Apple Hypervisor.framework on macOS, KVM on Linux; builds on Windows)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,10 +14,11 @@ name = "guesthouse_vmm"
 name = "guesthouse-vmm"
 path = "src/main.rs"
 
-[target.'cfg(unix)'.dependencies]
+[dependencies]
 guesthouse-jail = { path = "../jail" }
 guesthouse-kosm-bus-host = { path = "../../mac/kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../kosm-bus-proto" }
+guesthouse-tpm = { path = "../tpm" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,6 +32,42 @@ guesthouse-transport = { path = "../../linux/transport" }
 io-uring = "0.7"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25"
+
+[target.'cfg(windows)'.dependencies]
+guesthouse-firmware-store = { path = "../../windows/firmware" }
+# The packets of the guest's picture, and the graphics card that copies it.
+guesthouse-frames-core.workspace = true
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Hypervisor",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 guesthouse-hvf-sys = { path = "../../mac/hvf-sys" }
@@ -50,8 +87,19 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-raw",
 ] }
 
-[target.'cfg(unix)'.dev-dependencies]
+[dev-dependencies]
+guesthouse-tpm = { path = "../tpm", features = ["testing"] }
 tempfile = "3"
+
+# Has Windows itself make and read disks for the tests.
+[target.'cfg(windows)'.dev-dependencies.windows-sys]
+version = "0.61"
+features = ["Wdk_Foundation", "Win32_Storage_Vhd"]
+
+# The viewer in the tests opens the pictures as the real one does.
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_Graphics_Direct3D11"]
 
 [lints]
 workspace = true

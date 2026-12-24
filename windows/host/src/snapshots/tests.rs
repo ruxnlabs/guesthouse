@@ -1,6 +1,20 @@
 use super::*;
-use serde_json::json;
+use crate::firmware_state::of_hyper_v as state_file;
+use crate::identity::MachineId;
+use crate::identity::tests::identify;
+use serde_json::{Value, json};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+mod cut_off;
+mod half_made;
+mod held;
+#[cfg(windows)]
+mod names;
+#[cfg(windows)]
+mod watched;
+mod went_back;
+pub(super) mod whole_life;
 
 /// Disks as files of JSON: a disk's own writes, and its parent by path with the parent's generation
 /// when it was made. A merge changes the parent's generation, so a disk made on it before no longer
@@ -8,11 +22,13 @@ use std::cell::Cell;
 #[derive(Default)]
 struct Fake {
     fail_next: Cell<bool>,
+    /// How many more times another program has the disks open.
+    in_use: Cell<u32>,
 }
 
 fn read_file(path: &Path) -> Result<serde_json::Value, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(serde_json::from_str(&text).unwrap())
+    serde_json::from_str(&text).map_err(|error| format!("{} is damaged: {error}", path.display()))
 }
 
 /// What a disk reads as: its parents' writes, then its own.
@@ -33,10 +49,25 @@ fn read(path: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The guest writes `what` to the disk.
+/// What a disk gets with each change of what's in it. A new one has that of the disk it's made on until then.
+fn another_identity() -> Value {
+    static NEXT: AtomicU64 = AtomicU64::new(1000);
+    json!(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 fn write(path: &Path, what: &str) {
     let mut disk = read_file(path).unwrap();
     disk["data"].as_array_mut().unwrap().push(json!(what));
+    disk["gen"] = another_identity();
     fs::write(path, disk.to_string()).unwrap();
+}
+
+impl Fake {
+    fn not_in_use(&self) -> Result<(), String> {
+        let Some(left) = self.in_use.get().checked_sub(1) else { return Ok(()) };
+        self.in_use.set(left);
+        Err("another program has it open".into())
+    }
 }
 
 impl Disks for Fake {
@@ -47,8 +78,7 @@ impl Disks for Fake {
         assert!(!child.exists(), "{} is made only once", child.display());
         read(parent)?;
         let generation = read_file(parent)?["gen"].clone();
-        let disk =
-            json!({"parent": parent.to_str().unwrap(), "parent_gen": generation, "gen": 0, "data": []});
+        let disk = json!({"parent": parent.to_str().unwrap(), "parent_gen": generation, "gen": generation, "data": []});
         fs::write(child, disk.to_string()).map_err(|error| error.to_string())
     }
 
@@ -60,19 +90,75 @@ impl Disks for Fake {
         for item in disk["data"].as_array().unwrap() {
             parent_disk["data"].as_array_mut().unwrap().push(item.clone());
         }
-        parent_disk["gen"] = json!(parent_disk["gen"].as_u64().unwrap() + 1);
+        parent_disk["gen"] = another_identity();
         fs::write(&parent, parent_disk.to_string()).map_err(|error| error.to_string())
     }
 
-    fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        let is_there = self.names(child, parent)?;
+        let now = read_file(parent).map(|parent| parent["gen"].clone());
+        Ok(is_there && now.as_ref() == Ok(&read_file(child)?["parent_gen"]))
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        Ok(same_path(&self.parent_of(child)?, parent))
+    }
+
+    fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        if self.fail_next.replace(false) {
+            return Err("the disk couldn't be told".into());
+        }
+        assert_eq!(self.names(child, parent), Ok(true));
         let mut disk = read_file(child)?;
+        disk["parent_gen"] = read_file(parent)?["gen"].clone();
+        fs::write(child, disk.to_string()).map_err(|error| error.to_string())
+    }
+
+    fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+        let named = read_file(disk)?["parent"].clone();
+        if named.is_null() { Ok(()) } else { Err(format!("{} names {named}", disk.display())) }
+    }
+
+    fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
+        self.not_in_use()?;
+        let disk = read_file(child)?;
+        let parent = disk["parent"].as_str().ok_or("it has no parent")?;
+        Ok(read_file(Path::new(parent))?["gen"] == disk["parent_gen"])
+    }
+
+    fn is_unreadable(&self, disk: &Path) -> bool {
+        self.is_damaged(disk)
+    }
+
+    fn is_damaged(&self, disk: &Path) -> bool {
+        self.not_in_use().is_ok() && read_file(disk).is_err_and(|error| error.contains("is damaged"))
+    }
+
+    fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
+        if self.names(child, parent)? {
+            return Ok(());
+        }
+        if self.fail_next.replace(false) {
+            return Err("the disk couldn't be told".into());
+        }
+        let mut disk = read_file(child)?;
+        if disk["parent_gen"] != read_file(parent)?["gen"] {
+            return Err(format!("{} was made on another disk", child.display()));
+        }
         disk["parent"] = json!(parent.to_str().unwrap());
         fs::write(child, disk.to_string()).map_err(|error| error.to_string())
     }
 
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
+        self.not_in_use()?;
         let disk = read_file(child)?;
         disk["parent"].as_str().map(PathBuf::from).ok_or_else(|| "it has no parent".into())
+    }
+
+    fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+        assert!(!to.exists(), "{} would keep the rights it has", to.display());
+        fs::write(to, format!("in secret: {}", fs::read_to_string(from).unwrap())).unwrap();
+        Ok(())
     }
 }
 
@@ -129,6 +215,73 @@ fn going_back_gives_the_disk_its_tpm_and_its_record_as_they_were() {
     assert_eq!(list(&m.disk).unwrap(), [Snapshot { id, label: "before".into(), taken: 100, current: true }]);
 }
 
+/// What Guesthouse's own VMM has beside the disk, too.
+#[test]
+fn a_snapshot_has_the_firmwares_variables_and_the_tpms_state_of_either_vmm() {
+    let m = machine("own-state");
+    let fake = Fake::default();
+    let own = |disk: &Path| [variables(disk), tpm_state(disk)];
+    let kept = |disk: &Path| own(disk).map(|file| fs::read_to_string(file).ok());
+    let write_both = |text: &str| own(&m.disk).map(|file| fs::write(file, text).unwrap());
+    write_both("1");
+    let id = take(&m.disk, "before", 1, &fake).unwrap();
+    // As the copy of a file that nobody else may read is made.
+    let copy = [Some("1".into()), Some("in secret: 1".to_owned())];
+    assert_eq!(kept(&snapshot_disk(&m.disk, id)), copy);
+    write_both("2");
+    // What an attempt left that a crash ended is no reason not to go back.
+    let new = going_back(&m.disk);
+    fs::copy(&m.disk, &new).unwrap();
+    fs::write(tpm_state(&new), "left").unwrap();
+    revert(&m.disk, id, &fake).unwrap();
+    assert_eq!(kept(&m.disk), [Some("1".into()), Some("in secret: in secret: 1".to_owned())]);
+    assert!(own(&new).iter().all(|file| !file.exists()));
+
+    // They go with the snapshot, and the machine keeps its own.
+    delete(&m.disk, id, &fake).unwrap();
+    assert_eq!(kept(&snapshot_disk(&m.disk, id)), [None, None]);
+    assert!(own(&m.disk).iter().all(|file| file.exists()));
+}
+
+#[test]
+fn going_back_leaves_the_machine_its_id() {
+    let m = machine("back-id");
+    let fake = Fake::default();
+    let (made, none) = (|| Ok(MachineId(7)), || panic!("it has an id"));
+    let before = take(&m.disk, "from before there were ids", 1, &fake).unwrap();
+    assert_eq!(identify(&m.disk, made), Ok(MachineId(7)));
+    let after = take(&m.disk, "after", 2, &fake).unwrap();
+    for snapshot in [before, after, before] {
+        revert(&m.disk, snapshot, &fake).unwrap();
+        assert_eq!(identify(&m.disk, none), Ok(MachineId(7)), "back at {snapshot}");
+        assert!(Record::load(&m.disk).unwrap().installed);
+    }
+    // An older version wrote the machine's record and lost the id. The snapshot still has it.
+    Record { identity: None, ..Record::load(&m.disk).unwrap() }.save(&m.disk).unwrap();
+    revert(&m.disk, after, &fake).unwrap();
+    assert_eq!(identify(&m.disk, none), Ok(MachineId(7)));
+}
+
+#[test]
+fn the_disks_of_snapshots_the_machine_isnt_made_on_are_set_aside() {
+    let m = machine("aside");
+    let fake = Fake::default();
+    let of = |id| snapshot_disk(&m.disk, id);
+    assert_eq!(set_aside(&m.disk).unwrap(), Vec::<PathBuf>::new());
+    let first = take(&m.disk, "one", 1, &fake).unwrap();
+    let second = take(&m.disk, "two", 2, &fake).unwrap();
+    assert_eq!(chain(&m.disk).unwrap(), [of(second), of(first)]);
+    assert_eq!(set_aside(&m.disk).unwrap(), Vec::<PathBuf>::new());
+    revert(&m.disk, first, &fake).unwrap();
+    assert_eq!((chain(&m.disk).unwrap(), set_aside(&m.disk).unwrap()), (vec![of(first)], vec![of(second)]));
+    let third = take(&m.disk, "three", 3, &fake).unwrap();
+    assert_eq!(set_aside(&m.disk).unwrap(), [of(second)]);
+    revert(&m.disk, second, &fake).unwrap();
+    assert_eq!(set_aside(&m.disk).unwrap(), [of(third)]);
+    delete(&m.disk, third, &fake).unwrap();
+    assert_eq!(set_aside(&m.disk).unwrap(), Vec::<PathBuf>::new(), "its disk is gone");
+}
+
 #[test]
 fn deleting_every_snapshot_leaves_one_disk_as_it_is() {
     let m = machine("delete-all");
@@ -177,7 +330,7 @@ fn a_take_cut_short_after_the_disk_moved_is_undone() {
     save(&m.disk, &index).unwrap();
     fs::copy(state_file(&m.disk), state_file(&snapshot_disk(&m.disk, 1))).unwrap();
     fs::rename(&m.disk, snapshot_disk(&m.disk, 1)).unwrap();
-    repair(&m.disk).unwrap();
+    repair(&m.disk, &Fake::default()).unwrap();
     assert_eq!(read(&m.disk).unwrap(), ["installed"]);
     assert!(!state_file(&snapshot_disk(&m.disk, 1)).exists());
     assert!(list(&m.disk).unwrap().is_empty());
@@ -188,6 +341,8 @@ fn a_take_cut_short_after_the_disk_moved_is_undone() {
 fn a_collapse_cut_short_before_the_index_was_written_is_finished() {
     let m = machine("crash-collapse");
     let fake = Fake::default();
+    fs::write(tpm_state(&m.disk), "keys").unwrap();
+    fs::write(variables(&m.disk), "variables").unwrap();
     let id = take(&m.disk, "x", 1, &fake).unwrap();
     write(&m.disk, "b");
     let mut index = load(&m.disk).unwrap();
@@ -195,7 +350,11 @@ fn a_collapse_cut_short_before_the_index_was_written_is_finished() {
     save(&m.disk, &index).unwrap();
     fake.merge_into_parent(&m.disk).unwrap();
     fs::rename(snapshot_disk(&m.disk, id), &m.disk).unwrap();
-    repair(&m.disk).unwrap();
+    let are_there = |disk: &Path| beside(disk).map(|(file, _)| file.exists());
+    assert_eq!(are_there(&snapshot_disk(&m.disk, id)), [true; 4]);
+    repair(&m.disk, &fake).unwrap();
+    // What was kept for the snapshot goes with it, and the machine's own stays.
+    assert_eq!((are_there(&snapshot_disk(&m.disk, id)), are_there(&m.disk)), ([false; 4], [true; 4]));
     assert!(!made_on_another(&m.disk).unwrap());
     assert_eq!(read(&m.disk).unwrap(), ["installed", "b"]);
 }
@@ -293,6 +452,7 @@ fn a_copied_machines_disks_are_told_where_their_parents_are_and_read_without_the
     let installer = m.root.join("installer.iso");
     fs::write(&installer, "iso").unwrap();
     Record { installer: Some(installer), installed: true, ..Record::default() }.save(&m.disk).unwrap();
+    identify(&m.disk, || Ok(MachineId(7))).unwrap();
     assert_eq!(links(&m.disk).unwrap().len(), 2, "the second's on the first, and the machine's on the first");
     let before = read(&m.disk).unwrap();
     assert!(snapshot_disk(&m.disk, second).exists());
@@ -314,6 +474,7 @@ fn a_copied_machines_disks_are_told_where_their_parents_are_and_read_without_the
         Some("installed")
     );
     assert_eq!(Record::load(&new_disk).unwrap().installer, Some(new_root.join("installer.iso")));
+    assert_eq!(Record::load(&new_disk).unwrap().id(&new_disk), Some(MachineId(7)), "it's the same machine");
     let _ = fs::remove_dir_all(&new_root);
 }
 
@@ -327,11 +488,35 @@ fn a_disk_still_reading_the_old_copy_fails_the_relocation() {
         fn merge_into_parent(&self, child: &Path) -> Result<(), String> {
             self.0.merge_into_parent(child)
         }
+        fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.knows(child, parent)
+        }
+        fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+            self.0.names(child, parent)
+        }
+        fn know_again(&self, child: &Path, parent: &Path) -> Result<(), String> {
+            self.0.know_again(child, parent)
+        }
+        fn names_no_parent(&self, disk: &Path) -> Result<(), String> {
+            self.0.names_no_parent(disk)
+        }
+        fn knows_its_parent(&self, child: &Path) -> Result<bool, String> {
+            self.0.knows_its_parent(child)
+        }
+        fn is_unreadable(&self, disk: &Path) -> bool {
+            self.0.is_unreadable(disk)
+        }
+        fn is_damaged(&self, disk: &Path) -> bool {
+            self.0.is_damaged(disk)
+        }
         fn set_parent(&self, _: &Path, _: &Path) -> Result<(), String> {
             Ok(())
         }
         fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
             self.0.parent_of(child)
+        }
+        fn copy_secret(&self, from: &Path, to: &Path) -> Result<(), String> {
+            self.0.copy_secret(from, to)
         }
     }
     let m = machine("stubborn");

@@ -3,7 +3,10 @@
 //! locked for as long as it's held, so nothing else on the host can use it meanwhile. Only these
 //! handles are ever written through, so the drive's other partitions can't be touched from here.
 
+use crate::disk::partition_volume;
 use crate::error::{Error, Result};
+use crate::guest_volume::GuestVolume;
+use crate::host_drive::{Descriptor, property};
 use crate::text::{from_wide, wide};
 use std::fs::File;
 use std::os::windows::fs::FileExt;
@@ -18,8 +21,8 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME,
     FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-    IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PropertyStandardQuery,
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    IOCTL_DISK_GET_PARTITION_INFO_EX, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
+    PARTITION_STYLE_GPT, PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
     StorageAccessAlignmentProperty, StorageDeviceProperty,
 };
 use windows_sys::core::GUID;
@@ -31,6 +34,11 @@ const MOST_PARTITIONS: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drive {
     pub number: u32,
+    /// Its maker and model, as it tells them, such as "Samsung SSD 9100 PRO 2TB". Empty if it doesn't.
+    pub name: String,
+    pub serial: String,
+    /// Its GPT's own GUID, as the GPT stores it.
+    pub guid: [u8; 16],
     pub block_size: u32,
     pub physical_block_size: u32,
     pub size: u64,
@@ -62,7 +70,7 @@ pub fn guid_bytes(guid: &GUID) -> [u8; 16] {
 }
 
 /// A handle closed when dropped.
-struct Owned(HANDLE);
+pub(crate) struct Owned(pub HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -71,7 +79,7 @@ impl Drop for Owned {
     }
 }
 
-fn open(path: &str, access: u32, flags: u32) -> Result<HANDLE> {
+pub(crate) fn open(path: &str, access: u32, flags: u32) -> Result<HANDLE> {
     let text = wide(path);
     // SAFETY: the path ends in a zero; the handle is closed by whoever takes it.
     let handle = unsafe {
@@ -95,7 +103,7 @@ fn open(path: &str, access: u32, flags: u32) -> Result<HANDLE> {
 ///
 /// # Safety
 /// `output` is the type the control code `code` writes, or room for it.
-unsafe fn ask<T>(handle: HANDLE, code: u32, output: &mut T, doing: &str) -> Result<u32> {
+pub(crate) unsafe fn ask<T>(handle: HANDLE, code: u32, output: &mut T, doing: &str) -> Result<u32> {
     let mut written = 0;
     // SAFETY: the caller says `output` is what `code` writes; its size is given.
     let asked = unsafe {
@@ -116,10 +124,11 @@ unsafe fn ask<T>(handle: HANDLE, code: u32, output: &mut T, doing: &str) -> Resu
     Ok(written)
 }
 
-/// The drive numbered `number`, as in `\\.\PhysicalDrive1`, and its partitions. Only GPT drives.
+/// The drive numbered `number`, as in `\\.\PhysicalDrive1`, and its partitions. Only GPT drives. All of
+/// it is asked through one handle, so it's all of one drive; nothing can be read or written with it.
 pub fn drive(number: u32) -> Result<Drive> {
     let path = format!(r"\\.\PhysicalDrive{number}");
-    let handle = Owned(open(&path, GENERIC_READ, 0)?);
+    let handle = Owned(open(&path, 0, 0)?);
     // SAFETY: an all-zero geometry is valid, and the call fills it.
     let mut geometry: DISK_GEOMETRY_EX = unsafe { std::mem::zeroed() };
     // SAFETY: IOCTL_DISK_GET_DRIVE_GEOMETRY_EX writes a DISK_GEOMETRY_EX.
@@ -144,6 +153,9 @@ pub fn drive(number: u32) -> Result<Drive> {
     if layout.head.PartitionStyle != PARTITION_STYLE_GPT as u32 {
         return Err(Error::new(format!("{path} isn't a GPT drive"), -1, None));
     }
+    // SAFETY: the drive is GPT, so its GPT half is the one Windows filled.
+    let guid = guid_bytes(&unsafe { layout.head.Anonymous.Gpt }.DiskId);
+    let (name, serial) = name_and_serial(handle.0);
     let count = (layout.head.PartitionCount as usize).min(MOST_PARTITIONS);
     let entries = std::iter::once(&layout.head.PartitionEntry[0]).chain(layout.more.iter()).take(count);
     let partitions = entries
@@ -162,56 +174,20 @@ pub fn drive(number: u32) -> Result<Drive> {
             }
         })
         .collect();
-    Ok(Drive { number, block_size, physical_block_size, size: geometry.DiskSize as u64, partitions })
+    let size = geometry.DiskSize as u64;
+    Ok(Drive { number, name, serial, guid, block_size, physical_block_size, size, partitions })
 }
 
-/// The drive's maker and model, as it tells them, such as "Samsung SSD 9100 PRO 2TB".
-pub fn drive_name(number: u32) -> Option<String> {
-    let handle = Owned(open(&format!(r"\\.\PhysicalDrive{number}"), 0, 0).ok()?);
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut buffer = vec![0u8; 1024];
-    let mut written = 0;
-    // SAFETY: the input is a STORAGE_PROPERTY_QUERY; the output is a buffer of the size given, which
-    // the call fills with a STORAGE_DEVICE_DESCRIPTOR and the strings it points into.
-    let asked = unsafe {
-        DeviceIoControl(
-            handle.0,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            buffer.as_mut_ptr().cast(),
-            buffer.len() as u32,
-            &mut written,
-            null_mut(),
-        )
-    };
-    if asked == 0 || (written as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-        return None;
-    }
-    // SAFETY: the buffer holds a descriptor at its start, read unaligned.
-    let descriptor: STORAGE_DEVICE_DESCRIPTOR = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
-    let text = |offset: u32| -> String {
-        let start = offset as usize;
-        if start == 0 || start >= written as usize {
-            return String::new();
-        }
-        let end = buffer[start..written as usize]
-            .iter()
-            .position(|&b| b == 0)
-            .map_or(written as usize, |at| start + at);
-        String::from_utf8_lossy(&buffer[start..end]).trim().to_owned()
-    };
-    let (vendor, product) = (text(descriptor.VendorIdOffset), text(descriptor.ProductIdOffset));
+/// The maker and model that a drive tells, and its serial number.
+fn name_and_serial(handle: HANDLE) -> (String, String) {
+    let said = property(handle, StorageDeviceProperty).and_then(|answer| Descriptor::read(&answer));
+    let Some(Descriptor { vendor, product, serial, .. }) = said else { return Default::default() };
     let name = if vendor.is_empty() || product.starts_with(&vendor) {
         product
     } else {
         format!("{vendor} {product}")
     };
-    (!name.is_empty()).then_some(name)
+    (name, serial)
 }
 
 fn physical_sector(handle: HANDLE) -> Option<u32> {
@@ -239,14 +215,13 @@ fn physical_sector(handle: HANDLE) -> Option<u32> {
     (asked != 0 && descriptor.BytesPerPhysicalSector != 0).then_some(descriptor.BytesPerPhysicalSector)
 }
 
-/// The first `bytes` of partition `partition` of drive `drive`, read through the system's cache
-/// and without locking it or writing anything: enough for a file system's signature. A partition
-/// another holds locked (a machine running from it) can't be read.
-pub fn read_head(drive: u32, partition: u32, bytes: usize) -> Result<Vec<u8>> {
-    let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{drive}\Partition{partition}");
-    let handle = open(&path, GENERIC_READ, 0)?;
-    // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
-    let file = unsafe { File::from_raw_handle(handle as _) };
+/// The first `bytes` of `partition` of `drive`, both as [`drive`] read them, through the system's
+/// cache and without locking it or writing anything: enough for a file system's signature. A
+/// partition another holds locked (a machine running from it) can't be read.
+pub fn read_head(drive: &Drive, partition: &DrivePartition, bytes: usize) -> Result<Vec<u8>> {
+    let path = partition_path(drive, partition);
+    let file =
+        open_expected(&Says::of(drive, partition), GENERIC_READ, |access| open_file(&path, access, 0))?;
     let mut head = vec![0u8; bytes];
     let mut done = 0;
     while done < head.len() {
@@ -260,6 +235,99 @@ pub fn read_head(drive: u32, partition: u32, bytes: usize) -> Result<Vec<u8>> {
     Ok(head)
 }
 
+/// The files of `partition` of `drive`, both as [`drive`] read them, through its volume, which needs
+/// no drive letter.
+pub fn volume(drive: &Drive, partition: &DrivePartition) -> Result<GuestVolume> {
+    let root = partition_volume(drive.number, partition.number).ok_or_else(|| {
+        let (partition, drive) = (partition.number, drive.number);
+        Error::new(format!("Windows has no volume for partition {partition} of drive {drive}"), -1, None)
+    })?;
+    let volume =
+        GuestVolume::open(&root).map_err(|error| Error::io(format!("Opening {}", root.display()), error))?;
+    // The volume's name stays with its partition, and is asked once its files are open. Without its
+    // last backslash it's the volume itself, not the folder at its root.
+    let name = root.to_string_lossy();
+    fitting(open_file(name.trim_end_matches('\\'), 0, 0)?, &Says::of(drive, partition))?;
+    Ok(volume)
+}
+
+fn partition_path(drive: &Drive, partition: &DrivePartition) -> String {
+    format!(r"\\?\GLOBALROOT\Device\Harddisk{}\Partition{}", drive.number, partition.number)
+}
+
+fn open_file(path: &str, access: u32, flags: u32) -> Result<File> {
+    let handle = open(path, access, flags)?;
+    // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
+    Ok(unsafe { File::from_raw_handle(handle as _) })
+}
+
+/// What an open partition says that it is, whatever numbers its path had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Says {
+    /// Of the drive that it's on.
+    serial: String,
+    guid: [u8; 16],
+    offset: u64,
+    length: u64,
+}
+
+impl Says {
+    /// What `partition` of `drive` has to say.
+    fn of(drive: &Drive, partition: &DrivePartition) -> Says {
+        Says {
+            serial: drive.serial.clone(),
+            guid: partition.guid,
+            offset: partition.offset,
+            length: partition.length,
+        }
+    }
+}
+
+/// An open partition, or a stand-in for one.
+trait Opened: Sized {
+    fn says(&self) -> Result<Says>;
+}
+
+impl Opened for File {
+    fn says(&self) -> Result<Says> {
+        let handle = self.as_raw_handle() as HANDLE;
+        // SAFETY: an all-zero description is valid, and the call fills it.
+        let mut part: PARTITION_INFORMATION_EX = unsafe { std::mem::zeroed() };
+        // SAFETY: IOCTL_DISK_GET_PARTITION_INFO_EX writes a PARTITION_INFORMATION_EX.
+        unsafe { ask(handle, IOCTL_DISK_GET_PARTITION_INFO_EX, &mut part, "Asking a partition what it is") }?;
+        if part.PartitionStyle != PARTITION_STYLE_GPT {
+            return Err(Error::new("The partition isn't a GPT drive's", -1, None));
+        }
+        Ok(Says {
+            serial: name_and_serial(handle).1,
+            // SAFETY: the partition is a GPT's, so its GPT half is the one Windows filled.
+            guid: guid_bytes(&unsafe { part.Anonymous.Gpt }.PartitionId),
+            offset: part.StartingOffset as u64,
+            length: part.PartitionLength as u64,
+        })
+    }
+}
+
+/// `partition`, if it says that it's the `expected` one.
+fn fitting<P: Opened>(partition: P, expected: &Says) -> Result<P> {
+    if partition.says()? != *expected {
+        return Err(Error::new(
+            "The partition isn't the one that was chosen any more, so nothing is done with it",
+            -1,
+            None,
+        ));
+    }
+    Ok(partition)
+}
+
+/// The partition that `open` opens with `access`, if it's the `expected` one. It's opened with no
+/// access first, and with this one only once that one fits; then it's asked again, as its numbers could
+/// be another's by then.
+fn open_expected<P: Opened>(expected: &Says, access: u32, open: impl Fn(u32) -> Result<P>) -> Result<P> {
+    fitting(open(0)?, expected)?;
+    fitting(open(access)?, expected)
+}
+
 /// A partition opened to be read and written past the system's cache, and locked: no one else on
 /// the host can open it to write, nor mount it, until this is dropped.
 pub struct Locked {
@@ -268,14 +336,14 @@ pub struct Locked {
 }
 
 impl Locked {
-    /// Opens and locks partition `partition` of drive `drive`. Fails if anything on the host has it
-    /// open, as it does a mounted volume in use.
-    pub fn open(drive: u32, partition: &DrivePartition) -> Result<Locked> {
-        let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{drive}\Partition{}", partition.number);
-        let handle =
-            open(&path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)?;
-        // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
-        let file = unsafe { File::from_raw_handle(handle as _) };
+    /// Opens and locks `partition` of `drive`, both as [`drive`] read them. Fails if another is there
+    /// now, or if anything on the host has it open, as it does a mounted volume in use.
+    pub fn open(drive: &Drive, partition: &DrivePartition) -> Result<Locked> {
+        let path = partition_path(drive, partition);
+        let file = open_expected(&Says::of(drive, partition), GENERIC_READ | GENERIC_WRITE, |access| {
+            open_file(&path, access, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
+        })?;
+        let drive = drive.number;
         let control = |code: u32, doing: String| -> Result<()> {
             let mut written = 0;
             // SAFETY: both codes take and give nothing.
@@ -339,3 +407,6 @@ impl Locked {
         self.file.sync_all()
     }
 }
+
+#[cfg(test)]
+mod tests;

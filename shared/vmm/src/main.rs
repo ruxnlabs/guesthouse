@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! `guesthouse-vmm` native VMM executable entry point (Apple Silicon HVF on macOS, KVM on Linux).
+//! `guesthouse-vmm` native VMM executable entry point (Apple Silicon HVF on macOS, KVM on Linux, the
+//! Hypervisor Platform on Windows).
 
 use std::process::ExitCode;
 
-#[cfg(unix)]
 fn install_abort_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
@@ -16,39 +16,57 @@ fn install_abort_panic_hook() {
 /// The exit status for a guest that restarts. Whoever started this process starts it again; the
 /// agent knows the status and the line said with it (`NATIVE_RESTART_*` in `mac/host/src/vmm`).
 /// On x86_64 KVM the guest restarts inside the process, and only a failure to do so ends here.
-#[cfg(unix)]
 const EXIT_RESTART: u8 = 75;
 
-#[cfg(unix)]
-fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> ExitCode {
-    use guesthouse_vmm::ExitReason;
-    match res {
-        Ok(ExitReason::PowerOff | ExitReason::Quit) => ExitCode::SUCCESS,
-        Ok(ExitReason::Reset) => {
-            eprintln!("guesthouse-vmm: the guest restarts");
-            ExitCode::from(EXIT_RESTART)
-        }
-        Ok(ExitReason::Fatal(msg)) => {
-            eprintln!("guesthouse-vmm: fatal VM exit: {msg}");
-            ExitCode::FAILURE
-        }
+fn new_tpm_state(path: &std::path::Path, made: std::io::Result<()>) -> ExitCode {
+    match made {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("guesthouse-vmm: {err}");
+            eprintln!("guesthouse-vmm: no TPM state was made in {}: {err}", path.display());
             ExitCode::FAILURE
         }
     }
 }
 
-#[cfg(unix)]
+fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> ExitCode {
+    use guesthouse_vmm::ExitReason;
+    let status = match res {
+        Ok(ExitReason::PowerOff | ExitReason::Quit) => 0,
+        Ok(ExitReason::Reset) => {
+            eprintln!("guesthouse-vmm: the guest restarts");
+            EXIT_RESTART
+        }
+        Ok(ExitReason::Fatal(msg)) => {
+            eprintln!("guesthouse-vmm: fatal VM exit: {msg}");
+            1
+        }
+        Err(err) => {
+            eprintln!("guesthouse-vmm: {err}");
+            1
+        }
+    };
+    #[cfg(windows)]
+    guesthouse_vmm::os::end_if_thread_was_left_behind(status);
+    ExitCode::from(status)
+}
+
 fn main() -> ExitCode {
     use guesthouse_vmm::{CLI_USAGE, CliParseOutcome, MachineConfig};
 
     install_abort_panic_hook();
+    #[cfg(unix)]
     guesthouse_vmm::os::ignore_sigpipe();
     // SAFETY: `umask` is safe at single-threaded startup and restricts newly created
     // sockets, PID files, and logs to owner-only permissions (`0600`/`0700`).
+    #[cfg(unix)]
     unsafe {
         libc::umask(0o077);
+    }
+
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == guesthouse_vmm::virtio::NET_HELPER) {
+        // It has told the VMM that started it already, and nobody else is there to be told.
+        return kosm_bus_host::net::run_net_helper().map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
     }
 
     let outcome = match MachineConfig::parse_args(std::env::args().skip(1)) {
@@ -78,11 +96,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        CliParseOutcome::NewTpmState(path) => {
+            new_tpm_state(&path, guesthouse_vmm::BuiltinTpm2Backend::make_state(&path))
+        }
+        CliParseOutcome::NewFullTpmState(path) => {
+            new_tpm_state(&path, guesthouse_vmm::make_full_tpm_state(&path))
+        }
         CliParseOutcome::Run(cfg) => {
             #[cfg(any(
                 all(target_os = "macos", target_arch = "aarch64"),
                 all(target_os = "linux", target_arch = "x86_64"),
-                all(target_os = "linux", target_arch = "aarch64")
+                all(target_os = "linux", target_arch = "aarch64"),
+                all(windows, target_arch = "x86_64")
             ))]
             {
                 exit_code_for_outcome(guesthouse_vmm::Machine::run(*cfg))
@@ -94,7 +119,11 @@ fn main() -> ExitCode {
                     "Linux KVM machine execution is only supported on x86_64 and aarch64".into(),
                 ))
             }
-            #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
+            #[cfg(not(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                target_os = "linux",
+                all(windows, target_arch = "x86_64")
+            )))]
             {
                 let _ = cfg;
                 exit_code_for_outcome(Err("unsupported host platform/architecture for guesthouse-vmm".into()))
@@ -103,15 +132,8 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(not(unix))]
-fn main() -> ExitCode {
-    eprintln!("guesthouse-vmm: unsupported host operating system");
-    ExitCode::FAILURE
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
 
     use super::*;
@@ -158,8 +180,12 @@ mod tests {
             .expect("spawn panic hook child process");
 
         assert!(!output.status.success(), "child must terminate abnormally on panic");
+        // Windows has no signals: there it is the exit code of a process that ends itself at once.
+        #[cfg(windows)]
+        assert_eq!(output.status.code(), Some(0xc000_0409_u32 as i32));
+        #[cfg(unix)]
         assert_eq!(
-            output.status.signal(),
+            std::os::unix::process::ExitStatusExt::signal(&output.status),
             Some(libc::SIGABRT),
             "panic hook must abort process with SIGABRT, got status {:?}, stderr={}",
             output.status,

@@ -48,8 +48,8 @@ pub(super) struct NvmeTestHarness {
     asq_tail: u16,
     acq_head: u16,
     acq_phase: u16,
-    asq_size: u16,
-    acq_size: u16,
+    pub(super) asq_size: u16,
+    pub(super) acq_size: u16,
     next_cid: u16,
 }
 
@@ -59,7 +59,7 @@ impl NvmeTestHarness {
     }
 
     pub(super) fn with_stats(max_io_queues: u16, stats: NvmeStats) -> Self {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let disk_path = dir.path().join("nvme-test.raw");
         let file = std::fs::File::create(&disk_path).unwrap();
         file.set_len(DISK_SIZE).unwrap();

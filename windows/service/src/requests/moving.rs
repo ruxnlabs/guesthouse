@@ -20,7 +20,7 @@ impl<W: Work> Service<W> {
         }
         {
             let entries = self.machines.lock();
-            let entry = &entries[&name];
+            let Some(entry) = entries.get(&name) else { return no_machine(asked) };
             if !entry.idle() {
                 return Answer::Refused {
                     reason: format!(
@@ -165,11 +165,13 @@ impl<W: Work> Service<W> {
         old_disk: &Path,
         sink: &dyn Sink,
     ) -> Result<(), String> {
+        // The copies are told what they're made on by the list of snapshots, so that has to be right.
+        snapshots::repair(old_disk, self.work.disks())?;
         let before = tree(source)?;
         let total: u64 = before.values().sum();
         sink.note(format!("Copying {} files, {}, to {}.", before.len(), size_words(total), target.display()));
         let mut done = 0;
-        copy_tree(source, target, true, &mut |file: &str, bytes: u64| {
+        copy_tree(source, target, true, self.work.disks(), &mut |file: &str, bytes: u64| {
             done += bytes;
             if bytes >= LARGE_FILE {
                 sink.note(format!("Copied {file}: {} of {}.", size_words(done), size_words(total)));

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use guesthouse_control::{
     Card, CardInfo, Desktop, DriveSource, Forward, HostDrive, Machine, MachineSettings, NetworkMode,
-    NewMachine, Share, System, forwards_refusal, shares_refusal, user_problem, valid_name,
+    NewMachine, Share, System, VmmBackend, forwards_refusal, shares_refusal, user_problem, valid_name,
 };
 
 use super::choices::{Choice, sizes, suggested_name};
@@ -269,9 +269,17 @@ impl Form {
             network: self.network,
             shares: Vec::new(),
             desktop: None,
-            drive: Some(DriveSource { drive, partitions: self.partitions.clone() }),
+            drive: Some(self.chosen_source(drive)),
             distro: None,
         })
+    }
+
+    /// The chosen partitions of drive `number` as the list has them, with what tells them apart.
+    fn chosen_source(&self, number: u32) -> DriveSource {
+        let listed = self.drives.as_ref().and_then(|drives| drives.as_ref().ok());
+        listed
+            .and_then(|drives| drives.iter().find(|drive| drive.number == number)?.source(&self.partitions))
+            .unwrap_or_else(|| DriveSource::numbered(number, &self.partitions))
     }
 
     /// Chooses partition `partition` of drive `drive`, or doesn't (`on`). Partitions are chosen from
@@ -302,6 +310,7 @@ pub fn settings_of(machine: &Machine) -> MachineSettings {
         network_mode: machine.network_mode.clone(),
         forwards: machine.forwards.clone(),
         nested_virtualization: machine.nested_virtualization,
+        vmm_backend: machine.vmm_backend,
     }
 }
 
@@ -317,6 +326,7 @@ pub struct Draft {
     pub nvapi_wrapper: bool,
     pub tpm: bool,
     pub nested_virtualization: bool,
+    pub vmm_backend: VmmBackend,
     pub network: bool,
     /// The folders to share, a row each, as the person is editing them.
     pub shares: Vec<ShareRow>,
@@ -376,6 +386,7 @@ impl Draft {
             nvapi_wrapper: machine.nvapi_wrapper,
             tpm: machine.tpm,
             nested_virtualization: machine.nested_virtualization,
+            vmm_backend: machine.vmm_backend,
             network: machine.network,
             shares: machine
                 .shares
@@ -407,6 +418,7 @@ impl Draft {
             network_mode: self.network_mode.clone(),
             forwards: self.forwards.iter().map(ForwardRow::forward).collect::<Option<Vec<_>>>()?,
             nested_virtualization: self.nested_virtualization,
+            vmm_backend: self.vmm_backend,
         })
     }
 

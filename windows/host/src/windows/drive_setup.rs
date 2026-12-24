@@ -4,10 +4,11 @@
 //! small FAT disk (GHSETUP) the setup's one boot starts from, with copies of the system's boot files
 //! and the setup's files. The EFI partition is only read. Not yet run against a real drive.
 
-use super::prepare::{BYTES_PER_GB, attach_new, diskpart, write};
+use super::prepare::{BYTES_PER_GB, attach_new, diskpart, file_disk_number, write};
 use super::{partition_disk, volumes};
 use crate::drive_setup::check::{self, EspTree, Found, HEAD_BYTES, PartFacts};
 use crate::drive_setup::entry::Boot;
+pub use crate::drive_setup::files::{kept_manifest, setup_disk};
 use crate::drive_setup::setup_disk::{self, Content};
 use crate::drive_setup::{BOOTSTRAP_SCRIPT, SCRIPTS, SETUP_LABEL, grub_image, plan};
 use crate::events::Sink;
@@ -17,7 +18,7 @@ use guesthouse_hcs::disk::{self, VirtualDisk};
 use guesthouse_hcs::drivers::copy_folder;
 use guesthouse_hcs::gpu::Card;
 use guesthouse_hcs::guest_volume::{Entry, GuestVolume};
-use guesthouse_hcs::partitions::{self, Locked};
+use guesthouse_hcs::partitions::{self, Drive, DrivePartition, Locked};
 use std::path::{Path, PathBuf};
 
 pub use partition_disk::Choice;
@@ -30,28 +31,18 @@ const GRUB_BYTES: u64 = 16 << 20;
 /// The setup's disk: the GPU files are most of it, as on a normal guest's files disk.
 const SETUP_DISK_GB: u64 = 8;
 
-/// The setup's disk for the machine whose (absent) disk is `disk`, beside its record.
-pub fn setup_disk(disk: &Path) -> PathBuf {
-    disk.with_file_name("drive-setup.vhdx")
-}
-
-/// The manifest the last setup left, kept beside the machine's record for the removal's list.
-pub fn kept_manifest(disk: &Path) -> PathBuf {
-    disk.with_file_name("drive-setup-manifest.txt")
-}
-
 /// What is on the partitions `choice` names, and whether Guesthouse can set it up. Reads only.
 pub fn check(choice: &Choice) -> Result<Found, String> {
-    let drive = partitions::drive(choice.drive).map_err(|error| error.to_string())?;
+    let (choice, drive) = partition_disk::here(choice)?;
+    look(&choice, &drive)
+}
+
+/// The same for a choice that was just found on `drive`.
+fn look(choice: &Choice, drive: &Drive) -> Result<Found, String> {
     let mut parts = Vec::new();
     for number in &choice.partitions {
-        let part = drive
-            .partitions
-            .iter()
-            .find(|part| part.number == *number)
-            .ok_or_else(|| format!("Drive {} has no partition {number}.", choice.drive))?;
-        let head =
-            partitions::read_head(choice.drive, *number, HEAD_BYTES).map_err(|error| error.to_string())?;
+        let part = partition(drive, *number)?;
+        let head = partitions::read_head(drive, part, HEAD_BYTES).map_err(|error| error.to_string())?;
         parts.push(PartFacts {
             number: *number,
             kind: partition_disk::kind(&part.type_guid).to_owned(),
@@ -61,22 +52,20 @@ pub fn check(choice: &Choice) -> Result<Found, String> {
     }
     let esp = parts.iter().find(|part| part.kind == "EFI system").map(|part| part.number);
     let tree = match esp {
-        Some(number) => Some(with_esp(choice.drive, number, |volume| Ok(read_esp(volume)))?),
+        Some(number) => Some(read_esp(&esp_volume(drive, number)?)),
         None => None,
     };
     Ok(check::classify(tree.as_ref(), &parts))
 }
 
-/// Runs `work` on the EFI partition's volume, reached by its own path: nothing is given a letter.
-fn with_esp<T>(
-    drive: u32,
-    number: u32,
-    work: impl FnOnce(&GuestVolume) -> Result<T, String>,
-) -> Result<T, String> {
-    let root = disk::partition_volume(drive, number)
-        .ok_or_else(|| format!("Windows has no volume for partition {number} of drive {drive}."))?;
-    let volume = GuestVolume::open(&root).map_err(|error| format!("{}: {error}", root.display()))?;
-    work(&volume)
+fn partition(drive: &Drive, number: u32) -> Result<&DrivePartition, String> {
+    let found = drive.partitions.iter().find(|part| part.number == number);
+    found.ok_or_else(|| format!("Drive {} has no partition {number}.", drive.number))
+}
+
+/// The EFI partition's files, reached by its volume's own path: nothing is given a letter.
+fn esp_volume(drive: &Drive, number: u32) -> Result<GuestVolume, String> {
+    partitions::volume(drive, partition(drive, number)?).map_err(|error| error.to_string())
 }
 
 /// Every path on the EFI partition to `ESP_DEPTH`, with the text of its settings files and what its
@@ -117,14 +106,14 @@ fn read_esp(volume: &GuestVolume) -> EspTree {
 /// The chosen partitions the machine sees in the setup's start: all but the EFI partition, which
 /// the setup's disk stands in for, so nothing in that boot can write it.
 pub fn setup_choice(choice: &Choice) -> Result<Choice, String> {
-    let drive = partitions::drive(choice.drive).map_err(|error| error.to_string())?;
+    let (choice, drive) = partition_disk::here(choice)?;
     let kinds: Vec<(u32, &str)> =
         drive.partitions.iter().map(|part| (part.number, partition_disk::kind(&part.type_guid))).collect();
     let served = setup_disk::served_partitions(&choice.partitions, &kinds);
     if served.is_empty() {
         return Err("Only the EFI partition is chosen, and the setup's boot leaves it out.".into());
     }
-    Ok(Choice { partitions: served, ..choice.clone() })
+    Ok(choice.only(&served))
 }
 
 /// Readies the next start of the machine that starts from `choice` to set its system up (or, with
@@ -139,7 +128,8 @@ pub fn arm(
     card: Option<&Card>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
-    let found = check(choice)?;
+    let (choice, drive) = &partition_disk::here(choice)?;
+    let found = look(choice, drive)?;
     let (Some(esp), Some(boot)) = (found.esp, found.boot.as_ref()) else {
         return Err(found.check.line());
     };
@@ -151,9 +141,9 @@ pub fn arm(
     };
     let files = setup_disk(disk);
     let kept = kept_manifest(disk);
-    let made = with_esp(choice.drive, esp, |esp_volume| {
+    let made = esp_volume(drive, esp).and_then(|volume| {
         let setup =
-            SetupDisk { boot, esp: esp_volume, serial, family: &found.check.family, remove, kept: &kept };
+            SetupDisk { boot, esp: &volume, serial, family: &found.check.family, remove, kept: &kept };
         make_setup_disk(&files, &setup, card, sink)
     });
     if let Err(error) = made {
@@ -168,6 +158,11 @@ pub fn arm(
     Ok(())
 }
 
+/// The setup's disk is made on nothing, which is looked at each time before Windows opens it.
+pub fn is_on_nothing(files: &Path) -> Result<(), String> {
+    super::is_on_nothing(files, "Setting the system up for Guesthouse again makes this disk anew.")
+}
+
 /// After a start with the setup's disk: how the setup went, from its disk; the manifest kept beside
 /// the record; and the disk gone. Nothing to do when the start had no setup's disk.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
@@ -176,6 +171,7 @@ pub fn finish(disk: &Path, sink: &dyn Sink) -> Result<(), String> {
     if !files.is_file() {
         return Ok(());
     }
+    is_on_nothing(&files)?;
     let mut attached = VirtualDisk::open(&files, disk::Kind::Vhdx).map_err(|error| error.to_string())?;
     attached.attach(false).map_err(|error| error.to_string())?;
     let found = volumes(&attached)?;
@@ -235,8 +231,12 @@ fn make_setup_disk(
 ) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     disk::create_vhdx(path, SETUP_DISK_GB * BYTES_PER_GB).map_err(|error| error.to_string())?;
-    let (attached, number) = attach_new(path)?;
-    diskpart(number, &format!("create partition efi\nformat quick fs=fat32 label=\"{SETUP_LABEL}\"\n"), &[])?;
+    let attached = attach_new(path)?;
+    diskpart(
+        &attached,
+        &format!("create partition efi\nformat quick fs=fat32 label=\"{SETUP_LABEL}\"\n"),
+        &[],
+    )?;
     let found = volumes(&attached)?;
     let [volume] = found.as_slice() else {
         return Err(format!("{} has no single volume.", path.display()));
@@ -272,23 +272,24 @@ fn make_setup_disk(
         gpu_files(&volume, card, sink)?;
     }
     drop(volume);
-    give_serial(number, setup.serial)?;
+    give_serial(&attached, setup.serial)?;
     drop(attached);
     Ok(())
 }
 
-/// Gives the setup's disk (attached as disk `number`, its one partition FAT32) the volume serial
+/// Gives the setup's disk (`attached`, its one partition FAT32) the volume serial
 /// `serial`: its partition is locked and dismounted, its boot sectors rewritten, and Windows mounts
 /// it again when it's next opened. Only the setup's own new disk is written.
-fn give_serial(number: u32, serial: u32) -> Result<(), String> {
+fn give_serial(attached: &VirtualDisk, serial: u32) -> Result<(), String> {
     /// Sectors are read past the system's cache, into memory aligned as the disk needs.
     #[repr(C, align(4096))]
     struct Sectors([u8; 64 * 1024]);
+    let number = file_disk_number(attached)?;
     let drive = partitions::drive(number).map_err(|error| error.to_string())?;
     let [partition] = drive.partitions.as_slice() else {
         return Err(format!("Disk {number} isn't the setup's disk, with one partition."));
     };
-    let locked = Locked::open(number, partition).map_err(|error| error.to_string())?;
+    let locked = Locked::open(&drive, partition).map_err(|error| error.to_string())?;
     let mut sectors = Box::new(Sectors([0; 64 * 1024]));
     locked.read_at(0, &mut sectors.0).map_err(|error| format!("Reading the setup's disk: {error}"))?;
     setup_disk::with_fat_serial(&mut sectors.0, serial)?;

@@ -5,14 +5,13 @@
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::smm::current_vcpu_in_smm;
-use crate::os::sync_file_barrier;
+use crate::os::{FileExt, PrivatePages, open_nofollow, sync_file_barrier};
+use crate::storage::open_own;
 use crate::traits::MmioDevice;
 
 const SECTOR_SIZE: usize = 4096;
@@ -23,11 +22,10 @@ const ERASE_ERROR: u8 = 0x20;
 const PROGRAM_ERROR: u8 = 0x10;
 
 fn open_image(path: &Path, writable: bool) -> io::Result<(File, usize)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(writable)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable);
+    // Two VMs with the same variables would write over each other's.
+    let file = if writable { open_own(&mut options, path) } else { open_nofollow(&mut options, path) }?;
     let meta = file.metadata()?;
     if !meta.is_file()
         || !(1..=MAX_IMAGE_SIZE).contains(&meta.len())
@@ -43,14 +41,10 @@ fn open_image(path: &Path, writable: bool) -> io::Result<(File, usize)> {
 
 /// Immutable page-aligned backing buffer for read-only `pflash0` ROM KVM slot mapping.
 pub struct X86PFlashBacking {
-    ptr: NonNull<u8>,
+    /// Protected read-only before anybody else sees them.
+    pages: PrivatePages,
     len: usize,
 }
-
-// SAFETY: the anonymous mapping is exclusively owned, initialized and protected
-// read-only before publication, and remains mapped for the owner's lifetime.
-unsafe impl Send for X86PFlashBacking {}
-unsafe impl Sync for X86PFlashBacking {}
 
 impl X86PFlashBacking {
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -62,47 +56,19 @@ impl X86PFlashBacking {
     }
 
     fn load(mut source: impl Read, len: usize) -> io::Result<Self> {
-        // SAFETY: private anonymous mapping, independent of subsequent file truncation.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len.max(1),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let Some(ptr) = NonNull::new(raw.cast::<u8>()) else {
-            // SAFETY: a successful mapping at address zero cannot back a Rust slice.
-            unsafe { libc::munmap(raw, len.max(1)) };
-            return Err(io::Error::other("null flash mapping"));
-        };
-        let backing = Self { ptr, len };
-        // SAFETY: only this constructor can access the new writable mapping.
-        source.read_exact(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) })?;
-        // SAFETY: this is the original page-aligned mapping and no mutable borrow remains.
-        if unsafe { libc::mprotect(raw, len.max(1), libc::PROT_READ) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(backing)
+        // A copy of its own, which doesn't change when the file does.
+        let pages = PrivatePages::new(len)?;
+        // SAFETY: only this constructor can access the new writable pages.
+        source.read_exact(unsafe { std::slice::from_raw_parts_mut(pages.as_ptr(), len) })?;
+        pages.protect_read_only()?;
+        Ok(Self { pages, len })
     }
 }
 
 impl AsRef<[u8]> for X86PFlashBacking {
     fn as_ref(&self) -> &[u8] {
         // SAFETY: the mapping is initialized, immutable and retained by self.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for X86PFlashBacking {
-    fn drop(&mut self) {
-        // SAFETY: these are the original mapping address and size.
-        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len.max(1)) };
+        unsafe { std::slice::from_raw_parts(self.pages.as_ptr(), self.len) }
     }
 }
 
@@ -474,6 +440,19 @@ mod tests {
             Storage::Nvram(nvram) => (nvram.syncs, nvram.dirty.len()),
             Storage::Rom(_) => unreachable!(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_vms_cannot_have_the_same_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("OVMF_VARS.fd");
+        std::fs::write(&path, vec![0xff; SECTOR_SIZE]).unwrap();
+        let first = X86PFlash::open_nvram(&path, false).unwrap();
+        let second = X86PFlash::open_nvram(&path, false).err().unwrap();
+        assert_eq!(second.kind(), io::ErrorKind::ResourceBusy);
+        drop(first);
+        X86PFlash::open_nvram(&path, false).unwrap();
     }
 
     /// As OVMF's `QemuFlashWrite` does it.

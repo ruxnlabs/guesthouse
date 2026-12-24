@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Raw sparse disks and throwaway images for the VirtIO-Blk and NVMe controllers.
+//! Raw sparse disks, on Windows VHDX files, and throwaway images for the VirtIO-Blk and NVMe controllers.
 
 mod cow;
 #[cfg(test)]
 pub(crate) mod held_disk;
 #[cfg(target_os = "linux")]
 mod host_drive;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod last_saves;
 #[cfg(target_os = "linux")]
 mod lock;
-#[cfg(target_os = "linux")]
+pub(crate) mod look;
+#[cfg(any(target_os = "linux", windows))]
 mod machine_disk;
 #[cfg(target_os = "linux")]
 mod nbd;
@@ -18,24 +19,40 @@ pub(crate) mod patience;
 mod reflink;
 #[cfg(target_os = "linux")]
 mod sectors;
+#[cfg(windows)]
+mod share;
 #[cfg(target_os = "linux")]
 mod uring;
+#[cfg(windows)]
+mod vhdx;
+#[cfg(all(test, windows))]
+pub(crate) use vhdx::tests::windows as vhdx_by_windows;
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
+
+#[cfg(unix)]
+use crate::os::open_nofollow;
+// For a file that only one VM may write. Windows keeps the others out, elsewhere nobody does yet.
+#[cfg(not(windows))]
+pub(crate) use crate::os::open_nofollow as open_own;
+use crate::os::{FileExt, IoVec};
+#[cfg(windows)]
+pub(crate) use share::open_claimed as open_own;
 
 pub use crate::virtio::{BlockBackend, BlockFlushMode, FileBlockBackend};
 pub use cow::{COW_CLUSTER_SIZE, CowOverlayBackend};
 #[cfg(target_os = "linux")]
 pub use host_drive::{HostDriveBackend, open_handed_drive};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use machine_disk::open_machine_disk;
 #[cfg(target_os = "linux")]
 pub use nbd::NbdBackend;
 pub use reflink::{ThrowawayImageMode, create_unlinked_delta, open_throwaway_backend};
+#[cfg(windows)]
+pub(crate) use share::open_claimed;
 #[cfg(target_os = "linux")]
 pub use uring::IoUringBlockBackend;
 
@@ -57,27 +74,36 @@ pub(super) fn has_qcow2_extension(path: &Path) -> bool {
 }
 
 pub(super) fn check_raw_file(file: &File, size: u64) -> io::Result<()> {
-    let mut magic = [0; 4];
+    let mut magic = [0; 8];
     if size >= magic.len() as u64 {
         file.read_exact_at(&mut magic, 0)?;
-        if &magic == b"QFI\xfb" {
+        if magic.starts_with(b"QFI\xfb") {
             return Err(unsupported_qcow2());
+        }
+        if &magic == b"vhdxfile" {
+            // The owner mustn't be led to rename it: a VHDX can name another file of the host as the disk below.
+            let what = "the raw disk image starts as a VHDX file does. A guest may have written that to its disk \
+                        itself, so don't rename the file to have it opened as a VHDX: the guest could choose \
+                        then which files of this computer it reads";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         }
     }
     Ok(())
 }
 
 /// The raw image at `path`, checked on the descriptor that then serves the guest, so the file can't be
-/// another one by then. On Linux it is claimed for as long as it is open, so nobody else writes to it.
+/// another one by then. On Linux and Windows it is claimed for as long as it is open, so nobody else writes
+/// to it.
 fn open_image(path: &Path, read_only: bool) -> io::Result<File> {
     if has_qcow2_extension(path) {
         return Err(unsupported_qcow2());
     }
-    let file = File::options()
-        .read(true)
-        .write(!read_only)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut options = File::options();
+    options.read(true).write(!read_only);
+    #[cfg(unix)]
+    let file = open_nofollow(&mut options, path)?;
+    #[cfg(windows)]
+    let file = open_claimed(&mut options, path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "disk image must be a regular file"));
@@ -174,9 +200,9 @@ fn transfer<P: Copy>(
     mut slices: &[(P, usize)],
     to_ptr: impl Fn(P) -> *mut u8,
     write: bool,
-    mut issue: impl FnMut(u64, &[libc::iovec]) -> io::Result<usize>,
+    mut issue: impl FnMut(u64, &[IoVec]) -> io::Result<usize>,
 ) -> io::Result<()> {
-    let mut batch = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; IOV_CAP];
+    let mut batch = [IoVec { iov_base: std::ptr::null_mut(), iov_len: 0 }; IOV_CAP];
     while !slices.is_empty() {
         let mut count = 0;
         while count < batch.len() && !slices.is_empty() {
@@ -194,7 +220,7 @@ fn transfer<P: Copy>(
                 prev.iov_len = merged;
                 continue;
             }
-            batch[count] = libc::iovec { iov_base: ptr.cast(), iov_len: len };
+            batch[count] = IoVec { iov_base: ptr.cast(), iov_len: len };
             count += 1;
         }
 

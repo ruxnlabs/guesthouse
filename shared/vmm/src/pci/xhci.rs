@@ -26,10 +26,12 @@ mod usb_stick;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
+use crate::os::OwnedObject;
 use crate::pci::ahci::media::CdromMedia;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
 use crate::traits::{DiscError, IrqSink, VmmInputEvent};
+#[cfg(unix)]
 pub use camera::CameraSocketServer;
 use camera::UsbUvcCamera;
 use device::UsbDevice;
@@ -41,7 +43,7 @@ use passthrough::{PassthroughWorker, UsbPassthroughDevice};
 use regs::*;
 use ring_exec::{complete_transfer_td, process_command, wake_ep};
 use std::io;
-use std::os::fd::OwnedFd;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -537,13 +539,8 @@ impl XhciPci {
     }
 
     /// Inject a single evdev key press + release into the USB HID keyboard.
-    pub fn inject_key(&self, evdev: u16) {
-        let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.keyboard.push_evdev(evdev, true);
-        st.keyboard.push_evdev(evdev, false);
-        if wake_ep(&mut st, &self.core.mem, PORT_HID_KEYBOARD as u8, 3) {
-            self.core.set_irq(&mut st, true);
-        }
+    pub fn inject_key(&self, evdev: u16) -> Result<(), String> {
+        self.inject_input(&[true, false].map(|down| VmmInputEvent::Key { code: evdev, down })).map(drop)
     }
 
     pub fn has_relative_mouse(&self) -> bool {
@@ -575,9 +572,13 @@ impl XhciPci {
 
     /// Inject input events into the USB HID keyboard, tablet and mouse. Motion goes by its kind, and
     /// buttons and the wheel to whichever moved last or was chosen.
-    /// Returns `true` if at least one HID event was queued on a configured device.
-    pub fn inject_input(&self, events: &[VmmInputEvent]) -> bool {
+    /// Returns `true` if at least one HID event was queued on a configured device, and an error with nothing done
+    /// if the guest is behind with its keys. They would be lost, so they have to be sent again.
+    pub fn inject_input(&self, events: &[VmmInputEvent]) -> Result<bool, String> {
         let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.keyboard.is_configured() && !st.keyboard.has_room_for(events) {
+            return Err("the guest has yet to take the keys before these".to_string());
+        }
         let mut tab_dirty = false;
         let mut changed = HidChanged::default();
         let mut handled = false;
@@ -655,7 +656,7 @@ impl XhciPci {
             st.tablet.sync();
         }
         self.wake_hid(&mut st, changed);
-        handled
+        Ok(handled)
     }
 
     /// Release any held keys, modifiers, and tablet buttons on xHCI HID devices.
@@ -679,7 +680,7 @@ impl XhciPci {
         cd.change_disc(path, force)
     }
 
-    pub fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+    pub fn change_disc_fd(&self, fd: OwnedObject, force: bool) -> Result<(), DiscError> {
         let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut cd) = st.cdrom else {
             return Err(DiscError::Unsupported("disc drive is not attached".to_string()));
@@ -776,4 +777,4 @@ impl XhciPci {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

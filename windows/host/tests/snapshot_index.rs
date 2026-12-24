@@ -51,6 +51,35 @@ impl Disks for Files {
         Ok(())
     }
 
+    fn knows(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        Ok(self.parent_of(child)? == parent)
+    }
+
+    fn names(&self, child: &Path, parent: &Path) -> Result<bool, String> {
+        self.knows(child, parent)
+    }
+
+    fn know_again(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+
+    /// An odd index can have a disk made on itself.
+    fn names_no_parent(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn knows_its_parent(&self, _: &Path) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn is_unreadable(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn is_damaged(&self, _: &Path) -> bool {
+        false
+    }
+
     fn set_parent(&self, child: &Path, parent: &Path) -> Result<(), String> {
         fs::write(child, format!("on {}", parent.file_name().unwrap().to_string_lossy()))
             .map_err(|error| error.to_string())
@@ -59,7 +88,17 @@ impl Disks for Files {
     fn parent_of(&self, child: &Path) -> Result<PathBuf, String> {
         let text = fs::read_to_string(child).map_err(|error| error.to_string())?;
         let name = text.strip_prefix("on ").ok_or("it has no parent")?;
-        Ok(child.parent().unwrap().join(name))
+        let folder = child.parent().unwrap();
+        // The machine's own disk is beside the snapshots' folder.
+        Ok(if folder.ends_with("snapshots") {
+            folder.join(name)
+        } else {
+            folder.join("snapshots").join(name)
+        })
+    }
+
+    fn copy_secret(&self, _: &Path, _: &Path) -> Result<(), String> {
+        unreachable!()
     }
 }
 
@@ -167,6 +206,7 @@ fn older_and_odd_indexes_read_so() {
     fs::write(index_path(disk), older).unwrap();
     assert_eq!(list(disk).unwrap(), [shown(1, "old", 5, true)]);
     fs::write(disk.parent().unwrap().join("snapshots").join("1.vhdx"), "installed").unwrap();
+    fs::write(disk, "on 1.vhdx").unwrap();
     assert_eq!(snapshots::take(disk, "next", 6, &disks), Ok(1), "with no next_id the first ID is 1 again");
     golden("08-older-then-taken.json", &index(disk));
 
@@ -192,18 +232,18 @@ fn a_take_a_crash_left_is_finished_or_undone_in_these_bytes() {
     // Both disks made, only the index not written: it was taken.
     fs::write(index_path(disk), taking).unwrap();
     fs::write(folder.join("1.vhdx"), "installed").unwrap();
-    repair(disk).unwrap();
+    repair(disk, &Files::default()).unwrap();
     golden("09-repaired-taken.json", &index(disk));
 
     // Moved, and no new disk made on it: it goes back.
     fs::write(index_path(disk), taking).unwrap();
     fs::remove_file(disk).unwrap();
-    repair(disk).unwrap();
+    repair(disk, &Files::default()).unwrap();
     golden("10-repaired-undone.json", &index(disk));
     assert_eq!(fs::read_to_string(disk).unwrap(), "installed");
 
     // Nothing to put right: the index isn't written again.
     let before = index(disk);
-    repair(disk).unwrap();
+    repair(disk, &Files::default()).unwrap();
     assert_eq!(index(disk), before);
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native Rust virtual machine monitor (`guesthouse-vmm`: Apple `Hypervisor.framework` on macOS,
-//! Linux KVM on Linux).
-
-#![cfg(unix)]
+//! Linux KVM on Linux, the Hypervisor Platform on Windows).
+// What only the machines of the other hosts use so far.
+#![cfg_attr(windows, allow(dead_code))]
 
 pub mod acpi;
 pub mod arch;
@@ -23,6 +23,8 @@ pub mod pci;
 pub mod pio;
 pub mod probe;
 pub mod psci;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod random;
 pub mod sandbox;
 pub mod smbios;
 pub mod storage;
@@ -32,9 +34,11 @@ pub mod virtio;
 
 pub use acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode, Arm64HypervAcpiConfig};
 pub use control::ControlServer;
+#[cfg(unix)]
+pub use devices::SwtpmBackend;
 pub use devices::{
-    ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend,
-    TpmCrb,
+    ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, TpmBackend, TpmCrb,
+    make_full_tpm_state,
 };
 pub use dtb::{DtbConfig, FdtBuilder, build_guest_dtb};
 pub use error::VmmError;
@@ -50,7 +54,8 @@ pub use layout::IpaLayout;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "aarch64")
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
 ))]
 pub use machine::Machine;
 pub use machine::{CLI_USAGE, CliParseOutcome, DiskController, DiskCowMode, GuestOs, MachineConfig};
@@ -59,13 +64,14 @@ pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader, GuestRamSpan};
 pub use mmio::{MmioRegion, MmioRouter, MmioRouterBuilder, MmioRouterError};
 pub use pci::{
-    BarDef, BarKind, KosmBusPci, KosmBusPciConfig, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus,
-    PciDevice, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
-    parse_service_mask,
+    BarDef, BarKind, KosmBusPci, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDevice, PciDummyFunc0,
+    PciHostBridge, parse_kosm_bus_services, parse_service_mask,
 };
+#[cfg(unix)]
+pub use pci::{KosmBusPciConfig, PvgFwdConfig, PvgFwdPci};
 pub use pio::{PioDevice, PioRegion, PioRouter, PioRouterBuilder, PioRouterError};
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
-pub use smbios::{SmbiosBlobs, SmbiosConfig};
+pub use smbios::{PcProcessor, SmbiosBlobs, SmbiosConfig, SmbiosPlatform};
 pub use traits::{
     AccelStats, BlockStats, FakeIoeventEntry, FakeIoeventRegistry, IoeventAddr, IoeventDataMatch,
     IoeventRegistry, IrqChip, IrqSink, MmioDevice, MsiMessage, NoopIoeventRegistry, Stage2Mapper,

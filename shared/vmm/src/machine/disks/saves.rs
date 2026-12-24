@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! What a machine on a Linux host saves when it ends: its disks, its firmware's variables, and its TPM.
+//! What a machine on a Linux or Windows host saves when it ends: its disks, its firmware's variables, and its TPM.
 
 use std::io;
 use std::sync::Arc;
@@ -40,11 +40,7 @@ pub(in crate::machine) fn last_saves<'a>(
         saves.push(("OVMF NVRAM".into(), Box::new(flush)));
     }
     if let Some(tpm) = tpm.cloned() {
-        let save = move || {
-            tpm.shutdown();
-            true
-        };
-        saves.push(("TPM".into(), Box::new(save)));
+        saves.push(("TPM".into(), Box::new(move || tpm.shutdown())));
     }
     LastSaves::new(saves).map_err(|e| format!("start the watch over the last flushes: {e}"))
 }

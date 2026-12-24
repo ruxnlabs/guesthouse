@@ -9,6 +9,8 @@ Everything in this repo is under the RUXN Personal Use License 1.1 ([LICENSE](LI
 - The function numbers, the layout of `NV_LOGICAL_GPU_DATA` and the status code in the Windows guest's NVAPI wrapper, `guest/nvapi-shim/`, come from NVIDIA's [NVAPI SDK](https://github.com/NVIDIA/nvapi) (`nvapi_interface.h`, `nvapi.h` and `nvapi_lite_common.h`), under the MIT licence. Its notice is below.
 - The tables in the `nvfwd` device in `qemu/qemu-gpupv.patch` (`nv_tables.h`, `nv_tables_extra.h`, `fd_controls.h`, `class_tables.h`, `uvm_tables.h`), and `guest/linux/guest/fd_controls.h` and `guest/linux/guest/nv_tables_extra.h`, are made from those same modules, and each carries that notice. The offsets in `rm_layout.h` and `rusd.c` are from their public headers. Most of the numbers in `guest/linux/allow.txt` are from those headers too.
 - The Time Synchronization channel in `qemu/qemu-gpupv.patch` follows Linux's `hv_util.c`. Its instance ID and message layout come from Microsoft's [OpenVMM](https://github.com/microsoft/openvmm), under the MIT licence.
+- How the Windows VMM's NAT has a connection to a closed port of this PC refused at once (`take_the_first_refusal` in `mac/kosm-bus-host/src/net/nat/sockets/windows.rs`) comes from OpenVMM too, from `disable_connection_retries` in its `net_consomme`, at commit ef9ac0059435. Its notice is below.
+- The messages of Hyper-V's network card in `shared/vmm/src/devices/vmbus/netvsp/`, their numbers and layouts, the answers to a driver's questions, and how a place of the receive buffer is laid out follow `netvsp_protocol` and `netvsp` in OpenVMM, at the same commit. Joined TCP segments aren't in OpenVMM. The numbers that mark them are the ones Linux's `hv_netvsc` reads, and none of its code is here.
 - The DMA engine's copy packet in `linux/backend-amd/src/sdma_copy.rs` follows the one in Mesa's `src/amd/common/ac_cmdbuf_sdma.c`, under the MIT licence.
 - The commands that close an encode session in `linux/backend-amd/src/video_close.rs`, and the packet numbers a session is read by there, follow Mesa's `src/gallium/drivers/radeonsi/radeon_vcn_enc_1_2.c`, `src/amd/common/ac_vcn.h` and `src/amd/common/ac_vcn_enc.h`, under the MIT licence.
 - The xe query numbers and layouts in `linux/backend-intel/src/ioctl.rs` and `xe_query.rs` come from Linux's `include/uapi/drm/xe_drm.h`, under the MIT licence. The hwconfig key numbers in `linux/backend-intel/src/hwconfig.rs` come from Mesa's `src/intel/dev/intel_hwconfig_types.h`, under the MIT licence.
@@ -25,8 +27,14 @@ Everything in this repo is under the RUXN Personal Use License 1.1 ([LICENSE](LI
 - A macOS machine runs on a part that isn't in this repo or in a release. The app fetches it when a macOS machine first needs it. It holds [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s QEMU and library and [reims-util](https://github.com/steelbrain/reims-util), each built from its author's source as it is, and the option ROM and guest drivers that reims-vgpu's repo has ready built. Those are under GPL-2.0-or-later or LGPL-3.0-or-later, and the QEMU under QEMU's own licences. `packaging/build-macos-part.sh` names the commits, and the part's release has the source of all of it. When a machine is made, reims-util fetches OpenCore, OcBinaryData and OVMF from their own projects. macOS comes from Apple, under Apple's licence.
 - On a Linux host, a Windows machine with remote view switched on gets [remoteman](https://github.com/ruxnlabs/remoteman)'s host, under the GNU General Public License, version 3 or later, which isn't in this repo or in a release. The app fetches its installer from files.ruxn.com, at the version and SHA-256 `linux/app-core/src/remote_view/machine.rs` pins, and runs it in the guest, where it installs remoteman's display driver with both its licences, as above.
 - An Android machine runs Guesthouse's build of LineageOS, which isn't in this repo or in a release. The app fetches it from files.ruxn.com when an Android machine is made, and `android/` here is how it's built. It holds LineageOS and the Android Open Source Project, mostly under the Apache License 2.0, with the Linux kernel under GPL-2.0 and other parts under their own licences; [microG](https://github.com/microg/GmsCore), under the Apache License 2.0; and [Digitalis](https://github.com/DigitalisX64), under the Apache License 2.0. Each image has the pinned manifest of the sources it was built from beside it on files.ruxn.com. The image holds no Google apps or services. It isn't an official LineageOS build.
+- `windows/firmware/build.ps1` builds the firmware of the Windows host's native machines from [EDK2](https://github.com/tianocore/edk2)'s source, which isn't in this repo, and neither is what comes out. That is EDK2's own code (BSD-2-Clause-Patent), the cryptographic part of [OpenSSL](https://github.com/openssl/openssl) (Apache License 2.0) and the decoder of Igor Pavlov's LZMA SDK (public domain), and the script puts the two licences beside it. The variables it makes hold six public certificates of Microsoft's, as EDK2 has them in `OvmfPkg/EnrollDefaultKeys/AuthData.c`, and Microsoft's list of revoked programs, `PostSignedObjects/SignedByKEK2023/dbx_x64.efiauth2` of [secureboot_objects](https://github.com/microsoft/secureboot_objects) at commit `92b433ecf7154c7bf1b8f45245233bdde6cd14e5` (BSD-2-Clause-Patent, Copyright (C) Microsoft Corporation), whose licence the script puts there too. That file isn't in this repo either. The registers and messages in `shared/vmm/src/devices/uefi_vars.rs` and the folder of that name follow the UEFI specification and EDK2's headers `QemuUefiVars.h`, `HardwareInfoLib.h`, `SmmVariableCommon.h`, `VarCheckPolicyMmi.h` and `VariablePolicy.h`, the names, attributes and sizes checked there are those of its `VarCheckUefiLibNullClass.c`, and `windows/firmware/src/` follows its `VariableFormat.h`, with no code from any of them.
 - A Mac build's helpers include EDK2 firmware for arm64 (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`), staged at build time by `mac/build-firmware.sh` under the licences in EDK2's `edk2-licenses.txt`. The sandboxed file service `guesthouse-fsd` (`mac/fsd/src/`), which the Linux host's release carries as well, is under GPL-2.0-or-later and compiles against `mac/fsd/include/standard-headers/linux/fuse.h` (GPL-2.0-or-later OR BSD-2-Clause).
 - A Mac build's helpers also carry `libkosm_host.dylib`, the Mac's half of Kosmodrom, built by `mac/build-kosm-host.sh` from [Mesa](https://mesa3d.org)'s source as ruxnlabs/mesa has it, at the commit that script names, under the MIT licence: the files of `src/kosmickrisp/bridge/remote/host/` and the Metal bridge beside it, with headers Mesa's own scripts make from that commit. None of it is in this repo. The script puts Mesa's licence page and a `SOURCE.txt` naming the commit in `Resources/kosm`. `guest/drivers/linux-pvg/driver/kosm_protocol.h` and `guest/drivers/linux-pvg/uapi/kosm_drm.h` are copies of that commit's files of the same names, under the MIT licence.
+- `windows/tpm/build.ps1` builds the TPM of the Windows host's native machines, `guesthouse-tpm.exe`, from two sources that aren't in this repo, both as [EDK2](https://github.com/tianocore/edk2) has them at the commit `windows/edk2.ps1` names:
+  - The [reference TPM](https://github.com/TrustedComputingGroup/TPM) of the Trusted Computing Group, version 1.84, commit `bc29a21d44b01396223c152a4834e52318591770`: Copyright 2010-2022 Microsoft Corporation, Copyright 2022-2025 Trusted Computing Group and its contributors, under a BSD licence with two clauses. **It grants no patents.** Its licence says: "This software may be subject to other third party and contributor rights, including patent rights, and no such rights are granted under this license." What is changed are the switches listed in `build.ps1` and the one line in `windows/tpm/patches/1-secret-numbers-take-the-same-time.patch`. `windows/tpm/src/engine/` and `layout.c` are ours, and have its names and numbers of what it asks the platform for.
+  - [OpenSSL](https://github.com/openssl/openssl) 3.5.7, commit `8cf17aaeb4599f8af87fefd810b5b5fee90fe69e`: Copyright (c) 1998-2026 The OpenSSL Project Authors, Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson, under the Apache License 2.0. Only its arithmetic, elliptic curves, AES and SHA are in it, unchanged but for the settings EDK2 made for UEFI, which `build.ps1` sets back to Windows' own.
+
+  The script puts both licences into `licences/` beside what it builds. An installed app that has `guesthouse-tpm.exe` has to have them as `licences\TCG-TPM.txt` and `licences\OpenSSL.txt` in its folder, and one with the firmware its licences there too. `scripts/windows-own-vmm.ps1` puts them there, and says in the installer's own copy of this file that it carries both.
 - `mac/rmframes/`, `mac/rmframes/rmf_snap.c`, and `mac/pvg-host/shim/rmframes/` are RUXN LLC's own, under the MIT licence, as each file says.
 - Optional bundled MCP binaries (`ruxn-mcp` / `ruxn-mcp.exe` when staged via `-McpFrom` or `GUESTHOUSE_MCP_DIR`) come from [ruxn-mcp](https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under the MIT OR Apache-2.0 licence. None of `ruxn-mcp` is in this repo; `shared/mcp` (`guesthouse-mcp-core`) carries Guesthouse's own GPL-2.0-or-later host-side frame encoder, key translator, and local RPC loop.
 - `guest/drivers/linux-pvg/` is s3k000's Linux guest driver for the Mac host. Its kernel module, in `driver/`, is under GPL-2.0 only, as a Linux kernel module. `uapi/pvg_drm.h`, `driver/kosm_protocol.h`, `uapi/kosm_drm.h`, `package/build-mesa.sh`, `package/vm-mesa.sh`, `package/drirc/10-pvg.conf` and `vdec/` are under the MIT licence. The folder's `LICENSE` says which is which. Apart from what the next line names, none of it is copied from another project.
@@ -492,6 +500,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## OpenVMM
+
+```
+MIT License
+
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE
 ```
 
 ## winfsp_wrs_sys

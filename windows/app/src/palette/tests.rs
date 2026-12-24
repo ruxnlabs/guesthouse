@@ -1,7 +1,7 @@
 //! Exactly which entries the palette offers in each state, and in what order a query finds them.
 
 use super::*;
-use guesthouse_control::{Card, NetworkMode};
+use guesthouse_control::{Card, NetworkMode, VmmBackend};
 use std::path::PathBuf;
 
 fn machine(name: &str, system: System, state: State) -> Machine {
@@ -22,6 +22,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
         network_mode: NetworkMode::Shared,
         forwards: Vec::new(),
         nested_virtualization: false,
+        vmm_backend: VmmBackend::HyperV,
         ssh_port: None,
         size_gb: None,
         folder: PathBuf::new(),
@@ -282,7 +283,7 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         assert!(!can_open_screen(&server, true), "a server has no screen to open");
         // Seen: the owner's Arch, started from its drive, had no Open screen, as its record names no
         // desktop. It's the user's own system, so its screen is offered.
-        let drive = guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] };
+        let drive = guesthouse_control::DriveSource::numbered(1, &[1, 2]);
         let own = Machine { desktop: None, drive: Some(drive), ..machine("a", System::Linux, state) };
         // Nothing but the person can shut it down, so its screen is there while it stops too.
         assert_eq!(can_open_screen(&own, false), state == State::Running || stopping, "{state:?}");

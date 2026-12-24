@@ -13,15 +13,19 @@
 
 pub mod client;
 pub mod drive_setup;
+mod drives;
 pub mod events;
 pub mod protocol;
 pub mod report;
 pub mod screen;
 pub mod updates;
+mod vmm_backend;
 
 pub use drive_setup::{DriveCheck, DriveSetupPlan, Support};
+pub use drives::{DriveIdentity, DriveSource, HostDrive, HostPartition, PartitionIdentity};
 pub use events::{Event, State};
 pub use guesthouse_remote_view_core::share::ShareInfo;
+pub use vmm_backend::{NativeVmm, VmmBackend};
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead};
@@ -72,6 +76,10 @@ pub enum Request {
         #[serde(default)]
         remove: bool,
     },
+    /// Has machine `name`, which starts from a drive and is off, start from `source` from now on, whose
+    /// drive and partitions the person has just been shown and confirmed. Answered with `Done`.
+    /// Administrators only.
+    ConfirmDrive { name: String, source: DriveSource },
     /// Asks a running machine's guest to shut down. Asked again, the machine is stopped at once.
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
@@ -196,6 +204,13 @@ pub struct MachineSettings {
     /// which reads as off.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// What runs it. An app from before there was more than one sends none, which reads as Hyper-V.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
 }
 
 /// What a new machine is made from and given.
@@ -266,39 +281,6 @@ impl Distro {
             Distro::Arch => "Arch Linux",
         }
     }
-}
-
-/// Some of the partitions of one of this PC's drives, by Windows' numbers for them, which a Linux
-/// machine starts from in place of a disk of its own. The drive's other partitions stay this PC's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DriveSource {
-    pub drive: u32,
-    pub partitions: Vec<u32>,
-}
-
-/// One of this PC's GPT drives, as `Drives` lists them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostDrive {
-    pub number: u32,
-    pub name: String,
-    pub size: u64,
-    pub partitions: Vec<HostPartition>,
-    /// Whether Windows runs from it: none of its partitions can be given to a machine, as its EFI
-    /// partition is the one this PC boots from.
-    #[serde(default)]
-    pub windows: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostPartition {
-    pub number: u32,
-    pub size: u64,
-    /// What its GPT type says it is, in words: "EFI system", "Linux root", "Windows data" and so on.
-    pub kind: String,
-    /// Its GPT name, which may be empty.
-    pub name: String,
-    /// Where Windows has it mounted. A mounted partition can't be given to a machine.
-    pub mounted: Vec<String>,
 }
 
 /// How a machine's network card reaches the network.
@@ -505,6 +487,9 @@ pub enum Answer {
         /// A service from before bridging doesn't say, which reads as not available.
         #[serde(default)]
         bridging: Bridging,
+        /// Whether machines can be given Guesthouse's own VMM here.
+        #[serde(default)]
+        native_vmm: NativeVmm,
     },
     /// Done as asked.
     Ok,
@@ -606,6 +591,13 @@ pub struct Machine {
     /// Whether the guest may run virtual machines of its own, which is off unless turned on.
     #[serde(default)]
     pub nested_virtualization: bool,
+    /// What runs it. A service from before there was more than one says none, which reads as Hyper-V.
+    #[serde(
+        default,
+        deserialize_with = "VmmBackend::or_hyper_v",
+        skip_serializing_if = "VmmBackend::is_default"
+    )]
+    pub vmm_backend: VmmBackend,
     /// The port on this PC's loopback that reaches an Ubuntu guest's SSH over a Hyper-V socket
     /// while it runs, with no network. Only an Ubuntu guest has one.
     #[serde(default)]

@@ -5,7 +5,6 @@
 //! these thread-safe boundaries without modifying the core hypervisor modules.
 
 use std::fmt;
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +14,7 @@ pub use crate::hypervisor::{
     FakeIoeventEntry, FakeIoeventRegistry, IoeventAddr, IoeventDataMatch, IoeventRegistry, IrqChip,
     IrqChip as IrqSink, MsiMessage, NoopIoeventRegistry, Stage2Mapper, VmClock,
 };
+use crate::os::OwnedObject;
 
 /// Thread-safe memory-mapped I/O device registered with [`crate::mmio::MmioRouter`].
 pub trait MmioDevice: Send + Sync {
@@ -151,6 +151,11 @@ pub trait VmControlTarget: Send + Sync {
     /// Query current VM execution state.
     fn status(&self) -> VmStatus;
 
+    /// Why a request can't be served on this host at all, if so. Asked before anything else.
+    fn refuses(&self, _req: &serde_json::Value) -> Option<&'static str> {
+        None
+    }
+
     /// Pause all vCPUs synchronously and freeze guest virtual time.
     fn stop(&self) -> Result<(), String>;
 
@@ -227,13 +232,19 @@ pub trait VmControlTarget: Send + Sync {
 
     /// Optional removable disc media change via an `SCM_RIGHTS` file descriptor
     /// (`disc_change` RPC with `use_fd: true`), usable under strict Seatbelt confinement.
-    fn change_disc_fd(&self, _fd: OwnedFd, _force: bool) -> Result<(), DiscError> {
+    fn change_disc_fd(&self, _fd: OwnedObject, _force: bool) -> Result<(), DiscError> {
         Err(DiscError::Unsupported("disc drive is not attached".to_string()))
     }
 
     /// Optional guest disc eject request (`disc_eject` RPC).
     fn eject_disc(&self) -> Result<(), String> {
         Err("disc drive is not attached".to_string())
+    }
+
+    /// Write what the guest shows into a new file at `path`, as a BMP, and return its width and height
+    /// (`screendump` RPC).
+    fn screendump(&self, _path: &str) -> Result<(u32, u32), String> {
+        Err("pictures of the screen are not there on this host yet".to_string())
     }
 
     /// List device IDs of host USB devices currently attached via `usb-helper` (`usb_list` RPC).

@@ -1,0 +1,243 @@
+//! What happens to a wish to stop, and to a guest that never stops restarting.
+
+use super::*;
+use std::io::ErrorKind;
+use std::sync::atomic::AtomicUsize;
+
+/// A VMM's control pipe that isn't there until it's said to be.
+#[derive(Default)]
+struct Late {
+    there: AtomicBool,
+    pressed: AtomicUsize,
+}
+
+impl Late {
+    fn answer<T>(&self, answer: T) -> std::io::Result<T> {
+        if self.there.load(Ordering::SeqCst) { Ok(answer) } else { Err(ErrorKind::NotFound.into()) }
+    }
+}
+
+impl VmmControl for Late {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        self.answer(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        self.answer(())?;
+        self.pressed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stop_asked_for_while_the_vmm_starts_is_kept_until_the_vmm_takes_it() {
+    let (watched, control) = (Watched::default(), Late::default());
+    let listed = watched.running.begin("guesthouse-test").unwrap();
+    let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let (child, _errors) = start_in(&listed.vmm, &cmd, &["/d", "/c", WAITS]).unwrap();
+    let child = Child::Free(child);
+    watched.stop.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let sink: &dyn Sink = watched.kept.as_ref();
+        let vmm = &listed.vmm;
+        let ran = scope.spawn(|| watch(&child, vmm, &control, sink, &watched.stop, (LIMIT * 2, LIMIT)));
+        // Ended here too when one of these fails.
+        let _ended = EndsVmm(vmm);
+        until("the wish isn't noticed", || !watched.stop.load(Ordering::SeqCst));
+        thread::sleep(POLL * 3);
+        assert_eq!(watched.states(), [], "nothing has happened yet");
+        control.there.store(true, Ordering::SeqCst);
+        until("the guest is never asked", || control.pressed.load(Ordering::SeqCst) > 0);
+        thread::sleep(POLL * 3);
+        assert_eq!(control.pressed.load(Ordering::SeqCst), 1, "it's asked once");
+        assert_eq!(watched.states(), [State::Running, State::Stopping]);
+        watched.stop.store(true, Ordering::SeqCst);
+        assert!(ran.join().unwrap().unwrap().1, "it was asked");
+    });
+    assert!(!watched.has_a_problem());
+}
+
+/// The power button of a guest that shuts down at the press of the number `goes_at`. The VMM takes the press
+/// `unanswered` too, but doesn't answer.
+struct Sleeper<'a> {
+    vmm: &'a Vmm,
+    goes_at: usize,
+    unanswered: usize,
+    pressed: AtomicUsize,
+}
+
+impl VmmControl for Sleeper<'_> {
+    fn is_running(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+
+    fn powerdown(&self) -> std::io::Result<()> {
+        let press = self.pressed.fetch_add(1, Ordering::SeqCst) + 1;
+        if press == self.goes_at {
+            self.vmm.end().unwrap();
+        }
+        if press == self.unanswered { Err(ErrorKind::TimedOut.into()) } else { Ok(()) }
+    }
+}
+
+/// How often a guest that goes at the press `goes_at` is pressed when it's asked to stop. `meanwhile` gets its
+/// button and the wish to stop.
+fn presses(
+    goes_at: usize,
+    second_press_after: Duration,
+    meanwhile: impl FnOnce(&Sleeper, &AtomicBool),
+) -> usize {
+    stop_of(goes_at, usize::MAX, second_press_after, meanwhile).0
+}
+
+/// How often such a guest is pressed, and all that is said meanwhile.
+fn stop_of(
+    goes_at: usize,
+    unanswered: usize,
+    second_press_after: Duration,
+    meanwhile: impl FnOnce(&Sleeper, &AtomicBool),
+) -> (usize, Vec<Event>) {
+    let watched = Watched::default();
+    let listed = watched.running.begin("guesthouse-test").unwrap();
+    let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let (child, _errors) = start_in(&listed.vmm, &cmd, &["/d", "/c", WAITS]).unwrap();
+    let (child, vmm) = (Child::Free(child), &listed.vmm);
+    let button = Sleeper { vmm, goes_at, unanswered, pressed: AtomicUsize::new(0) };
+    watched.stop.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let sink: &dyn Sink = watched.kept.as_ref();
+        let ran =
+            scope.spawn(|| watch(&child, vmm, &button, sink, &watched.stop, (LIMIT, second_press_after)));
+        // Ended here too when one of these fails.
+        let _ended = EndsVmm(vmm);
+        meanwhile(&button, &watched.stop);
+        until("the guest never goes", || ran.is_finished());
+        assert!(ran.join().unwrap().unwrap().1, "it was asked");
+    });
+    assert!(!watched.has_a_problem());
+    (button.pressed.into_inner(), watched.log())
+}
+
+#[test]
+fn a_guest_that_only_wakes_at_the_first_press_is_pressed_once_more() {
+    assert_eq!(presses(2, POLL * 2, |_, _| ()), 2);
+}
+
+#[test]
+fn a_guest_that_goes_at_the_first_press_gets_no_second() {
+    assert_eq!(presses(1, POLL * 5, |_, _| ()), 1);
+}
+
+#[test]
+fn a_guest_that_stays_is_pressed_twice_and_no_more_and_the_next_stop_ends_it() {
+    let pressed = presses(usize::MAX, POLL, |button, stop| {
+        until("there's no second press", || button.pressed.load(Ordering::SeqCst) > 1);
+        thread::sleep(POLL * 5);
+        stop.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(pressed, 2);
+}
+
+#[test]
+fn a_second_press_without_an_answer_is_said_and_not_tried_again() {
+    let (pressed, said) = stop_of(usize::MAX, 2, POLL, |button, stop| {
+        until("there's no second press", || button.pressed.load(Ordering::SeqCst) > 1);
+        thread::sleep(POLL * 5);
+        stop.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(pressed, 2);
+    let is_it = |event: &&Event| matches!(event, Event::Note(text) if text.contains("a second time"));
+    assert_eq!(said.iter().filter(is_it).count(), 1, "{said:?}");
+}
+
+#[test]
+fn the_next_stop_ends_a_guest_without_waiting_for_the_second_press() {
+    let pressed = presses(2, LIMIT * 2, |button, stop| {
+        until("the guest is never asked", || button.pressed.load(Ordering::SeqCst) > 0);
+        stop.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(pressed, 1);
+}
+
+struct EndsVmm<'a>(&'a Vmm);
+
+impl Drop for EndsVmm<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.end();
+    }
+}
+
+impl Watched {
+    fn states(&self) -> Vec<State> {
+        self.log()
+            .into_iter()
+            .filter_map(|event| if let Event::State(state) = event { Some(state) } else { None })
+            .collect()
+    }
+
+    fn has_a_problem(&self) -> bool {
+        self.log().iter().any(|event| matches!(event, Event::Problem(_)))
+    }
+
+    /// Runs it with `meanwhile` beside it, and ends it if that takes too long.
+    fn run_beside(&self, ready: &Ready, meanwhile: impl FnOnce()) -> Result<(), String> {
+        thread::scope(|scope| {
+            let ran = scope.spawn(|| self.run(ready));
+            meanwhile();
+            let started = Instant::now();
+            while !ran.is_finished() && started.elapsed() < LIMIT {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let late = !ran.is_finished();
+            while !ran.is_finished() {
+                self.running.end(&ready.name);
+                thread::sleep(POLL);
+            }
+            assert!(!late, "it went on");
+            ran.join().unwrap()
+        })
+    }
+}
+
+#[test]
+fn a_stop_asked_for_between_two_starts_of_the_vmm_is_not_lost() {
+    let folder = Folder::new("between");
+    let watched = Watched::default();
+    let mark = folder.path("mark").display().to_string();
+    let script = format!("if exist {mark} ({WAITS}) else (echo x>{mark}& exit {RESTARTS})");
+    // Nobody waits for the next start once a stop is asked for.
+    let long = Duration::from_secs(600);
+    let ready = Ready { restart_pause: long, patience: long, ..folder.stand_in(&script) };
+    let ran = watched.run_beside(&ready, || {
+        watched.wait_for(&Event::Note("The guest restarts.".into()));
+        watched.stop.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(ran, Ok(()));
+    assert!(watched.said(&Event::Note("The machine stopped.".into())));
+    assert!(!watched.has_a_problem());
+}
+
+#[test]
+fn a_guest_that_does_nothing_but_restart_is_not_started_forever() {
+    let folder = Folder::new("forever");
+    let watched = Watched::default();
+    let refused = watched.run_beside(&folder.stand_in(&format!("exit {RESTARTS}")), || ()).unwrap_err();
+    assert!(refused.contains("restarted"), "{refused}");
+}
+
+#[test]
+fn only_restarts_right_after_one_another_are_counted() {
+    let (quick, slow) = (QUICK_RESTART / 2, QUICK_RESTART * 2);
+    let mut restarts = Restarts::default();
+    for _ in 0..3 {
+        for _ in 0..MOST_QUICK_RESTARTS {
+            restarts.again_after(quick).unwrap();
+        }
+        // As one that installs something does.
+        restarts.again_after(slow).unwrap();
+    }
+    for _ in 0..MOST_QUICK_RESTARTS {
+        restarts.again_after(quick).unwrap();
+    }
+    assert!(restarts.again_after(quick).unwrap_err().contains("restarted"));
+}
