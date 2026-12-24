@@ -7,7 +7,7 @@
 // A short slice can count padding to the next 128-byte boundary. It
 // hides a superframe index from the host. Require an exact partition
 // before removing anything, since a plain tile can also end in zeros.
-static uint32_t vp9_unpad(const uint8_t *bits, uint32_t len)
+static uint32_t vp9_unpad(const uint8_t *bits, uint32_t len, uint8_t head)
 {
 	uint32_t end = len;
 	while (end && len - end < 128 && !bits[end - 1]) --end;
@@ -19,7 +19,7 @@ static uint32_t vp9_unpad(const uint8_t *bits, uint32_t len)
 	for (uint32_t i = 0; i < count; ++i) {
 		uint32_t n = 0;
 		for (uint32_t k = 0; k < bytes; ++k) n |= (uint32_t)bits[at++] << (8 * k);
-		if (!n || n > left || (bits[end - index - left] & 0xf0) != 0x80) return len;
+		if (!n || n > left || (bits[end - index - left] & 0xf0) != head) return len;
 		left -= n;
 	}
 	return left ? len : end;
@@ -27,16 +27,19 @@ static uint32_t vp9_unpad(const uint8_t *bits, uint32_t len)
 
 static int dxva_vp9(const DXVA_PicParams_VP9 *p, const DXVA_Slice_VPx_Short *s,
 		    const uint8_t *bits, uint32_t size, uint32_t w, uint32_t h,
-		    const uint8_t **unit, uint32_t *len)
+		    int ten_bit, const uint8_t **unit, uint32_t *len)
 {
-	if (p->profile || p->BitDepthMinus8Luma || p->BitDepthMinus8Chroma ||
+	uint8_t profile = ten_bit ? 2u : 0u;
+	uint8_t depth = ten_bit ? 2u : 0u;
+	uint8_t head = ten_bit ? 0x90u : 0x80u;
+	if (p->profile != profile || p->BitDepthMinus8Luma != depth || p->BitDepthMinus8Chroma != depth ||
 	    !p->width || !p->height || p->width > w || p->height > h ||
 	    s->wBadSliceChopping || !s->SliceBytesInBuffer || s->SliceBytesInBuffer > size ||
 	    s->BSNALunitDataLocation > size - s->SliceBytesInBuffer ||
-	    (bits[s->BSNALunitDataLocation] & 0xf0) != 0x80)
+	    (bits[s->BSNALunitDataLocation] & 0xf0) != head)
 		return 0;
 	*unit = bits + s->BSNALunitDataLocation;
-	*len = vp9_unpad(*unit, s->SliceBytesInBuffer);
+	*len = vp9_unpad(*unit, s->SliceBytesInBuffer, head);
 	return 1;
 }
 

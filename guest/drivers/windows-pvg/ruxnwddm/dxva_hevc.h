@@ -159,13 +159,16 @@ static bool hevc_grid(uint16_t *out, const uint16_t *in, unsigned count, unsigne
 	return true;
 }
 
-static bool hevc_params(VAPictureParameterBufferHEVC *p, const DXVA_PicParams_HEVC *d, uint32_t w, uint32_t h)
+static bool hevc_params(VAPictureParameterBufferHEVC *p, const DXVA_PicParams_HEVC *d,
+			uint32_t w, uint32_t h, bool ten_bit)
 {
 	unsigned log = d->log2_min_luma_coding_block_size_minus3 + 3;
 	unsigned ctb = log + d->log2_diff_max_min_luma_coding_block_size;
+	unsigned depth = ten_bit ? 2u : 0u;
 	if (ctb > 6 || !d->PicWidthInMinCbsY || !d->PicHeightInMinCbsY ||
-	    d->chroma_format_idc != 1 || d->separate_colour_plane_flag || d->bit_depth_luma_minus8 ||
-	    d->bit_depth_chroma_minus8 || d->log2_max_pic_order_cnt_lsb_minus4 > 12 ||
+	    d->chroma_format_idc != 1 || d->separate_colour_plane_flag ||
+	    d->bit_depth_luma_minus8 != depth || d->bit_depth_chroma_minus8 != depth ||
+	    d->log2_max_pic_order_cnt_lsb_minus4 > 12 ||
 	    d->num_ref_idx_l0_default_active_minus1 > 14 || d->num_ref_idx_l1_default_active_minus1 > 14 ||
 	    d->sps_max_dec_pic_buffering_minus1 > 15 || d->num_short_term_ref_pic_sets > 64 ||
 	    d->num_long_term_ref_pics_sps) return false;
@@ -175,6 +178,8 @@ static bool hevc_params(VAPictureParameterBufferHEVC *p, const DXVA_PicParams_HE
 	p->pic_width_in_luma_samples = (uint16_t)width;
 	p->pic_height_in_luma_samples = (uint16_t)height;
 #define FIELD(name) p->name = d->name
+	FIELD(bit_depth_luma_minus8);
+	FIELD(bit_depth_chroma_minus8);
 	FIELD(sps_max_dec_pic_buffering_minus1);
 	FIELD(pcm_sample_bit_depth_luma_minus1);
 	FIELD(pcm_sample_bit_depth_chroma_minus1);
@@ -249,11 +254,11 @@ static bool hevc_params(VAPictureParameterBufferHEVC *p, const DXVA_PicParams_HE
 
 static bool dxva_hevc_build(struct bs_writer *au, const DXVA_PicParams_HEVC *d, const DXVA_Qmatrix_HEVC *q,
 			    const DXVA_Slice_HEVC_Short *slices, uint32_t count,
-			    const uint8_t *bits, uint32_t size, uint32_t w, uint32_t h)
+			    const uint8_t *bits, uint32_t size, uint32_t w, uint32_t h, bool ten_bit)
 {
 	VAPictureParameterBufferHEVC p = {0};
 	VAIQMatrixBufferHEVC iq = {0};
-	if (!count || count > DXVA_MAX_SLICES || !size || size > VDEC_MAX_AU || !hevc_params(&p, d, w, h))
+	if (!count || count > DXVA_MAX_SLICES || !size || size > VDEC_MAX_AU || !hevc_params(&p, d, w, h, ten_bit))
 		return false;
 	if (d->scaling_list_enabled_flag && (!q || !hevc_matrix(&iq, q))) return false;
 	unsigned current = 0;
@@ -267,7 +272,8 @@ static bool dxva_hevc_build(struct bs_writer *au, const DXVA_PicParams_HEVC *d, 
 		if (!nal || s->wBadSliceChopping || !hevc_slice_look(nal, len, &p, &fix)) return false;
 		if (!i) {
 			pps = fix.pps_id;
-			synth_hevc_vps_sps_pps(au, au, VAProfileHEVCMain, &p, &iq, pps);
+			synth_hevc_vps_sps_pps(au, au, ten_bit ? VAProfileHEVCMain10 : VAProfileHEVCMain,
+					       &p, &iq, pps);
 		} else if (pps != fix.pps_id) return false;
 		if (fix.rewrite) {
 			uint8_t *plain = BS_REALLOC(NULL, len);

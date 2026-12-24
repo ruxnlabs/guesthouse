@@ -584,7 +584,7 @@ static BOOL picture(struct decoder *d)
 	struct decoder_buffer *b = d->buffers;
 	if (d->profile->codec == VDEC_CODEC_VP9)
 		return b[0].size == sizeof(DXVA_PicParams_VP9) && b[1].size == sizeof(DXVA_Slice_VPx_Short) &&
-		       dxva_vp9((void *)b[0].data, (void *)b[1].data, b[2].data, b[2].size, d->w, d->h, &unit, &len) &&
+		       dxva_vp9((void *)b[0].data, (void *)b[1].data, b[2].data, b[2].size, d->w, d->h, 0, &unit, &len) &&
 		       decode(d, unit, len);
 	if (b[0].size != d->profile->picture_bytes ||
 	    (b[3].data && b[3].size != d->profile->matrix_bytes)) return FALSE;
@@ -597,12 +597,12 @@ static BOOL picture(struct decoder *d)
 	if (d->profile->codec == VDEC_CODEC_HEVC && !(b[1].size % sizeof(DXVA_Slice_HEVC_Short)))
 		ok = dxva_hevc_build(&au, (void *)b[0].data, (void *)b[3].data, (void *)b[1].data,
 				     b[1].size / sizeof(DXVA_Slice_HEVC_Short), b[2].data, b[2].size,
-				     d->coded_w, d->coded_h);
+				     d->coded_w, d->coded_h, false);
 	if (d->profile->codec == VDEC_CODEC_AV1 && !(b[1].size % sizeof(DXVA_Tile_AV1))) {
 		if (!d->av1) d->av1 = umd_alloc(sizeof(*d->av1));
 		if (!d->av1) return FALSE;
 		ok = dxva_av1_build(d->av1, &au, (void *)b[0].data, (void *)b[1].data,
-				    b[1].size / sizeof(DXVA_Tile_AV1), b[2].data, b[2].size, d->w, d->h);
+				    b[1].size / sizeof(DXVA_Tile_AV1), b[2].data, b[2].size, d->w, d->h, false);
 	}
 	ok = ok && decode(d, au.buf, (UINT)au.len);
 	bs_free(&au);

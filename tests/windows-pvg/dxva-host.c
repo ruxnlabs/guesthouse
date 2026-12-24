@@ -88,14 +88,14 @@ int vp9(const uint8_t *bits, uint32_t size, uint8_t *nv12)
 	DXVA_Slice_VPx_Short s = { .SliceBytesInBuffer = size };
 	const uint8_t *au;
 	uint32_t len;
-	return dxva_vp9(&p, &s, bits, size, w, h, &au, &len) && picture(au, len, nv12);
+	return dxva_vp9(&p, &s, bits, size, w, h, 0, &au, &len) && picture(au, len, nv12);
 }
 
 int av1(const DXVA_PicParams_AV1 *p, const DXVA_Tile_AV1 *tiles, uint32_t count,
 	const uint8_t *bits, uint32_t size, uint8_t *nv12)
 {
 	struct bs_writer au = {0};
-	int ok = dxva_av1_build(&a, &au, p, tiles, count, bits, size, w, h) && picture(au.buf, au.len, nv12);
+	int ok = dxva_av1_build(&a, &au, p, tiles, count, bits, size, w, h, false) && picture(au.buf, au.len, nv12);
 	bs_free(&au);
 	return ok;
 }
@@ -162,7 +162,7 @@ int hevc(const DXVA_Slice_HEVC_Short *s, uint32_t count, const uint8_t *bits, ui
 		}
 	}
 	struct bs_writer au = {0};
-	int ok = dxva_hevc_build(&au, &d, NULL, s, count, bits, size, w, h) && picture(au.buf, au.len, nv12);
+	int ok = dxva_hevc_build(&au, &d, NULL, s, count, bits, size, w, h, false) && picture(au.buf, au.len, nv12);
 	bs_free(&au);
 	*params = d;
 	return ok ? (int)sizeof(d) : 0;
