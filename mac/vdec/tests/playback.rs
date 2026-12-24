@@ -977,7 +977,7 @@ enum how { FINE, BAD, REFUSED, DROPPED, LOST, WRONG_DEPTH };
 struct unit { void *ref; CMTime pts; int n; };
 static VTDecompressionOutputCallbackRecord g_cb;
 static struct unit g_inside[MAX_ASYNC_INFLIGHT];
-static int g_ninside, g_taken;
+static int g_ninside, g_taken, g_waits;
 static enum how g_how[128];
 static int64_t g_pts[128];
 
@@ -1011,10 +1011,10 @@ static OSStatus fake_decode(VTDecompressionSessionRef dec, CMSampleBufferRef sb,
 	g_pts[n] = pts.value;
 	if (g_how[n] == REFUSED) return kVTVideoDecoderBadDataErr;
 	if (g_how[n] == DROPPED) {
-		*info = kVTDecodeInfo_FrameDropped;
+		if (info) *info = kVTDecodeInfo_FrameDropped;
 		return noErr;
 	}
-	*info = kVTDecodeInfo_Asynchronous;
+	if (info) *info = kVTDecodeInfo_Asynchronous;
 	CHECK(g_ninside < MAX_ASYNC_INFLIGHT);
 	g_inside[g_ninside++] = (struct unit){ ref, pts, n };
 	if (g_ninside == 4) {
@@ -1027,6 +1027,7 @@ static OSStatus fake_decode(VTDecompressionSessionRef dec, CMSampleBufferRef sb,
 
 static OSStatus fake_wait(VTDecompressionSessionRef dec) {
 	(void)dec;
+	g_waits++;
 	while (g_ninside > 0) end_unit(g_inside[--g_ninside]);
 	return noErr;
 }
@@ -1152,6 +1153,38 @@ static void a_picture_of_the_wrong_depth(void) {
 	CAME(1);
 }
 
+static void av1_waits_once_for_the_whole_unit(void) {
+	g_name = "AV1 unit";
+	struct vdec_session *s = calloc(1, sizeof(*s));
+	/* Only the sample buffer needs a format. The fake decoder works on any Mac. */
+	s->codec = VDEC_CODEC_H264;
+	CHECK(parse_and_decode(s, g_clip, 166, 0, false) && ensure_decoder(s));
+	s->codec = VDEC_CODEC_AV1;
+	s->display_order = true;
+	struct av1_obu frames[AV1_MAX_FRAMES];
+	for (int i = 0; i < AV1_MAX_FRAMES; i++)
+		frames[i] = (struct av1_obu){ .whole = g_clip, .whole_len = 1 };
+	const enum how failures[][2] = {
+		{ BAD, FINE }, { LOST, FINE }, { FINE, REFUSED }, { WRONG_DEPTH, FINE }, { FINE, DROPPED },
+	};
+	for (size_t i = 0; i < sizeof(failures) / sizeof(*failures); i++) {
+		g_waits = g_taken = 0;
+		memcpy(g_how, failures[i], sizeof(failures[i]));
+		CHECK(!av1_submit_frames(s, frames, 2, 1, true));
+		CHECK(g_waits == 1 && g_ninside == 0 && !s->nheld);
+	}
+	g_waits = g_taken = 0;
+	memset(g_how, 0, sizeof(g_how));
+	CHECK(av1_submit_frames(s, frames, 2, (uint64_t)-7, true));
+	CHECK(g_waits == 1 && g_taken == 2 && !g_ninside);
+	CHECK(s->nheld == 1 && s->held[0].w == 66 && s->held[0].pts == -7);
+	held_drop(s);
+	CHECK(av1_submit_frames(s, frames, AV1_MAX_FRAMES, 3, false));
+	CHECK(g_waits == 2 && !g_ninside && !s->nheld);
+	session_destroy(s);
+	free(s);
+}
+
 static void units_that_end_out_of_order(void) {
 	start("out of order");
 	idr(0);
@@ -1251,6 +1284,7 @@ int main(int argc, char **argv) {
 	fclose(f);
 	g_vdec_service = "none";
 	packed_rows();
+	av1_waits_once_for_the_whole_unit();
 	a_picture_of_the_wrong_depth();
 	units_that_end_out_of_order();
 	units_without_a_picture();

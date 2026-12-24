@@ -494,6 +494,14 @@ static void async_forgive(struct vdec_session *s) {
 	if (s->async_mode && s->dec_err && !s->backpressure) async_forget(s);
 }
 
+/* One callback per AV1 frame. Only the last one has a picture to hand back. */
+struct av1_result {
+	bool decoded;
+	CVPixelBufferRef *output;
+};
+
+static void output_picture(struct vdec_session *s, CVPixelBufferRef pb, int64_t pts_val);
+
 static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCon,
 			 OSStatus status, VTDecodeInfoFlags infoFlags,
 			 CVImageBufferRef imageBuffer, CMTime pts, CMTime dur) {
@@ -509,13 +517,22 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 			       CMTIME_IS_VALID(pts) ? pts.value : 0);
 		return;
 	}
+	if (sourceFrameRefCon) {
+		struct av1_result *result = sourceFrameRefCon;
+		result->decoded = status == noErr && pb;
+		if (result->decoded && result->output) *result->output = CVPixelBufferRetain(pb);
+		return;
+	}
 	if (status != noErr || !pb) s->send_err = s->dec_err = 1;
 	if (s->send_err || s->unseen) return;
+	output_picture(s, pb, CMTIME_IS_VALID(pts) ? pts.value : 0);
+}
+
+static void output_picture(struct vdec_session *s, CVPixelBufferRef pb, int64_t pts_val) {
 #ifdef VDEC_TIMING
 	struct vdec_timing *tm = s->timing && s->ntiming < VDEC_TIMING_MAX ? &s->timing[s->ntiming] : NULL;
 	if (tm) tm->callback = mach_absolute_time();
 #endif
-	int64_t pts_val = CMTIME_IS_VALID(pts) ? pts.value : 0;
 	if (!s->iosurface && !s->display_order && (!s->lz4 || s->prefer_raw)) {
 		if (!frame_write_pb_raw(s, pts_val, pb)) s->send_err = 1;
 		return;
@@ -789,9 +806,15 @@ static OSStatus async_submit(struct vdec_session *s, CMSampleBufferRef sb, bool 
 	return st;
 }
 
-/* One unit into the session's decoder. The callback has run when it returns, unless the session is
- * an asynchronous one. */
-static bool submit_unit(struct vdec_session *s, const uint8_t *unit, size_t len, uint64_t pts) {
+#ifdef VDEC_TIMING
+static void timing_waited(struct vdec_session *s) {
+	if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming++].waited = mach_absolute_time();
+}
+#endif
+
+/* An asynchronous session owns a copy. AV1 waits before the caller frees the unit. */
+static bool submit_unit(struct vdec_session *s, const uint8_t *unit, size_t len, uint64_t pts,
+			struct av1_result *av1) {
 	bool ok = true;
 	CMBlockBufferRef bb = NULL;
 	void *copy = NULL;
@@ -817,14 +840,14 @@ static bool submit_unit(struct vdec_session *s, const uint8_t *unit, size_t len,
 		if (st == noErr && sb) {
 #ifdef VDEC_TIMING
 			if (!s->timing) s->timing = calloc(VDEC_TIMING_MAX, sizeof(*s->timing));
-			if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming].submit = mach_absolute_time();
+			if (s->timing && s->ntiming < VDEC_TIMING_MAX && !s->timing[s->ntiming].submit)
+				s->timing[s->ntiming].submit = mach_absolute_time();
 #endif
-			/* With neither asynchronous nor temporal processing enabled,
-			 * VideoToolbox completes the callback before returning. */
+			VTDecodeFrameFlags flags = av1 ? kVTDecodeFrame_EnableAsynchronousDecompression : 0;
 			st = s->async_mode ? async_submit(s, sb, s->cur_idr)
-					   : VTDecompressionSessionDecodeFrame(s->dec, sb, 0, NULL, NULL);
+					   : VTDecompressionSessionDecodeFrame(s->dec, sb, flags, av1, NULL);
 #ifdef VDEC_TIMING
-			if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming++].waited = mach_absolute_time();
+			if (!av1) timing_waited(s);
 #endif
 			CFRelease(sb);
 		}
@@ -916,7 +939,7 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 		s->cur_idr = idr;
 		s->order.consecutive = s->display_order && alone && s->codec == VDEC_CODEC_H264 &&
 				       h264_consecutive(s, slice, slice_len, idr);
-		ok = submit_unit(s, avcc, avcc_len, pts);
+		ok = submit_unit(s, avcc, avcc_len, pts, NULL);
 		/* H.264 IDRs and HEVC random access pictures without leading
 		 * pictures are first in display order. Don't wait for the DPB
 		 * to fill before a player can paint a seek preview. */
@@ -976,7 +999,7 @@ static bool decode_vp9(struct vdec_session *s, const uint8_t *buf, size_t len, u
 	s->cur_idr = true;
 	s->dec_err = 0;
 	s->unseen = !show;
-	const bool ok = submit_unit(s, buf, len, pts);
+	const bool ok = submit_unit(s, buf, len, pts, NULL);
 	s->unseen = false;
 	if (!ok || s->dec_err) return false;
 	s->vp9_have = have;
@@ -1000,6 +1023,26 @@ static CMVideoFormatDescriptionRef av1_format_description(const struct av1_seque
 	OSStatus st = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_AV1, (int32_t)q->max_w,
 						     (int32_t)q->max_h, (__bridge CFDictionaryRef)extensions, &fmt);
 	return st == noErr ? fmt : NULL;
+}
+
+/* A guest may send a reference again before the picture it wants. Submit both before
+ * waiting. Even on a partial submission the unit and callback slots must stay alive. */
+static bool av1_submit_frames(struct vdec_session *s, const struct av1_obu *frames, size_t n,
+			       uint64_t pts, bool show) {
+	struct av1_result results[AV1_MAX_FRAMES] = {0};
+	CVPixelBufferRef pb = NULL;
+	if (show) results[n - 1].output = &pb;
+	bool ok = true;
+	for (size_t i = 0; i < n && ok; i++)
+		ok = submit_unit(s, frames[i].whole, frames[i].whole_len, pts, &results[i]);
+	if (VTDecompressionSessionWaitForAsynchronousFrames(s->dec) != noErr) ok = false;
+	for (size_t i = 0; i < n; i++) ok &= results[i].decoded;
+	if (ok && pb && !s->send_err) output_picture(s, pb, (int64_t)pts);
+	CVPixelBufferRelease(pb);
+#ifdef VDEC_TIMING
+	timing_waited(s);
+#endif
+	return ok;
 }
 
 /* AV1: a sequence header and one frame or more. After a frame that was not decoded only one
@@ -1032,11 +1075,15 @@ static bool decode_av1(struct vdec_session *s, const uint8_t *buf, size_t len, u
 	}
 	s->cur_idr = true; /* as with VP9: pictures come in the order they are shown in */
 	s->dec_err = 0;
-	for (size_t i = 0; i < n; i++) {
-		s->unseen = i + 1 < n || !show;
-		const bool ok = submit_unit(s, frames[i].whole, frames[i].whole_len, pts);
-		s->unseen = false;
-		if (!ok || s->dec_err) return false;
+	if (n > 1 && !g_vdec_sync) {
+		if (!av1_submit_frames(s, frames, n, pts, show)) return false;
+	} else {
+		for (size_t i = 0; i < n; i++) {
+			s->unseen = i + 1 < n || !show;
+			const bool ok = submit_unit(s, frames[i].whole, frames[i].whole_len, pts, NULL);
+			s->unseen = false;
+			if (!ok || s->dec_err) return false;
+		}
 	}
 	s->av1 = slots;
 	if (s->display_order) held_emit(s, 0);
