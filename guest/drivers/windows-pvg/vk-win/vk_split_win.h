@@ -316,6 +316,35 @@ static inline bool vk_split_encode_wait_gate(struct vk_split_wait_gate *rec, uin
 	return true;
 }
 
+static inline uint32_t vk_split_ring_need(uint64_t head, uint32_t ring_size,
+					  uint32_t bytes, uint32_t *pad_out)
+{
+	uint32_t mask = ring_size - 1u;
+	uint32_t idx = (uint32_t)(head & mask);
+	uint32_t pad = bytes > ring_size - idx ? (ring_size - idx) : 0u;
+
+	if (pad_out)
+		*pad_out = pad;
+	return pad + bytes;
+}
+
+static inline bool vk_split_ring_has_room(uint64_t head, uint64_t tail,
+					  uint32_t ring_size, uint64_t need)
+{
+	uint64_t used = head - tail;
+
+	return need <= (uint64_t)ring_size && used <= (uint64_t)ring_size &&
+	       (uint64_t)ring_size - used >= need;
+}
+
+static inline uint64_t vk_split_ring_wait_target(uint64_t head, uint32_t ring_size,
+						 uint64_t need)
+{
+	uint64_t keep = need <= (uint64_t)ring_size ? ((uint64_t)ring_size - need) : 0ull;
+
+	return head > keep ? (head - keep) : 0ull;
+}
+
 #ifdef _WIN32
 struct vk_split_win_ctx {
 	void *gdi32;
@@ -333,6 +362,7 @@ struct vk_split_win_ctx {
 	struct kosm_value_slot *values;
 	uint32_t values_count;
 	uint64_t ring_head;
+	uint64_t cached_tail;
 	uint32_t next_serial;
 	uint32_t reply_region;
 	uint32_t reply_serial;

@@ -119,17 +119,63 @@ void vk_split_win_publish(struct vk_split_win_ctx *ctx)
 	}
 }
 
+static bool vk_split_win_wait_room(struct vk_split_win_ctx *ctx, uint64_t need)
+{
+	uint64_t target;
+	ULONGLONG deadline;
+
+	if (!ctx || !ctx->hdr || need > (uint64_t)ctx->ring_size)
+		return false;
+	target = vk_split_ring_wait_target(ctx->ring_head, ctx->ring_size, need);
+	for (unsigned i = 0; i < 200u; i++) {
+		ctx->cached_tail = __atomic_load_n(&ctx->hdr->ring_tail, __ATOMIC_ACQUIRE);
+		if (vk_split_ring_has_room(ctx->ring_head, ctx->cached_tail, ctx->ring_size, need))
+			return true;
+		if (__atomic_load_n(&ctx->hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+			return false;
+		YieldProcessor();
+	}
+	vk_split_win_publish(ctx);
+	deadline = GetTickCount64() + 5000ULL;
+	while (GetTickCount64() < deadline) {
+		struct ruxnwddm_escape_kosm_wait w;
+		NTSTATUS st = 0;
+
+		if (__atomic_load_n(&ctx->hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
+			return false;
+		ctx->cached_tail = __atomic_load_n(&ctx->hdr->ring_tail, __ATOMIC_ACQUIRE);
+		if (vk_split_ring_has_room(ctx->ring_head, ctx->cached_tail, ctx->ring_size, need))
+			return true;
+		memset(&w, 0, sizeof(w));
+		w.what = KOSM_WAIT_CONSUMED;
+		w.value = target;
+		w.timeout_ns = 100000000LL;
+		if (!kmt_escape((HMODULE)ctx->gdi32, ctx->adapter, ctx->device,
+				RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
+		    st != 0x00000102L /* STATUS_TIMEOUT */)
+			return false;
+	}
+	ctx->cached_tail = __atomic_load_n(&ctx->hdr->ring_tail, __ATOMIC_ACQUIRE);
+	return vk_split_ring_has_room(ctx->ring_head, ctx->cached_tail, ctx->ring_size, need);
+}
+
 bool vk_split_win_ring_write(struct vk_split_win_ctx *ctx, const void *rec, uint32_t bytes)
 {
-	uint32_t idx;
+	uint32_t pad = 0, need, idx;
 
 	if (!ctx || !ctx->hdr || !bytes || (bytes & 3u) != 0u || bytes > ctx->ring_size / 2u)
 		return false;
 	if (__atomic_load_n(&ctx->hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
 		return false;
-	idx = (uint32_t)(ctx->ring_head & ctx->ring_mask);
-	if (bytes > ctx->ring_size - idx) {
-		uint32_t pad = ctx->ring_size - idx;
+	need = vk_split_ring_need(ctx->ring_head, ctx->ring_size, bytes, &pad);
+	if (!vk_split_ring_has_room(ctx->ring_head, ctx->cached_tail, ctx->ring_size, need)) {
+		ctx->cached_tail = __atomic_load_n(&ctx->hdr->ring_tail, __ATOMIC_ACQUIRE);
+		if (!vk_split_ring_has_room(ctx->ring_head, ctx->cached_tail, ctx->ring_size, need) &&
+		    !vk_split_win_wait_room(ctx, need))
+			return false;
+	}
+	if (pad) {
+		idx = (uint32_t)(ctx->ring_head & ctx->ring_mask);
 		*(uint32_t *)(ctx->ring + idx) = KOSM_HDR(KOSM_OP_PAD, 0u, 0u);
 		if (pad > 4u)
 			memset(ctx->ring + idx + 4u, 0, pad - 4u);

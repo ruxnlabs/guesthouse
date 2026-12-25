@@ -118,11 +118,44 @@ static void test_submit_and_wait_gate(void)
 	assert(kosm_u64_get(wg.prod_commit) == 123ull);
 }
 
+static void test_ring_space_and_wrap(void)
+{
+	const uint32_t ring_sz = 256u << 10;
+	uint32_t pad = 99u;
+
+	// Non-wrapping record inside ring.
+	assert(vk_split_ring_need(1024ull, ring_sz, 64u, &pad) == 64u);
+	assert(pad == 0u);
+	assert(vk_split_ring_has_room(1024ull, 0ull, ring_sz, 64u));
+
+	// Full ring rejects any write; freeing 64 bytes permits exactly 64 bytes.
+	assert(!vk_split_ring_has_room(ring_sz, 0ull, ring_sz, 64u));
+	assert(vk_split_ring_has_room(ring_sz, 64ull, ring_sz, 64u));
+	assert(!vk_split_ring_has_room(ring_sz, 60ull, ring_sz, 64u));
+
+	// Wrapping record near ring end includes pad bytes in total required room.
+	uint64_t near_end = (uint64_t)ring_sz - 16ull;
+	uint32_t need = vk_split_ring_need(near_end, ring_sz, 32u, &pad);
+	assert(pad == 16u && need == 48u);
+	assert(!vk_split_ring_has_room(near_end, 16ull, ring_sz, need));
+	assert(vk_split_ring_has_room(near_end, 32ull, ring_sz, need));
+	assert(vk_split_ring_wait_target(near_end, ring_sz, need) == 32ull);
+
+	// High 64-bit offsets past multiple ring wraps.
+	uint64_t high_head = (100ull * ring_sz) + ring_sz - 8ull;
+	need = vk_split_ring_need(high_head, ring_sz, 40u, &pad);
+	assert(pad == 8u && need == 48u);
+	uint64_t target = vk_split_ring_wait_target(high_head, ring_sz, need);
+	assert(vk_split_ring_has_room(high_head, target, ring_sz, need));
+	assert(!vk_split_ring_has_room(high_head, target - 4ull, ring_sz, need));
+}
+
 int main(void)
 {
 	test_init_and_call();
 	test_blob_and_memory();
 	test_submit_and_wait_gate();
+	test_ring_space_and_wrap();
 	printf("vk_split_wire_test: all assertions passed\n");
 	return 0;
 }
