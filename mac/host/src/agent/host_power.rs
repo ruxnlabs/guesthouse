@@ -232,7 +232,7 @@ pub(crate) fn read_host_power_state() -> Option<HostPowerState> {
         if ps.is_null() {
             continue;
         }
-        // SAFETY: `blob` and `ps` are live; Get Rule — `desc` is borrowed and must NOT be released.
+        // SAFETY: `blob` and `ps` are live; Get Rule: `desc` is borrowed and must NOT be released.
         let desc = unsafe { IOPSGetPowerSourceDescription(blob.as_ptr(), ps) };
         if desc.is_null() {
             continue;
@@ -264,18 +264,32 @@ pub(crate) fn read_host_power_state() -> Option<HostPowerState> {
     Some(HostPowerState::ac_only())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PushOutcome {
+    Sent,
+    Unsupported,
+    TransientError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastPush {
+    Sent(HostPowerState),
+    Unsupported,
+}
+
 /// Pushes `state` to a native `guesthouse-vmm` control socket (`vmm.sock`).
 ///
-/// Best-effort: returns `true` only if the VMM replies with `{"ok": true}` within 250 ms;
-/// silently returns `false` on missing sockets, timeouts, or older VMMs.
-pub(crate) fn push_power_state(vmm_sock: &Path, state: HostPowerState) -> bool {
+/// Best-effort: returns `PushOutcome::Sent` on `{"ok": true}`, `PushOutcome::Unsupported` on any
+/// valid JSON reply with `ok: false` (e.g. Linux DTB VMs or older VMMs), and
+/// `PushOutcome::TransientError` on connect/timeout/I/O/parse failures.
+pub(crate) fn push_power_state(vmm_sock: &Path, state: HostPowerState) -> PushOutcome {
     let Ok(mut stream) = crate::link::connect_long(vmm_sock) else {
-        return false;
+        return PushOutcome::TransientError;
     };
     if stream.set_read_timeout(Some(RPC_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(RPC_TIMEOUT)).is_err()
     {
-        return false;
+        return PushOutcome::TransientError;
     }
     let request = serde_json::json!({
         "op": "power_state",
@@ -287,13 +301,17 @@ pub(crate) fn push_power_state(vmm_sock: &Path, state: HostPowerState) -> bool {
     });
     let line = format!("{request}\n");
     if stream.write_all(line.as_bytes()).is_err() {
-        return false;
+        return PushOutcome::TransientError;
     }
     let mut reader = BufReader::new(stream);
     let Ok(Some(reply)) = read_capped_line(&mut reader, MAX_REPLY_BYTES) else {
-        return false;
+        return PushOutcome::TransientError;
     };
-    serde_json::from_str::<serde_json::Value>(&reply).ok().and_then(|v| v["ok"].as_bool()) == Some(true)
+    match serde_json::from_str::<serde_json::Value>(&reply).ok().and_then(|v| v["ok"].as_bool()) {
+        Some(true) => PushOutcome::Sent,
+        Some(false) => PushOutcome::Unsupported,
+        None => PushOutcome::TransientError,
+    }
 }
 
 /// RAII handle for the background host power watcher thread; stops and joins on drop.
@@ -339,7 +357,7 @@ fn spawn_watcher_with_interval(shared: Weak<Shared>, interval: Duration) -> Watc
     let handle = thread::Builder::new()
         .name("host-power-watcher".into())
         .spawn(move || {
-            let mut last_sent: HashMap<(PathBuf, u64), HostPowerState> = HashMap::new();
+            let mut last_sent: HashMap<(PathBuf, u64), LastPush> = HashMap::new();
             loop {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
@@ -353,11 +371,12 @@ fn spawn_watcher_with_interval(shared: Weak<Shared>, interval: Duration) -> Watc
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                sync_tick(&sockets, &mut last_sent, read_host_power_state, push_power_state);
+                sync_tick(&sockets, &mut last_sent, &stop_bg, read_host_power_state, push_power_state);
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                wait_or_stop(&stop_bg, &wake_bg, interval);
+                let wait_for = (!sockets.is_empty()).then_some(interval);
+                wait_or_stop(&stop_bg, &wake_bg, wait_for);
             }
         })
         .ok();
@@ -377,11 +396,15 @@ fn running_native_sockets(shared: &Shared) -> Vec<(PathBuf, u64)> {
         .collect()
 }
 
-fn wait_or_stop(stop: &AtomicBool, wake: &(Mutex<bool>, Condvar), interval: Duration) {
+fn wait_or_stop(stop: &AtomicBool, wake: &(Mutex<bool>, Condvar), interval: Option<Duration>) {
     let (wake_lock, cvar) = wake;
     let mut nudged = lock(wake_lock);
-    let deadline = Instant::now() + interval;
+    let deadline = interval.map(|d| Instant::now() + d);
     while !stop.load(Ordering::Acquire) && !*nudged {
+        let Some(deadline) = deadline else {
+            nudged = cvar.wait(nudged).unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -397,13 +420,14 @@ fn wait_or_stop(stop: &AtomicBool, wake: &(Mutex<bool>, Condvar), interval: Dura
 }
 
 /// Runs one watcher tick: prunes sockets no longer running (or from an older run), skips reading
-/// host power when no VMs are running, and pushes only to newly seen `(socket, run)` pairs or
-/// entries whose state changed.
+/// host power when no VMs are running, caches permanent `Unsupported` replies, and pushes only to
+/// newly seen `(socket, run)` pairs or entries whose state changed.
 fn sync_tick(
     running_sockets: &[(PathBuf, u64)],
-    last_sent: &mut HashMap<(PathBuf, u64), HostPowerState>,
+    last_sent: &mut HashMap<(PathBuf, u64), LastPush>,
+    stop: &AtomicBool,
     read_state: impl FnOnce() -> Option<HostPowerState>,
-    mut push: impl FnMut(&Path, HostPowerState) -> bool,
+    mut push: impl FnMut(&Path, HostPowerState) -> PushOutcome,
 ) {
     if running_sockets.is_empty() {
         last_sent.clear();
@@ -414,12 +438,23 @@ fn sync_tick(
         return;
     };
     for (sock, run) in running_sockets {
-        let key = (sock.clone(), *run);
-        if last_sent.get(&key) == Some(&state) {
-            continue;
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        if push(sock, state) {
-            last_sent.insert(key, state);
+        let key = (sock.clone(), *run);
+        match last_sent.get(&key) {
+            Some(LastPush::Unsupported) => continue,
+            Some(LastPush::Sent(prev)) if *prev == state => continue,
+            _ => {}
+        }
+        match push(sock, state) {
+            PushOutcome::Sent => {
+                last_sent.insert(key, LastPush::Sent(state));
+            }
+            PushOutcome::Unsupported => {
+                last_sent.insert(key, LastPush::Unsupported);
+            }
+            PushOutcome::TransientError => {}
         }
     }
 }
@@ -485,9 +520,9 @@ mod tests {
             charging: false,
             critical: true,
         };
-        assert!(push_power_state(&sock, state));
-        assert!(!push_power_state(&sock, state));
-        assert!(!push_power_state(&dir.path().join("missing.sock"), state));
+        assert_eq!(push_power_state(&sock, state), PushOutcome::Sent);
+        assert_eq!(push_power_state(&sock, state), PushOutcome::Unsupported);
+        assert_eq!(push_power_state(&dir.path().join("missing.sock"), state), PushOutcome::TransientError);
 
         let received = server.join().unwrap();
         assert_eq!(received.len(), 2);
@@ -523,6 +558,7 @@ mod tests {
         };
 
         let mut last_sent = HashMap::new();
+        let stop = AtomicBool::new(false);
         let mut reads = 0usize;
         let mut pushed: Vec<(PathBuf, HostPowerState)> = Vec::new();
 
@@ -530,13 +566,14 @@ mod tests {
         sync_tick(
             &[],
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_ac)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert_eq!(reads, 0);
@@ -548,13 +585,14 @@ mod tests {
         sync_tick(
             std::slice::from_ref(&run_a1),
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_ac)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert_eq!(reads, 1);
@@ -565,13 +603,14 @@ mod tests {
         sync_tick(
             std::slice::from_ref(&run_a1),
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_ac)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert!(pushed.is_empty());
@@ -580,13 +619,14 @@ mod tests {
         sync_tick(
             &[run_a1.clone(), run_b1.clone()],
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_ac)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert_eq!(pushed, vec![(vm_b.clone(), state_ac)]);
@@ -596,13 +636,14 @@ mod tests {
         sync_tick(
             &[run_a1.clone(), run_b1.clone()],
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_batt)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert_eq!(pushed, vec![(vm_a.clone(), state_batt), (vm_b.clone(), state_batt)]);
@@ -612,13 +653,14 @@ mod tests {
         sync_tick(
             std::slice::from_ref(&run_b1),
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_batt)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert!(pushed.is_empty());
@@ -629,13 +671,14 @@ mod tests {
         sync_tick(
             &[run_a2.clone(), run_b1.clone()],
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_batt)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert_eq!(pushed, vec![(vm_a.clone(), state_batt)]);
@@ -646,51 +689,116 @@ mod tests {
         sync_tick(
             &[run_a3.clone(), run_b1.clone()],
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_batt)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert_eq!(pushed, vec![(vm_a.clone(), state_batt)]);
         assert!(!last_sent.contains_key(&run_a2));
         pushed.clear();
 
-        // 8. Failed push is not cached so the next tick retries.
+        // 8. Transient failure is not cached so the next tick retries.
         let vm_c = PathBuf::from("/tmp/vm-c/vmm.sock");
         let run_c1 = (vm_c.clone(), 1);
         sync_tick(
             &[run_a3.clone(), run_b1.clone(), run_c1.clone()],
             &mut last_sent,
+            &stop,
             || Some(state_batt),
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                false
+                PushOutcome::TransientError
             },
         );
         assert_eq!(pushed, vec![(vm_c.clone(), state_batt)]);
         assert!(!last_sent.contains_key(&run_c1));
         pushed.clear();
 
+        // 8b. Permanent Unsupported reply is cached and not retried even when power state changes.
+        let vm_d = PathBuf::from("/tmp/vm-d/vmm.sock");
+        let run_d1 = (vm_d.clone(), 1);
+        sync_tick(
+            &[run_a3.clone(), run_b1.clone(), run_d1.clone()],
+            &mut last_sent,
+            &stop,
+            || Some(state_batt),
+            |sock, st| {
+                pushed.push((sock.to_path_buf(), st));
+                PushOutcome::Unsupported
+            },
+        );
+        assert_eq!(pushed, vec![(vm_d.clone(), state_batt)]);
+        assert_eq!(last_sent.get(&run_d1), Some(&LastPush::Unsupported));
+        pushed.clear();
+        sync_tick(
+            &[run_a3.clone(), run_b1.clone(), run_d1.clone()],
+            &mut last_sent,
+            &stop,
+            || Some(state_ac),
+            |sock, st| {
+                pushed.push((sock.to_path_buf(), st));
+                PushOutcome::Sent
+            },
+        );
+        assert_eq!(pushed, vec![(vm_a.clone(), state_ac), (vm_b.clone(), state_ac)]);
+        pushed.clear();
+
+        // 8c. Stop flag aborts pushing mid-batch.
+        let stop_now = AtomicBool::new(true);
+        sync_tick(
+            &[run_a3.clone(), run_b1.clone()],
+            &mut last_sent,
+            &stop_now,
+            || Some(state_batt),
+            |sock, st| {
+                pushed.push((sock.to_path_buf(), st));
+                PushOutcome::Sent
+            },
+        );
+        assert!(pushed.is_empty());
+
         // 9. All VMs stop: last_sent cleared and IOKit not queried.
         let reads_before = reads;
         sync_tick(
             &[],
             &mut last_sent,
+            &stop,
             || {
                 reads += 1;
                 Some(state_batt)
             },
             |sock, st| {
                 pushed.push((sock.to_path_buf(), st));
-                true
+                PushOutcome::Sent
             },
         );
         assert_eq!(reads, reads_before);
         assert!(last_sent.is_empty());
+    }
+
+    #[test]
+    fn wait_or_stop_parks_when_idle_until_notified() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_t = Arc::clone(&stop);
+        let wake_t = Arc::clone(&wake);
+        let waiter = thread::spawn(move || {
+            wait_or_stop(&stop_t, &wake_t, None);
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "idle wait must stay parked until notified");
+        {
+            let (m, cv) = &*wake;
+            *lock(m) = true;
+            cv.notify_one();
+        }
+        waiter.join().unwrap();
     }
 
     #[test]
