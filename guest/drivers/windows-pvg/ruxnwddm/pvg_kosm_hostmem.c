@@ -91,23 +91,32 @@ record_off:
 
 void kosm_hostmem_stop(RUXNWDDM_KOSM *kosm)
 {
+	KIRQL irql;
+	PVOID va;
+	ULONG64 size;
+	ULONG *used_buf, *dirty_buf;
+
 	if (!kosm)
 		return;
+	KeAcquireSpinLock(&kosm->hostmem_lock, &irql);
 	kosm->hostmem_on = FALSE;
-	if (kosm->hostmem_va && kosm->hostmem_size) {
-		MmUnmapIoSpace(kosm->hostmem_va, (SIZE_T)kosm->hostmem_size);
-		kosm->hostmem_va = NULL;
-	}
-	if (kosm->hostmem_used_buf) {
-		ExFreePoolWithTag(kosm->hostmem_used_buf, POOL_TAG_HMEM);
-		kosm->hostmem_used_buf = NULL;
-	}
-	if (kosm->hostmem_dirty_buf) {
-		ExFreePoolWithTag(kosm->hostmem_dirty_buf, POOL_TAG_HMEM);
-		kosm->hostmem_dirty_buf = NULL;
-	}
+	va = kosm->hostmem_va;
+	size = kosm->hostmem_size;
+	used_buf = kosm->hostmem_used_buf;
+	dirty_buf = kosm->hostmem_dirty_buf;
+	kosm->hostmem_va = NULL;
+	kosm->hostmem_used_buf = NULL;
+	kosm->hostmem_dirty_buf = NULL;
 	kosm->hostmem_size = 0;
 	kosm->hostmem_total_chunks = 0;
+	KeReleaseSpinLock(&kosm->hostmem_lock, irql);
+
+	if (va && size)
+		MmUnmapIoSpace(va, (SIZE_T)size);
+	if (used_buf)
+		ExFreePoolWithTag(used_buf, POOL_TAG_HMEM);
+	if (dirty_buf)
+		ExFreePoolWithTag(dirty_buf, POOL_TAG_HMEM);
 }
 
 NTSTATUS kosm_hostmem_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size,
@@ -117,10 +126,14 @@ NTSTATUS kosm_hostmem_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size,
 	ULONG start, i;
 	KIRQL irql;
 
-	if (!chunks || !kosm->hostmem_on || chunks > kosm->hostmem_total_chunks)
+	if (!chunks)
 		return STATUS_INSUFFICIENT_RESOURCES;
 
 	KeAcquireSpinLock(&kosm->hostmem_lock, &irql);
+	if (!kosm->hostmem_on || !kosm->hostmem_used_buf || chunks > kosm->hostmem_total_chunks) {
+		KeReleaseSpinLock(&kosm->hostmem_lock, irql);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
 	start = RtlFindClearBitsAndSet(&kosm->hostmem_used, chunks, 0);
 	KeReleaseSpinLock(&kosm->hostmem_lock, irql);
 	if (start == MAXULONG)
@@ -130,16 +143,19 @@ NTSTATUS kosm_hostmem_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size,
 	// so host RAM is not faulted until the guest writes them.
 	for (i = 0; i < chunks; i++) {
 		ULONG idx = start + i;
-		BOOLEAN was_dirty;
+		BOOLEAN was_dirty = FALSE;
+		PVOID va;
 
 		KeAcquireSpinLock(&kosm->hostmem_lock, &irql);
-		was_dirty = RtlCheckBit(&kosm->hostmem_dirty, idx) != 0;
-		if (!was_dirty)
-			RtlSetBit(&kosm->hostmem_dirty, idx);
+		va = kosm->hostmem_va;
+		if (kosm->hostmem_dirty_buf && idx < kosm->hostmem_total_chunks) {
+			was_dirty = RtlCheckBit(&kosm->hostmem_dirty, idx) != 0;
+			if (!was_dirty)
+				RtlSetBit(&kosm->hostmem_dirty, idx);
+		}
 		KeReleaseSpinLock(&kosm->hostmem_lock, irql);
-		if (was_dirty)
-			RtlZeroMemory((PUCHAR)kosm->hostmem_va +
-				      ((SIZE_T)idx << KOSM_HOSTMEM_SHIFT),
+		if (was_dirty && va)
+			RtlZeroMemory((PUCHAR)va + ((SIZE_T)idx << KOSM_HOSTMEM_SHIFT),
 				      (SIZE_T)KOSM_HOSTMEM_CHUNK);
 	}
 
@@ -217,17 +233,22 @@ static void hostmem_discard(RUXNWDDM_KOSM *kosm, ULONG chunk, ULONG chunks)
 void kosm_hostmem_free(RUXNWDDM_KOSM *kosm, ULONG chunk, ULONG chunks, BOOLEAN discard)
 {
 	KIRQL irql;
+	BOOLEAN freed = FALSE;
 
-	if (!kosm || !chunks || !kosm->hostmem_used_buf)
+	if (!kosm || !chunks)
 		return;
 	if (discard)
 		hostmem_discard(kosm, chunk, chunks);
 	// Keep hostmem_dirty bits set so the next reuse zeroes for isolation.
 	KeAcquireSpinLock(&kosm->hostmem_lock, &irql);
-	if (kosm->hostmem_used_buf && chunk + chunks <= kosm->hostmem_total_chunks)
+	if (kosm->hostmem_used_buf && chunk + chunks <= kosm->hostmem_total_chunks) {
 		RtlClearBits(&kosm->hostmem_used, chunk, chunks);
+		freed = TRUE;
+	}
 	KeReleaseSpinLock(&kosm->hostmem_lock, irql);
-	kosm_count_add(kosm, &kosm->counts.hostmem_chunks, -(LONG64)chunks);
-	kosm_count_add(kosm, &kosm->counts.hostmem_bytes,
-		       -(LONG64)((ULONG64)chunks << KOSM_HOSTMEM_SHIFT));
+	if (freed) {
+		kosm_count_add(kosm, &kosm->counts.hostmem_chunks, -(LONG64)chunks);
+		kosm_count_add(kosm, &kosm->counts.hostmem_bytes,
+			       -(LONG64)((ULONG64)chunks << KOSM_HOSTMEM_SHIFT));
+	}
 }
