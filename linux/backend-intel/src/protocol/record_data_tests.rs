@@ -287,12 +287,12 @@ fn every_hwconfig_key_goes_where_the_kernel_driver_puts_it_and_wins() {
     let (record, telling) = build_telling(&facts);
     let read = |at| dword(&record, at).unwrap();
     assert_eq!(read(0x2180), 2048, "ray tracing stacks per core");
-    assert_eq!(read(0x22FC), 0, "bindless surface offset bits, kept at zero");
+    assert_eq!(read(0x22FC), 26, "bindless surface offset bits");
     assert_eq!(read(0x219C), 4, "memory type");
     assert_eq!((read(0x21A8), read(0x239C)), (2, 2), "the most video engines, in both places");
     assert_eq!(read(at::MAX_EU_PER_SUBSLICE), 8, "the key, over what was worked out without it");
     let CardData::Built(built) = telling.card_data else { panic!("covered") };
-    assert_eq!(built.hwconfig_keys, 4, "two keys have no place in the record and one is kept out");
+    assert_eq!(built.hwconfig_keys, 5, "two keys have no place in the record");
 }
 
 #[test]
