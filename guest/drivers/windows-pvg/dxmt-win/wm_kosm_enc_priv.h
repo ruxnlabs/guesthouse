@@ -59,6 +59,7 @@ struct wm_kosm_cb {
 	uint32_t pending_for_compute;
 	bool has_work;
 	bool has_non_empty_encoder;
+	bool in_mesh_range;
 	bool committed;
 	bool retired;
 	bool failed;

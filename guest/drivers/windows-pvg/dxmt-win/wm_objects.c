@@ -22,6 +22,7 @@ static bool kept_kind(enum kind kind)
 	case K_BUFFER: case K_TEXTURE: case K_LIBRARY: case K_FUNCTION:
 	case K_RENDER_PIPELINE: case K_COMPUTE_PIPELINE: case K_DEPTH_STENCIL:
 	case K_SAMPLER: case K_HEAP: case K_RESIDENCY_SET:
+	case K_COUNTER_HEAP: case K_ACCEL_STRUCT:
 		return true;
 	default:
 		return false;
@@ -115,7 +116,8 @@ static void destroy_object(obj_handle_t h)
 	      o->kind == K_SAMPLER || o->kind == K_DEPTH_STENCIL ||
 	      o->kind == K_LIBRARY || o->kind == K_FUNCTION ||
 	      o->kind == K_COMPUTE_PIPELINE || o->kind == K_RENDER_PIPELINE ||
-	      o->kind == K_EVENT || o->kind == K_FENCE) &&
+	      o->kind == K_EVENT || o->kind == K_FENCE ||
+	      o->kind == K_COUNTER_HEAP || o->kind == K_ACCEL_STRUCT) &&
 	     o->u.kosm.subkind != WK_NONE)) {
 		obj_handle_t over = wm_kosm_destroy_object(h);
 

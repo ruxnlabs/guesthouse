@@ -953,6 +953,7 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h)
 	case WK_EVENT:
 	case WK_FENCE:
 	case WK_COUNTER_HEAP:
+	case WK_ACCEL_STRUCT:
 		if (k->owns_id && k->id)
 			wm_kosm_defer_id_destroy(k->id, after);
 		break;
