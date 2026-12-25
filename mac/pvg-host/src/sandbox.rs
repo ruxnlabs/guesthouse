@@ -9,6 +9,8 @@ use crate::bypass::{self, Taker};
 use crate::own;
 use crate::process::Options;
 use guesthouse_helper_mac::environment;
+
+pub mod cache_key;
 use std::ffi::{CStr, CString, c_void};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -307,9 +309,14 @@ fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool) {
         }
     };
 
-    if let Some(archive_dir) = bypass::prepare_archive(taker) {
-        redirected = redirect_metal_shader_cache(&archive_dir.join("metal-cache"));
-        add_dir(archive_dir);
+    if let Some(archive_root) = bypass::prepare_archive_root(taker) {
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&archive_root);
+        // Redirect Metal's shader cache strictly BEFORE querying Metal device family for the
+        // GPU/OS pipeline cache key so `MTLCreateSystemDefaultDevice()` binds to `metal-cache`.
+        redirected = redirect_metal_shader_cache(&archive_root.join("metal-cache"));
+        let gpu_key = cache_key::current_cache_key();
+        let _ = bypass::finalize_archive(taker, &gpu_key);
+        add_dir(archive_root);
     }
     if let Some(frame_dir) = dev_dir_env(ENV_FRAME_DIR, false) {
         add_dir(frame_dir);

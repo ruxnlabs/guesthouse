@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/sysctl.h>
 
 typedef void (*mtl_set_shader_cache_path_fn)(CFStringRef path);
 
@@ -40,6 +41,92 @@ set_err(char *err, size_t err_len, NSString *msg)
 {
    if (err && err_len > 0)
       snprintf(err, err_len, "%s", msg ? msg.UTF8String : "unknown error");
+}
+
+static const char *
+detect_gpu_family(id<MTLDevice> device)
+{
+   // Apple GPU families use stable enum values 1001..1011+. Checking descending
+   // picks the newest architecture supported by the current host GPU.
+   if ([device supportsFamily:(MTLGPUFamily)1011])
+      return "apple11";
+   if ([device supportsFamily:(MTLGPUFamily)1010])
+      return "apple10";
+   if ([device supportsFamily:MTLGPUFamilyApple9])
+      return "apple9";
+   if ([device supportsFamily:MTLGPUFamilyApple8])
+      return "apple8";
+   if ([device supportsFamily:MTLGPUFamilyApple7])
+      return "apple7";
+   if ([device supportsFamily:MTLGPUFamilyApple6])
+      return "apple6";
+   if ([device supportsFamily:MTLGPUFamilyApple5])
+      return "apple5";
+   return "metal";
+}
+
+// Queries the active Metal GPU family, Metal 4 capability, device name, and macOS build
+// (`kern.osversion`) for deterministic pipeline archive cache keying.
+// Must only be called AFTER `pvg_set_metal_shader_cache_path` when sandboxing.
+bool
+pvg_metal_gpu_fingerprint(char *family_out, size_t family_len, bool *metal4_out,
+                          char *device_out, size_t device_len,
+                          char *os_build_out, size_t os_build_len)
+{
+   @autoreleasepool {
+      if (os_build_out && os_build_len > 0) {
+         size_t len = os_build_len;
+         if (sysctlbyname("kern.osversion", os_build_out, &len, NULL, 0) != 0 || !os_build_out[0])
+            snprintf(os_build_out, os_build_len, "unknown");
+         else
+            os_build_out[os_build_len - 1] = '\0';
+      }
+
+      id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+      if (!device || device.name.length == 0) {
+         if (family_out && family_len > 0)
+            snprintf(family_out, family_len, "none");
+         if (device_out && device_len > 0)
+            snprintf(device_out, device_len, "none");
+         if (metal4_out)
+            *metal4_out = false;
+         return false;
+      }
+
+      const char *family = detect_gpu_family(device);
+      if (family_out && family_len > 0)
+         snprintf(family_out, family_len, "%s", family);
+      if (device_out && device_len > 0)
+         snprintf(device_out, device_len, "%s", device.name.UTF8String);
+
+      bool has_metal4 = false;
+      if (@available(macOS 26.0, *)) {
+         has_metal4 = [device supportsFamily:MTLGPUFamilyMetal4];
+      }
+      if (metal4_out)
+         *metal4_out = has_metal4;
+      return true;
+   }
+}
+
+// Validates that `archive_path` can be opened as a real Metal 4 binary archive on this GPU.
+bool
+pvg_verify_mtl4_archive(const char *archive_path)
+{
+   if (!archive_path || !archive_path[0])
+      return false;
+   @autoreleasepool {
+      if (@available(macOS 26.0, *)) {
+         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+         if (!device || ![device supportsFamily:MTLGPUFamilyMetal4])
+            return false;
+         NSURL *url = [NSURL fileURLWithPath:@(archive_path) isDirectory:NO];
+         NSError *error = nil;
+         id<MTL4Archive> archive = [device newArchiveWithURL:url error:&error];
+         return archive != nil;
+      }
+      return false;
+   }
 }
 
 // Exercises Metal device creation, shader compilation (MTLCompilerService XPC), IOSurface-backed

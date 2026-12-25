@@ -12,7 +12,7 @@ use crate::store::{self, MACHINE_FILE};
 use crate::throwaway::DELETE_WHEN_STOPPED;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 const DROP_KEYS: &[&str] = &[
@@ -62,8 +62,67 @@ pub fn duplicate(machines: &Path, id: &str, name: &str, throwaway_copy: bool) ->
         let _ = fs::remove_dir_all(&dest);
     } else {
         crate::backup::exclude_machine_paths(&dest, None);
+        clone_pipeline_archives_if_present(machines, &source.id, &new_id);
     }
     result.map(|()| new_id)
+}
+
+/// Best-effort APFS CoW copy of any pre-warmed GPU-family-keyed `kosm-pipelines.mtl4archive`
+/// files from the source VM into the duplicate's own per-VM folder so clones start with warm
+/// Metal 4 pipelines while keeping strict per-VM sandbox isolation.
+fn clone_pipeline_archives_if_present(machines: &Path, src_id: &str, dst_id: &str) {
+    let Some(support) = machines.parent() else {
+        return;
+    };
+    let kosm_machines = support.join("kosm").join("machines");
+    let src_root = kosm_machines.join(src_id);
+    let Ok(src_meta) = fs::symlink_metadata(&src_root) else {
+        return;
+    };
+    if !src_meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&src_root) else {
+        return;
+    };
+    let euid = unsafe { libc::geteuid() };
+    let dst_root = kosm_machines.join(dst_id);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else {
+            continue;
+        };
+        if key == "metal-cache" || key.starts_with('.') || key.contains('/') {
+            continue;
+        }
+        let key_dir = entry.path();
+        if !fs::symlink_metadata(&key_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let src_archive = key_dir.join("kosm-pipelines.mtl4archive");
+        let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&src_archive) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.uid() != euid || meta.len() == 0 {
+            continue;
+        }
+        drop(file);
+        let dst_dir = dst_root.join(key);
+        if fs::DirBuilder::new().recursive(true).mode(0o700).create(&dst_dir).is_err() {
+            continue;
+        }
+        let tmp = dst_dir.join(format!(".clone.{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        if create::clone_or_copy(&src_archive, &tmp).is_ok() {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            if fs::rename(&tmp, dst_dir.join("kosm-pipelines.mtl4archive")).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 fn populate_copy(
@@ -340,5 +399,51 @@ mod tests {
         let err = duplicate(&machines, "win", "Symlink Copy", false).unwrap_err();
         assert!(err.contains("Cannot open"), "unexpected error: {err}");
         assert!(!machines.join("symlink-copy").exists());
+    }
+
+    #[test]
+    fn duplicate_clones_gpu_keyed_pipeline_archive_and_skips_metal_cache_and_symlinks() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        let src = machines.join("win");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join(DISK_FILE), b"disk").unwrap();
+        fs::write(src.join(CODE_FILE), b"code").unwrap();
+        fs::write(src.join(VARS_FILE), b"vars").unwrap();
+        fs::write(
+            src.join(MACHINE_FILE),
+            serde_json::json!({
+                "name": "Windows 11",
+                "kind": "windows",
+                "cores": 4,
+                "memory_mb": 6144,
+                "disk": DISK_FILE,
+                "firmware_code": CODE_FILE,
+                "firmware_vars": VARS_FILE
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let key = "apple10-m4-27d12-a1b2c3d4";
+        let src_kosm = root.0.join("kosm/machines/win");
+        fs::create_dir_all(src_kosm.join(key)).unwrap();
+        fs::create_dir_all(src_kosm.join("metal-cache")).unwrap();
+        fs::write(src_kosm.join(key).join("kosm-pipelines.mtl4archive"), b"warm-mtl4-cache").unwrap();
+        fs::write(src_kosm.join("metal-cache/shader.bin"), b"transient").unwrap();
+
+        let bad_key = "apple10-m4-27d12-deadbeef";
+        fs::create_dir_all(src_kosm.join(bad_key)).unwrap();
+        let secret = root.0.join("secret.bin");
+        fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink(&secret, src_kosm.join(bad_key).join("kosm-pipelines.mtl4archive")).unwrap();
+
+        let copy_id = duplicate(&machines, "win", "Warm Clone", false).unwrap();
+        let dst_kosm = root.0.join("kosm/machines").join(&copy_id);
+        let cloned = dst_kosm.join(key).join("kosm-pipelines.mtl4archive");
+        assert_eq!(fs::read(&cloned).unwrap(), b"warm-mtl4-cache");
+        assert_eq!(fs::metadata(&cloned).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!dst_kosm.join("metal-cache").exists(), "metal-cache must not be copied");
+        assert!(!dst_kosm.join(bad_key).exists(), "symlink archive must not be copied");
     }
 }
