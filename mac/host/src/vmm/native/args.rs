@@ -229,7 +229,10 @@ pub(crate) fn command_args_with_env(
     let kosm_audio_active = kosm_services.audio && launch.sound;
 
     push("--guest", if windows { "windows" } else { "linux" }.to_owned());
-    let acpi = windows || env_flag_enabled(env.acpi_env);
+    // Linux's upstream `tpm_crb` driver binds via ACPI (`MSFT0101` + `TPM2` table), not DTB,
+    // so enable ACPI automatically whenever a Linux guest has vTPM 2.0 enabled.
+    let tpm_active = env_flag_enabled(env.tpm_builtin_env) || launch.tpm_socket.is_some();
+    let acpi = windows || tpm_active || env_flag_enabled(env.acpi_env);
     push("--acpi", bool01(acpi));
     push("--smbios", "1".to_owned());
     if linux && !launch.manual_linux && launch.answer_disc.is_some() {

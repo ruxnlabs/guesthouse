@@ -230,6 +230,21 @@ if [ -n "$helpers" ]; then
     fi
 fi
 
+# Ensure swtpm + its bundled dylibs are staged into the app bundle by default whenever swtpm
+# is installed on the build host and was not already provided via --helpers.
+if [ ! -f "$app/Contents/Helpers/swtpm" ] && [ -x "$here/build-swtpm.sh" ]; then
+    swtpm_stage=$work/swtpm-stage
+    mkdir -p "$swtpm_stage"
+    sh "$here/build-swtpm.sh" --helpers "$swtpm_stage" --optional
+    if [ -f "$swtpm_stage/swtpm" ]; then
+        mkdir -p "$app/Contents/Helpers"
+        ditto "$swtpm_stage/swtpm" "$app/Contents/Helpers/swtpm"
+        [ ! -d "$swtpm_stage/Frameworks" ] || ditto "$swtpm_stage/Frameworks" "$app/Contents/Frameworks"
+        [ ! -d "$swtpm_stage/Resources" ] || ditto "$swtpm_stage/Resources" "$app/Contents/Resources"
+        say "swtpm: staged automatically into Contents/Helpers/swtpm"
+    fi
+fi
+
 # --- The notice: what is in the app, under what licence, and where its source is ----------------
 # It is inside the app, so it is sealed by the signature, and the disk image carries it too.
 mkdir -p "$app/Contents/Resources/licences"

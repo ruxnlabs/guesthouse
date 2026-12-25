@@ -247,6 +247,10 @@ fn fill(
         "firmware_vars": VARS_FILE,
         "clipboard": true,
     });
+    if iso.is_none() && crate::security::swtpm_available(false) {
+        settings["tpm"] = true.into();
+        settings["secure_boot"] = false.into();
+    }
     if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         settings["disk_folder"] = real_dir.display().to_string().into();

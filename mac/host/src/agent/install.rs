@@ -379,13 +379,18 @@ impl Agent {
         let sizes = tools.sizes;
         let (cores, memory_mb, default_disk) =
             default_sizes(guest, std::thread::available_parallelism().map_or(4, |n| n.get() as u32));
-        let id = crate::install::machine::create_machine_in(
+        let tpm = crate::install::machine::default_tpm_for_guest(
+            guest,
+            crate::security::swtpm_available(self.shared.config.signed),
+        );
+        let id = crate::install::machine::create_machine_with_tpm(
             machines,
             name,
             guest,
             sizes.cores.unwrap_or(cores),
             sizes.memory_mb.unwrap_or(memory_mb),
             tools.disk_folder.as_deref(),
+            tpm,
         )?;
         let source = file.map_or(Source::Download, |path| Source::File { path });
         let info = prepare_install_info(

@@ -87,6 +87,7 @@ pub fn plan_arm64_kvm_platform(
             el2: false,
             gic_maint_intid: None,
             el2_timer_intid: None,
+            tpm_enabled: cfg.tpm_enabled(),
         },
         firmware,
         cpu_affinity,
