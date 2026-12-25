@@ -33,7 +33,8 @@ use super::tap::TapBridgedBackend;
 use super::vmnet::VmnetBridgedBackend;
 use crate::os_poll::Poller;
 use crate::shm::{
-    Doorbell, PipePair, UnixStreamListener, drain_pipe_fd, set_cloexec, set_nonblock, set_nosigpipe,
+    Doorbell, PipePair, UnixStreamListener, drain_pipe_fd, is_peer_eof, set_cloexec, set_nonblock,
+    set_nosigpipe,
 };
 use crate::{ClockOffsetHandler, HostCallbacks, NetConfig, RaiseMsixHandler};
 use guesthouse_kosm_bus_proto::{
@@ -480,6 +481,15 @@ impl HelperLoop {
 
     fn accept_clients(&mut self) {
         while let Ok(Some(peer_fd)) = self.listener.accept_nonblocking() {
+            // Drop already-closed readiness probes immediately so they never occupy `self.active`
+            // ahead of a real VMM connection queued in the same accept backlog.
+            if is_peer_eof(peer_fd.as_raw_fd()) {
+                drop(peer_fd);
+                continue;
+            }
+            if self.active.as_ref().is_some_and(|s| !s.hello_done && is_peer_eof(s.sock.as_raw_fd())) {
+                let _ = self.teardown_active_session();
+            }
             if self.active.is_some() {
                 // Strictly one active VMM client at a time: reject additional peers.
                 drop(peer_fd);

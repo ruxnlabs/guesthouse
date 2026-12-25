@@ -314,8 +314,9 @@ fn overlapping_bar_and_rom_placements_are_rejected() {
             (self.tag << 8) | u64::from(bar)
         }
         fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
-        fn on_bar_mapped(&self, _bar: u8, _ipa: u64) {
+        fn on_bar_mapped(&self, _bar: u8, _ipa: u64) -> bool {
             self.map_calls.fetch_add(1, Ordering::Relaxed);
+            true
         }
         fn rom_size(&self) -> u32 {
             self.rom_size
@@ -510,4 +511,344 @@ fn ipa36_pci_bus_places_64bit_bars_inside_36bit_window_and_rejects_above_limit()
     ecam.write(PciEcamDevice::encode_offset(bdf, 0x20), 4, u64::from(oob as u32));
     ecam.write(PciEcamDevice::encode_offset(bdf, 0x24), 4, u64::from((oob >> 32) as u32));
     assert_eq!(bus.mapped_bar_ipa(bdf, 4), None);
+}
+
+/// A device with one 64-bit BAR 2 that writes down where it is mapped (`true`) and unmapped (`false`).
+struct Bar64Dev {
+    bars: [BarDef; 1],
+    moves: Mutex<Vec<(bool, u64)>>,
+}
+
+impl PciDevice for Bar64Dev {
+    fn bdf(&self) -> PciBdf {
+        PciBdf::new(0, 7, 0)
+    }
+    fn config_read(&self, _offset: u16, _size: usize) -> u64 {
+        0
+    }
+    fn config_write(&self, _offset: u16, _size: usize, _val: u64) {}
+    fn bar_defs(&self) -> &[BarDef] {
+        &self.bars
+    }
+    fn bar_read(&self, _bar: u8, _offset: u64, _size: usize) -> u64 {
+        0
+    }
+    fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
+    fn on_bar_mapped(&self, _bar: u8, ipa: u64) -> bool {
+        self.moves.lock().unwrap().push((true, ipa));
+        true
+    }
+    fn on_bar_unmapped(&self, _bar: u8, old_ipa: u64) -> bool {
+        self.moves.lock().unwrap().push((false, old_ipa));
+        true
+    }
+    fn reset(&self) {}
+}
+
+/// The device above on a bus of its own, decoding memory, with its BAR 2 at the returned address.
+fn bus_with_bar64(size: u64) -> (Arc<PciBus>, Arc<Bar64Dev>, u64) {
+    let bus = Arc::new(PciBus::new());
+    let kind = BarKind::Mem64 { prefetchable: true };
+    let dev = Arc::new(Bar64Dev { bars: [BarDef { index: 2, size, kind }], moves: Mutex::default() });
+    bus.add_device(dev.clone()).unwrap();
+    bus.config_write(dev.bdf(), 0x04, 2, u64::from(PCI_COMMAND_MEMORY));
+    let ipa = bus.mapped_bar_ipa(dev.bdf(), 2).unwrap();
+    assert_eq!(std::mem::take(&mut *dev.moves.lock().unwrap()), [(true, ipa)]);
+    (bus, dev, ipa)
+}
+
+const BAR2_LO: u16 = 0x18;
+const BAR2_HI: u16 = 0x1c;
+
+#[test]
+fn sizing_a_64bit_bar_a_dword_at_a_time_never_maps_it_at_half_an_address() {
+    // Below and above 4 GiB, where the upper dword takes part in the size.
+    for size in [0x1_0000, 64 << 20, 256 << 20, 16u64 << 30] {
+        for ones in [0xffff_ffffu64, 0xffff_fff0] {
+            let (bus, dev, ipa) = bus_with_bar64(size);
+            let bdf = dev.bdf();
+            let write = |reg, value| bus.config_write(bdf, reg, 4, value);
+            let mapped = || bus.mapped_bar_ipa(bdf, 2);
+            let size_of = |lo: u64, hi: u64| (!((hi << 32) | (lo & !0xf))).wrapping_add(1);
+            let (lo, hi) = (ipa & 0xffff_ffff, ipa >> 32);
+
+            // Linux: each dword is sized and put back before the next.
+            write(BAR2_LO, ones);
+            let size_lo = bus.config_read(bdf, BAR2_LO, 4);
+            assert_eq!(mapped(), None, "size {size:#x}, lower dword");
+            write(BAR2_LO, lo);
+            assert_eq!(mapped(), Some(ipa));
+            write(BAR2_HI, 0xffff_ffff);
+            let size_hi = bus.config_read(bdf, BAR2_HI, 4);
+            assert_eq!(mapped(), None, "size {size:#x}, upper dword");
+            write(BAR2_HI, hi);
+            assert_eq!(mapped(), Some(ipa));
+            assert_eq!(size_of(size_lo, size_hi), size);
+
+            // Others size both dwords at once, and put them back in either order.
+            for [first, second] in [[(BAR2_LO, lo), (BAR2_HI, hi)], [(BAR2_HI, hi), (BAR2_LO, lo)]] {
+                write(BAR2_LO, ones);
+                write(BAR2_HI, 0xffff_ffff);
+                write(first.0, first.1);
+                assert_eq!(mapped(), None);
+                // Switching decoding off and on in between doesn't end the probe.
+                bus.config_write(bdf, 0x04, 2, 0);
+                bus.config_write(bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY));
+                assert_eq!(mapped(), None);
+                write(second.0, second.1);
+                assert_eq!(mapped(), Some(ipa));
+            }
+
+            // The device has seen its own address alone, and every map was undone before the next.
+            let moves = dev.moves.lock().unwrap();
+            assert!(!moves.is_empty());
+            for (i, &(on, at)) in moves.iter().enumerate() {
+                assert_eq!((on, at), (i % 2 == 1, ipa), "size {size:#x}, move {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_64bit_bar_may_lie_where_its_lower_dword_looks_like_a_size_mask() {
+    // The last place below a multiple of 4 GiB: what a probe of the lower dword reads back.
+    for (size, lo) in [(64u64 << 20, 0xfc00_0000u64), (256 << 20, 0xf000_0000), (0x1_0000, 0xffff_0000)] {
+        let (bus, dev, first) = bus_with_bar64(size);
+        let bdf = dev.bdf();
+        let place = |ipa: u64| {
+            bus.config_write(bdf, BAR2_LO, 4, (ipa & 0xffff_ffff) | 0xc);
+            bus.config_write(bdf, BAR2_HI, 4, ipa >> 32);
+        };
+        for hi in [first >> 32, 0x81, 0xff] {
+            let ipa = (hi << 32) | lo;
+            place(ipa);
+            assert_eq!(bus.mapped_bar_ipa(bdf, 2), Some(ipa), "size {size:#x}");
+            assert_eq!(dev.moves.lock().unwrap().last(), Some(&(true, ipa)));
+        }
+        // It is still there after a probe that puts the same address back.
+        bus.config_write(bdf, BAR2_LO, 4, 0xffff_ffff);
+        assert_eq!(bus.mapped_bar_ipa(bdf, 2), None);
+        bus.config_write(bdf, BAR2_LO, 4, lo);
+        assert_eq!(bus.mapped_bar_ipa(bdf, 2), Some((0xff << 32) | lo));
+    }
+}
+
+#[test]
+fn a_reset_ends_a_probe() {
+    let (bus, dev, ipa) = bus_with_bar64(64 << 20);
+    bus.config_write(dev.bdf(), BAR2_LO, 4, 0xffff_ffff);
+    bus.reset_all();
+    bus.config_write(dev.bdf(), 0x04, 2, u64::from(PCI_COMMAND_MEMORY));
+    assert_eq!(bus.mapped_bar_ipa(dev.bdf(), 2), Some(ipa));
+}
+
+#[test]
+fn a_write_to_read_only_bits_alone_does_not_make_a_probe_of_an_address() {
+    // Where the writable half of the lower dword is all ones.
+    let (bus, dev, first) = bus_with_bar64(0x1_0000);
+    let bdf = dev.bdf();
+    let ipa = (first >> 32 << 32) | 0xffff_0000;
+    let mapped = || bus.mapped_bar_ipa(bdf, 2);
+    bus.config_write(bdf, BAR2_LO, 4, ipa & 0xffff_ffff);
+    assert_eq!(mapped(), Some(ipa));
+    dev.moves.lock().unwrap().clear();
+    bus.config_write(bdf, BAR2_LO, 2, 0xffff);
+    for lane in 0..2 {
+        bus.config_write(bdf, BAR2_LO + lane, 1, 0xff);
+    }
+    // Switching decoding goes through the same decision.
+    assert_eq!(mapped(), Some(ipa));
+    assert!(dev.moves.lock().unwrap().is_empty());
+    bus.config_write(bdf, 0x04, 2, 0);
+    bus.config_write(bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY));
+    assert_eq!(mapped(), Some(ipa));
+
+    // A probe of the whole dword is one, and so is one in halves. Both end with the address, even if
+    // its upper half goes first and looks the same.
+    let ones = |reg, size| bus.config_write(bdf, reg, size, 0xffff_ffff);
+    let whole: &dyn Fn() = &|| ones(BAR2_LO, 4);
+    let halves: &dyn Fn() = &|| {
+        ones(BAR2_LO, 2);
+        ones(BAR2_LO + 2, 2);
+    };
+    for probe in [whole, halves] {
+        probe();
+        assert_eq!(mapped(), None);
+        assert_eq!(bus.config_read(bdf, BAR2_LO, 4), 0xffff_000c);
+        bus.config_write(bdf, BAR2_LO + 2, 2, 0xffff);
+        bus.config_write(bdf, BAR2_LO, 2, 0);
+        assert_eq!(mapped(), Some(ipa));
+    }
+    ones(BAR2_HI, 4);
+    assert_eq!(mapped(), None);
+    bus.config_write(bdf, BAR2_HI, 4, ipa >> 32);
+    assert_eq!(mapped(), Some(ipa));
+}
+
+/// A device with BARs 0 and 2. Map and unmap of BAR 0 can be told to fail.
+struct StubbornDev {
+    bdf: PciBdf,
+    bars: [BarDef; 2],
+    map_fails: std::sync::atomic::AtomicBool,
+    unmap_fails: std::sync::atomic::AtomicBool,
+    /// Bar, whether it was a map, address.
+    calls: Mutex<Vec<(u8, bool, u64)>>,
+}
+
+impl StubbornDev {
+    fn on(bus: &PciBus, dev: u8) -> Arc<Self> {
+        let bar = |index| BarDef { index, size: 0x1_0000, kind: BarKind::Mem32 };
+        let dev = Arc::new(Self {
+            bdf: PciBdf::new(0, dev, 0),
+            bars: [bar(0), bar(2)],
+            map_fails: false.into(),
+            unmap_fails: false.into(),
+            calls: Mutex::default(),
+        });
+        bus.add_device(dev.clone()).unwrap();
+        dev
+    }
+
+    fn calls(&self) -> Vec<(u8, bool, u64)> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+impl PciDevice for StubbornDev {
+    fn bdf(&self) -> PciBdf {
+        self.bdf
+    }
+    fn config_read(&self, _offset: u16, _size: usize) -> u64 {
+        0
+    }
+    fn config_write(&self, _offset: u16, _size: usize, _val: u64) {}
+    fn bar_defs(&self) -> &[BarDef] {
+        &self.bars
+    }
+    fn bar_read(&self, bar: u8, _offset: u64, _size: usize) -> u64 {
+        (u64::from(self.bdf.dev) << 8) | u64::from(bar)
+    }
+    fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
+    fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
+        self.calls.lock().unwrap().push((bar, true, ipa));
+        bar != 0 || !self.map_fails.load(Ordering::Relaxed)
+    }
+    fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) -> bool {
+        self.calls.lock().unwrap().push((bar, false, old_ipa));
+        bar != 0 || !self.unmap_fails.load(Ordering::Relaxed)
+    }
+    fn reset(&self) {}
+}
+
+const PLACE_1: u64 = PCIE_MMIO32_BASE + 0x40_0000;
+const PLACE_2: u64 = PCIE_MMIO32_BASE + 0x50_0000;
+const PLACE_3: u64 = PCIE_MMIO32_BASE + 0x60_0000;
+
+/// Two such devices that decode memory, the first with its BAR 0 at `PLACE_1`.
+fn two_stubborn_devices() -> (Arc<PciBus>, Arc<StubbornDev>, Arc<StubbornDev>) {
+    let bus = Arc::new(PciBus::new());
+    let (a, b) = (StubbornDev::on(&bus, 3), StubbornDev::on(&bus, 4));
+    bus.config_write(a.bdf, 0x10, 4, PLACE_1);
+    for dev in [&a, &b] {
+        bus.config_write(dev.bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY));
+        dev.calls();
+    }
+    (bus, a, b)
+}
+
+#[test]
+fn a_bar_that_could_not_be_unmapped_keeps_its_range() {
+    let (bus, a, b) = two_stubborn_devices();
+    let place = |dev: &StubbornDev, ipa: u64| bus.config_write(dev.bdf, 0x10, 4, ipa);
+    let at = |dev: &StubbornDev| bus.mapped_bar_ipa(dev.bdf, 0);
+    a.unmap_fails.store(true, Ordering::Relaxed);
+
+    // The move stops where it is, and the one that waits for the range doesn't get it.
+    place(&b, PLACE_1);
+    assert_eq!(at(&b), None);
+    b.calls();
+    a.calls();
+    place(&a, PLACE_2);
+    assert_eq!((at(&a), at(&b)), (Some(PLACE_1), None));
+    assert_eq!(a.calls(), [(0, false, PLACE_1)]);
+    assert_eq!(b.calls(), []);
+    assert_eq!(bus.mmio_read(PLACE_1, 4), 0x300);
+    // Nor does a sibling, or anybody who asks again.
+    bus.config_write(a.bdf, 0x18, 4, PLACE_1 + 0x1000);
+    place(&b, PLACE_1);
+    assert_eq!((at(&a), at(&b), bus.mapped_bar_ipa(a.bdf, 2)), (Some(PLACE_1), None, None));
+    assert!(a.calls().iter().all(|&(_, is_map, _)| !is_map), "nothing of it was mapped");
+    assert_eq!(b.calls(), []);
+    // What it wanted to have is not taken by it.
+    bus.config_write(b.bdf, 0x18, 4, PLACE_2);
+    assert_eq!(bus.mapped_bar_ipa(b.bdf, 2), Some(PLACE_2));
+    bus.config_write(b.bdf, 0x18, 4, PLACE_3);
+
+    // Back in its old place, the device hears of it, although the bus never took it away.
+    a.calls();
+    place(&a, PLACE_1);
+    assert_eq!(a.calls(), [(0, true, PLACE_1)]);
+    place(&a, PLACE_1);
+    assert_eq!(a.calls(), []);
+
+    // As soon as it lets go, both are where they should be.
+    place(&a, PLACE_2);
+    a.unmap_fails.store(false, Ordering::Relaxed);
+    a.calls();
+    b.calls();
+    place(&b, PLACE_1);
+    assert_eq!((at(&a), at(&b)), (Some(PLACE_2), Some(PLACE_1)));
+    assert_eq!(a.calls(), [(0, false, PLACE_1), (0, true, PLACE_2)]);
+    assert_eq!(b.calls(), [(0, true, PLACE_1)]);
+    assert_eq!(bus.mmio_read(PLACE_1, 4), 0x400);
+    assert_eq!(bus.mmio_read(PLACE_2, 4), 0x300);
+}
+
+#[test]
+fn a_bar_that_could_not_be_mapped_can_be_tried_again_and_leaves_its_range_to_others() {
+    let (bus, a, b) = two_stubborn_devices();
+    let place = |dev: &StubbornDev, ipa: u64| bus.config_write(dev.bdf, 0x10, 4, ipa);
+    let at = |dev: &StubbornDev| bus.mapped_bar_ipa(dev.bdf, 0);
+    b.map_fails.store(true, Ordering::Relaxed);
+    place(&b, PLACE_2);
+    assert_eq!(at(&b), None);
+    assert_eq!(b.calls().last(), Some(&(0, true, PLACE_2)));
+    assert_eq!(bus.mmio_read(PLACE_2, 4), 0);
+    // The same address once more is another try.
+    b.map_fails.store(false, Ordering::Relaxed);
+    place(&b, PLACE_2);
+    assert_eq!(at(&b), Some(PLACE_2));
+    assert_eq!(b.calls(), [(0, true, PLACE_2)]);
+    assert_eq!(bus.mmio_read(PLACE_2, 4), 0x400);
+
+    // Two wait for the range of a's BAR 2. a's BAR 0 is the first to get it and can't be there, and so
+    // the other one has it in the same step.
+    place(&a, PLACE_3);
+    bus.config_write(a.bdf, 0x18, 4, PLACE_1);
+    place(&a, PLACE_1);
+    place(&b, PLACE_1);
+    assert_eq!((at(&a), at(&b)), (None, None));
+    a.map_fails.store(true, Ordering::Relaxed);
+    a.calls();
+    b.calls();
+    bus.config_write(a.bdf, 0x18, 4, PLACE_3);
+    assert_eq!((at(&a), at(&b)), (None, Some(PLACE_1)));
+    assert_eq!(a.calls(), [(2, false, PLACE_1), (0, true, PLACE_1), (2, true, PLACE_3)]);
+    assert_eq!(b.calls(), [(0, true, PLACE_1)]);
+    assert_eq!(bus.mmio_read(PLACE_1, 4), 0x400);
+}
+
+#[test]
+fn a_reset_keeps_the_range_of_a_bar_that_could_not_be_unmapped() {
+    let (bus, a, b) = two_stubborn_devices();
+    a.unmap_fails.store(true, Ordering::Relaxed);
+    bus.reset_all();
+    assert_eq!(bus.mapped_bar_ipa(a.bdf, 0), Some(PLACE_1));
+    assert_eq!(bus.mapped_bar_ipa(b.bdf, 0), None);
+    bus.config_write(b.bdf, 0x10, 4, PLACE_1);
+    bus.config_write(b.bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY));
+    assert_eq!(bus.mapped_bar_ipa(b.bdf, 0), None);
+    a.unmap_fails.store(false, Ordering::Relaxed);
+    bus.reset_all();
+    assert_eq!(bus.mapped_bar_ipa(a.bdf, 0), None);
 }

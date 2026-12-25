@@ -891,3 +891,31 @@ fn helper_jailed_bound_child_proc() {
 
     bound.run().expect("BoundNetHelper::run inside tightened Seatbelt");
 }
+
+#[test]
+fn bound_net_helper_ignores_eof_readiness_probe_queued_ahead_of_vmm() {
+    let dir = TempDir::new("net_probe");
+    let sock = dir.path().join("net-sup.sock");
+    let bound = BoundNetHelper::bind(NetHelperConfig {
+        socket_path: sock.clone(),
+        net: NetConfig::default(),
+        bridge_interface: None,
+    })
+    .expect("bind BoundNetHelper");
+
+    // Queue a closed readiness probe BEFORE BoundNetHelper::run() accepts anything.
+    drop(UnixStream::connect(&sock).expect("readiness probe connect"));
+
+    let worker = thread::spawn(move || bound.run());
+    let svc = NetService::start_with_helper(
+        dir.path(),
+        &NetConfig::default(),
+        &sock,
+        Arc::new(HostCallbacks::default()),
+    )
+    .expect("VMM NetService must succeed after EOF readiness probe");
+
+    drop(svc);
+    worker.join().unwrap().expect("BoundNetHelper::run must exit cleanly after real VMM disconnects");
+    assert!(!sock.exists());
+}

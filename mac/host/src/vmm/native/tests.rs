@@ -811,3 +811,43 @@ fn bridged_command_args_emit_mtu_1500_and_helper_without_hostfwd() {
     );
     assert!(!args.iter().any(|a| a == "--hostfwd" || a == "--net-guestfwd"), "{args:?}");
 }
+
+#[test]
+fn command_args_scales_disk_queues_for_the_system_disk() {
+    let run_dir = Path::new("/s/Run/onecpu");
+    let svc = KosmBusServices::default();
+
+    for (kind, system_disk_virtio, cores, expected_ctrl, expected_queues) in [
+        (launch::LINUX, false, 1, "nvme", "2"),
+        (launch::WINDOWS, false, 1, "nvme", "2"),
+        (launch::LINUX, false, 3, "nvme", "3"),
+        (launch::LINUX, false, 8, "nvme", "4"),
+        (launch::LINUX, true, 1, "virtio", "1"),
+        (launch::LINUX, true, 2, "virtio", "2"),
+    ] {
+        let mut launch = linux_desktop_launch();
+        launch.kind = kind.into();
+        launch.system_disk_virtio = system_disk_virtio;
+        launch.extra_disks.clear();
+        launch.cores = cores;
+        let args = command_args_with_env(&launch, run_dir, None, svc, env_32g(Default::default()));
+        assert_eq!(flag_values(&args, "--disk-controller"), [expected_ctrl], "{args:?}");
+        assert_eq!(flag_values(&args, "--disk-queues"), [expected_queues], "{args:?}");
+    }
+}
+
+#[test]
+fn an_extra_nvme_disk_needs_two_queues_even_with_a_single_core_and_virtio_system_disk() {
+    let mut launch = linux_desktop_launch();
+    launch.cores = 1;
+    let args = command_args_with_env(
+        &launch,
+        &launch.run_dir,
+        None,
+        KosmBusServices::default(),
+        env_32g(Default::default()),
+    );
+    assert_eq!(flag_values(&args, "--disk-controller"), ["virtio"]);
+    assert!(flag_values(&args, "--disk-spec").iter().any(|spec| spec.contains("nvme")));
+    assert_eq!(flag_values(&args, "--disk-queues"), ["2"]);
+}

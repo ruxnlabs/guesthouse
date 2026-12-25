@@ -46,6 +46,9 @@ fn fake_qmp(run: &Path, fakes: Fakes, said: Sender<String>) {
             }
             let reply = match command.as_str() {
                 "status" => format!(r#"{{"ok": true, "running": {}}}"#, fakes.runs),
+                "stop" if fakes.refuse == "flush-failed" => {
+                    r#"{"ok":false,"paused":true,"error":"disk flush failed"}"#.into()
+                }
                 name if name == fakes.refuse => r#"{"ok": false, "error": "no"}"#.into(),
                 _ => r#"{"ok": true}"#.into(),
             };
@@ -189,8 +192,23 @@ fn a_paused_machine_is_neither_asked_to_sync_nor_continued() {
     let answer = world.ask("While paused");
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["snapshot"]["running"], json!({"flushed": false}));
-    assert_eq!(world.said(), ["qmp query-status"]);
+    assert_eq!(world.said(), ["qmp query-status", "qmp stop"]);
     assert_eq!(world.state(), "paused");
+}
+
+#[test]
+fn a_paused_machine_stays_paused_without_a_snapshot_if_stop_cannot_confirm_the_flush() {
+    for (refuse, reason) in [("flush-failed", "disk flush failed"), ("stop", "could not be held")] {
+        let world = World::new(Status::Paused, Fakes { runs: false, refuse, ..UP });
+        let answer = world.ask("While paused");
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(answer["error"].as_str().unwrap().contains(reason), "{answer}");
+        let said = world.said();
+        assert_eq!(said[..2], ["qmp query-status", "qmp stop"]);
+        assert!(said[2..].iter().all(|op| op == "qmp stop"), "{said:?}");
+        assert!(world.snapshots().is_empty());
+        assert_eq!(world.state(), "paused");
+    }
 }
 
 #[test]

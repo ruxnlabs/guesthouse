@@ -15,7 +15,7 @@ use super::proto::{MAX_USB_MSG_BYTES, UsbRequest, UsbResponse, read_frame, write
 use super::{UsbControlReply, UsbEvent, UsbHostBackend, UsbTransferReply};
 use crate::os_fd::set_sock_nosigpipe;
 use crate::os_poll::{Event, Poller};
-use crate::shm::{PipePair, UnixStreamListener};
+use crate::shm::{PipePair, UnixStreamListener, is_peer_eof};
 
 const TAG_STOP: usize = 1;
 const TAG_SOCKET: usize = 2;
@@ -110,14 +110,21 @@ impl BoundUsbHelper {
 
     fn serve(self, one_session: bool) -> io::Result<()> {
         while wait_for_socket(&self.poller)? {
-            let Some(peer) = self.listener.accept_nonblocking()? else { continue };
-            set_sock_nosigpipe(peer.as_raw_fd())?;
+            let Ok(Some(peer)) = self.listener.accept_nonblocking() else { continue };
+            // A readiness probe may close at any point in setup. Keep the listener
+            // registered until we know the new socket can be polled.
+            let fd = peer.as_raw_fd();
+            if is_peer_eof(fd)
+                || set_sock_nosigpipe(fd).is_err()
+                || self.poller.add_read(fd, TAG_SOCKET).is_err()
+            {
+                continue;
+            }
             // One VMM session at a time. A queued connection must not keep the poller awake.
             self.poller.delete_read(self.listener.as_raw_fd());
-            self.poller.add_read(peer.as_raw_fd(), TAG_SOCKET)?;
             let mut client = ClientStream { stream: UnixStream::from(peer), poller: &self.poller };
-            serve_client(&mut client, self.backend.as_ref());
-            if one_session {
+            let served = serve_client(&mut client, self.backend.as_ref());
+            if one_session && served {
                 break;
             }
             self.poller.delete_read(client.stream.as_raw_fd());
@@ -250,7 +257,8 @@ fn wait_for_event(
     }
 }
 
-fn serve_client(stream: &mut ClientStream<'_>, backend: &dyn UsbHostBackend) {
+fn serve_client(stream: &mut ClientStream<'_>, backend: &dyn UsbHostBackend) -> bool {
+    let mut served = false;
     let mut open_handles = Vec::new();
     // ClientStream checks the stop pipe before every read, including the next frame's
     // header when the peer has already pipelined more requests.
@@ -262,6 +270,7 @@ fn serve_client(stream: &mut ClientStream<'_>, backend: &dyn UsbHostBackend) {
                 break;
             }
         };
+        served = true;
         let resp = match req {
             UsbRequest::Open { device_id, vendor_id, product_id } => {
                 let key = (device_id, vendor_id, product_id);
@@ -338,4 +347,5 @@ fn serve_client(stream: &mut ClientStream<'_>, backend: &dyn UsbHostBackend) {
     for (handle, _) in open_handles {
         backend.close(handle);
     }
+    served
 }

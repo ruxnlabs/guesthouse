@@ -13,7 +13,7 @@ use super::shm::{
 };
 use super::supervisor_client::SupervisorEvent;
 use super::supervisor_proto::{RESPAWN_REASON_CRASH, RESPAWN_REASON_RESET};
-use super::tx::{TxFlushOutcome, flush_doorbell_queue};
+use super::tx::{TxFlushOutcome, flush_prioritized_doorbell_queues};
 use crate::HostCallbacks;
 use crate::os_poll::Poller;
 use crate::shm::{Doorbell, PipePair};
@@ -43,6 +43,8 @@ pub(super) const TAG_SUP_SOCK: usize = 7;
 const TAG_SUP_SOCK_WR: usize = 8;
 
 const TX_QUEUE_CAP: usize = (KOSM_FS_DEPTH + KOSM_FS_INVAL_RING + 32) as usize;
+const INVAL_TX_HIGH_WATERMARK: usize = 256;
+const INVAL_TX_LOW_WATERMARK: usize = INVAL_TX_HIGH_WATERMARK / 2;
 
 #[derive(Clone, Copy, Debug)]
 struct InFlightSlot {
@@ -69,9 +71,12 @@ pub(super) struct FsWorker {
     callbacks: Arc<HostCallbacks>,
     on_epoch_bump: Option<Arc<dyn Fn() + Send + Sync>>,
     backend: FsBackend,
+    inval_tx_queue: VecDeque<GhfsDoorbell>,
     tx_queue: VecDeque<GhfsDoorbell>,
     tx_partial_off: usize,
+    tx_partial_inval: bool,
     tx_write_armed: bool,
+    sup_read_paused: bool,
     rx_buf: [u8; 4096],
     rx_used: usize,
     in_flight: [Option<InFlightSlot>; KOSM_FS_DEPTH as usize],
@@ -124,9 +129,12 @@ impl FsWorker {
             callbacks,
             on_epoch_bump,
             backend,
+            inval_tx_queue: VecDeque::with_capacity(KOSM_FS_INVAL_RING as usize + 8),
             tx_queue: VecDeque::with_capacity(TX_QUEUE_CAP),
             tx_partial_off: 0,
+            tx_partial_inval: false,
             tx_write_armed: false,
+            sup_read_paused: false,
             rx_buf: [0u8; 4096],
             rx_used: 0,
             in_flight: [const { None }; KOSM_FS_DEPTH as usize],
@@ -369,17 +377,39 @@ impl FsWorker {
     }
 
     fn drain_local_inval_queue(&mut self) {
-        if self.backend.drain_local_inval_into(&mut self.tx_queue, TX_QUEUE_CAP) {
+        if self.backend.drain_local_inval_into(&mut self.inval_tx_queue, INVAL_TX_HIGH_WATERMARK) {
             fence(Ordering::Release);
             self.flush_tx_queue();
         }
     }
 
+    fn update_sup_read_pause(&mut self) {
+        let Some(sup_fd) = self.backend.sup_sock_fd().filter(|&fd| fd >= 0) else {
+            self.sup_read_paused = false;
+            return;
+        };
+        if !self.sup_read_paused && self.inval_tx_queue.len() >= INVAL_TX_HIGH_WATERMARK {
+            self.kq.disable_read(sup_fd, TAG_SUP_SOCK);
+            self.sup_read_paused = true;
+        } else if self.sup_read_paused
+            && self.inval_tx_queue.len() <= INVAL_TX_LOW_WATERMARK
+            && self.kq.add_read(sup_fd, TAG_SUP_SOCK).is_ok()
+        {
+            self.sup_read_paused = false;
+        }
+    }
+
     fn handle_supervisor_readable(&mut self) {
+        // A stale event can still be in the poll batch after reads were paused.
+        self.update_sup_read_pause();
+        if self.sup_read_paused {
+            return;
+        }
+        let budget = INVAL_TX_HIGH_WATERMARK.saturating_sub(self.inval_tx_queue.len()).max(1);
         let mut drained = Vec::new();
         if let FsBackend::Supervised { ref mut client, ref mut events, .. } = self.backend {
             events.clear();
-            client.read_events(&self.kq, events);
+            client.read_events(&self.kq, events, budget);
             std::mem::swap(&mut drained, events);
         } else {
             return;
@@ -391,8 +421,10 @@ impl FsWorker {
         for ev in drained {
             match ev {
                 SupervisorEvent::InvalReady(db) => {
-                    if self.backend.has_active_fsd() && self.tx_queue.len() < TX_QUEUE_CAP {
-                        self.tx_queue.push_back(db);
+                    if self.backend.has_active_fsd() {
+                        // Never drop invalidations when guest `tx_queue` is full; each path
+                        // invalidation occupies a finite `KOSM_FS_INVAL_RING` slot.
+                        self.inval_tx_queue.push_back(db);
                         flush_fsd_tx = true;
                     }
                 }
@@ -423,6 +455,7 @@ impl FsWorker {
             }
         }
 
+        self.update_sup_read_pause();
         if drain_reqs {
             self.drain_req_ring();
         }
@@ -458,13 +491,21 @@ impl FsWorker {
             return;
         };
 
-        let (outcome, _) = flush_doorbell_queue(tx_fd, &mut self.tx_queue, &mut self.tx_partial_off);
+        let (outcome, _) = flush_prioritized_doorbell_queues(
+            tx_fd,
+            &mut self.inval_tx_queue,
+            &mut self.tx_queue,
+            &mut self.tx_partial_off,
+            &mut self.tx_partial_inval,
+        );
         if outcome == TxFlushOutcome::Closed {
             self.handle_fsd_crash();
             return;
         }
 
-        let want_write = !self.tx_queue.is_empty();
+        self.update_sup_read_pause();
+
+        let want_write = !self.inval_tx_queue.is_empty() || !self.tx_queue.is_empty();
         if want_write && !self.tx_write_armed {
             if self.kq.add_write(tx_fd, TAG_FSD_REQ).is_ok() {
                 self.tx_write_armed = true;
@@ -763,8 +804,11 @@ impl FsWorker {
             self.kq.delete_write(req_fd);
             self.tx_write_armed = false;
         }
+        self.inval_tx_queue.clear();
         self.tx_queue.clear();
         self.tx_partial_off = 0;
+        self.tx_partial_inval = false;
+        self.update_sup_read_pause();
         self.rx_used = 0;
 
         self.backend.drop_active_child()
@@ -897,3 +941,6 @@ impl FsWorker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

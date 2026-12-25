@@ -18,7 +18,7 @@ use super::render::{AudioShm, MappedAudioShm, MonotonicClock, PlaybackRenderStat
 use crate::os_fd::{validate_doorbell_fd, validate_pipe_fd};
 use crate::os_poll::Poller;
 use crate::shm::{
-    PipePair, UnixStreamListener, drain_doorbell_fd, set_cloexec, set_nonblock, set_nosigpipe,
+    PipePair, UnixStreamListener, drain_doorbell_fd, is_peer_eof, set_cloexec, set_nonblock, set_nosigpipe,
     write_wake_byte,
 };
 use crate::{HostCallbacks, RaiseMsixHandler};
@@ -481,6 +481,15 @@ impl HelperLoop {
 
     fn accept_vmm_clients(&mut self) {
         while let Ok(Some(peer_fd)) = self.listener.accept_nonblocking() {
+            // Drop already-closed readiness probes immediately so they never occupy `self.client`
+            // ahead of a real VMM connection queued in the same accept backlog.
+            if is_peer_eof(peer_fd.as_raw_fd()) {
+                drop(peer_fd);
+                continue;
+            }
+            if self.client.as_ref().is_some_and(|c| c.active.is_none() && is_peer_eof(c.sock.as_raw_fd())) {
+                let _ = self.teardown_client();
+            }
             if self.client.is_some() {
                 // Single active VMM client connection at a time: close extra peers cleanly.
                 drop(peer_fd);

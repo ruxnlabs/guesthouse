@@ -361,6 +361,7 @@ impl XhciState {
     fn halt_controller(&mut self, mem: &GuestMemory) {
         self.usbsts |= USBSTS_HCH;
         self.stop_mfindex(Instant::now());
+        self.crcr &= !CRCR_CRR;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let retired = self.worker.cancel_all(true);
@@ -883,12 +884,12 @@ impl XhciPci {
             false
         } else if target_slot == 0 {
             let mut irq = false;
+            // It runs on, even with nothing to do, until a stop, an abort, a halt or a reset.
             st.crcr |= CRCR_CRR;
             for _ in 0..MAX_RING_STEPS {
                 let Some((gpa, trb)) = st.cmd_cursor.next(&self.core.mem) else { break };
                 irq |= process_command(&mut st, &self.core.mem, gpa, trb);
             }
-            st.crcr &= !CRCR_CRR;
             irq
         } else if target_slot <= MAX_SLOTS {
             let dci = (db_val & 0x1f) as usize;

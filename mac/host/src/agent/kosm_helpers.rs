@@ -10,6 +10,7 @@ use crate::launch::{self, Launch, ShareWay, SharedFolder};
 use crate::process::{self, Pid};
 use crate::vmm::native::NativeHelperSockets;
 use std::fs;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -36,6 +37,8 @@ const ALL_SOCK_FILES: [&str; 7] =
 /// Debug opt-out forcing in-process Kosm-Bus helpers inside `guesthouse-vmm` (`1` disables split).
 const INPROCESS_HELPERS_ENV: &str = "GUESTHOUSE_VMM_INPROCESS_HELPERS";
 const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(3);
+// vmnet can spend up to five seconds opening the bridge before the helper binds.
+const BRIDGED_NET_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const HELPER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const VIRTIO_NET_DEFAULT_QUEUES: u16 = 1;
 const VIRTIO_NET_DEFAULT_MTU: u32 = 1500;
@@ -227,8 +230,15 @@ impl KosmHelperGuard {
                     args.push(fsd.display().to_string());
                 }
                 let pid_file = run_dir.join(FS_SUP_PID);
-                let child =
-                    spawn_one(helper_bin, "fs-supervisor", &args, run_dir, &sock, &pid_file, "fsd-sup.log")?;
+                let child = spawn_one(
+                    helper_bin,
+                    &args,
+                    run_dir,
+                    &sock,
+                    &pid_file,
+                    "fsd-sup.log",
+                    HELPER_READY_TIMEOUT,
+                )?;
                 guard.children.push(ManagedHelper {
                     name: "fs-supervisor",
                     child,
@@ -261,12 +271,12 @@ impl KosmHelperGuard {
                 let pid_file = run_dir.join(AUDIO_SUP_PID);
                 let child = spawn_one(
                     helper_bin,
-                    "audio-helper",
                     &args,
                     run_dir,
                     &sock,
                     &pid_file,
                     "audio-helper.log",
+                    HELPER_READY_TIMEOUT,
                 )?;
                 guard.children.push(ManagedHelper {
                     name: "audio-helper",
@@ -305,7 +315,7 @@ impl KosmHelperGuard {
                     "0".to_owned(),
                 ];
                 let mut helper_sockets = vec![sock.clone()];
-                if launch.network.mode == crate::network::NetworkMode::Bridged {
+                let ready_timeout = if launch.network.mode == crate::network::NetworkMode::Bridged {
                     let iface = launch
                         .network
                         .bridge_interface
@@ -315,6 +325,7 @@ impl KosmHelperGuard {
                         .ok_or_else(|| "Bridged networking needs a host interface.".to_owned())?;
                     args.push("--bridge-interface".to_owned());
                     args.push(iface.to_owned());
+                    BRIDGED_NET_READY_TIMEOUT
                 } else {
                     if let Some(iface) =
                         launch.network.only_through.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -363,10 +374,11 @@ impl KosmHelperGuard {
                             webdav_sock.display()
                         ));
                     }
-                }
+                    HELPER_READY_TIMEOUT
+                };
                 let pid_file = run_dir.join(NET_SUP_PID);
                 let child =
-                    spawn_one(helper_bin, "net-helper", &args, run_dir, &sock, &pid_file, "net-helper.log")?;
+                    spawn_one(helper_bin, &args, run_dir, &sock, &pid_file, "net-helper.log", ready_timeout)?;
                 guard.children.push(ManagedHelper {
                     name: "net-helper",
                     child,
@@ -388,7 +400,15 @@ impl KosmHelperGuard {
                 "--vmm-pid-file".to_owned(),
                 vmm_pid_file.display().to_string(),
             ];
-            match spawn_one(&helper_bin, "usb-helper", &args, run_dir, &sock, &pid_file, "usb-helper.log") {
+            match spawn_one(
+                &helper_bin,
+                &args,
+                run_dir,
+                &sock,
+                &pid_file,
+                "usb-helper.log",
+                HELPER_READY_TIMEOUT,
+            ) {
                 Ok(child) => {
                     guard.children.push(ManagedHelper {
                         name: "usb-helper",
@@ -447,15 +467,23 @@ fn bool01(v: bool) -> String {
     if v { "1".to_owned() } else { "0".to_owned() }
 }
 
+fn socket_ready(socket: &Path) -> bool {
+    // Connecting verifies `listen()` has completed (avoiding the bind->listen ECONNREFUSED window).
+    // All four macOS helpers treat an immediate unauthenticated EOF before HELLO as a no-op probe
+    // without exiting single-session mode or rejecting the subsequent VMM session.
+    socket.exists() && UnixStream::connect(socket).is_ok()
+}
+
 fn spawn_one(
     helper_bin: &Path,
-    name: &'static str,
     args: &[String],
     run_dir: &Path,
     socket: &Path,
     pid_file: &Path,
     log_name: &str,
+    ready_timeout: Duration,
 ) -> Result<Child, String> {
+    let name = args.first().expect("helper arguments start with the subcommand");
     let _ = fs::remove_file(socket);
     let _ = fs::remove_file(pid_file);
     let log = crate::agent_log::output(&run_dir.join(log_name), false)
@@ -471,9 +499,9 @@ fn spawn_one(
     let pid = crate::process::identify(child.id() as i32)
         .unwrap_or(crate::process::Pid { pid: child.id() as i32, started: "0.000000".into() });
     let _ = crate::process::write_file(pid_file, &pid);
-    let deadline = Instant::now() + HELPER_READY_TIMEOUT;
+    let deadline = Instant::now() + ready_timeout;
     while Instant::now() < deadline {
-        if socket.exists() {
+        if socket_ready(socket) {
             return Ok(child);
         }
         match child.try_wait() {
@@ -499,7 +527,18 @@ fn spawn_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::{DiskFlush, KosmBusServices};
+    use crate::network::{NetworkMode, NetworkSettings};
+    use crate::vmm::{VmmPreference, native::command_args_with_helpers};
+    use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
+
+    fn write_executable_script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
 
     fn offline_linux_launch(run_dir: &Path) -> Launch {
         Launch {
@@ -515,7 +554,7 @@ mod tests {
             host_swap_mb: 0,
             kosm_input: true,
             kosm_bus: true,
-            kosm_bus_services: launch::KosmBusServices {
+            kosm_bus_services: KosmBusServices {
                 input: true,
                 stream: true,
                 fs: true,
@@ -528,7 +567,7 @@ mod tests {
             cores: 2,
             memory_mb: 2048,
             disk: run_dir.join("disk.raw"),
-            disk_flush: launch::DiskFlush::Fsync,
+            disk_flush: DiskFlush::Fsync,
             system_disk_virtio: true,
             firmware_code: run_dir.join("code.fd"),
             firmware_vars: run_dir.join("vars.fd"),
@@ -552,26 +591,23 @@ mod tests {
             host_control: run_dir.join("host-control.sock"),
             shared_folder: None,
             extra_disks: Vec::new(),
-            network: crate::network::NetworkSettings {
-                mode: crate::network::NetworkMode::None,
-                ..Default::default()
-            },
+            network: NetworkSettings { mode: NetworkMode::None, ..Default::default() },
             tpm_state: None,
             tpm_socket: None,
             secure_boot: false,
-            vmm: crate::vmm::VmmPreference::Auto,
+            vmm: VmmPreference::Auto,
         }
     }
 
     #[test]
     fn offline_linux_vm_skips_required_helpers_but_runs_optional_usb_helper() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let bin_dir = dir.path().join("bin");
         let run_dir = dir.path().join("run");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&run_dir).unwrap();
         let vmm_bin = bin_dir.join("guesthouse-vmm");
-        fs::write(&vmm_bin, b"").unwrap();
+        write_executable_script(&vmm_bin, "#!/bin/sh\nexit 0\n");
 
         let launch = offline_linux_launch(&run_dir);
         assert!(!HelperPlan::from_launch(&launch).needs_any());
@@ -588,20 +624,114 @@ mod tests {
 
         // When guesthouse-kosm-helper is present beside guesthouse-vmm, usb-helper still starts.
         let helper_bin = bin_dir.join(crate::tools::KOSM_HELPER_BINARY);
-        fs::write(
-            &helper_bin,
-            "#!/bin/sh\n[ \"$1\" = \"usb-helper\" ] || exit 2\n: > \"$3\"\nexec /bin/sleep 30\n",
-        )
-        .unwrap();
-        fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let helper_script = concat!(
+            "#!/usr/bin/python3\n",
+            "import os, signal, socket, sys\n",
+            "args = sys.argv[1:]\n",
+            "sock_path = args[args.index('--sock') + 1]\n",
+            "with open(os.path.join(os.path.dirname(sock_path), 'usb-helper.args'), 'w') as f:\n",
+            "    f.write('\\n'.join(args) + '\\n')\n",
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+            "s.bind(sock_path)\n",
+            "s.listen(8)\n",
+            "def stop(*_):\n",
+            "    s.close()\n",
+            "    sys.exit(0)\n",
+            "signal.signal(signal.SIGTERM, stop)\n",
+            "while True:\n",
+            "    conn, _ = s.accept()\n",
+            "    conn.close()\n",
+        );
+        write_executable_script(&helper_bin, helper_script);
 
         assert_eq!(optional_usb_helper_bin(&vmm_bin, true), Some(helper_bin));
         let guard = KosmHelperGuard::start(&vmm_bin, &launch, &run_dir, true).unwrap();
-        assert_eq!(guard.sockets().fs, None);
-        assert_eq!(guard.sockets().audio, None);
-        assert_eq!(guard.sockets().net, None);
-        assert_eq!(guard.sockets().usb, Some(run_dir.join(USB_SUP_SOCK).as_path()));
+        let sockets = guard.sockets();
+        assert_eq!(sockets.fs, None);
+        assert_eq!(sockets.audio, None);
+        assert_eq!(sockets.net, None);
+        let usb_sock = run_dir.join(USB_SUP_SOCK);
+        assert_eq!(sockets.usb, Some(usb_sock.as_path()));
+
+        let vmm_args = command_args_with_helpers(&launch, &run_dir, None, launch.kosm_bus_services, sockets);
+        assert!(
+            vmm_args.windows(2).any(|w| w == ["--usb-helper-sock", usb_sock.to_str().unwrap()]),
+            "{vmm_args:?}"
+        );
+        assert!(vmm_args.windows(2).any(|w| w == ["--xhci", "1"]), "{vmm_args:?}");
+        assert!(
+            vmm_args
+                .windows(2)
+                .any(|w| w == ["--camera-sock", run_dir.join("camera.sock").to_str().unwrap()]),
+            "{vmm_args:?}"
+        );
+
+        let recorded = fs::read_to_string(run_dir.join("usb-helper.args")).unwrap();
+        assert!(recorded.starts_with("usb-helper\n"), "{recorded}");
+
         drop(guard);
+        assert!(!usb_sock.exists(), "usb-sup.sock should be cleaned up on drop");
+        assert!(!run_dir.join(USB_SUP_PID).exists(), "usb-helper.pid should be cleaned up on drop");
+    }
+
+    #[test]
+    fn spawn_one_waits_for_listen_and_keeps_single_session_helper_alive() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let helper_bin = dir.path().join("single-session-helper");
+        // Reproduces the bind()->listen() window (150 ms delay) AND single-session helper
+        // semantics: an unauthenticated EOF probe must NOT terminate the helper, while a
+        // real session sending HELLO completes and exits cleanly.
+        let script = concat!(
+            "#!/usr/bin/python3\n",
+            "import socket, sys, time\n",
+            "sock_path = sys.argv[2]\n",
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+            "s.bind(sock_path)\n",
+            "time.sleep(0.15)\n",
+            "s.listen(8)\n",
+            "while True:\n",
+            "    conn, _ = s.accept()\n",
+            "    data = conn.recv(64)\n",
+            "    if not data:\n",
+            "        conn.close()\n",
+            "        continue\n",
+            "    if data == b'HELLO':\n",
+            "        conn.sendall(b'OK')\n",
+            "        conn.close()\n",
+            "        s.close()\n",
+            "        sys.exit(0)\n",
+            "    conn.close()\n",
+        );
+        write_executable_script(&helper_bin, script);
+
+        let sock = run_dir.join("single.sock");
+        let pid_file = run_dir.join("single.pid");
+        let args = vec!["single-session".to_owned(), sock.display().to_string()];
+
+        let started = Instant::now();
+        let mut child =
+            spawn_one(&helper_bin, &args, &run_dir, &sock, &pid_file, "single.log", HELPER_READY_TIMEOUT)
+                .expect("spawn_one should wait until listen()");
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "spawn_one returned before helper finished bind->listen delay ({:?})",
+            started.elapsed()
+        );
+
+        // Helper must still be alive after the readiness probe and accept the real session immediately.
+        assert!(child.try_wait().unwrap().is_none(), "readiness probe killed single-session helper");
+        let mut client = UnixStream::connect(&sock).expect("immediate VMM connect must not hit ECONNREFUSED");
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client.write_all(b"HELLO").unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"OK");
+
+        let status = child.wait().unwrap();
+        assert!(status.success(), "single-session helper did not exit cleanly after real session: {status}");
     }
 
     #[test]

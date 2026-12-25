@@ -124,7 +124,7 @@ impl UsbHelperClient {
             })
             .and_then(|raw| raw.ok_or_else(|| "usb-helper closed connection".to_owned()))
             .and_then(|raw| UsbResponse::decode(&raw).map_err(|e| format!("decode usb response: {e}")));
-        if answer.is_ok() {
+        if answer.is_ok() && locked(&self.socket).is_some() {
             *connection = Some(socket);
         } else {
             locked(&self.socket).take();
@@ -167,7 +167,16 @@ impl UsbHelperClient {
         // has read everything before it, so there is room for these few bytes.
         let socket = locked(&self.socket).clone();
         if let (Some(socket), Ok(kick)) = (socket, UsbRequest::Kick.encode()) {
-            let _ = write_frame(&mut &*socket, &kick);
+            let mut stream = RpcStream { socket: &socket, deadline: Instant::now() + self.rpc_timeout };
+            if write_frame(&mut stream, &kick).is_err() {
+                // A partial or failed kick write can desynchronize the framed stream; tear down
+                // the connection so neither the in-flight wait nor later RPCs reuse it.
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                let mut slot = locked(&self.socket);
+                if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &socket)) {
+                    slot.take();
+                }
+            }
         }
     }
 
@@ -175,6 +184,28 @@ impl UsbHelperClient {
     pub fn hang_up(&self) {
         if let Some(socket) = locked(&self.socket).take() {
             let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fill_send_buffer_for_test(&self) {
+        let Some(socket) = locked(&self.socket).clone() else {
+            return;
+        };
+        let chunk = [0u8; 4096];
+        loop {
+            // SAFETY: non-blocking per-call send to saturate the Unix stream buffer in tests.
+            let n = unsafe {
+                libc::send(
+                    socket.as_raw_fd(),
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    crate::shm::SEND_FLAGS | libc::MSG_DONTWAIT,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
         }
     }
 

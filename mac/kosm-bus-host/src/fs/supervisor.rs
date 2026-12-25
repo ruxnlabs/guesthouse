@@ -16,7 +16,7 @@ use super::supervisor_proto::{
 use super::watcher::{FsEventWatcher, InvalEvent, InvalQueue};
 use crate::FsConfig;
 use crate::os_poll::Poller;
-use crate::shm::{PipePair, UnixStreamListener};
+use crate::shm::{PipePair, UnixStreamListener, is_peer_eof};
 use guesthouse_kosm_bus_proto::{KOSM_BUS_BAR4_FS_SIZE, KOSM_FS_INVAL_PATH_MAX, KOSM_FS_INVAL_RING};
 use std::collections::VecDeque;
 use std::io;
@@ -448,6 +448,15 @@ impl SupervisorLoop {
 
     fn accept_clients(&mut self) {
         while let Ok(Some(peer_fd)) = self.listener.accept_nonblocking() {
+            // Drop already-closed readiness probes immediately so they never occupy `self.active`
+            // ahead of a real VMM connection queued in the same accept backlog.
+            if is_peer_eof(peer_fd.as_raw_fd()) {
+                drop(peer_fd);
+                continue;
+            }
+            if self.active.as_ref().is_some_and(|s| !s.hello_done && is_peer_eof(s.sock.as_raw_fd())) {
+                self.teardown_active_session();
+            }
             if self.active.is_some() {
                 // Single active VMM client connection at a time: reject additional peers.
                 drop(peer_fd);

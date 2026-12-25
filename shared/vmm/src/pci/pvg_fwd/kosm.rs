@@ -166,20 +166,24 @@ impl PvgFwdPci {
                 if self.shared.gone.load(Ordering::Acquire) {
                     return;
                 }
-                let (kblock, devpage, kblock_size, hm_gpa) = {
+                let (kblock, devpage, kblock_size) = {
                     let regs = self.regs.lock().unwrap();
                     (
                         regs.kosm_reg[(PVG_FWD_KOSM_KBLOCK / 8) as usize],
                         regs.kosm_reg[(PVG_FWD_KOSM_DEVPAGE / 8) as usize],
                         regs.kosm_reg[(PVG_FWD_KOSM_KBLOCK_SIZE / 8) as usize],
-                        regs.hostmem_gpa,
                     )
                 };
                 if !self.send_clock() {
                     return;
                 }
-                if !self.send_hostmem_gpa(hm_gpa) {
-                    return;
+                {
+                    // Another vCPU may move BAR 2 meanwhile. What it sends must not come before this.
+                    let _order = self.hostmem_gpa_order.lock().unwrap();
+                    let gpa = self.regs.lock().unwrap().hostmem_gpa;
+                    if !self.send_hostmem_gpa(gpa) {
+                        return;
+                    }
                 }
                 let setup_msg =
                     PvgFwdMessage { kind: PVG_FWD_SETUP_KOSM, arg: 0, a: kblock, b: devpage, c: kblock_size };

@@ -8,12 +8,13 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::transport::send_msg_raw;
 use super::*;
+use crate::error::VmmError;
 use crate::gic::{FakeIrqSink, IrqEvent};
 use crate::layout::{
     GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE, PCIE_MMIO32_BASE, PCIE_MMIO64_BASE, RAM_BASE,
@@ -670,4 +671,254 @@ fn pvg_fwd_doorbell_coalesces_when_helper_awake_and_wakes_when_sleeping() {
     dev.bar_write(PVG_FWD_BAR_KOSM, 0, 4, 1);
     let n_sleep = unsafe { libc::read(db_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
     assert_eq!(n_sleep, 1);
+}
+
+/// A Stage-2 whose map and unmap can be told to fail.
+#[derive(Default)]
+struct BrokenStage2 {
+    inner: FakeStage2Mapper,
+    map_fails: AtomicBool,
+    unmap_fails: AtomicBool,
+}
+
+impl BrokenStage2 {
+    /// The addresses at which something is mapped.
+    fn at(&self) -> Vec<u64> {
+        self.inner.mappings().iter().map(|mapping| mapping.1).collect()
+    }
+}
+
+impl Stage2Mapper for BrokenStage2 {
+    fn map(&self, host_ptr: *mut u8, ipa: u64, size: usize, writable: bool) -> Result<(), VmmError> {
+        if self.map_fails.load(Ordering::Relaxed) {
+            return Err(VmmError::NoResources);
+        }
+        self.inner.map(host_ptr, ipa, size, writable)
+    }
+    fn unmap(&self, ipa: u64, size: usize) -> Result<(), VmmError> {
+        if self.unmap_fails.load(Ordering::Relaxed) {
+            return Err(VmmError::NoResources);
+        }
+        self.inner.unmap(ipa, size)
+    }
+}
+
+/// A device with hostmem on `stage2`, and the helper's end of its socket after the handshake.
+fn hostmem_device(stage2: &Arc<BrokenStage2>) -> (PvgFwdPci, UnixStream) {
+    hostmem_device_with_clock(stage2, Arc::new(|| 0))
+}
+
+fn hostmem_device_with_clock(stage2: &Arc<BrokenStage2>, clock: ClockOffsetFn) -> (PvgFwdPci, UnixStream) {
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
+    let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
+    let helper = thread::spawn(move || {
+        for kind in [PVG_FWD_HELLO, PVG_FWD_RANGE] {
+            assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, kind);
+        }
+        let c = PVG_FWD_KOSM_READY_BIT | PVG_FWD_KOSM_ONLY_BIT | PVG_FWD_KOSM_HOSTMEM_BIT;
+        send_msg_raw(&host_sock, PvgFwdMessage { kind: PVG_FWD_READY, c, ..Default::default() }, None)
+            .unwrap();
+        for kind in [PVG_FWD_DOORBELL, PVG_FWD_HOSTMEM, PVG_FWD_CLOCK] {
+            assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, kind);
+        }
+        host_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        host_sock
+    });
+    let mut cfg = PvgFwdConfig::kosm_only(PathBuf::from("/unused"));
+    cfg.hostmem_size = PVG_FWD_HOSTMEM_MIN;
+    let irq = Arc::new(FakeIrqSink::new());
+    let dev = PvgFwdPci::from_stream(vmm_sock, cfg, mem, irq, stage2.clone(), clock).unwrap();
+    (dev, helper.join().unwrap())
+}
+
+const HOSTMEM_A: u64 = PCIE_MMIO64_BASE;
+const HOSTMEM_B: u64 = PCIE_MMIO64_BASE + PVG_FWD_HOSTMEM_MIN;
+
+/// The next address that the helper is told BAR 2 has.
+fn told_gpa(helper: &mut UnixStream) -> u64 {
+    let msg = recv_msg_with_fd(helper).unwrap().0;
+    assert_eq!(msg.kind, PVG_FWD_HOSTMEM_GPA);
+    msg.a
+}
+
+#[test]
+fn hostmem_that_stage2_does_not_let_go_of_is_not_mapped_twice() {
+    let stage2 = Arc::new(BrokenStage2::default());
+    let (dev, mut helper) = hostmem_device(&stage2);
+    dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A);
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_A);
+
+    // The guest moves the BAR, but the old mapping stays.
+    stage2.unmap_fails.store(true, Ordering::Relaxed);
+    assert!(!dev.on_bar_unmapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    assert_eq!(told_gpa(&mut helper), 0);
+    assert!(!dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_B));
+    assert_eq!(stage2.at(), [HOSTMEM_A]);
+    assert_eq!(dev.regs.lock().unwrap().mapped_bar2_ipa, Some(HOSTMEM_A));
+
+    // Back where the mapping still is, it works without a new one.
+    assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_A);
+
+    // Without an unmap callback before it, a move that fails tells the helper too.
+    dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_B);
+    assert_eq!(told_gpa(&mut helper), 0);
+    assert_eq!(stage2.at(), [HOSTMEM_A]);
+
+    // The next move makes up for the failed unmap.
+    stage2.unmap_fails.store(false, Ordering::Relaxed);
+    dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_B);
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_B);
+    assert_eq!(stage2.at(), [HOSTMEM_B]);
+}
+
+#[test]
+fn the_helper_is_told_when_hostmem_could_not_be_mapped_again() {
+    let stage2 = Arc::new(BrokenStage2::default());
+    let (dev, mut helper) = hostmem_device(&stage2);
+    dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A);
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_A);
+
+    stage2.map_fails.store(true, Ordering::Relaxed);
+    assert!(!dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_B));
+    assert_eq!(told_gpa(&mut helper), 0);
+    assert!(stage2.at().is_empty());
+    {
+        let regs = dev.regs.lock().unwrap();
+        assert_eq!((regs.hostmem_gpa, regs.mapped_bar2_ipa), (0, None));
+    }
+
+    stage2.map_fails.store(false, Ordering::Relaxed);
+    assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_B));
+    // No second 0 came in between.
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_B);
+}
+
+#[test]
+fn hostmem_outlives_the_device_when_stage2_still_has_it() {
+    let stage2 = Arc::new(BrokenStage2::default());
+    let (dev, _helper) = hostmem_device(&stage2);
+    dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A);
+    let ptr = dev.hostmem.as_ref().unwrap().host_ptr();
+    stage2.unmap_fails.store(true, Ordering::Relaxed);
+    drop(dev);
+    assert_eq!(stage2.at(), [HOSTMEM_A]);
+
+    // SAFETY: msync only looks the range up, and says ENOMEM if it isn't mapped.
+    assert_eq!(unsafe { libc::msync(ptr.cast(), host_page_size(), libc::MS_ASYNC) }, 0);
+    // SAFETY: the device leaked this mapping, which nobody else knows of. It's given back here.
+    assert_eq!(unsafe { libc::munmap(ptr.cast(), PVG_FWD_HOSTMEM_MIN as usize) }, 0);
+}
+
+#[test]
+fn hostmem_on_a_bus_keeps_its_place_or_gets_another_try_when_stage2_fails() {
+    let stage2 = Arc::new(BrokenStage2::default());
+    let (dev, mut helper) = hostmem_device(&stage2);
+    let bdf = dev.bdf();
+    let bus = PciBus::new();
+    bus.add_device(Arc::new(dev)).unwrap();
+    let place = |ipa: u64| {
+        bus.config_write(bdf, 0x04, 2, 0);
+        bus.config_write(bdf, 0x18, 4, ipa & 0xffff_ffff);
+        bus.config_write(bdf, 0x1c, 4, ipa >> 32);
+        bus.config_write(bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY));
+    };
+    let at = || bus.mapped_bar_ipa(bdf, PVG_FWD_BAR_HOSTMEM);
+    place(HOSTMEM_A);
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_A);
+
+    stage2.unmap_fails.store(true, Ordering::Relaxed);
+    place(HOSTMEM_B);
+    assert_eq!(told_gpa(&mut helper), 0);
+    assert_eq!((at(), stage2.at()), (Some(HOSTMEM_A), vec![HOSTMEM_A]));
+    place(HOSTMEM_A);
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_A);
+
+    stage2.unmap_fails.store(false, Ordering::Relaxed);
+    stage2.map_fails.store(true, Ordering::Relaxed);
+    place(HOSTMEM_B);
+    assert_eq!(told_gpa(&mut helper), 0);
+    assert_eq!((at(), stage2.at()), (None, vec![]));
+    // The same address again.
+    stage2.map_fails.store(false, Ordering::Relaxed);
+    bus.config_write(bdf, 0x1c, 4, HOSTMEM_B >> 32);
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_B);
+    assert_eq!((at(), stage2.at()), (Some(HOSTMEM_B), vec![HOSTMEM_B]));
+}
+
+fn set_up_kosm(dev: &PvgFwdPci) {
+    dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_SETUP, 4, 1);
+}
+
+#[test]
+fn a_setup_sends_the_address_that_hostmem_has_after_the_clock() {
+    // While SETUP is at the clock, another vCPU moves the BAR.
+    type Hook = Box<dyn FnOnce() + Send>;
+    let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+    let at_clock = Arc::clone(&hook);
+    let clock = move || {
+        let hook = at_clock.lock().unwrap().take();
+        if let Some(hook) = hook {
+            thread::spawn(hook).join().unwrap();
+        }
+        0
+    };
+    let stage2 = Arc::new(BrokenStage2::default());
+    let (dev, mut helper) = hostmem_device_with_clock(&stage2, Arc::new(clock));
+    let dev = Arc::new(dev);
+    assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    let mover = Arc::downgrade(&dev);
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        let dev = mover.upgrade().unwrap();
+        assert!(dev.on_bar_unmapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+        assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_B));
+    }));
+    set_up_kosm(&dev);
+    for gpa in [HOSTMEM_A, 0, HOSTMEM_B] {
+        assert_eq!(told_gpa(&mut helper), gpa);
+    }
+    assert_eq!(recv_msg_with_fd(&mut helper).unwrap().0.kind, PVG_FWD_CLOCK);
+    assert_eq!(told_gpa(&mut helper), HOSTMEM_B);
+    assert_eq!(recv_msg_with_fd(&mut helper).unwrap().0.kind, PVG_FWD_SETUP_KOSM);
+}
+
+#[test]
+fn setups_during_moves_of_hostmem_never_send_an_old_address() {
+    const MOVES: usize = 2000;
+    let stage2 = Arc::new(BrokenStage2::default());
+    let (dev, mut helper) = hostmem_device(&stage2);
+    let reader = thread::spawn(move || {
+        let mut told = Vec::new();
+        while let Ok((msg, _)) = recv_msg_with_fd(&mut helper) {
+            if msg.kind == PVG_FWD_HOSTMEM_GPA {
+                told.push(msg.a);
+            }
+        }
+        told
+    });
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    set_up_kosm(&dev);
+                }
+            });
+        }
+        for i in 0..MOVES {
+            let ipa = [HOSTMEM_A, HOSTMEM_B][i % 2];
+            assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, ipa));
+            assert!(dev.on_bar_unmapped(PVG_FWD_BAR_HOSTMEM, ipa));
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    drop(dev);
+    let mut told = reader.join().unwrap();
+    // A setup repeats the current address, and does nothing else to the order of the moves.
+    told.dedup();
+    if told.first() == Some(&0) {
+        told.remove(0);
+    }
+    let moves: Vec<u64> = (0..MOVES).flat_map(|i| [[HOSTMEM_A, HOSTMEM_B][i % 2], 0]).collect();
+    assert!(told == moves, "{} addresses in {} moves", told.len(), MOVES);
 }

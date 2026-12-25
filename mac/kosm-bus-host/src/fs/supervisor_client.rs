@@ -307,12 +307,12 @@ impl SupervisorClient {
         true
     }
 
-    /// Drains all available 24-byte frames from `fsd-sup.sock` into `out`.
-    pub(super) fn read_events(&mut self, kq: &Poller, out: &mut Vec<SupervisorEvent>) {
+    /// Read at most `max_events` frames per poll turn, counting stale frames too.
+    pub(super) fn read_events(&mut self, kq: &Poller, out: &mut Vec<SupervisorEvent>, mut max_events: usize) {
         if self.disconnected {
             return;
         }
-        loop {
+        while max_events > 0 {
             let Some(sock_fd) = self.sock.as_ref().map(AsRawFd::as_raw_fd) else {
                 self.disconnected = true;
                 return;
@@ -335,6 +335,7 @@ impl SupervisorClient {
                         return;
                     }
                     if self.rx_used == SUP_MSG_BYTES {
+                        max_events -= 1;
                         let rep = SupRepMsg::from_bytes(&self.rx_buf);
                         let rep_fds = std::mem::take(&mut self.rx_fds);
                         self.rx_used = 0;
@@ -425,6 +426,21 @@ impl SupervisorClient {
                 kq.delete_write(sock.as_raw_fd());
                 self.tx_write_armed = false;
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_connected_socket_for_test(sock: OwnedFd, current_epoch: u64) -> Self {
+        Self {
+            sock: Some(sock),
+            rx_buf: [0u8; SUP_MSG_BYTES],
+            rx_used: 0,
+            rx_fds: Vec::new(),
+            tx_queue: VecDeque::new(),
+            tx_write_armed: false,
+            current_epoch,
+            respawn_in_flight: false,
+            disconnected: false,
         }
     }
 
@@ -541,7 +557,7 @@ mod tests {
 
         send_burst_fds(peer.as_raw_fd(), &frame, pipe.read_fd(), 96).expect("send 96 FDs");
         let mut events = Vec::new();
-        client.read_events(&kq, &mut events);
+        client.read_events(&kq, &mut events, 1);
         assert!(matches!(events.as_slice(), [SupervisorEvent::Disconnected]));
         assert!(client.is_disconnected());
         assert_eq!(client.as_raw_fd(), -1, "client must close supervisor socket immediately");

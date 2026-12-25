@@ -499,18 +499,18 @@ impl PciDevice for KosmBusPci {
         }
     }
 
-    fn on_bar_mapped(&self, bar: u8, ipa: u64) {
+    fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
         if bar == KOSM_BUS_BAR_MMIO {
             self.bar0_ioevents.bind_doorbells(ipa, self.host.doorbells());
-            return;
+            return true;
         }
         if bar != KOSM_BUS_BAR_SHM {
-            return;
+            return true;
         }
         let mut guard = self.mapped_bar4.lock().unwrap_or_else(|e| e.into_inner());
         self.unmap_bar4_locked(&mut guard);
         if !guard.is_empty() {
-            return;
+            return true;
         }
         for (idx, slice) in self.slices.iter().enumerate() {
             let Some(slice_ipa) = ipa.checked_add(slice.bar4_offset) else {
@@ -519,7 +519,7 @@ impl PciDevice for KosmBusPci {
                     slice.bar4_offset
                 );
                 self.unmap_bar4_locked(&mut guard);
-                return;
+                return true;
             };
             // SAFETY: this Arc owns exactly the MAP_SHARED range passed here. The device keeps
             // its own reference, and KVM retains another for the entire lifetime of the slot.
@@ -535,22 +535,24 @@ impl PciDevice for KosmBusPci {
             if let Err(err) = result {
                 eprintln!("guesthouse-vmm: kosm-bus BAR 4 slice map at 0x{slice_ipa:x} failed: {err}");
                 self.unmap_bar4_locked(&mut guard);
-                return;
+                return true;
             }
             guard.push((idx, slice_ipa));
         }
+        true
     }
 
-    fn on_bar_unmapped(&self, bar: u8, _old_ipa: u64) {
+    fn on_bar_unmapped(&self, bar: u8, _old_ipa: u64) -> bool {
         if bar == KOSM_BUS_BAR_MMIO {
             self.bar0_ioevents.unbind_all();
-            return;
+            return true;
         }
         if bar != KOSM_BUS_BAR_SHM {
-            return;
+            return true;
         }
         let mut guard = self.mapped_bar4.lock().unwrap_or_else(|e| e.into_inner());
         self.unmap_bar4_locked(&mut guard);
+        true
     }
 
     fn reset(&self) {

@@ -7,8 +7,8 @@
 //!   `FLUSH_TIMEOUT`; either way the snapshot is taken without it and says so.
 //! - Then, with the turn of QMP `stop` and `cont` held (`Slot::run_state`, the pause path's), QEMU is
 //!   asked `query-status`: what QEMU says decides, not the listing, as a pause or continue asked a
-//!   moment ago may still wait for its turn. Running: `stop`, the clones, `cont`, the clock set as
-//!   after Continue. Held already: the clones only, and it stays held.
+//!   moment ago may still wait for its turn. Even a paused guest needs a fresh `stop` to confirm
+//!   that its disks were flushed. Only a guest that was running is continued after the clones.
 //! - A `cont` that fails three times leaves the machine paused, and the listing says so, so Continue
 //!   is offered; the snapshot itself is whole and kept.
 //!
@@ -141,17 +141,16 @@ impl Hold for AgentHold<'_> {
                 format!("{vmm_name} did not answer, so the machine was not held for a snapshot: {error}")
             })?
             .ok_or_else(|| format!("{vmm_name} did not report whether the machine runs"))?;
-        if runs {
-            match self.agent.stop_guest(self.id) {
-                Ok(control::Stop::Held) => {}
-                Ok(control::Stop::Unconfirmed(error)) => {
-                    // Nothing may be cloned until the VMM confirms that disk I/O has drained.
-                    // Undo the temporary hold even if its reply was lost.
+        // An earlier pause may have stopped the CPUs but failed to flush storage.
+        match self.agent.stop_guest(self.id) {
+            Ok(control::Stop::Held) => {}
+            Ok(control::Stop::Unconfirmed(error)) => {
+                if runs {
                     self.cont();
-                    return Err(format!("{vmm_name} did not confirm the snapshot hold: {error}"));
                 }
-                Err(error) => return Err(format!("The machine could not be held for a snapshot: {error}")),
+                return Err(format!("{vmm_name} did not confirm the snapshot hold: {error}"));
             }
+            Err(error) => return Err(format!("The machine could not be held for a snapshot: {error}")),
         }
         self.turn = Some(turn);
         Ok(runs)

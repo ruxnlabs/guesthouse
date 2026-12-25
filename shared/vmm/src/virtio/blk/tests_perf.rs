@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use super::backend::{CacheLinePadded, coalesce_to_stack_iovs};
 use super::pool::IO_POOL_THREADS;
 use super::*;
-use crate::gic::FakeIrqSink;
-use crate::layout::{RAM_BASE, host_page_size};
+use crate::gic::{FakeIrqSink, IrqEvent};
+use crate::layout::{INTID_PCIE_INTA, RAM_BASE, host_page_size};
 use crate::mem::GuestMemory;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
@@ -177,6 +177,50 @@ impl BlkTestHarness {
 
     pub(super) fn reset(&self) {
         self.bus.mmio64_device().write(self.bar4_rel + 0x14, 1, 0);
+    }
+}
+
+#[test]
+fn qd1_rejected_discard_and_write_zeroes_interrupt_without_another_request() {
+    let spi = |level| IrqEvent::Spi { intid: INTID_PCIE_INTA, level };
+    for (read_only, sector, len) in [
+        (true, 0, 16),
+        (false, TEST_DISK_SIZE / SECTOR_SIZE, 16),
+        (false, 0, 15),
+        (false, 0, MAX_DISCARD_PAYLOAD_BYTES as u32 + 16),
+    ] {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(TEST_DISK_SIZE).unwrap();
+        let disk = FileBlockBackend::from_file(file, "qd1".into(), BlockFlushMode::Barrier, false, read_only)
+            .unwrap();
+        let mut h = BlkTestHarness::new(Arc::new(disk));
+        h.mem.write_u64_le(DATA_BASE, sector).unwrap();
+        h.mem.write_u32_le(DATA_BASE + 8, 1).unwrap();
+        for op in [VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_WRITE_ZEROES] {
+            let (head, status) = h.queue_req(op, 0, Some((DATA_BASE, len, false)));
+            h.kick();
+            assert_eq!(h.wait_used_delta(1), [head]);
+            let mut result = [0xff];
+            h.mem.read_bytes(status, &mut result).unwrap();
+            assert_eq!(result, [VIRTIO_BLK_S_IOERR]);
+
+            // used.idx is visible just before the IRQ. Leave the queue idle until it arrives.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let events = h.irq.take_events();
+                if !events.is_empty() {
+                    assert_eq!(events, [spi(true)]);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing IRQ for {op}, read_only={read_only}, sector={sector}, len={len}"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(h.bus.mmio64_device().read(h.bar4_rel + 0x2000, 1), 1);
+            assert_eq!(h.irq.take_events(), [spi(false)]);
+        }
     }
 }
 

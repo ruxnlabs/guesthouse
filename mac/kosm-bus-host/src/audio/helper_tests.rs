@@ -916,3 +916,43 @@ fn helper_msg_ctrunc_detected_and_terminates_server_immediately() {
     attacker_thread.join().unwrap();
     assert!(!sync_sock.exists());
 }
+
+#[test]
+fn bound_audio_helper_ignores_eof_readiness_probe_queued_ahead_of_vmm() {
+    let dir = TempHelperDir::new("probe");
+    let sock = dir.path().join("audio-sup.sock");
+    let bound = AudioHelperServer::bind(AudioHelperConfig {
+        socket_path: sock.clone(),
+        mic_socket_path: None,
+        sample_rate: 48_000,
+        channels: 2,
+        initial_volume: 180,
+        initial_muted: false,
+        enable_capture: false,
+    })
+    .expect("bind BoundAudioHelper")
+    .with_backend(BackendPreference::SoftwareSinkOnly);
+
+    // Queue a closed readiness probe BEFORE BoundAudioHelper::run() accepts anything.
+    drop(UnixStream::connect(&sock).expect("readiness probe connect"));
+
+    let worker = thread::spawn(move || bound.run());
+    let svc = AudioService::start_with_helper(
+        dir.path(),
+        &AudioConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            initial_volume: 180,
+            initial_muted: false,
+            enable_capture: false,
+        },
+        &sock,
+        Arc::new(HostCallbacks::default()),
+    )
+    .expect("VMM AudioService must succeed after EOF readiness probe");
+    assert_eq!(svc.mixer(false, 0, false), (180, false));
+
+    drop(svc);
+    worker.join().unwrap().expect("BoundAudioHelper::run must exit cleanly after real VMM disconnects");
+    assert!(!sock.exists());
+}

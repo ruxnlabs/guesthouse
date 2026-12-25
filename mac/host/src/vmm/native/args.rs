@@ -276,7 +276,11 @@ pub(crate) fn command_args_with_env(
     let disk_controller = if linux && launch.system_disk_virtio { "virtio" } else { "nvme" };
     push("--disk-controller", disk_controller.to_owned());
     push("--disk-serial", "win0".to_owned());
-    push("--disk-queues", launch.cores.clamp(1, 4).to_string());
+    // EDK2 NvmExpressDxe creates 2 I/O queue pairs before the guest OS negotiates NumberOfQueues.
+    let has_nvme = disk_controller == "nvme"
+        || launch.extra_disks.iter().any(|disk| disk.controller == DiskController::Nvme);
+    let min_queues = if has_nvme { 2 } else { 1 };
+    push("--disk-queues", launch.cores.clamp(min_queues, 4).to_string());
     let flush = match launch.disk_flush {
         DiskFlush::Fsync => "barrier",
         DiskFlush::Full => "full",

@@ -4,6 +4,15 @@ use super::*;
 
 thread_local! {
     pub(super) static STOP_AFTER_CHUNK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DURING_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs what a test wants to happen while the disk is busy with a flush.
+pub(super) fn during_sync() {
+    let hook = DURING_SYNC.take();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[test]
@@ -47,6 +56,64 @@ fn clearing_flash_status_cannot_hide_a_failed_program_or_erase_from_sync() {
     assert_eq!(saved.read(0, 4), 0x1234);
     assert_eq!(saved.read(sector, 4), 0xffff_ffff);
     assert_eq!(saved.read(size as u64 - 4, 4), 0xffff_ffff);
+}
+
+/// A flash of two sectors on `file`.
+fn small_flash(file: File) -> std::sync::Arc<PFlashNvram> {
+    PFlashNvram::new_with_backing(2 * PFLASH_SECTOR_SIZE, PFLASH_SECTOR_SIZE, Some(file)).unwrap().into()
+}
+
+fn program(flash: &PFlashNvram, offset: u64, value: u64) {
+    flash.write(offset, 4, 0x40);
+    flash.write(offset, 4, value);
+}
+
+#[test]
+fn the_guest_can_use_the_flash_during_a_flush() {
+    let backing = tempfile::NamedTempFile::new().unwrap();
+    let flash = small_flash(backing.reopen().unwrap());
+    let guest = std::sync::Arc::clone(&flash);
+    let read_only = File::open(backing.path()).unwrap();
+    DURING_SYNC.set(Some(Box::new(move || {
+        assert!(guest.inner.try_lock().is_ok(), "a flush must not hold the flash");
+        program(&guest, 0, 0x1234);
+        // This one doesn't reach the file. The flush under way knows nothing of it.
+        let good = guest.inner.lock().unwrap().file.replace(read_only).unwrap();
+        program(&guest, 8, 0x5678);
+        guest.inner.lock().unwrap().file = Some(good);
+    })));
+    flash.sync().unwrap();
+    let stored = |offset| {
+        let mut word = [0; 4];
+        backing.as_file().read_exact_at(&mut word, offset).unwrap();
+        u32::from_le_bytes(word)
+    };
+    assert_eq!((stored(0), stored(8)), (0x1234, 0xffff_ffff));
+    assert_eq!(flash.inner.lock().unwrap().retry, Some(8..12));
+    flash.sync().unwrap();
+    assert_eq!(stored(8), 0x5678);
+    assert_eq!(flash.inner.lock().unwrap().retry, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn after_a_failed_flush_everything_is_written_again() {
+    let backing = tempfile::NamedTempFile::new().unwrap();
+    let flash = small_flash(backing.reopen().unwrap());
+    program(&flash, 0, 0x1234);
+    // A pipe can't be flushed.
+    let (_read, write) = std::io::pipe().unwrap();
+    let pipe = File::from(std::os::fd::OwnedFd::from(write));
+    let good = flash.inner.lock().unwrap().file.replace(pipe);
+    flash.sync().unwrap_err();
+    assert_eq!(flash.inner.lock().unwrap().retry, Some(0..2 * PFLASH_SECTOR_SIZE));
+    // The bytes got lost on their way to the disk.
+    backing.as_file().write_all_at(&[0; 4], 0).unwrap();
+    flash.inner.lock().unwrap().file = good;
+    flash.sync().unwrap();
+    let mut word = [0; 4];
+    backing.as_file().read_exact_at(&mut word, 0).unwrap();
+    assert_eq!(u32::from_le_bytes(word), 0x1234);
 }
 
 #[test]

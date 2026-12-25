@@ -9,12 +9,12 @@ use crate::acpi::aml::build_dsdt_aml;
 use crate::acpi::loader::{ACPI_RSDP_FILE, ACPI_TABLES_FILE, BiosLinker, ZONE_FSEG, ZONE_HIGH};
 use crate::acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode};
 pub use crate::arch::aarch64::hyperv::HYPERV_ARM64_VENDOR_ID as HYPERVISOR_VENDOR_ID_MSHV;
-use crate::arch::aarch64::kvm_layout::arm64_kvm_mpidr;
 use crate::layout::{
     GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_GIC_MAINT, INTID_PL011, INTID_PMU,
     INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE,
     MSI_INTID_COUNT, PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
 };
+use crate::psci::mpidr_for_vcpu;
 
 /// 6-byte ACPI OEM identifier shared across RSDP and SDT headers.
 pub const OEM_ID: [u8; 6] = *b"GTHOUS";
@@ -235,11 +235,7 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICH
         blob.extend_from_slice(&vgic_maint_irq.to_le_bytes()); // VGIC Maintenance IRQ
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICR Base Address (0: Type 0x0E discovery)
-        let mpidr = match cfg.gic_msi {
-            AcpiGicMsiMode::MsiFrame => u64::from(cpu),
-            AcpiGicMsiMode::Its { .. } => arm64_kvm_mpidr(cpu),
-        };
-        blob.extend_from_slice(&mpidr.to_le_bytes());
+        blob.extend_from_slice(&mpidr_for_vcpu(cpu).to_le_bytes()); // MPIDR
         blob.push(0); // Processor Power Efficiency Class
         blob.push(0); // Reserved
         blob.extend_from_slice(&0u16.to_le_bytes()); // SPE Overflow Interrupt

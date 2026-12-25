@@ -10,7 +10,7 @@ use guesthouse_hvf_sys::{Vcpu, VcpuConfig, VcpuExit, Vm, sys};
 
 use super::exit::{StepOutcome, handle_vcpu_exception};
 use crate::mmio::MmioRouter;
-use crate::psci::{ExitReason, PsciCoordinator};
+use crate::psci::{ExitReason, MPIDR_AFFINITY_MASK, PsciCoordinator, mpidr_for_vcpu};
 use crate::traits::{AccelStats, VcpuExitCounts, VmStatus};
 use crate::vcpu::{
     GuestPhysMap, RESET_CPSR_EL1H, RESET_CPSR_EL2H, RESET_SCTLR_EL1, StartGate, VcpuRunConfig, VmSyncState,
@@ -59,6 +59,7 @@ impl Drop for VcpuStartGuard {
 pub struct VcpuManager {
     sync: Arc<VmSyncState>,
     psci: Arc<PsciCoordinator>,
+    gate: Arc<StartGate>,
     handles: Mutex<Vec<(u32, JoinHandle<()>)>>,
 }
 
@@ -158,7 +159,8 @@ impl VcpuManager {
             return Err(err);
         }
 
-        Ok((Self { sync, psci, handles: Mutex::new(handles) }, VcpuStartGuard { gate, released: false }))
+        let guard = VcpuStartGuard { gate: Arc::clone(&gate), released: false };
+        Ok((Self { sync, psci, gate, handles: Mutex::new(handles) }, guard))
     }
 
     /// Synchronously pause all vCPUs and freeze guest virtual time.
@@ -214,6 +216,9 @@ impl Drop for VcpuManager {
         let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(|e| e.into_inner()));
         if !handles.is_empty() {
             self.psci.request_shutdown(ExitReason::Quit);
+            // Threads still parked before the first instruction don't look at `psci`. Without this, a
+            // manager dropped before its `VcpuStartGuard` would wait for them forever.
+            self.gate.abort("vCPU manager dropped".to_string());
             for (_, h) in handles {
                 let _ = h.join();
             }
@@ -431,16 +436,16 @@ fn init_hvf_vcpu(
     let vcpu_cfg = VcpuConfig::new().map_err(|e| format!("VcpuConfig::new: {e}"))?;
     let mut vcpu = vm.create_vcpu(Some(&vcpu_cfg)).map_err(|e| format!("hv_vcpu_create: {e}"))?;
 
-    // Set MPIDR_EL1 affinity (Aff0 = vcpu_idx) preserving framework RES1 bits.
+    // Set the MPIDR_EL1 affinity that the DTB and MADT name, preserving framework RES1 bits.
+    let affinity = mpidr_for_vcpu(vcpu_idx);
     let base_mpidr = vcpu.sys_reg(sys::HV_SYS_REG_MPIDR_EL1).unwrap_or(0x8000_0000);
-    let target_mpidr = (base_mpidr & !crate::psci::MPIDR_AFFINITY_MASK) | u64::from(vcpu_idx);
+    let target_mpidr = (base_mpidr & !MPIDR_AFFINITY_MASK) | affinity;
     let effective_mpidr = if vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, target_mpidr).is_ok() {
         target_mpidr
     } else {
-        let fallback = u64::from(vcpu_idx);
-        vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, fallback)
+        vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, affinity)
             .map_err(|e| format!("set MPIDR_EL1({vcpu_idx}): {e}"))?;
-        fallback
+        affinity
     };
 
     // Advertise ID_AA64DFR0_EL1.PMUVer = 1 (bits [11:8]): with Apple's in-kernel GICv3,
@@ -601,4 +606,80 @@ fn reset_vcpu_for_entry(
 
     shadow.oslsr_el1 = 0;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// What `spawn_with_sync_held` returns, with threads that wait at the gate but have no vCPU, as
+    /// a test binary may not create one.
+    fn parked(num_vcpus: u32) -> (VcpuManager, VcpuStartGuard) {
+        let gate = Arc::new(StartGate::new());
+        let handles = (0..num_vcpus)
+            .map(|idx| {
+                let gate = Arc::clone(&gate);
+                let thread = thread::spawn(move || {
+                    assert!(gate.wait_turn(idx));
+                    assert!(!gate.finish_ok_and_wait_go(), "vCPU {idx} would have run the guest");
+                });
+                (idx, thread)
+            })
+            .collect();
+        assert_eq!(gate.wait_all_ready(num_vcpus), None);
+        let manager = VcpuManager {
+            sync: Arc::new(VmSyncState::new(num_vcpus, 0)),
+            psci: Arc::new(PsciCoordinator::new(num_vcpus, Arc::new(|| {}))),
+            gate: Arc::clone(&gate),
+            handles: Mutex::new(handles),
+        };
+        (manager, VcpuStartGuard { gate, released: false })
+    }
+
+    /// Fail instead of hanging the whole test run on a deadlock.
+    fn ends(what: &str, work: impl FnOnce() + Send + 'static) {
+        let (done, ended) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            work();
+            done.send(()).unwrap();
+        });
+        let waited = ended.recv_timeout(Duration::from_secs(10));
+        assert_ne!(waited, Err(mpsc::RecvTimeoutError::Timeout), "{what}: deadlock");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_start_that_fails_before_the_release_ends_the_parked_vcpus() {
+        ends("early return", || {
+            let start = |socket: Result<(), String>| -> Result<(), String> {
+                let (vcpus, start_guard) = {
+                    let (vcpus, start_guard) = parked(4);
+                    (Arc::new(vcpus), start_guard)
+                };
+                let _control_target = Arc::clone(&vcpus);
+                socket?;
+                start_guard.release();
+                Ok(())
+            };
+            assert!(start(Err("bind".to_string())).is_err());
+        });
+    }
+
+    #[test]
+    fn neither_drop_order_of_manager_and_guard_deadlocks() {
+        ends("guard first", || {
+            let (vcpus, start_guard) = parked(4);
+            drop(start_guard);
+            drop(Arc::new(vcpus));
+        });
+        ends("manager first", || {
+            let (vcpus, start_guard) = parked(4);
+            drop(Arc::new(vcpus));
+            drop(start_guard);
+        });
+        // A tuple drops its first field first.
+        ends("both as one value", || drop(parked(4)));
+    }
 }

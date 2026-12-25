@@ -512,6 +512,8 @@ impl MmioDevice for PFlashRom {
 pub struct PFlashNvram {
     cfi_table: [u8; 0x52],
     sector_len: usize,
+    /// Taken before `inner`, and held for a whole flush.
+    sync_lock: Mutex<()>,
     inner: Mutex<PFlashNvramInner>,
 }
 
@@ -582,6 +584,7 @@ impl PFlashNvram {
         Self {
             cfi_table: build_cfi_table(num_blocks, sector_len),
             sector_len,
+            sync_lock: Mutex::new(()),
             inner: Mutex::new(PFlashNvramInner {
                 storage,
                 file,
@@ -601,21 +604,29 @@ impl PFlashNvram {
         self.inner.lock().unwrap().storage.allocated_blocks()
     }
 
-    /// Flush backing `vars.fd` to stable storage.
+    /// Flush backing `vars.fd` to stable storage. The guest can use the flash meanwhile, however long
+    /// the disk takes.
     pub fn sync(&self) -> io::Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(ref f) = inner.file {
+        // The system reports a writeback error once per open file, so only one flush may wait for it.
+        let _turn = self.sync_lock.lock().unwrap();
+        let file = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(ref f) = inner.file else { return Ok(()) };
             if let Some(range) = &inner.retry {
                 inner.storage.persist_range(f, range.start, range.end)?;
             }
-            if let Err(err) = f.sync_data() {
-                // A writeback error need not recur and does not identify the lost bytes.
-                inner.retry = Some(0..inner.storage.len());
-                return Err(err);
-            }
+            let file = f.try_clone()?;
+            // From here on it holds what the guest's writes fail to store during the flush.
             inner.retry = None;
-        }
-        Ok(())
+            file
+        };
+        #[cfg(test)]
+        tests::during_sync();
+        file.sync_data().inspect_err(|_| {
+            // A writeback error need not recur and does not identify the lost bytes.
+            let mut inner = self.inner.lock().unwrap();
+            inner.retry = Some(0..inner.storage.len());
+        })
     }
 
     /// Reset CFI command state machine to Read Array mode (e.g. on VM reset).

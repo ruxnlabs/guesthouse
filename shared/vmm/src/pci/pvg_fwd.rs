@@ -73,6 +73,9 @@ pub struct PvgFwdPci {
     stage2: Arc<dyn Stage2Mapper>,
     clock_offset: ClockOffsetFn,
     regs: Mutex<PvgFwdRegs>,
+    /// Held from the change or read of `hostmem_gpa` until the helper has been sent it, so that the last
+    /// address it hears is the current one. Taken before `regs` and `tx`.
+    hostmem_gpa_order: Mutex<()>,
     shared: Arc<PvgFwdShared>,
     rpc_timeout: Duration,
     rx_wake_write: OwnedFd,
@@ -389,6 +392,7 @@ impl PvgFwdPci {
                 hostmem_gpa: 0,
                 mapped_bar2_ipa: None,
             }),
+            hostmem_gpa_order: Mutex::new(()),
             shared,
             rpc_timeout,
             rx_wake_write,
@@ -526,10 +530,33 @@ impl PvgFwdPci {
         })
     }
 
-    fn unmap_bar2_locked(&self, mapped: &mut Option<u64>) {
-        if let (Some(old_ipa), Some(hm)) = (mapped.take(), &self.hostmem) {
-            let _ = self.stage2.unmap(old_ipa, hm.size());
+    /// Returns whether BAR 2 is out of Stage-2. If not, `mapped` keeps its address for the next try.
+    fn unmap_bar2_locked(&self, mapped: &mut Option<u64>) -> bool {
+        if let (Some(old_ipa), Some(hm)) = (*mapped, &self.hostmem)
+            && let Err(err) = self.stage2.unmap(old_ipa, hm.size())
+        {
+            eprintln!("pvg-fwd: failed to unmap BAR 2 hostmem at 0x{old_ipa:x}: {err}");
+            return false;
         }
+        *mapped = None;
+        true
+    }
+
+    /// Put BAR 2 at `ipa` in Stage-2 and nowhere else. Returns whether it is there.
+    fn map_bar2_locked(&self, hm: &GuestMemory, mapped: &mut Option<u64>, ipa: u64) -> bool {
+        // It still is if an unmap failed and the guest then brought the BAR back.
+        if *mapped == Some(ipa) {
+            return true;
+        }
+        if !self.unmap_bar2_locked(mapped) {
+            return false;
+        }
+        if let Err(err) = self.stage2.map(hm.host_ptr(), ipa, hm.size(), true) {
+            eprintln!("pvg-fwd: failed to map BAR 2 hostmem at 0x{ipa:x}: {err}");
+            return false;
+        }
+        *mapped = Some(ipa);
+        true
     }
 
     /// Mark the device as entering VMM teardown so subsequent `reset()` skips blocking helper
@@ -557,8 +584,13 @@ impl PvgFwdPci {
 impl Drop for PvgFwdPci {
     fn drop(&mut self) {
         self.begin_shutdown();
-        if let Ok(mut regs) = self.regs.lock() {
-            self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
+        let unmapped = {
+            let mut regs = self.regs.lock().unwrap_or_else(|e| e.into_inner());
+            self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa)
+        };
+        if !unmapped {
+            // Stage-2 only borrows this memory, and the guest can still reach it.
+            std::mem::forget(self.hostmem.take());
         }
         // Always wake and join `pvg-fwd-rx` (even when `defer_socket_close` keeps `host.sock` open).
         wake_raw_fd(self.rx_wake_write.as_raw_fd());
@@ -632,44 +664,42 @@ impl PciDevice for PvgFwdPci {
         }
     }
 
-    fn on_bar_mapped(&self, bar: u8, ipa: u64) {
+    fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
         if !self.kosm_only || bar != PVG_FWD_BAR_HOSTMEM {
-            return;
+            return true;
         }
         let Some(ref hm) = self.hostmem else {
-            return;
+            return true;
         };
-        let changed = {
+        let _order = self.hostmem_gpa_order.lock().unwrap();
+        let (is_there, prev, gpa) = {
             let mut regs = self.regs.lock().unwrap();
-            self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
-            if let Err(err) = self.stage2.map(hm.host_ptr(), ipa, hm.size(), true) {
-                eprintln!("pvg-fwd: failed to map BAR 2 hostmem at 0x{ipa:x}: {err}");
-                return;
-            }
-            regs.mapped_bar2_ipa = Some(ipa);
-            let prev = regs.hostmem_gpa;
-            regs.hostmem_gpa = ipa;
-            prev != ipa
+            let is_there = self.map_bar2_locked(hm, &mut regs.mapped_bar2_ipa, ipa);
+            // The helper must not go on using an address that the guest has moved the BAR away from.
+            let gpa = if is_there { ipa } else { 0 };
+            (is_there, std::mem::replace(&mut regs.hostmem_gpa, gpa), gpa)
         };
-        if changed {
-            let _ = self.send_hostmem_gpa(ipa);
+        if prev != gpa {
+            let _ = self.send_hostmem_gpa(gpa);
         }
+        is_there
     }
 
-    fn on_bar_unmapped(&self, bar: u8, _old_ipa: u64) {
+    fn on_bar_unmapped(&self, bar: u8, _old_ipa: u64) -> bool {
         if !self.kosm_only || bar != PVG_FWD_BAR_HOSTMEM || self.hostmem.is_none() {
-            return;
+            return true;
         }
-        let changed = {
+        let _order = self.hostmem_gpa_order.lock().unwrap();
+        let (is_gone, prev) = {
             let mut regs = self.regs.lock().unwrap();
-            self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
-            let prev = regs.hostmem_gpa;
-            regs.hostmem_gpa = 0;
-            prev != 0
+            let is_gone = self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
+            // Even if it is still there, the guest doesn't want it there any more.
+            (is_gone, std::mem::take(&mut regs.hostmem_gpa))
         };
-        if changed {
+        if prev != 0 {
             let _ = self.send_hostmem_gpa(0);
         }
+        is_gone
     }
 
     fn on_command_changed(&self, command: u16) {

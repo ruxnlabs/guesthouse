@@ -3,6 +3,13 @@
 
 use super::*;
 
+const CC_COMMAND_RING_STOPPED: u32 = 24;
+
+// Two reserved bits in the private CRCR shadow track split writes. Only CRR
+// is visible to the guest. A high half on its own may precede a stop/abort.
+const CRCR_LO_PENDING: u64 = 1 << 4;
+const CRCR_HI_PENDING: u64 = 1 << 5;
+
 impl PciDevice for XhciPci {
     fn bdf(&self) -> PciBdf {
         self.bdf
@@ -108,8 +115,8 @@ impl PciDevice for XhciPci {
             OP_USBSTS => u64::from(st.usbsts),
             OP_PAGESIZE => 1, // 4 KiB pages
             OP_DNCTRL => u64::from(st.dnctrl),
-            OP_CRCR_LO => st.crcr,
-            OP_CRCR_HI => st.crcr >> 32,
+            OP_CRCR_LO => st.crcr & CRCR_CRR,
+            OP_CRCR_HI => 0,
             OP_DCBAAP_LO => st.dcbaap,
             OP_DCBAAP_HI => st.dcbaap >> 32,
             OP_CONFIG => u64::from(st.config),
@@ -202,19 +209,42 @@ impl PciDevice for XhciPci {
             }
             OP_DNCTRL => st.dnctrl = (val as u32) & 0xffff,
             OP_CRCR_LO => {
-                let full =
-                    if size == 8 { val } else { (st.crcr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff) };
-                st.crcr = full & (CRCR_PTR_MASK | CRCR_RCS | CRCR_CS | CRCR_CA);
-                if (full & CRCR_PTR_MASK) != 0 {
-                    st.cmd_cursor.dequeue = full & CRCR_PTR_MASK;
-                    st.cmd_cursor.cycle = (full & CRCR_RCS) != 0;
+                let expect_high = size == 4 && st.crcr & CRCR_HI_PENDING == 0;
+                let stop = val & (CRCR_CS | CRCR_CA);
+                let running = st.crcr & CRCR_CRR != 0;
+                if running && stop != 0 {
+                    // Clear CRR and discard any partial pointer. A trailing
+                    // high dword still belongs to this stop/abort.
+                    st.crcr = st.cmd_cursor.dequeue & CRCR_PTR_MASK;
+                    if expect_high {
+                        st.crcr |= stop;
+                    }
+                    let event = Trb::cmd_completion(st.cmd_cursor.dequeue, CC_COMMAND_RING_STOPPED, 0);
+                    if st.enqueue_event(&self.core.mem, event) {
+                        self.core.set_irq(&mut st, true);
+                    }
+                } else if !running {
+                    // A stopped ring ignores CS and CA (xHCI 1.1 §5.4.5), and takes the pointer.
+                    let raw = if size == 8 { val } else { (st.crcr & !0xffff_ffff) | (val & 0xffff_ffff) };
+                    st.crcr = raw & (CRCR_PTR_MASK | CRCR_RCS);
+                    if expect_high {
+                        st.crcr |= CRCR_LO_PENDING;
+                    }
+                    st.cmd_cursor = RingCursor { dequeue: raw & CRCR_PTR_MASK, cycle: raw & CRCR_RCS != 0 };
                 }
             }
-            OP_CRCR_HI => {
-                st.crcr = (st.crcr & 0xffff_ffff) | ((val & 0xffff_ffff) << 32);
-                if (st.crcr & CRCR_PTR_MASK) != 0 {
+            OP_CRCR_HI if st.crcr & CRCR_CRR == 0 => {
+                let prev = st.crcr;
+                if prev & CRCR_LO_PENDING != 0 && st.cmd_cursor.dequeue == prev & CRCR_PTR_MASK {
+                    // Complete a low-first pointer only while the cursor is still there.
+                    st.crcr = (prev & 0xffff_ffff & !CRCR_LO_PENDING) | (val << 32);
                     st.cmd_cursor.dequeue = st.crcr & CRCR_PTR_MASK;
-                    st.cmd_cursor.cycle = (st.crcr & CRCR_RCS) != 0;
+                } else {
+                    // A standalone high write only stages bits for the next pointer.
+                    st.crcr = val << 32;
+                    if prev & (CRCR_CS | CRCR_CA) == 0 {
+                        st.crcr |= CRCR_HI_PENDING;
+                    }
                 }
             }
             OP_DCBAAP_LO => {
@@ -287,41 +317,42 @@ impl PciDevice for XhciPci {
                 }
                 IR_ERDP_LO => {
                     let ehb = (val & ERDP_EHB) != 0;
-                    if size == 8 {
-                        st.event_ring.erdp = val & ERDP_PTR_MASK;
-                        st.event_ring.erdp_split = ErdpSplit::Idle;
-                        if ehb {
-                            self.core.finish_erdp_ehb(&mut st);
-                        }
+                    let ring = &mut st.event_ring;
+                    let low = val & 0xffff_ffff;
+                    let addr = if size == 8 {
+                        ring.erdp_split = ErdpSplit::Idle;
+                        val
+                    } else if let ErdpSplit::HiFirst(high) = ring.erdp_split {
+                        ring.erdp_split = ErdpSplit::Idle;
+                        high | low
+                    } else if ring.has_high_segments {
+                        // A partial address must not free slots for an asynchronous producer.
+                        ring.erdp_split = ErdpSplit::LoFirst { low, ehb };
+                        return;
                     } else {
-                        st.event_ring.erdp = (st.event_ring.erdp & 0xffff_ffff_0000_0000)
-                            | ((val & 0xffff_ffff) & ERDP_PTR_MASK);
-                        let hi_first = st.event_ring.erdp_split == ErdpSplit::HiFirst;
-                        if ehb && !hi_first && st.event_ring.has_high_segments {
-                            // Low-then-high 32-bit write on a ring with >= 4 GiB segments:
-                            // wait for ERDP_HI so EHB evaluates against the completed 64-bit pointer.
-                            st.event_ring.erdp_split = ErdpSplit::LoFirstWaitHiForEhb;
-                        } else {
-                            st.event_ring.erdp_split =
-                                if hi_first { ErdpSplit::Idle } else { ErdpSplit::LoFirstDone };
+                        ring.erdp_split = ErdpSplit::LoFirstDone;
+                        low
+                    };
+                    ring.set_erdp(addr);
+                    if ehb {
+                        self.core.finish_erdp_ehb(&mut st);
+                    }
+                }
+                IR_ERDP_HI => {
+                    let high = val << 32;
+                    let ring = &mut st.event_ring;
+                    match std::mem::take(&mut ring.erdp_split) {
+                        ErdpSplit::LoFirst { low, ehb } => {
+                            ring.set_erdp(high | low);
                             if ehb {
                                 self.core.finish_erdp_ehb(&mut st);
                             }
                         }
-                    }
-                }
-                IR_ERDP_HI => {
-                    st.event_ring.erdp = (st.event_ring.erdp & 0xffff_ffff) | ((val & 0xffff_ffff) << 32);
-                    match st.event_ring.erdp_split {
-                        ErdpSplit::LoFirstWaitHiForEhb => {
-                            st.event_ring.erdp_split = ErdpSplit::Idle;
-                            self.core.finish_erdp_ehb(&mut st);
-                        }
                         ErdpSplit::LoFirstDone => {
-                            st.event_ring.erdp_split = ErdpSplit::Idle;
+                            ring.set_erdp(high | (ring.erdp & 0xffff_ffff));
                         }
-                        ErdpSplit::Idle | ErdpSplit::HiFirst => {
-                            st.event_ring.erdp_split = ErdpSplit::HiFirst;
+                        ErdpSplit::Idle | ErdpSplit::HiFirst(_) => {
+                            ring.erdp_split = ErdpSplit::HiFirst(high);
                         }
                     }
                 }

@@ -10,11 +10,9 @@ use guesthouse_basics::awake::Patience;
 
 use super::BlockBackend;
 
-/// How long a pause waits for the disks. One of the host's that spins up takes some seconds, and the app gives
-/// a pause of the whole machine 30. A Mac's app copies them after a pause and hears of no error, so there it
-/// takes as long as it takes.
-pub(crate) const PAUSE_PATIENCE: Duration =
-    if cfg!(target_os = "macos") { Duration::MAX } else { Duration::from_secs(20) };
+/// Give the disks time to spin up on every host and leave room for the control
+/// reply within the app's 30-second pause timeout.
+pub(crate) const PAUSE_PATIENCE: Duration = Duration::from_secs(20);
 
 /// Waits until `quiet` holds. Looks again and again, so that no request has to tell anybody that it has ended.
 pub(crate) fn settle(patience: Duration, quiet: impl Fn() -> bool) -> io::Result<()> {

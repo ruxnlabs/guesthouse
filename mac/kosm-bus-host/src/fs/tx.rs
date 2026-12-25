@@ -67,6 +67,92 @@ pub(super) fn flush_doorbell_queue(
     (TxFlushOutcome::Done, writes)
 }
 
+/// Finishes any partially written front entry of `queue` so a 24-byte `GhfsDoorbell`
+/// is never split when switching between prioritized queues.
+fn finish_partial_doorbell(
+    tx_fd: RawFd,
+    queue: &mut VecDeque<GhfsDoorbell>,
+    tx_partial_off: &mut usize,
+) -> (TxFlushOutcome, usize) {
+    let mut writes = 0usize;
+    while *tx_partial_off > 0 {
+        let Some(front) = queue.front() else {
+            *tx_partial_off = 0;
+            return (TxFlushOutcome::Done, writes);
+        };
+        // SAFETY: `GhfsDoorbell` is `#[repr(C)]` POD of 24 bytes with no padding holes.
+        let raw = unsafe {
+            std::slice::from_raw_parts((front as *const GhfsDoorbell).cast::<u8>(), DOORBELL_BYTES)
+        };
+        let rem = &raw[*tx_partial_off..];
+        writes += 1;
+        // SAFETY: `tx_fd` is a valid non-blocking pipe with `F_SETNOSIGPIPE`; `rem` is readable.
+        let n = unsafe { libc::write(tx_fd, rem.as_ptr().cast(), rem.len()) };
+        if n > 0 {
+            *tx_partial_off += n as usize;
+            if *tx_partial_off >= DOORBELL_BYTES {
+                queue.pop_front();
+                *tx_partial_off = 0;
+            }
+            continue;
+        }
+        if n < 0 {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return (TxFlushOutcome::WouldBlock, writes),
+                _ => return (TxFlushOutcome::Closed, writes),
+            }
+        }
+        return (TxFlushOutcome::Closed, writes);
+    }
+    (TxFlushOutcome::Done, writes)
+}
+
+/// Flushes high-priority `inval_queue` ahead of guest `req_queue` while keeping every
+/// 24-byte `GhfsDoorbell` frame intact across partial pipe writes.
+pub(super) fn flush_prioritized_doorbell_queues(
+    tx_fd: RawFd,
+    inval_queue: &mut VecDeque<GhfsDoorbell>,
+    req_queue: &mut VecDeque<GhfsDoorbell>,
+    tx_partial_off: &mut usize,
+    tx_partial_inval: &mut bool,
+) -> (TxFlushOutcome, usize) {
+    let mut total_writes = 0usize;
+
+    if *tx_partial_off > 0 && !*tx_partial_inval {
+        if inval_queue.is_empty() {
+            return flush_doorbell_queue(tx_fd, req_queue, tx_partial_off);
+        }
+        let (outcome, writes) = finish_partial_doorbell(tx_fd, req_queue, tx_partial_off);
+        total_writes += writes;
+        if outcome != TxFlushOutcome::Done {
+            return (outcome, total_writes);
+        }
+    }
+
+    if !inval_queue.is_empty() {
+        let (outcome, writes) = flush_doorbell_queue(tx_fd, inval_queue, tx_partial_off);
+        total_writes += writes;
+        if outcome != TxFlushOutcome::Done {
+            *tx_partial_inval = *tx_partial_off > 0;
+            return (outcome, total_writes);
+        }
+        *tx_partial_inval = false;
+    }
+
+    if !req_queue.is_empty() {
+        let (outcome, writes) = flush_doorbell_queue(tx_fd, req_queue, tx_partial_off);
+        total_writes += writes;
+        if outcome != TxFlushOutcome::Done {
+            *tx_partial_inval = false;
+            return (outcome, total_writes);
+        }
+    }
+
+    *tx_partial_inval = false;
+    (TxFlushOutcome::Done, total_writes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
