@@ -326,7 +326,7 @@ def run_service_suite_over_shm(helper, expect_poison):
                 fs = ShmFuse(sess, option, minor)
                 # Run full test-service.py exercise (skipping mixed_reads which writes raw pipe bytes).
                 SVC.node_reuse(fs, root)
-                visible = {b"empty", b".hidden", b".git"} if fs.project else {b"empty"}
+                visible = {b"empty", b".hidden", b".git", b"internal"} if fs.project else {b"empty"}
                 assert fs.listing(SVC.ROOT) == visible
                 (root / "file").write_bytes(b"original")
                 (root / "file").chmod(0o644)

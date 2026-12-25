@@ -82,11 +82,42 @@ static void pin_node(Node *n, int fd, const struct stat *st)
         .id = ++serial * MAX_NODES + slot,
         .ino = st->st_ino,
         .fd = fd,
+        .link_parent_fd = -1,
         .dir = S_ISDIR(st->st_mode),
+        .symlink = S_ISLNK(st->st_mode),
         .clean_epoch = global_dirty_epoch,
     };
     ino_table_insert(slot, st->st_ino);
     live_nodes++;
+}
+
+static void clear_link_meta(Node *n)
+{
+    if (n->link_parent_fd >= 0) {
+        close(n->link_parent_fd);
+        n->link_parent_fd = -1;
+    }
+    free(n->link_name);
+    n->link_name = NULL;
+    n->link_parent_root = false;
+}
+
+static bool set_link_meta(Node *n, Node *parent, const char *name)
+{
+    int pfd = fcntl(parent->fd, F_DUPFD_CLOEXEC, 0);
+    if (pfd < 0) {
+        return false;
+    }
+    char *copy = strdup(name);
+    if (!copy) {
+        close(pfd);
+        return false;
+    }
+    clear_link_meta(n);
+    n->link_parent_fd = pfd;
+    n->link_name = copy;
+    n->link_parent_root = (parent == nodes);
+    return true;
 }
 
 static void forget(Node *n, uint64_t count)
@@ -98,6 +129,7 @@ static void forget(Node *n, uint64_t count)
     if (!n->refs && !n->opens) {
         uint32_t slot = (uint32_t)(n - nodes);
         ino_table_remove(slot, n->ino);
+        clear_link_meta(n);
         close(n->fd);
         n->id = 0;
         n->next_free = free_head;
@@ -128,6 +160,7 @@ static void reset_nodes(void)
     }
     for (uint32_t i = 1; i < next_virgin; i++) {
         if (nodes[i].id) {
+            clear_link_meta(&nodes[i]);
             close(nodes[i].fd);
             nodes[i].id = 0;
         }
@@ -314,6 +347,8 @@ static bool allowed(const struct stat *st)
         (S_ISDIR(st->st_mode) || (S_ISREG(st->st_mode) && st->st_nlink == 1));
 }
 
+#include "fsd-symlinks.h"
+
 /* Peek the next free node slot in O(1); pin_node() consumes it on success. */
 static Node *free_node(void)
 {
@@ -326,15 +361,43 @@ static Node *free_node(void)
 static int lookup(Node *parent, const char *name, Node **result, struct stat *st)
 {
     if (!visible(name) || strchr(name, '/') || !inside(parent) ||
-        fstatat(parent->fd, name, st, AT_SYMLINK_NOFOLLOW) || !allowed(st)) {
+        fstatat(parent->fd, name, st, AT_SYMLINK_NOFOLLOW)) {
+        return -2;
+    }
+    bool is_link = S_ISLNK(st->st_mode);
+    size_t link_len = 0;
+    if (is_link) {
+        char parent_path[PATH_MAX];
+        if (!current_path(parent, parent_path)) {
+            return -2;
+        }
+        const char *parent_rel = rel_from_export(parent_path);
+        if (!parent_rel) {
+            return -2;
+        }
+        int lerr = inspect_confined_symlink(parent->fd, parent_rel, name, st, NULL, &link_len);
+        if (lerr) {
+            return lerr == -40 ? -40 : -2;
+        }
+        st->st_size = (off_t)link_len;
+    } else if (!allowed(st)) {
         return -2;
     }
     ino_t ino = st->st_ino;
     Node *existing = ino_table_find(ino);
     if (existing) {
-        char path[PATH_MAX];
-        if (existing->dir != (bool)S_ISDIR(st->st_mode) || !current_path(existing, path)) {
+        if (existing->dir != (bool)S_ISDIR(st->st_mode) || existing->symlink != is_link) {
             return -2;
+        }
+        if (is_link) {
+            if (!set_link_meta(existing, parent, name)) {
+                return -12;
+            }
+        } else {
+            char path[PATH_MAX];
+            if (!current_path(existing, path)) {
+                return -2;
+            }
         }
         *result = existing;
         return 0;
@@ -343,17 +406,28 @@ static int lookup(Node *parent, const char *name, Node **result, struct stat *st
     if (!slot) {
         return -24;
     }
-    int fd = openat(parent->fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int open_flags = is_link ? GHFS_O_SYMLINK : (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = openat(parent->fd, name, open_flags);
     if (fd < 0) {
         return errno == EMFILE ? -24 : -2;
     }
     char path[PATH_MAX];
-    if (fstat(fd, st) || st->st_ino != ino || !allowed(st) ||
-        !inside(parent) || !fd_current_path(fd, false, path)) {
+    struct stat fst;
+    if (fstat(fd, &fst) || fst.st_ino != ino || !inside(parent) ||
+        (is_link ? (!S_ISLNK(fst.st_mode) || fst.st_dev != device || fst.st_uid != owner)
+                 : (!allowed(&fst) || !fd_current_path(fd, false, path)))) {
         close(fd);
         return -2;
     }
+    if (is_link) {
+        fst.st_size = (off_t)link_len;
+    }
+    *st = fst;
     pin_node(slot, fd, st);
+    if (is_link && !set_link_meta(slot, parent, name)) {
+        forget(slot, 0);
+        return -12;
+    }
     *result = slot;
     return 0;
 }
@@ -366,6 +440,18 @@ static int set_project_mode(int fd, unsigned mode)
 
 static void fill_attributes(Node *n, const struct stat *st, struct fuse_attr *a)
 {
+    if (n->symlink) {
+        *a = (struct fuse_attr) {
+            .ino = n->ino, .size = st->st_size, .blocks = st->st_blocks,
+            .mode = S_IFLNK | 0777u,
+            .uid = project ? 1000 : 0, .gid = project ? 1000 : 0,
+            .nlink = 1, .blksize = 4096,
+            .atime = st->st_atimespec.tv_sec, .atimensec = st->st_atimespec.tv_nsec,
+            .mtime = st->st_mtimespec.tv_sec, .mtimensec = st->st_mtimespec.tv_nsec,
+            .ctime = st->st_ctimespec.tv_sec, .ctimensec = st->st_ctimespec.tv_nsec,
+        };
+        return;
+    }
     /* Existing Mac files keep presenting their owner bits until the guest
      * chooses a mode. Guest chmod never changes the real Mac permissions. */
     unsigned mode = project ? st->st_mode & 0700 : n->dir ? 0777 : 0666;
@@ -449,6 +535,16 @@ static int snapshot(Node *n, uint64_t *fh)
         }
         return -5;
     }
+    char parent_path[PATH_MAX];
+    if (!current_path(n, parent_path)) {
+        closedir(dir);
+        return -2;
+    }
+    const char *parent_rel = rel_from_export(parent_path);
+    if (!parent_rel) {
+        closedir(dir);
+        return -2;
+    }
     Listing s = {0};
     size_t cap = 0, bytes = 0, used = 0;
     _Static_assert(MAX_LISTING_BYTES <= UINT32_MAX, "snapshot offsets must fit");
@@ -466,8 +562,19 @@ static int snapshot(Node *n, uint64_t *fh)
         if (entry_namelen(d) > MAX_NAME_BYTES || (!dot && !visible(name))) {
             continue;
         }
-        if (!dot && (fstatat(n->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st))) {
-            continue;
+        bool is_link = false;
+        if (!dot) {
+            if (fstatat(n->fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
+                continue;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                if (inspect_confined_symlink(n->fd, parent_rel, name, &st, NULL, NULL) != 0) {
+                    continue;
+                }
+                is_link = true;
+            } else if (!allowed(&st)) {
+                continue;
+            }
         }
         if (s.count == MAX_ENTRIES) {
             error = -75;
@@ -503,7 +610,7 @@ static int snapshot(Node *n, uint64_t *fh)
         memset(entry, 0, size);
         entry->ino = dot ? (!strcmp(name, ".") ? n->ino : 0) : st.st_ino;
         entry->off = ++s.count;
-        entry->type = dot || S_ISDIR(st.st_mode) ? DT_DIR : DT_REG;
+        entry->type = dot || S_ISDIR(st.st_mode) ? DT_DIR : (is_link ? DT_LNK : DT_REG);
         entry->namelen = entry_namelen(d);
         memcpy(entry->name, name, entry_namelen(d));
         used += size;
@@ -601,6 +708,9 @@ static bool valid_stat(Node *n, const struct stat *st)
     if (!current_path(n, path) || st->st_dev != device ||
         st->st_uid != owner || st->st_ino != n->ino) {
         return false;
+    }
+    if (n->symlink) {
+        return S_ISLNK(st->st_mode);
     }
     return n->dir ? S_ISDIR(st->st_mode) : (S_ISREG(st->st_mode) && st->st_nlink == 1);
 }

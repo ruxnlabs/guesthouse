@@ -533,18 +533,26 @@ static int request(const struct fuse_in_header *h, const void *arg,
             return -22;
         }
         if ((in->getattr_flags & FUSE_GETATTR_FH) &&
-            (node->dir ? !listing(node, in->fh) : !handle(node, in->fh))) {
+            (node->symlink || (node->dir ? !listing(node, in->fh) : !handle(node, in->fh)))) {
             return -9;
         }
         struct stat st;
-        if (fstat(node->fd, &st)) {
-            return -5;
-        }
-        bool open_unlinked = node->opens && !node->dir && !st.st_nlink &&
-                             S_ISREG(st.st_mode) && st.st_dev == device &&
-                             st.st_uid == owner && st.st_ino == node->ino;
-        if (!valid_stat(node, &st) && !open_unlinked) {
-            return -2;
+        if (node->symlink) {
+            size_t link_len = 0;
+            if (check_symlink_node(node, &st, NULL, &link_len) != 0) {
+                return -2;
+            }
+            st.st_size = (off_t)link_len;
+        } else {
+            if (fstat(node->fd, &st)) {
+                return -5;
+            }
+            bool open_unlinked = node->opens && !node->dir && !st.st_nlink &&
+                                 S_ISREG(st.st_mode) && st.st_dev == device &&
+                                 st.st_uid == owner && st.st_ino == node->ino;
+            if (!valid_stat(node, &st) && !open_unlinked) {
+                return -2;
+            }
         }
         struct fuse_attr_out out = {0};
         attr_timeout(node, &out.attr_valid, &out.attr_valid_nsec);
@@ -552,10 +560,26 @@ static int request(const struct fuse_in_header *h, const void *arg,
         memcpy(out_data, &out, sizeof(out));
         return sizeof(out);
     }
+    case FUSE_READLINK: {
+        if (!node->symlink) {
+            return -22;
+        }
+        char target[PATH_MAX];
+        size_t target_len = 0;
+        int err = check_symlink_node(node, NULL, target, &target_len);
+        if (err) {
+            return err == -40 ? -40 : -2;
+        }
+        if (target_len > max_out) {
+            return -36;
+        }
+        memcpy(out_data, target, target_len);
+        return (int)target_len;
+    }
     case FUSE_OPEN:
     case FUSE_OPENDIR: {
         const struct fuse_open_in *in = arg;
-        if (len < sizeof(*in) || node->dir != (h->opcode == FUSE_OPENDIR)) {
+        if (len < sizeof(*in) || node->symlink || node->dir != (h->opcode == FUSE_OPENDIR)) {
             return -22;
         }
         if (node->dir && (in->flags & (3 | 01000))) {
@@ -705,13 +729,28 @@ static int request(const struct fuse_in_header *h, const void *arg,
         }
         return ret;
     }
+    case FUSE_SYMLINK: {
+        if (!writable) {
+            return -30;
+        }
+        int ret = create_symlink(node, arg, len, out_data);
+        if (ret == (int)sizeof(struct fuse_entry_out)) {
+            struct fuse_entry_out entry;
+            memcpy(&entry, out_data, sizeof(entry));
+            Node *child = find_node(entry.nodeid);
+            size_t name_len = strnlen(arg, len);
+            if (child && name_len > 0 && name_len <= MAX_NAME_BYTES) {
+                tracked_child_record(child, node->id, arg, name_len);
+            }
+        }
+        return ret;
+    }
     case FUSE_SETXATTR:
     case FUSE_REMOVEXATTR:
     case FUSE_FALLOCATE:
     case FUSE_COPY_FILE_RANGE:
     case FUSE_MKNOD:
     case FUSE_LINK:
-    case FUSE_SYMLINK:
         return writable ? -95 : -30;
     default:
         return -38;
