@@ -234,7 +234,7 @@ impl Agent {
                     .and_then(|()| {
                         wanted().inspect_err(|_| agent.stop_tpm(&launch.run_dir))?;
                         agent
-                            .spawn_vmm(&id, &machine_name, run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
+                            .spawn_vmm((&id, &machine_name), run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
                             .inspect(|_| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
                                 agent.stop_tpm(&launch.run_dir);
@@ -266,8 +266,7 @@ impl Agent {
     /// threads that watch it.
     fn spawn_vmm(
         &self,
-        id: &str,
-        machine_name: &str,
+        (id, machine_name): (&str, &str),
         run: u64,
         machine_folder: &Path,
         launch: &mut Launch,

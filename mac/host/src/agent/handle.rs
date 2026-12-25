@@ -134,7 +134,7 @@ impl Agent {
                     },
                     disk_folder: disk_folder.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from),
                     lean: lean.unwrap_or(false),
-                    recipe,
+                    recipe: recipe.map(|chosen| *chosen),
                     skip_scanning,
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },

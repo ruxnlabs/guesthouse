@@ -163,7 +163,7 @@ impl BoundNetHelper {
             Some(path) if prebound_bridged.is_none() => Some(bind_ctl_listener(path)?),
             _ => None,
         };
-        let ctl_socket_path = ctl_listener.as_ref().and_then(|_| ctl_socket_path);
+        let ctl_socket_path = ctl_listener.as_ref().and(ctl_socket_path);
 
         // Pre-bind ALL configured TCP and UDP hostfwd sockets BEFORE Seatbelt entry so
         // `net-helper` can enforce `(deny network-bind)` inside the kernel.

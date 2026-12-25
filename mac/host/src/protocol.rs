@@ -213,7 +213,7 @@ pub enum Op {
         lean: Option<bool>,
         /// Optional recipe chosen for this machine (written to `recipe.json` when created).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        recipe: Option<crate::recipes::Chosen>,
+        recipe: Option<Box<crate::recipes::Chosen>>,
         /// Whether to add the recipe's Defender scan exclusions for Windows.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         skip_scanning: bool,

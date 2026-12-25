@@ -10,7 +10,9 @@ use guesthouse_kosm_bus_proto::{KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 

@@ -630,7 +630,7 @@ fn submit_create_inner(app: &mut App, confirmed_user_recipe: bool) {
                 ssh: Some(express && st.ssh),
                 disk_folder,
                 lean: Some(express && st.lean),
-                recipe,
+                recipe: recipe.map(Box::new),
                 skip_scanning,
             });
             app.areas.new_machine.close();
