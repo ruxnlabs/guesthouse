@@ -15,6 +15,7 @@ use super::{archive_dir_for_vm, sha256_two};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -27,12 +28,19 @@ pub const ARCHIVE_FILENAME: &str = "kosm-pipelines.mtl4archive";
 pub const MAX_SHARED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum length of a validated GPU/OS cache key directory component.
 pub const MAX_CACHE_KEY_LEN: usize = 64;
+/// macOS `<sys/clonefile.h>` flag refusing to follow symlinks.
+const CLONE_NOFOLLOW: u32 = 0x0001;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static DETECTED_KEY: OnceLock<String> = OnceLock::new();
 
 unsafe extern "C" {
-    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+    fn fclonefileat(
+        srcfd: libc::c_int,
+        dst_dirfd: libc::c_int,
+        dst: *const libc::c_char,
+        flags: u32,
+    ) -> libc::c_int;
     fn pvg_metal_gpu_fingerprint(
         family_out: *mut libc::c_char,
         family_len: usize,
@@ -220,7 +228,7 @@ pub fn seed_vm_archive_from_shared(support_dir: &Path, vm_id: &str, cache_key: &
     if let Err(e) = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dst_dir) {
         return SeedOutcome::Refused(format!("cannot create {}: {e}", dst_dir.display()));
     }
-    match atomic_stage_file(&shared_path, &mut src_file, &dst_dir, &dst_path, true) {
+    match atomic_stage_file(&mut src_file, &dst_dir, &dst_path, true) {
         Ok(()) => SeedOutcome::Seeded { bytes: size },
         Err(e) => SeedOutcome::Refused(e),
     }
@@ -251,7 +259,7 @@ pub fn promote_archive_to_shared(
     let dst_path = shared_dir.join(ARCHIVE_FILENAME);
     // Copy from the already-opened O_NOFOLLOW descriptor (no TOCTOU window) into a 0600 sibling
     // temp file and atomically rename into place.
-    atomic_stage_file(src_archive, &mut src_file, &shared_dir, &dst_path, false)?;
+    atomic_stage_file(&mut src_file, &shared_dir, &dst_path, false)?;
     Ok(size)
 }
 
@@ -321,7 +329,6 @@ fn open_trusted_regular_file(path: &Path) -> io::Result<(File, u64)> {
 }
 
 fn atomic_stage_file(
-    src_path: &Path,
     src_file: &mut File,
     dst_dir: &Path,
     dst_path: &Path,
@@ -332,11 +339,12 @@ fn atomic_stage_file(
 
     let mut cloned = false;
     if allow_clonefile
-        && let (Ok(c_src), Ok(c_tmp)) =
-            (CString::new(src_path.as_os_str().as_bytes()), CString::new(tmp_path.as_os_str().as_bytes()))
+        && let Ok(c_tmp) = CString::new(tmp_path.as_os_str().as_bytes())
     {
-        // SAFETY: both paths are NUL-terminated C strings. `clonefile` fails if `c_tmp` exists.
-        if unsafe { clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) } == 0 {
+        // SAFETY: `src_file` is an open, O_NOFOLLOW-verified regular file descriptor and `c_tmp`
+        // is NUL-terminated. `fclonefileat` with `CLONE_NOFOLLOW` eliminates path TOCTOU.
+        if unsafe { fclonefileat(src_file.as_raw_fd(), libc::AT_FDCWD, c_tmp.as_ptr(), CLONE_NOFOLLOW) } == 0
+        {
             let _ = unsafe { libc::chmod(c_tmp.as_ptr(), 0o600) };
             cloned = true;
         }

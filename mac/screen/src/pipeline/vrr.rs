@@ -113,18 +113,21 @@ impl AdaptivePacer {
     }
 
     pub fn set_display_max_hz(&mut self, max_hz: f32) -> VrrUpdate {
-        self.display_max_hz = clamp_display_hz(max_hz);
+        let clamped = clamp_display_hz(max_hz);
+        let changed = (clamped - self.display_max_hz).abs() >= 0.5;
+        self.display_max_hz = clamped;
         let now = self.last_frame_secs.unwrap_or(0.0);
-        self.emit_update(now, true)
+        self.emit_update(now, changed)
     }
 
     pub fn set_pref_enabled(&mut self, enabled: bool) -> VrrUpdate {
+        let changed = self.pref_enabled != enabled;
         self.pref_enabled = enabled;
         if !self.is_enabled() {
             self.reset_cadence();
         }
         let now = self.last_frame_secs.unwrap_or(0.0);
-        self.emit_update(now, true)
+        self.emit_update(now, changed)
     }
 
     pub fn reset_cadence(&mut self) {
@@ -435,6 +438,22 @@ mod tests {
         assert_eq!(off.target.min_duration_secs, 0.0);
         assert!(off.display_link_changed);
         assert!(off.min_duration_changed);
+
+        // Repeated calls with unchanged pref or display Hz must not churn CADisplayLink.
+        let repeat_off = pacer.set_pref_enabled(false);
+        assert!(!repeat_off.display_link_changed);
+        assert!(!repeat_off.min_duration_changed);
+        let repeat_hz = pacer.set_display_max_hz(120.0);
+        assert!(!repeat_hz.display_link_changed);
+        assert!(!repeat_hz.min_duration_changed);
+
+        // Same on an active ProMotion pacer: repeated pref=true does not churn.
+        let on = pacer.set_pref_enabled(true);
+        assert!(on.target.active);
+        assert!(on.display_link_changed);
+        let repeat_on = pacer.set_pref_enabled(true);
+        assert!(!repeat_on.display_link_changed);
+        assert!(!repeat_on.min_duration_changed);
     }
 
     #[cfg(target_os = "macos")]
