@@ -200,9 +200,11 @@ typedef struct umd12_fence {
 } UMD12_FENCE;
 
 typedef struct umd12_query_heap {
-	// With neither, resolve from the device's shared fixed answers.
-	ID3D12QueryHeap *inner;	// counted occlusion or GPU timestamps
-	UINT64 *stamps;		// CPU timestamp fallback only
+	// With neither inner/chunks nor stamps, resolve from the device's shared fixed answers.
+	ID3D12QueryHeap *inner;		// counted occlusion or single-chunk GPU timestamps (or chunk 0)
+	ID3D12QueryHeap **chunks;	// multi-chunk timestamp heaps (>4096 entries); NULL when <= 1 chunk
+	UINT chunk_count;		// 0 if stand-in/CPU, >= 1 when backed by inner DXMT heap(s)
+	UINT64 *stamps;			// CPU timestamp fallback only
 	UINT count;
 } UMD12_QUERY_HEAP;
 
@@ -427,6 +429,7 @@ void umd12_fill_reset_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
 
 // umd12_query.c: queries and the newer tables' smaller list calls.
 HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D12_QUERY_HEAP_DESC *desc);
+void umd12_query_heap_destroy(UMD12_QUERY_HEAP *qh);
 void umd12_query_destroy(UMD12_DEVICE *dev);
 void umd12_fill_queries(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
 void umd12_fill_cmdlist_extras_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
