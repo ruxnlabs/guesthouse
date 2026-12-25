@@ -125,11 +125,13 @@ pub trait UsbHostBackend: Send + Sync {
         Vec::new()
     }
 
-    /// Descriptors that become readable when there may be a next event.
+    /// Descriptors that become readable when there may be a next event (e.g. a wake pipe).
     fn watched_read(&self) -> Vec<RawFd> {
         Vec::new()
     }
 
+    /// Abort any in-flight blocking host USB transfers across all open devices on helper shutdown.
+    fn abort_all(&self) {}
     /// When to ask for the next event though none of [`Self::watched`] has said a word, because something
     /// waits that they don't tell of.
     fn ask_again(&self) -> Option<Duration> {

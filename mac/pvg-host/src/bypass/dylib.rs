@@ -785,6 +785,11 @@ pub fn check(path: &std::ffi::OsStr) -> Result<(), String> {
     load(path).map(|_| ())
 }
 
+/// Older dylibs can take a clock at SETUP but cannot publish a live update.
+pub fn has_set_clock(path: &std::ffi::OsStr) -> bool {
+    load(path).is_ok_and(|symbols| symbols.set_clock.is_some())
+}
+
 /// Loads the dylib at `path` and starts it on the guest's kosm memory from SETUP. With
 /// `export`, the frame export's thread, and a dylib that has it, the guest is offered Kosmodrom's
 /// display.

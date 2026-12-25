@@ -4,7 +4,11 @@
 #[cfg(target_os = "macos")]
 use super::shm::move_fd_above;
 use super::shm::{GHFS_CTRL_FD, GHFS_SHM_FD};
+#[cfg(target_os = "macos")]
+use super::supervisor_proto::{RecvMsgOutcome, SUP_MSG_BYTES, recv_msg_with_fds, send_msg_with_fds};
 use crate::FsConfig;
+#[cfg(target_os = "macos")]
+use crate::shm::set_cloexec;
 use crate::shm::set_nonblock;
 #[cfg(target_os = "macos")]
 use crate::shm::set_nosigpipe;
@@ -17,6 +21,8 @@ use std::os::fd::FromRawFd;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -268,6 +274,226 @@ impl FsdChild {
         drop(self.rep_rx);
         terminate_and_reap_pid(pid);
     }
+}
+
+#[cfg(target_os = "macos")]
+const LAUNCHER_CMD_SPAWN: u8 = 1;
+#[cfg(target_os = "macos")]
+const LAUNCHER_CMD_TERMINATE: u8 = 2;
+
+/// Pre-Seatbelt privilege-separated launcher holding an immutable [`FsdSpawnSpec`].
+///
+/// Forked while `fs-supervisor` is still single-threaded and before Seatbelt is entered, so the
+/// main `fs-supervisor` process can drop `process-fork`, `process-exec`, and `signal (target
+/// children)` completely. Even a compromised `fs-supervisor` can only ask this launcher to spawn
+/// the pre-configured `guesthouse-fsd` binary with its fixed mode and canonical share path.
+#[cfg(target_os = "macos")]
+pub(super) struct FsdLauncher {
+    sock: UnixStream,
+    launcher_pid: libc::pid_t,
+}
+
+#[cfg(target_os = "macos")]
+impl FsdLauncher {
+    /// Forks the fixed-spec launcher child. Caller MUST be single-threaded before Seatbelt entry.
+    pub(super) fn fork_for_spec(spec: FsdSpawnSpec) -> io::Result<Self> {
+        let (parent_sock, child_sock) = UnixStream::pair()?;
+        set_cloexec(parent_sock.as_raw_fd())?;
+        set_cloexec(child_sock.as_raw_fd())?;
+        set_nosigpipe(parent_sock.as_raw_fd())?;
+        set_nosigpipe(child_sock.as_raw_fd())?;
+
+        // SAFETY: Called while `fs-supervisor` is single-threaded prior to spawning any threads
+        // or initializing CoreFoundation/FSEvents. The child closes all unrelated FDs, resets
+        // signal dispositions, runs a tiny synchronous loop, and terminates via `_exit(0)`.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            let keep_fd = child_sock.as_raw_fd();
+            std::mem::forget(parent_sock);
+            // SAFETY: restore default signal handlers so launcher does not touch parent's signal
+            // pipe, and ignore SIGTERM/SIGINT so teardown happens strictly via parent EOF.
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            }
+            close_other_fds(keep_fd);
+            run_launcher_child(child_sock, spec);
+        }
+        drop(child_sock);
+        Ok(Self { sock: parent_sock, launcher_pid: pid })
+    }
+
+    pub(super) fn spawn(&self, shm_fd: RawFd, ctrl_fd: RawFd) -> io::Result<FsdChild> {
+        let mut cmd = [0u8; SUP_MSG_BYTES];
+        cmd[0] = LAUNCHER_CMD_SPAWN;
+        send_exact_with_fds(self.sock.as_raw_fd(), &cmd, &[shm_fd, ctrl_fd])?;
+        let mut rep = [0u8; SUP_MSG_BYTES];
+        let mut fds = recv_exact_with_fds(self.sock.as_raw_fd(), &mut rep, 2)?;
+        let rc = i32::from_le_bytes(rep[0..4].try_into().expect("4 bytes"));
+        let child_pid = i32::from_le_bytes(rep[4..8].try_into().expect("4 bytes"));
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        if fds.len() != 2 || child_pid <= 0 {
+            return Err(io::Error::other("invalid fsd launcher reply"));
+        }
+        let rep_rx = fds.pop().expect("len == 2");
+        let req_tx = fds.pop().expect("len == 1");
+        set_nonblock(req_tx.as_raw_fd())?;
+        set_nosigpipe(req_tx.as_raw_fd())?;
+        set_nonblock(rep_rx.as_raw_fd())?;
+        Ok(FsdChild { pid: child_pid, req_tx, rep_rx, started_at: Instant::now() })
+    }
+
+    pub(super) fn terminate_child(&self) {
+        let mut cmd = [0u8; SUP_MSG_BYTES];
+        cmd[0] = LAUNCHER_CMD_TERMINATE;
+        if send_exact_with_fds(self.sock.as_raw_fd(), &cmd, &[]).is_ok() {
+            let mut rep = [0u8; SUP_MSG_BYTES];
+            let _ = recv_exact_with_fds(self.sock.as_raw_fd(), &mut rep, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FsdLauncher {
+    fn drop(&mut self) {
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+        // Wait briefly for launcher to reap any child and exit on EOF; fall back to reap.
+        if !waitpid_bounded(self.launcher_pid, Duration::from_millis(500)) {
+            terminate_and_reap_pid(self.launcher_pid);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn close_other_fds(keep_fd: RawFd) {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: valid writable rlimit struct.
+    let limit = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut rl) } == 0 && rl.rlim_cur > 0 {
+        (rl.rlim_cur as i32).min(4096)
+    } else {
+        1024
+    };
+    for fd in 3..limit {
+        if fd != keep_fd {
+            // SAFETY: closing inherited descriptors in forked child before exec/loop.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn send_exact_with_fds(sock_fd: RawFd, payload: &[u8; SUP_MSG_BYTES], fds: &[RawFd]) -> io::Result<()> {
+    loop {
+        match send_msg_with_fds(sock_fd, payload, fds)? {
+            super::supervisor_proto::SendMsgOutcome::Sent => return Ok(()),
+            super::supervisor_proto::SendMsgOutcome::WouldBlock => continue,
+            super::supervisor_proto::SendMsgOutcome::Closed => {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "fsd launcher closed"));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn recv_exact_with_fds(
+    sock_fd: RawFd,
+    dst: &mut [u8; SUP_MSG_BYTES],
+    max_fds: usize,
+) -> io::Result<Vec<OwnedFd>> {
+    let mut filled = 0usize;
+    let mut all_fds = Vec::new();
+    while filled < dst.len() {
+        let room_fds = max_fds.saturating_sub(all_fds.len());
+        match recv_msg_with_fds(sock_fd, &mut dst[filled..], room_fds)? {
+            RecvMsgOutcome::Data { bytes, fds } => {
+                filled += bytes;
+                all_fds.extend(fds);
+            }
+            RecvMsgOutcome::WouldBlock => continue,
+            RecvMsgOutcome::Eof => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fsd launcher closed"));
+            }
+            RecvMsgOutcome::FatalCtrunc => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "fsd launcher MSG_CTRUNC"));
+            }
+        }
+    }
+    Ok(all_fds)
+}
+
+#[cfg(target_os = "macos")]
+fn run_launcher_child(sock: UnixStream, spec: FsdSpawnSpec) -> ! {
+    let fd = sock.as_raw_fd();
+    let mut current_pid: libc::pid_t = 0;
+    loop {
+        let mut cmd = [0u8; SUP_MSG_BYTES];
+        let Ok(mut fds) = recv_exact_with_fds(fd, &mut cmd, 2) else {
+            break;
+        };
+        match cmd[0] {
+            LAUNCHER_CMD_SPAWN => {
+                if current_pid > 0 {
+                    terminate_and_reap_pid(current_pid);
+                    current_pid = 0;
+                }
+                if fds.len() != 2 {
+                    let mut rep = [0u8; SUP_MSG_BYTES];
+                    rep[0..4].copy_from_slice(&libc::EINVAL.to_le_bytes());
+                    let _ = send_exact_with_fds(fd, &rep, &[]);
+                    continue;
+                }
+                let raw_ctrl = fds.pop().expect("len == 2");
+                let raw_shm = fds.pop().expect("len == 1");
+                let res = move_fd_above(raw_shm, GHFS_CTRL_FD + 1).and_then(|shm| {
+                    let ctrl = move_fd_above(raw_ctrl, GHFS_CTRL_FD + 1)?;
+                    FsdChild::spawn(&spec, shm.as_raw_fd(), ctrl.as_raw_fd())
+                });
+                match res {
+                    Ok(child) => {
+                        let (proc, req_tx, rep_rx) = child.into_process_and_pipes();
+                        current_pid = proc.pid();
+                        let mut rep = [0u8; SUP_MSG_BYTES];
+                        rep[4..8].copy_from_slice(&current_pid.to_le_bytes());
+                        if send_exact_with_fds(fd, &rep, &[req_tx.as_raw_fd(), rep_rx.as_raw_fd()]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let code = err.raw_os_error().unwrap_or(libc::EIO);
+                        let mut rep = [0u8; SUP_MSG_BYTES];
+                        rep[0..4].copy_from_slice(&code.to_le_bytes());
+                        if send_exact_with_fds(fd, &rep, &[]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            LAUNCHER_CMD_TERMINATE => {
+                if current_pid > 0 {
+                    terminate_and_reap_pid(current_pid);
+                    current_pid = 0;
+                }
+                let rep = [0u8; SUP_MSG_BYTES];
+                if send_exact_with_fds(fd, &rep, &[]).is_err() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if current_pid > 0 {
+        terminate_and_reap_pid(current_pid);
+    }
+    // SAFETY: forked child must exit immediately without running parent destructors.
+    unsafe { libc::_exit(0) }
 }
 
 fn terminate_and_reap_pid(pid: libc::pid_t) {

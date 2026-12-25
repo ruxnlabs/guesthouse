@@ -130,7 +130,7 @@ fn zero_copy_reader_release_fence_soak_prevents_guest_reader_overlap() {
         let mut shown: Option<(u32, i32)> = None;
         while let Ok((g, slot)) = frame_rx.recv() {
             // Brief simulated GPU read before swapping displayed slot and releasing the previous one.
-            if (slot as u32 + g) % 7 == 0 {
+            if (slot as u32 + g).is_multiple_of(7) {
                 std::thread::yield_now();
             }
             if let Some((old_gen, old_slot)) = shown.replace((g, slot)) {

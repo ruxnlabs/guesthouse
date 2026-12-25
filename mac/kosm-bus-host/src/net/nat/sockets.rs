@@ -527,9 +527,11 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
+        let mut clients = Vec::new();
         for (held, expected) in [(Some(&lo), lo_index), (None, 0)] {
             let (tcp, _) = open_tcp_client(TcpTarget::V4(Ipv4Addr::LOCALHOST, port), held, false).unwrap();
             assert_eq!(bound_to(tcp.as_raw_fd(), false), expected);
+            clients.push(tcp);
             assert_eq!(bound_to(open_udp_client(false, held).unwrap().as_raw_fd(), false), expected);
             // A PC may have IPv6 or a user's own pings switched off, and nothing listens on `::1`.
             let tcp6 = open_outbound(libc::AF_INET6, libc::SOCK_STREAM, 0, held);
@@ -541,6 +543,7 @@ mod tests {
             }
         }
         assert!(listener.accept().is_ok(), "and what's on that interface is reached");
+        drop(clients);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

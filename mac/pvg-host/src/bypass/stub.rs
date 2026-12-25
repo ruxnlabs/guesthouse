@@ -23,9 +23,12 @@ use super::Raise;
 use super::memory::Window;
 use super::transport::Setup;
 use crate::guest_memory::GuestMemory;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -94,6 +97,7 @@ const MOST_RECORD: usize = 255 * 4;
 
 /// How long a sleep on the doorbell lasts before the thread looks anyway.
 const POLL_MS: i32 = 1000;
+const CLOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What the thread did, for its lines.
 #[derive(Default, Clone, Copy)]
@@ -108,22 +112,47 @@ struct Counts {
     kernel: u64,
 }
 
+struct ClockUpdate {
+    offset: u64,
+    published: SyncSender<()>,
+}
+
 /// A running stub; dropping it stops its thread.
 pub struct Running {
     stop: Arc<AtomicBool>,
-    clock: Arc<AtomicU64>,
+    clocks: SyncSender<ClockUpdate>,
+    wake: UnixStream,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Running {
-    pub fn clock(&self, offset: u64) {
-        self.clock.store(offset, Ordering::Relaxed);
+    fn wake(&self) -> io::Result<()> {
+        match (&self.wake).write_all(&[1]) {
+            // A full socket already has a wake pending.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            result => result,
+        }
+    }
+
+    pub fn clock(&self, offset: u64) -> io::Result<()> {
+        // The ring thread is the sole writer of the clock line. Each request
+        // gets its own completion, even for an offset seen before.
+        let (published, done) = mpsc::sync_channel(1);
+        self.clocks
+            .try_send(ClockUpdate { offset, published })
+            .map_err(|_| io::Error::other("kosm stub cannot take a clock update"))?;
+        self.wake()?;
+        done.recv_timeout(CLOCK_TIMEOUT).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "kosm stub clock"),
+            mpsc::RecvTimeoutError::Disconnected => io::Error::other("kosm stub stopped"),
+        })
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        let _ = self.wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -225,8 +254,11 @@ pub fn start(
         counts: Counts::default(),
         told: [false; MAX_CONTEXTS],
     };
-    let clock = Arc::new(AtomicU64::new(counter_offset));
-    stub.write_clock(clock.load(Ordering::Relaxed));
+    let (wake, heard) = UnixStream::pair().map_err(|e| e.to_string())?;
+    wake.set_nonblocking(true).map_err(|e| e.to_string())?;
+    heard.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let (clocks, updates) = mpsc::sync_channel(1);
+    stub.write_clock(counter_offset);
     device.word(DP_MAGIC).ok_or("no magic")?.store(MAGIC, Ordering::Release);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -235,17 +267,17 @@ pub fn start(
             .and_then(|value| value.parse().ok())
             .unwrap_or(200),
     );
-    let (stopping, clocking) = (Arc::clone(&stop), Arc::clone(&clock));
+    let stopping = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("kosm-ring".to_owned())
-        .spawn(move || stub.run(&stopping, &clocking, counter_offset, doorbell, spin))
+        .spawn(move || stub.run(&stopping, updates, heard, doorbell, spin))
         .map_err(|error| error.to_string())?;
-    Ok(Running { stop, clock, thread: Some(thread) })
+    Ok(Running { stop, clocks, wake, thread: Some(thread) })
 }
 
 impl Stub {
     fn write_clock(&self, offset: u64) {
-        let Some(seq) = self.device.word(DP_CLOCK_SEQ) else { return };
+        let seq = self.device.word(DP_CLOCK_SEQ).expect("clock sequence in device page");
         let next = seq.load(Ordering::Relaxed) | 1;
         seq.store(next, Ordering::Relaxed);
         fence(Ordering::Release);
@@ -256,9 +288,7 @@ impl Stub {
             (DP_COUNTER_OFFSET, offset),
             (DP_COUNTER_FREQUENCY, 24_000_000),
         ] {
-            if let Some(word) = self.device.word64(offset_at) {
-                word.store(value, Ordering::Relaxed);
-            }
+            self.device.word64(offset_at).expect("clock word in device page").store(value, Ordering::Relaxed);
         }
         seq.store(next.wrapping_add(1), Ordering::Release);
     }
@@ -563,8 +593,8 @@ impl Stub {
     fn run(
         mut self,
         stop: &AtomicBool,
-        clock: &AtomicU64,
-        mut clock_seen: u64,
+        updates: Receiver<ClockUpdate>,
+        mut heard: UnixStream,
         doorbell: Option<OwnedFd>,
         spin: Duration,
     ) {
@@ -573,7 +603,12 @@ impl Stub {
         let mut last_work = Instant::now();
         let (mut said, mut said_cpu, mut said_counts) = (Instant::now(), thread_cpu(), self.counts);
         let mut drain = [0u8; 256];
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
+            if let Ok(update) = updates.try_recv() {
+                self.write_clock(update.offset);
+                // Only after the even sequence has published all four words.
+                let _ = update.published.send(());
+            }
             if self.pass() {
                 last_work = Instant::now();
             } else if last_work.elapsed() < spin || doorbell.is_none() {
@@ -589,26 +624,27 @@ impl Stub {
                     continue;
                 }
                 let fd = doorbell.as_ref().map_or(-1, |file| file.as_raw_fd());
-                let mut waiting = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                // SAFETY: one pollfd that lives through the call.
-                let ready = unsafe { libc::poll(&raw mut waiting, 1, POLL_MS) };
+                let mut waiting = [
+                    libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: heard.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                ];
+                // SAFETY: both descriptors and poll entries live through the call.
+                let ready = unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, POLL_MS) };
                 sleeping.store(0, Ordering::SeqCst);
                 self.counts.sleeps += 1;
-                if ready > 0 {
+                if ready > 0 && waiting[1].revents != 0 {
+                    while matches!(heard.read(&mut drain), Ok(n) if n > 0) {}
+                }
+                if ready > 0 && waiting[0].revents != 0 {
                     self.counts.doorbells += 1;
                     // The pipe is QEMU's and not blocking: empty it.
                     // SAFETY: the buffer is this thread's, and its length is given.
                     while unsafe { libc::read(fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
-                } else if self.anything_new() {
+                } else if ready == 0 && self.anything_new() {
                     // Published while this thread slept, and no doorbell came.
                     self.counts.lost += 1;
                 }
                 last_work = Instant::now();
-            }
-            let offset = clock.load(Ordering::Relaxed);
-            if offset != clock_seen {
-                clock_seen = offset;
-                self.write_clock(offset);
             }
             let busy = self.counts.commits != said_counts.commits || self.counts.kernel != said_counts.kernel;
             let every = if busy { Duration::from_secs(1) } else { Duration::from_secs(10) };

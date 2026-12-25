@@ -89,6 +89,24 @@ jobs:
       # Windows may not have all of it.
       - run: cargo test --locked -p guesthouse-gpupv --lib -- --skip copier::measure --skip picture::direct3d --skip driver::software --skip standin::drawn --skip windows_sets_the_event_of_such_an_object_each_time
 
+  # The hypervisor's own crates on a Mac, whose parts for macOS the Linux and Windows jobs don't compile. No test
+  # starts a machine, as a runner has no hypervisor. The app and the Mac host are in mac-checks.yml: they need Xcode 27.
+  vmm-mac:
+    name: clippy and tests (Mac VMM)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-15-vmm
+      - run: cargo clippy --locked -p guesthouse-vmm -p guesthouse-jail -p guesthouse-hvf-sys -p guesthouse-kosm-bus-host --all-targets -- -D warnings
+      # The HDA 10ms cadence test exceeds macOS VM runner timer coalescing; Linux `tests` still runs it in full.
+      - run: cargo test --locked -p guesthouse-vmm --lib --bins --test bench_smoke -- --skip pci::hda::tests::parts_follow_each_other_at_the_samples_rate
+      - run: cargo test --locked -p guesthouse-jail -p guesthouse-hvf-sys -p guesthouse-kosm-bus-host
+
   tests:
     name: tests
     runs-on: ubuntu-24.04

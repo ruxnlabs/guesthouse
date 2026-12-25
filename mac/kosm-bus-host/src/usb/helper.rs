@@ -34,10 +34,13 @@ pub struct UsbHelperConfig {
 #[derive(Clone)]
 pub struct UsbHelperStop {
     pipe: Arc<PipePair>,
+    backend: Arc<dyn UsbHostBackend>,
 }
 
 impl UsbHelperStop {
     pub fn stop(&self) {
+        // Abort any in-flight blocking USB transfers so shutdown does not wait for IOKit timeouts.
+        self.backend.abort_all();
         // Leave the pipe readable so a stop during a session also ends the accept loop.
         self.pipe.kick();
     }
@@ -82,7 +85,7 @@ impl BoundUsbHelper {
         SocketAddr::from_pathname(bind_path.with_file_name(".s00000000"))?;
         let listener = UnixStreamListener::bind(bind_path)?;
         set_sock_nosigpipe(listener.as_raw_fd())?;
-        let stop = UsbHelperStop { pipe: Arc::new(PipePair::new()?) };
+        let stop = UsbHelperStop { pipe: Arc::new(PipePair::new()?), backend: Arc::clone(&cfg.backend) };
         let poller = Poller::new()?;
         poller.add_read(stop.pipe.read_fd(), TAG_STOP)?;
         poller.add_read(listener.as_raw_fd(), TAG_SOCKET)?;
@@ -231,20 +234,20 @@ fn wait_for_event(
             return Ok(Some(event));
         }
         // Only while it waits: a finished transfer would keep the reads of requests from sleeping.
-        let watched = backend.watched();
-        let watched_read = backend.watched_read();
-        let added = watched
+        let watched_wr = backend.watched();
+        let watched_rd = backend.watched_read();
+        let added = watched_wr
             .iter()
             .try_for_each(|fd| poller.add_write(*fd, TAG_DEVICE))
-            .and_then(|()| watched_read.iter().try_for_each(|fd| poller.add_read(*fd, TAG_DEVICE)));
+            .and_then(|()| watched_rd.iter().try_for_each(|fd| poller.add_read(*fd, TAG_DEVICE)));
         let mut events = [Event::default(); 4];
         let left = deadline.saturating_duration_since(Instant::now());
         let again = backend.ask_again().filter(|again| *again < left);
         let ready = added.and_then(|()| poller.wait(&mut events, Some(again.unwrap_or(left))));
-        for fd in watched {
+        for fd in watched_wr {
             poller.delete_write(fd);
         }
-        for fd in watched_read {
+        for fd in watched_rd {
             poller.delete_read(fd);
         }
         let events = &events[..ready?];

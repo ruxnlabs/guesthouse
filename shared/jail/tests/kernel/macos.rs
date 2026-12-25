@@ -173,7 +173,7 @@ impl Outside {
         assert!(refused(sender), "a UDP socket of its own");
         assert!(refused(self.udp.send_to(b"x", self.udp.local_addr().unwrap())), "a UDP send");
         assert!(refused(UnixStream::connect(&self.unix)), "a unix socket by its path");
-        assert!(refused(Command::new("/usr/bin/true").status()), "starting a program");
+        assert_posix_spawn_eperm();
         // SAFETY: a fork, whose child, if any, ends at once.
         let forked = unsafe { libc::fork() };
         if forked == 0 {
@@ -602,7 +602,7 @@ fn vmm_strict_boundaries() {
     fs::remove_file(&own_file).unwrap();
 }
 
-const CASES: [(&str, fn()); 14] = [
+const CASES: [(&str, fn()); 17] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -615,7 +615,10 @@ const CASES: [(&str, fn()); 14] = [
     ("vmm_strict_boundaries", vmm_strict_boundaries),
     ("net_helper_boundaries", helpers::net_helper_boundaries),
     ("net_helper_loopback_dns_boundaries", helpers::net_helper_loopback_dns_boundaries),
+    ("net_helper_bridged_boundaries", helpers::net_helper_bridged_boundaries),
     ("audio_helper_boundaries", helpers::audio_helper_boundaries),
+    ("usb_helper_boundaries", helpers::usb_helper_boundaries),
+    ("fs_supervisor_boundaries", helpers::fs_supervisor_boundaries),
     ("swtpm_boundaries", helpers::swtpm_boundaries),
 ];
 
@@ -646,6 +649,10 @@ fn run(idx: usize, name: &str) -> process::ExitStatus {
 pub fn main() {
     if let Ok(stage) = env::var(helpers::SWTPM_STAGE_VAR) {
         helpers::run_swtpm_stage(&stage);
+        return;
+    }
+    if let Ok(stage) = env::var(helpers::FS_SUP_STAGE_VAR) {
+        helpers::run_fs_sup_stage(&stage);
         return;
     }
     if let Some(socket) = env::var_os(VISITOR_VARIABLE) {

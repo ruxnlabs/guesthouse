@@ -36,6 +36,8 @@ pub use pages::PrivatePages;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::next_data_range;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::clone_unlinked;
 #[cfg(unix)]
 pub use unix::*;
 #[cfg(all(test, windows))]

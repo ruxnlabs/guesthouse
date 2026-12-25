@@ -16,9 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use proto::*;
-use transport::{
-    PvgFwdShared, ReplyState, create_rx_poller, pvg_fwd_reader_loop, recv_msg_exact, send_msg_raw,
-};
+use transport::{PvgFwdShared, ReplyState, create_io_poller, pvg_fwd_io_loop, recv_msg_exact, send_msg_raw};
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
@@ -29,6 +27,8 @@ use crate::traits::{IrqSink, Stage2Mapper};
 
 /// Default bounded timeout for synchronous `pvg-fwd` helper RPCs and socket writes.
 pub const PVG_FWD_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Resume holds every vCPU parked until the clock has been published.
+const CLOCK_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// PCI Class `0x038000` (`PCI_CLASS_DISPLAY_OTHER`).
 const PCI_CLASS_DISPLAY_OTHER: u32 = 0x03_80_00;
@@ -65,21 +65,21 @@ pub struct PvgFwdPci {
     bars: Vec<BarDef>,
     rom: Vec<u8>,
     rom_size: u32,
-    tx: Mutex<UnixStream>,
-    rpc_lock: Mutex<()>,
+    stream: UnixStream,
+    clock_ack: bool,
     doorbell_write: Option<OwnedFd>,
     hostmem: Option<GuestMemory>,
     hostmem_size: u64,
     stage2: Arc<dyn Stage2Mapper>,
     clock_offset: ClockOffsetFn,
     regs: Mutex<PvgFwdRegs>,
-    /// Held from the change or read of `hostmem_gpa` until the helper has been sent it, so that the last
-    /// address it hears is the current one. Taken before `regs` and `tx`.
+    /// Held from the change or read of `hostmem_gpa` through enqueueing it,
+    /// so the last address on the wire is current. Taken before `regs` and `shared.tx`.
     hostmem_gpa_order: Mutex<()>,
     shared: Arc<PvgFwdShared>,
     rpc_timeout: Duration,
-    rx_wake_write: OwnedFd,
-    reader: Mutex<Option<JoinHandle<()>>>,
+    wake_write: OwnedFd,
+    io_thread: Option<JoinHandle<()>>,
     defer_socket_close: AtomicBool,
 }
 
@@ -340,6 +340,10 @@ impl PvgFwdPci {
         header[0x3c] = intx_intid as u8;
         header[0x3d] = 0x01; // INTA#
 
+        // After the handshake only the I/O thread touches the wire.
+        stream.set_nonblocking(true)?;
+        let shared_stream = stream.try_clone()?;
+        let socket = stream.try_clone()?;
         let msi = Arc::new(MsiState::new(vectors).with_devid(config.bdf.requester_id()));
         let shared = Arc::new(PvgFwdShared {
             kosm,
@@ -353,17 +357,18 @@ impl PvgFwdPci {
             msi,
             irq_sink,
             mem,
-            reply_lock: Mutex::new(ReplyState { have_reply: false, reply: 0, gone: false }),
+            stream: shared_stream,
+            tx: Mutex::default(),
+            reply_lock: Mutex::new(ReplyState::default()),
             reply_cv: Condvar::new(),
         });
 
-        let rx_stream = stream.try_clone()?;
-        let (rx_wake_read, rx_wake_write) = create_nonblocking_pipe()?;
-        let rx_poller = create_rx_poller(rx_stream.as_raw_fd(), rx_wake_read.as_raw_fd())?;
-        let rx_shared = Arc::clone(&shared);
-        let reader = thread::Builder::new()
-            .name("pvg-fwd-rx".to_string())
-            .spawn(move || pvg_fwd_reader_loop(rx_poller, rx_stream, rx_wake_read, &rx_shared))?;
+        let (wake_read, wake_write) = create_nonblocking_pipe()?;
+        let poller = create_io_poller(socket.as_raw_fd(), wake_read.as_raw_fd())?;
+        let io_shared = Arc::clone(&shared);
+        let io_thread = thread::Builder::new()
+            .name("pvg-fwd-io".to_string())
+            .spawn(move || pvg_fwd_io_loop(poller, socket, wake_read, &io_shared, rpc_timeout))?;
 
         Ok(Self {
             bdf: config.bdf,
@@ -372,8 +377,8 @@ impl PvgFwdPci {
             bars,
             rom,
             rom_size,
-            tx: Mutex::new(stream),
-            rpc_lock: Mutex::new(()),
+            stream,
+            clock_ack: ready.c & PVG_FWD_KOSM_CLOCK_ACK_BIT != 0,
             doorbell_write,
             hostmem,
             hostmem_size,
@@ -395,8 +400,8 @@ impl PvgFwdPci {
             hostmem_gpa_order: Mutex::new(()),
             shared,
             rpc_timeout,
-            rx_wake_write,
-            reader: Mutex::new(Some(reader)),
+            wake_write,
+            io_thread: Some(io_thread),
             defer_socket_close: AtomicBool::new(false),
         })
     }
@@ -406,11 +411,15 @@ impl PvgFwdPci {
     /// When resuming a configured Kosmodrom device, resends `PVG_FWD_CLOCK` with the updated
     /// `vtimer_offset` so helper GPU timestamp calibration stays locked to guest virtual time.
     pub fn vm_state_change(&self, running: bool) {
-        if !running || !self.shared.kosm || self.shared.gone.load(Ordering::Acquire) {
+        if !running || !self.shared.kosm || self.is_gone() || !self.shared.kosm_set.load(Ordering::Acquire) {
             return;
         }
-        if self.shared.kosm_set.load(Ordering::Acquire) {
-            self.send_clock();
+        let mut clock = self.clock_message();
+        if self.clock_ack {
+            clock.arg = PVG_FWD_CLOCK_FLAG_ACK;
+            self.call_with_timeout(clock, self.rpc_timeout.min(CLOCK_ACK_TIMEOUT), false);
+        } else {
+            self.send_async(clock);
         }
     }
 
@@ -456,78 +465,100 @@ impl PvgFwdPci {
     }
 
     fn send_async(&self, msg: PvgFwdMessage) -> bool {
+        self.send_batch(&[msg])
+    }
+
+    fn send_batch(&self, messages: &[PvgFwdMessage]) -> bool {
         if self.shared.gone.load(Ordering::Acquire) {
             return false;
         }
-        let res = {
-            let guard = self.tx.lock().unwrap();
-            send_msg_raw(&guard, msg, None)
-        };
-        if res.is_err() {
-            self.shared.mark_lost();
-            return false;
+        let queued = self.shared.tx.lock().unwrap().enqueue(messages);
+        match queued {
+            Ok(true) => wake_raw_fd(self.wake_write.as_raw_fd()),
+            Ok(false) => {}
+            Err(()) => {
+                self.shared.mark_lost();
+                return false;
+            }
         }
         true
     }
 
     fn call(&self, msg: PvgFwdMessage) -> u64 {
-        let _rpc = self.rpc_lock.lock().unwrap();
-        if self.shared.gone.load(Ordering::Acquire) || self.shared.shutting_down.load(Ordering::Acquire) {
-            return 0;
-        }
-        {
-            let mut rep = self.shared.reply_lock.lock().unwrap();
-            if rep.gone {
-                return 0;
-            }
-            rep.have_reply = false;
-        }
-        if !self.send_async(msg) {
-            return 0;
-        }
-        let deadline = Instant::now() + self.rpc_timeout;
+        self.call_with_timeout(msg, self.rpc_timeout, true)
+    }
+
+    fn call_with_timeout(&self, msg: PvgFwdMessage, timeout: Duration, retire_on_timeout: bool) -> u64 {
+        // One deadline covers waiting behind a previous RPC (or an abandoned resume ACK),
+        // socket backpressure and the reply. A resume wait stays bounded without killing a
+        // helper that was merely busy on its control socket; normal RPCs still retire the
+        // connection after `self.rpc_timeout`.
+        let deadline = Instant::now() + timeout;
         let mut rep = self.shared.reply_lock.lock().unwrap();
-        while !rep.have_reply && !rep.gone && !self.shared.shutting_down.load(Ordering::Acquire) {
-            let now = Instant::now();
-            if now >= deadline {
-                drop(rep);
-                self.shared.mark_lost();
+        let mut sent = false;
+        loop {
+            if sent && let Some(value) = rep.reply.take() {
+                rep.in_flight = false;
+                self.shared.reply_cv.notify_all();
+                return value;
+            }
+            if rep.gone || self.is_gone() || self.shared.shutting_down.load(Ordering::Acquire) {
+                if sent {
+                    rep.in_flight = false;
+                    self.shared.reply_cv.notify_all();
+                }
                 return 0;
             }
-            let (next_rep, wait_res) =
-                self.shared.reply_cv.wait_timeout(rep, deadline.saturating_duration_since(now)).unwrap();
-            rep = next_rep;
-            if wait_res.timed_out() && !rep.have_reply {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if retire_on_timeout {
+                    // A late untagged REPLY must never satisfy the next request.
+                    rep.gone = true;
+                    rep.in_flight = false;
+                    drop(rep);
+                    self.shared.mark_lost();
+                    return 0;
+                }
+                if sent {
+                    // Leave the connection alive and have the I/O thread discard this
+                    // single late REPLY before any future RPC may send.
+                    rep.in_flight = false;
+                    rep.abandoned_replies = rep.abandoned_replies.saturating_add(1);
+                    self.shared.reply_cv.notify_all();
+                    return 0;
+                }
+                // Another RPC (or an earlier abandoned ACK) still occupies the reply slot.
+                // Fall back to an unflagged fire-and-forget message so the updated clock still
+                // arrives in FIFO order without adding another expected reply.
                 drop(rep);
-                self.shared.mark_lost();
+                let mut unflagged = msg;
+                unflagged.arg = 0;
+                let _ = self.send_async(unflagged);
                 return 0;
             }
-        }
-        if rep.have_reply {
-            let val = rep.reply;
-            rep.have_reply = false;
-            val
-        } else {
-            0
+            if !sent && !rep.in_flight && rep.abandoned_replies == 0 {
+                rep.in_flight = true;
+                drop(rep);
+                if !self.send_async(msg) {
+                    let mut rep = self.shared.reply_lock.lock().unwrap();
+                    rep.in_flight = false;
+                    self.shared.reply_cv.notify_all();
+                    return 0;
+                }
+                sent = true;
+                rep = self.shared.reply_lock.lock().unwrap();
+            } else {
+                rep = self.shared.reply_cv.wait_timeout(rep, left).unwrap().0;
+            }
         }
     }
 
-    fn send_clock(&self) -> bool {
-        let offset = (self.clock_offset)();
-        self.send_async(PvgFwdMessage { kind: PVG_FWD_CLOCK, a: offset, ..Default::default() })
+    fn clock_message(&self) -> PvgFwdMessage {
+        PvgFwdMessage { kind: PVG_FWD_CLOCK, a: (self.clock_offset)(), ..Default::default() }
     }
 
-    fn send_hostmem_gpa(&self, gpa: u64) -> bool {
-        if self.hostmem_size == 0 {
-            return true;
-        }
-        self.send_async(PvgFwdMessage {
-            kind: PVG_FWD_HOSTMEM_GPA,
-            a: gpa,
-            b: self.hostmem_size,
-            c: 0,
-            arg: 0,
-        })
+    fn hostmem_gpa_message(&self, gpa: u64) -> PvgFwdMessage {
+        PvgFwdMessage { kind: PVG_FWD_HOSTMEM_GPA, a: gpa, b: self.hostmem_size, ..Default::default() }
     }
 
     /// Returns whether BAR 2 is out of Stage-2. If not, `mapped` keeps its address for the next try.
@@ -577,7 +608,7 @@ impl PvgFwdPci {
         if let Ok(mut regs) = self.regs.lock() {
             self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
         }
-        self.tx.lock().ok().and_then(|s| s.try_clone().ok())
+        self.stream.try_clone().ok()
     }
 }
 
@@ -592,19 +623,17 @@ impl Drop for PvgFwdPci {
             // Stage-2 only borrows this memory, and the guest can still reach it.
             std::mem::forget(self.hostmem.take());
         }
-        // Always wake and join `pvg-fwd-rx` (even when `defer_socket_close` keeps `host.sock` open).
-        wake_raw_fd(self.rx_wake_write.as_raw_fd());
-        if !self.defer_socket_close.load(Ordering::Acquire)
-            && let Ok(tx) = self.tx.lock()
-        {
-            let _ = tx.shutdown(Shutdown::Both);
-        }
-        self.shared.mark_lost();
-        if let Ok(mut guard) = self.reader.lock()
-            && let Some(handle) = guard.take()
-        {
+        // Give a healthy peer the last queued frames, with a fixed deadline
+        // even if the socket stays full or is held open across hv_vm_destroy.
+        self.shared.tx.lock().unwrap().close_by = Some(Instant::now() + Duration::from_millis(100));
+        wake_raw_fd(self.wake_write.as_raw_fd());
+        if let Some(handle) = self.io_thread.take() {
             let _ = handle.join();
         }
+        if !self.defer_socket_close.load(Ordering::Acquire) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+        self.shared.mark_lost();
     }
 }
 
@@ -680,7 +709,7 @@ impl PciDevice for PvgFwdPci {
             (is_there, std::mem::replace(&mut regs.hostmem_gpa, gpa), gpa)
         };
         if prev != gpa {
-            let _ = self.send_hostmem_gpa(gpa);
+            self.send_async(self.hostmem_gpa_message(gpa));
         }
         is_there
     }
@@ -697,7 +726,7 @@ impl PciDevice for PvgFwdPci {
             (is_gone, std::mem::take(&mut regs.hostmem_gpa))
         };
         if prev != 0 {
-            let _ = self.send_hostmem_gpa(0);
+            self.send_async(self.hostmem_gpa_message(0));
         }
         is_gone
     }

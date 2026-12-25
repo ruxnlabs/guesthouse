@@ -165,3 +165,119 @@ fn signal_relay_vmm_pid_file_tracks_live_vmm_and_fires_on_vmm_exit() {
     assert!(rx1.recv_timeout(Duration::from_secs(2)).is_ok(), "relay must fire once VMM PID exits");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const HELPER_SUBCMD_ENV: &str = "GH_KOSM_HELPER_RUN_SUBCMD";
+
+#[test]
+fn jailed_usb_helper_and_fs_supervisor_start_serve_and_unlink_on_sigterm() {
+    use kosm_bus_host::UsbHelperClient;
+
+    let dir = PathBuf::from(format!("/tmp/gh-kh-sb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("share")).expect("mkdir");
+    let exe = std::env::current_exe().expect("current_exe");
+
+    // 1. Live Seatbelt-confined `usb-helper` with `--vmm-pid-file`.
+    let usb_sock = dir.join("usb-sup.sock");
+    let vmm_pid_file = dir.join("vmm.pid");
+    std::fs::write(&vmm_pid_file, format!("{}\n", std::process::id())).expect("write vmm.pid");
+    let mut usb_child = Command::new(&exe)
+        .args(["--exact", "macos::tests::jailed_helper_child_entry", "--nocapture"])
+        .env(HELPER_SUBCMD_ENV, "usb-helper")
+        .env("GH_TEST_SOCK", &usb_sock)
+        .env("GH_TEST_VMM_PID", &vmm_pid_file)
+        .spawn()
+        .expect("spawn usb-helper test child");
+
+    let dl = std::time::Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        match UsbHelperClient::connect(&usb_sock) {
+            Ok(c) => break c,
+            Err(_) if std::time::Instant::now() < dl => {
+                if let Some(st) = usb_child.try_wait().unwrap() {
+                    panic!("jailed usb-helper exited early before binding socket: {st}");
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => panic!("connect to jailed usb-helper failed: {e}"),
+        }
+    };
+    // Real IOKit open for nonexistent VID/PID inside Seatbelt must fail cleanly (not crash).
+    let open_err = client.open("usb-ffff-ffff-0xdeadbeef", 0xffff, 0xffff).unwrap_err();
+    assert!(open_err.contains("Could not open host USB device"), "unexpected error: {open_err}");
+    drop(client);
+
+    // SAFETY: `usb_child.id()` is our live child process.
+    assert_eq!(unsafe { libc::kill(usb_child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let st = usb_child.wait().expect("wait jailed usb-helper");
+    assert!(st.success(), "jailed usb-helper did not exit cleanly on SIGTERM: {st}");
+    assert!(!usb_sock.exists(), "jailed usb-helper must unlink usb-sup.sock inside Seatbelt");
+
+    // 2. Live Seatbelt-confined `fs-supervisor` with a 100-byte `/tmp/...` socket path
+    //    (which would exceed Darwin's 104-byte `sun_path` if expanded to `/private/tmp/...`
+    //    before binding) AND immediate SIGTERM after socket creation.
+    let pad_dir_name = format!("gh-long-{:074x}", std::process::id());
+    let long_dir = PathBuf::from("/tmp").join(&pad_dir_name);
+    let _ = std::fs::remove_dir_all(&long_dir);
+    std::fs::create_dir_all(&long_dir).expect("mkdir long_dir");
+    let fs_sock = long_dir.join("fsd-sup.sock");
+    assert!(
+        (97..=103).contains(&fs_sock.as_os_str().len()),
+        "test socket path {} must sit in 97..=103 bytes so /private expansion would fail",
+        fs_sock.display()
+    );
+    let share_dir = dir.join("share");
+    let mut fs_child = Command::new(&exe)
+        .args(["--exact", "macos::tests::jailed_helper_child_entry", "--nocapture"])
+        .env(HELPER_SUBCMD_ENV, "fs-supervisor")
+        .env("GH_TEST_SOCK", &fs_sock)
+        .env("GH_TEST_SHARE", &share_dir)
+        .spawn()
+        .expect("spawn fs-supervisor test child");
+
+    let dl = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::os::unix::net::UnixStream::connect(&fs_sock).is_ok() {
+            break;
+        }
+        if let Some(st) = fs_child.try_wait().unwrap() {
+            panic!("jailed fs-supervisor exited early before binding socket: {st}");
+        }
+        assert!(std::time::Instant::now() < dl, "timed out waiting for jailed fs-supervisor socket");
+        thread::sleep(Duration::from_millis(15));
+    }
+    // SAFETY: `fs_child.id()` is our live child process.
+    assert_eq!(unsafe { libc::kill(fs_child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let st = fs_child.wait().expect("wait jailed fs-supervisor");
+    assert!(st.success(), "jailed fs-supervisor did not exit cleanly on SIGTERM: {st}");
+    assert!(!fs_sock.exists(), "jailed fs-supervisor must unlink fsd-sup.sock inside Seatbelt");
+
+    let _ = std::fs::remove_dir_all(&long_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jailed_helper_child_entry() {
+    let Ok(mode) = std::env::var(HELPER_SUBCMD_ENV) else {
+        return;
+    };
+    let sock = std::env::var("GH_TEST_SOCK").expect("GH_TEST_SOCK");
+    let args = match mode.as_str() {
+        "usb-helper" => vec![
+            "usb-helper".to_owned(),
+            "--sock".to_owned(),
+            sock,
+            "--vmm-pid-file".to_owned(),
+            std::env::var("GH_TEST_VMM_PID").expect("GH_TEST_VMM_PID"),
+        ],
+        "fs-supervisor" => vec![
+            "fs-supervisor".to_owned(),
+            "--sock".to_owned(),
+            sock,
+            "--share-path".to_owned(),
+            std::env::var("GH_TEST_SHARE").expect("GH_TEST_SHARE"),
+        ],
+        other => panic!("unexpected mode {other}"),
+    };
+    run(&args).expect("jailed helper child run failed");
+}

@@ -625,6 +625,9 @@ fn run_client_session(
     stop_pipe: Arc<PipePair>,
     stopping: Arc<AtomicBool>,
 ) {
+    // On macOS, `accept()` on a non-blocking listener inherits `O_NONBLOCK`. Switch the
+    // accepted handshake socket back to blocking mode so `SO_RCVTIMEO`/`SO_SNDTIMEO` apply.
+    let _ = stream.set_nonblocking(false);
     let _ = set_sock_nosigpipe(stream.as_raw_fd());
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -675,6 +678,18 @@ fn run_client_session(
     let reply = encode_reply(STATUS_OK, backend.mtu(), backend.max_packet_size() as u32);
     if send_frame_with_opt_fd(stream.as_raw_fd(), &reply, Some(cli_fd.as_raw_fd())).is_err() {
         return;
+    }
+    // Keep `cli_fd` alive until the client finishes `recvmsg` and closes `stream` (bounded by
+    // `HANDSHAKE_TIMEOUT`), preventing XNU `unp_gc` from racing with an in-flight `SCM_RIGHTS`
+    // descriptor whose only reference is in the socket receive buffer and calling `sorflush` on it.
+    let mut eof_buf = [0u8; 1];
+    loop {
+        // SAFETY: `stream` has `HANDSHAKE_TIMEOUT` set and `eof_buf` is valid for 1 byte.
+        let rc = unsafe { libc::read(stream.as_raw_fd(), eof_buf.as_mut_ptr().cast(), eof_buf.len()) };
+        if rc < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        break;
     }
     drop(cli_fd);
     drop(stream);

@@ -198,6 +198,19 @@ pub struct Plan {
     /// Pre-bound local UDP `hostfwd` ports permitted to send loopback replies when
     /// [`Self::net_helper`] is enabled and [`Self::net_helper_allow_loopback`] is `false`.
     pub net_helper_udp_hostfwd_ports: Vec<u16>,
+    /// Bridged `net-helper` runtime hooks after `vmnet_start_interface` has already opened its
+    /// kernel packet channel before Seatbelt entry: permits `sysctl-read` only for
+    /// `kern.ipc.maxrecvmsgx` and `kern.ipc.maxsendmsgx` (used by `vmnet_read`/`vmnet_write`
+    /// batched `recvmsg_x`/`sendmsg_x`), with zero network creation/bind/connect rules.
+    pub net_helper_bridged: bool,
+    /// Out-of-process macOS `IOKit` USB helper runtime hooks (`usb-helper`): permits `IOKit`
+    /// USB device/interface service and user-client access, `iokit-get-properties`,
+    /// `com.apple.iokit.IOServiceAuthorizeAgent`, and loading `IOUSBLib.bundle`.
+    pub usb_helper: bool,
+    /// Out-of-process `fs-supervisor` runtime hooks: permits `com.apple.FSEvents` Mach lookup,
+    /// `/kfs_` POSIX shared memory (`CtrlShmRegion`), and self-signals, with zero `process-fork`
+    /// or `process-exec` (`guesthouse-fsd` is spawned by a pre-Seatbelt fixed-spec launcher).
+    pub fs_supervisor: bool,
     /// Virtual TPM 2.0 (`swtpm`) runtime hooks: read/map Apple system libraries (`/usr/lib`,
     /// `/System/Library`), `/dev/null` + `/dev/urandom` + `/dev/random` entropy, minimal
     /// `sysctl-read` for `dyld`/`libcrypto`, and self-signals, with zero IP networking.
@@ -221,6 +234,9 @@ impl Plan {
             net_helper_allow_loopback: false,
             net_helper_allow_loopback_dns: false,
             net_helper_udp_hostfwd_ports: Vec::new(),
+            net_helper_bridged: false,
+            usb_helper: false,
+            fs_supervisor: false,
             swtpm: false,
             services: Services::None,
         }
@@ -342,6 +358,25 @@ impl Plan {
             profile.line(r#"(allow ipc-posix-shm-read-data ipc-posix-shm-write-data ipc-posix-shm-read-metadata (ipc-posix-name-prefix "AudioIO"))"#);
             profile.line(r#"(allow file-read* (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
             profile.line(r#"(allow file-map-executable (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
+        }
+        if self.net_helper_bridged {
+            profile
+                .line(r#"(allow sysctl-read (sysctl-name "kern.ipc.maxrecvmsgx" "kern.ipc.maxsendmsgx"))"#);
+        }
+        if self.usb_helper {
+            profile.line(r#"(allow mach-lookup (global-name "com.apple.iokit.IOServiceAuthorizeAgent"))"#);
+            profile.line(r#"(allow iokit-get-properties)"#);
+            profile.line(r#"(allow iokit-open-service (iokit-registry-entry-class "IOUSBHostDevice" "IOUSBDevice" "IOUSBHostInterface" "IOUSBInterface"))"#);
+            profile.line(r#"(allow iokit-open-user-client (iokit-user-client-class "IOUSBDeviceUserClientV2" "IOUSBInterfaceUserClientV2" "IOUSBInterfaceUserClientV3" "IOUSBDeviceUserClient" "IOUSBInterfaceUserClient" "AppleUSBHostDeviceUserClient" "AppleUSBHostInterfaceUserClient" "AppleUSBHostFrameworkDeviceClient" "AppleUSBHostFrameworkInterfaceClient" "AppleUSBHostUserClient"))"#);
+            profile.line(r#"(allow file-read-metadata (literal "/") (literal "/System") (literal "/System/Library") (literal "/System/Library/Extensions"))"#);
+            profile.line(r#"(allow file-read* (subpath "/System/Library/Extensions") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/usr/lib"))"#);
+            profile.line(r#"(allow file-map-executable (subpath "/System/Library/Extensions") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/usr/lib"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.osversion" "kern.osrelease" "kern.ostype" "kern.osproductversion" "vm.pagesize"))"#);
+        }
+        if self.fs_supervisor {
+            profile.line(r#"(allow mach-lookup (global-name "com.apple.FSEvents"))"#);
+            profile.line(r#"(allow ipc-posix-shm-read-data ipc-posix-shm-write-data ipc-posix-shm-write-create ipc-posix-shm-write-unlink ipc-posix-shm-read-metadata (ipc-posix-name-prefix "/kfs_"))"#);
+            profile.line("(allow signal (target self))");
         }
         if self.swtpm {
             // Minimal dyld + Cryptex shared-cache bootstrap for a single `execv` inside `(deny default)`:

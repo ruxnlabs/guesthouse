@@ -189,20 +189,19 @@ impl PvgFwdPci {
                 {
                     return;
                 }
-                if !self.send_clock() {
-                    return;
-                }
-                {
-                    // Another vCPU may move BAR 2 meanwhile. What it sends must not come before this.
-                    let _order = self.hostmem_gpa_order.lock().unwrap();
-                    let gpa = self.regs.lock().unwrap().hostmem_gpa;
-                    if !self.send_hostmem_gpa(gpa) {
-                        return;
-                    }
-                }
-                let setup_msg =
+                // Sampling the clock can race a BAR move. Read the GPA afterwards
+                // and put all the frames on the queue in one operation.
+                let clock = self.clock_message();
+                let setup =
                     PvgFwdMessage { kind: PVG_FWD_SETUP_KOSM, arg: 0, a: kblock, b: devpage, c: kblock_size };
-                if !self.send_async(setup_msg) {
+                let _order = self.hostmem_gpa_order.lock().unwrap();
+                let queued = if self.hostmem_size == 0 {
+                    self.send_batch(&[clock, setup])
+                } else {
+                    let gpa = self.regs.lock().unwrap().hostmem_gpa;
+                    self.send_batch(&[clock, self.hostmem_gpa_message(gpa), setup])
+                };
+                if !queued {
                     return;
                 }
                 {

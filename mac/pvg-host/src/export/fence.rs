@@ -169,7 +169,9 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    fn recorder() -> (Arc<Mutex<Vec<(u64, bool)>>>, ShowTold) {
+    type ShowLog = Arc<Mutex<Vec<(u64, bool)>>>;
+
+    fn recorder() -> (ShowLog, ShowTold) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let log_c = Arc::clone(&log);
         let told: ShowTold = Arc::new(move |seq, ok| log_c.lock().unwrap().push((seq, ok)));

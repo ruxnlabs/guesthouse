@@ -40,6 +40,11 @@ pub const PVG_FWD_HOSTMEM_DISCARD_MAX: u64 = 64 * 1024 * 1024;
 pub const PVG_FWD_KOSM_READY_BIT: u64 = 1;
 pub const PVG_FWD_KOSM_ONLY_BIT: u64 = 2;
 pub const PVG_FWD_KOSM_HOSTMEM_BIT: u64 = 4;
+/// The helper can acknowledge publication of a live CLOCK on the device page.
+pub const PVG_FWD_KOSM_CLOCK_ACK_BIT: u64 = 8;
+
+/// CLOCK.arg requests a REPLY after publication. Startup and SETUP always use zero.
+pub const PVG_FWD_CLOCK_FLAG_ACK: u32 = 1;
 
 // BAR 4 Page 1 Kosmodrom register offsets (relative to Page 1 base 0x4000).
 pub const PVG_FWD_KOSM_ID: u64 = 0x00;

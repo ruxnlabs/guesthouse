@@ -97,7 +97,11 @@ fn greet(
             }
             // The firmware may show a picture of the first mode's size.
             let (width, height) = options.modes.first().map_or((0, 0), |&(width, height, _)| (width, height));
-            (&from_qemu).write_all(&transport::ready_alone(width.into(), height.into()))?;
+            (&from_qemu).write_all(&transport::ready_alone(
+                width.into(),
+                height.into(),
+                taker.clock_ack(),
+            ))?;
             let (message, file) = guest_ram::receive(&mut from_qemu)?;
             let (true, Some(file)) = (transport::is_doorbell(&message), file) else {
                 return Err(io::Error::other(
@@ -273,6 +277,27 @@ fn show_early(message: &[u8; MESSAGE_BYTES], memory: &GuestMemory, to_export: &S
     true
 }
 
+/// Only a live request has a reply socket. The keeper can replay a flagged
+/// CLOCK long after the previous helper answered it.
+///
+/// Always reply to a live flagged CLOCK even when no consumer is running yet
+/// (for instance right after `--resume` / `Bypass::left()`, a refused SETUP, or
+/// a dylib without `set_clock`): there is no live device page to be stale, and
+/// the stored offset will be published when the next SETUP starts a consumer.
+fn kosm_message(
+    kosm: &mut Bypass,
+    message: &[u8; MESSAGE_BYTES],
+    live: Option<&Mutex<UnixStream>>,
+) -> io::Result<()> {
+    let _outcome = kosm.message(message)?;
+    if let Some(to_qemu) = live
+        && transport::wants_clock_ack(message)
+    {
+        send(to_qemu, Answer::Reply(0))?;
+    }
+    Ok(())
+}
+
 /// Runs until QEMU goes, which is a guest's ordinary end.
 pub fn run(options: &Options) -> io::Result<()> {
     // The name first: one another process has already is a mistake to hear of before QEMU starts.
@@ -324,7 +349,7 @@ pub fn run(options: &Options) -> io::Result<()> {
     // the guest's kernel is told that its helper has gone, which is its cue to set up anew.
     for message in &later {
         if !show_early(message, &memory, &to_export) && !kosm.left(message) {
-            kosm.message(message);
+            kosm_message(&mut kosm, message, None)?;
         }
     }
     let mut waiting = [
@@ -401,9 +426,76 @@ pub fn run(options: &Options) -> io::Result<()> {
             }
             // This device has no registers of its own to read or write.
             Some(Request::Read(_) | Request::Write(..)) => send(&to_qemu, Answer::Reply(0))?,
-            None if kosm.message(&message) => {}
+            None => kosm_message(&mut kosm, &message, Some(&to_qemu))?,
             _ => return Err(io::Error::other("QEMU sent a message this process doesn't know")),
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use std::io::Read;
+
+    fn clock(offset: u64, arg: u32) -> [u8; MESSAGE_BYTES] {
+        let mut msg = [0; MESSAGE_BYTES];
+        msg[..4].copy_from_slice(&8u32.to_le_bytes());
+        msg[4..8].copy_from_slice(&arg.to_le_bytes());
+        msg[8..16].copy_from_slice(&offset.to_le_bytes());
+        msg
+    }
+
+    #[test]
+    fn only_a_live_flagged_clock_is_answered_and_only_after_publication() {
+        const PAGE: u64 = 0x4000_0000;
+        const BLOCK: u64 = PAGE + 0x4000;
+        const BYTES: u64 = 0x2_0000;
+        let memory = guesthouse_helper_mac::ram::for_test(PAGE, 0x3_0000);
+        let kernel = memory::Window::new(&memory, BLOCK, BYTES).unwrap();
+        kernel.word(8).unwrap().store(0x1_0600, Ordering::Relaxed);
+        kernel.word(12).unwrap().store(0x4000, Ordering::Relaxed);
+        let page = memory::Window::new(&memory, PAGE, 0x4000).unwrap();
+        let published = || {
+            let seq = page.word(384).unwrap().load(Ordering::Acquire);
+            let offset = page.word64(408).unwrap().load(Ordering::Acquire);
+            (seq, offset)
+        };
+        let mut kosm = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None);
+        let (helper, mut peer) = UnixStream::pair().unwrap();
+        let helper = Mutex::new(helper);
+        peer.set_nonblocking(true).unwrap();
+        // A keeper can replay the previous process's last flagged CLOCK
+        // before any new consumer starts. The offset is kept for SETUP.
+        kosm_message(&mut kosm, &clock(123, 1), None).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let mut setup = [0; MESSAGE_BYTES];
+        setup[..4].copy_from_slice(&7u32.to_le_bytes());
+        setup[8..16].copy_from_slice(&BLOCK.to_le_bytes());
+        setup[16..24].copy_from_slice(&PAGE.to_le_bytes());
+        setup[24..32].copy_from_slice(&BYTES.to_le_bytes());
+        kosm_message(&mut kosm, &setup, Some(&helper)).unwrap();
+        assert_eq!(published(), (2, 123));
+        kosm_message(&mut kosm, &clock(456, 0), Some(&helper)).unwrap();
+        assert_eq!(published(), (4, 456));
+        assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        kosm_message(&mut kosm, &clock(789, 1), Some(&helper)).unwrap();
+        let mut reply = [0; MESSAGE_BYTES];
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(Answer::read(&reply), Some(Answer::Reply(0)));
+        assert_eq!(published(), (6, 789));
+        // Replay must stay silent even when the update could be published.
+        kosm_message(&mut kosm, &clock(999, 1), None).unwrap();
+        assert_eq!(published(), (8, 999));
+        assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        // After reset or `--resume` (`left()`), no consumer is running yet. A live flagged
+        // CLOCK must still reply cleanly and store the offset for the next SETUP.
+        kosm.reset();
+        assert!(kosm.left(&setup));
+        kosm_message(&mut kosm, &clock(1000, 1), Some(&helper)).unwrap();
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(Answer::read(&reply), Some(Answer::Reply(0)));
+        kosm_message(&mut kosm, &setup, Some(&helper)).unwrap();
+        assert_eq!(published(), (10, 1000));
     }
 }
 

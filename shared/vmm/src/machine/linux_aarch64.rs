@@ -17,6 +17,7 @@ use crate::devices::fw_cfg::{
     MAX_CMDLINE_BYTES, MAX_INITRD_BYTES, MAX_KERNEL_BYTES, ofw_pci_nvme_path, ofw_pci_sata_path,
     ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
 };
+use crate::devices::log_writer::LogWriter;
 use crate::devices::pl011::DEFAULT_CONSOLE_LOG_MAX_BYTES;
 use crate::devices::ramfb::{RamFb, RamFbFrameSink};
 use crate::devices::{
@@ -75,6 +76,21 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// The PL011's end of the console log. A vCPU writes to it with the UART's lock held, so it never waits for the disk.
+struct ConsoleLog(Arc<LogWriter<CappedLog>>);
+
+impl Write for ConsoleLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        bytes.iter().for_each(|&byte| self.0.say(byte));
+        Ok(bytes.len())
+    }
+
+    /// Asked for after each line. [`Arm64KvmAssembledTopology::flush_console`] is what waits.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct Arm64KvmPlatformDeps {
     pub mem: Arc<GuestMemory>,
     pub irq: Arc<dyn IrqChip>,
@@ -94,6 +110,8 @@ pub struct Arm64KvmAssembledTopology {
     pub fw_cfg: Arc<FwCfg>,
     pub ramfb: Option<Arc<RamFb>>,
     pub pl011: Arc<Pl011>,
+    /// What `pl011` says, on its way to the disk.
+    console_log: Option<Arc<LogWriter<CappedLog>>>,
     pub pl031: Arc<Pl031>,
     pub ged: Arc<Ged>,
     pub acpi_ged: Option<Arc<AcpiGed>>,
@@ -117,7 +135,11 @@ pub struct Arm64KvmAssembledTopology {
 }
 
 impl Arm64KvmAssembledTopology {
+    /// Not before the process has locked itself in, as the threads must be confined as well.
     pub fn start_workers(&self) -> Result<(), String> {
+        if let Some(log) = &self.console_log {
+            log.start().map_err(|e| format!("console log: {e}"))?;
+        }
         if let Some(dev) = &self.nvfwd {
             dev.start_worker().map_err(|e| format!("nvfwd: {e}"))?;
         }
@@ -133,6 +155,14 @@ impl Arm64KvmAssembledTopology {
         net_cards::start(&self.net_cards).map_err(|e| format!("virtio-net: {e}"))
     }
 
+    /// Has the log take all that the guest has said, also a line that isn't whole. Waits for the disk, but not for ever.
+    fn flush_console(&self) {
+        self.pl011.flush();
+        if self.console_log.as_ref().is_some_and(|log| !log.flush()) {
+            eprintln!("guesthouse-vmm: the end of the console log could not be written");
+        }
+    }
+
     fn flush(&self) -> Result<(), String> {
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
         let mut errors =
@@ -142,7 +172,7 @@ impl Arm64KvmAssembledTopology {
         {
             errors.push(format!("NVRAM: {e}"));
         }
-        self.pl011.flush();
+        self.flush_console();
         if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
     }
 
@@ -162,7 +192,7 @@ impl Drop for Arm64KvmAssembledTopology {
         self.nvfwd.iter().for_each(|device| device.shutdown());
         self.virtio_gpu.iter().for_each(|device| device.shutdown());
         self.virtio_serial.iter().for_each(|device| device.shutdown());
-        self.pl011.flush();
+        self.flush_console();
         if let Some(rom) = &self.pflash0
             && let Err(e) = self.stage2.unmap(PFLASH0_BASE, rom.size())
         {
@@ -326,9 +356,10 @@ pub fn assemble_arm64_kvm_platform(
         .map(|path| CappedLog::start(&path, DEFAULT_CONSOLE_LOG_MAX_BYTES))
         .transpose()
         .map_err(|e| format!("PL011 console: {e}"))?
-        .map(|log| Box::new(log) as Box<dyn Write + Send>);
+        .map(|log| Arc::new(LogWriter::new(log)));
+    let uart_log = console_log.clone().map(|log| Box::new(ConsoleLog(log)) as Box<dyn Write + Send>);
     // The file holds itself to its size.
-    let pl011 = Arc::new(Pl011::with_writer_and_cap(deps.irq.clone(), console_log, u64::MAX));
+    let pl011 = Arc::new(Pl011::with_writer_and_cap(deps.irq.clone(), uart_log, u64::MAX));
     let serial_tx = cfg.serial_sock.as_ref().map(|_| Arc::new(SerialTx::default()));
     // UTC for Windows guests as well. See the RTC of the x86_64 machine for the reason.
     let pl031 = Arc::new(Pl031::new(deps.irq.clone(), 0));
@@ -518,6 +549,7 @@ pub fn assemble_arm64_kvm_platform(
         fw_cfg,
         ramfb,
         pl011,
+        console_log,
         pl031,
         ged,
         acpi_ged,

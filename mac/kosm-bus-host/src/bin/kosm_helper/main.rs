@@ -93,7 +93,7 @@ mod macos {
 
     use kosm_bus_host::net::{OnlyThrough, OutboundInterface, Reach};
     use kosm_bus_host::{
-        AudioHelperConfig, AudioHelperServer, BoundNetHelper, BoundUsbHelper, FsConfig, FsdSupervisor,
+        AudioHelperConfig, AudioHelperServer, BoundFsdSupervisor, BoundNetHelper, BoundUsbHelper, FsConfig,
         FsdSupervisorConfig, IokitUsbBackend, NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd,
         UsbHelperConfig,
     };
@@ -169,53 +169,16 @@ Subcommands:
         read_live_vmm_pid(pid_file) == Some(vmm_pid)
     }
 
-    pub(crate) struct SignalRelay {
-        write_fd: OwnedFd,
-        thread: Option<thread::JoinHandle<()>>,
+    /// Pre-armed signal pipe and handlers installed BEFORE socket bind / Seatbelt entry so an
+    /// early `SIGTERM`/`SIGINT` right after a client sees the socket is safely queued in the pipe
+    /// instead of terminating with `SIG_DFL` (exit 143) before `SignalRelay` spawns its watcher.
+    struct ArmedSignalRelay {
+        read_fd: Option<OwnedFd>,
+        write_fd: Option<OwnedFd>,
     }
 
-    impl SignalRelay {
-        #[cfg(test)]
-        pub(crate) fn install<F>(initial_ppid: libc::pid_t, on_signal: F) -> Result<Self, String>
-        where
-            F: FnOnce() + Send + 'static,
-        {
-            Self::install_inner(initial_ppid, || false, None, on_signal)
-        }
-
-        pub(crate) fn install_guarded<K, F>(
-            initial_ppid: libc::pid_t,
-            keep_alive: K,
-            on_signal: F,
-        ) -> Result<Self, String>
-        where
-            K: Fn() -> bool + Send + 'static,
-            F: FnOnce() + Send + 'static,
-        {
-            Self::install_inner(initial_ppid, keep_alive, None, on_signal)
-        }
-
-        fn install_with_vmm_pid_file<F>(
-            initial_ppid: libc::pid_t,
-            vmm_pid_file: Option<PathBuf>,
-            on_signal: F,
-        ) -> Result<Self, String>
-        where
-            F: FnOnce() + Send + 'static,
-        {
-            Self::install_inner(initial_ppid, || false, vmm_pid_file, on_signal)
-        }
-
-        fn install_inner<K, F>(
-            initial_ppid: libc::pid_t,
-            keep_alive: K,
-            vmm_pid_file: Option<PathBuf>,
-            on_signal: F,
-        ) -> Result<Self, String>
-        where
-            K: Fn() -> bool + Send + 'static,
-            F: FnOnce() + Send + 'static,
-        {
+    impl ArmedSignalRelay {
+        fn arm() -> Result<Self, String> {
             let mut fds = [0 as libc::c_int; 2];
             // SAFETY: `fds` is a valid 2-element array.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -233,11 +196,136 @@ Subcommands:
                 libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
                 libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
             }
+            SIG_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
+            // SAFETY: `on_term_signal` only calls async-signal-safe `write(2)`.
+            unsafe {
+                libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            }
+            Ok(Self { read_fd: Some(read_fd), write_fd: Some(write_fd) })
+        }
+
+        fn start_guarded<K, F>(
+            self,
+            initial_ppid: libc::pid_t,
+            keep_alive: K,
+            on_signal: F,
+        ) -> Result<SignalRelay, String>
+        where
+            K: Fn() -> bool + Send + 'static,
+            F: FnOnce() + Send + 'static,
+        {
+            self.start_inner(initial_ppid, keep_alive, None, on_signal)
+        }
+
+        fn start_with_vmm_pid_file<F>(
+            self,
+            initial_ppid: libc::pid_t,
+            vmm_pid_file: Option<PathBuf>,
+            on_signal: F,
+        ) -> Result<SignalRelay, String>
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            self.start_inner(initial_ppid, || false, vmm_pid_file, on_signal)
+        }
+
+        fn start_inner<K, F>(
+            mut self,
+            initial_ppid: libc::pid_t,
+            keep_alive: K,
+            vmm_pid_file: Option<PathBuf>,
+            on_signal: F,
+        ) -> Result<SignalRelay, String>
+        where
+            K: Fn() -> bool + Send + 'static,
+            F: FnOnce() + Send + 'static,
+        {
+            let read_fd = self.read_fd.take().expect("armed read_fd");
+            let write_fd = self.write_fd.take().expect("armed write_fd");
+            SignalRelay::start_with_pipe(read_fd, write_fd, initial_ppid, keep_alive, vmm_pid_file, on_signal)
+        }
+    }
+
+    impl Drop for ArmedSignalRelay {
+        fn drop(&mut self) {
+            if self.write_fd.is_some() {
+                SIG_PIPE_WR.store(-1, Ordering::Release);
+                // SAFETY: restoring default handlers on early startup error is safe.
+                unsafe {
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                }
+            }
+        }
+    }
+
+    pub(crate) struct SignalRelay {
+        write_fd: OwnedFd,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl SignalRelay {
+        #[cfg(test)]
+        fn install<F>(initial_ppid: libc::pid_t, on_signal: F) -> Result<Self, String>
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            ArmedSignalRelay::arm()?.start_inner(initial_ppid, || false, None, on_signal)
+        }
+
+        pub(crate) fn install_guarded<K, F>(
+            initial_ppid: libc::pid_t,
+            keep_alive: K,
+            on_signal: F,
+        ) -> Result<Self, String>
+        where
+            K: Fn() -> bool + Send + 'static,
+            F: FnOnce() + Send + 'static,
+        {
+            ArmedSignalRelay::arm()?.start_guarded(initial_ppid, keep_alive, on_signal)
+        }
+
+        #[cfg(test)]
+        fn install_with_vmm_pid_file<F>(
+            initial_ppid: libc::pid_t,
+            vmm_pid_file: Option<PathBuf>,
+            on_signal: F,
+        ) -> Result<Self, String>
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            ArmedSignalRelay::arm()?.start_with_vmm_pid_file(initial_ppid, vmm_pid_file, on_signal)
+        }
+
+        fn start_with_pipe<K, F>(
+            read_fd: OwnedFd,
+            write_fd: OwnedFd,
+            initial_ppid: libc::pid_t,
+            keep_alive: K,
+            vmm_pid_file: Option<PathBuf>,
+            on_signal: F,
+        ) -> Result<Self, String>
+        where
+            K: Fn() -> bool + Send + 'static,
+            F: FnOnce() + Send + 'static,
+        {
+            // Restore default handlers if kqueue/thread setup fails before `SignalRelay` owns them.
+            let cleanup_on_err = |err: String| {
+                SIG_PIPE_WR.store(-1, Ordering::Release);
+                // SAFETY: restoring default handlers is safe.
+                unsafe {
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                }
+                err
+            };
 
             // SAFETY: `kqueue` takes no arguments and returns a new fd or -1.
             let raw_kq = unsafe { libc::kqueue() };
             if raw_kq < 0 {
-                return Err(format!("kqueue failed: {}", std::io::Error::last_os_error()));
+                return Err(cleanup_on_err(format!("kqueue failed: {}", std::io::Error::last_os_error())));
             }
             // SAFETY: `raw_kq` was returned by `kqueue`.
             let kq_fd = unsafe { OwnedFd::from_raw_fd(raw_kq) };
@@ -259,7 +347,10 @@ Subcommands:
                 libc::kevent(kq_fd.as_raw_fd(), &pipe_kev, 1, std::ptr::null_mut(), 0, std::ptr::null())
             } < 0
             {
-                return Err(format!("kevent add signal pipe failed: {}", std::io::Error::last_os_error()));
+                return Err(cleanup_on_err(format!(
+                    "kevent add signal pipe failed: {}",
+                    std::io::Error::last_os_error()
+                )));
             }
 
             // Watch parent process exit via macOS `EVFILT_PROC` (`NOTE_EXIT`) so a `SIGKILL`
@@ -283,7 +374,7 @@ Subcommands:
                     if err.raw_os_error() == Some(libc::ESRCH) {
                         parent_dead = true;
                     } else {
-                        return Err(format!("kevent add parent watcher failed: {err}"));
+                        return Err(cleanup_on_err(format!("kevent add parent watcher failed: {err}")));
                     }
                 } else {
                     // Close the race window where the parent died right before `EVFILT_PROC`
@@ -389,15 +480,8 @@ Subcommands:
                         }
                     }
                 })
-                .map_err(|e| format!("spawn signal thread: {e}"))?;
+                .map_err(|e| cleanup_on_err(format!("spawn signal thread: {e}")))?;
 
-            SIG_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
-            // SAFETY: `on_term_signal` only calls async-signal-safe `write(2)`.
-            unsafe {
-                libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
-                libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
-                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-            }
             Ok(Self { write_fd, thread: Some(thread) })
         }
     }
@@ -555,12 +639,27 @@ Subcommands:
         if socket_path.as_os_str().is_empty() || share_path.as_os_str().is_empty() {
             return Err("fs-supervisor requires --sock <path> and --share-path <path>".to_owned());
         }
+        let resolved_fsd_bin =
+            match fsd_bin {
+                Some(path) => Some(std::fs::canonicalize(&path).map_err(|e| {
+                    format!("fs-supervisor: canonicalize --fsd-bin '{}': {e}", path.display())
+                })?),
+                None => std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("guesthouse-fsd")))
+                    .filter(|p| p.is_file())
+                    .and_then(|p| std::fs::canonicalize(p).ok()),
+            };
 
-        let sup = FsdSupervisor::start_single_session(FsdSupervisorConfig {
+        let armed_sig = ArmedSignalRelay::arm()?;
+        // Pre-bind `fsd-sup.sock` (preserving caller's short path under Darwin's 104-byte
+        // `sun_path`), detach the pre-Seatbelt fixed-spec `guesthouse-fsd` launcher while
+        // single-threaded, then enter Seatbelt with zero `process-fork`/`process-exec` rules.
+        let mut bound = BoundFsdSupervisor::bind(FsdSupervisorConfig {
             socket_path,
             fs: FsConfig {
                 share_path,
-                fsd_bin,
+                fsd_bin: resolved_fsd_bin,
                 tag,
                 cache_ms,
                 writable,
@@ -570,12 +669,24 @@ Subcommands:
                 fs_supervisor_socket: None,
             },
         })
-        .map_err(|e| format!("start FsdSupervisor: {e}"))?;
+        .map_err(|e| format!("bind FsdSupervisor: {e}"))?;
+
+        if jail_wanted() {
+            bound.detach_launcher().map_err(|e| format!("detach fsd launcher: {e}"))?;
+            let unlink_sock = canonicalize_parent(bound.socket_path().to_path_buf());
+            let unlink_refs = [unlink_sock.as_path()];
+            let plan =
+                guesthouse_jail::macos::plans::fs_supervisor(bound.canonical_share_path(), &unlink_refs)
+                    .map_err(|e| format!("build fs_supervisor Seatbelt plan: {e}"))?;
+            guesthouse_jail::macos::apply(&plan)
+                .map_err(|e| format!("apply fs_supervisor Seatbelt plan: {e}"))?;
+        }
+
+        let sup = bound.start_single_session().map_err(|e| format!("start FsdSupervisor: {e}"))?;
 
         let stop = sup.stop_notifier();
         let connected = sup.vmm_connected_flag();
-        let _sig =
-            SignalRelay::install_guarded(initial_ppid, move || connected.load(Ordering::Acquire), stop)?;
+        let _sig = armed_sig.start_guarded(initial_ppid, move || connected.load(Ordering::Acquire), stop)?;
         sup.wait().map_err(|e| format!("run fs-supervisor: {e}"))
     }
 
@@ -615,9 +726,8 @@ Subcommands:
         if cfg.socket_path.as_os_str().is_empty() {
             return Err("audio-helper requires --sock <path>".to_owned());
         }
-        cfg.socket_path = canonicalize_parent(cfg.socket_path);
-        cfg.mic_socket_path = cfg.mic_socket_path.map(canonicalize_parent);
 
+        let armed_sig = ArmedSignalRelay::arm()?;
         // Pre-bind audio-sup.sock (+ optional mic.sock) BEFORE entering Seatbelt.
         let bound = AudioHelperServer::bind(cfg).map_err(|e| format!("bind audio-helper: {e}"))?;
         // Pre-warm CoreFoundation's main bundle before Seatbelt so CoreAudio's `AudioUnitInitialize`
@@ -631,9 +741,9 @@ Subcommands:
                 let _ = get_main();
             }
         }
-        let mut unlink_owned = vec![bound.socket_path().to_path_buf()];
+        let mut unlink_owned = vec![canonicalize_parent(bound.socket_path().to_path_buf())];
         if let Some(mic) = bound.mic_socket_path() {
-            unlink_owned.push(mic.to_path_buf());
+            unlink_owned.push(canonicalize_parent(mic.to_path_buf()));
         }
         if jail_wanted() {
             let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
@@ -645,7 +755,7 @@ Subcommands:
 
         let stop = bound.stop_handle();
         let connected = bound.vmm_connected_flag();
-        let _sig = SignalRelay::install_guarded(
+        let _sig = armed_sig.start_guarded(
             initial_ppid,
             move || connected.load(Ordering::Acquire),
             move || stop.stop(),
@@ -739,35 +849,32 @@ Subcommands:
         } else {
             Reach::Anywhere
         };
-        socket_path = canonicalize_parent(socket_path);
-        ctl_socket_path = ctl_socket_path.map(canonicalize_parent);
         for fwd in &mut net.guest_fwds {
             fwd.unix_path = canonicalize_parent(std::mem::take(&mut fwd.unix_path));
         }
 
+        let armed_sig = ArmedSignalRelay::arm()?;
         let guestfwd_paths: Vec<PathBuf> = net.guest_fwds.iter().map(|g| g.unix_path.clone()).collect();
         // Pre-bind net-sup.sock, optional net-ctl.sock, and all TCP/UDP hostfwd listeners (or
         // open vmnet-bridged / SCM_RIGHTS vmnet-bridge FD) BEFORE entering Seatbelt.
-        let (mut bound, sandboxable_bridge) = if let Some(ifname) = bridge_interface.as_deref() {
-            let (backend, sandboxable) = kosm_bus_host::net::vmnet_fd::FdBridgedBackend::open_with_fallback(
+        let mut bound = if let Some(ifname) = bridge_interface.as_deref() {
+            let (backend, _sandboxable) = kosm_bus_host::net::vmnet_fd::FdBridgedBackend::open_with_fallback(
                 ifname,
                 vmnet_helper_sock.as_deref(),
             )
             .map_err(|e| format!("open bridged interface '{ifname}': {e}"))?;
-            let bound = BoundNetHelper::bind_with_bridged(
+            BoundNetHelper::bind_with_bridged(
                 NetHelperConfig { socket_path, net, bridge_interface: Some(ifname.to_owned()) },
                 backend,
             )
-            .map_err(|e| format!("bind net-helper: {e}"))?;
-            (bound, sandboxable)
+            .map_err(|e| format!("bind net-helper: {e}"))?
         } else {
-            let bound = BoundNetHelper::bind_with_reach_and_ctl(
+            BoundNetHelper::bind_with_reach_and_ctl(
                 NetHelperConfig { socket_path, net, bridge_interface: None },
                 reach,
                 ctl_socket_path,
             )
-            .map_err(|e| format!("bind net-helper: {e}"))?;
-            (bound, false)
+            .map_err(|e| format!("bind net-helper: {e}"))?
         };
         if let Some(sock) = dns_watch_sock {
             let sock = canonicalize_parent(sock);
@@ -779,35 +886,38 @@ Subcommands:
             let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
             bound = bound.with_dns_watch(owned).map_err(|e| format!("attach --dns-watch-fd: {e}"))?;
         }
-        // Direct vmnet.framework mode uses XPC inside net-helper while guesthouse-vmm stays
-        // Seatbelt-confined; SCM_RIGHTS fd-bridged mode only uses its pre-opened SOCK_DGRAM FD so
-        // net-helper enters Seatbelt too.
-        if jail_wanted() && (!bound.is_bridged() || sandboxable_bridge) {
-            let mut unlink_refs = vec![bound.socket_path()];
+        if jail_wanted() {
+            let mut unlink_owned = vec![canonicalize_parent(bound.socket_path().to_path_buf())];
             if let Some(ctl) = bound.ctl_socket_path() {
-                unlink_refs.push(ctl);
+                unlink_owned.push(canonicalize_parent(ctl.to_path_buf()));
             }
-            let guestfwd_refs: Vec<&Path> = guestfwd_paths.iter().map(PathBuf::as_path).collect();
-            let udp_ports: Vec<u16> = bound
-                .bound_hostfwd_ports()
-                .into_iter()
-                .filter_map(|(port, udp)| udp.then_some(port))
-                .collect();
-            let plan = guesthouse_jail::macos::plans::net_helper_with_policy(
-                &unlink_refs,
-                &guestfwd_refs,
-                bound.host_loopback(),
-                bound.uses_loopback_dns(),
-            )
-            .map_err(|e| format!("build net_helper Seatbelt plan: {e}"))?
-            .with_net_helper_udp_hostfwd_ports(&udp_ports);
+            let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
+            let plan = if bound.is_bridged() {
+                guesthouse_jail::macos::plans::net_helper_bridged(&unlink_refs)
+                    .map_err(|e| format!("build net_helper_bridged Seatbelt plan: {e}"))?
+            } else {
+                let guestfwd_refs: Vec<&Path> = guestfwd_paths.iter().map(PathBuf::as_path).collect();
+                let udp_ports: Vec<u16> = bound
+                    .bound_hostfwd_ports()
+                    .into_iter()
+                    .filter_map(|(port, udp)| udp.then_some(port))
+                    .collect();
+                guesthouse_jail::macos::plans::net_helper_with_policy(
+                    &unlink_refs,
+                    &guestfwd_refs,
+                    bound.host_loopback(),
+                    bound.uses_loopback_dns(),
+                )
+                .map_err(|e| format!("build net_helper Seatbelt plan: {e}"))?
+                .with_net_helper_udp_hostfwd_ports(&udp_ports)
+            };
             guesthouse_jail::macos::apply(&plan)
                 .map_err(|e| format!("apply net_helper Seatbelt plan: {e}"))?;
         }
 
         let stop = bound.stop_handle();
         let is_connected = bound.is_vmm_connected_fn();
-        let _sig = SignalRelay::install_guarded(initial_ppid, is_connected, move || stop.stop())?;
+        let _sig = armed_sig.start_guarded(initial_ppid, is_connected, move || stop.stop())?;
         bound.run().map_err(|e| format!("run net-helper: {e}"))
     }
 
@@ -828,12 +938,20 @@ Subcommands:
         if socket_path.as_os_str().is_empty() {
             return Err("usb-helper requires --sock <path>".to_owned());
         }
-        socket_path = canonicalize_parent(socket_path);
+        let armed_sig = ArmedSignalRelay::arm()?;
         let backend = std::sync::Arc::new(IokitUsbBackend::new());
         let bound = BoundUsbHelper::bind(UsbHelperConfig { socket_path, backend })
             .map_err(|e| format!("bind usb-helper: {e}"))?;
+        if jail_wanted() {
+            let unlink_sock = canonicalize_parent(bound.socket_path().to_path_buf());
+            let unlink_refs = [unlink_sock.as_path()];
+            let plan = guesthouse_jail::macos::plans::usb_helper(&unlink_refs, vmm_pid_file.as_deref())
+                .map_err(|e| format!("build usb_helper Seatbelt plan: {e}"))?;
+            guesthouse_jail::macos::apply(&plan)
+                .map_err(|e| format!("apply usb_helper Seatbelt plan: {e}"))?;
+        }
         let stop = bound.stop_handle();
-        let _sig = SignalRelay::install_with_vmm_pid_file(initial_ppid, vmm_pid_file, move || stop.stop())?;
+        let _sig = armed_sig.start_with_vmm_pid_file(initial_ppid, vmm_pid_file, move || stop.stop())?;
         bound.run().map_err(|e| format!("run usb-helper: {e}"))
     }
 
