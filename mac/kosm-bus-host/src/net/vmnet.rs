@@ -21,6 +21,8 @@ const VMNET_TOO_MANY_PACKETS: u32 = 1008;
 const VMNET_SHARING_SERVICE_BUSY: u32 = 1009;
 const VMNET_NOT_AUTHORIZED: u32 = 1010;
 
+const VMNET_WRITE_BATCH_CHUNK: usize = 64;
+
 #[repr(C)]
 struct GhVmnetHandle {
     _private: [u8; 0],
@@ -38,6 +40,21 @@ unsafe extern "C" {
     fn gh_vmnet_read(handle: *mut GhVmnetHandle, buf: *mut u8, buf_len: usize, out_status: *mut u32)
     -> isize;
     fn gh_vmnet_write(handle: *mut GhVmnetHandle, buf: *const u8, len: usize, out_status: *mut u32) -> c_int;
+    fn gh_vmnet_read_batch(
+        handle: *mut GhVmnetHandle,
+        buf: *mut u8,
+        slot_len: usize,
+        max_pkts: usize,
+        out_lens: *mut usize,
+        out_status: *mut u32,
+    ) -> isize;
+    fn gh_vmnet_write_batch(
+        handle: *mut GhVmnetHandle,
+        bufs: *const *const u8,
+        lens: *const usize,
+        count: usize,
+        out_status: *mut u32,
+    ) -> isize;
     fn gh_vmnet_close(handle: *mut GhVmnetHandle);
 }
 
@@ -174,6 +191,76 @@ impl BridgedBackend for VmnetBridgedBackend {
         Ok(())
     }
 
+    fn read_packets_batch(
+        &mut self,
+        buf: &mut [u8],
+        slot_len: usize,
+        lengths: &mut [usize],
+    ) -> io::Result<usize> {
+        if lengths.is_empty() {
+            return Ok(0);
+        }
+        if slot_len == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "vmnet batch slot_len must be non-zero"));
+        }
+        let max_pkts = lengths.len().min(buf.len() / slot_len);
+        if max_pkts == 0 {
+            return Ok(0);
+        }
+        let mut status: u32 = VMNET_SUCCESS;
+        // SAFETY: `self.handle` is a live handle returned by `gh_vmnet_open_bridged`, `buf`
+        // holds at least `max_pkts * slot_len` writable bytes, and `lengths` holds at least
+        // `max_pkts` writable `usize` entries.
+        let n = unsafe {
+            gh_vmnet_read_batch(
+                self.handle,
+                buf.as_mut_ptr(),
+                slot_len,
+                max_pkts,
+                lengths.as_mut_ptr(),
+                &mut status,
+            )
+        };
+        if n < 0 {
+            return Err(vmnet_error("read_batch", None, status));
+        }
+        Ok((n as usize).min(max_pkts))
+    }
+
+    fn write_packets_batch(&mut self, frames: &[&[u8]]) -> io::Result<usize> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        let mut ptrs = [std::ptr::null::<u8>(); VMNET_WRITE_BATCH_CHUNK];
+        let mut lens = [0usize; VMNET_WRITE_BATCH_CHUNK];
+
+        for chunk in frames.chunks(VMNET_WRITE_BATCH_CHUNK) {
+            for (i, frame) in chunk.iter().enumerate() {
+                ptrs[i] = frame.as_ptr();
+                lens[i] = frame.len();
+            }
+            let mut status: u32 = VMNET_SUCCESS;
+            // SAFETY: `self.handle` is a live handle returned by `gh_vmnet_open_bridged`,
+            // and `ptrs[..chunk.len()]` / `lens[..chunk.len()]` point to valid frame slices.
+            let n = unsafe {
+                gh_vmnet_write_batch(self.handle, ptrs.as_ptr(), lens.as_ptr(), chunk.len(), &mut status)
+            };
+            if n < 0 {
+                if total > 0 {
+                    return Ok(total);
+                }
+                return Err(vmnet_error("write_batch", None, status));
+            }
+            let wrote = (n as usize).min(chunk.len());
+            total += wrote;
+            if wrote < chunk.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     #[inline]
     fn max_packet_size(&self) -> usize {
         self.max_packet_size
@@ -210,5 +297,58 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("vmnet"), "expected descriptive vmnet error, got: {msg}");
+    }
+
+    #[test]
+    fn batch_shims_validate_zero_counts_null_handles_and_overflow() {
+        let mut status = 0u32;
+        let mut buf = [0u8; 64];
+        let mut lens = [0usize; 2];
+
+        // Zero-count batches succeed immediately without dereferencing handle.
+        // SAFETY: zero counts return before dereferencing any pointer.
+        let r0 = unsafe {
+            gh_vmnet_read_batch(std::ptr::null_mut(), buf.as_mut_ptr(), 32, 0, lens.as_mut_ptr(), &mut status)
+        };
+        assert_eq!(r0, 0);
+        assert_eq!(status, VMNET_SUCCESS);
+
+        // SAFETY: zero counts return before dereferencing any pointer.
+        let w0 = unsafe {
+            gh_vmnet_write_batch(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), 0, &mut status)
+        };
+        assert_eq!(w0, 0);
+        assert_eq!(status, VMNET_SUCCESS);
+
+        // Non-zero batches reject null handles and slot_len*max_pkts overflow cleanly.
+        // SAFETY: null handle triggers immediate argument rejection.
+        let r_null = unsafe {
+            gh_vmnet_read_batch(std::ptr::null_mut(), buf.as_mut_ptr(), 32, 2, lens.as_mut_ptr(), &mut status)
+        };
+        assert_eq!(r_null, -1);
+        assert_eq!(status, VMNET_INVALID_ARGUMENT);
+
+        // SAFETY: null handle triggers immediate argument rejection.
+        let r_ovf = unsafe {
+            gh_vmnet_read_batch(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                usize::MAX / 2 + 1,
+                2,
+                lens.as_mut_ptr(),
+                &mut status,
+            )
+        };
+        assert_eq!(r_ovf, -1);
+        assert_eq!(status, VMNET_INVALID_ARGUMENT);
+
+        let ptrs = [buf.as_ptr()];
+        let wlens = [buf.len()];
+        // SAFETY: null handle triggers immediate argument rejection.
+        let w_null = unsafe {
+            gh_vmnet_write_batch(std::ptr::null_mut(), ptrs.as_ptr(), wlens.as_ptr(), 1, &mut status)
+        };
+        assert_eq!(w_null, -1);
+        assert_eq!(status, VMNET_INVALID_ARGUMENT);
     }
 }
