@@ -21,7 +21,7 @@ case $out in /*) ;; *) out=$PWD/$out ;; esac
 cd "$here/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 # The same minimum as the app. The Objective-C files that build.rs compiles take it from here too.
-export MACOSX_DEPLOYMENT_TARGET=27.0
+export MACOSX_DEPLOYMENT_TARGET=26.0
 target=aarch64-apple-darwin
 # Keep the builder's home folder out of the paths a panic message carries.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"

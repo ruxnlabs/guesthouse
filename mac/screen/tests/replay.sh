@@ -10,7 +10,7 @@ OUT="$OUT_DIR/replay"
 
 # shellcheck disable=SC2086
 xcrun clang ${GH_PROBE:-} ${GH_REPLAY_CFLAGS:-} -Wall -Wextra -Werror -g -O1 -fobjc-arc \
-    -fsanitize=address,undefined -mmacosx-version-min=27.0 \
+    -fsanitize=address,undefined -mmacosx-version-min=26.0 \
     -I"$ROOT/mac/screen/shim" -I"$ROOT/mac/screen/tests" -I"$ROOT/mac/rmframes" \
     "$ROOT/mac/screen/tests/replay.m" \
     "$ROOT/mac/screen/shim/presenter.m" \

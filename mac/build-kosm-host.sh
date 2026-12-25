@@ -108,7 +108,7 @@ mkdir -p "$gen/src/util/format" "$gen/src/vulkan/util" "$obj"
 
 # --- Compile and link -------------------------------------------------------------------------
 # The same minimum as the app and the graphics process.
-export MACOSX_DEPLOYMENT_TARGET=27.0
+export MACOSX_DEPLOYMENT_TARGET=26.0
 bridge=$src/src/kosmickrisp/bridge
 host=$bridge/remote/host
 set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarded-availability-new \

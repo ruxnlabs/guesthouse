@@ -62,7 +62,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 ### macOS (Apple silicon Nightly Preview)
 
 - Install via `curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos` or download the signed and notarized nightly `.dmg` at [guesthouse.ruxn.com/#download](https://guesthouse.ruxn.com/#download).
-- Requires Apple silicon and macOS 27. Windows and Linux guest driver packages are fetched automatically during install.
+- Requires Apple silicon and macOS 26 (Tahoe) or later. Windows and Linux guest driver packages are fetched automatically during install.
 - The guest's GPU is Kosmodrom, which runs the guest's work on Metal 4. See [docs/mac-host.md](docs/mac-host.md).
 
 ## What Guesthouse does
@@ -87,7 +87,7 @@ Each host builds on its own OS (no GPU required to compile or run unit tests):
   cargo test
   cargo build --release -p guesthouse-service -p guesthouse-host-windows
   ```
-- **macOS** (Rust + Xcode 27): `cargo test -p guesthouse-host-mac` and `sh mac/build.sh` (see [docs/mac-host.md](docs/mac-host.md)).
+- **macOS** (Rust + Xcode 26 or later): `cargo test -p guesthouse-host-mac` and `sh mac/build.sh` (see [docs/mac-host.md](docs/mac-host.md)).
 
 More architecture notes in [ARCHITECTURE.md](ARCHITECTURE.md) and contributor workflow in [CONTRIBUTING.md](CONTRIBUTING.md).
 

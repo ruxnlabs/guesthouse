@@ -39,7 +39,7 @@ The checks on pull requests run on Linux only, so build a Windows change on Wind
 
 ### On a Mac
 
-You need macOS 27 on Apple silicon, Xcode 27, XcodeGen and Rust with the `aarch64-apple-darwin` target. The Mac host's core, `mac/host`, builds on a Mac only: on Linux and Windows it is an empty crate, so `cargo test --workspace` works there, and it isn't one of the default members.
+You need macOS 26 or later on Apple silicon, Xcode 26 or later, XcodeGen and Rust with the `aarch64-apple-darwin` target. The Mac host's core, `mac/host`, builds on a Mac only: on Linux and Windows it is an empty crate, so `cargo test --workspace` works there, and it isn't one of the default members.
 
 ```sh
 cargo test -p guesthouse-host-mac

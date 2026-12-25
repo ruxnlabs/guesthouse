@@ -10,7 +10,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 export PATH="$HOME/.cargo/bin:$PATH"
 # The same minimum as the app, so the linker has nothing to warn about.
-export MACOSX_DEPLOYMENT_TARGET=27.0
+export MACOSX_DEPLOYMENT_TARGET=26.0
 target=aarch64-apple-darwin
 # Keep the builder's home folder out of the paths a panic message carries.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
