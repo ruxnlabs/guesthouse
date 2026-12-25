@@ -114,8 +114,8 @@ static int gh_map_kr(IOReturn kr) {
     if (kr == kIOUSBPipeStalled) {
         return GH_USB_STALL;
     }
-    if (kr == kIOReturnNoDevice || kr == kIOReturnNotResponding || kr == kIOUSBNotSent2Err ||
-        kr == kIOUSBNotSent1Err) {
+    if (kr == kIOReturnNoDevice || kr == kIOReturnNotAttached || kr == kIOReturnOffline ||
+        kr == kIOReturnNotResponding || kr == kIOUSBNotSent2Err || kr == kIOUSBNotSent1Err) {
         return GH_USB_GONE;
     }
     if (kr == kIOUSBTransactionTimeout || kr == kIOReturnTimeout || kr == kIOReturnAborted) {
@@ -407,6 +407,33 @@ static void gh_set_alt_on_rl(void *arg) {
     }
 }
 
+typedef struct {
+    GhUsbHandle *h;
+    uint8_t ep_addr;
+    bool handled;
+    int rc;
+} GhClearHaltArg;
+
+static void gh_clear_halt_on_rl(void *arg) {
+    GhClearHaltArg *a = (GhClearHaltArg *)arg;
+    GhUsbHandle *h = a->h;
+    for (size_t i = 0; i < h->num_pipes; i++) {
+        if (h->pipes[i].ep_addr == a->ep_addr) {
+            uint8_t intf_idx = h->pipes[i].intf_idx;
+            if (intf_idx < h->num_intfs && h->intfs[intf_idx].intf != NULL) {
+                a->handled = true;
+                IOUSBInterfaceInterface300 **intf = h->intfs[intf_idx].intf;
+                IOReturn kr = (*intf)->ClearPipeStallBothEnds(intf, h->pipes[i].pipe_ref);
+                a->rc = gh_map_kr(kr);
+                if (a->rc == GH_USB_GONE) {
+                    atomic_store_explicit(&h->gone, 1, memory_order_release);
+                }
+            }
+            return;
+        }
+    }
+}
+
 static void gh_usb_interest_cb(void *refcon, io_service_t service, natural_t msg_type, void *msg_arg) {
     (void)service;
     (void)msg_arg;
@@ -498,6 +525,10 @@ static int gh_try_open_service(GhUsbRuntime *rt, uint32_t user_id, io_service_t 
     }
     GhAttachDevArg attach = { .h = h, .svc = svc };
     gh_rl_sync_run(rt, gh_attach_dev_on_rl, &attach);
+    uint8_t active_cfg = 0;
+    if ((*dev)->GetConfiguration(dev, &active_cfg) == kIOReturnSuccess && active_cfg != 0) {
+        (void)gh_claim_all_intfs(h);
+    }
     *out_speed = h->speed;
     *out_handle = h;
     return 1;
@@ -598,8 +629,18 @@ int gh_usb_reset(void *handle) {
     if (atomic_load_explicit(&h->gone, memory_order_acquire)) {
         return GH_USB_GONE;
     }
+    gh_release_intfs(h);
     IOReturn kr = (*h->dev)->ResetDevice(h->dev);
-    return gh_map_kr(kr);
+    int rc = gh_map_kr(kr);
+    if (rc == GH_USB_GONE) {
+        atomic_store_explicit(&h->gone, 1, memory_order_release);
+        return rc;
+    }
+    uint8_t active_cfg = 0;
+    if ((*h->dev)->GetConfiguration(h->dev, &active_cfg) == kIOReturnSuccess && active_cfg != 0) {
+        (void)gh_claim_all_intfs(h);
+    }
+    return rc;
 }
 
 static void gh_usb_async_cb(void *refcon, IOReturn result, void *arg0) {
@@ -669,16 +710,26 @@ int gh_usb_control_async(void *handle, const uint8_t setup[8], const uint8_t *da
     uint16_t widx = (uint16_t)setup[4] | ((uint16_t)setup[5] << 8);
     uint16_t wlen = (uint16_t)setup[6] | ((uint16_t)setup[7] << 8);
 
-    // Intercept SET_CONFIGURATION so IOKit claims interfaces and attaches async sources.
+    // Intercept SET_CONFIGURATION so IOKit drops old handles before reconfiguration,
+    // claims the new interfaces, and attaches async sources.
     if (bm == 0x00 && breq == 0x09) {
+        gh_release_intfs(h);
         IOReturn kr = (*h->dev)->SetConfiguration(h->dev, (uint8_t)(wval & 0xff));
         if (kr != kIOReturnSuccess) {
-            return gh_map_kr(kr);
+            int rc = gh_map_kr(kr);
+            if (rc == GH_USB_GONE) {
+                atomic_store_explicit(&h->gone, 1, memory_order_release);
+            } else {
+                uint8_t active_cfg = 0;
+                if ((*h->dev)->GetConfiguration(h->dev, &active_cfg) == kIOReturnSuccess &&
+                    active_cfg != 0) {
+                    (void)gh_claim_all_intfs(h);
+                }
+            }
+            return rc;
         }
         if ((wval & 0xff) != 0) {
             (void)gh_claim_all_intfs(h);
-        } else {
-            gh_release_intfs(h);
         }
         return GH_USB_OK;
     }
@@ -694,6 +745,23 @@ int gh_usb_control_async(void *handle, const uint8_t setup[8], const uint8_t *da
         gh_rl_sync_run(h->rt, gh_set_alt_on_rl, &alt);
         if (alt.handled) {
             return alt.rc;
+        }
+    }
+    // Intercept standard endpoint CLEAR_FEATURE(ENDPOINT_HALT) on the runloop so host-side
+    // IOKit pipe toggle and halt state reset alongside the device endpoint.
+    if (bm == 0x02 && breq == 0x01 && wval == 0x0000 && widx <= 0xff && wlen == 0) {
+        uint8_t ep_addr = (uint8_t)(widx & 0xff);
+        if (ep_addr != 0) {
+            GhClearHaltArg ch = {
+                .h = h,
+                .ep_addr = ep_addr,
+                .handled = false,
+                .rc = GH_USB_OK,
+            };
+            gh_rl_sync_run(h->rt, gh_clear_halt_on_rl, &ch);
+            if (ch.handled) {
+                return ch.rc;
+            }
         }
     }
 
