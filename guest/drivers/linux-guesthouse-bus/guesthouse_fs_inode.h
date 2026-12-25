@@ -172,8 +172,8 @@ static int gh_fs_atomic_open(struct inode *dir, struct dentry *dentry,
 	}
 }
 
-static int gh_fs_create(struct mnt_idmap *idmap, struct inode *dir,
-			  struct dentry *dentry, umode_t mode, bool excl)
+static int gh_fs_create_common(struct inode *dir, struct dentry *dentry,
+			       umode_t mode, bool excl)
 {
 	struct gh_fs_dev *fs = gh_fs_sb(dir->i_sb);
 	struct fuse_entry_out entry_out;
@@ -207,6 +207,22 @@ static int gh_fs_create(struct mnt_idmap *idmap, struct inode *dir,
 				 entry_out.entry_valid,
 				 entry_out.entry_valid_nsec);
 	return 0;
+}
+
+static __maybe_unused int gh_fs_create_excl(struct mnt_idmap *idmap,
+					    struct inode *dir,
+					    struct dentry *dentry,
+					    umode_t mode, bool excl)
+{
+	return gh_fs_create_common(dir, dentry, mode, excl);
+}
+
+static __maybe_unused int gh_fs_create_noexcl(struct mnt_idmap *idmap,
+					      struct inode *dir,
+					      struct dentry *dentry,
+					      umode_t mode)
+{
+	return gh_fs_create_common(dir, dentry, mode, true);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
@@ -594,7 +610,11 @@ static int gh_fs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 static const struct inode_operations gh_fs_dir_iops = {
 	.lookup      = gh_fs_lookup,
 	.atomic_open = gh_fs_atomic_open,
-	.create      = gh_fs_create,
+	.create      = _Generic(((struct inode_operations *)0)->create,
+		int (*)(struct mnt_idmap *, struct inode *,
+			struct dentry *, umode_t): gh_fs_create_noexcl,
+		int (*)(struct mnt_idmap *, struct inode *,
+			struct dentry *, umode_t, bool): gh_fs_create_excl),
 	.mkdir       = gh_fs_mkdir,
 	.unlink      = gh_fs_unlink,
 	.rmdir       = gh_fs_rmdir,
