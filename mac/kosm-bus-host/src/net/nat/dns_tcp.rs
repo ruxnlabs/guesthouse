@@ -79,6 +79,7 @@ impl NetEngine {
         }
 
         // 2. Parse and validate complete 2-byte length-prefixed DNS queries.
+        let mut first_query: Option<Vec<u8>> = None;
         while filter.c2s_in.len() >= 2 {
             let msg_len = usize::from(u16::from_be_bytes([filter.c2s_in[0], filter.c2s_in[1]]));
             if !(DNS_HEADER_LEN..=MAX_DNS_MESSAGE_LEN).contains(&msg_len) {
@@ -97,6 +98,9 @@ impl NetEngine {
             {
                 break;
             }
+            if conn.host_fd.is_none() && first_query.is_none() {
+                first_query = Some(filter.c2s_in[2..2 + msg_len].to_vec());
+            }
             filter.c2s_out.extend(filter.c2s_in.drain(..2 + msg_len));
             filter.pending_tx_ids.push_back(tx_id);
             progress = true;
@@ -109,6 +113,13 @@ impl NetEngine {
         }
 
         // 3. Lazy-connect to upstream DNS resolver only after at least one valid DNS query.
+        if let Some(ref query_bytes) = first_query {
+            let candidates =
+                crate::net::dns_watch::servers_for_query(query_bytes, &self.split_dns, &self.upstream_dns);
+            if let Some(&resolved) = candidates.first() {
+                filter.upstream = resolved;
+            }
+        }
         if conn.host_fd.is_none() && !filter.c2s_out.is_empty() {
             let target = match filter.upstream {
                 SocketAddr::V4(v4) => TcpTarget::V4(*v4.ip(), v4.port()),

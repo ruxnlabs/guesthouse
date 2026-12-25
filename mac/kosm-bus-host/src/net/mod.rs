@@ -13,6 +13,7 @@ mod bridged;
 #[cfg(windows)]
 mod datagrams;
 mod dhcp_dns;
+pub mod dns_watch;
 pub mod egress;
 mod gso;
 #[cfg(windows)]
@@ -50,6 +51,8 @@ pub use tap::TapBridgedBackend;
 pub use bridge::{FramePush, NetHelperFrameBridge};
 #[cfg(windows)]
 pub use datagrams::{GuestDatagrams, GuestFlow};
+#[cfg(target_os = "macos")]
+pub use dns_watch::DnsWatchSender;
 #[cfg(windows)]
 pub use helper::{NetHelperProgram, NetHelperSetup, run_net_helper};
 #[cfg(windows)]

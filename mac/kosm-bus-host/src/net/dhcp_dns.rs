@@ -757,24 +757,38 @@ pub(crate) fn handle_dhcpv4(
 // Upstream DNS Server Discovery
 // ---------------------------------------------------------------------------
 
-/// Use the system's primary resolver before the helper enters Seatbelt. The
-/// generated resolv.conf remains the fallback and the source for periodic refresh.
-pub(super) fn snapshot_helper_dns() -> Vec<SocketAddr> {
+/// Read the system's primary and split-DNS resolvers before the helper enters Seatbelt.
+/// The generated resolv.conf remains the fallback if no live watcher pipe is attached.
+pub(super) fn snapshot_helper_dns_full() -> crate::net::dns_watch::DnsSnapshot {
     #[cfg(target_os = "macos")]
     {
-        unsafe extern "C" {
-            fn gh_net_dns_servers(addresses: *mut [u8; 16], capacity: usize) -> usize;
+        if let Some(mut snap) = crate::net::dns_watch::snapshot_macos_sc_dns() {
+            if snap.global.is_empty() {
+                snap.global = snapshot_libresolv_dns();
+            }
+            if !snap.global.is_empty() || !snap.split.is_empty() {
+                return snap;
+            }
         }
-        let mut addresses = [[0u8; 16]; 3]; // Darwin MAXNS
-        // SAFETY: the shim writes at most `capacity` 16-byte network-order IP addresses.
-        let count = unsafe { gh_net_dns_servers(addresses.as_mut_ptr(), addresses.len()) };
-        let mut servers = Vec::new();
-        for address in addresses.into_iter().take(count) {
-            egress::add_dns_server(&mut servers, IpAddr::V6(Ipv6Addr::from(address)).to_canonical());
-        }
-        if !servers.is_empty() {
-            return servers;
+        let libre = snapshot_libresolv_dns();
+        if !libre.is_empty() {
+            return crate::net::dns_watch::DnsSnapshot { global: libre, split: Vec::new() };
         }
     }
-    egress::discover_upstream_dns()
+    crate::net::dns_watch::DnsSnapshot { global: egress::discover_upstream_dns(), split: Vec::new() }
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_libresolv_dns() -> Vec<SocketAddr> {
+    unsafe extern "C" {
+        fn gh_net_dns_servers(addresses: *mut [u8; 16], capacity: usize) -> usize;
+    }
+    let mut addresses = [[0u8; 16]; 3]; // Darwin MAXNS
+    // SAFETY: the shim writes at most `capacity` 16-byte network-order IP addresses.
+    let count = unsafe { gh_net_dns_servers(addresses.as_mut_ptr(), addresses.len()) };
+    let mut servers = Vec::new();
+    for address in addresses.into_iter().take(count) {
+        egress::add_dns_server(&mut servers, IpAddr::V6(Ipv6Addr::from(address)).to_canonical());
+    }
+    servers
 }

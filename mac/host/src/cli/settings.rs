@@ -74,6 +74,15 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     if let Some(iface) = &machine.network.bridge_interface {
         writeln!(out, "Bridge iface:    {iface}")?;
     }
+    if let Some(iface) = &machine.network.only_through {
+        writeln!(out, "Only through:    {iface}")?;
+    }
+    if let Some(dns) = &machine.network.only_through_dns {
+        writeln!(out, "VPN DNS:         {dns}")?;
+    }
+    if machine.network.only_through.is_some() {
+        writeln!(out, "VPN IPv6:        {}", on_off(machine.network.only_through_ipv6))?;
+    }
     for fwd in &machine.network.forwards {
         writeln!(out, "Forward:         {} 127.0.0.1:{} -> {}", fwd.protocol.name(), fwd.host, fwd.guest)?;
     }
@@ -188,6 +197,27 @@ pub fn set(
         "mac" => {
             let mut next = machine.network.clone();
             next.mac = if value == "auto" || value == "none" { None } else { Some(value.to_owned()) };
+            network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
+        }
+        "only-through" => {
+            let mut next = machine.network.clone();
+            if value == "none" || value == "off" {
+                next.only_through = None;
+                next.only_through_ipv6 = false;
+            } else {
+                next.only_through = Some(value.to_owned());
+            }
+            network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
+        }
+        "only-through-dns" => {
+            let mut next = machine.network.clone();
+            next.only_through_dns =
+                if value == "none" || value == "off" { None } else { Some(value.to_owned()) };
+            network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
+        }
+        "only-through-ipv6" => {
+            let mut next = machine.network.clone();
+            next.only_through_ipv6 = parse_bool(value, key)?;
             network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
         }
         "sound" => sound::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,

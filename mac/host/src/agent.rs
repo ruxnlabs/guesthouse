@@ -28,6 +28,7 @@ mod clear_up;
 mod clock;
 mod diagnostics;
 mod disc;
+mod dns_watch;
 pub(crate) mod ending;
 mod guard;
 mod handle;

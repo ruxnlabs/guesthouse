@@ -78,6 +78,7 @@ fn linux_desktop_launch() -> Launch {
                 PortForward { protocol: Protocol::Udp, host: 5353, guest: 5353 },
             ],
             bridge_interface: None,
+            ..Default::default()
         },
         tpm_state: None,
         tpm_socket: None,
@@ -285,6 +286,7 @@ fn command_args_emits_full_windows_11_arm64_contract() {
             mac: Some("52:54:00:11:22:33".into()),
             forwards: vec![PortForward { protocol: Protocol::Tcp, host: 3389, guest: 3389 }],
             bridge_interface: None,
+            ..Default::default()
         },
         tpm_state: Some("/vm/win11/tpm".into()),
         tpm_socket: Some("/s/Run/win11/tpm.sock".into()),
@@ -451,6 +453,7 @@ fn command_args_emits_no_net_for_offline_network_mode_and_omits_all_net_flags() 
             mac: Some("52:54:00:aa:bb:cc".into()),
             forwards: vec![PortForward { protocol: Protocol::Tcp, host: 2222, guest: 22 }],
             bridge_interface: None,
+            ..Default::default()
         };
 
         let args = command_args_with_env(

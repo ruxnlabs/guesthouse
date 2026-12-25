@@ -15,6 +15,7 @@
 //! in-process hosting.
 
 use super::bridged::{BridgedBackend, BridgedNetEngine, ExitKick};
+use super::dns_watch::DnsWatchReceiver;
 use super::helper_proto::{
     NET_HELLO_F_TCP_TX_CSUM, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES,
     NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds, reject_symlink_socket_path,
@@ -72,6 +73,9 @@ pub struct NetHelperConfig {
     /// When `Some`, bypasses `smoltcp` NAT and relays raw Ethernet frames directly.
     pub bridge_interface: Option<String>,
 }
+
+mod server;
+pub use server::NetHelperServer;
 
 /// Thread-safe handle allowing a caller to stop a running [`BoundNetHelper::run`] cleanly.
 #[derive(Clone)]
@@ -250,6 +254,13 @@ impl BoundNetHelper {
         Ok(self)
     }
 
+    /// Attaches a non-blocking pipe receiving live DNS / split-DNS snapshots from an unsandboxed watcher.
+    pub fn with_dns_watch(mut self, read_fd: OwnedFd) -> io::Result<Self> {
+        let rx = DnsWatchReceiver::from_pipe_fd(read_fd)?;
+        self.environment.attach_dns_watch(rx);
+        Ok(self)
+    }
+
     /// Ends the engine's thread of a session behind the helper's back.
     #[cfg(test)]
     pub(crate) fn end_engine_fn(&self) -> impl Fn() + use<> {
@@ -283,7 +294,7 @@ impl BoundNetHelper {
         self.run_inner(true)
     }
 
-    fn run_inner(self, exit_on_session_eof: bool) -> io::Result<()> {
+    pub(super) fn run_inner(self, exit_on_session_eof: bool) -> io::Result<()> {
         let loop_state = HelperLoop {
             cfg: self.cfg,
             listener: self.listener,
@@ -297,70 +308,6 @@ impl BoundNetHelper {
             active: None,
         };
         loop_state.run()
-    }
-}
-
-/// Background-thread wrapper around [`BoundNetHelper`] with clean `Drop` teardown.
-pub struct NetHelperServer {
-    socket_path: PathBuf,
-    stop_handle: NetHelperStopHandle,
-    shared: Arc<HelperSharedState>,
-    worker: Option<JoinHandle<io::Result<()>>>,
-}
-
-impl NetHelperServer {
-    /// Binds `cfg.socket_path` synchronously and spawns the `"kosm-net-helper"` event loop.
-    pub fn start(cfg: NetHelperConfig) -> io::Result<Self> {
-        let bound = BoundNetHelper::bind(cfg)?;
-        let socket_path = bound.socket_path().to_path_buf();
-        let stop_handle = bound.stop_handle();
-        let shared = Arc::clone(&bound.shared);
-
-        let worker = thread::Builder::new()
-            .name("kosm-net-helper".to_owned())
-            .spawn(move || bound.run_inner(false))?;
-
-        Ok(Self { socket_path, stop_handle, shared, worker: Some(worker) })
-    }
-
-    /// Path of the bound `net-sup.sock` Unix stream socket.
-    #[inline]
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    /// Returns the `(host_port, is_udp)` tuples bound by `NetEngine` for the active VMM session.
-    pub fn bound_hostfwd_ports(&self) -> Vec<(u16, bool)> {
-        self.shared.bound_hostfwd_ports.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn blocked_loopback_count(&self) -> u64 {
-        self.shared
-            .active_stats
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.blocked_loopback.load(Ordering::Acquire)))
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_count(&self) -> u64 {
-        self.shared.reset_count.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn active_client_connected(&self) -> bool {
-        self.shared.active_connected.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for NetHelperServer {
-    fn drop(&mut self) {
-        self.stop_handle.stop();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 

@@ -5,10 +5,12 @@
 //! before launching `guesthouse-vmm` so the hypervisor can run inside strict `(deny default)`
 //! Seatbelt confinement even on full online Linux desktops with shared folders and audio.
 
+use super::dns_watch::DnsWatch;
 use crate::launch::{self, Launch, ShareWay, SharedFolder};
 use crate::process::{self, Pid};
 use crate::vmm::native::NativeHelperSockets;
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -135,6 +137,7 @@ pub(super) fn stop_leftovers(run_dir: &Path) {
 /// and tears them down cleanly when dropped after `guesthouse-vmm` exits.
 pub(super) struct KosmHelperGuard {
     children: Vec<ManagedHelper>,
+    dns_watch: Option<DnsWatch>,
     fs_sock: Option<PathBuf>,
     audio_sock: Option<PathBuf>,
     net_sock: Option<PathBuf>,
@@ -143,7 +146,14 @@ pub(super) struct KosmHelperGuard {
 
 impl KosmHelperGuard {
     pub(super) fn empty() -> Self {
-        Self { children: Vec::new(), fs_sock: None, audio_sock: None, net_sock: None, usb_sock: None }
+        Self {
+            children: Vec::new(),
+            dns_watch: None,
+            fs_sock: None,
+            audio_sock: None,
+            net_sock: None,
+            usb_sock: None,
+        }
     }
 
     pub(super) fn sockets(&self) -> NativeHelperSockets<'_> {
@@ -282,6 +292,7 @@ impl KosmHelperGuard {
                     "--host-loopback".to_owned(),
                     "0".to_owned(),
                 ];
+                let mut dns_pipe: Option<(OwnedFd, OwnedFd)> = None;
                 if launch.network.mode == crate::network::NetworkMode::Bridged {
                     let iface = launch
                         .network
@@ -293,6 +304,27 @@ impl KosmHelperGuard {
                     args.push("--bridge-interface".to_owned());
                     args.push(iface.to_owned());
                 } else {
+                    if let Some(iface) =
+                        launch.network.only_through.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let dns = launch
+                            .network
+                            .only_through_dns
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| format!("VPN pinning through {iface} needs a DNS server IP."))?;
+                        args.push("--only-through".to_owned());
+                        args.push(iface.to_owned());
+                        args.push("--dns".to_owned());
+                        args.push(dns.to_owned());
+                        args.push("--ipv6".to_owned());
+                        args.push(bool01(launch.network.only_through_ipv6));
+                    } else if let Ok(pair) = make_cloexec_pipe() {
+                        args.push("--dns-watch-fd".to_owned());
+                        args.push(pair.0.as_raw_fd().to_string());
+                        dns_pipe = Some(pair);
+                    }
                     for fwd in &launch.network.forwards {
                         args.push("--hostfwd".to_owned());
                         args.push(format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
@@ -311,8 +343,26 @@ impl KosmHelperGuard {
                     }
                 }
                 let pid_file = run_dir.join(NET_SUP_PID);
-                let child =
-                    spawn_one(helper_bin, "net-helper", &args, run_dir, &sock, &pid_file, "net-helper.log")?;
+                let inherit_fd = dns_pipe.as_ref().map(|(rd, _)| rd.as_raw_fd());
+                let child = spawn_one_with_fd(
+                    helper_bin,
+                    "net-helper",
+                    &args,
+                    run_dir,
+                    &sock,
+                    &pid_file,
+                    "net-helper.log",
+                    inherit_fd,
+                )?;
+                if let Some((rd, wr)) = dns_pipe {
+                    drop(rd);
+                    match DnsWatch::start(wr) {
+                        Ok(watch) => guard.dns_watch = Some(watch),
+                        Err(err) => {
+                            eprintln!("guesthouse-agent: live DNS watcher unavailable: {err}");
+                        }
+                    }
+                }
                 guard.children.push(ManagedHelper {
                     name: "net-helper",
                     child,
@@ -356,6 +406,7 @@ impl KosmHelperGuard {
 
 impl Drop for KosmHelperGuard {
     fn drop(&mut self) {
+        self.dns_watch.take();
         for helper in &self.children {
             // SAFETY: positive child PID owned by this process; sending SIGTERM triggers clean exit.
             unsafe {
@@ -392,6 +443,23 @@ fn bool01(v: bool) -> String {
     if v { "1".to_owned() } else { "0".to_owned() }
 }
 
+fn make_cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: descriptors were just created by `pipe`.
+    let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    // SAFETY: setting FD_CLOEXEC on newly created owned descriptors.
+    unsafe {
+        let _ = libc::fcntl(rd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(wr.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    Ok((rd, wr))
+}
+
 fn spawn_one(
     helper_bin: &Path,
     name: &'static str,
@@ -400,6 +468,20 @@ fn spawn_one(
     socket: &Path,
     pid_file: &Path,
     log_name: &str,
+) -> Result<Child, String> {
+    spawn_one_with_fd(helper_bin, name, args, run_dir, socket, pid_file, log_name, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_one_with_fd(
+    helper_bin: &Path,
+    name: &'static str,
+    args: &[String],
+    run_dir: &Path,
+    socket: &Path,
+    pid_file: &Path,
+    log_name: &str,
+    inherit_fd: Option<RawFd>,
 ) -> Result<Child, String> {
     let _ = fs::remove_file(socket);
     let _ = fs::remove_file(pid_file);
@@ -412,6 +494,18 @@ fn spawn_one(
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log)
         .process_group(0);
+    if let Some(fd) = inherit_fd {
+        // SAFETY: `pre_exec` only calls async-signal-safe `fcntl(F_SETFD, 0)` on the single
+        // read-end pipe descriptor intended for `net-helper`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd.spawn().map_err(|e| format!("cannot start guesthouse-kosm-helper {name}: {e}"))?;
     let pid = crate::process::identify(child.id() as i32)
         .unwrap_or(crate::process::Pid { pid: child.id() as i32, started: "0.000000".into() });
@@ -499,9 +593,7 @@ mod tests {
             extra_disks: Vec::new(),
             network: crate::network::NetworkSettings {
                 mode: crate::network::NetworkMode::None,
-                mac: None,
-                forwards: Vec::new(),
-                bridge_interface: None,
+                ..Default::default()
             },
             tpm_state: None,
             tpm_socket: None,

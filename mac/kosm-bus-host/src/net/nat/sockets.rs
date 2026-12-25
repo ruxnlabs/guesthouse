@@ -70,7 +70,7 @@ fn open_outbound(
     // SAFETY: `raw` was just returned by `socket`.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     if let Some(interface) = only_through {
-        interface.bind(fd.as_raw_fd())?;
+        interface.bind_domain(fd.as_raw_fd(), domain == libc::AF_INET6)?;
     }
     Ok(fd)
 }
@@ -495,52 +495,59 @@ mod tests {
     }
 
     /// The interface a socket is bound to, by its number, or 0.
-    #[cfg(target_os = "linux")]
-    fn bound_to(fd: RawFd) -> libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn bound_to(fd: RawFd, ipv6: bool) -> libc::c_int {
+        #[cfg(target_os = "linux")]
+        let (level, opt) = {
+            let _ = ipv6;
+            (libc::SOL_SOCKET, libc::SO_BINDTOIFINDEX)
+        };
+        #[cfg(target_os = "macos")]
+        let (level, opt) = if ipv6 {
+            (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+        };
         let mut index: libc::c_int = -1;
         let mut len = size_of::<libc::c_int>() as libc::socklen_t;
         // SAFETY: `index` is writable for `len` bytes.
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_BINDTOIFINDEX,
-                (&raw mut index).cast(),
-                &raw mut len,
-            )
-        };
+        let rc = unsafe { libc::getsockopt(fd, level, opt, (&raw mut index).cast(), &raw mut len) };
         assert_eq!(rc, 0, "{}", io::Error::last_os_error());
         index
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn every_socket_for_the_guest_is_bound_to_the_one_interface() {
+        let lo_cstr = if cfg!(target_os = "macos") { c"lo0" } else { c"lo" };
+        let lo_name = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
         // SAFETY: the name is a NUL-terminated literal.
-        let lo_index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) } as libc::c_int;
-        let lo = OutboundInterface::find("lo").unwrap();
+        let lo_index = unsafe { libc::if_nametoindex(lo_cstr.as_ptr()) } as libc::c_int;
+        let lo = OutboundInterface::find(lo_name).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
         for (held, expected) in [(Some(&lo), lo_index), (None, 0)] {
             let (tcp, _) = open_tcp_client(TcpTarget::V4(Ipv4Addr::LOCALHOST, port), held, false).unwrap();
-            assert_eq!(bound_to(tcp.as_raw_fd()), expected);
-            assert_eq!(bound_to(open_udp_client(false, held).unwrap().as_raw_fd()), expected);
+            assert_eq!(bound_to(tcp.as_raw_fd(), false), expected);
+            assert_eq!(bound_to(open_udp_client(false, held).unwrap().as_raw_fd(), false), expected);
             // A PC may have IPv6 or a user's own pings switched off, and nothing listens on `::1`.
             let tcp6 = open_outbound(libc::AF_INET6, libc::SOCK_STREAM, 0, held);
-            for optional in
-                [tcp6, open_udp_client(true, held), open_icmp_v4_dgram(held)].into_iter().flatten()
-            {
-                assert_eq!(bound_to(optional.as_raw_fd()), expected);
+            for optional in [tcp6, open_udp_client(true, held)].into_iter().flatten() {
+                assert_eq!(bound_to(optional.as_raw_fd(), true), expected);
+            }
+            if let Ok(icmp) = open_icmp_v4_dgram(held) {
+                assert_eq!(bound_to(icmp.as_raw_fd(), false), expected);
             }
         }
         assert!(listener.accept().is_ok(), "and what's on that interface is reached");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_socket_bound_to_loopback_reaches_nothing_beyond_it() {
-        let lo = OutboundInterface::find("lo").unwrap();
+        let lo_name = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+        let lo = OutboundInterface::find(lo_name).unwrap();
         // An address on the internet, and no listener needed: the packets never leave `lo`, so the
         // connection can only stay unanswered. Nothing may say it's connected.
         let outside = TcpTarget::V4(Ipv4Addr::new(9, 9, 9, 9), 53);

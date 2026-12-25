@@ -83,7 +83,7 @@ mod vmnet_bridge;
 #[cfg(target_os = "macos")]
 mod macos {
 
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -91,6 +91,7 @@ mod macos {
 
     use super::swtpm::run_swtpm_jail;
 
+    use kosm_bus_host::net::{OnlyThrough, OutboundInterface, Reach};
     use kosm_bus_host::{
         AudioHelperConfig, AudioHelperServer, BoundNetHelper, BoundUsbHelper, FsConfig, FsdSupervisor,
         FsdSupervisorConfig, IokitUsbBackend, NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd,
@@ -108,6 +109,8 @@ Subcommands:
                  [--volume <0..255>] [--muted <0|1>] [--capture <0|1>]
   net-helper     --sock <path> [--mac <xx:xx:xx:xx:xx:xx>] [--queues <1..4>]
                  [--mtu <bytes>] [--host-loopback <0|1>] [--bridge-interface <ifname>]
+                 [--restrict <0|1>] [--only-through <ifname> --dns <ip> [--ipv6 <0|1>]]
+                 [--dns-watch-fd <fd>]
                  [--hostfwd <tcp|udp:host:guest>]... [--guestfwd <ip:port:sock>]...
   usb-helper     --sock <path>
   swtpm-jail     --bin <swtpm> --state-dir <dir> --sock <sock> --log <log>
@@ -655,6 +658,11 @@ Subcommands:
         let mut net = NetConfig::default();
         let mut bridge_interface = None;
         let mut vmnet_helper_sock: Option<PathBuf> = None;
+        let mut restrict = false;
+        let mut only_through: Option<String> = None;
+        let mut only_dns: Option<IpAddr> = None;
+        let mut only_ipv6 = false;
+        let mut dns_watch_fd: Option<libc::c_int> = None;
 
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -683,6 +691,27 @@ Subcommands:
                 "--vmnet-helper-sock" => {
                     vmnet_helper_sock = Some(PathBuf::from(next_val("--vmnet-helper-sock", &mut it)?));
                 }
+                "--restrict" => restrict = parse_bool("--restrict", next_val("--restrict", &mut it)?)?,
+                "--only-through" => {
+                    let v = next_val("--only-through", &mut it)?.trim();
+                    if v.is_empty() {
+                        return Err("net-helper: --only-through must not be empty".to_owned());
+                    }
+                    only_through = Some(v.to_owned());
+                }
+                "--dns" => {
+                    let v = next_val("--dns", &mut it)?.trim();
+                    only_dns = Some(v.parse().map_err(|_| format!("invalid --dns '{v}'"))?);
+                }
+                "--ipv6" => only_ipv6 = parse_bool("--ipv6", next_val("--ipv6", &mut it)?)?,
+                "--dns-watch-fd" => {
+                    let v = next_val("--dns-watch-fd", &mut it)?;
+                    let fd: libc::c_int = v.parse().map_err(|_| format!("invalid --dns-watch-fd '{v}'"))?;
+                    if fd <= 2 {
+                        return Err(format!("invalid --dns-watch-fd '{v}' (must be > 2)"));
+                    }
+                    dns_watch_fd = Some(fd);
+                }
                 "--hostfwd" => net.host_fwds.push(parse_hostfwd(next_val("--hostfwd", &mut it)?)?),
                 "--guestfwd" => net.guest_fwds.push(parse_guestfwd(next_val("--guestfwd", &mut it)?)?),
                 other => return Err(format!("net-helper: unknown flag '{other}'")),
@@ -691,6 +720,19 @@ Subcommands:
         if socket_path.as_os_str().is_empty() {
             return Err("net-helper requires --sock <path>".to_owned());
         }
+        if restrict && only_through.is_some() {
+            return Err("net-helper: --restrict and --only-through cannot both be set".to_owned());
+        }
+        let reach = if restrict {
+            Reach::HostOnly
+        } else if let Some(ifname) = only_through {
+            let dns = only_dns.ok_or_else(|| "net-helper: --only-through requires --dns <ip>".to_owned())?;
+            let interface = OutboundInterface::find(&ifname)
+                .map_err(|e| format!("bind --only-through '{ifname}': {e}"))?;
+            Reach::OnlyThrough(OnlyThrough { interface, ipv6: only_ipv6, dns })
+        } else {
+            Reach::Anywhere
+        };
         socket_path = canonicalize_parent(socket_path);
         for fwd in &mut net.guest_fwds {
             fwd.unix_path = canonicalize_parent(std::mem::take(&mut fwd.unix_path));
@@ -699,7 +741,7 @@ Subcommands:
         let guestfwd_paths: Vec<PathBuf> = net.guest_fwds.iter().map(|g| g.unix_path.clone()).collect();
         // Pre-bind net-sup.sock and all TCP/UDP hostfwd listeners (or open vmnet-bridged /
         // SCM_RIGHTS vmnet-bridge FD) BEFORE entering Seatbelt.
-        let (bound, sandboxable_bridge) = if let Some(ifname) = bridge_interface.as_deref() {
+        let (mut bound, sandboxable_bridge) = if let Some(ifname) = bridge_interface.as_deref() {
             let (backend, sandboxable) = kosm_bus_host::net::vmnet_fd::FdBridgedBackend::open_with_fallback(
                 ifname,
                 vmnet_helper_sock.as_deref(),
@@ -712,10 +754,18 @@ Subcommands:
             .map_err(|e| format!("bind net-helper: {e}"))?;
             (bound, sandboxable)
         } else {
-            let bound = BoundNetHelper::bind(NetHelperConfig { socket_path, net, bridge_interface: None })
-                .map_err(|e| format!("bind net-helper: {e}"))?;
+            let bound = BoundNetHelper::bind_with_reach(
+                NetHelperConfig { socket_path, net, bridge_interface: None },
+                reach,
+            )
+            .map_err(|e| format!("bind net-helper: {e}"))?;
             (bound, false)
         };
+        if let Some(raw_fd) = dns_watch_fd {
+            // SAFETY: launcher passed this inherited pipe descriptor exclusively for the DNS watcher.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            bound = bound.with_dns_watch(owned).map_err(|e| format!("attach --dns-watch-fd: {e}"))?;
+        }
         // Direct vmnet.framework mode uses XPC inside net-helper while guesthouse-vmm stays
         // Seatbelt-confined; SCM_RIGHTS fd-bridged mode only uses its pre-opened SOCK_DGRAM FD so
         // net-helper enters Seatbelt too.

@@ -78,7 +78,7 @@ impl OutboundInterface {
 
     /// Looks the interface up and tries binding a socket to it, so a kernel that wouldn't let an
     /// unprivileged process do that (before Linux 5.7) stops the start and not each connection.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn find(name: &str) -> io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -95,20 +95,21 @@ impl OutboundInterface {
         }
         let found = Self { name: name.to_owned(), index };
         // SAFETY: `socket` takes only scalar arguments.
-        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if raw < 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `raw` was just returned by `socket`.
         let probe = unsafe { OwnedFd::from_raw_fd(raw) };
+        let _ = crate::shm::set_cloexec(probe.as_raw_fd());
         found
-            .bind(probe.as_raw_fd())
+            .bind_domain(probe.as_raw_fd(), false)
             .map_err(|err| io::Error::new(err.kind(), format!("a socket can't be kept to {name}: {err}")))?;
         Ok(found)
     }
 
-    /// Only Linux can hold a guest to an interface.
-    #[cfg(not(target_os = "linux"))]
+    /// Only Linux and macOS can hold a guest to an interface.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub fn find(name: &str) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -118,7 +119,7 @@ impl OutboundInterface {
 
     /// Binds a socket to the interface. A socket this fails for must not be used.
     #[cfg(target_os = "linux")]
-    pub(super) fn bind(&self, fd: RawFd) -> io::Result<()> {
+    pub(super) fn bind_domain(&self, fd: RawFd, _ipv6: bool) -> io::Result<()> {
         // SAFETY: `self.index` is a readable `c_int` for the length given.
         let rc = unsafe {
             libc::setsockopt(
@@ -132,15 +133,33 @@ impl OutboundInterface {
         if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn bind(&self, _fd: RawFd) -> io::Result<()> {
+    /// Binds a socket to the interface using macOS `IP_BOUND_IF` / `IPV6_BOUND_IF`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn bind_domain(&self, fd: RawFd, ipv6: bool) -> io::Result<()> {
+        let index = self.index as u32;
+        let (level, opt) = if ipv6 {
+            (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+        };
+        // SAFETY: `index` is a readable `u32` for the length given.
+        let rc = unsafe {
+            libc::setsockopt(fd, level, opt, (&raw const index).cast(), size_of::<u32>() as libc::socklen_t)
+        };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn bind_domain(&self, _fd: RawFd, _ipv6: bool) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+
+    const LOOPBACK_IF: &str = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
 
     #[test]
     fn an_interface_that_is_not_there_is_refused() {
@@ -153,8 +172,8 @@ mod tests {
 
     #[test]
     fn each_reach_says_what_the_guest_gets() {
-        let lo = OutboundInterface::find("lo").unwrap();
-        assert_eq!(lo.name(), "lo");
+        let lo = OutboundInterface::find(LOOPBACK_IF).unwrap();
+        assert_eq!(lo.name(), LOOPBACK_IF);
         let held = |ipv6| {
             Reach::OnlyThrough(OnlyThrough { interface: lo.clone(), ipv6, dns: IpAddr::from([10, 64, 0, 1]) })
         };
