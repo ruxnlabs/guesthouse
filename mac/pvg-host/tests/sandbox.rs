@@ -24,6 +24,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -331,6 +332,7 @@ fn run_binary_sandbox_check(jail_off: bool) {
     }
     (&ram_file).write_all(&fb_bytes).unwrap();
     let (bell_r, _bell_w) = UnixStream::pair().unwrap();
+    bell_r.set_nonblocking(true).unwrap();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_guesthouse-pvg-host"));
     cmd.env_remove("GUESTHOUSE_JAIL")
@@ -377,6 +379,7 @@ fn run_binary_sandbox_check(jail_off: bool) {
     let mut ready = [0u8; MESSAGE_BYTES];
     qemu.read_exact(&mut ready).unwrap();
     assert_eq!(u32::from_le_bytes(ready[0..4].try_into().unwrap()), 0x82, "expected READY");
+    assert_ne!(ready[24] & 8, 0, "stub must offer CLOCK acknowledgements");
     send(&qemu, &wire_msg(6, 0, 0, 0, 0), Some(bell_r.as_fd())).unwrap();
 
     // Wait for control socket to answer `status` (which proves sandbox entry has completed).
@@ -448,6 +451,34 @@ fn run_binary_sandbox_check(jail_off: bool) {
             }
         }
     }
+
+    // SETUP starts the stub after sandbox entry. Leave the guest doorbell
+    // quiet and read the shared clock as soon as the live CLOCK is answered.
+    const PAGE: u64 = 0x4000;
+    const BLOCK: u64 = 0x8000;
+    ram_file.write_all_at(&0x1_0600u32.to_le_bytes(), BLOCK + 8).unwrap();
+    ram_file.write_all_at(&0x4000u32.to_le_bytes(), BLOCK + 12).unwrap();
+    send(&qemu, &wire_msg(8, 0, 123, 0, 0), None).unwrap();
+    send(&qemu, &wire_msg(7, 0, RAM_GPA + BLOCK, RAM_GPA + PAGE, 0x2_0000), None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut word = [0; 4];
+    loop {
+        ram_file.read_exact_at(&mut word, PAGE + 128).unwrap();
+        if u32::from_le_bytes(word) == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stub did not enter its doorbell wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    send(&qemu, &wire_msg(8, 1, 456, 0, 0), None).unwrap();
+    let mut reply = [0; MESSAGE_BYTES];
+    qemu.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, wire_msg(0x80, 0, 0, 0, 0));
+    ram_file.read_exact_at(&mut word, PAGE + 384).unwrap();
+    assert_eq!(u32::from_le_bytes(word), 4);
+    let mut offset = [0; 8];
+    ram_file.read_exact_at(&mut offset, PAGE + 408).unwrap();
+    assert_eq!(u64::from_le_bytes(offset), 456);
 
     // Verify QEMU RESET (kind=5) still gets Reply(0) inside the sandbox.
     send(&qemu, &wire_msg(5, 0, 0, 0, 0), None).unwrap();

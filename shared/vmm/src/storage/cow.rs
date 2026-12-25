@@ -8,7 +8,9 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::{BlockBackend, BlockFlushMode, IOV_CAP, check_range, checked_len, transfer, write_zeroes_at};
+use super::{
+    BlockBackend, BlockFlushMode, Flushed, IOV_CAP, check_range, checked_len, transfer, write_zeroes_at,
+};
 use crate::mem::{volatile_copy_from_guest, volatile_zero_guest};
 use crate::os::{AsRawObject, FileAccess, FileExt, file_access, read_vectored_at, write_vectored_at};
 use crate::virtio::blk::backend::CacheLinePadded;
@@ -49,6 +51,8 @@ pub struct CowOverlayBackend {
     delta: File,
     capacity: u64,
     flush_mode: BlockFlushMode,
+    /// One flush at a time, so that each hears of a failure.
+    flushed: Mutex<Flushed>,
     stripes: [CacheLinePadded<Mutex<Vec<u8>>>; STRIPES],
     /// Where the delta has the first stripe, if another process goes on with it. The others follow.
     map_at: Option<u64>,
@@ -101,13 +105,18 @@ impl CowOverlayBackend {
             let at = whole - map.len() as u64;
             delta.read_exact_at(&mut map, at)?;
         } else {
+            // What it had would take up room until its clusters are written.
+            delta.set_len(0)?;
             delta.set_len(whole)?;
         }
         let count = |state: u8| {
             let of = |byte: &u8| (0..4).filter(|at| (byte >> (at * 2)) & 3 == state).count() as u64;
             map.iter().map(of).sum::<u64>()
         };
-        if count(3) != 0 {
+        // There are places for more clusters than the disk has.
+        let past_the_end = (clusters..map.len() * 4)
+            .any(|at| (map[(at % STRIPES) * bytes + at / STRIPES / 4] >> (at / STRIPES % 4 * 2)) & 3 != 0);
+        if count(3) != 0 || past_the_end {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the delta has no map of its clusters"));
         }
         let (allocated, zero) = (count(ClusterState::Delta as u8), count(ClusterState::Zero as u8));
@@ -120,6 +129,7 @@ impl CowOverlayBackend {
             delta,
             capacity,
             flush_mode,
+            flushed: Mutex::default(),
             stripes,
             map_at,
             allocated: AtomicU64::new(allocated),
@@ -278,10 +288,16 @@ impl CowOverlayBackend {
     fn zero_range(&self, offset: u64, len: u64, unmap: bool, discard: bool) -> io::Result<()> {
         self.for_clusters(offset, len, |range, state| {
             if range.whole() {
-                if unmap {
-                    // Unsupported hole punching only affects space reclamation. Zero
-                    // remains authoritative for reads even if old extents survive.
-                    crate::os::punch_hole_file(self.delta.as_raw_object(), range.start, range.size as u64)?;
+                // The delta has nothing of a base cluster. It can still have something of a zero one, which may
+                // have been zeroed without `unmap`.
+                if unmap && state != ClusterState::Base {
+                    // A failure only affects space reclamation. Zero remains authoritative for reads even if
+                    // old extents survive, or some of them.
+                    let _ = crate::os::punch_hole_file(
+                        self.delta.as_raw_object(),
+                        range.start,
+                        range.size as u64,
+                    );
                 }
                 return Ok(ClusterState::Zero);
             }
@@ -295,6 +311,17 @@ impl CowOverlayBackend {
             }
             Ok(ClusterState::Delta)
         })
+    }
+
+    /// As the raw backend does it: the kernel tells of a write it has lost only once, and the guest must not take
+    /// the next flush for a sign that all is saved.
+    pub(super) fn flush_with_sync(&self, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
+        let mut flushed = self.flushed.lock().unwrap();
+        if let Err(err) = sync(&self.delta) {
+            flushed.lost = !cfg!(target_os = "macos");
+            return Err(err);
+        }
+        flushed.said()
     }
 }
 
@@ -376,8 +403,8 @@ impl BlockBackend for CowOverlayBackend {
 
     fn flush(&self) -> io::Result<()> {
         match self.flush_mode {
-            BlockFlushMode::Barrier => crate::os::sync_file_barrier(&self.delta),
-            BlockFlushMode::Full => crate::os::sync_file_full(&self.delta),
+            BlockFlushMode::Barrier => self.flush_with_sync(crate::os::sync_file_barrier),
+            BlockFlushMode::Full => self.flush_with_sync(crate::os::sync_file_full),
             BlockFlushMode::None => Ok(()),
         }
     }

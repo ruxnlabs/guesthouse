@@ -6,6 +6,10 @@ use std::sync::atomic::AtomicU16;
 
 use super::*;
 
+/// How much is discarded before the next look at whether to stop: as much as Windows gives back at a time.
+#[cfg(unix)]
+pub(super) const DISCARD_PIECE: usize = 32 * crate::os::SUPERPAGE_ALIGN;
+
 /// Two bytes of guest RAM that the guest writes in one piece, for as long as somebody reads them.
 pub(crate) struct GuestU16<'a> {
     word: &'a AtomicU16,
@@ -259,38 +263,40 @@ impl GuestMemory {
     /// outside guest RAM or overlaps closed SMRAM. For Windows see `give_back`.
     #[cfg(unix)]
     pub fn discard_range(&self, gpa: u64, len: usize) -> Option<usize> {
-        let _dma_guard = self.begin_dma();
-        let off = self.checked_offset(gpa, len)?;
-        let end_off = off + len;
-
-        let page = host_page_size();
-        let aligned_start = off.checked_next_multiple_of(page)?;
-        let aligned_end = end_off - (end_off % page);
-        if aligned_end <= aligned_start {
-            return Some(0);
-        }
-
-        let aligned_len = aligned_end - aligned_start;
-        // SAFETY: `aligned_start + aligned_len <= self.size`.
-        let host_start = unsafe { self.ptr.as_ptr().add(aligned_start) };
-
-        // SAFETY: the range covers whole pages in this shared mapping at `aligned_start`.
-        unsafe {
-            crate::os::discard_guest_ram(host_start, aligned_len, self.as_raw_object(), aligned_start as u64);
-        }
-
-        Some(aligned_len)
+        self.discard_range_until(gpa, len, || false)
     }
 
-    /// As [`Self::discard_range`], which takes too little time here to be stopped.
+    /// As [`Self::discard_range`], and leaves the rest alone once `stopped` says so. It is asked before each
+    /// piece, as a guest can report all of its memory at once.
     #[cfg(unix)]
     pub(crate) fn discard_range_until(
         &self,
         gpa: u64,
         len: usize,
-        _stopped: impl Fn() -> bool,
+        stopped: impl Fn() -> bool,
     ) -> Option<usize> {
-        self.discard_range(gpa, len)
+        let off = self.checked_offset(gpa, len)?;
+        let page = host_page_size();
+        let start = off.checked_next_multiple_of(page)?;
+        let end = (off + len) / page * page;
+
+        let mut at = start;
+        while at < end && !stopped() {
+            // Up to a multiple of the piece, so that no large page is split between two.
+            let next = end.min((at / DISCARD_PIECE + 1) * DISCARD_PIECE);
+            // Held for one piece only, as closing SMRAM waits for it. What was closed since is left alone.
+            let _dma_guard = self.begin_dma();
+            if self.checked_offset(gpa + (at - off) as u64, next - at) != Some(at) {
+                break;
+            }
+            // SAFETY: `at < next <= self.size`, and these are whole pages of this shared mapping, at offset `at`.
+            unsafe {
+                let host = self.ptr.as_ptr().add(at);
+                crate::os::discard_guest_ram(host, next - at, self.as_raw_object(), at as u64);
+            }
+            at = next;
+        }
+        Some(at - start)
     }
 
     /// Overwrite all guest RAM with zeros and return how many bytes that took. Waits for the

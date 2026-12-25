@@ -245,6 +245,36 @@ fn discard_range_handles_resident_and_non_resident_pages_on_shm() {
 
 #[cfg(unix)]
 #[test]
+fn a_discard_that_has_to_stop_leaves_the_rest_alone() {
+    use std::cell::Cell;
+
+    let (page, piece) = (host_page_size(), access::DISCARD_PIECE);
+    let size = 3 * piece;
+    let mem = GuestMemory::new_shm(RAM_BASE, size).unwrap();
+    let last = RAM_BASE + 2 * piece as u64;
+    mem.write_u64_le(last, 0x1122_3344_5566_7788).unwrap();
+    // Not from the start of a page, so the first piece is a page short.
+    let (gpa, len) = (RAM_BASE + 1, size - 1);
+    let asked = Cell::new(0);
+    let stop_at = |most: usize| {
+        asked.set(0);
+        let stopped = || asked.replace(asked.get() + 1) == most;
+        mem.discard_range_until(gpa, len, stopped)
+    };
+    assert_eq!(stop_at(0), Some(0), "stopped before it began");
+    assert_eq!(stop_at(1), Some(piece - page));
+    assert_eq!(stop_at(2), Some(2 * piece - page));
+    assert_eq!(asked.get(), 3);
+    assert_eq!(mem.read_u64_le(last), Some(0x1122_3344_5566_7788), "nobody got to the last piece");
+    assert_eq!(stop_at(usize::MAX), Some(size - page));
+    assert_eq!(asked.get(), 3, "once for each piece");
+    #[cfg(target_os = "linux")]
+    assert_eq!(mem.read_u64_le(last), Some(0));
+    assert_eq!(mem.discard_range_until(gpa, size, || true), None, "past the end");
+}
+
+#[cfg(unix)]
+#[test]
 fn file_backed_guest_memory_in_temp_dir() {
     let dir = tempfile::tempdir().unwrap();
     let mem = GuestMemory::new_in_dir(dir.path(), RAM_BASE, 2 * host_page_size()).unwrap();

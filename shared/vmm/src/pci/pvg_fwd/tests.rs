@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for `pvg-fwd` PCIe device and wire protocol.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -310,7 +310,7 @@ fn pvg_fwd_kosm_only_full_wire_protocol_hostmem_clock_early_fb_msi_and_rom() {
     )
     .unwrap();
 
-    // Wait briefly for `pvg-fwd-rx` thread to deliver lock-free MSI vector 2.
+    // Wait briefly for the I/O thread to deliver lock-free MSI vector 2.
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut events = Vec::new();
     while Instant::now() < deadline {
@@ -568,7 +568,7 @@ fn t_teardown_1_unresponsive_pvg_fwd_peer_times_out_and_tears_down_cleanly() {
     assert!(t_drop.elapsed() < Duration::from_secs(1), "Drop hung on unresponsive peer");
 
     // Part B: teardown with `begin_shutdown()` + `reset()` + `defer_socket_close_for_exit()`
-    // skips blocking `PVG_FWD_RESET` and joins `pvg-fwd-rx` cleanly while peer stays open!
+    // skips blocking `PVG_FWD_RESET` and joins `pvg-fwd-io` cleanly while peer stays open!
     let (vmm_sock2, mut host_sock2) = UnixStream::pair().unwrap();
     let host_handshake2 = thread::spawn(move || {
         assert_eq!(recv_msg_with_fd(&mut host_sock2).unwrap().0.kind, PVG_FWD_HELLO);
@@ -722,18 +722,28 @@ fn hostmem_device(stage2: &Arc<BrokenStage2>) -> (PvgFwdPci, UnixStream) {
 }
 
 fn hostmem_device_with_clock(stage2: &Arc<BrokenStage2>, clock: ClockOffsetFn) -> (PvgFwdPci, UnixStream) {
-    let ram_size = (4 * PVG_FWD_KOSM_PAGE as usize).max(4 * host_page_size());
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, ram_size).unwrap());
+    hostmem_peer(stage2, clock, 0, PVG_FWD_RPC_TIMEOUT)
+}
+
+fn hostmem_peer(
+    stage2: &Arc<BrokenStage2>,
+    clock: ClockOffsetFn,
+    extra_caps: u64,
+    timeout: Duration,
+) -> (PvgFwdPci, UnixStream) {
+    let bytes = (4 * host_page_size()).max(4 * PVG_FWD_KOSM_PAGE as usize);
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, bytes).unwrap());
     let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
     let helper = thread::spawn(move || {
         for kind in [PVG_FWD_HELLO, PVG_FWD_RANGE] {
             assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, kind);
         }
-        let c = PVG_FWD_KOSM_READY_BIT | PVG_FWD_KOSM_ONLY_BIT | PVG_FWD_KOSM_HOSTMEM_BIT;
+        let c = PVG_FWD_KOSM_READY_BIT | PVG_FWD_KOSM_ONLY_BIT | PVG_FWD_KOSM_HOSTMEM_BIT | extra_caps;
         send_msg_raw(&host_sock, PvgFwdMessage { kind: PVG_FWD_READY, c, ..Default::default() }, None)
             .unwrap();
         for kind in [PVG_FWD_DOORBELL, PVG_FWD_HOSTMEM, PVG_FWD_CLOCK] {
-            assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, kind);
+            let msg = recv_msg_with_fd(&mut host_sock).unwrap().0;
+            assert_eq!((msg.kind, msg.arg), (kind, 0));
         }
         host_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         host_sock
@@ -741,12 +751,115 @@ fn hostmem_device_with_clock(stage2: &Arc<BrokenStage2>, clock: ClockOffsetFn) -
     let mut cfg = PvgFwdConfig::kosm_only(PathBuf::from("/unused"));
     cfg.hostmem_size = PVG_FWD_HOSTMEM_MIN;
     let irq = Arc::new(FakeIrqSink::new());
-    let dev = PvgFwdPci::from_stream(vmm_sock, cfg, mem, irq, stage2.clone(), clock).unwrap();
+    let dev =
+        PvgFwdPci::from_stream_with_rpc_timeout(vmm_sock, cfg, mem, irq, stage2.clone(), clock, timeout)
+            .unwrap();
     (dev, helper.join().unwrap())
 }
 
 const HOSTMEM_A: u64 = PCIE_MMIO64_BASE;
 const HOSTMEM_B: u64 = PCIE_MMIO64_BASE + PVG_FWD_HOSTMEM_MIN;
+
+/// Fill the kernel socket buffer before enqueueing any post-handshake frames.
+fn fill_socket(dev: &PvgFwdPci) -> usize {
+    let mut bytes = 0;
+    loop {
+        match (&dev.stream).write(&[0; 4096]) {
+            Ok(0) => panic!("socket closed"),
+            Ok(n) => bytes += n,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    assert!(bytes > 0);
+    bytes
+}
+
+#[test]
+fn a_full_socket_never_holds_up_bar_transitions_or_deferred_close() {
+    let stage2 = Arc::new(BrokenStage2::default());
+    let (dev, mut helper) = hostmem_device(&stage2);
+    fill_socket(&dev);
+    let start = Instant::now();
+    assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    set_up_kosm(&dev);
+    assert!(dev.on_bar_unmapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    assert!(stage2.at().is_empty());
+    assert!(start.elapsed() < Duration::from_millis(100), "BARs blocked for {:?}", start.elapsed());
+    assert!(!dev.is_gone());
+
+    // The peer still hasn't read anything. Drop must join the worker even
+    // though the exit handle prevents shutdown from waking the socket.
+    let start = Instant::now();
+    let hold = dev.defer_socket_close_for_exit().unwrap();
+    drop(dev);
+    assert!(start.elapsed() < Duration::from_millis(500), "Drop blocked for {:?}", start.elapsed());
+    helper.set_nonblocking(true).unwrap();
+    assert_eq!(helper.read_to_end(&mut Vec::new()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    drop(hold);
+    assert_eq!(helper.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_stalled_async_write_expires_without_another_bar_change_or_rpc() {
+    let (dev, _helper) =
+        hostmem_peer(&Arc::new(BrokenStage2::default()), Arc::new(|| 0), 0, Duration::from_millis(150));
+    fill_socket(&dev);
+    assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    let (reply, _) = dev
+        .shared
+        .reply_cv
+        .wait_timeout_while(dev.shared.reply_lock.lock().unwrap(), Duration::from_secs(1), |state| {
+            !state.gone
+        })
+        .unwrap();
+    assert!(reply.gone && dev.is_gone());
+}
+
+#[test]
+fn a_socket_that_drains_again_delivers_bar_setup_and_rpc_frames_in_order() {
+    let (dev, mut helper) = hostmem_device(&Arc::new(BrokenStage2::default()));
+    let filled = fill_socket(&dev);
+    assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    set_up_kosm(&dev);
+    assert!(dev.on_bar_unmapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
+    let fb = PvgFwdMessage { kind: PVG_FWD_EARLY_FB, ..Default::default() };
+    assert!(dev.send_async(fb));
+    let reader = thread::spawn(move || {
+        helper.read_exact(&mut vec![0; filled]).unwrap();
+        assert_eq!(told_gpa(&mut helper), HOSTMEM_A);
+        assert_eq!(recv_msg_exact(&mut helper).unwrap().kind, PVG_FWD_CLOCK);
+        assert_eq!(told_gpa(&mut helper), HOSTMEM_A);
+        assert_eq!(recv_msg_exact(&mut helper).unwrap().kind, PVG_FWD_SETUP_KOSM);
+        assert_eq!(told_gpa(&mut helper), 0);
+        assert_eq!(recv_msg_exact(&mut helper).unwrap(), fb);
+        assert_eq!(recv_msg_exact(&mut helper).unwrap().kind, PVG_FWD_RESET);
+        send_msg_raw(&helper, PvgFwdMessage { kind: PVG_FWD_REPLY, ..Default::default() }, None).unwrap();
+        helper
+    });
+    dev.reset();
+    let _helper = reader.join().unwrap();
+    assert!(!dev.is_gone());
+}
+
+#[test]
+fn a_peer_that_never_drains_exhausts_a_bounded_queue_and_wakes_the_rpc_waiter() {
+    let (dev, _helper) = hostmem_device(&Arc::new(BrokenStage2::default()));
+    fill_socket(&dev);
+    thread::scope(|scope| {
+        let rpc = scope.spawn(|| dev.call(PvgFwdMessage { kind: PVG_FWD_RESET, ..Default::default() }));
+        let start = Instant::now();
+        // Exceed the bound even if a small write still fits the kernel buffer.
+        for _ in 0..(transport::MAX_TX_BYTES + 4096) / PVG_FWD_MESSAGE_BYTES {
+            if !dev.send_async(dev.clock_message()) {
+                break;
+            }
+        }
+        assert!(dev.is_gone());
+        assert_eq!(rpc.join().unwrap(), 0);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    });
+}
 
 /// The next address that the helper is told BAR 2 has.
 fn told_gpa(helper: &mut UnixStream) -> u64 {
@@ -860,125 +973,6 @@ fn hostmem_on_a_bus_keeps_its_place_or_gets_another_try_when_stage2_fails() {
     assert_eq!((at(), stage2.at()), (Some(HOSTMEM_B), vec![HOSTMEM_B]));
 }
 
-fn assert_no_ipc(helper: &mut UnixStream) {
-    helper.set_nonblocking(true).unwrap();
-    assert_eq!(helper.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    helper.set_nonblocking(false).unwrap();
-}
-
-fn write_setup(dev: &PvgFwdPci, kblock: u64, len: u64, devpage: u64) {
-    for (reg, value) in
-        [(PVG_FWD_KOSM_KBLOCK, kblock), (PVG_FWD_KOSM_KBLOCK_SIZE, len), (PVG_FWD_KOSM_DEVPAGE, devpage)]
-    {
-        dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + reg, 8, value);
-    }
-    dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_SETUP, 4, 1);
-}
-
-fn set_up_kosm(dev: &PvgFwdPci) {
-    write_setup(dev, RAM_BASE, PVG_FWD_KOSM_PAGE, RAM_BASE + PVG_FWD_KOSM_PAGE);
-}
-
-#[test]
-fn invalid_kosm_setup_neither_sends_ipc_nor_publishes_a_device_page() {
-    let (dev, mut helper) = hostmem_device(&Arc::new(BrokenStage2::default()));
-    let end = RAM_BASE + dev.shared.mem.size() as u64;
-    let page = end - PVG_FWD_KOSM_PAGE;
-    for (gpa, len, devpage) in [
-        (RAM_BASE, 0, page),
-        (RAM_BASE - 1, 1, page),
-        (end - 1, 2, page),
-        (RAM_BASE, u64::MAX, page),
-        (u64::MAX - 1, 4, page),
-        (RAM_BASE, 1, RAM_BASE - 1),
-        (RAM_BASE, 1, page + 1),
-        (RAM_BASE, 1, u64::MAX),
-    ] {
-        write_setup(&dev, gpa, len, devpage);
-        assert!(!dev.shared.kosm_set.load(Ordering::Acquire));
-        assert_eq!(dev.shared.devpage_gpa.load(Ordering::Acquire), 0);
-        assert_eq!(dev.regs.lock().unwrap().kosm_status & PVG_FWD_KOSM_STATUS_SET, 0);
-        assert_no_ipc(&mut helper);
-    }
-    write_setup(&dev, RAM_BASE, page - RAM_BASE, page);
-    for kind in [PVG_FWD_CLOCK, PVG_FWD_HOSTMEM_GPA, PVG_FWD_SETUP_KOSM] {
-        assert_eq!(recv_msg_with_fd(&mut helper).unwrap().0.kind, kind);
-    }
-    assert!(dev.shared.kosm_set.load(Ordering::Acquire));
-    write_setup(&dev, RAM_BASE, 1, page + 1);
-    assert_eq!(dev.shared.devpage_gpa.load(Ordering::Acquire), page);
-    assert_no_ipc(&mut helper);
-}
-
-#[test]
-fn a_setup_sends_the_address_that_hostmem_has_after_the_clock() {
-    // While SETUP is at the clock, another vCPU moves the BAR.
-    type Hook = Box<dyn FnOnce() + Send>;
-    let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
-    let at_clock = Arc::clone(&hook);
-    let clock = move || {
-        let hook = at_clock.lock().unwrap().take();
-        if let Some(hook) = hook {
-            thread::spawn(hook).join().unwrap();
-        }
-        0
-    };
-    let stage2 = Arc::new(BrokenStage2::default());
-    let (dev, mut helper) = hostmem_device_with_clock(&stage2, Arc::new(clock));
-    let dev = Arc::new(dev);
-    assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
-    let mover = Arc::downgrade(&dev);
-    *hook.lock().unwrap() = Some(Box::new(move || {
-        let dev = mover.upgrade().unwrap();
-        assert!(dev.on_bar_unmapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_A));
-        assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, HOSTMEM_B));
-    }));
-    set_up_kosm(&dev);
-    for gpa in [HOSTMEM_A, 0, HOSTMEM_B] {
-        assert_eq!(told_gpa(&mut helper), gpa);
-    }
-    assert_eq!(recv_msg_with_fd(&mut helper).unwrap().0.kind, PVG_FWD_CLOCK);
-    assert_eq!(told_gpa(&mut helper), HOSTMEM_B);
-    assert_eq!(recv_msg_with_fd(&mut helper).unwrap().0.kind, PVG_FWD_SETUP_KOSM);
-}
-
-#[test]
-fn setups_during_moves_of_hostmem_never_send_an_old_address() {
-    const MOVES: usize = 2000;
-    let stage2 = Arc::new(BrokenStage2::default());
-    let (dev, mut helper) = hostmem_device(&stage2);
-    let reader = thread::spawn(move || {
-        let mut told = Vec::new();
-        while let Ok((msg, _)) = recv_msg_with_fd(&mut helper) {
-            if msg.kind == PVG_FWD_HOSTMEM_GPA {
-                told.push(msg.a);
-            }
-        }
-        told
-    });
-    let done = AtomicBool::new(false);
-    thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    set_up_kosm(&dev);
-                }
-            });
-        }
-        for i in 0..MOVES {
-            let ipa = [HOSTMEM_A, HOSTMEM_B][i % 2];
-            assert!(dev.on_bar_mapped(PVG_FWD_BAR_HOSTMEM, ipa));
-            assert!(dev.on_bar_unmapped(PVG_FWD_BAR_HOSTMEM, ipa));
-        }
-        done.store(true, Ordering::Relaxed);
-    });
-    drop(dev);
-    let mut told = reader.join().unwrap();
-    // A setup repeats the current address, and does nothing else to the order of the moves.
-    told.dedup();
-    if told.first() == Some(&0) {
-        told.remove(0);
-    }
-    let moves: Vec<u64> = (0..MOVES).flat_map(|i| [[HOSTMEM_A, HOSTMEM_B][i % 2], 0]).collect();
-    assert!(told == moves, "{} addresses in {} moves", told.len(), MOVES);
-}
+#[path = "tests_clock.rs"]
+mod tests_clock;
+use tests_clock::{assert_no_ipc, set_up_kosm};

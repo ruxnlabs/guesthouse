@@ -460,7 +460,10 @@ impl Drop for ShmRegion {
 /// on `accept()` and removes its path on Drop.
 pub struct UnixStreamListener {
     fd: OwnedFd,
-    path: PathBuf,
+    /// Canonicalized spelling used for `unlink` on Drop so symlinked parents (such as
+    /// `/tmp` -> `/private/tmp`) work inside a macOS Seatbelt sandbox while `bind()`
+    /// preserves the caller's shorter original path under Darwin's 104-byte `sun_path`.
+    unlink_path: PathBuf,
     expected_peer_uid: libc::uid_t,
 }
 
@@ -541,7 +544,15 @@ impl UnixStreamListener {
             }
         }
 
-        Ok(Self { fd, path, expected_peer_uid })
+        let unlink_path = match (path.parent(), path.file_name()) {
+            (Some(p), Some(name)) => {
+                let parent_dir = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+                std::fs::canonicalize(parent_dir).map(|canon| canon.join(name)).unwrap_or(path)
+            }
+            _ => path,
+        };
+
+        Ok(Self { fd, unlink_path, expected_peer_uid })
     }
 
     fn bind_path_raw(sock_fd: RawFd, path_bytes: &[u8]) -> io::Result<()> {
@@ -624,7 +635,7 @@ impl UnixStreamListener {
 
 impl Drop for UnixStreamListener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.unlink_path);
     }
 }
 

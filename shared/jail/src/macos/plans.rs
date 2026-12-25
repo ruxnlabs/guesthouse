@@ -98,6 +98,72 @@ pub fn net_helper_with_policy(
     })
 }
 
+/// Seatbelt plan for `guesthouse-kosm-helper net-helper --bridge-interface <ifname>`, entered
+/// strictly after `BoundNetHelper::bind` has opened the `vmnet.framework` bridged interface
+/// (`vmnet_start_interface`) and bound `net-sup.sock`.
+///
+/// Denies everything by default: zero new IP/Unix sockets (`network*` refused; pre-bound
+/// `net-sup.sock` accept/`SCM_RIGHTS` and the already-open `vmnet` channel `recvmsg_x`/`sendmsg_x`
+/// stay usable), zero fork/exec, zero Mach service lookups, and zero arbitrary file access.
+/// Grants only `sysctl-read` for `kern.ipc.maxrecvmsgx`/`kern.ipc.maxsendmsgx` and exact
+/// `file-write-unlink` on resolved `unlink_paths`.
+pub fn net_helper_bridged(unlink_paths: &[&Path]) -> io::Result<Plan> {
+    let mut rules = Vec::with_capacity(unlink_paths.len());
+    for path in unlink_paths {
+        let resolved = super::resolve(path)?;
+        push_unique(&mut rules, Rule::allow(Access::Unlink, Place::Exactly(resolved)));
+    }
+    Ok(Plan { rules, net_helper_bridged: true, ..Plan::nothing() })
+}
+
+/// Seatbelt plan for `guesthouse-kosm-helper usb-helper`, entered after `BoundUsbHelper::bind`
+/// has bound `usb-sup.sock`.
+///
+/// Denies everything by default: zero networking, zero fork/exec, zero arbitrary file reads or
+/// writes, and no foreign Mach services. Grants:
+/// - `IOKit` USB service/user-client access, `iokit-get-properties`, `IOUSBLib.bundle` plugin
+///   loading, and `com.apple.iokit.IOServiceAuthorizeAgent` (`usb_helper: true`);
+/// - exact `file-write-unlink` on resolved `unlink_paths` (e.g. `<run_dir>/usb-sup.sock`);
+/// - optional read-only access to the resolved `--vmm-pid-file` so `SignalRelay` can read the
+///   VMM PID and watch its exit via `EVFILT_PROC`.
+pub fn usb_helper(unlink_paths: &[&Path], vmm_pid_file: Option<&Path>) -> io::Result<Plan> {
+    let mut rules = Vec::with_capacity(unlink_paths.len() + usize::from(vmm_pid_file.is_some()));
+    for path in unlink_paths {
+        let resolved = super::resolve(path)?;
+        push_unique(&mut rules, Rule::allow(Access::Unlink, Place::Exactly(resolved)));
+    }
+    if let Some(pid_file) = vmm_pid_file {
+        let resolved = super::resolve(pid_file)?;
+        push_unique(&mut rules, Rule::allow(Access::Read, Place::Exactly(resolved)));
+    }
+    Ok(Plan { rules, usb_helper: true, ..Plan::nothing() })
+}
+
+/// Seatbelt plan for `guesthouse-kosm-helper fs-supervisor`, entered after
+/// `BoundFsdSupervisor::bind` has canonicalized `share_path`, bound `fsd-sup.sock`, and
+/// detached its pre-Seatbelt fixed-spec `guesthouse-fsd` launcher while still single-threaded.
+///
+/// Denies everything by default: zero networking, zero `process-fork`, zero `process-exec`,
+/// zero arbitrary file reads or writes (not even reading file contents inside `share_path`),
+/// and zero foreign Mach services. Grants only:
+/// - `com.apple.FSEvents` Mach lookup and metadata-only `stat` on `share_path` and its ancestors;
+/// - `/kfs_` POSIX shared memory (`CtrlShmRegion`) creation, mapping, and unlinking;
+/// - exact `file-write-unlink` on resolved `unlink_paths` (e.g. `<run_dir>/fsd-sup.sock`);
+/// - self-signals (`(allow signal (target self))`).
+pub fn fs_supervisor(share_path: Option<&Path>, unlink_paths: &[&Path]) -> io::Result<Plan> {
+    let mut rules = Vec::with_capacity(12 + unlink_paths.len());
+    if let Some(share) = share_path {
+        let real_share = super::resolve(share)?;
+        push_ancestor_stats(&mut rules, &real_share);
+        push_unique(&mut rules, Rule::allow(Access::Stat, Place::Under(real_share)));
+    }
+    for path in unlink_paths {
+        let resolved = super::resolve(path)?;
+        push_unique(&mut rules, Rule::allow(Access::Unlink, Place::Exactly(resolved)));
+    }
+    Ok(Plan { rules, fs_supervisor: true, ..Plan::nothing() })
+}
+
 /// Seatbelt plan for `guesthouse-kosm-helper audio-helper` (the out-of-process CoreAudio +
 /// `mic.sock` PCM engine), entered after `audio-sup.sock` and `mic.sock` are bound.
 ///
@@ -656,6 +722,135 @@ mod tests {
         assert!(swtpm(&bin, Path::new("relative/tpm"), &sock, &log, &[]).is_err());
         assert!(swtpm(&bin, &state_dir, Path::new("relative/tpm.sock"), &log, &[]).is_err());
         assert!(swtpm(&bin, &state_dir, &sock, Path::new("relative/swtpm.log"), &[]).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn net_helper_bridged_denies_network_exec_mach_and_allows_msgx_sysctls_and_unlink() {
+        let dir = std::env::temp_dir().join(format!("gh-jail-net-bridged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+        let sock = dir.join("net-sup.sock");
+        let dup_sock = real_dir.join("net-sup.sock");
+
+        let plan = net_helper_bridged(&[sock.as_path(), dup_sock.as_path()]).unwrap();
+        assert!(plan.net_helper_bridged);
+        assert!(!plan.network);
+        assert!(!plan.net_helper);
+        assert!(!plan.programs);
+        assert!(!plan.others);
+        assert_eq!(plan.services, Services::None);
+        assert_eq!(plan.rules.len(), 1);
+
+        let profile = plan.profile();
+        assert_eq!(
+            profile.text,
+            "(version 1)\n(deny default)\n\
+             (allow file-write-unlink (literal (param \"PATH0\")))\n\
+             (allow sysctl-read (sysctl-name \"kern.ipc.maxrecvmsgx\" \"kern.ipc.maxsendmsgx\"))\n"
+        );
+        assert_eq!(
+            profile.parameters,
+            [("PATH0".to_owned(), real_dir.join("net-sup.sock").as_os_str().as_encoded_bytes().to_vec())]
+        );
+        assert!(net_helper_bridged(&[Path::new("relative/net-sup.sock")]).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn usb_helper_grants_iokit_usb_unlink_and_optional_vmm_pid_file() {
+        let dir = std::env::temp_dir().join(format!("gh-jail-usb-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+        let sock = dir.join("usb-sup.sock");
+        let pid_file = dir.join("vmm.pid");
+
+        let plan = usb_helper(&[sock.as_path()], Some(pid_file.as_path())).unwrap();
+        assert!(plan.usb_helper);
+        assert!(!plan.network);
+        assert!(!plan.programs);
+        assert!(!plan.others);
+        assert_eq!(plan.services, Services::None);
+
+        let profile = plan.profile();
+        assert!(profile.text.starts_with("(version 1)\n(deny default)\n"));
+        assert!(profile.text.contains("(allow file-write-unlink (literal (param \"PATH0\")))\n"));
+        assert!(
+            profile.text.contains("(allow file-read-data file-read-metadata (literal (param \"PATH1\")))\n")
+        );
+        assert!(profile.text.contains(r#"(global-name "com.apple.iokit.IOServiceAuthorizeAgent")"#));
+        assert!(profile.text.contains(r#"(allow iokit-get-properties)"#));
+        assert!(profile.text.contains(r#""IOUSBHostDevice""#));
+        assert!(profile.text.contains(r#""IOUSBDeviceUserClientV2""#));
+        assert!(profile.text.contains(r#""IOUSBInterfaceUserClientV3""#));
+        assert!(profile.text.contains(r#""AppleUSBHostDeviceUserClient""#));
+        assert!(profile.text.contains(r#"(subpath "/System/Library/Extensions")"#));
+        assert!(!profile.text.contains("network"));
+        assert!(!profile.text.contains("process-fork"));
+        assert!(!profile.text.contains("process-exec"));
+        assert_eq!(
+            profile.parameters,
+            [
+                ("PATH0".to_owned(), real_dir.join("usb-sup.sock").as_os_str().as_encoded_bytes().to_vec()),
+                ("PATH1".to_owned(), real_dir.join("vmm.pid").as_os_str().as_encoded_bytes().to_vec()),
+            ]
+        );
+
+        let no_pid = usb_helper(&[sock.as_path()], None).unwrap();
+        assert_eq!(no_pid.rules.len(), 1);
+        assert!(usb_helper(&[Path::new("relative/usb.sock")], None).is_err());
+        assert!(usb_helper(&[sock.as_path()], Some(Path::new("relative/vmm.pid"))).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fs_supervisor_grants_fsevents_kfs_shm_unlink_and_denies_exec_and_data_reads() {
+        let dir = std::env::temp_dir().join(format!("gh-jail-fs-sup-{}", std::process::id()));
+        let share = dir.join("Share \"Dir\" (1)");
+        std::fs::create_dir_all(&share).unwrap();
+        let sock = dir.join("fsd-sup.sock");
+        let real_share = std::fs::canonicalize(&share).unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+
+        let plan = fs_supervisor(Some(&share), &[sock.as_path()]).unwrap();
+        assert!(plan.fs_supervisor);
+        assert!(!plan.network);
+        assert!(!plan.programs);
+        assert!(!plan.others);
+
+        let profile = plan.profile();
+        assert!(profile.text.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!profile.text.contains("Share \"Dir\""), "paths must stay parameterized");
+        assert!(profile.text.contains(r#"(allow mach-lookup (global-name "com.apple.FSEvents"))"#));
+        assert!(profile.text.contains(r#"(ipc-posix-name-prefix "/kfs_")"#));
+        assert!(profile.text.contains("(allow signal (target self))\n"));
+        assert!(!profile.text.contains("process-fork"));
+        assert!(!profile.text.contains("process-exec"));
+        assert!(!profile.text.contains("no-sandbox"));
+        assert!(!profile.text.contains("(target children)"));
+        assert!(!profile.text.contains("file-read-data"));
+        assert!(!profile.text.contains("network"));
+
+        let share_param = profile
+            .parameters
+            .iter()
+            .find(|(k, v)| k.starts_with("PATH") && v == real_share.as_os_str().as_encoded_bytes())
+            .map(|(k, _)| k.clone())
+            .expect("share_path parameter");
+        assert!(
+            profile
+                .text
+                .contains(&format!("(allow file-read-metadata (subpath (param \"{share_param}\")))\n"))
+        );
+        assert!(profile.parameters.iter().any(|(k, v)| {
+            k.starts_with("PATH") && v == real_dir.join("fsd-sup.sock").as_os_str().as_encoded_bytes()
+        }));
+
+        assert!(fs_supervisor(Some(Path::new("relative/share")), &[]).is_err());
+        assert!(fs_supervisor(None, &[Path::new("relative/fsd.sock")]).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

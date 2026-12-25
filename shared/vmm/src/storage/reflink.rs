@@ -53,6 +53,9 @@ pub fn create_unlinked_delta(dir: &Path) -> io::Result<File> {
 /// Open a writable throwaway disk on `base_path`, which is only read. What is written goes to the file
 /// `scratch` makes, asked for once the image is known to be one. It is empty and has no name, so
 /// shutdown (including abrupt process exit) needs no cleanup.
+///
+/// macOS can't share an image's blocks with a file that is there already. So where it can share them at all, it makes
+/// a file beside the image instead, which has no name either, and `scratch` isn't asked.
 pub fn open_throwaway_backend(
     base_path: &Path,
     scratch: impl FnOnce() -> io::Result<File>,
@@ -88,6 +91,18 @@ fn throwaway_on(
     nocache: bool,
 ) -> io::Result<(Arc<dyn BlockBackend>, ThrowawayImageMode)> {
     let base = open_image(base_path, true)?;
+    let on_copy = |copy, base| {
+        // The image stays claimed for the run, as it is under an overlay.
+        let (backend, _) = raw_backend(copy, Some(base), serial.clone(), flush_mode, nocache, false)?;
+        Ok((backend, ThrowawayImageMode::Reflink))
+    };
+    #[cfg(target_os = "macos")]
+    if mode != DiskCowMode::Overlay && !keep {
+        let dir = base_path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Some(copy) = crate::os::clone_unlinked(&base, dir)? {
+            return on_copy(copy, base);
+        }
+    }
     let scratch = scratch()?;
     let copied = match scratch.metadata()?.len() {
         0 => {
@@ -98,9 +113,7 @@ fn throwaway_on(
         begun => keep && begun == base.metadata()?.len(),
     };
     if copied {
-        // The image stays claimed for the run, as it is under an overlay.
-        let (backend, _) = raw_backend(scratch, Some(base), serial, flush_mode, nocache, false)?;
-        return Ok((backend, ThrowawayImageMode::Reflink));
+        return on_copy(scratch, base);
     }
     if mode == DiskCowMode::Reflink {
         return Err(io::Error::new(

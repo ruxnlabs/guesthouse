@@ -421,6 +421,10 @@ impl UsbHostBackend for IokitUsbBackend {
     fn watched_read(&self) -> Vec<RawFd> {
         vec![self.sink.wake.read_fd()]
     }
+
+    fn abort_all(&self) {
+        self.sink.wake.kick();
+    }
 }
 
 #[cfg(test)]

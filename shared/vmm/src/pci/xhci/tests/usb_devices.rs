@@ -746,7 +746,16 @@ fn devices_go_with_their_helper() {
     slot.transfer(&h, 3, 0);
     pc.expect(Call::Transfer(1, 0x81, vec![]));
     drop(pc.server.take());
-    let gone = [h.wait_evt(), h.wait_evt()].map(|event| (event.param >> 24) as u8);
+    // An aborted in-flight Transfer Event may arrive ahead of or between the two Port Status Change events.
+    let mut gone = Vec::with_capacity(2);
+    while gone.len() < 2 {
+        let event = h.wait_evt();
+        match event.trb_type() {
+            TRB_PORT_STATUS_CHANGE => gone.push((event.param >> 24) as u8),
+            TRB_TRANSFER_EVENT => {}
+            other => panic!("unexpected event type {other} while helper dropped"),
+        }
+    }
     assert_eq!(gone, [first, second]);
     assert!(h.xhci.usb_list().is_empty());
     assert!(pc.attach(&h, "1:3").unwrap_err().contains("usb-helper"));
