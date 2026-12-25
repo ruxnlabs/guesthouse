@@ -128,13 +128,23 @@ fn sharing_defaults_on_for_new_machines_and_off_when_absent() {
     assert!(store::find(&machines, "m").unwrap().clipboard_shared);
     assert!(store::clipboard_enabled(&file));
     let p = policy(&file);
-    assert!(p.clipboard && p.clipboard_to_guest == ToGuest::Automatic && p.clipboard_to_mac && !p.clipboard_plain_text);
+    assert!(
+        p.clipboard
+            && p.clipboard_to_guest == ToGuest::Automatic
+            && p.clipboard_to_mac
+            && !p.clipboard_plain_text
+    );
     assert!(p.sends("text") && p.sends(PNG) && p.receives("text") && p.receives(PNG));
 
     // Install-created machines also start with clipboard enabled.
-    let win_id =
-        crate::install::machine::create_machine(&machines, "Win", crate::install::plan::Guest::Windows, 4, 8192)
-            .unwrap();
+    let win_id = crate::install::machine::create_machine(
+        &machines,
+        "Win",
+        crate::install::plan::Guest::Windows,
+        4,
+        8192,
+    )
+    .unwrap();
     assert!(store::find(&machines, &win_id).unwrap().clipboard_shared);
 
     // An older machine.json without the clipboard key still defaults safely to off.

@@ -309,10 +309,7 @@ fn act_mac(app: &mut App, action: MacUiAction) {
                     if in_path {
                         app.set_toast(format!("Linked {}", link.display()), false);
                     } else {
-                        app.set_toast(
-                            format!("Linked {} (add ~/.local/bin to PATH)", link.display()),
-                            false,
-                        );
+                        app.set_toast(format!("Linked {} (add ~/.local/bin to PATH)", link.display()), false);
                     }
                 }
                 Err(e) => app.set_toast(e, true),
@@ -327,8 +324,7 @@ pub fn install_cli_symlink(target: &std::path::Path, link_dir: &std::path::Path)
     if !target.is_file() {
         return Err(format!("guesthouse-vm was not found at {}", target.display()));
     }
-    std::fs::create_dir_all(link_dir)
-        .map_err(|e| format!("Cannot create {}: {e}", link_dir.display()))?;
+    std::fs::create_dir_all(link_dir).map_err(|e| format!("Cannot create {}: {e}", link_dir.display()))?;
     let link = link_dir.join("guesthouse-vm");
     match std::fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -341,8 +337,7 @@ pub fn install_cli_symlink(target: &std::path::Path, link_dir: &std::path::Path)
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("Cannot inspect {}: {e}", link.display())),
     }
-    std::os::unix::fs::symlink(target, &link)
-        .map_err(|e| format!("Cannot link {}: {e}", link.display()))?;
+    std::os::unix::fs::symlink(target, &link).map_err(|e| format!("Cannot link {}: {e}", link.display()))?;
     Ok(link)
 }
 

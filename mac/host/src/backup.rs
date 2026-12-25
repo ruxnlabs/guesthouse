@@ -67,7 +67,12 @@ fn cf_url_for(path: &Path) -> Result<CfGuard, String> {
     let is_dir = u8::from(resolved.is_dir());
     // SAFETY: `bytes` is a valid byte slice of length `bytes.len()`.
     let url = unsafe {
-        CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex, is_dir)
+        CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as CFIndex,
+            is_dir,
+        )
     };
     if url.is_null() {
         return Err(format!("Cannot build CoreFoundation URL for {}", path.display()));

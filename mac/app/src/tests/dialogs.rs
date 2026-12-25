@@ -289,13 +289,22 @@ fn storage_time_machine_exclusion_toggle_updates_filesystem_attribute() {
     backup::set_excluded_from_backup(&vm_dir, true).unwrap();
 
     let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
-    assert_eq!(app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup, Some(true));
+    assert_eq!(
+        app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup,
+        Some(true)
+    );
 
     send(&mut app, UiAction::Storage(StorageAction::ToggleExcludeFromBackup));
     assert!(!backup::is_excluded_from_backup(&vm_dir).unwrap());
-    assert_eq!(app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup, Some(false));
+    assert_eq!(
+        app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup,
+        Some(false)
+    );
 
     send(&mut app, UiAction::Storage(StorageAction::ToggleExcludeFromBackup));
     assert!(backup::is_excluded_from_backup(&vm_dir).unwrap());
-    assert_eq!(app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup, Some(true));
+    assert_eq!(
+        app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup,
+        Some(true)
+    );
 }
