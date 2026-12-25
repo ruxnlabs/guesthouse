@@ -549,6 +549,68 @@ fn t_jail_pvg_per_vm_archive_isolation_blocks_sibling_vm_and_parent_kosm() {
 }
 
 #[test]
+fn t_jail_pvg_shared_mtl4_archive_seed_and_sandbox_isolation() {
+    const NAME: &str = "t_jail_pvg_shared_mtl4_archive_seed_and_sandbox_isolation";
+    if env::var(CHILD_VAR).as_deref() != Ok(NAME) {
+        run_in_child(NAME);
+        return;
+    }
+
+    use guesthouse_pvg_host::sandbox::cache_key::{
+        GpuCacheFingerprint, SeedOutcome, promote_archive_to_shared, seed_vm_archive_from_shared,
+        shared_archive_dir, verify_mtl4_archive, vm_keyed_archive_path,
+    };
+
+    let root = PathBuf::from(env::var_os(ROOT_VAR).expect("ROOT_VAR set by parent"));
+    let support = root.join("support");
+    let build_dir = root.join("build-mtl4");
+    fs::create_dir_all(&build_dir).unwrap();
+
+    // Generate a real Metal 4 pipeline archive on the host GPU before entering Seatbelt.
+    let probe_info = guesthouse_pvg_host::sandbox::metal_sandbox_probe(&build_dir)
+        .expect("Metal 4 archive generation probe must succeed pre-sandbox");
+    let fp = GpuCacheFingerprint::detect().expect("Metal GPU fingerprint");
+    let gpu_key = fp.cache_key();
+
+    let vm_clone_root = guesthouse_pvg_host::sandbox::archive_dir_for_vm(&support, "vm-clone");
+    fs::create_dir_all(&vm_clone_root).unwrap();
+
+    if fp.metal4 {
+        let built_archive = build_dir.join("probe.mtl4archive");
+        assert!(built_archive.is_file(), "expected real MTL4 archive from probe ({probe_info})");
+        let promoted = promote_archive_to_shared(&built_archive, &support, &gpu_key, verify_mtl4_archive)
+            .expect("verified real MTL4 archive must promote atomically");
+        assert!(promoted > 0);
+        assert_eq!(
+            seed_vm_archive_from_shared(&support, "vm-clone", &gpu_key),
+            SeedOutcome::Seeded { bytes: promoted }
+        );
+    }
+
+    let vm_clone_real = fs::canonicalize(&vm_clone_root).unwrap();
+    let shared_dir = shared_archive_dir(&support, &gpu_key).unwrap();
+    let shared_real = fs::canonicalize(&shared_dir).unwrap_or(shared_dir);
+
+    let _applied = jail::pvg_host(std::slice::from_ref(&vm_clone_real), &[])
+        .expect("pvg_host sandbox entry must succeed")
+        .expect("sandbox must be active");
+    assert!(is_sandboxed(std::process::id()));
+
+    if fp.metal4 {
+        let seeded_path = vm_keyed_archive_path(&support, "vm-clone", &gpu_key).unwrap();
+        let seeded_real = vm_clone_real.join(&gpu_key).join(seeded_path.file_name().unwrap());
+        assert!(verify_mtl4_archive(&seeded_real), "seeded MTL4Archive must open inside Seatbelt sandbox");
+        // Shared archive folder must remain strictly inaccessible inside Seatbelt.
+        assert!(refused(fs::read_dir(&shared_real)), "VM must not list shared archive dir");
+        assert!(
+            refused(fs::write(shared_real.join("poison.mtl4archive"), b"x")),
+            "VM must not write shared archive dir"
+        );
+    }
+    println!("T-JAIL-PVG shared MTL4Archive seed+isolation PASS key={gpu_key} ({probe_info})");
+}
+
+#[test]
 fn t_jail_pvg_allows_seccode_validity_via_trustd() {
     const NAME: &str = "t_jail_pvg_allows_seccode_validity_via_trustd";
     if env::var(CHILD_VAR).as_deref() != Ok(NAME) {

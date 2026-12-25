@@ -111,6 +111,9 @@ bool gh_screen_metal_vsync_enabled(void) {
     uint32_t _cursorHotX;
     uint32_t _cursorHotY;
     id<MTLTexture> _cursorTexture;
+
+    os_unfair_lock _vrrLock;
+    double _vrrMinDuration;
 }
 
 static MTLPixelFormat mtl_format_for(GHPixelFormat fmt) {
@@ -210,6 +213,8 @@ static id<MTLRenderPipelineState> make_pipeline(
     if (!self) return nil;
     _slotsLock = OS_UNFAIR_LOCK_INIT;
     _cursorLock = OS_UNFAIR_LOCK_INIT;
+    _vrrLock = OS_UNFAIR_LOCK_INIT;
+    _vrrMinDuration = 0.0;
     _slotTextures = [[NSMutableArray alloc] init];
     _currentFormat = GH_FMT_BGRA8;
 
@@ -651,10 +656,29 @@ static id<MTLRenderPipelineState> make_pipeline(
             if (fxLease) [fxCache releaseLease:fxLease];
             if (onCompleted) onCompleted(cbCtx, gen, slot);
         }];
-        [cmd presentDrawable:drawable];
+        double minDur = [self vrrMinDuration];
+        if (minDur >= 0.0005 && minDur < 0.05) {
+            [cmd presentDrawable:drawable afterMinimumDuration:minDur];
+        } else {
+            [cmd presentDrawable:drawable];
+        }
         [cmd commit];
         return YES;
     }
+}
+
+- (void)setVrrMinDuration:(double)seconds {
+    double clamped = (isfinite(seconds) && seconds >= 0.0005 && seconds < 0.05) ? seconds : 0.0;
+    os_unfair_lock_lock(&_vrrLock);
+    _vrrMinDuration = clamped;
+    os_unfair_lock_unlock(&_vrrLock);
+}
+
+- (double)vrrMinDuration {
+    os_unfair_lock_lock(&_vrrLock);
+    double val = _vrrMinDuration;
+    os_unfair_lock_unlock(&_vrrLock);
+    return val;
 }
 
 - (void)clear {
@@ -694,6 +718,44 @@ int gh_screen_test_missing_event(void) {
         BOOL ok = [p presentMetalSlot:0 generation:1 waitValue:42 missingEvent:&missing
                              hostTime:0 onCompleted:NULL onPresented:NULL cbCtx:NULL];
         return !ok && missing ? 0 : -1;
+    }
+}
+
+int gh_screen_test_vrr_pacing(void) {
+    @autoreleasepool {
+        GHMetalPresenter *p = [[GHMetalPresenter alloc] initWithParentLayer:nil];
+        if (!p) return -1;
+        if ([p vrrMinDuration] != 0.0) return -2;
+
+        [p setVrrMinDuration:0.014];
+        if (fabs([p vrrMinDuration] - 0.014) > 1e-6) return -3;
+
+        [p setVrrMinDuration:-1.0];
+        if ([p vrrMinDuration] != 0.0) return -4;
+
+        [p setVrrMinDuration:0.10];
+        if ([p vrrMinDuration] != 0.0) return -5;
+
+        [p setVrrMinDuration:NAN];
+        if ([p vrrMinDuration] != 0.0) return -6;
+
+        CAFrameRateRange adaptive120 = gh_screen_vrr_frame_rate_range(120.0f, 48.0f, YES);
+        if (fabsf(adaptive120.minimum - 30.0f) > 0.01f ||
+            fabsf(adaptive120.maximum - 120.0f) > 0.01f ||
+            fabsf(adaptive120.preferred - 48.0f) > 0.01f) {
+            return -7;
+        }
+
+        CAFrameRateRange adaptiveClamp = gh_screen_vrr_frame_rate_range(120.0f, 240.0f, YES);
+        if (fabsf(adaptiveClamp.preferred - 120.0f) > 0.01f) return -8;
+
+        CAFrameRateRange fixed120 = gh_screen_vrr_frame_rate_range(120.0f, 48.0f, NO);
+        if (fabsf(fixed120.minimum - 120.0f) > 0.01f ||
+            fabsf(fixed120.maximum - 120.0f) > 0.01f ||
+            fabsf(fixed120.preferred - 120.0f) > 0.01f) {
+            return -9;
+        }
+        return 0;
     }
 }
 

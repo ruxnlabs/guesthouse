@@ -238,6 +238,7 @@ unsafe extern "C" {
         sound: bool,
     );
     pub fn gh_screen_ui_set_send_keys(ui: GHScreenUIPtr, titles_tsv: *const c_char);
+    pub fn gh_screen_ui_set_vrr_rate(ui: GHScreenUIPtr, preferred_hz: f32, adaptive: bool);
     pub fn gh_screen_ui_query_view_metrics(
         ui: GHScreenUIPtr,
         width: *mut c_double,
@@ -280,6 +281,7 @@ unsafe extern "C" {
         len: usize,
     );
     pub fn gh_screen_presenter_set_cursor_state(ui: GHScreenUIPtr, x: i32, y: i32, shown: bool);
+    pub fn gh_screen_presenter_set_vrr_min_duration(ui: GHScreenUIPtr, min_duration_secs: c_double);
 
     pub fn gh_screen_detect_surface_format(surface: IOSurfaceRef) -> c_int;
     pub fn gh_screen_presenter_set_shared_event(

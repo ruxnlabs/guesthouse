@@ -92,6 +92,7 @@ void gh_screen_ui_set_toolbar_state(
 );
 void gh_screen_ui_set_send_keys(GHScreenUI *ui, const char *titles_tsv);
 void gh_screen_ui_wake_display_link(GHScreenUI *ui);
+void gh_screen_ui_set_vrr_rate(GHScreenUI *ui, float preferred_hz, bool adaptive);
 void gh_screen_ui_query_view_metrics(GHScreenUI *ui, double *width, double *height, int *refresh_hz, double *scale);
 void gh_screen_ui_enter_fullscreen(GHScreenUI *ui, const char *monitor_name);
 void gh_screen_ui_alert(GHScreenUI *ui, const char *title, const char *message);
@@ -133,6 +134,7 @@ void gh_screen_presenter_set_cursor_glyph(
     GHScreenUI *ui, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
     const uint8_t *bgra, size_t len);
 void gh_screen_presenter_set_cursor_state(GHScreenUI *ui, int32_t x, int32_t y, bool shown);
+void gh_screen_presenter_set_vrr_min_duration(GHScreenUI *ui, double min_duration_secs);
 uint32_t gh_screen_metal_drawable_count(void);
 bool gh_screen_metal_vsync_enabled(void);
 
@@ -204,6 +206,7 @@ bool gh_screen_pasteboard_set_string(const char *text);
 /* Native self-tests called by Rust cargo test */
 int gh_screen_test_rgha_edr_and_metal(void);
 int gh_screen_test_metalfx(void);
+int gh_screen_test_vrr_pacing(void);
 int gh_screen_test_cursor_builder(void);
 int gh_screen_test_fast_input(void);
 

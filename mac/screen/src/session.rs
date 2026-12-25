@@ -25,6 +25,7 @@ pub(crate) use apps::{FineWheel, fine_wheel, turn_wheel};
 mod callbacks;
 mod events;
 mod metalfx;
+mod vrr;
 use crate::pipeline::metal::MetalState;
 use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};
 use crate::pipeline::{
@@ -111,6 +112,7 @@ pub struct ScreenSession {
     cells: Mutex<guesthouse_window_cells_core::Model>,
     explorer_cells: Mutex<HashSet<String>>,
     metal: Arc<(Mutex<MetalState>, Condvar)>,
+    vrr: vrr::VrrController,
     ticker_stop: Arc<(Mutex<bool>, Condvar)>,
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
     ticker_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -268,6 +270,7 @@ impl ScreenSession {
                     timebase: Timebase::host(),
                 }),
                 metal: Arc::new((Mutex::new(MetalState::default()), Condvar::new())),
+                vrr: vrr::VrrController::new(),
                 ticker_stop: Arc::new((Mutex::new(false), Condvar::new())),
                 present_thread: Mutex::new(None),
                 ticker_thread: Mutex::new(None),
@@ -649,6 +652,7 @@ impl ScreenSession {
             let (pw, ph) = size.map_or((0, 0), |(w, h)| (w.max(0) as u32, h.max(0) as u32));
             let mut dd = GHDirectDisplayState::default();
             unsafe { gh_screen_ui_direct_display_state(self.ui, pw, ph, &mut dd) };
+            let vrr_hz = self.vrr.on_second_tick(self.ui, tb);
 
             let line = if self.print_stats {
                 let sz = size.map_or_else(|| "none".to_string(), |(w, h)| format!("{w}x{h}"));
@@ -695,6 +699,9 @@ impl ScreenSession {
             }
             metalfx::sync(self);
             metalfx::append_stats(self, &mut st_txt);
+            if let Some(hz) = vrr_hz {
+                st_txt.push_str(&format!("\nVRR {} Hz", hz.round() as i32));
+            }
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
             let show_stats =

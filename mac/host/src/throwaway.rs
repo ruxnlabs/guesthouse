@@ -96,6 +96,9 @@ pub fn cleanup_after_stop(machines: &Path, id: &str, run_dir: &Path, delete_if_m
             eprintln!("guesthouse-agent: {id}: cannot remove throwaway copy {}: {error}", folder.display());
         }
         let _ = fs::remove_dir_all(run_dir);
+        if let Some(support) = machines.parent() {
+            let _ = fs::remove_dir_all(support.join("kosm").join("machines").join(id));
+        }
     }
 }
 
@@ -263,12 +266,20 @@ mod tests {
         fs::write(machines.join("temp").join(DELETE_WHEN_STOPPED), b"waiting\n").unwrap();
         let run_dir = store::run_folder(&machines, "temp");
         fs::create_dir_all(run_dir.join(RUN_COPY_DIR)).unwrap();
+        let kosm_cache = root.0.join("kosm/machines/temp/apple10-m4-27d12-12345678");
+        fs::create_dir_all(&kosm_cache).unwrap();
+        fs::write(kosm_cache.join("kosm-pipelines.mtl4archive"), b"warm").unwrap();
 
         cleanup_after_stop(&machines, "temp", &run_dir, false);
         assert!(machines.join("temp").is_dir(), "failed start must not delete machine");
+        assert!(kosm_cache.is_dir(), "failed start must keep cache");
 
         cleanup_after_stop(&machines, "temp", &run_dir, true);
         assert!(!machines.join("temp").exists());
         assert!(!run_dir.exists());
+        assert!(
+            !root.0.join("kosm/machines/temp").exists(),
+            "stopped self-deleting copy must prune kosm cache"
+        );
     }
 }

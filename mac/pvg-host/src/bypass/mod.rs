@@ -116,10 +116,19 @@ pub fn vdec_hooks(taker: &Taker) -> Option<crate::vdec_import::KosmVdecHooks> {
     }
 }
 
-/// Resolves and prepares the pipeline archive directory before entering the sandbox.
-pub fn prepare_archive(taker: &Taker) -> Option<std::path::PathBuf> {
+/// Resolves the per-VM pipeline archive root directory before Metal device initialization.
+pub fn prepare_archive_root(taker: &Taker) -> Option<std::path::PathBuf> {
     match taker {
-        Taker::Dylib(path) => dylib::prepare_archive(path),
+        Taker::Dylib(path) => dylib::prepare_archive_root(path),
+        Taker::Stub => None,
+    }
+}
+
+/// Finalizes the GPU-family-keyed pipeline archive path, prunes stale OS/GPU keys, and seeds
+/// from the shared pre-warmed cache before entering the sandbox.
+pub fn finalize_archive(taker: &Taker, gpu_key: &str) -> Option<std::path::PathBuf> {
+    match taker {
+        Taker::Dylib(path) => dylib::finalize_archive(path, gpu_key),
         Taker::Stub => None,
     }
 }

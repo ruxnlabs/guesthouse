@@ -271,6 +271,7 @@ fn toggle(app: &mut App, machine: &Machine, switch: DisplaySwitch) {
             plain(app, id, "play services", move |machine| machine.android_play = on);
         }
         DisplaySwitch::SharpRetina
+        | DisplaySwitch::AdaptivePacing
         | DisplaySwitch::CmdSendsCtrl
         | DisplaySwitch::RightCmdAltGr
         | DisplaySwitch::PcKeyboard
