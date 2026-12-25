@@ -741,9 +741,9 @@ impl Backend for IntelBackend {
                         private,
                     );
                 }
-                resource.shape()
+                resource.shape_on(self.card.config.has_vram())
             }
-            Err(_) => Resource::default().shape(),
+            Err(_) => Resource::default().shape_on(false),
         }
     }
 

@@ -749,3 +749,18 @@ fn discrete_xe2_binds_compressed_allocations_with_pat9_and_falls_back_when_selft
             if op.address == 0x1_0001_0000 && op.pat_index == xe::plan::pat::CARD
     )));
 }
+
+#[test]
+fn describe_allocation_filters_cacheable_refused_and_integrated_gpus() {
+    let mut discrete = IntelBackend::from_card(card::tests::battlemage()).unwrap();
+    let mut integrated = IntelBackend::from_card(card::tests::lunar_lake()).unwrap();
+    let wc_linear = protocol::allocation::tests::render_target();
+    let cacheable = protocol::allocation::tests::render_target_with_info(
+        protocol::allocation::info_flag::LINEAR | protocol::allocation::info_flag::CACHEABLE,
+    );
+
+    assert!(discrete.describe_allocation(&wc_linear).cpu_in_video);
+    assert!(!discrete.describe_allocation(&cacheable).cpu_in_video);
+    assert!(!discrete.describe_allocation(&[0u8; 4]).cpu_in_video);
+    assert!(!integrated.describe_allocation(&wc_linear).cpu_in_video);
+}
