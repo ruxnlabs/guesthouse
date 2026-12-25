@@ -317,6 +317,24 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     assert_flags(&tso_args, "--guest=windows --tso=1 --balloon=0");
     assert_absent(&tso_args, &["--fw-cfg"]);
 
+    // GUESTHOUSE_TSO env override enables/disables `--tso` on Windows without mutating Launch.
+    let tso_env_on = command_args_with_env(
+        &win,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv { host_ram_mb: 32 * 1024, tso_env: Some("1"), ..Default::default() },
+    );
+    assert_flags(&tso_env_on, "--guest=windows --tso=1");
+    let tso_env_off = command_args_with_env(
+        &tso_win,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv { host_ram_mb: 32 * 1024, tso_env: Some("0"), ..Default::default() },
+    );
+    assert_flags(&tso_env_off, "--guest=windows --tso=0");
+
     // Builtin TPM override switches from --tpm-socket to --tpm-builtin 1.
     let builtin_args = command_args_with_env(
         &win,

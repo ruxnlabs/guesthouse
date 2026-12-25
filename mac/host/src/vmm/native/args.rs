@@ -24,6 +24,9 @@ pub const VMM_ACPI_ENV: &str = "GUESTHOUSE_VMM_ACPI";
 pub const VMM_TPM_BUILTIN_ENV: &str = "GUESTHOUSE_VMM_TPM_BUILTIN";
 /// Environment variable enabling nested virtualization on native `guesthouse-vmm` (`1` enables).
 pub const VMM_NESTED_ENV: &str = "GUESTHOUSE_VMM_NESTED";
+/// Development-only override for Apple Silicon `ACTLR_EL1.EnTSO` (`1` enables, `0` disables) so
+/// `--throwaway` Linux/Windows clones can benchmark `--tso=1` without editing `machine.json`.
+pub const VMM_TSO_ENV: &str = "GUESTHOUSE_TSO";
 /// Debug-only environment variable controlling Seatbelt confinement (`off` disables in debug builds).
 const JAIL_ENV: &str = "GUESTHOUSE_JAIL";
 /// Profil B PCI slot (`00:06.0`/`00:06.1`) used by Windows (`ruxnwddm`) on native `guesthouse-vmm`.
@@ -39,6 +42,14 @@ fn dev_env(name: &str) -> Option<String> {
 
 fn env_flag_enabled(raw: Option<&str>) -> bool {
     matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
+}
+
+fn env_flag_override(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// Returns whether `GUESTHOUSE_VMM_TPM_BUILTIN` explicitly requests built-in TPM 2.0 emulation.
@@ -111,6 +122,7 @@ pub(crate) struct NativeArgsEnv<'a> {
     pub acpi_env: Option<&'a str>,
     pub tpm_builtin_env: Option<&'a str>,
     pub nested_env: Option<&'a str>,
+    pub tso_env: Option<&'a str>,
     pub jail_env: Option<&'a str>,
     pub helpers: NativeHelperSockets<'a>,
 }
@@ -139,6 +151,7 @@ pub fn command_args_with_helpers(
     let acpi_env = dev_env(VMM_ACPI_ENV);
     let tpm_builtin_env = dev_env(VMM_TPM_BUILTIN_ENV);
     let nested_env = dev_env(VMM_NESTED_ENV);
+    let tso_env = dev_env(VMM_TSO_ENV);
     let jail_env = dev_env(JAIL_ENV);
     command_args_with_env(
         launch,
@@ -151,6 +164,7 @@ pub fn command_args_with_helpers(
             acpi_env: acpi_env.as_deref(),
             tpm_builtin_env: tpm_builtin_env.as_deref(),
             nested_env: nested_env.as_deref(),
+            tso_env: tso_env.as_deref(),
             jail_env: jail_env.as_deref(),
             helpers,
         },
@@ -177,6 +191,7 @@ pub(crate) fn command_args_with_host_ram(
             acpi_env: None,
             tpm_builtin_env: None,
             nested_env: None,
+            tso_env: None,
             jail_env: None,
             helpers: NativeHelperSockets::default(),
         },
@@ -349,12 +364,14 @@ pub(crate) fn command_args_with_env(
         }
     }
 
+    let tso_enabled = (linux || windows) && env_flag_override(env.tso_env).unwrap_or(launch.tso);
+
     if linux {
         push("--fw-cfg", format!("{}={}", launch::SCALE_FILE, launch.scale));
         if let Some(keyboard) = launch.keyboard.as_deref().filter(|k| !k.is_empty()) {
             push("--fw-cfg", format!("{}={keyboard}", launch::KEYBOARD_FILE));
         }
-        if launch.tso {
+        if tso_enabled {
             push("--fw-cfg", format!("{}=1", launch::TSO_FILE));
         }
         if graphics_enabled {
@@ -366,7 +383,7 @@ pub(crate) fn command_args_with_env(
         }
     }
 
-    push("--tso", bool01((linux || windows) && launch.tso));
+    push("--tso", bool01(tso_enabled));
     push("--balloon", bool01(linux && launch.memory_give_back));
     if (linux && launch.nested) || env_flag_enabled(env.nested_env) {
         push("--nested", "1".to_owned());
