@@ -245,6 +245,7 @@ fn fill(
         "disk": disk_entry,
         "firmware_code": CODE_FILE,
         "firmware_vars": VARS_FILE,
+        "clipboard": true,
     });
     if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());

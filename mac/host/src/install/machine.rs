@@ -91,6 +91,7 @@ pub fn create_machine_in(
         "disk": disk_entry,
         "firmware_code": "code.fd",
         "firmware_vars": "vars.fd",
+        "clipboard": true,
     });
     if let Some(dir) = clean_dir {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
