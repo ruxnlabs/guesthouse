@@ -446,8 +446,7 @@ mod tests {
 
         let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 0x1_0000);
         let mut bypass = Bypass::new(Taker::Stub, memory.clone(), Arc::new(|| {}), None);
-        bypass.running =
-            Some(Consumer::Dylib(dylib::Running::for_clock_test(memory, record_stop, None)));
+        bypass.running = Some(Consumer::Dylib(dylib::Running::for_clock_test(memory, record_stop, None)));
         bypass.taken.set(true);
         assert!(bypass.display_taken());
 
