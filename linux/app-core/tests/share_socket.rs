@@ -196,8 +196,7 @@ fn a_folder_that_can_not_be_served_starts_nothing() {
 
 #[test]
 fn the_share_server_does_not_inherit_extra_descriptors_meant_for_the_program() {
-    use rustix::io::{FdFlags, fcntl_setfd};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::OwnedFd;
 
     for mode in ["--channel", "--socket"] {
         let folder = Scratch::new();
@@ -210,30 +209,29 @@ fn the_share_server_does_not_inherit_extra_descriptors_meant_for_the_program() {
         };
         let (mut reader, writer) = UnixStream::pair().unwrap();
         reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let raw = writer.as_raw_fd();
-        fcntl_setfd(&writer, FdFlags::empty()).unwrap();
-        let wrapper = format!("exec 14>&{raw} {raw}>&-; exec \"$@\"");
+        // On stdin the writer reaches this program and no other test's, whatever its number is here.
+        let wrapper = "exec 9>&0 </dev/null; exec \"$@\"";
         let mut program = Command::new("sh")
-            .args(["-c", &wrapper, "sh", env!("CARGO_BIN_EXE_guesthouse-share"), mode, &target, "--"])
-            .args(["sh", "-c", "exec 14>&-; echo closed; exec cat"])
+            .args(["-c", wrapper, "sh", env!("CARGO_BIN_EXE_guesthouse-share"), mode, &target, "--"])
+            .args(["sh", "-c", "printf open >&9; exec 9>&-; echo closed; exec sleep 60"])
             .env("SHARE", folder.path("shared"))
             .env("SHARE_KEY", KEY)
             .env("SHARE_ACCESS", "read-only")
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(writer)))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        drop(writer);
         let mut said = [0u8; 32];
         let n = program.stdout.as_mut().unwrap().read(&mut said).unwrap();
         assert_eq!(String::from_utf8_lossy(&said[..n]).trim(), "closed");
 
-        // The program closed fd 14 while staying alive; EOF must arrive immediately because
-        // the share server never kept fd 14 open.
-        let mut buf = [0u8; 8];
-        let read = reader.read(&mut buf);
+        // Its word shows that the program had the descriptor. It then closed it and lives on, so the end
+        // only comes at once when the server has no copy.
+        let mut word = String::new();
+        let read = reader.read_to_string(&mut word);
         program.kill().unwrap();
         program.wait().unwrap();
-        assert_eq!(read.expect("expected immediate EOF without server holding fd 14"), 0, "mode {mode}");
+        assert_eq!(word, "open", "mode {mode}");
+        read.unwrap_or_else(|error| panic!("the server holds the program's descriptor, {mode}: {error}"));
     }
 }
