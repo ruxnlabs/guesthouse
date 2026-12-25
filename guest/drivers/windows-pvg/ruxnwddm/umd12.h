@@ -319,6 +319,9 @@ HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC 
 BOOL umd12_inner_hdr10(void);
 BOOL umd12_inner_logic_op(void);
 BOOL umd12_inner_timestamps(void);
+BOOL umd12_inner_ray_query(void);
+BOOL umd12_inner_mesh_range(void);
+BOOL umd12_inner_query_as_sizes(UINT shape, UINT count, UINT64 *result_bytes, UINT64 *scratch_bytes);
 BOOL umd12_inner_surface_next(UINT width, UINT height);
 BOOL umd12_inner_surface_import_next(ULONG64 token, UINT width, UINT height);
 ULONG64 umd12_inner_surface_token(void);

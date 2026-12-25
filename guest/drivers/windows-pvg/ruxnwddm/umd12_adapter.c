@@ -4,6 +4,13 @@
 // GetCaps, GetOptionalDDITables, and FillDDITable (D3D12DDI_SUPPORTED_0022).
 
 #include "umd12.h"
+#include "umd12_fl12_2.h"
+
+_Static_assert(D3D12DDI_3DPIPELINELEVEL_12_0 == UMD12_PIPELINE_LEVEL_12_0, "FL 12_0");
+_Static_assert(D3D12DDI_3DPIPELINELEVEL_12_1 == UMD12_PIPELINE_LEVEL_12_1, "FL 12_1");
+_Static_assert(D3D12DDI_3DPIPELINELEVEL_12_2 == UMD12_PIPELINE_LEVEL_12_2, "FL 12_2");
+_Static_assert(D3D12DDI_MESH_SHADER_TIER_1 == UMD12_MESH_TIER_1, "Mesh Tier 1");
+_Static_assert(D3D12DDI_RAYTRACING_TIER_1_1 == UMD12_RT_TIER_1_1, "RT Tier 1.1");
 
 #define GPU_VA_BITS 48
 
@@ -82,23 +89,46 @@ static HRESULT APIENTRY get_supported_versions12(D3D12DDI_HADAPTER adapter, UINT
 }
 
 
-// Whether the Mac has the mesh stages that conservative rasterization is drawn
-// on (Kosmodrom 1.10). The kernel driver knows; loading winemetal and
-// connecting this process to the Mac would cost every program that only asks
-// what Direct3D 12 can do about 60 ms and 140 MB.
-static BOOL mac_has_mesh(const UMD12_ADAPTER *a)
+// Query the Mac helper's Kosmodrom version and feature mask from the kernel
+// driver without loading winemetal.dll (probing capabilities via KMD avoids
+// spinning up a Kosmodrom context for every process that only asks GetCaps).
+static void query_kosm_caps(const UMD12_ADAPTER *a, UINT *ver_out, UINT *feat_out)
 {
 	struct ruxnwddm_umd_adapter_info info;
 	D3DDDICB_QUERYADAPTERINFO query;
 
+	*ver_out = 0;
+	*feat_out = 0;
 	if (!a || !a->callbacks.pfnQueryAdapterInfoCb)
-		return FALSE;
+		return;
 	umd_zero(&info, sizeof(info));
 	query.pPrivateDriverData = &info;
 	query.PrivateDriverDataSize = sizeof(info);
-	return SUCCEEDED(a->callbacks.pfnQueryAdapterInfoCb(a->runtime.handle, &query)) &&
-	       info.magic == RUXNWDDM_UMD_MAGIC && info.kosm_version >= RUXNWDDM_UMD_KOSM_MESH_VERSION &&
-	       (info.kosm_features & RUXNWDDM_UMD_KOSM_MESH);
+	if (SUCCEEDED(a->callbacks.pfnQueryAdapterInfoCb(a->runtime.handle, &query)) &&
+	    info.magic == RUXNWDDM_UMD_MAGIC) {
+		*ver_out = info.kosm_version;
+		*feat_out = info.kosm_features;
+	}
+}
+
+static D3D12DDI_MESH_SHADER_TIER mesh_shader_tier(const UMD12_ADAPTER *a)
+{
+	UINT ver = 0, feat = 0;
+	char value[8];
+	DWORD n = GetEnvironmentVariableA("RUXN_MESH_SHADER", value, sizeof(value));
+
+	query_kosm_caps(a, &ver, &feat);
+	return (D3D12DDI_MESH_SHADER_TIER)umd12_select_mesh_tier(value, n, ver, feat);
+}
+
+static D3D12DDI_RAYTRACING_TIER raytracing_tier(const UMD12_ADAPTER *a)
+{
+	UINT ver = 0, feat = 0;
+	char value[8];
+	DWORD n = GetEnvironmentVariableA("RUXN_RAYTRACING", value, sizeof(value));
+
+	query_kosm_caps(a, &ver, &feat);
+	return (D3D12DDI_RAYTRACING_TIER)umd12_select_raytracing_tier(value, n, ver, feat);
 }
 
 static D3D12DDI_3DPIPELINELEVEL feature_level(const UMD12_ADAPTER *a)
@@ -106,18 +136,20 @@ static D3D12DDI_3DPIPELINELEVEL feature_level(const UMD12_ADAPTER *a)
 	static int level;
 
 	if (!level) {
-		char value[8];
-		DWORD n = GetEnvironmentVariableA("RUXNUMD_PIPELINE12", value, sizeof(value));
-		BOOL named = n == 3 && value[0] == '1' && value[1] == '2' && (value[2] == '0' || value[2] == '1');
-		int offered = named ? (value[2] == '1' ? D3D12DDI_3DPIPELINELEVEL_12_1 : D3D12DDI_3DPIPELINELEVEL_12_0) :
-				      DEFAULT_LEVEL;
+		UINT ver = 0, feat = 0;
+		char env_pl[8], env_mesh[8], env_rt[8];
+		DWORD n_pl = GetEnvironmentVariableA("RUXNUMD_PIPELINE12", env_pl, sizeof(env_pl));
+		DWORD n_mesh = GetEnvironmentVariableA("RUXN_MESH_SHADER", env_mesh, sizeof(env_mesh));
+		DWORD n_rt = GetEnvironmentVariableA("RUXN_RAYTRACING", env_rt, sizeof(env_rt));
+		UINT mesh_t, rt_t, offered;
 
-		// An older Mac app: every pipeline with conservative rasterization
-		// would fail. Offered only to a program that was told to ask.
-		if (!named && offered > D3D12DDI_3DPIPELINELEVEL_12_0 && !mac_has_mesh(a))
-			offered = D3D12DDI_3DPIPELINELEVEL_12_0;
-		umd_logf("umd12 feature level offered %u", (ULONG64)offered);
-		level = offered;
+		query_kosm_caps(a, &ver, &feat);
+		mesh_t = umd12_select_mesh_tier(env_mesh, n_mesh, ver, feat);
+		rt_t = umd12_select_raytracing_tier(env_rt, n_rt, ver, feat);
+		offered = umd12_select_pipeline_level(env_pl, n_pl, ver, feat, mesh_t, rt_t);
+		umd_logf("umd12 feature level offered %u (mesh=%u rt=%u)",
+			 (ULONG64)offered, (ULONG64)mesh_t, (ULONG64)rt_t);
+		level = (int)offered;
 	}
 	return (D3D12DDI_3DPIPELINELEVEL)level;
 }
@@ -299,6 +331,17 @@ static HRESULT answer_caps12(const UMD12_ADAPTER *adapter, const D3D12DDIARG_GET
 			c->WriteBufferImmediateQueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_3D |
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
+		}
+		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0054)) {
+			D3D12DDI_D3D12_OPTIONS_DATA_0054 *c = args->pData;
+
+			c->RaytracingTier = raytracing_tier(adapter);
+		}
+		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0073)) {
+			D3D12DDI_D3D12_OPTIONS_DATA_0073 *c = args->pData;
+
+			c->RaytracingTier = raytracing_tier(adapter);
+			c->MeshShaderTier = mesh_shader_tier(adapter);
 		}
 		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0089)) {
 			D3D12DDI_D3D12_OPTIONS_DATA_0089 *c = args->pData;

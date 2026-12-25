@@ -146,31 +146,33 @@ uint64_t wm_kosm_last_commit(void)
 
 uint64_t wm_kosm_next_commit_no(void)
 {
-	uint64_t n = next_commit_no + 1;
-
-	__atomic_store_n(&next_commit_no, n, __ATOMIC_RELEASE);
-	return n;
-}
-
-uint64_t wm_kosm_destroy_commit_no(void)
-{
-	return next_commit_no + (uncommitted_work_cbs ? 1u : 0u);
+	return __atomic_add_fetch(&next_commit_no, 1ull, __ATOMIC_ACQ_REL);
 }
 
 bool wm_kosm_has_uncommitted_work(void)
 {
-	return uncommitted_work_cbs != 0;
+	return __atomic_load_n(&uncommitted_work_cbs, __ATOMIC_ACQUIRE) != 0;
+}
+
+uint64_t wm_kosm_destroy_commit_no(void)
+{
+	return wm_kosm_last_commit() + (wm_kosm_has_uncommitted_work() ? 1u : 0u);
 }
 
 void wm_kosm_uncommitted_inc(void)
 {
-	uncommitted_work_cbs++;
+	__atomic_fetch_add(&uncommitted_work_cbs, 1u, __ATOMIC_RELEASE);
 }
 
 void wm_kosm_uncommitted_dec(void)
 {
-	if (uncommitted_work_cbs)
-		uncommitted_work_cbs--;
+	unsigned cur = __atomic_load_n(&uncommitted_work_cbs, __ATOMIC_ACQUIRE);
+
+	while (cur > 0) {
+		if (__atomic_compare_exchange_n(&uncommitted_work_cbs, &cur, cur - 1u,
+						false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			break;
+	}
 }
 
 uint32_t wm_kosm_vs_table(void) { return vs_table_id; }

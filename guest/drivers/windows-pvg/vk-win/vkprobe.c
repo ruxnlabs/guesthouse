@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vk_split_win.h"
+
 static const uint32_t tri_vs_spv[] = {
 #include "tri_vert_spv.inc"
 };
@@ -129,9 +131,33 @@ find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits,
    return UINT32_MAX;
 }
 
+static int
+run_split_probe(void)
+{
+   struct vk_split_win_ctx ctx;
+   char err[192] = {0};
+
+   if (!vk_split_win_open(&ctx, err, sizeof(err))) {
+      printf("FAIL: vk-split probe: %s\n", err[0] ? err : "open failed");
+      return 1;
+   }
+   printf("PASS: vk-split KOSM_OP_VK_INIT ok (ctx=%u proto=%u api=%u.%u.%u device='%s' exts=%u queues=%u)\n",
+          ctx.ctx_index, ctx.init_reply.protocol_version,
+          VK_API_VERSION_MAJOR(ctx.init_reply.api_version),
+          VK_API_VERSION_MINOR(ctx.init_reply.api_version),
+          VK_API_VERSION_PATCH(ctx.init_reply.api_version),
+          ctx.init_reply.device_name,
+          ctx.init_reply.extensions_count,
+          ctx.init_reply.queue_count);
+   vk_split_win_close(&ctx);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
+   if (argc > 1 && strcmp(argv[1], "--split-probe") == 0)
+      return run_split_probe();
    bool direct = argc > 1 && strcmp(argv[1], "--direct") == 0;
    if (load_vulkan(direct) != 0)
       return 1;
