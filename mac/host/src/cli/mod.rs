@@ -205,6 +205,7 @@ fn list_machines(machines: &Path, json: bool, out: &mut dyn Write) -> Result<(),
                     "running": state.state.eq_ignore_ascii_case("running"),
                     "state": state.state,
                     "allow_mcp": m.allow_mcp,
+                    "allow_mcp_exec": m.allow_mcp_exec,
                     "remote_view": remote,
                 })
             })

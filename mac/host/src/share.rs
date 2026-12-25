@@ -467,6 +467,7 @@ mod tests {
             tpm: false,
             secure_boot: false,
             allow_mcp: false,
+            allow_mcp_exec: false,
             vmm: Default::default(),
             require_confinement: false,
             launch: None,
