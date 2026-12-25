@@ -278,8 +278,18 @@ puts("Third program selectable in Dock before its first picture, then visible an
     [v mouseUp:up2];
     assert(clicked == before + 2);
     assert(NSEqualPoints(w.frame.origin, origin));
+    // Borderless native chrome: no redundant Mac title bar, and Direct-to-Display Fullscreen allowed.
+    assert((w.styleMask & NSWindowStyleMaskFullSizeContentView) != 0);
+    assert(w.titlebarAppearsTransparent && w.titleVisibility == NSWindowTitleHidden);
+    assert([w standardWindowButton:NSWindowCloseButton].hidden);
+    assert(w.collectionBehavior == NSWindowCollectionBehaviorFullScreenPrimary);
+    NSMutableDictionary *dialog = [editor mutableCopy];
+    dialog[@"id"] = @"22";
+    dialog[@"owner"] = @"2";
+    layout(@[tabbed, dialog]);
+    assert(windows[@"22"].collectionBehavior == NSWindowCollectionBehaviorFullScreenAuxiliary);
     update(&ui, @{@"desktop":@YES});
-    puts("Osmose caption clicks, tab drags and double-clicks pass through OK");
+    puts("Osmose caption clicks, tab drags, borderless chrome and fullscreen behavior OK");
 }
 
 // Sheet/resign/app-deactivation release modifiers, schedule and cancel blur, and click-to-focus syncs modifiers.

@@ -1,17 +1,30 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 /* Makes, places and removes the windows of a layout. Part of apps.m. */
 
+static NSWindowCollectionBehavior osmoseCollectionBehavior(NSDictionary *cell) {
+    if ([cell[@"popup"] boolValue]) {
+        return NSWindowCollectionBehaviorFullScreenNone |
+               NSWindowCollectionBehaviorTransient |
+               NSWindowCollectionBehaviorIgnoresCycle;
+    }
+    BOOL topResizable = [cell[@"resizable"] boolValue] && ![cell[@"owner"] length];
+    return topResizable
+        ? NSWindowCollectionBehaviorFullScreenPrimary
+        : NSWindowCollectionBehaviorFullScreenAuxiliary;
+}
+
 static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
     BOOL popup = [cell[@"popup"] boolValue];
     NSWindowStyleMask style = popup ? NSWindowStyleMaskBorderless :
-        NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+        NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+        NSWindowStyleMaskFullSizeContentView;
     if (!popup && [cell[@"resizable"] boolValue]) style |= NSWindowStyleMaskResizable;
     NSWindow *win = [[NSWindow alloc] initWithContentRect:(NSRect){NSZeroPoint,size}
         styleMask:style backing:NSBackingStoreBuffered defer:NO];
     win.releasedWhenClosed = NO;
     win.tabbingMode = NSWindowTabbingModeDisallowed;
     win.acceptsMouseMovedEvents = YES;
-    win.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
+    win.collectionBehavior = osmoseCollectionBehavior(cell);
     GHCellView *view = [[GHCellView alloc] initWithFrame:(NSRect){NSZeroPoint,size}];
     view.windowSerial = ++nextWindowSerial;
     view.cb = ui->view.cb;
@@ -21,10 +34,18 @@ static NSWindow *createWindow(GHScreenUI *ui, NSDictionary *cell, NSSize size) {
     [GHMetalPresenter configureMetalLayer:view.picture device:ui->presenter.metalLayer.device format:GH_FMT_BGRA8];
     view.picture.contentsGravity = kCAGravityResizeAspect;
     [view.layer addSublayer:view.picture];
-    // A menu, tooltip or other borderless piece has no title bar to say where it is from.
-    // The Mac draws this line over the guest's picture, so the guest cannot paint it away.
-    if (popup) {
-        win.collectionBehavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+    // Borderless native chrome: keep macOS shadows, resize handles, Mission Control title and
+    // Fullscreen Spaces without wrapping Windows' own title bar in a second Mac title bar.
+    if (!popup) {
+        win.titlebarAppearsTransparent = YES;
+        win.titleVisibility = NSWindowTitleHidden;
+        win.movableByWindowBackground = NO;
+        for (NSWindowButton btn = NSWindowCloseButton; btn <= NSWindowZoomButton; btn++) {
+            [win standardWindowButton:btn].hidden = YES;
+        }
+    } else {
+        // A menu, tooltip or other borderless piece has no title bar to say where it is from.
+        // The Mac draws this line over the guest's picture, so the guest cannot paint it away.
         win.excludedFromWindowsMenu = YES;
         view.layer.borderWidth = 1;
         view.layer.borderColor = NSColor.systemBlueColor.CGColor;
@@ -292,6 +313,10 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         if (!popup && [cell[@"resizable"] boolValue] != !!(win.styleMask & NSWindowStyleMaskResizable)) {
             win.styleMask ^= NSWindowStyleMaskResizable;
             [win makeFirstResponder:view];
+        }
+        if (!popup) {
+            NSWindowCollectionBehavior wantBehavior = osmoseCollectionBehavior(cell);
+            if (win.collectionBehavior != wantBehavior) win.collectionBehavior = wantBehavior;
         }
         win.title = title;
         // A layout can still carry the old state while Windows acts on a Dock click.
