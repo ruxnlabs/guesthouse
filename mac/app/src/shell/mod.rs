@@ -42,13 +42,15 @@ pub enum AgentRegistration {
 }
 
 /// Item serialized into the native NSStatusItem menu.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MenuBarItem {
-    pub kind: String,
     pub id: String,
-    pub title: String,
-    pub detail: String,
-    pub enabled: bool,
+    pub name: String,
+    pub state: String,
+    pub can_open: bool,
+    pub can_pause: bool,
+    pub can_continue: bool,
+    pub can_stop: bool,
 }
 
 /// Callback invoked when the user clicks a menu bar item (`(kind, id)`).
