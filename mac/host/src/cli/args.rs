@@ -14,7 +14,13 @@ pub enum Command {
     McpScreen(String),
     Start { machine: String, wait: bool },
     Stop(String),
+    Pause(String),
+    Continue(String),
     Off(String),
+    Ssh { machine: String, user: Option<String>, port: Option<u16>, command: Vec<String>, force_tty: bool },
+    Exec { machine: String, cwd: Option<String>, timeout_secs: Option<u64>, argv: Vec<String> },
+    Screen(String),
+    App { machine: String, program: String, start_menu: bool },
     Log { machine: String, lines: usize },
     ShowCommand(String),
     New { name: String, options: NewOptions },
@@ -31,6 +37,8 @@ pub enum Command {
     Forward { machine: String, action: ForwardAction },
     Disk { machine: String, action: DiskAction },
     Idle { machine: String, minutes: Option<u64> },
+    Recipes,
+    RunRecipe(String),
     Lean(String),
     ScanAll(String),
     Usb(UsbAction),
@@ -51,12 +59,17 @@ pub struct NewOptions {
     pub remote_desktop: Option<bool>,
     pub ssh: Option<bool>,
     pub lean: Option<bool>,
+    pub set_up_for: Option<String>,
+    pub skip_scanning: Option<bool>,
+    pub yes: bool,
     pub code: Option<String>,
     pub vars: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ForwardAction {
+    List,
+    Auto,
     Add { protocol: Protocol, host: u16, guest: u16 },
     Remove { protocol: Protocol, host: u16, guest: u16 },
 }
@@ -141,8 +154,17 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
         "show" => one_arg(rest, "machine", Command::Show),
         "command" => one_arg(rest, "machine", Command::ShowCommand),
         "stop" => one_arg(rest, "machine", Command::Stop),
+        "pause" => one_arg(rest, "machine", Command::Pause),
+        "continue" => one_arg(rest, "machine", Command::Continue),
         "off" => one_arg(rest, "machine", Command::Off),
+        "screen" => one_arg(rest, "machine", Command::Screen),
+        "ssh" => parse_ssh(rest, false),
+        "shell" => parse_ssh(rest, true),
+        "exec" => parse_exec(rest),
+        "app" => parse_app(rest),
         "snapshots" => one_arg(rest, "machine", Command::Snapshots),
+        "recipes" => exact_no_extra(rest, Command::Recipes),
+        "recipe" => one_arg(rest, "machine", Command::RunRecipe),
         "lean" => one_arg(rest, "machine", Command::Lean),
         "scan-all" => one_arg(rest, "machine", Command::ScanAll),
         "share" | "telemetry" => exact_no_extra(rest, Command::Telemetry),
@@ -318,17 +340,118 @@ fn parse_delete_snapshot(rest: &[String]) -> Result<Command, Problem> {
 
 fn parse_forward(rest: &[String]) -> Result<Command, Problem> {
     let machine = need(rest, 0, "machine")?.to_owned();
-    let verb = need(rest, 1, "add or remove")?;
-    let protocol = parse_protocol(need(rest, 2, "tcp or udp")?)?;
-    let host = parse_u16(need(rest, 3, "host port")?, "host port")?;
-    let guest = parse_u16(need(rest, 4, "guest port")?, "guest port")?;
-    ensure_consumed(rest, 5)?;
+    let verb = need(rest, 1, "list, auto, add, or remove")?;
     let action = match verb {
-        "add" => ForwardAction::Add { protocol, host, guest },
-        "remove" => ForwardAction::Remove { protocol, host, guest },
-        other => return Err(usage_err(format!("Expected add or remove, got `{other}`."))),
+        "list" => {
+            ensure_consumed(rest, 2)?;
+            ForwardAction::List
+        }
+        "auto" => {
+            ensure_consumed(rest, 2)?;
+            ForwardAction::Auto
+        }
+        "add" | "remove" => {
+            let protocol = parse_protocol(need(rest, 2, "tcp or udp")?)?;
+            let host = parse_u16(need(rest, 3, "host port")?, "host port")?;
+            let guest = parse_u16(need(rest, 4, "guest port")?, "guest port")?;
+            ensure_consumed(rest, 5)?;
+            if verb == "add" {
+                ForwardAction::Add { protocol, host, guest }
+            } else {
+                ForwardAction::Remove { protocol, host, guest }
+            }
+        }
+        other => return Err(usage_err(format!("Expected list, auto, add, or remove, got `{other}`."))),
     };
     Ok(Command::Forward { machine, action })
+}
+
+fn parse_ssh(rest: &[String], force_tty: bool) -> Result<Command, Problem> {
+    let machine = need(rest, 0, "machine")?.to_owned();
+    let mut user = None;
+    let mut port = None;
+    let mut command = Vec::new();
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--" => {
+                command.extend(rest[i + 1..].iter().cloned());
+                break;
+            }
+            "--user" | "-u" => {
+                user = Some(need(rest, i + 1, "username")?.to_owned());
+                i += 2;
+            }
+            "--port" | "-p" => {
+                port = Some(parse_u16(need(rest, i + 1, "SSH host port")?, "SSH port")?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(usage_err(format!(
+                    "Unexpected flag `{other}` for ssh/shell (use `--` before remote args)."
+                )));
+            }
+            _ => {
+                command.extend(rest[i..].iter().cloned());
+                break;
+            }
+        }
+    }
+    Ok(Command::Ssh { machine, user, port, command, force_tty })
+}
+
+fn parse_exec(rest: &[String]) -> Result<Command, Problem> {
+    let machine = need(rest, 0, "machine")?.to_owned();
+    let mut cwd = None;
+    let mut timeout_secs = None;
+    let mut argv = Vec::new();
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--" => {
+                argv.extend(rest[i + 1..].iter().cloned());
+                break;
+            }
+            "--cwd" => {
+                cwd = Some(need(rest, i + 1, "working directory")?.to_owned());
+                i += 2;
+            }
+            "--timeout" => {
+                timeout_secs = Some(parse_u64(need(rest, i + 1, "timeout seconds")?, "timeout")?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(usage_err(format!(
+                    "Unexpected flag `{other}` for exec (use `--` before command flags)."
+                )));
+            }
+            _ => {
+                argv.extend(rest[i..].iter().cloned());
+                break;
+            }
+        }
+    }
+    if argv.is_empty() {
+        return Err(usage_err("Missing command for exec."));
+    }
+    Ok(Command::Exec { machine, cwd, timeout_secs, argv })
+}
+
+fn parse_app(rest: &[String]) -> Result<Command, Problem> {
+    let machine = need(rest, 0, "machine")?.to_owned();
+    let mut program = None;
+    let mut start_menu = false;
+    for arg in &rest[1..] {
+        if arg == "--start-menu" {
+            start_menu = true;
+        } else if program.is_none() && !arg.starts_with('-') {
+            program = Some(arg.clone());
+        } else {
+            return Err(usage_err(format!("Unexpected argument `{arg}` for app.")));
+        }
+    }
+    let program = program.ok_or_else(|| usage_err("Missing program for app."))?;
+    Ok(Command::App { machine, program, start_menu })
 }
 
 fn parse_disk(rest: &[String]) -> Result<Command, Problem> {
@@ -588,6 +711,18 @@ fn parse_new(rest: &[String]) -> Result<Command, Problem> {
                 opts.lean = Some(parse_bool_word(need(rest, i + 1, "on or off")?)?);
                 i += 2;
             }
+            "--set-up-for" => {
+                opts.set_up_for = Some(need(rest, i + 1, "recipe name")?.to_owned());
+                i += 2;
+            }
+            "--skip-scanning" => {
+                opts.skip_scanning = Some(parse_bool_word(need(rest, i + 1, "on or off")?)?);
+                i += 2;
+            }
+            "--yes" | "-y" => {
+                opts.yes = true;
+                i += 1;
+            }
             "--code" => {
                 opts.code = Some(need(rest, i + 1, "UEFI code fd")?.to_owned());
                 i += 2;
@@ -705,5 +840,52 @@ mod tests {
         );
         assert!(parse(&s(&["duplicate", "vm", "--delete-when-stopped"])).is_err());
         assert!(parse(&s(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_pause_continue_ssh_shell_exec_screen_app_and_forward_list_auto() {
+        assert_eq!(parse(&s(&["pause", "vm"])).unwrap(), Command::Pause("vm".into()));
+        assert_eq!(parse(&s(&["continue", "vm"])).unwrap(), Command::Continue("vm".into()));
+        assert_eq!(parse(&s(&["screen", "vm"])).unwrap(), Command::Screen("vm".into()));
+        assert_eq!(
+            parse(&s(&["app", "vm", "notepad.exe"])).unwrap(),
+            Command::App { machine: "vm".into(), program: "notepad.exe".into(), start_menu: false }
+        );
+        assert_eq!(
+            parse(&s(&["app", "vm", "Accessories/Notepad", "--start-menu"])).unwrap(),
+            Command::App { machine: "vm".into(), program: "Accessories/Notepad".into(), start_menu: true }
+        );
+        assert_eq!(
+            parse(&s(&["ssh", "vm", "--user", "dev", "--port", "2222", "--", "uname", "-a"])).unwrap(),
+            Command::Ssh {
+                machine: "vm".into(),
+                user: Some("dev".into()),
+                port: Some(2222),
+                command: s(&["uname", "-a"]),
+                force_tty: false,
+            }
+        );
+        assert_eq!(
+            parse(&s(&["shell", "vm"])).unwrap(),
+            Command::Ssh { machine: "vm".into(), user: None, port: None, command: vec![], force_tty: true }
+        );
+        assert_eq!(
+            parse(&s(&["exec", "vm", "--cwd", "/tmp", "--timeout", "15", "--", "ls", "-la"])).unwrap(),
+            Command::Exec {
+                machine: "vm".into(),
+                cwd: Some("/tmp".into()),
+                timeout_secs: Some(15),
+                argv: s(&["ls", "-la"]),
+            }
+        );
+        assert!(parse(&s(&["exec", "vm"])).is_err());
+        assert_eq!(
+            parse(&s(&["forward", "vm", "list"])).unwrap(),
+            Command::Forward { machine: "vm".into(), action: ForwardAction::List }
+        );
+        assert_eq!(
+            parse(&s(&["forward", "vm", "auto"])).unwrap(),
+            Command::Forward { machine: "vm".into(), action: ForwardAction::Auto }
+        );
     }
 }

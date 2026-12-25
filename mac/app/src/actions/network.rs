@@ -158,7 +158,9 @@ pub fn act(app: &mut App, action: NetworkAction) {
             net.mac = Some(mac);
             save_network(app, &id, net);
         }
-        NetworkAction::StartAddingForward if !entry.is_busy() => {
+        NetworkAction::StartAddingForward
+            if (!entry.is_busy() || entry.is_running()) && entry.machine.network.mode == NetworkMode::Nat =>
+        {
             app.areas.network.adding_forward = Some((id, ForwardDraft::default()));
         }
         NetworkAction::CancelAddingForward => {
@@ -169,24 +171,37 @@ pub fn act(app: &mut App, action: NetworkAction) {
                 d.protocol = p % 2;
             }
         }
-        NetworkAction::AddForward if !entry.is_busy() => {
+        NetworkAction::AddForward
+            if (!entry.is_busy() || entry.is_running()) && entry.machine.network.mode == NetworkMode::Nat =>
+        {
             if let Some((_, d)) = app.areas.network.adding_forward.take()
                 && let (Ok(h), Ok(g)) = (d.host.trim().parse::<u16>(), d.guest.trim().parse::<u16>())
             {
-                let mut net = entry.machine.network.clone();
-                net.forwards.push(PortForward {
+                let rule = PortForward {
                     protocol: if d.protocol == 1 { Protocol::Udp } else { Protocol::Tcp },
                     host: h,
                     guest: g,
-                });
-                save_network(app, &id, net);
+                };
+                match network::add_forward(&dir, &id, rule) {
+                    Ok(_) => {
+                        app.set_toast("Port forward added", false);
+                        app.reload_machines();
+                    }
+                    Err(errs) => app.set_toast(errs.join("; "), true),
+                }
             }
         }
-        NetworkAction::RemoveForward(idx) if !entry.is_busy() => {
-            let mut net = entry.machine.network.clone();
-            if idx < net.forwards.len() {
-                net.forwards.remove(idx);
-                save_network(app, &id, net);
+        NetworkAction::RemoveForward(idx)
+            if (!entry.is_busy() || entry.is_running()) && entry.machine.network.mode == NetworkMode::Nat =>
+        {
+            if let Some(rule) = entry.machine.network.forwards.get(idx).cloned() {
+                match network::remove_forward(&dir, &id, rule) {
+                    Ok(()) => {
+                        app.set_toast("Port forward removed", false);
+                        app.reload_machines();
+                    }
+                    Err(errs) => app.set_toast(errs.join("; "), true),
+                }
             }
         }
         NetworkAction::ClipboardMode(mode) => match clipboard::set_to_guest(&dir, &id, mode) {

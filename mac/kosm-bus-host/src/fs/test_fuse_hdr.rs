@@ -43,6 +43,7 @@ enum fuse_opcode {
     FUSE_FORGET = 2,
     FUSE_GETATTR = 3,
     FUSE_SETATTR = 4,
+    FUSE_READLINK = 5,
     FUSE_SYMLINK = 6,
     FUSE_MKNOD = 8,
     FUSE_MKDIR = 9,

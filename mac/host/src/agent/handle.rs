@@ -111,6 +111,8 @@ impl Agent {
                 ssh,
                 disk_folder,
                 lean,
+                recipe,
+                skip_scanning,
             } => match self.install_start(
                 &name,
                 &guest,
@@ -132,6 +134,8 @@ impl Agent {
                     },
                     disk_folder: disk_folder.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from),
                     lean: lean.unwrap_or(false),
+                    recipe: recipe.map(|chosen| *chosen),
+                    skip_scanning,
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ) {
@@ -190,6 +194,8 @@ impl Agent {
                     windows_sha256: None,
                     keychain_id: None,
                     lean: lean.unwrap_or(false),
+                    recipe: None,
+                    skip_scanning: false,
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ),

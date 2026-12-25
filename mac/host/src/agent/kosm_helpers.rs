@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 pub(super) const FSD_SUP_SOCK: &str = "fsd-sup.sock";
 pub(super) const AUDIO_SUP_SOCK: &str = "audio-sup.sock";
 pub(super) const NET_SUP_SOCK: &str = "net-sup.sock";
+pub(super) const NET_CTL_SOCK: &str = crate::network::NET_CTL_SOCK;
 pub(super) const USB_SUP_SOCK: &str = "usb-sup.sock";
 pub(super) const MIC_SOCK: &str = "mic.sock";
 const DNS_WATCH_SOCK: &str = "dns-watch.sock";
@@ -29,8 +30,8 @@ const NET_SUP_PID: &str = "net-helper.pid";
 const USB_SUP_PID: &str = "usb-helper.pid";
 
 const ALL_PID_FILES: [&str; 4] = [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID];
-const ALL_SOCK_FILES: [&str; 6] =
-    [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, USB_SUP_SOCK, MIC_SOCK, DNS_WATCH_SOCK];
+const ALL_SOCK_FILES: [&str; 7] =
+    [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, NET_CTL_SOCK, USB_SUP_SOCK, MIC_SOCK, DNS_WATCH_SOCK];
 
 /// Debug opt-out forcing in-process Kosm-Bus helpers inside `guesthouse-vmm` (`1` disables split).
 const INPROCESS_HELPERS_ENV: &str = "GUESTHOUSE_VMM_INPROCESS_HELPERS";
@@ -143,6 +144,7 @@ pub(super) struct KosmHelperGuard {
     audio_sock: Option<PathBuf>,
     net_sock: Option<PathBuf>,
     usb_sock: Option<PathBuf>,
+    local_dns: Option<crate::local_dns::LocalDnsRegistration>,
 }
 
 impl KosmHelperGuard {
@@ -154,6 +156,14 @@ impl KosmHelperGuard {
             audio_sock: None,
             net_sock: None,
             usb_sock: None,
+            local_dns: None,
+        }
+    }
+
+    pub(super) fn register_local_dns(&mut self, machine_name_or_id: &str) {
+        match crate::local_dns::LocalDnsRegistration::register_machine(machine_name_or_id) {
+            Ok(reg) => self.local_dns = Some(reg),
+            Err(err) => eprintln!("guesthouse-agent: local DNS ({machine_name_or_id}) unavailable: {err}"),
         }
     }
 
@@ -269,6 +279,7 @@ impl KosmHelperGuard {
 
             if plan.net_active {
                 let sock = run_dir.join(NET_SUP_SOCK);
+                let ctl_sock = run_dir.join(NET_CTL_SOCK);
                 let mac = launch
                     .network
                     .mac
@@ -293,6 +304,7 @@ impl KosmHelperGuard {
                     "--host-loopback".to_owned(),
                     "0".to_owned(),
                 ];
+                let mut helper_sockets = vec![sock.clone()];
                 if launch.network.mode == crate::network::NetworkMode::Bridged {
                     let iface = launch
                         .network
@@ -332,6 +344,9 @@ impl KosmHelperGuard {
                             }
                         }
                     }
+                    args.push("--ctl-sock".to_owned());
+                    args.push(ctl_sock.display().to_string());
+                    helper_sockets.push(ctl_sock);
                     for fwd in &launch.network.forwards {
                         args.push("--hostfwd".to_owned());
                         args.push(format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
@@ -355,7 +370,7 @@ impl KosmHelperGuard {
                 guard.children.push(ManagedHelper {
                     name: "net-helper",
                     child,
-                    sockets: vec![sock.clone()],
+                    sockets: helper_sockets,
                     pid_file,
                 });
                 guard.net_sock = Some(sock);

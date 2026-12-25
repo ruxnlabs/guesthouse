@@ -8,8 +8,7 @@ use guesthouse_core::install::plan::Guest;
 use guesthouse_core::install::ubuntu::Desktop;
 use guesthouse_core::install::{machine, password, windows};
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
-use guesthouse_core::tools;
-use guesthouse_core::{carry, create, lab};
+use guesthouse_core::{carry, create, lab, recipes, scan_exclusions, tools};
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::{FileFilter, PathKind, PathRequest};
 
@@ -77,6 +76,15 @@ impl Default for LinuxChoice {
 mod windows_iso;
 pub use windows_iso::WindowsDisc;
 
+/// A recipe's preview text, Lean Windows info, or scan exclusion details shown over the sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeViewer {
+    pub title: String,
+    pub text: String,
+    /// When true, asks for confirmation before creating a machine with a user-owned recipe.
+    pub yes: bool,
+}
+
 #[derive(Default)]
 pub struct NewMachineState {
     pub open: bool,
@@ -96,6 +104,14 @@ pub struct NewMachineState {
     pub remote_desktop: bool,
     pub ssh: bool,
     pub lean: bool,
+    pub lean_from_recipe: bool,
+    pub skip_scanning: bool,
+    pub recipes: Vec<recipes::Entry>,
+    pub recipe_unread: usize,
+    pub recipe: usize,
+    pub recipe_line: String,
+    pub recipe_sized: bool,
+    pub viewer: Option<RecipeViewer>,
     pub creating: bool,
 }
 
@@ -113,6 +129,22 @@ impl NewMachineState {
         self.microsoft = None;
         self.password = String::new();
         self.show_password = false;
+        self.viewer = None;
+        self.clear_recipes();
+    }
+
+    pub fn chosen_recipe(&self) -> Option<&recipes::Entry> {
+        self.recipe.checked_sub(1).and_then(|idx| self.recipes.get(idx))
+    }
+
+    fn clear_recipes(&mut self) {
+        self.recipes.clear();
+        self.recipe_unread = 0;
+        self.recipe = 0;
+        self.recipe_line.clear();
+        self.recipe_sized = false;
+        self.lean_from_recipe = false;
+        self.skip_scanning = false;
     }
 
     pub fn linux_account_problems(&self) -> (Option<String>, Option<String>) {
@@ -181,6 +213,14 @@ pub fn open(app: &mut App) {
         remote_desktop: false,
         ssh: false,
         lean: false,
+        lean_from_recipe: false,
+        skip_scanning: false,
+        recipes: Vec::new(),
+        recipe_unread: 0,
+        recipe: 0,
+        recipe_line: String::new(),
+        recipe_sized: false,
+        viewer: None,
         creating: false,
     };
 }
@@ -243,9 +283,14 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                     MacNewKind::Disk => "Custom VM".into(),
                     MacNewKind::Import => unreachable!(),
                 };
+                reload_recipes(app);
             }
         }
-        NewMachineAction::ChooseSystem(n) => choose_system(&mut app.areas.new_machine, n),
+        NewMachineAction::ChooseSystem(n) => {
+            if choose_system(&mut app.areas.new_machine, n) {
+                reload_recipes(app);
+            }
+        }
         NewMachineAction::ChooseDesktop(n) => {
             let st = &mut app.areas.new_machine;
             if st.kind == Some(MacNewKind::Linux)
@@ -276,6 +321,15 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             st.password = String::new();
             st.user.clear();
             st.show_password = false;
+            st.viewer = None;
+            st.clear_recipes();
+        }
+        NewMachineAction::ViewerClose => {
+            app.areas.new_machine.viewer = None;
+        }
+        NewMachineAction::ViewerYes => {
+            app.areas.new_machine.viewer = None;
+            submit_create_inner(app, true);
         }
         NewMachineAction::Cancel => app.areas.new_machine.close(),
         NewMachineAction::ChooseDisc => {
@@ -338,18 +392,127 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         }
         NewMachineAction::ToggleLean if windows => {
             app.areas.new_machine.lean = !app.areas.new_machine.lean;
+            app.areas.new_machine.lean_from_recipe = false;
         }
-        NewMachineAction::Create => submit_create(app),
+        NewMachineAction::ShowLean => {
+            app.areas.new_machine.viewer = Some(RecipeViewer {
+                title: "Lean Windows".into(),
+                text: recipes::lean::what_it_does(),
+                yes: false,
+            });
+        }
+        NewMachineAction::ToggleSkipScanning if windows => {
+            app.areas.new_machine.skip_scanning = !app.areas.new_machine.skip_scanning;
+        }
+        NewMachineAction::ShowSkipScanning if windows => {
+            if let Some(entry) = app.areas.new_machine.chosen_recipe()
+                && !entry.recipe.scan_exclusions.is_empty()
+            {
+                let text = scan_exclusions::what_it_does(&entry.recipe.scan_exclusions);
+                app.areas.new_machine.viewer = Some(RecipeViewer {
+                    title: "Leave Folders Out of Virus Scanning".into(),
+                    text,
+                    yes: false,
+                });
+            }
+        }
+        NewMachineAction::ChooseRecipe(n) => {
+            choose_recipe(&mut app.areas.new_machine, n, host_cores, host_mem_mb, max_ram);
+        }
+        NewMachineAction::ShowRecipe => {
+            if let Some(entry) = app.areas.new_machine.chosen_recipe() {
+                let file = entry.file.display().to_string();
+                let text = recipes::what_it_will_run(&entry.recipe, entry.source, &file);
+                app.areas.new_machine.viewer =
+                    Some(RecipeViewer { title: entry.recipe.name.clone(), text, yes: false });
+            }
+        }
+        NewMachineAction::Create => submit_create_inner(app, false),
         _ => {}
     }
 }
 
+fn reload_recipes(app: &mut App) {
+    let guest = match app.areas.new_machine.kind {
+        Some(MacNewKind::Windows) => Some(recipes::Guest::Windows),
+        Some(MacNewKind::Linux) if app.areas.new_machine.linux.guest == Guest::Ubuntu => {
+            Some(recipes::Guest::Ubuntu)
+        }
+        _ => None,
+    };
+    let machines = app.machines_dir();
+    let st = &mut app.areas.new_machine;
+    st.clear_recipes();
+    st.viewer = None;
+    if let Some(guest) = guest {
+        let listing = recipes::list_for_guest(&machines, guest);
+        st.recipes = listing.entries;
+        st.recipe_unread = listing.problems.len();
+    }
+}
+
+fn choose_recipe(st: &mut NewMachineState, n: usize, host_cores: u32, host_mem_mb: u64, max_ram: u32) {
+    if n > st.recipes.len() {
+        return;
+    }
+    let windows = st.kind == Some(MacNewKind::Windows);
+    st.recipe = n;
+    if std::mem::take(&mut st.lean_from_recipe) {
+        st.lean = false;
+    }
+    st.skip_scanning = false;
+    let Some(entry) = st.chosen_recipe().cloned() else {
+        st.recipe_line.clear();
+        if std::mem::take(&mut st.recipe_sized) {
+            let (cores, ram, disk) = if windows {
+                machine::windows_sizes(host_cores, host_mem_mb)
+            } else {
+                machine::linux_sizes(host_cores, host_mem_mb)
+            };
+            st.cores = cores;
+            st.ram_gb = ram;
+            st.disk_gb = disk;
+        }
+        return;
+    };
+    if windows && entry.recipe.lean && !st.lean {
+        st.lean = true;
+        st.lean_from_recipe = true;
+    }
+    let least_ram = if windows { 4 } else { 2 };
+    let fitted = recipes::fit(
+        &entry.recipe.settings,
+        recipes::Usual { cores: st.cores, ram_gib: st.ram_gb, disk_gib: st.disk_gb },
+        recipes::Limits {
+            least_cores: if windows { 2 } else { 1 },
+            most_cores: host_cores.max(2),
+            least_ram_gib: least_ram,
+            most_ram_gib: max_ram.max(least_ram),
+            least_disk_gib: if windows { 64 } else { 16 },
+            most_disk_gib: 1024,
+            most_vram_gib: 0,
+        },
+    );
+    st.cores = fitted.cores;
+    st.ram_gb = fitted.ram_gib;
+    st.disk_gb = fitted.disk_gib;
+    st.recipe_sized = true;
+    let mut line = entry.recipe.description.clone();
+    for note in fitted.notes {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&note);
+    }
+    st.recipe_line = line;
+}
+
 /// Install Linux's system: the name follows it until the person typed one of their own, a file
 /// chosen for another system is let go, and a desktop the new one does not take becomes its first.
-fn choose_system(st: &mut NewMachineState, n: usize) {
-    let Some(&guest) = Guest::LINUX.get(n) else { return };
+fn choose_system(st: &mut NewMachineState, n: usize) -> bool {
+    let Some(&guest) = Guest::LINUX.get(n) else { return false };
     if st.kind != Some(MacNewKind::Linux) || st.creating || guest == st.linux.guest {
-        return;
+        return false;
     }
     if st.name.trim() == st.linux.guest.title() {
         st.name = guest.title().into();
@@ -360,9 +523,10 @@ fn choose_system(st: &mut NewMachineState, n: usize) {
     if !desktops.contains(&st.linux.desktop) {
         st.linux.desktop = desktops[0];
     }
+    true
 }
 
-fn submit_create(app: &mut App) {
+fn submit_create_inner(app: &mut App, confirmed_user_recipe: bool) {
     let dir = app.machines_dir();
     let st = &app.areas.new_machine;
     let Some(kind) = st.kind else { return };
@@ -389,6 +553,20 @@ fn submit_create(app: &mut App) {
                     return;
                 }
             }
+            if !confirmed_user_recipe
+                && let Some(entry) = st.chosen_recipe()
+                && entry.source == recipes::Source::Yours
+            {
+                let file = entry.file.display().to_string();
+                let title = entry.recipe.name.clone();
+                let text = recipes::what_it_will_run(&entry.recipe, entry.source, &file);
+                app.areas.new_machine.viewer = Some(RecipeViewer { title, text, yes: true });
+                return;
+            }
+            let recipe = st.chosen_recipe().map(recipes::chosen_from_entry);
+            let skip_scanning = express
+                && st.skip_scanning
+                && st.chosen_recipe().is_some_and(|e| !e.recipe.scan_exclusions.is_empty());
             let keychain_id = if express {
                 None
             } else {
@@ -443,6 +621,8 @@ fn submit_create(app: &mut App) {
                 ssh: Some(express && st.ssh),
                 disk_folder,
                 lean: Some(express && st.lean),
+                recipe: recipe.map(Box::new),
+                skip_scanning,
             });
             app.areas.new_machine.close();
             app.set_toast("Starting installation…", false);

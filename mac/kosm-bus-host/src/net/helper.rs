@@ -16,11 +16,14 @@
 
 use super::bridged::{BridgedBackend, BridgedNetEngine, ExitKick};
 use super::dns_watch::DnsWatchReceiver;
+use super::fwd_ctl::{NetEngineCmd, bind_ctl_listener, serve_ctl_peer};
 use super::helper_proto::{
     NET_HELLO_F_TCP_TX_CSUM, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES,
     NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds, reject_symlink_socket_path,
     send_frame_timeout, set_sock_nosigpipe, validate_hello_fds,
 };
+use super::helper_server::{HelperSharedState, IrqPipeSender};
+pub use super::helper_server::{NetHelperConfig, NetHelperServer, NetHelperStopHandle};
 use super::nat::{NetEngine, NetEnvironment, NetStats, PreboundHostFwds};
 use super::reach::Reach;
 use super::ring::{MappedNetShm, NetRingSet};
@@ -31,20 +34,18 @@ use super::vmnet::VmnetBridgedBackend;
 use crate::os_poll::Poller;
 use crate::shm::{
     Doorbell, PipePair, UnixStreamListener, drain_pipe_fd, set_cloexec, set_nonblock, set_nosigpipe,
-    write_wake_byte,
 };
 use crate::{ClockOffsetHandler, HostCallbacks, NetConfig, RaiseMsixHandler};
 use guesthouse_kosm_bus_proto::{
-    KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_NET_DEFAULT_MTU,
-    KOSM_NET_MAX_DOORBELL_QUEUES, KOSM_NET_MAX_MTU, KOSM_NET_MAX_QUEUES, KOSM_NET_MIN_MTU,
-    net_arena_size_for_queues, net_rx_queue, net_tx_queue,
+    KOSM_BUS_BAR4_NET_SIZE, KOSM_NET_DEFAULT_MTU, KOSM_NET_MAX_DOORBELL_QUEUES, KOSM_NET_MAX_MTU,
+    KOSM_NET_MAX_QUEUES, KOSM_NET_MIN_MTU, net_arena_size_for_queues, net_rx_queue, net_tx_queue,
 };
 use smoltcp::wire::EthernetAddress;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -53,67 +54,26 @@ const TAG_LISTENER: usize = 2;
 const TAG_SIGNAL: usize = 3;
 const TAG_CLIENT: usize = 4;
 const TAG_ENGINE_EXIT: usize = 5;
+const TAG_CTL_LISTENER: usize = 6;
 const TAG_DB_BASE: usize = 16; // 16..24 map to queue_id 0..8
 
 const PRE_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Configuration for an out-of-process Kosm-Net helper (`BoundNetHelper` / `NetHelperServer`).
-///
-/// `net` (`host_loopback`, `host_fwds`, `guest_fwds`, defaults) is supplied directly by the
-/// trusted launcher so a compromised VMM can never bind arbitrary host ports or open
-/// arbitrary host Unix sockets.
-#[derive(Clone, Debug)]
-pub struct NetHelperConfig {
-    /// Path for the `0600` Unix stream control socket (e.g. `<run_dir>/net-sup.sock`).
-    pub socket_path: PathBuf,
-    /// Authoritative Kosm-Net policy and forwarding configuration.
-    pub net: NetConfig,
-    /// Optional macOS vmnet interface or Linux TAP interface name.
-    /// When `Some`, bypasses `smoltcp` NAT and relays raw Ethernet frames directly.
-    pub bridge_interface: Option<String>,
-}
-
-mod server;
-pub use server::NetHelperServer;
-
-/// Thread-safe handle allowing a caller to stop a running [`BoundNetHelper::run`] cleanly.
-#[derive(Clone)]
-pub struct NetHelperStopHandle {
-    stop_pipe: Arc<PipePair>,
-}
-
-impl NetHelperStopHandle {
-    /// Signals [`BoundNetHelper::run`] to tear down any active session and return `Ok(())`.
-    pub fn stop(&self) {
-        self.stop_pipe.kick();
-    }
-}
-
-#[derive(Default)]
-struct HelperSharedState {
-    bound_hostfwd_ports: Mutex<Vec<(u16, bool)>>,
-    active_stats: Mutex<Option<Arc<NetStats>>>,
-    active_connected: AtomicBool,
-    reset_count: AtomicU64,
-    #[cfg(test)]
-    engine_stop: Mutex<Option<Arc<PipePair>>>,
-    #[cfg(test)]
-    no_thread: AtomicBool,
-}
-
 /// Pre-bound out-of-process Kosm-Net helper ready to enter Seatbelt before calling [`Self::run`].
 pub struct BoundNetHelper {
     socket_path: PathBuf,
+    ctl_socket_path: Option<PathBuf>,
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
+    ctl_listener: Option<UnixStreamListener>,
     environment: NetEnvironment,
     prebound_hostfwds: PreboundHostFwds,
     prebound_bridged: Option<Box<dyn BridgedBackend>>,
     bound_hostfwd_ports: Vec<(u16, bool)>,
     kq: Poller,
     stop_pipe: Arc<PipePair>,
-    shared: Arc<HelperSharedState>,
+    pub(super) shared: Arc<HelperSharedState>,
 }
 
 impl BoundNetHelper {
@@ -124,6 +84,12 @@ impl BoundNetHelper {
     ///
     /// Call this **before** entering `plans::net_helper` / `plans::net_helper_with_policy` Seatbelt.
     pub fn bind(cfg: NetHelperConfig) -> io::Result<Self> {
+        Self::bind_with_ctl(cfg, None)
+    }
+
+    /// Same as [`Self::bind`], also pre-binding an optional host-only dynamic port-forward
+    /// control socket (`<run_dir>/net-ctl.sock`) before Seatbelt entry.
+    pub fn bind_with_ctl(cfg: NetHelperConfig, ctl_socket_path: Option<PathBuf>) -> io::Result<Self> {
         let bridged = match cfg.bridge_interface.as_deref() {
             #[cfg(target_os = "linux")]
             Some(ifname) => Some(Box::new(TapBridgedBackend::open_interface(ifname, Self::tap_mtu(&cfg))?)
@@ -132,20 +98,34 @@ impl BoundNetHelper {
             Some(ifname) => Some(Box::new(VmnetBridgedBackend::open(ifname)?) as Box<dyn BridgedBackend>),
             None => None,
         };
-        Self::bind_inner(cfg, bridged, Reach::Anywhere)
+        Self::bind_inner(cfg, bridged, Reach::Anywhere, ctl_socket_path)
     }
 
     /// [`Self::bind`] for a NAT whose guest may not go just anywhere. A bridge hands the guest's
     /// frames on as they are and a loopback mapping leads to every service of the host, so neither
     /// goes with it.
     pub fn bind_with_reach(cfg: NetHelperConfig, reach: Reach) -> io::Result<Self> {
+        Self::bind_with_reach_and_ctl(cfg, reach, None)
+    }
+
+    /// Same as [`Self::bind_with_reach`], also pre-binding an optional host-only dynamic
+    /// port-forward control socket (`<run_dir>/net-ctl.sock`) before Seatbelt entry.
+    pub fn bind_with_reach_and_ctl(
+        cfg: NetHelperConfig,
+        reach: Reach,
+        ctl_socket_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
         if reach != Reach::Anywhere && (cfg.bridge_interface.is_some() || cfg.net.host_loopback) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a guest's reach can't be limited on a bridge or with host loopback",
             ));
         }
-        if reach == Reach::Anywhere { Self::bind(cfg) } else { Self::bind_inner(cfg, None, reach) }
+        if reach == Reach::Anywhere {
+            Self::bind_with_ctl(cfg, ctl_socket_path)
+        } else {
+            Self::bind_inner(cfg, None, reach, ctl_socket_path)
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -166,18 +146,24 @@ impl BoundNetHelper {
 
     /// Bind with an already initialized layer-2 packet backend.
     pub fn bind_with_bridged(cfg: NetHelperConfig, backend: Box<dyn BridgedBackend>) -> io::Result<Self> {
-        Self::bind_inner(cfg, Some(backend), Reach::Anywhere)
+        Self::bind_inner(cfg, Some(backend), Reach::Anywhere, None)
     }
 
     fn bind_inner(
         cfg: NetHelperConfig,
         prebound_bridged: Option<Box<dyn BridgedBackend>>,
         reach: Reach,
+        ctl_socket_path: Option<PathBuf>,
     ) -> io::Result<Self> {
         reject_symlink_socket_path(&cfg.socket_path, true)?;
 
         let listener = UnixStreamListener::bind(cfg.socket_path.clone())?;
         set_sock_nosigpipe(listener.as_raw_fd())?;
+        let ctl_listener = match ctl_socket_path.as_deref() {
+            Some(path) if prebound_bridged.is_none() => Some(bind_ctl_listener(path)?),
+            _ => None,
+        };
+        let ctl_socket_path = ctl_listener.as_ref().and(ctl_socket_path);
 
         // Pre-bind ALL configured TCP and UDP hostfwd sockets BEFORE Seatbelt entry so
         // `net-helper` can enforce `(deny network-bind)` inside the kernel.
@@ -192,6 +178,9 @@ impl BoundNetHelper {
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
+        if let Some(ref ctl) = ctl_listener {
+            kq.add_read(ctl.as_raw_fd(), TAG_CTL_LISTENER)?;
+        }
         #[cfg(target_os = "macos")]
         {
             let _ = kq.add_signal(libc::SIGTERM, TAG_SIGNAL);
@@ -205,8 +194,10 @@ impl BoundNetHelper {
 
         Ok(Self {
             socket_path: cfg.socket_path.clone(),
+            ctl_socket_path,
             cfg,
             listener,
+            ctl_listener,
             environment: NetEnvironment::for_helper(reach, prebound_bridged.is_some())?,
             prebound_hostfwds,
             prebound_bridged,
@@ -215,6 +206,12 @@ impl BoundNetHelper {
             stop_pipe,
             shared,
         })
+    }
+
+    /// Path of the bound `net-ctl.sock` dynamic-forward socket, if enabled.
+    #[inline]
+    pub fn ctl_socket_path(&self) -> Option<&Path> {
+        self.ctl_socket_path.as_deref()
     }
 
     /// Returns `true` when this helper is configured for bridged networking.
@@ -305,6 +302,7 @@ impl BoundNetHelper {
         let loop_state = HelperLoop {
             cfg: self.cfg,
             listener: self.listener,
+            ctl_listener: self.ctl_listener,
             environment: self.environment,
             prebound_hostfwds: Some(self.prebound_hostfwds),
             prebound_bridged: self.prebound_bridged,
@@ -321,22 +319,6 @@ impl BoundNetHelper {
 // ---------------------------------------------------------------------------
 // Internal Helper Event Loop & Active VMM Session
 // ---------------------------------------------------------------------------
-
-struct IrqPipeSender {
-    fd: OwnedFd,
-    num_queues: u16,
-}
-
-impl IrqPipeSender {
-    fn send_vector(&self, vec: u32) {
-        let rx_base = u32::from(KOSM_BUS_MSIX_NET_RX_BASE);
-        let tx_base = u32::from(KOSM_BUS_MSIX_NET_TX_BASE);
-        let nq = u32::from(self.num_queues);
-        if (rx_base..rx_base + nq).contains(&vec) || (tx_base..tx_base + nq).contains(&vec) {
-            write_wake_byte(self.fd.as_raw_fd(), vec as u8);
-        }
-    }
-}
 
 enum EngineExit {
     Nat(PreboundHostFwds),
@@ -355,6 +337,8 @@ struct ActiveNetSession {
     engine_stop: Option<Arc<PipePair>>,
     engine_stop_flag: Option<Arc<AtomicBool>>,
     engine_exit: Option<Arc<PipePair>>,
+    engine_fwd_tx: Option<std::sync::mpsc::Sender<NetEngineCmd>>,
+    engine_fwd_pipe: Option<Arc<PipePair>>,
     reset_flag: Option<Arc<AtomicBool>>,
     engine_worker: Option<JoinHandle<EngineExit>>,
 }
@@ -373,6 +357,8 @@ impl ActiveNetSession {
             engine_stop: None,
             engine_stop_flag: None,
             engine_exit: None,
+            engine_fwd_tx: None,
+            engine_fwd_pipe: None,
             reset_flag: None,
             engine_worker: None,
         }
@@ -382,6 +368,7 @@ impl ActiveNetSession {
 struct HelperLoop {
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
+    ctl_listener: Option<UnixStreamListener>,
     environment: NetEnvironment,
     prebound_hostfwds: Option<PreboundHostFwds>,
     prebound_bridged: Option<Box<dyn BridgedBackend>>,
@@ -422,6 +409,7 @@ impl HelperLoop {
                         break;
                     }
                     TAG_LISTENER => self.accept_clients(),
+                    TAG_CTL_LISTENER => self.accept_ctl_peers(),
                     TAG_CLIENT => {
                         let is_cur = self
                             .active
@@ -470,6 +458,24 @@ impl HelperLoop {
             return None;
         }
         Some(sess.hello_deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn accept_ctl_peers(&mut self) {
+        let Some(ref ctl) = self.ctl_listener else {
+            return;
+        };
+        while let Ok(Some(peer_fd)) = ctl.accept_nonblocking() {
+            let engine_tx = self
+                .active
+                .as_ref()
+                .and_then(|s| Some((s.engine_fwd_tx.as_ref()?, s.engine_fwd_pipe.as_deref()?)));
+            serve_ctl_peer(
+                peer_fd,
+                engine_tx,
+                self.prebound_hostfwds.as_mut(),
+                &self.shared.bound_hostfwd_ports,
+            );
+        }
     }
 
     fn accept_clients(&mut self) {
@@ -728,6 +734,7 @@ impl HelperLoop {
             NetConfig::default().mac
         };
 
+        let mut engine_fwd_ctl = None;
         let (name, run): (_, Box<dyn FnOnce() -> EngineExit + Send>) = if let Some(backend) =
             self.prebound_bridged.take()
         {
@@ -804,7 +811,21 @@ impl HelperLoop {
                 }
             }
 
-            let engine = prepared.engine;
+            let mut engine = prepared.engine;
+            if self.ctl_listener.is_some() {
+                let Ok(fwd_pipe) = PipePair::new().map(Arc::new) else {
+                    self.prebound_hostfwds = Some(engine.into_prebound());
+                    send_err(libc::EMFILE);
+                    return false;
+                };
+                let (fwd_tx, fwd_rx) = std::sync::mpsc::channel();
+                if let Err(err) = engine.attach_fwd_ctl(fwd_rx, Arc::clone(&fwd_pipe)) {
+                    self.prebound_hostfwds = Some(engine.into_prebound());
+                    send_err(err.raw_os_error().unwrap_or(libc::EIO));
+                    return false;
+                }
+                engine_fwd_ctl = Some((fwd_tx, fwd_pipe));
+            }
             if let Ok(mut guard) = self.shared.bound_hostfwd_ports.lock() {
                 *guard = prepared.bound_hostfwd_ports;
             }
@@ -842,6 +863,10 @@ impl HelperLoop {
         self.shared.engine_stop.lock().unwrap().replace(Arc::clone(&engine_stop));
         sess.engine_stop = Some(engine_stop);
         sess.engine_stop_flag = Some(engine_stop_flag);
+        if let Some((tx, pipe)) = engine_fwd_ctl {
+            sess.engine_fwd_tx = Some(tx);
+            sess.engine_fwd_pipe = Some(pipe);
+        }
         sess.reset_flag = Some(reset_flag);
         sess.engine_worker = Some(worker);
         sess.hello_done = true;

@@ -13,7 +13,7 @@ from time import time_ns
 
 
 # Linux FUSE 7.31+ (standard-headers/linux/fuse.h), including Linux open flags.
-OP = dict(LOOKUP=1, FORGET=2, GETATTR=3, SETATTR=4, SYMLINK=6, MKDIR=9, UNLINK=10,
+OP = dict(LOOKUP=1, FORGET=2, GETATTR=3, SETATTR=4, READLINK=5, SYMLINK=6, MKDIR=9, UNLINK=10,
           RMDIR=11, RENAME=12, LINK=13, OPEN=14, READ=15, WRITE=16, RELEASE=18,
           FSYNC=20, FLUSH=25, INIT=26, OPENDIR=27, READDIR=28, RELEASEDIR=29,
           FSYNCDIR=30, CREATE=35, DESTROY=38, BATCH_FORGET=42, RENAME2=45)
@@ -557,7 +557,7 @@ def paged_listing(fs, root):
 def exercise(fs, root):
     node_reuse(fs, root)
     mixed_reads(fs, root)
-    visible = {b"empty", b".hidden", b".git"} if fs.project else {b"empty"}
+    visible = {b"empty", b".hidden", b".git", b"internal"} if fs.project else {b"empty"}
     assert fs.listing(ROOT) == visible
     # A host file appearing after INIT must be visible to a new directory stream.
     (root / "file").write_bytes(b"original")
@@ -570,13 +570,13 @@ def exercise(fs, root):
     reader = fs.open(ino, RDONLY)
     assert fs("READ", ino, io(reader, 0, 32)) == b"original"
     denied = [
-        b".\0", b"..\0", b"symbolic\0", b"internal\0", b"hard\0", b"../outside\0",
+        b".\0", b"..\0", b"symbolic\0", b"hard\0", b"../outside\0",
         "\u200c.\0".encode(), "\u200c..\0".encode(), ".\u200c.\0".encode(),
         "\ufeff..\0".encode(), "\u200c\0".encode(),
     ]
     if not fs.project:
         denied.extend((
-            b".hidden\0", b".git\0",
+            b"internal\0", b".hidden\0", b".git\0",
             "\u200c.hidden\0".encode(), "\u200d.hidden\0".encode(),
             "\ufeff.hidden\0".encode(), "\u00ad.hidden\0".encode(),
             "\u202e.hidden\0".encode(), "\u206a.hidden\0".encode(),
@@ -601,7 +601,12 @@ def exercise(fs, root):
                      "\u200c.\0".encode(), "\u200c..\0".encode()):
             fs("CREATE", ROOT, CREATE + name, error=None)
         fs("LINK", ROOT, pack("=Q", ino) + b"alias\0", error=None)
-        fs("SYMLINK", ROOT, b"alias\0file\0", error=None)
+        fs("SYMLINK", ROOT, b"escape\0../outside\0", error=None)
+        fs("SYMLINK", ROOT, b"absesc\0/etc/hosts\0", error=None)
+        alias = node(fs("SYMLINK", ROOT, b"alias\0file\0"))
+        assert fs("READLINK", alias) == b"file"
+        fs("UNLINK", ROOT, b"alias\0")
+        fs("FORGET", alias, pack("=Q", 1))
         read_write(fs, root, ino, reader, visible)
     else:
         read_only(fs, ino, reader)

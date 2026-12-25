@@ -5,6 +5,13 @@
 //! Validation rules reuse `guesthouse_settings_core::linux_host` where host rules overlap (MAC
 //! syntax/unicast checks and interface names).
 
+pub mod dynamic;
+
+pub use dynamic::{
+    NET_CTL_SOCK, add_forward, ensure_live_tcp_forward, list_auto_forwards, live_add_forward,
+    live_remove_forward, remove_forward, sync_guest_auto_forwards,
+};
+
 use crate::snapshots::refuse_unless_stopped;
 use crate::store;
 use serde::{Deserialize, Serialize};

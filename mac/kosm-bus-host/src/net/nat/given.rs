@@ -28,12 +28,19 @@ impl PreboundHostFwds {
         for fwd in host_fwds {
             if !fwd.udp && ports.contains(&fwd.host_port) {
                 let (fd, port) = open_tcp_listener_at(address, fwd.host_port)?;
-                all.tcp.push(HostFwdTcpListener { fd, guest_port: fwd.guest_port });
+                let id = all.tcp.len();
+                all.tcp.push(HostFwdTcpListener { id, fd, host_port: port, guest_port: fwd.guest_port });
                 all.bound_ports.push((port, false));
             } else {
                 let here = Self::bind(std::slice::from_ref(fwd))?;
-                all.tcp.extend(here.tcp);
-                all.udp.extend(here.udp);
+                for mut t in here.tcp {
+                    t.id = all.tcp.len();
+                    all.tcp.push(t);
+                }
+                for mut u in here.udp {
+                    u.id = all.udp.len();
+                    all.udp.push(u);
+                }
                 all.bound_ports.extend(here.bound_ports);
             }
         }
@@ -64,9 +71,17 @@ impl PreboundHostFwds {
             let (fd, guest_port) = (take_shared(socket)?, fwd.guest_port);
             taken.bound_ports.push((fwd.host_port, fwd.udp));
             if fwd.udp {
-                taken.udp.push(HostFwdUdpSocket { fd, guest_port, sessions: HashMap::new() });
+                let id = taken.udp.len();
+                taken.udp.push(HostFwdUdpSocket {
+                    id,
+                    fd,
+                    host_port: fwd.host_port,
+                    guest_port,
+                    sessions: HashMap::new(),
+                });
             } else {
-                taken.tcp.push(HostFwdTcpListener { fd, guest_port });
+                let id = taken.tcp.len();
+                taken.tcp.push(HostFwdTcpListener { id, fd, host_port: fwd.host_port, guest_port });
             }
         }
         Ok(taken)

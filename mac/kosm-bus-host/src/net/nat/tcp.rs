@@ -97,7 +97,10 @@ pub(super) fn is_passing(err: &io::Error) -> bool {
 }
 
 pub(super) struct HostFwdTcpListener {
+    pub(super) id: usize,
     pub(super) fd: OwnedFd,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) host_port: u16,
     pub(super) guest_port: u16,
 }
 
@@ -173,8 +176,8 @@ impl NetEngine {
     /// Leaves new connections to the forwards in their listeners' backlogs. Nothing can be done for them
     /// while the guest holds every slot, and a listener that stays ready would end each sleep at once.
     fn pause_forwards(&mut self) {
-        for (idx, listener) in self.hostfwd_tcp.iter().enumerate() {
-            self.kq.disable_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx));
+        for listener in &self.hostfwd_tcp {
+            self.kq.disable_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, listener.id));
         }
         self.forwards_paused = true;
     }
@@ -185,8 +188,8 @@ impl NetEngine {
         if !self.forwards_paused || !self.has_tcp_slot(self.tcp_buffer_size()) {
             return;
         }
-        for (idx, listener) in self.hostfwd_tcp.iter().enumerate() {
-            let _ = self.kq.add_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx));
+        for listener in &self.hostfwd_tcp {
+            let _ = self.kq.add_read(listener.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, listener.id));
         }
         self.forwards_paused = false;
     }
@@ -435,9 +438,9 @@ impl NetEngine {
         self.feed_new_tcp_syn(frame);
     }
 
-    pub(super) fn accept_hostfwd_tcp(&mut self, idx: usize) {
+    pub(super) fn accept_hostfwd_tcp(&mut self, id: usize) {
         let Some((listen_fd, guest_port)) =
-            self.hostfwd_tcp.get(idx).map(|l| (l.fd.as_raw_fd(), l.guest_port))
+            self.hostfwd_tcp.iter().find(|l| l.id == id).map(|l| (l.fd.as_raw_fd(), l.guest_port))
         else {
             return;
         };

@@ -83,6 +83,29 @@ static int check_name(Node *parent, const char *name, size_t len, bool allow_mis
     if (fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
         return allow_missing && errno == ENOENT ? 0 : file_error();
     }
+    if (S_ISLNK(st.st_mode)) {
+        char parent_path[PATH_MAX];
+        if (!current_path(parent, parent_path)) {
+            return -2;
+        }
+        const char *parent_rel = rel_from_export(parent_path);
+        if (!parent_rel || inspect_confined_symlink(parent->fd, parent_rel, name, &st, NULL, NULL) != 0) {
+            return -2;
+        }
+        int fd = openat(parent->fd, name, GHFS_O_SYMLINK);
+        if (fd < 0) {
+            if (allow_missing && errno == ENOENT) {
+                return 0;
+            }
+            return -2;
+        }
+        struct stat fd_st;
+        bool ok = !fstat(fd, &fd_st) && fd_st.st_ino == st.st_ino &&
+                  S_ISLNK(fd_st.st_mode) && fd_st.st_dev == device &&
+                  fd_st.st_uid == owner && inside(parent);
+        close(fd);
+        return ok ? 0 : -2;
+    }
     if (!allowed(&st)) {
         return -2;
     }
@@ -104,6 +127,75 @@ static int check_name(Node *parent, const char *name, size_t len, bool allow_mis
               allowed(&fd_st) && fd_current_path(fd, false, path);
     close(fd);
     return ok ? 0 : -2;
+}
+
+static int create_symlink(Node *parent, const void *arg, size_t len, uint8_t *out_data)
+{
+    if (!inside(parent) || len < 4) {
+        return -22;
+    }
+    const char *name = arg;
+    size_t name_z = strnlen(name, len) + 1;
+    if (name_z >= len) {
+        return -22;
+    }
+    const char *target = name + name_z;
+    size_t target_z = len - name_z;
+    if (target_z < 2 || target_z > PATH_MAX || memchr(target, 0, target_z) != target + target_z - 1) {
+        return -22;
+    }
+    if (!component(name, name_z)) {
+        return -22;
+    }
+    char parent_path[PATH_MAX];
+    if (!current_path(parent, parent_path)) {
+        return -2;
+    }
+    const char *parent_rel = rel_from_export(parent_path);
+    if (!parent_rel) {
+        return -2;
+    }
+    /* Guests may only create relative symlinks that stay strictly inside the shared root. */
+    int verr = validate_symlink_target(parent_rel, target, false, NULL, NULL);
+    if (verr) {
+        return verr == -40 ? -40 : -13;
+    }
+    Node *child = free_node();
+    if (!child) {
+        return -24;
+    }
+    if (symlinkat(target, parent->fd, name)) {
+        return file_error();
+    }
+    struct stat st;
+    size_t link_len = 0;
+    int check_err = inspect_confined_symlink(parent->fd, parent_rel, name, &st, NULL, &link_len);
+    if (check_err) {
+        unlinkat(parent->fd, name, 0);
+        return check_err == -40 ? -40 : -13;
+    }
+    int fd = openat(parent->fd, name, GHFS_O_SYMLINK);
+    if (fd < 0) {
+        unlinkat(parent->fd, name, 0);
+        return file_error();
+    }
+    struct stat fst;
+    if (fstat(fd, &fst) || fst.st_ino != st.st_ino || !S_ISLNK(fst.st_mode) ||
+        fst.st_dev != device || fst.st_uid != owner || !inside(parent)) {
+        close(fd);
+        unlinkat(parent->fd, name, 0);
+        return -5;
+    }
+    fst.st_size = (off_t)link_len;
+    pin_node(child, fd, &fst);
+    if (!set_link_meta(child, parent, name)) {
+        forget(child, 0);
+        unlinkat(parent->fd, name, 0);
+        return -12;
+    }
+    struct fuse_entry_out entry = entry_for(child, &fst);
+    memcpy(out_data, &entry, sizeof(entry));
+    return sizeof(entry);
 }
 
 static int rename_entry(Node *parent, const void *arg, size_t len, bool extended)
@@ -129,7 +221,19 @@ static int rename_entry(Node *parent, const void *arg, size_t len, bool extended
     }
     /* Linux RENAME_NOREPLACE maps to Darwin RENAME_EXCL. */
     unsigned flags = extended && in->flags ? RENAME_EXCL : 0;
-    return renameatx_np(parent->fd, src, target->fd, src + first, flags) ? file_error() : 0;
+    struct stat src_st;
+    bool had_src_link = !fstatat(parent->fd, src, &src_st, AT_SYMLINK_NOFOLLOW) &&
+                        S_ISLNK(src_st.st_mode);
+    if (renameatx_np(parent->fd, src, target->fd, src + first, flags)) {
+        return file_error();
+    }
+    if (had_src_link) {
+        Node *moved = ino_table_find(src_st.st_ino);
+        if (moved && moved->symlink) {
+            (void)set_link_meta(moved, target, src + first);
+        }
+    }
+    return 0;
 }
 
 static int write_file(Node *node, const struct fuse_write_in *in, size_t len,
@@ -181,6 +285,9 @@ static int write_file(Node *node, const struct fuse_write_in *in, size_t len,
  * Validate the complete request before changing any host state. */
 static int set_attributes(Node *node, const struct fuse_setattr_in *in)
 {
+    if (node->symlink) {
+        return -95;
+    }
     uint32_t mask = in->valid & ~FATTR_FH;
     Handle *f = NULL;
     if (in->valid & FATTR_FH) {

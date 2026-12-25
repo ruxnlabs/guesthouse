@@ -14,6 +14,8 @@ pub(super) const TAG_DNS_UDP: usize = 7;
 pub(super) const TAG_ICMP_PING: usize = 8;
 #[cfg(unix)]
 pub(super) const TAG_DNS_WATCH: usize = 9;
+#[cfg(unix)]
+pub(super) const TAG_FWD_CTL: usize = 10;
 
 #[inline]
 pub(super) const fn make_tag(kind: usize, id: usize) -> usize {

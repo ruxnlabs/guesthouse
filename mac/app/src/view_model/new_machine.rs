@@ -6,8 +6,8 @@ use guesthouse_core::install::plan::{Guest, space_needed_gb};
 use guesthouse_core::install::ubuntu::Desktop;
 use guesthouse_core::install::{debian, fedora, ubuntu};
 use guesthouse_ui::areas::new_machine::{
-    AccessVm, AccountVm, ChoiceVm, DetailsVm, KindVm, NewMachineArea, NewMachineDialogVm, NumberVm, Secret,
-    SourceRowVm,
+    AccessVm, AccountVm, ChoiceVm, DetailsVm, KindVm, NewMachineArea, NewMachineDialogVm, NumberVm,
+    RecipeViewerVm, RecipesVm, Secret, SourceRowVm,
 };
 
 use crate::actions::new_machine::{LinuxChoice, MacNewKind, NewMachineState, WindowsDisc};
@@ -16,6 +16,11 @@ use crate::view_model::devices::host_limits;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {
     let st: &NewMachineState = &app.areas.new_machine;
+    area.viewer = st.viewer.as_ref().map(|viewer| RecipeViewerVm {
+        title: viewer.title.clone(),
+        text: viewer.text.clone(),
+        yes: viewer.yes.then(|| "Create".to_owned()),
+    });
     if !st.open {
         area.dialog = None;
         return;
@@ -150,8 +155,27 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             }),
             lean: matches!(kind, MacNewKind::Windows)
                 .then(|| (st.lean, "Leave out preinstalled Windows bloatware apps.".into())),
-            skip_scanning: None,
-            recipes: None,
+            skip_scanning: st
+                .chosen_recipe()
+                .filter(|entry| windows && !entry.recipe.scan_exclusions.is_empty())
+                .map(|_| (st.skip_scanning, guesthouse_core::scan_exclusions::WHAT_IT_MEANS.to_owned())),
+            recipes: (!st.recipes.is_empty()).then(|| {
+                let mut labels = vec!["Nothing extra".to_owned()];
+                labels.extend(st.recipes.iter().map(|entry| entry.recipe.name.clone()));
+                let subtitle = match (st.recipe, st.recipe_unread) {
+                    (0, 0) => String::new(),
+                    (0, 1) => "One file in your recipes folder could not be read.".to_owned(),
+                    (0, more) => format!("{more} files in your recipes folder could not be read."),
+                    _ => st.recipe_line.clone(),
+                };
+                RecipesVm {
+                    note: "A recipe sets a few of the machine's settings and gives it software once it is installed. Nothing runs in the machine until it is.".to_owned(),
+                    labels,
+                    chosen: st.recipe,
+                    subtitle,
+                    can_show: st.recipe > 0,
+                }
+            }),
         }
     });
 

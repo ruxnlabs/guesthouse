@@ -15,6 +15,8 @@ mod datagrams;
 mod dhcp_dns;
 pub mod dns_watch;
 pub mod egress;
+#[cfg(unix)]
+pub mod fwd_ctl;
 mod gso;
 #[cfg(windows)]
 mod guard;
@@ -30,6 +32,8 @@ mod helper_client;
 mod helper_client;
 #[cfg(unix)]
 mod helper_proto;
+#[cfg(unix)]
+mod helper_server;
 #[cfg(unix)]
 mod mapped;
 mod nat;

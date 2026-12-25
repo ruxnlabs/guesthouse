@@ -39,7 +39,7 @@ fn fail(msg: impl Into<String>) -> Problem {
     Problem::Failed(msg.into())
 }
 
-fn agent_socket(machines: &Path) -> Option<PathBuf> {
+pub(super) fn agent_socket(machines: &Path) -> Option<PathBuf> {
     store::support_folder().map(|s| s.join("agent.sock")).filter(|p| {
         let _ = machines;
         p.exists()
@@ -93,7 +93,7 @@ fn cli_agent_config(machines: &Path) -> Config {
     }
 }
 
-fn send_via_connection(conn: &Connection, req: &Value, id: u64) -> Result<(), Problem> {
+pub(super) fn send_via_connection(conn: &Connection, req: &Value, id: u64) -> Result<(), Problem> {
     conn.send(&req.to_string()).map_err(|e| fail(format!("Failed sending to agent: {e}")))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -112,7 +112,7 @@ fn send_via_connection(conn: &Connection, req: &Value, id: u64) -> Result<(), Pr
     Err(fail("Timed out waiting for agent response."))
 }
 
-fn wait_for_connection_state(
+pub(super) fn wait_for_connection_state(
     conn: &Connection,
     machine_id: &str,
     targets: &[&str],

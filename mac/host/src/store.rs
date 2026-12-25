@@ -268,6 +268,9 @@ struct Settings {
     /// Allows `ruxn-mcp` to list and control this machine (`guesthouse-vm mcp-screen`).
     #[serde(default)]
     allow_mcp: bool,
+    /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest (`op: "exec"`).
+    #[serde(default)]
+    allow_mcp_exec: bool,
     /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
     #[serde(default)]
     vmm: crate::vmm::VmmPreference,
@@ -384,6 +387,8 @@ pub struct Machine {
     pub secure_boot: bool,
     /// Whether `ruxn-mcp` is allowed to list and control this machine.
     pub allow_mcp: bool,
+    /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest.
+    pub allow_mcp_exec: bool,
     /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
     #[serde(default)]
     pub vmm: crate::vmm::VmmPreference,
@@ -590,6 +595,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         tpm: settings.tpm,
         secure_boot: settings.secure_boot,
         allow_mcp: settings.allow_mcp,
+        allow_mcp_exec: settings.allow_mcp_exec,
         vmm: settings.vmm,
         require_confinement: settings.require_confinement,
         launch,
@@ -622,6 +628,14 @@ pub(crate) fn update_settings_json(
 pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         settings["allow_mcp"] = on.into();
+        Ok(())
+    })
+}
+
+/// Opt-in gate allowing or forbidding `ruxn-mcp` guest command execution on machine `id`.
+pub fn set_allow_mcp_exec(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["allow_mcp_exec"] = on.into();
         Ok(())
     })
 }

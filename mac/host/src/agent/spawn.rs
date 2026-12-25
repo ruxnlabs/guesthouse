@@ -200,6 +200,7 @@ impl Agent {
             &run_dir.join(kosm_helpers::FSD_SUP_SOCK),
             &run_dir.join(kosm_helpers::AUDIO_SUP_SOCK),
             &run_dir.join(kosm_helpers::NET_SUP_SOCK),
+            &run_dir.join(kosm_helpers::NET_CTL_SOCK),
             &run_dir.join(kosm_helpers::MIC_SOCK),
         ] {
             let _ = fs::remove_file(stale);
@@ -217,6 +218,7 @@ impl Agent {
         // have left the mark in one that is no throwaway any more.
         let may_go = ask.again && machine.throwaway;
         let machine_folder = PathBuf::from(&machine.folder);
+        let machine_name = machine.name.clone();
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
             // the request returns to the client before this worker starts.
@@ -232,7 +234,14 @@ impl Agent {
                     .and_then(|()| {
                         wanted().inspect_err(|_| agent.stop_tpm(&launch.run_dir))?;
                         agent
-                            .spawn_vmm(&id, run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
+                            .spawn_vmm(
+                                (&id, &machine_name),
+                                run,
+                                &machine_folder,
+                                &mut launch,
+                                vmm_kind,
+                                &vmm_bin,
+                            )
                             .inspect(|_| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
                                 agent.stop_tpm(&launch.run_dir);
@@ -264,7 +273,7 @@ impl Agent {
     /// threads that watch it.
     fn spawn_vmm(
         &self,
-        id: &str,
+        (id, machine_name): (&str, &str),
         run: u64,
         machine_folder: &Path,
         launch: &mut Launch,
@@ -279,8 +288,11 @@ impl Agent {
         let log = crate::agent_log::output(&run_dir.join(log_file), false)
             .map_err(|error| format!("cannot write {}: {error}", run_dir.join(log_file).display()))?;
         let webdav = webdav::start(launch)?;
-        let kosm_helpers =
+        let mut kosm_helpers =
             kosm_helpers::KosmHelperGuard::start(binary, launch, run_dir, self.shared.config.signed)?;
+        if launch.network.mode == crate::network::NetworkMode::Nat {
+            kosm_helpers.register_local_dns(machine_name);
+        }
         let mut command = crate::environment::Child::Vmm.command(binary);
         command.args(crate::vmm::native::command_args_with_helpers(
             launch,
