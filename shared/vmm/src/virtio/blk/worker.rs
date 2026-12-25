@@ -372,7 +372,7 @@ pub(super) fn blk_queue_worker(
                         if req.req_type == VIRTIO_BLK_T_FLUSH {
                             used_sink.flush_pending_irq(&mem);
                         }
-                        let _ = dispatch_parsed_to_pool(
+                        let result = dispatch_parsed_to_pool(
                             head,
                             &req,
                             &scratch.descs,
@@ -387,6 +387,10 @@ pub(super) fn blk_queue_worker(
                             &queue_inflight,
                             &wake,
                         );
+                        // A rejected request has no pool completion or batch end to deliver its IRQ.
+                        if let DispatchResult::CompletedSync = result {
+                            used_sink.flush_pending_irq(&mem);
+                        }
                     }
                     _ => {
                         let _ = mem.write_bytes(req.status_gpa, &[VIRTIO_BLK_S_UNSUPP]);

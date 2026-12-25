@@ -30,16 +30,12 @@ sockets = []
 for flag in ("--sock", "--mic-sock"):
     if flag in args:
         p = args[args.index(flag) + 1]
-        if subcmd == "swtpm-jail" and flag == "--sock":
-            if os.path.exists(p):
-                os.unlink(p)
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.bind(p)
-            s.listen(4)
-            sockets.append(s)
-        else:
-            with open(p, "w", encoding="utf-8") as f:
-                f.write("")
+        if os.path.exists(p):
+            os.unlink(p)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(p)
+        s.listen(4)
+        sockets.append(s)
         created.append(p)
 def cleanup(*_):
     for s in sockets:

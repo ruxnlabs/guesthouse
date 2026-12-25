@@ -416,11 +416,19 @@ fn detached_slot_cannot_reach_replacement_on_the_same_port() {
     {
         let st = h.xhci.core.state.lock().unwrap();
         assert_eq!(st.slots[0].port_id, 0);
+        assert!(st.slots[0].enabled);
     }
     assert!(h.next_evt().is_none());
+    // Re-enumeration can start before the guest tears down the old slot.
+    h.push_cmd(Trb { control: TRB_ENABLE_SLOT << 10, ..Default::default() });
+    let enabled = h.next_evt().unwrap();
+    assert_eq!((enabled.status >> 24, enabled.slot_id()), (CC_SUCCESS, 2));
     h.push_cmd(Trb { control: (TRB_DISABLE_SLOT << 10) | (1 << 24), ..Default::default() });
+    let disabled = h.next_evt().unwrap();
+    assert_eq!((disabled.status >> 24, disabled.slot_id()), (CC_SUCCESS, 1));
     // A new slot binding and a different endpoint provide a positive RPC barrier.
     let slot = h.setup_slot(port);
+    assert_eq!(slot, 1);
     usb.expect(Call::Reset(43));
     h.configure_eps(slot, 1 << 4, false, true);
     write_normal(&h, EP2_OUT_RING, DATA_BUF2);

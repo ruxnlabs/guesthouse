@@ -218,10 +218,10 @@ where
         let count = sysctl(&format!("hw.perflevel{i}.physicalcpu"))
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|&c| c > 0);
-        if let Some(count) = count {
-            if !name.is_empty() {
-                tiers.push(format!("{count} {name}"));
-            }
+        if let Some(count) = count
+            && !name.is_empty()
+        {
+            tiers.push(format!("{count} {name}"));
         }
     }
     (!tiers.is_empty()).then(|| tiers.join(", "))

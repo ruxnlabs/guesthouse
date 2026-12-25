@@ -4,7 +4,7 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -43,6 +43,7 @@ use crate::machine::{
 };
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
+use crate::pci::irq::PciIrqs;
 use crate::pci::{
     AhciConfig, AhciPci, CameraSocketServer, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf,
     PciBus, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig, XhciPci,
@@ -271,6 +272,8 @@ impl Machine {
         let pci_bus = Arc::new(PciBus::with_layout(ipa_layout));
         // 00:00.0 PCIe host bridge
         pci_bus.add_device(Arc::new(PciHostBridge::new()))?;
+        // Every fourth slot is on the same INTx pin, so no function may drive the GIC's line alone.
+        let pci_irqs = PciIrqs::new(Arc::clone(&gic));
 
         // 00:01.0 virtio-net-pci (omitted when Kosm-Net is active so guest has one clean eth0)
         if let Some(net_bdf) = slot_plan.net_bdf {
@@ -294,7 +297,7 @@ impl Machine {
                 net_bdf,
                 net_dev,
                 Arc::clone(&mem),
-                Arc::clone(&gic),
+                pci_irqs.for_device(net_bdf),
             )))?;
         }
 
@@ -334,7 +337,7 @@ impl Machine {
                         NvmePciConfig { bdf, serial, max_io_queues: cfg.disk_queues, intx_intid },
                         backend,
                         Arc::clone(&mem),
-                        Arc::clone(&gic),
+                        pci_irqs.for_device(bdf),
                     ));
                     pci_bus.add_device(nvme.clone())?;
                     if idx == 0 {
@@ -349,7 +352,7 @@ impl Machine {
                         bdf,
                         blk.clone(),
                         Arc::clone(&mem),
-                        Arc::clone(&gic),
+                        pci_irqs.for_device(bdf),
                     )))?;
                     blk_devices.push(blk);
                 }
@@ -373,7 +376,7 @@ impl Machine {
                 swap_bdf,
                 swap_blk,
                 Arc::clone(&mem),
-                Arc::clone(&gic),
+                pci_irqs.for_device(swap_bdf),
             )))?;
         }
 
@@ -383,7 +386,7 @@ impl Machine {
             slot_plan.rng_bdf,
             rng_dev,
             Arc::clone(&mem),
-            Arc::clone(&gic),
+            pci_irqs.for_device(slot_plan.rng_bdf),
         )))?;
 
         // 00:05.0 optional virtio-balloon-pci (free-page reporting + deflate-on-oom)
@@ -393,7 +396,7 @@ impl Machine {
                 balloon_bdf,
                 balloon_dev,
                 Arc::clone(&mem),
-                Arc::clone(&gic),
+                pci_irqs.for_device(balloon_bdf),
             )))?;
         }
 
@@ -413,7 +416,7 @@ impl Machine {
                         gamepad: true,
                     },
                     Arc::clone(&mem),
-                    Arc::clone(&gic),
+                    pci_irqs.for_device(xhci_bdf),
                 )
                 .map_err(|e| format!("create xHCI controller: {e}"))?,
             );
@@ -447,7 +450,7 @@ impl Machine {
                 AhciPci::new(
                     AhciConfig { bdf: ahci_bdf, intx_intid, ports },
                     Arc::clone(&mem),
-                    Arc::clone(&gic),
+                    pci_irqs.for_device(ahci_bdf),
                 )
                 .map_err(|e| format!("create AHCI CD-ROM controller: {e}"))?,
             );
@@ -520,7 +523,7 @@ impl Machine {
                         max_ipa_bits: ipa_layout.ipa_bits,
                     },
                     Arc::clone(&mem),
-                    Arc::clone(&gic),
+                    pci_irqs.for_device(PciBdf::new(0, slot_plan.pvg_slot, 0)),
                     Arc::clone(&stage2),
                     Arc::new(move || sync_pvg.vtimer_offset()),
                 )
@@ -601,7 +604,7 @@ impl Machine {
                     },
                     cfg.net_helper_sock.as_deref(),
                     cfg.audio_helper_sock.as_deref(),
-                    Arc::clone(&gic),
+                    pci_irqs.for_device(PciBdf::new(0, slot_plan.pvg_slot, 1)),
                     Arc::clone(&stage2),
                 )
                 .map_err(|e| format!("create kosm-bus-pci: {e}"))?,
@@ -633,28 +636,8 @@ impl Machine {
         let mmio = Arc::new(router_b.build().map_err(|e| format!("MmioRouter: {e}"))?);
 
         // 10. Write PID file before starting vCPUs/control server.
-        let pid_file = cfg.resolved_pid_file().map(canonicalize_parent_for_unlink);
-        if let Some(ref pf) = pid_file {
-            if let Some(parent) = pf.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|e| format!("mkdir pid_file parent: {e}"))?;
-            }
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(pf)
-                .map_err(|e| format!("open pid_file {}: {e}", pf.display()))?;
-            writeln!(f, "{}", std::process::id())
-                .map_err(|e| format!("write pid_file {}: {e}", pf.display()))?;
-        }
+        let pid_file =
+            cfg.resolved_pid_file().map(canonicalize_parent_for_unlink).map(PidFile::create).transpose()?;
 
         // 11. Spawn vCPU threads parked behind `start_guard` so control-socket bind and strict
         //     Seatbelt confinement finish strictly BEFORE guest instruction 0 executes.
@@ -673,8 +656,10 @@ impl Machine {
             phys,
             mmio,
             Arc::clone(&sync),
-        )?;
-        let vcpus = Arc::new(vcpus);
+        )
+        // Bound together, so that an early return drops `start_guard`, which lets the parked threads
+        // go, before `vcpus`, which joins them.
+        .map(|(vcpus, start_guard)| (Arc::new(vcpus), start_guard))?;
 
         // 12. Start quiescent `<run_dir>/vmm.sock` control server.
         let sandbox_report = Arc::new(OnceLock::new());
@@ -713,21 +698,13 @@ impl Machine {
         let unlink_owned = collect_strict_unlink_paths(
             &cfg,
             kosm_svc_mask,
-            pid_file.as_deref(),
+            pid_file.as_ref().map(|file| file.path.as_path()),
             vmm_sock_path.as_deref(),
             camera_sock_path.as_deref(),
         );
         let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
         let sandbox_status =
-            match crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs) {
-                Ok(status) => status,
-                Err(err) => {
-                    if let Some(ref pf) = pid_file {
-                        let _ = fs::remove_file(pf);
-                    }
-                    return Err(err);
-                }
-            };
+            crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs)?;
         let report = SandboxReport::from_status(&sandbox_status);
         let unlink_rules = match sandbox_status {
             SandboxStatus::Applied { unlink_rules } => Some(unlink_rules),
@@ -793,12 +770,58 @@ impl Machine {
         let _ = pflash0.unmap_from_vm(&vm);
         let _ = mem.unmap_from_vm(&vm);
 
-        if let Some(ref pf) = pid_file {
-            let _ = fs::remove_file(pf);
-        }
+        drop(pid_file);
 
         std::mem::forget(pvg_exit_hold);
         Ok(exit_reason)
+    }
+}
+
+/// The file with this process's ID, which goes when the VM ends or fails to start.
+struct PidFile {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl PidFile {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("mkdir pid_file parent: {e}"))?;
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|e| format!("open pid_file {}: {e}", path.display()))?;
+        let made = f.metadata().map_err(|e| format!("stat pid_file {}: {e}", path.display()))?;
+        let file = Self { path, dev: made.dev(), ino: made.ino() };
+        writeln!(f, "{}", std::process::id())
+            .map_err(|e| format!("write pid_file {}: {e}", file.path.display()))?;
+        Ok(file)
+    }
+}
+
+impl Drop for PidFile {
+    /// Leaves what another VM has put in its place meanwhile. As with the control socket, the strict
+    /// sandbox lets the name be removed and not be looked at, and then it is removed as it is.
+    fn drop(&mut self) {
+        let is_ours = match fs::symlink_metadata(&self.path) {
+            Ok(found) => (found.dev(), found.ino()) == (self.dev, self.ino),
+            Err(why) => why.kind() == std::io::ErrorKind::PermissionDenied,
+        };
+        if is_ours {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -855,4 +878,50 @@ fn collect_strict_unlink_paths(
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pid_file_goes_when_a_start_fails_and_not_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run/vmm.pid");
+        let start = |fails: bool| -> Result<(), String> {
+            let file = PidFile::create(path.clone())?;
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+            if fails {
+                return Err("control server".to_string());
+            }
+            drop(file);
+            Ok(())
+        };
+        for fails in [true, false] {
+            assert_eq!(start(fails).is_err(), fails);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn a_pid_file_that_another_vm_put_in_its_place_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, other) = (dir.path().join("vmm.pid"), dir.path().join("other.pid"));
+        let file = PidFile::create(path.clone()).unwrap();
+        fs::write(&other, "1234").unwrap();
+        fs::rename(&other, &path).unwrap();
+        drop(file);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1234");
+    }
+
+    #[test]
+    fn a_pid_file_that_could_not_be_opened_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = (dir.path().join("target"), dir.path().join("vmm.pid"));
+        fs::write(&target, "mine").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(PidFile::create(link.clone()).is_err());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    }
 }

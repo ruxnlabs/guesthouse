@@ -3,7 +3,7 @@
 
 use super::XhciPci;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::{PortState, SlotState, XhciCore, XhciState, passthrough::*, regs::*};
+use super::{PortState, XhciCore, XhciState, passthrough::*, regs::*};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
@@ -118,13 +118,9 @@ impl XhciCore {
         for idx in 0..MAX_SLOTS {
             if st.slots[idx].port_id == port_id {
                 st.cancel_slot(idx);
-                if HELPER_TELLS {
-                    // The slot stays the guest's until it disables it. A device that is plugged in again
-                    // could get its number before, and the guest would then take the new one down.
-                    st.slots[idx].port_id = 0;
-                } else {
-                    st.slots[idx] = SlotState::default();
-                }
+                // Reserve the slot until Disable Slot. A late teardown must
+                // never disable a replacement that already reused the port.
+                st.slots[idx].port_id = 0;
             }
         }
         let removed = st.worker.detach(dev);

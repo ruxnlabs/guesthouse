@@ -328,3 +328,73 @@ fn virtio_pci_serializes_concurrent_activate_reset_and_sets_needs_reset_on_failu
     assert!(!backend.active.load(Ordering::Acquire));
     assert_eq!(mmio64.read(rel + 0x14, 1), 0);
 }
+
+#[test]
+fn intx_masks_pending_bits_and_clears_them_on_reset_or_msix_enable() {
+    use crate::gic::{FakeIrqSink, IrqEvent};
+    let sink = Arc::new(FakeIrqSink::new());
+    let irq = VirtioInterrupt::new(Arc::new(MsixState::new(2, 0, 0, 0, 32)), sink.clone(), 38, 1);
+    let spi = |level| IrqEvent::Spi { intid: 38, level };
+    irq.notify_queue(0);
+    irq.notify_config();
+    irq.set_intx_disabled(true);
+    irq.notify_queue(0);
+    irq.set_intx_disabled(false);
+    assert_eq!(irq.read_and_clear_isr(), 3);
+    assert_eq!(sink.take_events(), [true, false, true, false].map(spi));
+    irq.set_intx_disabled(true);
+    irq.notify_config();
+    assert_eq!(irq.read_and_clear_isr(), 2);
+    irq.set_intx_disabled(false);
+    assert!(sink.take_events().is_empty());
+    irq.notify_config();
+    irq.sync_msix_transition(|msix| msix.cap_write(2, 2, 1 << 15, sink.as_ref()));
+    irq.queue_msix_vectors[0].store(0, Ordering::Release);
+    irq.config_msix_vector.store(1, Ordering::Release);
+    std::thread::scope(|s| {
+        let _guard = irq.intx_lock.lock().unwrap();
+        let q = s.spawn(|| irq.notify_queue(0));
+        let c = s.spawn(|| irq.notify_config());
+        crate::storage::held_disk::until("MSI-X blocked on INTx", || q.is_finished() && c.is_finished());
+    });
+    assert_eq!(irq.msix.pba_read(0, 8), 3);
+    assert_eq!(irq.read_and_clear_isr(), 0);
+    irq.sync_msix_transition(MsixState::reset);
+    irq.notify_queue(0);
+    irq.reset();
+    assert_eq!(irq.read_and_clear_isr(), 0);
+    assert_eq!(sink.take_events(), [true, false, true, false].map(spi));
+}
+
+#[test]
+fn intx_line_tracks_isr_during_concurrent_notifications_and_acknowledgements() {
+    use crate::gic::{FakeIrqSink, IrqEvent};
+    let sink = Arc::new(FakeIrqSink::new());
+    let irq = VirtioInterrupt::new(Arc::new(MsixState::new(2, 0, 0, 0, 32)), sink.clone(), 38, 1);
+    let mut level = false;
+    let mut check = || {
+        let state = irq.intx_lock.lock().unwrap();
+        for event in sink.take_events() {
+            level = !level;
+            assert_eq!(event, IrqEvent::Spi { intid: 38, level });
+        }
+        assert_eq!(level, state.asserted);
+        assert_eq!(level, state.isr_status != 0 && !state.intx_disabled && !irq.msix.is_enabled());
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| (0..10_000).for_each(|_| irq.notify_queue(0)));
+        scope.spawn(|| (0..10_000).for_each(|_| irq.notify_config()));
+        scope.spawn(|| (0..5000).for_each(|i| irq.set_intx_disabled(i % 2 == 0)));
+        scope.spawn(|| {
+            for i in 0..2000 {
+                irq.sync_msix_transition(|msix| msix.cap_write(2, 2, (i % 2) << 15, sink.as_ref()));
+                irq.reset();
+            }
+        });
+        for _ in 0..5000 {
+            irq.read_and_clear_isr();
+            check();
+        }
+    });
+    check();
+}

@@ -36,6 +36,7 @@ use crate::machine::{
 };
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
+use crate::pci::irq::PciIrqs;
 use crate::pci::{
     AhciConfig, AhciPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci, NvmePci,
     NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, PciHostBridge, XhciConfig, XhciPci,
@@ -48,8 +49,8 @@ use crate::storage::last_saves::LastSaves;
 use crate::storage::open_machine_disk;
 use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{
-    AccelStats, BlockStats, DiscError, IoeventRegistry, IrqChip, MmioDevice, MsiMessage, Stage2Mapper,
-    VmControlTarget, VmStatus, VmmInputEvent,
+    AccelStats, BlockStats, DiscError, IoeventRegistry, IrqChip, MmioDevice, Stage2Mapper, VmControlTarget,
+    VmStatus, VmmInputEvent,
 };
 use crate::virtio::{
     HelperNetCard, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioGpuConfig, VirtioGpuDevice,
@@ -68,62 +69,11 @@ pub use sockets::{ArmPlatformWorker, BoundArmSocket};
 use sockets::{InteractiveUart, SerialTx, StreamDevice};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-/// KVM has one level per shared PCI pin. Track all functions driving that level.
-struct PciIrqs {
-    sink: Arc<dyn IrqChip>,
-    lines: [Mutex<Vec<PciBdf>>; 4],
-}
-
-impl PciIrqs {
-    fn for_device(self: &Arc<Self>, bdf: PciBdf) -> Arc<dyn IrqChip> {
-        Arc::new(FunctionIrq { bus: self.clone(), bdf })
-    }
-}
-
-struct FunctionIrq {
-    bus: Arc<PciIrqs>,
-    bdf: PciBdf,
-}
-
-impl IrqChip for FunctionIrq {
-    fn set_irq_line(&self, intid: u32, level: bool) -> Result<(), VmmError> {
-        if !(INTID_PCIE_INTA..=INTID_PCIE_INTD).contains(&intid) {
-            return self.bus.sink.set_irq_line(intid, level);
-        }
-        let mut sources = self.bus.lines[(intid - INTID_PCIE_INTA) as usize].lock().unwrap();
-        match (level, sources.iter().position(|&bdf| bdf == self.bdf)) {
-            (true, None) => {
-                if sources.is_empty() {
-                    self.bus.sink.set_irq_line(intid, true)?;
-                }
-                sources.push(self.bdf);
-            }
-            (false, Some(index)) => {
-                if sources.len() == 1 {
-                    self.bus.sink.set_irq_line(intid, false)?;
-                }
-                sources.swap_remove(index);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
-        self.bus.sink.send_msi_message(MsiMessage { devid: self.bdf.requester_id(), ..msg })
-    }
-    fn register_irqfd(&self, fd: RawFd, gsi: u32) -> Result<(), VmmError> {
-        self.bus.sink.register_irqfd(fd, gsi)
-    }
-    fn unregister_irqfd(&self, fd: RawFd, gsi: u32) -> Result<(), VmmError> {
-        self.bus.sink.unregister_irqfd(fd, gsi)
-    }
-}
 
 pub struct Arm64KvmPlatformDeps {
     pub mem: Arc<GuestMemory>,
@@ -400,7 +350,7 @@ pub fn assemble_arm64_kvm_platform(
         plan.ipa.mmio64_size,
     ));
     pci_bus.add_device(Arc::new(PciHostBridge::new()))?;
-    let irqs = Arc::new(PciIrqs { sink: deps.irq.clone(), lines: Default::default() });
+    let irqs = PciIrqs::new(deps.irq.clone());
     let intx = |bdf: PciBdf| INTID_PCIE_INTA + u32::from(bdf.dev) % 4;
     let add_virtio = |bdf, device: Arc<dyn crate::virtio::VirtioDevice>| {
         pci_bus.add_device(Arc::new(VirtioPciDevice::new(bdf, device, mem.clone(), irqs.for_device(bdf))))
@@ -639,7 +589,7 @@ impl Machine {
         use crate::hypervisor::kvm::{KvmCaps, KvmVm, KvmVmConfig};
         use crate::sandbox::{self, HelperIsolation, NamespaceIsolation, SandboxStatus};
         use crate::traits::VmClock;
-        use std::os::fd::{FromRawFd, IntoRawFd};
+        use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
         use std::sync::OnceLock;
 
         cfg.validate()?;

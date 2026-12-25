@@ -99,18 +99,6 @@ impl MachineConfig {
                 );
             }
         }
-        #[cfg(not(any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(windows, target_arch = "x86_64")
-        )))]
-        {
-            if self.code_path.as_os_str().is_empty() {
-                return Err("--code <edk2-aarch64-code.fd> is required".to_string());
-            }
-            if self.vars_path.as_os_str().is_empty() {
-                return Err("--vars <vars.fd> is required".to_string());
-            }
-        }
         if self.nested {
             if !cfg!(any(
                 all(windows, target_arch = "x86_64"),
@@ -555,6 +543,19 @@ impl MachineConfig {
             }
             if !self.xhci_active() {
                 return Err("--usb-helper-sock requires xHCI (cannot be combined with --xhci 0)".to_string());
+            }
+        }
+        // Only now, so that an option this host doesn't have is what gets named.
+        #[cfg(not(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(windows, target_arch = "x86_64")
+        )))]
+        {
+            if self.code_path.as_os_str().is_empty() {
+                return Err("--code <edk2-aarch64-code.fd> is required".to_string());
+            }
+            if self.vars_path.as_os_str().is_empty() {
+                return Err("--vars <vars.fd> is required".to_string());
             }
         }
         let _ = PciSlotPlan::from_config(self)?;

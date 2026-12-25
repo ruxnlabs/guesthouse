@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 #[cfg(windows)]
 mod camera_link;
+mod rings;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod usb_devices;
 

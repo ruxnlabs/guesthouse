@@ -361,7 +361,7 @@ fn verify_full_acpi_image(cfg: &AcpiConfig) {
                 assert_eq!(pmu, INTID_PMU);
                 assert_eq!(maint, 0);
                 assert_eq!(gicr_base, 0);
-                assert_eq!(mpidr, u64::from(uid));
+                assert_eq!(mpidr, crate::psci::mpidr_for_vcpu(uid));
                 gicc_uids.push(uid);
             }
             0x0C => {
@@ -631,7 +631,7 @@ fn linked_tables(image: &BTreeMap<String, AllocatedBlob>) -> BTreeMap<[u8; 4], &
 }
 
 #[test]
-fn madt_gicc_affinities_follow_kvm_clusters_only_for_its() {
+fn madt_gicc_affinities_are_clusters_of_sixteen_with_its_and_msi_frame() {
     let its = AcpiGicMsiMode::Its { its_id: 0, base_addr: crate::layout::GIC_ITS_BASE };
     for gic_msi in [its, AcpiGicMsiMode::MsiFrame] {
         let cfg = AcpiConfig { num_cpus: 32, gic_msi, ..AcpiConfig::default() };
@@ -650,11 +650,7 @@ fn madt_gicc_affinities_follow_kvm_clusters_only_for_its() {
             }
             entries = rest;
         }
-        if gic_msi == its {
-            assert!(mpidrs.into_iter().eq((0u64..16).chain(0x100..0x110)));
-        } else {
-            assert!(mpidrs.into_iter().eq(0u64..32));
-        }
+        assert!(mpidrs.into_iter().eq((0u64..16).chain(0x100..0x110)));
     }
 }
 

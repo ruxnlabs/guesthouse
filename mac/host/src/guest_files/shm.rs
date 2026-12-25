@@ -24,6 +24,7 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 const SHM_CHUNK_BYTES: usize = 1024 * 1024;
+const DROP_RING_RESET: &str = "Kosm-Bus drop ring was reset during file transfer.";
 
 pub(super) const KOSM_STREAM_SHM_SIZE: usize = 12 * 1024 * 1024;
 /// Ch 2 (`drop`) Host → Guest RX ring inside the 12 MiB `kosm-stream.shm` slice.
@@ -226,6 +227,7 @@ impl DropShmChannel {
     }
 
     fn write_all(&mut self, data: &[u8], check: &impl Fn() -> Result<(), String>) -> Result<(), String> {
+        let initial_epoch = self.hdr().epoch.load(Ordering::Acquire);
         let mut off = 0usize;
         let mut deadline = Instant::now() + DROP_TIMEOUT;
         while off < data.len() {
@@ -237,6 +239,9 @@ impl DropShmChannel {
                 }
                 let head = hdr.head.load(Ordering::Relaxed);
                 let tail = hdr.tail.load(Ordering::Acquire);
+                if hdr.epoch.load(Ordering::Acquire) != initial_epoch {
+                    return Err(DROP_RING_RESET.to_owned());
+                }
                 let used = head.wrapping_sub(tail);
                 if used > DROP_RX_DATA_SIZE as u64 {
                     return Err("Kosm-Bus drop ring indices are corrupt.".to_owned());
@@ -260,8 +265,20 @@ impl DropShmChannel {
                     std::ptr::copy_nonoverlapping(data.as_ptr().add(off + first), ring_data, n - first);
                 }
             }
-            self.hdr().head.store(head.wrapping_add(n as u64), Ordering::Release);
+            // A reset can race even the copy itself. Never publish over a changed cursor.
+            let hdr = self.hdr();
+            if hdr.epoch.load(Ordering::Acquire) != initial_epoch
+                || hdr
+                    .head
+                    .compare_exchange(head, head.wrapping_add(n as u64), Ordering::Release, Ordering::Relaxed)
+                    .is_err()
+            {
+                return Err(DROP_RING_RESET.to_owned());
+            }
             fence(Ordering::SeqCst);
+            if hdr.epoch.load(Ordering::Acquire) != initial_epoch {
+                return Err(DROP_RING_RESET.to_owned());
+            }
             self.maybe_wake()?;
             off += n;
             deadline = Instant::now() + DROP_TIMEOUT;
@@ -332,4 +349,46 @@ pub(super) fn transfer_files_shm(
     }
 
     Ok(TransferReport { sent, bytes: total_sent })
+}
+
+#[test]
+fn reset_mid_write_aborts_the_rest_of_the_drop() {
+    // SAFETY: anonymous writable mapping with the same size as the real stream file.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            KOSM_STREAM_SHM_SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(mapped, libc::MAP_FAILED);
+    let (wake, _reader) = UnixStream::pair().unwrap();
+    let mut channel = DropShmChannel {
+        base: NonNull::new(mapped.cast()).unwrap(),
+        map_size: KOSM_STREAM_SHM_SIZE,
+        wake_fd: wake.into(),
+        space_fd: None,
+    };
+    // SAFETY: the aligned header is inside the live mapping owned by `channel`.
+    let hdr = unsafe { &*mapped.byte_add(DROP_RX_HDR_OFFSET).cast::<KosmRingHdr>() };
+    hdr.magic.store(KOSM_BUS_RING_MAGIC, Ordering::Release);
+    hdr.epoch.store(1, Ordering::Release);
+    // Only the first byte fits before the next cancellation check.
+    hdr.head.store(DROP_RX_DATA_SIZE as u64 - 1, Ordering::Release);
+    let result = channel.write_all(b"ab", &|| {
+        if hdr.head.load(Ordering::Acquire) == DROP_RX_DATA_SIZE as u64 {
+            hdr.epoch.store(2, Ordering::Release);
+            hdr.head.store(0, Ordering::Release);
+            hdr.tail.store(0, Ordering::Release);
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err(), DROP_RING_RESET);
+    assert_eq!(hdr.epoch.load(Ordering::Acquire), 2);
+    assert_eq!(hdr.head.load(Ordering::Acquire), 0);
+    channel.write_all(b"new", &|| Ok(())).unwrap();
+    assert_eq!(hdr.head.load(Ordering::Acquire), 3);
 }

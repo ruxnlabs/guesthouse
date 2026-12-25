@@ -35,18 +35,29 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 const MAX_BURST_BYTES: usize = 1024 * 1024; // 1 MiB max burst per channel turn
 const STREAM_SCRATCH_BYTES: usize = 64 * 1024; // 64 KiB atomic SHM bounce buffer
+const RESET_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
 // Readiness tag space (non-overlapping ranges)
 const TAG_STOP: usize = 1;
 const TAG_STREAM_WAKE: usize = 2;
+const TAG_RESET: usize = 3;
 const TAG_LISTENER_BASE: usize = 16; // 16 + ch
 const TAG_CLIENT_BASE: usize = 32; // 32 + ch
 const TAG_DB_BASE: usize = 64; // 64 + queue_id
+
+#[derive(Default)]
+struct ResetSync {
+    requested: u64,
+    completed: u64,
+    cancelled_up_to: u64,
+    stopped: bool,
+}
 
 struct BridgedChannel {
     ch: u32,
@@ -75,6 +86,8 @@ pub struct StreamService {
     /// Per-queue doorbell pipes for shared stream queues (`0..10`, None for VDEC queues 6..7
     /// which route to `vdec.kick_write_fd()`).
     doorbells: Arc<[Option<Doorbell>; KOSM_STREAM_NUM_QUEUES as usize]>,
+    reset_pipe: Arc<PipePair>,
+    reset_sync: Arc<(Mutex<ResetSync>, Condvar)>,
 }
 
 impl StreamService {
@@ -86,6 +99,8 @@ impl StreamService {
         let stream_wake = WakeFifo::create(run_dir.join(KOSM_STREAM_WAKE_FILE))?;
         let drop_space_wake = WakeFifo::create(run_dir.join(KOSM_DROP_SPACE_WAKE_FILE))?;
         let stop_pipe = Arc::new(PipePair::new()?);
+        let reset_pipe = Arc::new(PipePair::new()?);
+        let reset_sync = Arc::new((Mutex::new(ResetSync::default()), Condvar::new()));
 
         // Zero only the 512 B ring headers; leave the multi-MiB byte buffers sparse.
         for layout in &STREAM_CHANNEL_LAYOUTS {
@@ -120,6 +135,7 @@ impl StreamService {
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(stream_wake.as_raw_fd(), TAG_STREAM_WAKE)?;
+        kq.add_read(reset_pipe.read_fd(), TAG_RESET)?;
 
         for (q, pipe_opt) in doorbells.iter().enumerate() {
             if let Some(pipe) = pipe_opt {
@@ -155,6 +171,8 @@ impl StreamService {
         let worker_epochs = Arc::clone(&epochs);
         let worker_dbs = Arc::clone(&doorbells);
         let worker_stop = Arc::clone(&stop_pipe);
+        let worker_reset_pipe = Arc::clone(&reset_pipe);
+        let worker_reset_sync = Arc::clone(&reset_sync);
 
         let worker = ServiceWorker::new("kosm-stream", stop_pipe, move || {
             stream_worker_loop(
@@ -165,13 +183,15 @@ impl StreamService {
                 worker_epochs,
                 worker_dbs,
                 worker_stop,
+                worker_reset_pipe,
+                worker_reset_sync,
                 worker_shm,
                 worker_vdec_shm,
                 callbacks,
             );
         });
 
-        Ok(Self { shm, vdec, epochs, doorbells, worker })
+        Ok(Self { shm, vdec, epochs, doorbells, reset_pipe, reset_sync, worker })
     }
 
     pub(crate) fn start_workers(&self) -> io::Result<()> {
@@ -217,19 +237,39 @@ impl StreamService {
     }
 
     pub fn reset(&self) {
-        for layout in &STREAM_CHANNEL_LAYOUTS {
-            if layout.isolated_vdec_slice {
-                continue;
-            }
-            let tx = self.shm.ring_hdr_at(layout.tx_offset as usize);
-            let rx = self.shm.ring_hdr_at(layout.rx_offset as usize);
-            tx.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
-            rx.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
-            let next_epoch = bump_private_epoch(&self.epochs[layout.channel_id as usize]);
-            tx.epoch.store(next_epoch, Ordering::Release);
-            rx.epoch.store(next_epoch, Ordering::Release);
+        if self.worker.started() {
+            self.request_stream_reset(RESET_SYNC_TIMEOUT);
+        } else {
+            perform_stream_reset(&self.shm, &self.epochs, &self.doorbells);
         }
         self.vdec.reset();
+    }
+
+    fn request_stream_reset(&self, timeout: Duration) {
+        let (lock, cv) = &*self.reset_sync;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.requested += 1;
+        let target = st.requested;
+        if !st.stopped {
+            self.reset_pipe.kick();
+            (st, _) = cv
+                .wait_timeout_while(st, timeout, |st| {
+                    st.completed < target && st.cancelled_up_to < target && !st.stopped
+                })
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if st.completed >= target || st.cancelled_up_to >= target {
+            return;
+        }
+        if st.stopped {
+            // The worker has already closed its clients and relinquished the rings.
+            perform_stream_reset(&self.shm, &self.epochs, &self.doorbells);
+            st.completed = target;
+        } else {
+            st.cancelled_up_to = target;
+            eprintln!("kosm-stream: timed out after {timeout:?} waiting for reset {target}, cancelling it");
+        }
+        cv.notify_all();
     }
 }
 
@@ -324,6 +364,74 @@ fn init_one_stream_ring(hdr: &KosmRingHdr, geom: RingGeometry, initial_host_conn
     hdr.publish_geometry(&geom);
 }
 
+fn reset_one_stream_ring(hdr: &KosmRingHdr, initial_host_conn: u32) {
+    hdr.head.store(0, Ordering::Release);
+    hdr.tail.store(0, Ordering::Release);
+    hdr.prod_sleeping.store(0, Ordering::Release);
+    hdr.cons_sleeping.store(1, Ordering::Release);
+    hdr.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+    hdr.prod_kicks.store(0, Ordering::Relaxed);
+    hdr.prod_full.store(0, Ordering::Relaxed);
+    hdr.cons_irqs.store(0, Ordering::Relaxed);
+    hdr.cons_batches.store(0, Ordering::Relaxed);
+    hdr.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, initial_host_conn, Ordering::Release);
+    hdr.svc_state_store_u32(KOSM_STREAM_STATE_GUEST_CONN_OFF, 0, Ordering::Release);
+}
+
+fn perform_stream_reset(
+    shm: &ShmRegion,
+    epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
+    doorbells: &[Option<Doorbell>; KOSM_STREAM_NUM_QUEUES as usize],
+) {
+    for pipe in doorbells.iter().flatten() {
+        pipe.drain();
+    }
+    for layout in &STREAM_CHANNEL_LAYOUTS {
+        if layout.isolated_vdec_slice {
+            continue;
+        }
+        let initial_host_conn = u32::from(layout.channel_id == KOSM_STREAM_CH_DROP);
+        let tx = shm.ring_hdr_at(layout.tx_offset as usize);
+        let rx = shm.ring_hdr_at(layout.rx_offset as usize);
+        let publish_epoch = || {
+            let next_epoch = bump_private_epoch(&epochs[layout.channel_id as usize]);
+            tx.epoch.store(next_epoch, Ordering::Release);
+            rx.epoch.store(next_epoch, Ordering::Release);
+        };
+        // Invalidate direct writers before clearing cursors, then publish the reset state.
+        publish_epoch();
+        reset_one_stream_ring(tx, initial_host_conn);
+        reset_one_stream_ring(rx, initial_host_conn);
+        publish_epoch();
+    }
+}
+
+fn reset_bridged_channels(kq: &Poller, bridged: &mut [BridgedChannel]) {
+    for bc in bridged.iter_mut() {
+        if let Some(old) = bc.client.take() {
+            kq.delete_read(old.as_raw_fd());
+            if bc.write_armed {
+                kq.delete_write(old.as_raw_fd());
+            }
+            drop(old);
+        }
+        if bc.listener_paused
+            && kq.add_read(bc.listener.as_raw_fd(), TAG_LISTENER_BASE + bc.ch as usize).is_ok()
+        {
+            bc.listener_paused = false;
+        }
+        bc.read_paused = false;
+        bc.write_armed = false;
+        bc.tx_tail = 0;
+        bc.rx_head = 0;
+        bc.tx_cons_batches = 0;
+        bc.tx_cons_irqs = 0;
+        bc.rx_prod_kicks = 0;
+        bc.rx_prod_full = 0;
+        bc.rx_cons_irqs = 0;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_worker_loop(
     kq: Poller,
@@ -333,6 +441,8 @@ fn stream_worker_loop(
     epochs: Arc<[AtomicU32; KOSM_STREAM_CH_COUNT as usize]>,
     doorbells: Arc<[Option<Doorbell>; KOSM_STREAM_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
+    reset_pipe: Arc<PipePair>,
+    reset_sync: Arc<(Mutex<ResetSync>, Condvar)>,
     shm: Arc<ShmRegion>,
     vdec_shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
@@ -342,15 +452,29 @@ fn stream_worker_loop(
     let mut wake_cons_irqs = [0u64; KOSM_STREAM_CH_COUNT as usize];
 
     while let Ok(n) = kq.wait(&mut events, None) {
-        let mut should_stop = false;
+        if events[..n].iter().any(|ev| ev.tag == TAG_STOP) {
+            stop_pipe.drain();
+            break;
+        }
+
+        if events[..n].iter().any(|ev| ev.tag == TAG_RESET) {
+            reset_pipe.drain();
+            // Keep the check and reset under the same lock as cancellation. Once a
+            // caller times out, this wakeup must never tear down a later session.
+            let mut st = reset_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+            if st.requested > st.completed.max(st.cancelled_up_to) {
+                reset_bridged_channels(&kq, &mut bridged);
+                wake_cons_irqs.fill(0);
+                perform_stream_reset(&shm, &epochs, &doorbells);
+                st.completed = st.requested;
+                reset_sync.1.notify_all();
+                // Skip stale events. Level-triggered listeners and doorbells fire again.
+                continue;
+            }
+        }
 
         for ev in &events[..n] {
             let tag = ev.tag;
-            if tag == TAG_STOP {
-                stop_pipe.drain();
-                should_stop = true;
-                break;
-            }
             if tag == TAG_STREAM_WAKE {
                 handle_stream_wake(&stream_wake, &shm, &vdec_shm, &mut wake_cons_irqs, &callbacks);
                 continue;
@@ -395,22 +519,12 @@ fn stream_worker_loop(
                 );
             }
         }
-
-        if should_stop {
-            break;
-        }
     }
 
-    for bc in &mut bridged {
-        if let Some(fd) = bc.client.take() {
-            kq.delete_read(fd.as_raw_fd());
-            if bc.write_armed {
-                kq.delete_write(fd.as_raw_fd());
-                bc.write_armed = false;
-            }
-            drop(fd);
-        }
-    }
+    reset_bridged_channels(&kq, &mut bridged);
+    let mut st = reset_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+    st.stopped = true;
+    reset_sync.1.notify_all();
 }
 
 fn handle_stream_wake(
@@ -822,3 +936,6 @@ fn pump_rx(
         disconnect_client(kq, bc, epochs, shm, callbacks);
     }
 }
+
+#[cfg(test)]
+mod tests;

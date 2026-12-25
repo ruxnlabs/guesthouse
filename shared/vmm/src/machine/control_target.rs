@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::devices::{AcpiGed, Ged};
 use crate::firmware::PFlashNvram;
@@ -17,7 +18,7 @@ use crate::mem::GuestMemory;
 use crate::pci::{AhciPci, KosmBusPci, NvmePci, PvgFwdPci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
-use crate::storage::patience::PAUSE_PATIENCE;
+use crate::storage::patience::{Aside, PAUSE_PATIENCE};
 use crate::traits::{
     AccelStats, BlockStats, DiscError, PowerState, VmControlTarget, VmStatus, VmmGamepadState, VmmInputEvent,
 };
@@ -55,6 +56,30 @@ pub(super) struct MachineControlTarget {
     pub(super) sandbox_report: Arc<OnceLock<SandboxReport>>,
 }
 
+// NVRAM can live on the same unresponsive host disk as a guest image. Start its
+// sync alongside the disk flushes and give them a single pause budget.
+fn flush_for_pause(
+    patience: Duration,
+    disks: impl FnOnce(Duration) -> Vec<String>,
+    nvram: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> Vec<String> {
+    let start = Instant::now();
+    let sync = Aside::default();
+    let result = Arc::new(OnceLock::new());
+    let answer = Arc::clone(&result);
+    sync.run("pause-nvram", Duration::ZERO, move || {
+        let _ = answer.set(nvram());
+    });
+    let mut errors = disks(patience.saturating_sub(start.elapsed()));
+    sync.wait(patience.saturating_sub(start.elapsed()));
+    match result.get() {
+        Some(Ok(())) => {}
+        Some(Err(e)) => errors.push(format!("flush NVRAM failed: {e}")),
+        None => errors.push("flush NVRAM failed: the disk has not answered".into()),
+    }
+    errors
+}
+
 impl VmControlTarget for MachineControlTarget {
     fn status(&self) -> VmStatus {
         self.vcpus.status()
@@ -67,22 +92,24 @@ impl VmControlTarget for MachineControlTarget {
     fn stop(&self) -> Result<(), String> {
         // 1. Synchronously pause all vCPUs.
         self.vcpus.stop()?;
-        // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM. The machine stands still
-        //    whatever comes of it, and the host takes an error for a machine that runs on.
+        // 2. Flush all block devices and persistent UEFI NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        for error in flush_disks(PAUSE_PATIENCE, nvme, &self.blk_devices, &[], stick) {
-            eprintln!("guesthouse-vmm: a pause did not save everything: {error}");
-        }
-        if let Err(e) = self.pflash1.sync() {
-            eprintln!("guesthouse-vmm: a pause did not save everything: flush NVRAM: {e}");
-        }
+        let nvram = Arc::clone(&self.pflash1);
+        let errors = flush_for_pause(
+            PAUSE_PATIENCE,
+            |patience| flush_disks(patience, nvme, &self.blk_devices, &[], stick),
+            move || nvram.sync(),
+        );
         // 3. Notify Kosm-Bus and pvg-fwd that the VM is paused.
         if let Some(ref kb) = self.kosm_bus {
             kb.vm_state_change(false);
         }
         if let Some(ref pvg) = self.pvg_fwd {
             pvg.vm_state_change(false);
+        }
+        if !errors.is_empty() {
+            return Err(format!("VM remains paused: {}", errors.join(", ")));
         }
         Ok(())
     }
@@ -317,5 +344,40 @@ impl Drop for SignalWatcher {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_collects_disk_and_nvram_failures() {
+        assert_eq!(PAUSE_PATIENCE, Duration::from_secs(20));
+        let errors = flush_for_pause(
+            PAUSE_PATIENCE,
+            |_| vec!["flush NVMe 0 failed".into(), "flush virtio-blk 0 failed".into()],
+            || Err(std::io::Error::other("no space left")),
+        );
+        assert_eq!(
+            errors,
+            ["flush NVMe 0 failed", "flush virtio-blk 0 failed", "flush NVRAM failed: no space left"]
+        );
+        assert!(flush_for_pause(PAUSE_PATIENCE, |_| Vec::new(), || Ok(())).is_empty());
+    }
+
+    #[test]
+    fn pause_returns_while_nvram_sync_is_still_waiting() {
+        let (release, held) = std::sync::mpsc::channel();
+        let errors = flush_for_pause(
+            Duration::from_millis(20),
+            |_| Vec::new(),
+            move || {
+                held.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            },
+        );
+        release.send(()).unwrap();
+        assert_eq!(errors, ["flush NVRAM failed: the disk has not answered"]);
     }
 }

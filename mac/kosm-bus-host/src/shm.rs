@@ -165,6 +165,28 @@ pub(crate) fn drain_pipe_fd(fd: RawFd) -> (bool, bool) {
     }
 }
 
+/// Peeks a non-blocking stream socket without consuming bytes and reports whether the peer
+/// has already closed its write end with zero unread bytes (e.g. a launcher readiness probe).
+pub(crate) fn is_peer_eof(fd: RawFd) -> bool {
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: `byte` is a 1-byte writable stack buffer; `MSG_PEEK | MSG_DONTWAIT` does not
+        // consume queued payload bytes.
+        let n = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        if n == 0 {
+            return true;
+        }
+        if n > 0 {
+            return false;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return false,
+            _ => return true,
+        }
+    }
+}
+
 pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fd` is a valid open file descriptor owned by the caller.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };

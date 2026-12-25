@@ -95,7 +95,7 @@ impl NativeControl {
         let request = json!({"op": "stop"});
         stream.write_all(format!("{request}\n").as_bytes())?;
         match read_reply(&stream) {
-            Ok(reply) => parse_ok(reply).map(|_| Stop::Held),
+            Ok(reply) => parse_stop_reply(reply),
             Err(error) => Ok(Stop::Unconfirmed(error)),
         }
     }
@@ -205,6 +205,16 @@ fn parse_ok(reply: Value) -> io::Result<Value> {
     Err(io::Error::other(reason))
 }
 
+fn parse_stop_reply(reply: Value) -> io::Result<Stop> {
+    let held = reply["paused"].as_bool() == Some(true);
+    match parse_ok(reply) {
+        Ok(_) => Ok(Stop::Held),
+        // Disk/NVRAM flush failure returns ok:false while leaving the guest paused.
+        Err(error) if held => Ok(Stop::Unconfirmed(error)),
+        Err(error) => Err(error),
+    }
+}
+
 fn map_disc_reply(reply: Value) -> Result<(), String> {
     if reply["ok"].as_bool() == Some(true) {
         return Ok(());
@@ -238,11 +248,11 @@ impl VmmControl for NativeControl {
         let request = json!({"op": "stop"});
         stream.write_all(format!("{request}\n").as_bytes())?;
         match read_reply(&stream) {
-            Ok(reply) => parse_ok(reply).map(|_| Stop::Held),
+            Ok(reply) => parse_stop_reply(reply),
             Err(error) => match self.is_running().ok().flatten() {
-                Some(false) => Ok(Stop::Held),
                 Some(true) => Err(error),
-                None => Ok(Stop::Unconfirmed(error)),
+                // A failed disk or NVRAM flush also leaves the machine paused.
+                Some(false) | None => Ok(Stop::Unconfirmed(error)),
             },
         }
     }

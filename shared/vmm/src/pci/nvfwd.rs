@@ -669,19 +669,21 @@ impl PciDevice for NvfwdProxyPci {
         }
     }
 
-    fn on_bar_mapped(&self, bar: u8, ipa: u64) {
+    fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
         if let Some(mut b) = self.transport.bars.bar(bar)
             && !self.transport.closing.load(Ordering::Acquire)
             && let Err(err) = b.map(ipa)
         {
             eprintln!("guesthouse-vmm: nvfwd BAR {bar} map at {ipa:#x} failed: {err}");
         }
+        true
     }
 
-    fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) {
+    fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) -> bool {
         if let Some(mut b) = self.transport.bars.bar(bar) {
             b.unmap_at(old_ipa);
         }
+        true
     }
 
     fn reset(&self) {

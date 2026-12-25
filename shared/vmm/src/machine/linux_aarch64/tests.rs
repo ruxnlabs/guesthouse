@@ -5,7 +5,7 @@ use crate::devices::ramfb::{DRM_FORMAT_XRGB8888, RAMFB_FW_CFG_FILE, RamFbConfig}
 use crate::hypervisor::kvm::KvmCaps;
 use crate::machine::{DiskCowMode, DiskSpec};
 use crate::storage::held_disk::HeldDisk;
-use crate::traits::VmClock;
+use crate::traits::{MsiMessage, VmClock};
 use crate::{FakeIrqSink, FakeStage2Mapper, IrqEvent, NoopIoeventRegistry};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -406,7 +406,7 @@ fn shared_intx_remains_high_and_msi_uses_pci_requester() {
         }
     }
     let sink = Arc::new(Sink::default());
-    let bus = Arc::new(PciIrqs { sink: sink.clone(), lines: Default::default() });
+    let bus = PciIrqs::new(sink.clone());
     let a = bus.for_device(PciBdf::new(0, 4, 0));
     let bdf = PciBdf::new(0, 8, 1);
     let b = bus.for_device(bdf);

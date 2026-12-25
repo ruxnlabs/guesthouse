@@ -8,6 +8,8 @@ pub mod bus;
 pub mod ecam;
 pub mod gpupv;
 pub mod hda;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) mod irq;
 #[cfg_attr(windows, path = "kosm_bus_windows.rs")]
 pub mod kosm_bus;
 mod kosm_services;

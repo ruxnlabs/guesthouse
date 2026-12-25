@@ -99,6 +99,8 @@ impl Poller {
         out: &mut [Event; N],
         timeout: impl Fn() -> Option<Duration>,
     ) -> io::Result<usize> {
+        // Match Linux's epoll requirement so macOS builds catch N < 2 callers too.
+        const { assert!(N >= 2) };
         // SAFETY: zeroed kevents are valid output storage.
         let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; N];
         loop {

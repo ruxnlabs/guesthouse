@@ -194,6 +194,42 @@ fn usbfs_endpoint_recipients_use_the_composite_owner_and_never_default_to_zero()
 }
 
 #[test]
+fn readiness_probes_leave_both_usb_server_modes_ready_for_the_first_rpc() {
+    for one_session in [false, true] {
+        let dir = TestDir::new();
+        let socket_path = dir.0.join("usb.sock");
+        let bound = BoundUsbHelper::bind(UsbHelperConfig {
+            socket_path: socket_path.clone(),
+            backend: Arc::new(MockBackend::new()),
+        })
+        .unwrap();
+        let stop = bound.stop_handle();
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = if one_session { bound.run_one_session() } else { bound.run() };
+            done.send(result).unwrap();
+        });
+        for _ in 0..20 {
+            drop(UnixStream::connect(&socket_path).unwrap());
+            // Give the listener time to drain its eight-entry backlog on Darwin.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let client = UsbHelperClient::connect(&socket_path).unwrap();
+        assert_eq!(client.open("1:1", 1, 2).unwrap(), (1, UsbDeviceSpeed::Super));
+        drop(client);
+        if !one_session {
+            let next = UsbHelperClient::connect(&socket_path).unwrap();
+            assert_eq!(next.open("1:2", 1, 2).unwrap().0, 2);
+            stop.stop();
+        }
+        let result = finished.recv_timeout(Duration::from_secs(2));
+        stop.stop();
+        worker.join().unwrap();
+        result.expect("helper did not exit after its session").unwrap();
+    }
+}
+
+#[test]
 fn usb_helper_server_and_client_roundtrip_and_auto_close_on_disconnect() {
     let dir = TestDir::new();
     let sock = dir.0.join("usb-sup.sock");
@@ -312,6 +348,39 @@ fn client_times_out_and_discards_a_stalled_session() {
     let client = call.join().unwrap();
     assert!(result.expect("stalled usb-helper blocked the client").is_err());
     assert!(client.reset(42).unwrap_err().contains("disconnected"));
+}
+
+#[test]
+fn kick_write_failure_tears_down_session_and_rejects_further_rpcs() {
+    let dir = TestDir::new();
+    let socket_path = dir.0.join("usb.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    let mut client = UsbHelperClient::connect(&socket_path).unwrap();
+    client.rpc_timeout = Duration::from_millis(120);
+    let client = Arc::new(client);
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = Arc::clone(&client);
+    let wait_thread = std::thread::spawn(move || {
+        tx.send(waiter.wait(Duration::from_secs(10))).unwrap();
+    });
+
+    // Wait until the Wait request reaches the peer so `client` has sent it and entered `Waiting::Yes`.
+    let raw = read_frame(&mut peer).unwrap().expect("wait frame");
+    assert!(matches!(UsbRequest::decode(&raw).unwrap(), UsbRequest::Wait { .. }));
+
+    // Saturate the send buffer while keeping `peer` open and silent so `kick()`'s `write_frame`
+    // times out and must tear down the session itself to prevent stream desynchronization.
+    client.fill_send_buffer_for_test();
+    client.kick();
+
+    let wait_res = rx.recv_timeout(Duration::from_secs(3)).expect("wait did not unblock after failed kick");
+    wait_thread.join().unwrap();
+    assert!(wait_res.is_err(), "failed kick must terminate the in-flight wait: {wait_res:?}");
+    assert!(client.reset(1).unwrap_err().contains("disconnected"));
+    drop(peer);
 }
 
 /// A Mac gives a bulk read without data up after two seconds, and a control transfer after five.

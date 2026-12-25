@@ -29,15 +29,17 @@ impl PciDevice for MockDoorbellPciDev {
         0
     }
     fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
-    fn on_bar_mapped(&self, bar: u8, ipa: u64) {
+    fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
         if bar == KOSM_BUS_BAR_MMIO {
             self.binding.bind_doorbells(ipa, &self.doorbells);
         }
+        true
     }
-    fn on_bar_unmapped(&self, bar: u8, _old_ipa: u64) {
+    fn on_bar_unmapped(&self, bar: u8, _old_ipa: u64) -> bool {
         if bar == KOSM_BUS_BAR_MMIO {
             self.binding.unbind_all();
         }
+        true
     }
     fn reset(&self) {}
 }

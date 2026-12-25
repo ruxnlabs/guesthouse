@@ -3,7 +3,9 @@
 //! BAR 4 COMMON/NOTIFY/ISR/DEVICE CFG) compatible with EDK2 `VirtioPciDeviceDxe`
 //! (legacy INTx fallback) and Linux `virtio_pci_modern` (lock-free MSI-X).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -220,90 +222,96 @@ pub trait VirtioDevice: Send + Sync {
     }
 }
 
-/// Lock-free interrupt notifier supporting both MSI-X (`hv_gic_send_msi`) and legacy PCI INTx.
+#[derive(Default)]
+struct IntxState {
+    isr_status: u8,
+    intx_disabled: bool,
+    asserted: bool,
+}
+
+/// Lock-free MSI-X notifications with a serialized legacy PCI INTx fallback.
 pub struct VirtioInterrupt {
     msix: Arc<MsixState>,
     irq_sink: Arc<dyn IrqSink>,
-    isr_status: AtomicU8,
     intx_intid: u32,
-    intx_disabled: AtomicBool,
+    intx_lock: Mutex<IntxState>,
     config_msix_vector: AtomicU16,
     queue_msix_vectors: Box<[AtomicU16]>,
 }
 
 impl VirtioInterrupt {
     fn new(msix: Arc<MsixState>, irq_sink: Arc<dyn IrqSink>, intx_intid: u32, num_queues: u16) -> Self {
-        let mut qvecs = Vec::with_capacity(usize::from(num_queues));
-        for _ in 0..num_queues {
-            qvecs.push(AtomicU16::new(VIRTIO_MSI_NO_VECTOR));
-        }
         Self {
             msix,
             irq_sink,
-            isr_status: AtomicU8::new(0),
             intx_intid,
-            intx_disabled: AtomicBool::new(false),
+            intx_lock: Mutex::default(),
             config_msix_vector: AtomicU16::new(VIRTIO_MSI_NO_VECTOR),
-            queue_msix_vectors: qvecs.into_boxed_slice(),
+            queue_msix_vectors: (0..num_queues).map(|_| AtomicU16::new(VIRTIO_MSI_NO_VECTOR)).collect(),
         }
     }
 
     /// Raise a used-buffer notification interrupt for `queue_idx`.
     #[inline]
     pub fn notify_queue(&self, queue_idx: u16) {
-        if self.msix.is_enabled() {
-            if let Some(slot) = self.queue_msix_vectors.get(usize::from(queue_idx)) {
-                let vec = slot.load(Ordering::Acquire);
-                if vec != VIRTIO_MSI_NO_VECTOR {
-                    self.msix.raise(vec, self.irq_sink.as_ref());
-                }
-            }
-            return;
-        }
-        // Legacy INTx path (e.g. EDK2 VirtioPciDeviceDxe before Linux enables MSI-X).
-        let prev = self.isr_status.fetch_or(0x01, Ordering::AcqRel);
-        if prev == 0 && !self.intx_disabled.load(Ordering::Acquire) {
-            let _ = self.irq_sink.set_spi(self.intx_intid, true);
-        }
+        self.notify(0x01, self.queue_msix_vectors.get(usize::from(queue_idx)));
     }
 
     /// Raise a device configuration-change interrupt.
     pub fn notify_config(&self) {
-        if self.msix.is_enabled() {
-            let vec = self.config_msix_vector.load(Ordering::Acquire);
-            if vec != VIRTIO_MSI_NO_VECTOR {
-                self.msix.raise(vec, self.irq_sink.as_ref());
-            }
+        self.notify(0x02, Some(&self.config_msix_vector));
+    }
+
+    #[inline]
+    fn notify(&self, bit: u8, vector: Option<&AtomicU16>) {
+        let raise_msix = || {
+            let Some(slot) = vector else { return true };
+            let vec = slot.load(Ordering::Acquire);
+            vec == VIRTIO_MSI_NO_VECTOR || self.msix.raise(vec, self.irq_sink.as_ref())
+        };
+        // raise() can see a concurrent disable after the first check.
+        if self.msix.is_enabled() && raise_msix() {
             return;
         }
-        let prev = self.isr_status.fetch_or(0x02, Ordering::AcqRel);
-        if prev == 0 && !self.intx_disabled.load(Ordering::Acquire) {
-            let _ = self.irq_sink.set_spi(self.intx_intid, true);
+        let mut state = self.intx_lock.lock().unwrap();
+        if self.msix.is_enabled() {
+            // An enable won the lock. Deliver on the newly selected vector.
+            raise_msix();
+        } else {
+            state.isr_status |= bit;
+            self.update_intx(&mut state);
+        }
+    }
+
+    // Keep the lock through set_spi so an ISR read and a new notification cannot
+    // reach the interrupt controller in the opposite order to their ISR updates.
+    fn update_intx(&self, state: &mut IntxState) {
+        let level = state.isr_status != 0 && !state.intx_disabled && !self.msix.is_enabled();
+        if level != state.asserted && self.irq_sink.set_spi(self.intx_intid, level).is_ok() {
+            state.asserted = level;
         }
     }
 
     fn read_and_clear_isr(&self) -> u8 {
-        let prev = self.isr_status.swap(0, Ordering::AcqRel);
-        if prev != 0 {
-            let _ = self.irq_sink.set_spi(self.intx_intid, false);
-        }
+        let mut state = self.intx_lock.lock().unwrap();
+        let prev = std::mem::take(&mut state.isr_status);
+        self.update_intx(&mut state);
         prev
     }
 
     fn set_intx_disabled(&self, disabled: bool) {
-        let was = self.intx_disabled.swap(disabled, Ordering::AcqRel);
-        if disabled && !was && self.isr_status.load(Ordering::Acquire) != 0 {
-            let _ = self.irq_sink.set_spi(self.intx_intid, false);
-        } else if !disabled && was && self.isr_status.load(Ordering::Acquire) != 0 && !self.msix.is_enabled()
-        {
-            let _ = self.irq_sink.set_spi(self.intx_intid, true);
-        }
+        let mut state = self.intx_lock.lock().unwrap();
+        state.intx_disabled = disabled;
+        self.update_intx(&mut state);
     }
 
-    fn sync_msix_transition(&self) {
-        if self.msix.is_enabled() && self.isr_status.swap(0, Ordering::AcqRel) != 0 {
-            let _ = self.irq_sink.set_spi(self.intx_intid, false);
+    fn sync_msix_transition(&self, change: impl FnOnce(&MsixState)) {
+        let mut state = self.intx_lock.lock().unwrap();
+        change(&self.msix);
+        if self.msix.is_enabled() {
+            state.isr_status = 0;
         }
+        self.update_intx(&mut state);
     }
 
     fn reset(&self) {
@@ -311,10 +319,7 @@ impl VirtioInterrupt {
         for v in &self.queue_msix_vectors {
             v.store(VIRTIO_MSI_NO_VECTOR, Ordering::Release);
         }
-        let prev = self.isr_status.swap(0, Ordering::AcqRel);
-        if prev != 0 {
-            let _ = self.irq_sink.set_spi(self.intx_intid, false);
-        }
+        self.read_and_clear_isr();
     }
 }
 
@@ -758,8 +763,9 @@ impl PciDevice for VirtioPciDevice {
 
     fn config_write(&self, offset: u16, size: usize, val: u64) {
         if (CAP_MSIX_OFF..CAP_MSIX_OFF + MSIX_CAP_SIZE).contains(&offset) {
-            self.msix.cap_write(offset - CAP_MSIX_OFF, size, val, self.irq_sink.as_ref());
-            self.interrupt.sync_msix_transition();
+            self.interrupt.sync_msix_transition(|msix| {
+                msix.cap_write(offset - CAP_MSIX_OFF, size, val, self.irq_sink.as_ref());
+            });
         }
     }
 
@@ -767,16 +773,16 @@ impl PciDevice for VirtioPciDevice {
         &self.bars
     }
 
-    fn on_bar_mapped(&self, bar: u8, ipa: u64) {
-        let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return };
+    fn on_bar_mapped(&self, bar: u8, ipa: u64) -> bool {
+        let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return true };
         let slot = shm.slot.as_ref().unwrap();
         let mut state = slot.state.lock().unwrap();
         if state.revoked || state.mapped == Some((ipa, shm.len())) {
-            return;
+            return true;
         }
         if let Err(err) = slot.unmap(&mut state) {
             eprintln!("guesthouse-vmm: VirtIO BAR 2 relocation failed: {err}");
-            return;
+            return true;
         }
         // SAFETY: VirtioShmRegion::new guarantees the mapping and concurrent
         // access contract. The transport and each KVM slot retain an owner.
@@ -786,10 +792,11 @@ impl PciDevice for VirtioPciDevice {
             Ok(()) => state.mapped = Some((ipa, shm.len())),
             Err(err) => eprintln!("guesthouse-vmm: VirtIO BAR 2 map at {ipa:#x} failed: {err}"),
         }
+        true
     }
 
-    fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) {
-        let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return };
+    fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) -> bool {
+        let Some(shm) = self.shm.as_ref().filter(|_| bar == 2) else { return true };
         let slot = shm.slot.as_ref().unwrap();
         let mut state = slot.state.lock().unwrap();
         if state.mapped == Some((old_ipa, shm.len()))
@@ -797,6 +804,7 @@ impl PciDevice for VirtioPciDevice {
         {
             eprintln!("guesthouse-vmm: VirtIO BAR 2 unmap at {old_ipa:#x} failed: {err}");
         }
+        true
     }
 
     fn bar_read(&self, bar: u8, offset: u64, size: usize) -> u64 {
@@ -869,7 +877,7 @@ impl PciDevice for VirtioPciDevice {
         self.resetting.run("virtio-reset", RESET_PATIENCE, move || {
             let _lifecycle = lifecycle.lock().unwrap();
             Self::reset_device(backend.as_ref(), &interrupt, &common);
-            interrupt.msix.reset();
+            interrupt.sync_msix_transition(MsixState::reset);
         });
     }
 

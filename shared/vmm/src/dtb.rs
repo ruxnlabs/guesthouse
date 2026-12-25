@@ -12,6 +12,7 @@ use crate::layout::{
     PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
     intid_to_dt_ppi, intid_to_dt_spi,
 };
+use crate::psci::mpidr_for_vcpu;
 
 /// Standard FDT magic number (`0xd00dfeed`).
 pub const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -274,11 +275,12 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_u32("#address-cells", 1);
     fdt.prop_u32("#size-cells", 0);
     for i in 0..cfg.num_vcpus {
-        fdt.begin_node(&format!("cpu@{i}"));
+        let mpidr = mpidr_for_vcpu(i);
+        fdt.begin_node(&format!("cpu@{mpidr:x}"));
         fdt.prop_string("device_type", "cpu");
         fdt.prop_string("compatible", "arm,arm-v8");
         fdt.prop_string("enable-method", "psci");
-        fdt.prop_u32("reg", i);
+        fdt.prop_u32("reg", mpidr as u32);
         fdt.end_node();
     }
     fdt.end_node();
@@ -677,6 +679,32 @@ mod tests {
         assert_eq!(fdt.prop_cells("/pcie@4010000000", "reg"), vec![0x40, 0x1000_0000, 0, 0x1000_0000]);
         assert_eq!(fdt.prop_cells("/pcie@4010000000", "interrupt-map").len(), 160);
         assert_eq!(fdt.prop_cells("/pcie@4010000000", "interrupt-map-mask"), vec![0x1800, 0, 0, 0x7]);
+    }
+
+    #[test]
+    fn cpu_nodes_are_named_in_hex_after_their_clustered_mpidr() {
+        for num_vcpus in [12, 20, 32] {
+            let blob = build_guest_dtb(&DtbConfig {
+                num_vcpus,
+                ram_size: 4 * 1024 * 1024 * 1024,
+                bootargs: None,
+                kaslr_seed: None,
+                ipa_layout: IpaLayout::IPA40,
+                el2: false,
+                gic_maint_intid: None,
+                el2_timer_intid: None,
+                tpm_enabled: false,
+            })
+            .unwrap();
+            let fdt = ParsedFdt::parse(&blob);
+            let expected = (0u32..16).chain(0x100..0x110).take(num_vcpus as usize);
+            for mpidr in expected {
+                assert_eq!(fdt.prop_u32(&format!("/cpus/cpu@{mpidr:x}"), "reg"), mpidr);
+            }
+            let nodes = fdt.nodes.keys().filter(|path| path.starts_with("/cpus/cpu@")).count();
+            assert_eq!(nodes, num_vcpus as usize);
+            assert!(fdt.nodes.contains_key("/cpus/cpu@a") && !fdt.nodes.contains_key("/cpus/cpu@10"));
+        }
     }
 
     #[test]

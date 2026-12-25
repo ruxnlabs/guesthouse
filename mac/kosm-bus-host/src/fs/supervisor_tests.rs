@@ -896,3 +896,40 @@ fn supervised_seatbelt_child_helper() {
     );
     assert_ne!(svc.fsd_pid(), pid1);
 }
+
+#[test]
+fn single_session_supervisor_ignores_eof_readiness_probe_queued_ahead_of_vmm() {
+    let work = TempDir::new("sup_probe");
+    let share = work.path().join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let mock_bin = build_mock_fsd(work.path());
+    let sock_path = work.path().join("fsd-sup.sock");
+
+    let bound = super::supervisor::BoundFsdSupervisor::bind(FsdSupervisorConfig {
+        socket_path: sock_path.clone(),
+        fs: FsConfig { share_path: share, fsd_bin: Some(mock_bin), writable: true, ..FsConfig::default() },
+    })
+    .expect("bind FsdSupervisor");
+
+    // Simulate launcher readiness probe connecting and closing BEFORE the supervisor loop
+    // starts accepting, followed immediately by the real VMM connecting in the same backlog.
+    drop(UnixStream::connect(&sock_path).expect("readiness probe connect"));
+    let sup = bound.start_single_session().expect("start single-session supervisor");
+
+    let svc = FsService::start(
+        work.path(),
+        &FsConfig { fs_supervisor_socket: Some(sock_path.clone()), ..FsConfig::default() },
+        Arc::new(HostCallbacks::default()),
+    )
+    .expect("VMM session must succeed after EOF readiness probe");
+    assert_eq!(sup.spawn_count(), 1);
+    assert!(!sup.is_finished());
+
+    drop(svc);
+    let dl = Instant::now() + Duration::from_secs(2);
+    while !sup.is_finished() {
+        assert!(Instant::now() < dl, "single-session FsdSupervisor did not exit after real VMM disconnect");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sup.wait().is_ok());
+}

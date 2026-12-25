@@ -177,34 +177,6 @@ fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
 }
 
 #[test]
-fn native_control_rechecks_status_when_stop_reply_is_lost() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let sock = dir.path().join("vmm.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-
-    let server = thread::spawn(move || {
-        for idx in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            if idx == 0 {
-                assert_eq!(req["op"], "stop");
-                // Drop without replying to simulate lost stop response.
-            } else {
-                assert_eq!(req["op"], "status");
-                writeln!(stream, r#"{{"ok":true,"running":false}}"#).unwrap();
-            }
-        }
-    });
-
-    let ctrl = NativeControl::new(sock);
-    assert!(matches!(ctrl.stop().unwrap(), Stop::Held));
-    server.join().unwrap();
-}
-
-#[test]
 fn native_control_propagates_explicit_error_responses() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let sock = dir.path().join("vmm.sock");
@@ -273,5 +245,79 @@ fn native_control_change_disc_passes_readonly_fd_via_scm_rights_and_rejects_syml
     let ctrl = NativeControl::new(sock);
     ctrl.change_disc(Some(iso.to_str().unwrap()), false).unwrap();
     ctrl.change_disc(None, true).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn native_control_paused_status_cannot_confirm_a_lost_stop_reply() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if idx == 0 {
+                assert_eq!(req["op"], "stop");
+                // Drop without replying to simulate lost stop response.
+            } else {
+                assert_eq!(req["op"], "status");
+                writeln!(stream, r#"{{"ok":true,"running":false}}"#).unwrap();
+            }
+        }
+    });
+
+    let ctrl = NativeControl::new(sock);
+    assert!(matches!(ctrl.stop().unwrap(), Stop::Unconfirmed(_)));
+    server.join().unwrap();
+}
+
+#[test]
+fn native_control_stop_and_stop_once_map_paused_error_to_unconfirmed_and_unpaused_to_err() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let replies = [
+        r#"{"ok":false,"error":"disk full","paused":true}"#,
+        r#"{"ok":false,"error":"disk full","paused":true}"#,
+        r#"{"ok":false,"error":"still running","paused":false}"#,
+        r#"{"ok":false,"error":"still running","paused":false}"#,
+        r#"{"ok":false,"error":"busy"}"#,
+        r#"{"ok":false,"error":"busy"}"#,
+    ];
+
+    let server = thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "stop");
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+
+    let ctrl = NativeControl::new(sock);
+
+    match ctrl.stop().unwrap() {
+        Stop::Unconfirmed(err) => assert_eq!(err.to_string(), "disk full"),
+        Stop::Held => panic!("expected Stop::Unconfirmed when paused:true with ok:false"),
+    }
+    match ctrl.stop_once().unwrap() {
+        Stop::Unconfirmed(err) => assert_eq!(err.to_string(), "disk full"),
+        Stop::Held => panic!("expected Stop::Unconfirmed from stop_once when paused:true with ok:false"),
+    }
+
+    assert_eq!(ctrl.stop().unwrap_err().to_string(), "still running");
+    assert_eq!(ctrl.stop_once().unwrap_err().to_string(), "still running");
+    assert_eq!(ctrl.stop().unwrap_err().to_string(), "busy");
+    assert_eq!(ctrl.stop_once().unwrap_err().to_string(), "busy");
+
     server.join().unwrap();
 }
