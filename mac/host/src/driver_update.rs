@@ -59,7 +59,7 @@ pub fn package_of(guest: Guest) -> &'static Package {
         Guest::Windows => &WINDOWS,
         Guest::Ubuntu => &LINUX,
         Guest::Debian => &LINUX_DEBIAN,
-        Guest::Fedora => &LINUX_FEDORA,
+        Guest::Fedora | Guest::GamingLinux => &LINUX_FEDORA,
     }
 }
 

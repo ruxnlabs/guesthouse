@@ -16,8 +16,18 @@ pub fn default_sizes(guest: Guest, host_cores: u32) -> (u32, u64, u64) {
     let cores = default_cores(host_cores);
     match guest {
         Guest::Windows => (cores, 8192, 64),
+        Guest::GamingLinux => {
+            (cores, super::gaming_linux::DEFAULT_RAM_MB, super::gaming_linux::DEFAULT_DISK_GB)
+        }
         Guest::Ubuntu | Guest::Debian | Guest::Fedora => (cores, 4096, 32),
     }
+}
+
+/// Suggested sizing for the 1-click Gaming Linux appliance: 8 GiB RAM (clamped to half host RAM on
+/// smaller Macs, min 4 GiB) and 64 GiB sparse disk for FEX RootFS + DXVK/vkd3d-proton + games.
+pub fn gaming_linux_sizes(host_cores: u32, host_memory_mb: u64) -> (u32, u32, u32) {
+    let (cores, memory, disk) = default_sizes(Guest::GamingLinux, host_cores);
+    (cores.max(2), (host_memory_mb / 2048).clamp(4, memory / 1024) as u32, disk as u32)
 }
 
 /// Leave at least half the Mac's RAM for macOS at the suggested size on 8–16 GiB Macs.
@@ -91,6 +101,7 @@ pub fn create_machine_in(
         "firmware_code": "code.fd",
         "firmware_vars": "vars.fd",
     });
+    apply_guest_defaults(&mut settings, guest);
     if let Some(dir) = clean_dir {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         settings["disk_folder"] = real_dir.display().to_string().into();
@@ -101,6 +112,19 @@ pub fn create_machine_in(
     )
     .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
     Ok(id)
+}
+
+/// Applies guest-profile hardware and boot defaults to a fresh or reset `machine.json` object.
+pub(crate) fn apply_guest_defaults(settings: &mut serde_json::Value, guest: Guest) {
+    if guest == Guest::GamingLinux {
+        settings["tso"] = true.into();
+        settings["memory_give_back"] = true.into();
+        settings["host_swap_mb"] = super::gaming_linux::DEFAULT_HOST_SWAP_MB.into();
+        settings["system_disk_virtio"] = true.into();
+        settings["boot_kernel"] = super::gaming_linux::DIRECT_BOOT_KERNEL.into();
+        settings["boot_initrd"] = super::gaming_linux::DIRECT_BOOT_INITRD.into();
+        settings["boot_command_line"] = super::gaming_linux::DIRECT_BOOT_CMDLINE.into();
+    }
 }
 
 #[cfg(test)]
