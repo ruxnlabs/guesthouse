@@ -302,6 +302,15 @@ impl Xe for XeCard {
     }
 
     fn exec(&mut self, queue: u32, batch: u64, syncs: &[Sync]) -> io::Result<()> {
+        if syncs.len() <= super::plan::ExecSyncs::MAX {
+            let mut stack = [[0u8; abi::SYNC_SIZE]; super::plan::ExecSyncs::MAX];
+            for (slot, sync) in stack.iter_mut().zip(syncs) {
+                *slot = sync.bytes();
+            }
+            let address = if syncs.is_empty() { 0 } else { stack.as_mut_ptr() as u64 };
+            let mut request = abi::exec::request(queue, batch, address, syncs.len() as u32);
+            return self.call(abi::EXEC, &mut request);
+        }
         let mut array = Sync::array(syncs);
         let mut request = abi::exec::request(queue, batch, array.as_mut_ptr() as u64, syncs.len() as u32);
         self.call(abi::EXEC, &mut request)

@@ -277,12 +277,73 @@ pub struct Point {
     pub point: u64,
 }
 
+/// The sync operations an exec carries: at most a bind wait, a user fence, and the queue's
+/// timeline signal, held inline without heap allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecSyncs {
+    items: [Sync; Self::MAX],
+    len: u8,
+}
+
+impl ExecSyncs {
+    pub const MAX: usize = 3;
+
+    pub const fn empty() -> Self {
+        Self { items: [Sync::Signal { timeline: 0, point: 0 }; Self::MAX], len: 0 }
+    }
+
+    pub const fn one(sync: Sync) -> Self {
+        let mut items = [Sync::Signal { timeline: 0, point: 0 }; Self::MAX];
+        items[0] = sync;
+        Self { items, len: 1 }
+    }
+
+    pub fn push(&mut self, sync: Sync) {
+        let index = usize::from(self.len);
+        assert!(index < Self::MAX, "exec syncs exceed inline capacity");
+        self.items[index] = sync;
+        self.len += 1;
+    }
+
+    pub fn as_slice(&self) -> &[Sync] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl Default for ExecSyncs {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::ops::Deref for ExecSyncs {
+    type Target = [Sync];
+
+    fn deref(&self) -> &[Sync] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[Sync]> for ExecSyncs {
+    fn as_ref(&self) -> &[Sync] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for ExecSyncs {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ExecSyncs {}
+
 /// What one exec waits for and signals: the VM's last bind, if it has made any, as a bind may still
 /// be on its way when the batch that needs it is sent; the fence the card writes when the batch is
 /// through, which the kernel takes one of at most; and the queue's own timeline, by which the
 /// backend learns the run is over even when the fence was never written.
-pub fn exec_syncs(last_bind: Option<Point>, fence: Option<(u64, u64)>, done: Point) -> Vec<Sync> {
-    let mut syncs = Vec::with_capacity(3);
+pub fn exec_syncs(last_bind: Option<Point>, fence: Option<(u64, u64)>, done: Point) -> ExecSyncs {
+    let mut syncs = ExecSyncs::empty();
     if let Some(bind) = last_bind {
         syncs.push(Sync::After { timeline: bind.timeline, point: bind.point });
     }
@@ -566,7 +627,7 @@ mod tests {
         let done = Point { timeline: 4, point: 7 };
         let syncs = exec_syncs(Some(Point { timeline: 2, point: 5 }), Some((0x1000, 9)), done);
         assert_eq!(
-            syncs,
+            syncs.as_slice(),
             [
                 Sync::After { timeline: 2, point: 5 },
                 Sync::UserFence { address: 0x1000, value: 9 },
@@ -575,7 +636,12 @@ mod tests {
         );
         // A VM that has bound nothing has no point to wait for, and the kernel refuses a wait on
         // a timeline with nothing attached.
-        assert_eq!(exec_syncs(None, None, done), [Sync::Signal { timeline: 4, point: 7 }]);
+        assert_eq!(exec_syncs(None, None, done).as_slice(), [Sync::Signal { timeline: 4, point: 7 }]);
+        assert!(ExecSyncs::empty().is_empty());
+        assert_eq!(
+            ExecSyncs::one(Sync::Signal { timeline: 4, point: 7 }).as_slice(),
+            [Sync::Signal { timeline: 4, point: 7 }]
+        );
     }
 
     #[test]

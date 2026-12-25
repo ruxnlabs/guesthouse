@@ -15,10 +15,10 @@ use super::{CardWork, engines};
 use crate::protocol::command_header::{Header, Length};
 use crate::xe::abi::{EngineInstance, Keying, Sync};
 use crate::xe::batch::{self, Ending};
-use crate::xe::plan::{self, Backing, ExecVerdict, Point};
+use crate::xe::plan::{self, Backing, ExecSyncs, ExecVerdict, Point};
 use crate::xe_query::Engine;
 use guesthouse_backend::{
-    BackendError, CommandBuffer, Doorbell, HostServices, SpaceId, Work, WorkSource, WorkStart,
+    BackendError, CommandBuffer, Doorbell, HostServices, MemoryId, SpaceId, Work, WorkSource, WorkStart,
 };
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -60,6 +60,9 @@ pub(super) struct Queue {
     /// The xe queue for batches that end, with the timeline its runs signal.
     pub(super) ordinary: Option<(u32, u32)>,
     next_point: u64,
+    /// The highest `Space::bind_point` already waited on by an accepted exec on this FIFO
+    /// `ordinary` xe queue.
+    last_bind_waited: u64,
     pub in_flight: VecDeque<Run>,
     /// The xe queue for a ring, in the space's long-running VM, and the last fence value a ring
     /// submission named.
@@ -87,7 +90,9 @@ pub(super) struct Prepared {
     /// `None` for a context's submission that runs nothing but has to wait for the runs before it.
     xe_queue: Option<u32>,
     batch: u64,
-    syncs: Vec<Sync>,
+    syncs: ExecSyncs,
+    /// The `Space::bind_point` waited on by this submission, or `0` if none.
+    bind_point: u64,
     /// `None` for a ring, which signals nothing.
     run: Option<Run>,
     /// What a ring submission is, for the log if its queue is banned.
@@ -238,7 +243,8 @@ impl CardWork {
             queue: work.queue,
             xe_queue: None,
             batch: 0,
-            syncs: Vec::new(),
+            syncs: ExecSyncs::empty(),
+            bind_point: 0,
             run: Some(run),
             ring_run: None,
         };
@@ -288,6 +294,7 @@ impl CardWork {
             space,
             ordinary: None,
             next_point: 0,
+            last_bind_waited: 0,
             in_flight: VecDeque::new(),
             ring: None,
             ring_fence: None,
@@ -328,13 +335,16 @@ impl CardWork {
                 let fence_mapped = work.fence_gpu_address.is_multiple_of(plan::FENCE_ALIGNMENT)
                     && held.holding(work.fence_gpu_address, plan::FENCE_ALIGNMENT).is_some();
                 let syncs = if fence_mapped {
-                    vec![Sync::UserFence { address: work.fence_gpu_address, value: work.fence_value }]
+                    ExecSyncs::one(Sync::UserFence {
+                        address: work.fence_gpu_address,
+                        value: work.fence_value,
+                    })
                 } else {
                     log::warn!(
                         "intel work: queue {:#x}'s fence is not mapped, so nothing will say when its ring ends",
                         work.queue
                     );
-                    Vec::new()
+                    ExecSyncs::empty()
                 };
                 let queue = self.queues.get_mut(&work.queue).expect("made above");
                 queue.ring_fence = Some((work.fence, work.fence_value));
@@ -343,6 +353,7 @@ impl CardWork {
                     xe_queue: Some(xe_queue),
                     batch: commands.address,
                     syncs,
+                    bind_point: 0,
                     run: None,
                     ring_run: Some(run_of(0, None)),
                 }))
@@ -362,8 +373,8 @@ impl CardWork {
                 queue.next_point += 1;
                 let point = queue.next_point;
                 let held = self.spaces.get(&space).ok_or(Refused::SpaceFailed)?;
-                let last_bind =
-                    (held.bind_point > 0).then_some(Point { timeline: held.binds, point: held.bind_point });
+                let bind_point = if held.bind_point > queue.last_bind_waited { held.bind_point } else { 0 };
+                let last_bind = (bind_point > 0).then_some(Point { timeline: held.binds, point: bind_point });
                 let mapped = |address: u64| {
                     address.is_multiple_of(plan::FENCE_ALIGNMENT)
                         && held.holding(address, plan::FENCE_ALIGNMENT).is_some()
@@ -400,6 +411,7 @@ impl CardWork {
                     xe_queue: Some(xe_queue),
                     batch: commands.address,
                     syncs,
+                    bind_point,
                     run: Some(run),
                     ring_run: None,
                 }))
@@ -468,7 +480,7 @@ impl CardWork {
         if length == 0 {
             return Err(not_mapped);
         }
-        if held.holding(address, length).is_none() {
+        let Some((memory, base_offset)) = held.holding(address, length) else {
             // Intel's Windows UMD occasionally reports a command length larger than the command
             // buffer's mapping; if the mapped span itself ends or chains cleanly, the GPU will
             // stop or jump before reaching the end.
@@ -491,8 +503,31 @@ impl CardWork {
                 );
             }
             return Err(not_mapped);
-        }
+        };
+        let fast_length = length.min(batch::FAST_ENDING_BYTES as u64) & !3;
+        let fast_skipped = length - fast_length;
+        let mut fast_tail = [0u8; batch::FAST_ENDING_BYTES];
+        let fast_slice = &mut fast_tail[..fast_length as usize];
+        self.read_mapped_into(
+            host,
+            space,
+            memory,
+            base_offset + fast_skipped,
+            address + fast_skipped,
+            fast_slice,
+        )
+        .map_err(|_| Refused::Unreadable { address: address + fast_skipped })?;
+        let fast_found = batch::ending_at(fast_slice, address + fast_skipped);
         let tail_length = length.min(batch::ENDING_BYTES as u64) & !3;
+        let needs_wider = tail_length > fast_length
+            && (fast_found == Ending::RunsOn
+                || (fast_found == Ending::Ends && batch::end_needs_left_context(fast_slice)));
+        if !needs_wider {
+            if fast_found == Ending::RunsOn {
+                log::warn!("intel work: batch at {address:#x} ({length:#x} bytes) is not seen to end");
+            }
+            return Ok(fast_found);
+        }
         let skipped = length - tail_length;
         let tail =
             self.read_gpu(host, space, address + skipped, tail_length).map_err(|error| match error {
@@ -513,6 +548,39 @@ impl CardWork {
         Ok(found)
     }
 
+    fn read_mapped_into(
+        &mut self,
+        host: &mut dyn HostServices,
+        space: SpaceId,
+        memory: MemoryId,
+        offset: u64,
+        address: u64,
+        out: &mut [u8],
+    ) -> Result<(), ReadError> {
+        let in_buffer =
+            matches!(self.blocks.get(&memory).map(|block| block.backing), Some(Backing::Buffer { .. }));
+        let read = if in_buffer {
+            self.cpu_view(memory).is_ok_and(|view| view.read(offset, out))
+        } else {
+            host.read_guest_span(space, address, out) == Some(out.len())
+        };
+        if read { Ok(()) } else { Err(ReadError::Unreadable) }
+    }
+
+    /// Reads bytes of a space at a GPU address into `out`, all of which must lie in one mapping:
+    /// of a buffer through the CPU's view of it, of guest pages through the core.
+    pub(super) fn read_gpu_into(
+        &mut self,
+        host: &mut dyn HostServices,
+        space: SpaceId,
+        address: u64,
+        out: &mut [u8],
+    ) -> Result<(), ReadError> {
+        let held = self.spaces.get(&space).ok_or(ReadError::NotMapped)?;
+        let (memory, offset) = held.holding(address, out.len() as u64).ok_or(ReadError::NotMapped)?;
+        self.read_mapped_into(host, space, memory, offset, address, out)
+    }
+
     /// Reads bytes of a space at a GPU address, all of which must lie in one mapping: of a buffer
     /// through the CPU's view of it, of guest pages through the core.
     pub(super) fn read_gpu(
@@ -522,17 +590,9 @@ impl CardWork {
         address: u64,
         length: u64,
     ) -> Result<Vec<u8>, ReadError> {
-        let held = self.spaces.get(&space).ok_or(ReadError::NotMapped)?;
-        let (memory, offset) = held.holding(address, length).ok_or(ReadError::NotMapped)?;
         let mut bytes = vec![0u8; usize::try_from(length).map_err(|_| ReadError::Unreadable)?];
-        let in_buffer =
-            matches!(self.blocks.get(&memory).map(|block| block.backing), Some(Backing::Buffer { .. }));
-        let read = if in_buffer {
-            self.cpu_view(memory).is_ok_and(|view| view.read(offset, &mut bytes))
-        } else {
-            host.read_guest_span(space, address, &mut bytes) == Some(bytes.len())
-        };
-        if read { Ok(bytes) } else { Err(ReadError::Unreadable) }
+        self.read_gpu_into(host, space, address, &mut bytes)?;
+        Ok(bytes)
     }
 
     /// Sends prepared work. A refusal for now keeps it for the next ring of the same doorbell.
@@ -581,6 +641,9 @@ impl CardWork {
                 let prepared = self.prepared.remove(&doorbell).expect("found above");
                 let changes_before = self.spaces.get(&space).map_or(0, |held| held.changes_made);
                 if let Some(queue) = self.queues.get_mut(&prepared.queue) {
+                    if prepared.bind_point > queue.last_bind_waited {
+                        queue.last_bind_waited = prepared.bind_point;
+                    }
                     if prepared.run.is_some() {
                         self.runs_sent += 1;
                     }
