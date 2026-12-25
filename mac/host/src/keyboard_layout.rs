@@ -223,20 +223,11 @@ mod tests {
     #[test]
     fn mac_names_map_to_windows_klid_and_input_locale() {
         let de = windows_from_input_source("com.apple.keylayout.German\n").unwrap();
-        assert_eq!(
-            de,
-            WindowsLayout { tag: "de-DE", input_locale: "0407:00000407", klid: "00000407" }
-        );
+        assert_eq!(de, WindowsLayout { tag: "de-DE", input_locale: "0407:00000407", klid: "00000407" });
         let intl = windows_from_input_source("com.apple.keylayout.USInternational-PC").unwrap();
-        assert_eq!(
-            intl,
-            WindowsLayout { tag: "en-US", input_locale: "0409:00020409", klid: "00020409" }
-        );
+        assert_eq!(intl, WindowsLayout { tag: "en-US", input_locale: "0409:00020409", klid: "00020409" });
         let ch_fr = windows_from_input_source("com.apple.keylayout.SwissFrench").unwrap();
-        assert_eq!(
-            ch_fr,
-            WindowsLayout { tag: "fr-CH", input_locale: "100c:0000100c", klid: "0000100c" }
-        );
+        assert_eq!(ch_fr, WindowsLayout { tag: "fr-CH", input_locale: "100c:0000100c", klid: "0000100c" });
         assert_eq!(windows_from_input_source("com.apple.keylayout.Klingon"), None);
     }
 
@@ -247,8 +238,8 @@ mod tests {
             for word in [e.xkb_layout, e.xkb_variant] {
                 assert!(word.bytes().all(|b| b.is_ascii_lowercase()), "{}: {word}", e.mac);
             }
-            let win = windows_from_input_source(&format!("com.apple.keylayout.{}", e.mac))
-                .expect("windows entry");
+            let win =
+                windows_from_input_source(&format!("com.apple.keylayout.{}", e.mac)).expect("windows entry");
             assert_eq!(win.klid.len(), 8, "{}: bad klid {}", e.mac, win.klid);
             assert!(win.klid.bytes().all(|b| b.is_ascii_hexdigit()), "{}: bad klid {}", e.mac, win.klid);
             assert_eq!(

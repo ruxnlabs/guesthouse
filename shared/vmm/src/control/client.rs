@@ -64,11 +64,8 @@ impl<S> ClientConn<S> {
         let mask = std::mem::take(&mut self.connected_gamepads);
         for pad in 0..4u8 {
             if (mask & (1u8 << pad)) != 0 {
-                let _ = target.vm.send_gamepad(VmmGamepadState {
-                    pad,
-                    connected: false,
-                    ..Default::default()
-                });
+                let _ =
+                    target.vm.send_gamepad(VmmGamepadState { pad, connected: false, ..Default::default() });
             }
         }
     }

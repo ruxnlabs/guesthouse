@@ -7,10 +7,10 @@ use crate::cursor::GuestCursorGlyph;
 use crate::ffi::{
     CFRelease, CFRetain, DispatchQueueT, GHDirectDisplayState, GHScreenCallbacks, GHScreenUIPtr,
     IOSurfaceRef, RMF_HELLO_GPU_SYNC, RmfCursorCallbacks, RmfFrameMsg, RmfSubCallbacks, RmfSubPtr, cstr,
-    dispatch_queue_create, dispatch_release, gh_screen_detect_surface_format,
-    gh_screen_dispatch_after_secs, gh_screen_dispatch_main_async, gh_screen_prefs_bool, gh_screen_prefs_int,
-    gh_screen_prefs_set_bool, gh_screen_prefs_string, gh_screen_presenter_clear,
-    gh_screen_presenter_clear_slots, gh_screen_presenter_present_layer, gh_screen_presenter_present_metal,
+    dispatch_queue_create, dispatch_release, gh_screen_detect_surface_format, gh_screen_dispatch_after_secs,
+    gh_screen_dispatch_main_async, gh_screen_prefs_bool, gh_screen_prefs_int, gh_screen_prefs_set_bool,
+    gh_screen_prefs_string, gh_screen_presenter_clear, gh_screen_presenter_clear_slots,
+    gh_screen_presenter_present_layer, gh_screen_presenter_present_metal,
     gh_screen_presenter_set_cursor_glyph, gh_screen_presenter_set_cursor_state,
     gh_screen_presenter_set_metal_cursor, gh_screen_presenter_set_shared_event, gh_screen_ui_alert,
     gh_screen_ui_create, gh_screen_ui_destroy, gh_screen_ui_direct_display_state,
@@ -25,7 +25,6 @@ pub(crate) use apps::{FineWheel, fine_wheel, turn_wheel};
 mod callbacks;
 mod events;
 mod metalfx;
-use events::SessionAgentEvents;
 use crate::pipeline::metal::MetalState;
 use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};
 use crate::pipeline::{
@@ -38,6 +37,7 @@ use crate::status::{
     EmptyAction, MachineStatus, ShareStatus, drop_summary, empty_screen, subtitle, system_name,
 };
 use callbacks::*;
+use events::SessionAgentEvents;
 use guesthouse_core::store;
 use libc::{c_char, c_double, c_int, c_void};
 use std::collections::{HashMap, HashSet};

@@ -370,21 +370,15 @@ pub fn parse_gamepad_state(req: &Value) -> Result<VmmGamepadState, String> {
     }
     let u16_opt = |field: &str| -> Result<u16, String> {
         let Some(v) = req.get(field) else { return Ok(0) };
-        v.as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| format!("invalid u16 '{field}'"))
+        v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| format!("invalid u16 '{field}'"))
     };
     let u8_opt = |field: &str| -> Result<u8, String> {
         let Some(v) = req.get(field) else { return Ok(0) };
-        v.as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .ok_or_else(|| format!("invalid u8 '{field}'"))
+        v.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or_else(|| format!("invalid u8 '{field}'"))
     };
     let i16_opt = |field: &str| -> Result<i16, String> {
         let Some(v) = req.get(field) else { return Ok(0) };
-        v.as_i64()
-            .and_then(|n| i16::try_from(n).ok())
-            .ok_or_else(|| format!("invalid i16 '{field}'"))
+        v.as_i64().and_then(|n| i16::try_from(n).ok()).ok_or_else(|| format!("invalid i16 '{field}'"))
     };
     Ok(VmmGamepadState {
         pad: pad_raw as u8,

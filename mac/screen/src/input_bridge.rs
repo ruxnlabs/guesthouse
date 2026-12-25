@@ -915,11 +915,8 @@ mod tests {
         assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x37));
 
         // Natural scroll OFF + 200% speed inverts and doubles notches.
-        state.input_settings_override = Some(InputSettings {
-            natural_scroll: false,
-            scroll_speed_pct: 200,
-            ..Default::default()
-        });
+        state.input_settings_override =
+            Some(InputSettings { natural_scroll: false, scroll_speed_pct: 200, ..Default::default() });
         let (dx, dy) = state.input_settings().transform_scroll(0.0, 15.0);
         assert_eq!((dx, dy), (0.0, -30.0));
         let notches = state.conn.as_mut().unwrap().input.scroll_notches(dx, dy, true, Gesture::During);

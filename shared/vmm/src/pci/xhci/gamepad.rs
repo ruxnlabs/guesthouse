@@ -231,10 +231,7 @@ pub(crate) fn encode_report(state: &VmmGamepadState) -> [u8; GAMEPAD_REPORT_LEN]
     let ly = (-clamp_axis(state.ly)).to_le_bytes();
     let rx = clamp_axis(state.rx).to_le_bytes();
     let ry = (-clamp_axis(state.ry)).to_le_bytes();
-    [
-        buttons[0], buttons[1], hat, lx[0], lx[1], ly[0], ly[1], rx[0], rx[1], ry[0], ry[1], state.lt,
-        state.rt,
-    ]
+    [buttons[0], buttons[1], hat, lx[0], lx[1], ly[0], ly[1], rx[0], rx[1], ry[0], ry[1], state.lt, state.rt]
 }
 
 fn neutral_report() -> [u8; GAMEPAD_REPORT_LEN] {
@@ -277,7 +274,10 @@ impl UsbHidGamepad {
         }
         let buttons_or_hat_changed = next[0..3] != self.current[0..3];
         self.current = next;
-        if !buttons_or_hat_changed && let Some(back) = self.reports.back_mut() && back[0..3] == next[0..3] {
+        if !buttons_or_hat_changed
+            && let Some(back) = self.reports.back_mut()
+            && back[0..3] == next[0..3]
+        {
             *back = next;
             return true;
         }
@@ -360,8 +360,8 @@ mod tests {
             let (data, next) = after.split_at(size);
             let value = data.iter().rev().fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
             match prefix & !3 {
-                0x74 => report_size = value,  // Report Size
-                0x94 => report_count = value, // Report Count
+                0x74 => report_size = value,                      // Report Size
+                0x94 => report_count = value,                     // Report Count
                 0x80 => total_bits += report_size * report_count, // Input
                 _ => {}
             }
@@ -469,7 +469,9 @@ mod tests {
         assert_ne!(psc & PORTSC_CSC, 0);
 
         // Invalid slot is rejected.
-        assert!(xhci.update_gamepad(VmmGamepadState { pad: 4, connected: true, ..Default::default() }).is_err());
+        assert!(
+            xhci.update_gamepad(VmmGamepadState { pad: 4, connected: true, ..Default::default() }).is_err()
+        );
 
         // Disconnecting pad 0 cleanly unplugs port 17.
         xhci.update_gamepad(VmmGamepadState { pad: 0, connected: false, ..Default::default() }).unwrap();

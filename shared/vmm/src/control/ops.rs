@@ -393,7 +393,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gamepad_disconnects_on_control_client_eof() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufReader, Write};
         use std::os::unix::net::UnixStream;
         use std::sync::Arc;
         use std::time::Duration;
@@ -404,16 +404,19 @@ mod tests {
         let sock = dir.join("vmm.sock");
 
         let target = Arc::new(MockTarget::new(None));
-        let mut srv =
-            crate::control::ControlServer::start(sock.clone(), Arc::clone(&target) as Arc<dyn VmControlTarget>)
-                .unwrap();
+        let mut srv = crate::control::ControlServer::start(
+            sock.clone(),
+            Arc::clone(&target) as Arc<dyn VmControlTarget>,
+        )
+        .unwrap();
 
         {
             let mut client = UnixStream::connect(&sock).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            writeln!(client, "{}", json!({"op": "gamepad", "pad": 2, "connected": true, "buttons": 1})).unwrap();
-            let mut line = String::new();
-            BufReader::new(&client).read_line(&mut line).unwrap();
+            writeln!(client, "{}", json!({"op": "gamepad", "pad": 2, "connected": true, "buttons": 1}))
+                .unwrap();
+            let mut reader = BufReader::new(&client);
+            let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 4096).unwrap().unwrap();
             assert!(line.contains("\"ok\":true"), "unexpected reply: {line}");
         }
 

@@ -228,9 +228,7 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::CmdSendsCtrl))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::RightCmdAltGr))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::NaturalScroll))));
-    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(
-        DisplaySwitch::MetalFxUpscaling,
-    ))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::MetalFxUpscaling))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Choose(
         guesthouse_ui::areas::display::DisplayChoice::ScrollSpeed,
         4,
@@ -239,7 +237,9 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
     assert!(!sp.follows_window);
     assert_eq!(sp.fixed_resolution, "2560x1440");
     assert_eq!(sp.fixed_refresh_hz, 120);
-    assert!(app.prefs.input_cmd_sends_ctrl && app.prefs.input_right_cmd_altgr && !app.prefs.input_natural_scroll);
+    assert!(
+        app.prefs.input_cmd_sends_ctrl && app.prefs.input_right_cmd_altgr && !app.prefs.input_natural_scroll
+    );
     assert!(app.prefs.viewer_metalfx && app.prefs.input_scroll_speed_pct == 200);
     let bools = shell.defaults_bool.lock().unwrap();
     assert!(*bools.get("inputCmdSendsCtrl").unwrap() && *bools.get("inputRightCmdAltGr").unwrap());
