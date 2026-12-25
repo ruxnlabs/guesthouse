@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 const WINDOWS_MEMORY_RECLAIM_ENV: &str = "GUESTHOUSE_WINDOWS_MEMORY_RECLAIM";
 
 fn windows_reclaim_enabled(machine_folder: &Path) -> bool {
-    if std::env::var(WINDOWS_MEMORY_RECLAIM_ENV).ok().is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-    }) {
+    if std::env::var(WINDOWS_MEMORY_RECLAIM_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    {
         return false;
     }
     let Ok(raw) = std::fs::read_to_string(machine_folder.join(store::MACHINE_FILE)) else {
@@ -228,12 +229,12 @@ impl Agent {
         };
         let mut handles = Vec::new();
         for (id, run) in candidates {
-            let eligible = store::find(&self.shared.config.machines, &id).is_ok_and(|m| match m.kind.as_str()
-            {
-                launch::LINUX => m.memory_give_back,
-                launch::WINDOWS => windows_reclaim_enabled(Path::new(&m.folder)),
-                _ => false,
-            });
+            let eligible =
+                store::find(&self.shared.config.machines, &id).is_ok_and(|m| match m.kind.as_str() {
+                    launch::LINUX => m.memory_give_back,
+                    launch::WINDOWS => windows_reclaim_enabled(Path::new(&m.folder)),
+                    _ => false,
+                });
             if !eligible {
                 continue;
             }

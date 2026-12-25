@@ -402,9 +402,19 @@ mod tests {
             non_nat.kosm_bus = true;
             non_nat.kosm_bus_services.stream = true;
             agent
-                .resolve_shared_folder_native_with_home(&win, &fake_vmm, None, None, Some(&home), &mut non_nat)
+                .resolve_shared_folder_native_with_home(
+                    &win,
+                    &fake_vmm,
+                    None,
+                    None,
+                    Some(&home),
+                    &mut non_nat,
+                )
                 .unwrap();
-            assert!(matches!(non_nat.shared_folder, Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })));
+            assert!(matches!(
+                non_nat.shared_folder,
+                Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
+            ));
             let non_nat_args = crate::vmm::native::NativeLaunch::new(
                 &non_nat,
                 &non_nat.run_dir,
