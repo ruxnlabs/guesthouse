@@ -122,6 +122,7 @@ fn next_server(
 
 impl NetEngine {
     /// Applies a live DNS snapshot pushed from the unsandboxed macOS `SCDynamicStore` watcher.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn apply_live_dns_snapshot(&mut self, snap: DnsSnapshot) {
         if self.last_dns_refresh.is_none() {
             return;

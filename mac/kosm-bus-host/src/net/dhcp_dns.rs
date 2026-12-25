@@ -8,7 +8,7 @@ use guesthouse_kosm_bus_proto::{
     KOSM_NET_DEFAULT_MASK_IPV4,
 };
 use smoltcp::wire::EthernetAddress;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Virtual gateway / DNS MAC address (matches QEMU slirp default).
 pub(crate) const GW_MAC: EthernetAddress = EthernetAddress([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
@@ -779,7 +779,7 @@ pub(super) fn snapshot_helper_dns_full() -> crate::net::dns_watch::DnsSnapshot {
 }
 
 #[cfg(target_os = "macos")]
-fn snapshot_libresolv_dns() -> Vec<SocketAddr> {
+fn snapshot_libresolv_dns() -> Vec<std::net::SocketAddr> {
     unsafe extern "C" {
         fn gh_net_dns_servers(addresses: *mut [u8; 16], capacity: usize) -> usize;
     }

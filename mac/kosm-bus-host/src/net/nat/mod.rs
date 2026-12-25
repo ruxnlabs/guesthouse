@@ -43,9 +43,11 @@ use self::fragments::Fragments;
 use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
+#[cfg(unix)]
+use self::tags::TAG_DNS_WATCH;
 use self::tags::{
-    TAG_DNS_UDP, TAG_DNS_WATCH, TAG_DOORBELL, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP_PING, TAG_STOP,
-    TAG_TCP_CONN, TAG_UDP_NAT, make_tag, split_tag,
+    TAG_DNS_UDP, TAG_DOORBELL, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP_PING, TAG_STOP, TAG_TCP_CONN,
+    TAG_UDP_NAT, make_tag, split_tag,
 };
 use self::tcp::{HostFwdTcpListener, TCP_HALF_OPEN_TIMEOUT, TcpConn, TcpFourTuple};
 use self::udp_icmp::{HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UdpNatEntry, UdpNatKey};

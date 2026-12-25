@@ -190,7 +190,7 @@ fn open_outbound(
 ) -> io::Result<OwnedFd> {
     let fd = open(family, kind, protocol)?;
     if let Some(interface) = only_through {
-        interface.bind(fd.as_raw_fd())?;
+        interface.bind_domain(fd.as_raw_fd(), family == AF_INET6)?;
     }
     Ok(fd)
 }
