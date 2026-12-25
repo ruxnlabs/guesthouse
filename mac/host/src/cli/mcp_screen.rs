@@ -408,7 +408,7 @@ fn evdev_to_native_steps(
                             parts.next().and_then(|s| s.parse().ok()).ok_or("invalid evdev wheel axis")?;
                         let steps: i32 =
                             parts.next().and_then(|s| s.parse().ok()).ok_or("invalid evdev wheel steps")?;
-                        // `to_evdev` uses positive vertical = down; Kosm-Input vertical wheel uses +up / -down.
+                        // `to_evdev` uses positive vertical = down; Guesthouse-Input vertical wheel uses +up / -down.
                         let value = if axis == 0 { steps.saturating_neg() } else { steps };
                         out.push(NativeInputStep::Send(vec![
                             json!({"kind": "wheel", "code": axis, "value": value}),
@@ -563,7 +563,7 @@ mod tests {
         );
         assert_eq!(steps[5], NativeInputStep::Sleep(NATIVE_POINTER_GAP_MS));
 
-        // Scroll dx=+2 (horiz right -> +2), dy=+3 (vert down -> -3 in Kosm-Input).
+        // Scroll dx=+2 (horiz right -> +2), dy=+3 (vert down -> -3 in Guesthouse-Input).
         assert_eq!(
             steps[6],
             NativeInputStep::Send(vec![

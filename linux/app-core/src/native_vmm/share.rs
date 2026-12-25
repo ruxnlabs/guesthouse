@@ -66,13 +66,13 @@ pub(super) fn costs_the_helper_its_jail(machine: &Machine, landlock_abi: u32) ->
 /// The same for a machine that is to go to the native backend.
 pub(crate) fn share_problem(context: &Context, machine: &Machine) -> Option<String> {
     let plan = VmPlan::new(context, machine, Boot::Plain { iso: String::new() }, context.slot, 0);
-    let helper = find_native_vmm_binaries(&context.paths).is_some_and(|found| found.kosm_helper.is_some());
+    let helper = find_native_vmm_binaries(&context.paths).is_some_and(|found| found.bus_helper.is_some());
     problem(&plan, &GuestReach::of(&plan).ok()?, helper, !machine.start_without_jail)
 }
 
 fn unreachable(reach: &GuestReach, has_helper: bool, jailed: bool, abi: u32) -> Option<&'static str> {
     if !has_helper {
-        return Some("guesthouse-kosm-helper was not found beside guesthouse-vmm");
+        return Some("guesthouse-bus-helper was not found beside guesthouse-vmm");
     }
     match reach {
         // The helper's jail there has no way to connect to anything, which is what keeps the promise.
@@ -153,7 +153,7 @@ mod tests {
                 let opens_first = helper.kind == NativeHelperKind::Net;
                 assert_eq!(helper.ready_within() > FOLDER_OPENS_WITHIN, opens_first, "{:?}", helper.kind);
             }
-            let helper = bins.kosm_helper.as_ref().unwrap().display().to_string();
+            let helper = bins.bus_helper.as_ref().unwrap().display().to_string();
             assert_eq!(net.args[..5], ["--socket", &socket, "--", &helper, "net-helper"]);
             assert_eq!(
                 flag_value(&net.args, "--guestfwd").map(str::to_owned),

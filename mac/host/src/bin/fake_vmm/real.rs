@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Test stand-in for `guesthouse-vmm` and `guesthouse-kosm-helper`.
+//! Test stand-in for `guesthouse-vmm` and `guesthouse-bus-helper`.
 //!
-//! - When invoked as `guesthouse-kosm-helper` (or with a helper subcommand such as
+//! - When invoked as `guesthouse-bus-helper` (or with a helper subcommand such as
 //!   `net-helper`, `audio-helper`, `fs-supervisor`, `usb-helper`, or `swtpm-jail`), it binds
 //!   `--sock` (and `--mic-sock` when present) and sleeps until terminated. `swtpm-jail` also
 //!   writes its argv lines to `fake-swtpm-jail.args`.
@@ -71,7 +71,7 @@ pub fn main() {
     let argv0 = std::env::args().next().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    let is_helper = argv0.ends_with("guesthouse-kosm-helper")
+    let is_helper = argv0.ends_with("guesthouse-bus-helper")
         || matches!(
             args.first().map(String::as_str),
             Some("net-helper" | "audio-helper" | "fs-supervisor" | "usb-helper" | "swtpm-jail")

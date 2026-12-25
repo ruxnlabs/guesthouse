@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Manages the per-VM `guesthouse-vdec` VideoToolbox decode helper for Windows and Linux guests,
-//! a helper record (`helper`). It retries the connection to the Kosm-Bus bridge's `vdec.sock`
+//! a helper record (`helper`). It retries the connection to the Guesthouse-Bus bridge's `vdec.sock`
 //! and forwards zero-copy decoded `IOSurface`s to `guesthouse-pvg-host` over the VM-scoped
 //! Mach service `guesthouse.<id>.vdec`. When it ends while its machine runs another takes its
 //! place, at most `RESTARTS_MOST` in `RESTART_WINDOW`. Past that video decode is off until the

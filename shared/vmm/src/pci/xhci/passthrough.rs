@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::usb::proto::MAX_USB_TRANSFER_PAYLOAD_BYTES;
-use kosm_bus_host::{UsbControlReply, UsbEvent, UsbHelperClient, UsbTransferReply};
+use guesthouse_bus_host::usb::proto::MAX_USB_TRANSFER_PAYLOAD_BYTES;
+use guesthouse_bus_host::{UsbControlReply, UsbEvent, UsbHelperClient, UsbTransferReply};
 
 use super::device::{REQ_SET_ADDRESS, TransferResult};
 use super::regs::{EP_STATE_RUNNING, MAX_RING_STEPS, USBSTS_HCH, dci_to_ep_addr};

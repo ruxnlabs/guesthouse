@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::net::egress::{validate_dns_query, validate_dns_response};
+use guesthouse_bus_host::net::egress::{validate_dns_query, validate_dns_response};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, State as TcpState};
 use smoltcp::time::Duration as SmolDuration;
 use smoltcp::wire::{IpAddress, IpEndpoint, TcpPacket, TcpSeqNumber};

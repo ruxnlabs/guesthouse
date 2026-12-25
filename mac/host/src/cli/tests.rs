@@ -632,7 +632,7 @@ fn legacy_linux_9p_share_command_promotes_to_virtiofs_without_virtio9p() {
             sf.way,
             launch::ShareWay::VirtioFs { cache_ms: store::DEFAULT_VIRTIOFS_CACHE_MS, iothread: true, .. }
         ));
-        assert!(launch.kosm_bus_services.fs);
+        assert!(launch.bus_services.fs);
 
         let cmd = run_str(&machines, &["command", id]).unwrap();
         assert!(cmd.contains("guesthouse-vmm"), "{cmd}");

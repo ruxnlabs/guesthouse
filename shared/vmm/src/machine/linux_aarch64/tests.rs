@@ -175,7 +175,7 @@ fn dt_cpu_names_and_reg_match_clustered_kvm_affinities() {
 
 #[test]
 fn dt_ranges_and_acpi_match_the_wide_kvm_pci_aperture() {
-    let cfg = MachineConfig { kosm_bus: Some("input".into()), ..firmware_config(Path::new("/test")) };
+    let cfg = MachineConfig { guesthouse_bus: Some("input".into()), ..firmware_config(Path::new("/test")) };
     let boot = Arm64BootInfo { entry_pc: PFLASH0_BASE, dtb_gpa: DTB_GPA, initrd: None };
     for (host, bits) in [(44, 44), (48, 48), (52, 48)] {
         let plan = plan_arm64_kvm_platform(&cfg, host, 4096).unwrap();
@@ -313,7 +313,7 @@ fn firmware_platform_exposes_its_tables_mmio_pci_storage_and_ramfb_dma() {
 }
 
 #[test]
-fn direct_image_reserves_bss_loads_initrd_and_installs_its_and_kosm() {
+fn direct_image_reserves_bss_loads_initrd_and_installs_its_and_guesthouse_bus() {
     let dir = tempfile::tempdir().unwrap();
     let run = dir.path().join("run");
     crate::machine::validate_or_create_run_dir(&run).unwrap();
@@ -328,7 +328,7 @@ fn direct_image_reserves_bss_loads_initrd_and_installs_its_and_kosm() {
         initrd: Some(initrd),
         append: Some("console=ttyAMA0".into()),
         run_dir: run,
-        kosm_bus: Some("input".into()),
+        guesthouse_bus: Some("input".into()),
         no_net: true,
         ..Default::default()
     };
@@ -340,20 +340,20 @@ fn direct_image_reserves_bss_loads_initrd_and_installs_its_and_kosm() {
         assemble_arm64_kvm_platform(&cfg, plan, deps(mapper.clone(), Arc::new(FakeIrqSink::new()))).unwrap();
     assert!(mapper.mappings().is_empty());
     assert!(platform.pflash0.is_none() && platform.pflash1.is_none());
-    assert!(platform.kosm_bus.is_some());
-    let kosm = platform.plan.kosm_bdf.unwrap();
-    assert_eq!(kosm, PciBdf::new(0, cfg.pvg_slot, 1));
-    assert_eq!(platform.pci_bus.config_read(kosm, 0, 4), 0x10f2_1af4);
+    assert!(platform.guesthouse_bus.is_some());
+    let bus = platform.plan.bus_bdf.unwrap();
+    assert_eq!(bus, PciBdf::new(0, cfg.pvg_slot, 1));
+    assert_eq!(platform.pci_bus.config_read(bus, 0, 4), 0x10f2_1af4);
     assert_eq!(platform.pci_bus.config_read(PciBdf::new(0, cfg.pvg_slot, 0), 0x0e, 1), 0x80);
-    let bar0 = enable_bar0(&platform, kosm);
-    let magic = bar0 + u64::from(guesthouse_kosm_bus_proto::KOSM_BUS_REG_MAGIC);
-    assert_eq!(platform.mmio.read(magic, 4), Some(u64::from(guesthouse_kosm_bus_proto::KOSM_BUS_MAGIC)));
-    let bar4 = platform.pci_bus.mapped_bar_ipa(kosm, 4).unwrap();
+    let bar0 = enable_bar0(&platform, bus);
+    let magic = bar0 + u64::from(guesthouse_bus_proto::GH_BUS_REG_MAGIC);
+    assert_eq!(platform.mmio.read(magic, 4), Some(u64::from(guesthouse_bus_proto::GH_BUS_MAGIC)));
+    let bar4 = platform.pci_bus.mapped_bar_ipa(bus, 4).unwrap();
     assert!(bar4 >= PCIE_MMIO64_BASE);
     let mappings = mapper.mappings();
     assert!(!mappings.is_empty());
     assert!(mappings.iter().all(|&(_, ipa, _, _)| ipa >= bar4));
-    platform.pci_bus.config_write(kosm, 4, 2, 0);
+    platform.pci_bus.config_write(bus, 4, 2, 0);
     assert!(mapper.mappings().is_empty());
     assert_eq!(platform.mmio.read(PFLASH0_BASE, 4), None);
     let boot = platform.boot;

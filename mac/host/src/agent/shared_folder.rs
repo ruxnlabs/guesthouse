@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl Agent {
-    /// Populates `launch.shared_folder` for a native `guesthouse-vmm` run (VirtIO-FS via Kosm-Bus
+    /// Populates `launch.shared_folder` for a native `guesthouse-vmm` run (VirtIO-FS via Guesthouse-Bus
     /// for Linux, or WebDAV via `share.sock` + `--net-guestfwd` for Windows).
     /// The legacy `qemu` path provides a fallback location for `guesthouse-fsd`.
     pub(super) fn resolve_shared_folder_native(
@@ -73,9 +73,11 @@ impl Agent {
                 if machine.shared_folder_virtiofs {
                     return Err("VirtIO-FS requires a Linux guest.".into());
                 }
-                let has_kosm_stream = launch.kosm_bus && launch.kosm_bus_services.stream;
-                if launch.network.mode != crate::network::NetworkMode::Nat && !has_kosm_stream {
-                    return Err("Windows shared folders require NAT networking or Kosm-Bus stream.".into());
+                let has_bus_stream = launch.guesthouse_bus && launch.bus_services.stream;
+                if launch.network.mode != crate::network::NetworkMode::Nat && !has_bus_stream {
+                    return Err(
+                        "Windows shared folders require NAT networking or Guesthouse-Bus stream.".into()
+                    );
                 }
                 let program = match share_program.filter(|path| !path.is_empty()) {
                     Some(path) => PathBuf::from(path),
@@ -337,7 +339,7 @@ mod tests {
             &mf_launch,
             &mf_launch.run_dir,
             None,
-            launch::KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false },
+            launch::BusServices { input: true, stream: true, fs: false, net: true, audio: false },
         );
         let expected_fwd = format!(
             "{}:80:{}",
@@ -400,16 +402,16 @@ mod tests {
             Some(SharedFolder { way: ShareWay::VirtioFs { iothread: true, .. }, .. })
         ));
 
-        // 4. Windows shared folders work in Bridged and Offline modes over Kosm-Bus stream
-        //    (without emitting NAT-only --net-guestfwd), and fail cleanly when Kosm-Bus stream is off.
+        // 4. Windows shared folders work in Bridged and Offline modes over Guesthouse-Bus stream
+        //    (without emitting NAT-only --net-guestfwd), and fail cleanly when Guesthouse-Bus stream is off.
         for mode in [crate::network::NetworkMode::Bridged, crate::network::NetworkMode::None] {
             let mut non_nat = win.launch.clone().unwrap();
             non_nat.network.mode = mode;
             if mode == crate::network::NetworkMode::Bridged {
                 non_nat.network.bridge_interface = Some("en0".into());
             }
-            non_nat.kosm_bus = true;
-            non_nat.kosm_bus_services.stream = true;
+            non_nat.guesthouse_bus = true;
+            non_nat.bus_services.stream = true;
             agent
                 .resolve_shared_folder_native_with_home(
                     &win,
@@ -424,21 +426,17 @@ mod tests {
                 non_nat.shared_folder,
                 Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
             ));
-            let non_nat_args = crate::vmm::native::NativeLaunch::new(
-                &non_nat,
-                &non_nat.run_dir,
-                None,
-                non_nat.kosm_bus_services,
-            )
-            .command_args();
+            let non_nat_args =
+                crate::vmm::native::NativeLaunch::new(&non_nat, &non_nat.run_dir, None, non_nat.bus_services)
+                    .command_args();
             assert!(!non_nat_args.iter().any(|a| a == "--net-guestfwd"), "{non_nat_args:?}");
         }
         let mut no_stream = win.launch.clone().unwrap();
         no_stream.network.mode = crate::network::NetworkMode::None;
-        no_stream.kosm_bus = false;
+        no_stream.guesthouse_bus = false;
         let err = agent
             .resolve_shared_folder_native_with_home(&win, &fake_vmm, None, None, Some(&home), &mut no_stream)
             .unwrap_err();
-        assert!(err.contains("Kosm-Bus stream"), "{err}");
+        assert!(err.contains("Guesthouse-Bus stream"), "{err}");
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 use crate::error::VmmError;
 use crate::gic::IrqEvent;
 use crate::traits::{IrqSink, MsiMessage};
-use kosm_bus_host::{
+use guesthouse_bus_host::{
     UsbControlReply, UsbDeviceSpeed, UsbHelperClient, UsbHelperConfig, UsbHelperServer, UsbHostBackend,
     UsbTransferReply,
 };

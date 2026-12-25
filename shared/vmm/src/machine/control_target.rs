@@ -15,7 +15,7 @@ use crate::hypervisor::hvf::VcpuManager;
 use crate::machine::disks::pause::flush_disks;
 use crate::machine::input::MachineInputRouter;
 use crate::mem::GuestMemory;
-use crate::pci::{AhciPci, KosmBusPci, NvmePci, PvgFwdPci, XhciPci};
+use crate::pci::{AhciPci, GuesthouseBusPci, NvmePci, PvgFwdPci, XhciPci};
 use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::patience::{Aside, PAUSE_PATIENCE};
@@ -52,9 +52,9 @@ pub(super) struct MachineControlTarget {
     pub(super) blk_devices: Vec<Arc<VirtioBlkDevice>>,
     pub(super) ahci: Option<Arc<AhciPci>>,
     pub(super) xhci: Option<Arc<XhciPci>>,
-    pub(super) usb_helper: Option<Arc<kosm_bus_host::UsbHelperClient>>,
+    pub(super) usb_helper: Option<Arc<guesthouse_bus_host::UsbHelperClient>>,
     pub(super) pvg_fwd: Option<Arc<PvgFwdPci>>,
-    pub(super) kosm_bus: Option<Arc<KosmBusPci>>,
+    pub(super) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(super) input: MachineInputRouter,
     pub(super) mixer: Mutex<(u8, bool)>,
     pub(super) sandbox_report: Arc<OnceLock<SandboxReport>>,
@@ -105,8 +105,8 @@ impl VmControlTarget for MachineControlTarget {
             |patience| flush_disks(patience, nvme, &self.blk_devices, &[], stick),
             move || nvram.sync(),
         );
-        // 3. Notify Kosm-Bus and pvg-fwd that the VM is paused.
-        if let Some(ref kb) = self.kosm_bus {
+        // 3. Notify Guesthouse-Bus and pvg-fwd that the VM is paused.
+        if let Some(ref kb) = self.guesthouse_bus {
             kb.vm_state_change(false);
         }
         if let Some(ref pvg) = self.pvg_fwd {
@@ -119,13 +119,13 @@ impl VmControlTarget for MachineControlTarget {
     }
 
     fn cont(&self) -> Result<(), String> {
-        // Resync pvg-fwd and Kosm-Bus clocks strictly AFTER `vtimer_offset` is advanced for the paused
+        // Resync pvg-fwd and Guesthouse-Bus clocks strictly AFTER `vtimer_offset` is advanced for the paused
         // interval, and strictly BEFORE any vCPU runs and can compare them with its own.
         self.vcpus.cont_with(|| {
             if let Some(ref pvg) = self.pvg_fwd {
                 pvg.vm_state_change(true);
             }
-            if let Some(ref kb) = self.kosm_bus {
+            if let Some(ref kb) = self.guesthouse_bus {
                 kb.vm_state_change(true);
             }
         })
@@ -238,7 +238,7 @@ impl VmControlTarget for MachineControlTarget {
     }
 
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
-        if let Some(ref kb) = self.kosm_bus
+        if let Some(ref kb) = self.guesthouse_bus
             && let Some(state) = kb.audio_mixer(desired)
         {
             return Ok(state);

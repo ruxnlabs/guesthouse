@@ -90,7 +90,7 @@ fn q35_linux_nvfwd_proxy_and_fw_cfg_topology() {
         iso_path.to_str().unwrap(),
         "--no-net",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
         "--nvfwd-sock",
         nvfwd_sock.to_str().unwrap(),
@@ -138,14 +138,14 @@ fn q35_linux_nvfwd_proxy_and_fw_cfg_topology() {
     assert_eq!(platform.slot_plan.virtio_gpu_bdf, None);
     let disk_bdf = platform.slot_plan.primary_disk_bdf.expect("primary disk BDF");
     let xhci_bdf = platform.slot_plan.xhci_bdf.expect("xHCI BDF");
-    let kosm_slot = platform.slot_plan.pvg_slot;
+    let bus_slot = platform.slot_plan.pvg_slot;
 
     let mut slots = HashSet::new();
     for (label, slot) in [
         ("Q35 MCH", 0u8),
         ("disk", disk_bdf.dev),
         ("RNG", platform.slot_plan.rng_bdf.dev),
-        ("Kosm-Bus", kosm_slot),
+        ("Guesthouse-Bus", bus_slot),
         ("nvfwd", nvfwd_bdf.dev),
         ("xHCI", xhci_bdf.dev),
         ("ICH9 LPC", 31u8),
@@ -350,7 +350,7 @@ fn q35_linux_virgl_virtio_gpu_and_fw_cfg_topology() {
         iso_path.to_str().unwrap(),
         "--no-net",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
         "--virgl-sock",
         virgl_sock.to_str().unwrap(),
@@ -402,14 +402,14 @@ fn q35_linux_virgl_virtio_gpu_and_fw_cfg_topology() {
     assert_eq!(platform.slot_plan.nvfwd_bdf, None);
     let disk_bdf = platform.slot_plan.primary_disk_bdf.expect("primary disk BDF");
     let xhci_bdf = platform.slot_plan.xhci_bdf.expect("xHCI BDF");
-    let kosm_slot = platform.slot_plan.pvg_slot;
+    let bus_slot = platform.slot_plan.pvg_slot;
 
     let mut slots = HashSet::new();
     for (label, slot) in [
         ("Q35 MCH", 0u8),
         ("disk", disk_bdf.dev),
         ("RNG", platform.slot_plan.rng_bdf.dev),
-        ("Kosm-Bus", kosm_slot),
+        ("Guesthouse-Bus", bus_slot),
         ("virtio-gpu", gpu_bdf.dev),
         ("xHCI", xhci_bdf.dev),
         ("ICH9 LPC", 31u8),

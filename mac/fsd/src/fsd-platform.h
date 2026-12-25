@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* What the file service asks of its host beyond POSIX: macOS, or Linux under guesthouse-kosm-helper. */
+/* What the file service asks of its host beyond POSIX: macOS, or Linux under guesthouse-bus-helper. */
 #pragma once
 
 #include <dirent.h>

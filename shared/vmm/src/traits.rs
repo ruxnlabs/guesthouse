@@ -128,7 +128,7 @@ pub struct AccelStats {
 pub enum VmmInputEvent {
     /// Keyboard key press/release using a Linux evdev `KEY_*` code (`1..=767`).
     Key { code: u16, down: bool },
-    /// Pointer button press/release using a canonical Kosm-Input button code
+    /// Pointer button press/release using a canonical Guesthouse-Input button code
     /// (`0 = left, 1 = middle, 2 = right, 3 = wheel_up, 4 = wheel_down, 5 = side, 6 = extra, 7 = wheel_left, 8 = wheel_right`).
     Button { code: u32, down: bool },
     /// Relative mouse motion on axis (`0 = X, 1 = Y`).

@@ -64,11 +64,12 @@ try {
     exit 1
 }
 
-# Only this device, until removal or reboot. The SYSTEM agent renews the
+# Only clipboard devices, until removal or reboot. The SYSTEM agent renews the
 # individual grants on boot, including when vioser needed a restart.
 $portSecurity = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;IU)'
 $port = '\\.\Global\com.ruxn.guesthouse.clipboard'
-$kosmPort = '\\.\KosmClipboard'
+$busPort = '\\.\GuesthouseClipboard'
+$legacyKosmPort = '\\.\KosmClipboard'
 $interactive = 'S-1-5-4'
 
 Add-Type -Namespace Guesthouse -Name Port -MemberDefinition @'
@@ -89,7 +90,7 @@ function Grant-Clipboard {
     $ACCESS = 0x60000; # READ_CONTROL and WRITE_DAC
     $OPEN_EXISTING = 3; $DACL_SECURITY_INFORMATION = 4
     $any = $false
-    foreach ($path in @($port, $kosmPort)) {
+    foreach ($path in @($port, $busPort, $legacyKosmPort)) {
         $handle = [Guesthouse.Port]::CreateFileW($path, $ACCESS, 0, [IntPtr]::Zero, $OPEN_EXISTING, 0, [IntPtr]::Zero)
         if ($handle.IsInvalid) { continue }
         $any = $true

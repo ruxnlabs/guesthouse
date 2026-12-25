@@ -9,9 +9,9 @@ use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::fd::RawFd;
-use kosm_bus_host::net::{
+use guesthouse_bus_host::NetHostFwd;
+use guesthouse_bus_host::fd::RawFd;
+use guesthouse_bus_host::net::{
     NetHelperProgram, NetHelperSetup, StartedNetHelper, run_net_helper, start_bridged_helper,
 };
 
@@ -24,7 +24,7 @@ use crate::error::VmmError;
 use crate::traits::{IrqChip, MsiMessage};
 use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
-#[path = "../../../../../../mac/kosm-bus-host/src/net/switch_port/stand_in.rs"]
+#[path = "../../../../../../mac/guesthouse-bus-host/src/net/switch_port/stand_in.rs"]
 pub(crate) mod stand_in;
 
 /// Stands before what the child is to be, where the harness sees only the name of a test to leave out.

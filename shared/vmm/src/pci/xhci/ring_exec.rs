@@ -8,7 +8,7 @@ use super::trb::{RingCursor, Trb};
 use crate::mem::GuestMemory;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use kosm_bus_host::usb::proto::{MAX_USB_CONTROL_PAYLOAD_BYTES, MAX_USB_TRANSFER_PAYLOAD_BYTES};
+use guesthouse_bus_host::usb::proto::{MAX_USB_CONTROL_PAYLOAD_BYTES, MAX_USB_TRANSFER_PAYLOAD_BYTES};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn td_payload_limit(dci: usize) -> usize {

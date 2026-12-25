@@ -35,7 +35,7 @@ mod tests {
     use crate::machine::windows_x86_64::WindowsMachine;
     use crate::pci::PciDevice;
     use crate::skipped::skipped;
-    use kosm_bus_host::packet_pipe::PacketPipe;
+    use guesthouse_bus_host::packet_pipe::PacketPipe;
     use std::path::PathBuf;
     use std::time::Duration;
 

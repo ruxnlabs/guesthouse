@@ -4,7 +4,7 @@
 use super::*;
 
 /// Linux control operations are synchronous with the vCPU pause barrier. The
-/// offset supplied to Kosm-Bus always reflects the most recent completed resume.
+/// offset supplied to Guesthouse-Bus always reflects the most recent completed resume.
 pub struct Arm64LinuxControlTarget {
     pub(super) coord: Arc<Arm64KvmCoordinator>,
     pub(super) platform: Arc<Arm64KvmAssembledTopology>,
@@ -23,10 +23,10 @@ impl Arm64LinuxControlTarget {
         usb_helper: Option<Arc<UsbHelperClient>>,
         sandbox_report: SandboxReport,
     ) -> Self {
-        let (kosm_bus, xhci) = (platform.kosm_bus.clone(), platform.xhci.clone());
+        let (guesthouse_bus, xhci) = (platform.guesthouse_bus.clone(), platform.xhci.clone());
         Self {
             coord,
-            input: MachineInputRouter::with_xhci(kosm_bus, xhci, platform.pl011.clone()),
+            input: MachineInputRouter::with_xhci(guesthouse_bus, xhci, platform.pl011.clone()),
             platform,
             transition: Mutex::new(()),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
@@ -36,7 +36,7 @@ impl Arm64LinuxControlTarget {
     }
 
     fn notify_devices(&self, running: bool) {
-        for kb in self.platform.kosm_bus.iter().chain(&self.platform.link_bus) {
+        for kb in self.platform.guesthouse_bus.iter().chain(&self.platform.link_bus) {
             kb.vm_state_change(running);
         }
         if let Some(fb) = &self.platform.ramfb {
@@ -171,7 +171,7 @@ impl VmControlTarget for Arm64LinuxControlTarget {
     }
 
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
-        if let Some(ref kb) = self.platform.kosm_bus
+        if let Some(ref kb) = self.platform.guesthouse_bus
             && let Some(state) = kb.audio_mixer(desired)
         {
             return Ok(state);

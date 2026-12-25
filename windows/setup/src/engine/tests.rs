@@ -163,6 +163,7 @@ fn files_go_over_an_install() {
     write(&dir, r"firmware\OVMF_CODE.fd", b"old firmware");
     write(&dir, "guesthouse-tpm.exe", b"old TPM");
     write(&dir, "guesthouse-vmm.exe", b"one that this version comes without");
+    write(&dir, "guesthouse-kosm-helper.exe", b"legacy helper from an earlier version");
     write(&dir, "installed.txt", b"1.2.3");
     // Beside the install's own folders, what isn't theirs is left.
     write(&dir, r"other\kept.txt", b"not the installer's to delete");
@@ -189,6 +190,7 @@ fn files_go_over_an_install() {
     assert_eq!(std::fs::read(dir.join(r"licences\EDK2.txt")).unwrap(), b"its licence");
     assert_eq!(std::fs::read(dir.join("guesthouse-tpm.exe")).unwrap(), b"new TPM");
     assert!(!dir.join("guesthouse-vmm.exe").exists());
+    assert!(!dir.join("guesthouse-kosm-helper.exe").exists());
     assert!(!dir.join(r"screen\remoteman-host").exists());
     assert!(dir.join(r"other\kept.txt").exists());
 
@@ -243,6 +245,55 @@ fn files_go_over_an_install() {
     let failed = run.files();
     assert!(failed.is_err(), "{failed:?}");
     assert!(!whole.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&build).unwrap();
+}
+
+/// Guest driver upgrades clean legacy `kosmbus\` files and clear stale `ghbus\` when omitted.
+#[test]
+#[cfg(feature = "guest")]
+fn guest_files_clean_legacy_kosmbus_and_stale_ghbus() {
+    let _serial = SERIAL.lock().unwrap();
+    let dir = folder("guest-files");
+    let build = folder("guest-files-build");
+    let write = |root: &Path, rel: &str, bytes: &[u8]| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    };
+    write(&build, r"payload\setup.ps1", b"param()");
+    write(&build, r"payload\driver\ruxnwddm.sys", b"new display");
+    write(&build, r"payload\ghbus\ghbus.sys", b"new bus");
+    write(&build, "stub.exe", b"MZ stub");
+    let with_bus = build.join("with-bus.exe");
+    crate::archive::pack(&build.join("stub.exe"), None, &build.join("payload"), "9.9.9", &with_bus).unwrap();
+
+    write(&dir, r"driver\old.sys", b"old display");
+    write(&dir, r"kosmbus\kosmbus.sys", b"legacy bus");
+    write(&dir, r"other\kept.txt", b"not managed");
+
+    let (ctx, facts) = (real_in(&dir, with_bus), facts());
+    let mut emit = |_: Event| {};
+    let mut run = run_in(&ctx, &facts, &mut emit);
+    assert!(run.files().is_ok());
+    assert!(!dir.join("kosmbus").exists());
+    assert!(!dir.join(r"driver\old.sys").exists());
+    assert_eq!(std::fs::read(dir.join(r"ghbus\ghbus.sys")).unwrap(), b"new bus");
+    assert!(dir.join(r"other\kept.txt").exists());
+
+    // A follow-up guest package without the optional bus payload removes stale `ghbus\`.
+    std::fs::remove_dir_all(build.join(r"payload\ghbus")).unwrap();
+    let without_bus = build.join("without-bus.exe");
+    crate::archive::pack(&build.join("stub.exe"), None, &build.join("payload"), "9.9.9", &without_bus)
+        .unwrap();
+    let ctx = real_in(&dir, without_bus);
+    let mut emit = |_: Event| {};
+    let mut run = run_in(&ctx, &facts, &mut emit);
+    assert!(run.files().is_ok());
+    assert!(!dir.join("ghbus").exists());
+    assert_eq!(std::fs::read(dir.join(r"driver\ruxnwddm.sys")).unwrap(), b"new display");
+    assert!(dir.join(r"other\kept.txt").exists());
+
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&build).unwrap();
 }

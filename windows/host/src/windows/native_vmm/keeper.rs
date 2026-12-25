@@ -18,6 +18,11 @@ use crate::events::Sink;
 use crate::identity::MachineId;
 use crate::native_vmm::{GuestNetwork, PIPES_INSIDE, Pipes, Use};
 use crate::screen;
+use guesthouse_bus_host::NetHostFwd;
+use guesthouse_bus_host::net::{
+    ForOthers, GuestDatagrams, GuestFlow, NetHelperProgram, NetHelperSetup, StartedNetHelper,
+    start_bridged_helper, start_net_helper_for_others,
+};
 use guesthouse_folders::windows::start::Programs;
 use guesthouse_frames_core::memory;
 use guesthouse_hcs::handles::{Rights, copy, shared_memory};
@@ -26,11 +31,6 @@ use guesthouse_hcs::process::Process;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
 use guesthouse_relay::{Through, Way};
 use guesthouse_tpm::windows::{BesideVmm, Started, open_alone};
-use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{
-    ForOthers, GuestDatagrams, GuestFlow, NetHelperProgram, NetHelperSetup, StartedNetHelper,
-    start_bridged_helper, start_net_helper_for_others,
-};
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};

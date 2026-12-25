@@ -4,14 +4,16 @@ import base64, glob, hashlib, json, mmap, os, pwd, secrets, select, shutil, sign
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
 # machine. 4: persistent file drops. 5: power, the Mac's Shut Down and Restart. 6: trim_caches
 # (host-driven memory-pressure cache trim), binary streaming file drops (drop_bin: 1), and
-# Kosm-Bus BAR 4 shared-memory file drops (drop_shm: 1 via /dev/kosm/drop). 7: finds its port on
-# Kosm-Bus by itself, and refuses power while a program holds shutdowns back.
+# Guesthouse-Bus BAR 4 shared-memory file drops (drop_shm: 1). 7: finds its own bus port
+# and refuses power while a program holds shutdowns back.
 # The driver package's install.sh reads the next line.
 HELPER_VERSION = 7
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.agent"
-# The same port on Kosm-Bus. Only a udev rule gives it the name above, and a guest may lack that.
-KOSM_PORT = "/dev/kosm/agent"
-DROP_SHM_DEV = "/dev/kosm/drop"
+# A guest may lack the udev rule that gives the bus port the virtio-serial name above.
+BUS_PORT = "/dev/guesthouse/agent"
+LEGACY_KOSM_PORT = "/dev/kosm/agent"
+DROP_SHM_DEV = "/dev/guesthouse/drop"
+LEGACY_DROP_SHM_DEV = "/dev/kosm/drop"
 DROP_SHM_ENV = "GUESTHOUSE_DROP_SHM_DEV"
 DROP_SHM_CHUNK = 1024 * 1024
 DROP_SHM_READ_TIMEOUT = 30.0
@@ -24,8 +26,15 @@ MAX_ACTIVE_DROPS = 100
 DROP_IDLE_SECONDS = 120
 
 
+def device_path(primary, *fallbacks):
+    for path in (primary, *fallbacks):
+        if os.path.exists(path):
+            return path
+    return primary
+
+
 def drop_shm_device():
-    return os.environ.get(DROP_SHM_ENV) or DROP_SHM_DEV
+    return os.environ.get(DROP_SHM_ENV) or device_path(DROP_SHM_DEV, LEGACY_DROP_SHM_DEV)
 
 
 def drop_shm_available():
@@ -599,7 +608,7 @@ def read_bin_stream(port, buf, drops, tid):
 
 
 def read_shm_stream(drops, tid):
-    """Reads exact `item.expected` bytes from `/dev/kosm/drop` in 1 MiB chunks."""
+    """Reads exactly `item.expected` bytes from the drop device in 1 MiB chunks."""
     item = drops.active.get(tid)
     if item is None or item.shm_fd is None:
         return
@@ -633,7 +642,7 @@ def read_shm_stream(drops, tid):
 
 
 def port_path():
-    return KOSM_PORT if os.path.exists(KOSM_PORT) and not os.path.exists(PORT) else PORT
+    return device_path(PORT, BUS_PORT, LEGACY_KOSM_PORT)
 
 
 def serve(port, drops):

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod adopt;
 mod alpine;
+mod bus_helpers;
 mod clear_up;
 mod clock;
 mod diagnostics;
@@ -37,7 +38,6 @@ mod host_power;
 mod idle_watch;
 mod install;
 mod kali;
-mod kosm_helpers;
 mod memory_pressure;
 mod pairing;
 mod pause;

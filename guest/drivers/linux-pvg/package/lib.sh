@@ -130,7 +130,7 @@ pvg_stage_inputs() {
 	mkdir -p "$s_in/stage" "$s_in/tools" "$s_in/drirc" "$s_in/mesa-licences"
 	# DKMS builds this copy after the checkout is gone. Follow the shared cursor header.
 	cp -RL "$s_driver/driver" "$s_driver/uapi" "$s_driver/vdec" "$s_in/"
-	cp -RL "$s_driver/../linux-kosm-bus" "$s_in/bus"
+	cp -RL "$s_driver/../linux-guesthouse-bus" "$s_in/bus"
 	cp -R "$s_stage/opt" "$s_in/stage/"
 	cp -R "$s_here/dkms" "$s_here/mesa-pkg" "$s_here/desktop" "$s_here/gnome" "$s_here/plasma" "$s_here/copyright" "$s_in/tools/"
 	cp "$s_here/drirc/"*.conf "$s_in/drirc/"

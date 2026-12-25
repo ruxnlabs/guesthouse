@@ -144,7 +144,7 @@ pub(crate) fn usb_helper_boundaries() {
     let mut fake_vmm = Command::new("/bin/sleep").arg("10").spawn().expect("spawn sleep");
     fs::write(&pid_file, format!("{}\n", fake_vmm.id())).unwrap();
 
-    // Load IOKit + CoreFoundation before entering Seatbelt (just as `kosm-helper` links them).
+    // Load IOKit + CoreFoundation before entering Seatbelt (just as `guesthouse-bus-helper` links them).
     // SAFETY: loading Apple system frameworks with stable C ABIs.
     let (iokit_h, cf_h) = unsafe {
         let iokit = libc::dlopen(

@@ -6,9 +6,9 @@
 //! names, which is started once the guest films, as Guesthouse's service does it. The PC's camera has no part in it.
 
 use super::*;
+use guesthouse_bus_host::camera::{HANDLES, HELLO, LONGEST_PACKET, PICTURE_BYTES, asked, in_parts, made_up};
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use guesthouse_jail::windows::name_handles;
-use kosm_bus_host::camera::{HANDLES, HELLO, LONGEST_PACKET, PICTURE_BYTES, asked, in_parts, made_up};
-use kosm_bus_host::packet_pipe::PacketPipe;
 use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle;
 use std::process::Command;

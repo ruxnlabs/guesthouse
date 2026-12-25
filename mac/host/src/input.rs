@@ -92,7 +92,7 @@ impl Button {
         }
     }
 
-    /// Button code for `guesthouse-input-ring` (`KosmInputButton` / QEMU `InputButton`).
+    /// Button code for `guesthouse-input-ring` (`BusInputButton` / QEMU `InputButton`).
     pub const fn ring_code(self) -> u32 {
         match self {
             Button::Left => crate::input_ring::BTN_LEFT,

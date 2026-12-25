@@ -6,7 +6,7 @@
     <string>com.ruxn.guesthouse.vmnet-helper</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/Guesthouse.app/Contents/Helpers/guesthouse-kosm-helper</string>
+        <string>/Applications/Guesthouse.app/Contents/Helpers/guesthouse-bus-helper</string>
         <string>vmnet-bridge</string>
         <string>--sock</string>
         <string>/var/run/guesthouse-vmnet.sock</string>

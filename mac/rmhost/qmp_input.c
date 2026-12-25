@@ -24,7 +24,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-/* The tablet's range on each axis (INPUT_EVENT_ABS_MAX / KOSM_INPUT_ABS_MAX). */
+/* The tablet's range on each axis (INPUT_EVENT_ABS_MAX / GH_INPUT_ABS_MAX). */
 #define ABS_MAX 32767
 /* How many pixels of a viewer's scroll make one wheel step. */
 #define SCROLL_PIXELS_PER_STEP 40.0f
@@ -362,12 +362,12 @@ static bool scroll(qmp_input *q, float dx, float dy)
         int v_steps = 0;
         int h_steps = 0;
         while (fabsf(q->scroll_y) >= SCROLL_PIXELS_PER_STEP) {
-            /* Positive dy scrolls down; Kosm-Input vertical wheel uses +up / -down. */
+            /* Positive dy scrolls down; Guesthouse-Input vertical wheel uses +up / -down. */
             v_steps += (q->scroll_y > 0) ? -1 : 1;
             q->scroll_y -= copysignf(SCROLL_PIXELS_PER_STEP, q->scroll_y);
         }
         while (fabsf(q->scroll_x) >= SCROLL_PIXELS_PER_STEP) {
-            /* Positive dx scrolls right; Kosm-Input horizontal wheel uses +right / -left. */
+            /* Positive dx scrolls right; Guesthouse-Input horizontal wheel uses +right / -left. */
             h_steps += (q->scroll_x > 0) ? 1 : -1;
             q->scroll_x -= copysignf(SCROLL_PIXELS_PER_STEP, q->scroll_x);
         }

@@ -4,10 +4,10 @@ use super::*;
 
 #[test]
 fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
-    // 1. Plain NAT `kosm_net_helper()`: AF_INET/AF_INET6 only, ZERO AF_UNIX, W^X memory.
-    let net = kosm_net_helper();
+    // 1. Plain NAT `bus_net_helper()`: AF_INET/AF_INET6 only, ZERO AF_UNIX, W^X memory.
+    let net = bus_net_helper();
     assert_eq!(net.otherwise, Action::Fail(EPERM));
-    assert_wx_memory_rules(&net, "kosm_net_helper");
+    assert_wx_memory_rules(&net, "bus_net_helper");
     assert!(!has_unconditional_allow(&net, SYS_socket));
     assert!(!has_any_allow(&net, SYS_socketpair));
     assert!(!has_unconditional_allow(&net, SYS_ioctl));
@@ -30,7 +30,7 @@ fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
                     if conds.contains(&Condition::Equals(0, AF_INET as u32))
                         || conds.contains(&Condition::Equals(0, AF_INET6 as u32))
             ),
-            "kosm_net_helper must NEVER allow AF_UNIX sockets, got {rule:?}"
+            "bus_net_helper must NEVER allow AF_UNIX sockets, got {rule:?}"
         );
     }
     for forbidden in [
@@ -46,7 +46,7 @@ fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
         SYS_mount,
         SYS_unshare,
     ] {
-        assert!(!has_any_allow(&net, forbidden), "kosm_net_helper must not allow {forbidden}");
+        assert!(!has_any_allow(&net, forbidden), "bus_net_helper must not allow {forbidden}");
     }
     assert!(net.rules.iter().filter(|r| r.call == SYS_ioctl).all(|r| matches!(
         r.when,
@@ -55,9 +55,9 @@ fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
 
     // 2. NAT + `--guestfwd`: allows AF_UNIX SOCK_STREAM ONLY (never SOCK_DGRAM/SOCK_SEQPACKET),
     //    and still forbids `bind` and `listen`.
-    let net_gf = kosm_net_helper_with_guestfwd();
+    let net_gf = bus_net_helper_with_guestfwd();
     assert_eq!(net_gf.otherwise, Action::Fail(EPERM));
-    assert_wx_memory_rules(&net_gf, "kosm_net_helper_with_guestfwd");
+    assert_wx_memory_rules(&net_gf, "bus_net_helper_with_guestfwd");
     assert!(!has_any_allow(&net_gf, SYS_bind));
     assert!(!has_any_allow(&net_gf, SYS_listen));
     let gf_unix_rules: Vec<&Rule> = net_gf
@@ -78,9 +78,9 @@ fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
 
     // 2b. Held to one interface: nothing the plain filters don't have, and IPv6 only when told.
     for guestfwd in [false, true] {
-        let plain = if guestfwd { kosm_net_helper_with_guestfwd() } else { kosm_net_helper() };
-        assert_eq!(kosm_net_helper_only_through(true, guestfwd), plain);
-        let ipv4 = kosm_net_helper_only_through(false, guestfwd);
+        let plain = if guestfwd { bus_net_helper_with_guestfwd() } else { bus_net_helper() };
+        assert_eq!(bus_net_helper_only_through(true, guestfwd), plain);
+        let ipv4 = bus_net_helper_only_through(false, guestfwd);
         assert!(ipv4.rules.iter().all(|rule| plain.rules.contains(rule)));
         let socket = |family, kind, protocol| {
             eval_filter(&ipv4, SYS_socket, [family as u64, kind as u64, protocol as u64, 0, 0, 0])
@@ -93,10 +93,10 @@ fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
         assert!(has_any_allow(&ipv4, SYS_setsockopt), "the bind to the interface is one");
     }
 
-    // 3. Bridged/TAP `kosm_net_helper_bridged()`: ZERO socket/socketpair/connect/bind/listen.
-    let bridged = kosm_net_helper_bridged();
+    // 3. Bridged/TAP `bus_net_helper_bridged()`: ZERO socket/socketpair/connect/bind/listen.
+    let bridged = bus_net_helper_bridged();
     assert_eq!(bridged.otherwise, Action::Fail(EPERM));
-    assert_wx_memory_rules(&bridged, "kosm_net_helper_bridged");
+    assert_wx_memory_rules(&bridged, "bus_net_helper_bridged");
     for forbidden in [
         SYS_socket,
         SYS_socketpair,
@@ -113,16 +113,16 @@ fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
         SYS_mount,
         SYS_unshare,
     ] {
-        assert!(!has_any_allow(&bridged, forbidden), "kosm_net_helper_bridged must not allow {forbidden}");
+        assert!(!has_any_allow(&bridged, forbidden), "bus_net_helper_bridged must not allow {forbidden}");
     }
     for required in [SYS_accept, SYS_accept4, SYS_getsockopt, SYS_recvmsg, SYS_sendmsg, SYS_shutdown] {
-        assert!(has_any_allow(&bridged, required), "kosm_net_helper_bridged must allow {required}");
+        assert!(has_any_allow(&bridged, required), "bus_net_helper_bridged must allow {required}");
     }
 
-    // 4. `kosm_audio_helper()`: ZERO socket/socketpair/connect/bind/listen, W^X memory.
-    let audio = kosm_audio_helper();
+    // 4. `bus_audio_helper()`: ZERO socket/socketpair/connect/bind/listen, W^X memory.
+    let audio = bus_audio_helper();
     assert_eq!(audio.otherwise, Action::Fail(EPERM));
-    assert_wx_memory_rules(&audio, "kosm_audio_helper");
+    assert_wx_memory_rules(&audio, "bus_audio_helper");
     assert!(!has_unconditional_allow(&audio, SYS_ioctl));
     assert!(!has_unconditional_allow(&audio, SYS_prctl));
     #[cfg(target_arch = "x86_64")]
@@ -152,20 +152,20 @@ fn net_and_audio_helper_filters_enforce_least_privilege_boundaries() {
         SYS_mount,
         SYS_unshare,
     ] {
-        assert!(!has_any_allow(&audio, forbidden), "kosm_audio_helper must not allow {forbidden}");
+        assert!(!has_any_allow(&audio, forbidden), "bus_audio_helper must not allow {forbidden}");
     }
 }
 
 #[test]
 fn fs_supervisor_and_swtpm_filters_enforce_least_privilege_boundaries() {
-    let fs_ro = kosm_fs_supervisor(false);
-    let fs_rw = kosm_fs_supervisor(true);
-    assert!(!has_any_allow(&fs_ro, SYS_fsetxattr), "read-only kosm_fs_supervisor must omit fsetxattr");
-    assert!(!has_any_allow(&fs_ro, SYS_fremovexattr), "read-only kosm_fs_supervisor must omit fremovexattr");
+    let fs_ro = bus_fs_supervisor(false);
+    let fs_rw = bus_fs_supervisor(true);
+    assert!(!has_any_allow(&fs_ro, SYS_fsetxattr), "read-only bus_fs_supervisor must omit fsetxattr");
+    assert!(!has_any_allow(&fs_ro, SYS_fremovexattr), "read-only bus_fs_supervisor must omit fremovexattr");
     assert!(has_any_allow(&fs_ro, SYS_fgetxattr));
     assert!(has_any_allow(&fs_ro, SYS_flistxattr));
-    assert!(has_any_allow(&fs_rw, SYS_fsetxattr), "writable kosm_fs_supervisor must allow fsetxattr");
-    assert!(has_any_allow(&fs_rw, SYS_fremovexattr), "writable kosm_fs_supervisor must allow fremovexattr");
+    assert!(has_any_allow(&fs_rw, SYS_fsetxattr), "writable bus_fs_supervisor must allow fsetxattr");
+    assert!(has_any_allow(&fs_rw, SYS_fremovexattr), "writable bus_fs_supervisor must allow fremovexattr");
 
     let fs = fs_ro;
     assert_eq!(fs.otherwise, Action::Fail(EPERM));
@@ -202,7 +202,7 @@ fn fs_supervisor_and_swtpm_filters_enforce_least_privilege_boundaries() {
         SYS_sendmsg,
         SYS_shutdown,
     ] {
-        assert!(has_any_allow(&fs, required), "kosm_fs_supervisor must allow {required}");
+        assert!(has_any_allow(&fs, required), "bus_fs_supervisor must allow {required}");
     }
 
     // Only `socketpair(AF_UNIX, SOCK_SEQPACKET, 0)` is allowed (for Rust `Command::spawn`);
@@ -262,11 +262,11 @@ fn fs_supervisor_and_swtpm_filters_enforce_least_privilege_boundaries() {
         SYS_delete_module,
         SYS_reboot,
     ] {
-        assert!(!has_any_allow(&fs, forbidden), "kosm_fs_supervisor must not allow {forbidden}");
+        assert!(!has_any_allow(&fs, forbidden), "bus_fs_supervisor must not allow {forbidden}");
     }
 
-    // `kosm_swtpm()` allow-list invariants.
-    let tpm = kosm_swtpm();
+    // `bus_swtpm()` allow-list invariants.
+    let tpm = bus_swtpm();
     assert_eq!(tpm.otherwise, Action::Fail(EPERM));
     assert!(!has_unconditional_allow(&tpm, SYS_socket));
     assert!(!has_unconditional_allow(&tpm, SYS_ioctl));
@@ -295,7 +295,7 @@ fn fs_supervisor_and_swtpm_filters_enforce_least_privilege_boundaries() {
         SYS_select,
         SYS_pselect6,
     ] {
-        assert!(has_any_allow(&tpm, required), "kosm_swtpm must allow {required}");
+        assert!(has_any_allow(&tpm, required), "bus_swtpm must allow {required}");
     }
     for forbidden in [
         SYS_connect,
@@ -332,6 +332,6 @@ fn fs_supervisor_and_swtpm_filters_enforce_least_privilege_boundaries() {
         SYS_finit_module,
         SYS_reboot,
     ] {
-        assert!(!has_any_allow(&tpm, forbidden), "kosm_swtpm must not allow {forbidden}");
+        assert!(!has_any_allow(&tpm, forbidden), "bus_swtpm must not allow {forbidden}");
     }
 }

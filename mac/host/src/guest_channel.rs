@@ -24,7 +24,7 @@ const TOTAL_LOG_CAP: usize = 256 * 1024;
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Linux helper 6 adds memory-pressure cache trimming (`trim_caches`) and binary streaming file
-/// drops (`drop_bin: 1`) on top of helper 5's `power`. 7 finds its port on Kosm-Bus by itself and
+/// drops (`drop_bin: 1`) on top of helper 5's `power`. 7 finds its port on Guesthouse-Bus by itself and
 /// refuses `power` while a program holds shutdowns back. A driver package brings only a newer one.
 pub const HELPER_VERSION: u64 = 7;
 /// Windows helper 5 writes dropped files to the signed-in user's Desktop under that user's token

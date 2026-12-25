@@ -6,9 +6,9 @@ use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 
+use guesthouse_bus_host::NetHostFwd;
+use guesthouse_bus_host::net::{NetHelperFrameBridge, NetHelperProgram, NetHelperSetup};
 use guesthouse_vmm::virtio::NET_HELPER;
-use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{NetHelperFrameBridge, NetHelperProgram, NetHelperSetup};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_guesthouse-vmm");
 

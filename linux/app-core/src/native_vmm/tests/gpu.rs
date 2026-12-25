@@ -306,7 +306,7 @@ fn linux_no_gpu_launch_plan_passes_fw_cfg_off_reason_file_without_requiring_gpu_
     let context = scratch_context(&scratch);
     let bins = NativeVmmBinaries {
         vmm: scratch.path("bin/guesthouse-vmm"),
-        kosm_helper: Some(scratch.path("bin/guesthouse-kosm-helper")),
+        bus_helper: Some(scratch.path("bin/guesthouse-bus-helper")),
         nvfwd_worker: None,
         virgl_worker: None,
     };

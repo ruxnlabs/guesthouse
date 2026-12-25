@@ -45,7 +45,7 @@ public static class GhShareBridge {
     }
 
     static FileStream OpenShareDevice() {
-        foreach (string path in new string[] { @"\\.\KosmShare", @"\\.\Global\com.ruxn.guesthouse.share" }) {
+        foreach (string path in new string[] { @"\\.\GuesthouseShare", @"\\.\KosmShare", @"\\.\Global\com.ruxn.guesthouse.share" }) {
             SafeFileHandle h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
             if (!h.IsInvalid) return new FileStream(h, FileAccess.ReadWrite, 1, true);
             h.Dispose();

@@ -89,7 +89,7 @@ pub(super) fn end_pretend_program(file: &Path) {
     }
 }
 
-/// A `guesthouse-kosm-helper` that says it's there and waits. A machine with no internet has one too,
+/// A `guesthouse-bus-helper` that says it's there and waits. A machine with no internet has one too,
 /// for the host's forwards. Its pid goes to `pid`.
 pub(super) fn pretend_net_helper(scratch: &Scratch, pid: &Path) -> PathBuf {
     let script = format!(

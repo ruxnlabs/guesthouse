@@ -71,7 +71,7 @@ static bool sandbox_export(int fd, bool writable, bool project, bool quarantine,
 /* Linux lets a file's owner have attributes only under "user." */
 #define GHFS_MODE "user.com.ruxn.guesthouse.project-mode"
 
-/* guesthouse-kosm-helper enters Landlock and seccomp before it starts this program, which can't leave
+/* guesthouse-bus-helper enters Landlock and seccomp before it starts this program, which can't leave
  * either. Never run outside them: the shared folder's own parent has to be out of reach. */
 static bool sandbox_export(int fd, bool writable, bool project, bool quarantine, char root[PATH_MAX])
 {

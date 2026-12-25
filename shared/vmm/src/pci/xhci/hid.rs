@@ -479,7 +479,7 @@ impl UsbDevice for UsbHidTablet {
 }
 
 /// A button's bit in a HID mouse's report: left, right, middle, back, forward. It comes by its Linux code
-/// (`BTN_LEFT` 0x110, right, middle, side, extra), or by Kosm-Input's, whose 1 is the middle and 2 the right.
+/// (`BTN_LEFT` 0x110, right, middle, side, extra), or by Guesthouse-Input's, whose 1 is the middle and 2 the right.
 fn button_bit(code: u32) -> Option<u8> {
     Some(match code {
         0x110 | 0 => 1 << 0,
@@ -777,10 +777,10 @@ mod tests {
     }
 
     #[test]
-    fn tablet_set_button_maps_kosm_and_evdev_codes_to_hid_bits() {
+    fn tablet_set_button_maps_bus_and_evdev_codes_to_hid_bits() {
         let mut tablet = UsbHidTablet::new();
 
-        // Canonical Kosm-Input codes: LEFT=0, MIDDLE=1, RIGHT=2.
+        // Canonical Guesthouse-Input codes: LEFT=0, MIDDLE=1, RIGHT=2.
         tablet.set_button(0, true);
         assert_eq!(next_buttons(&mut tablet), 1 << 0);
         tablet.set_button(0, false);

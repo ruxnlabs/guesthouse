@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Kosmodrom device, host-memory, and Kosm-Bus service launch tests.
+//! Kosmodrom device and host-memory launch tests.
 
 use super::*;
 
@@ -80,28 +80,4 @@ fn unified_ram_budget_scales_auto_hostmem_on_16gb_macs_and_flags_overcommit() {
     let unknown = budget_for_launch_with_override(LINUX, true, 8192, 0, None, 0, None);
     assert_eq!(unknown.hostmem_bar2_mb, DEFAULT_HOSTMEM_MB);
     assert!(!unknown.overcommitted);
-}
-
-#[test]
-fn kosm_bus_services_override_defaults_to_input_stream_and_parses_wave2_services() {
-    assert_eq!(
-        kosm_bus_services_with_override(None),
-        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("")),
-        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("input+stream+fs+net+audio")),
-        KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("fs:net|audio")),
-        KosmBusServices { input: false, stream: false, fs: true, net: true, audio: true }
-    );
-    assert_eq!(
-        kosm_bus_services_with_override(Some("unknown")),
-        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
-    );
 }

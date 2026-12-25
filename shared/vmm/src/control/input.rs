@@ -11,16 +11,16 @@ pub const MAX_INPUT_EVENTS_PER_RPC: usize = 128;
 /// Highest accepted Linux evdev keycode (`KEY_MAX = 0x2ff`).
 pub const MAX_EVDEV_KEY: u16 = 767;
 
-/// Canonical Kosm-Input button codes (matching `shared/kosm-bus-proto` & `mac/host/src/input_ring`).
-pub const KOSM_BTN_LEFT: u32 = 0;
-pub const KOSM_BTN_MIDDLE: u32 = 1;
-pub const KOSM_BTN_RIGHT: u32 = 2;
-pub const KOSM_BTN_WHEEL_UP: u32 = 3;
-pub const KOSM_BTN_WHEEL_DOWN: u32 = 4;
-pub const KOSM_BTN_SIDE: u32 = 5;
-pub const KOSM_BTN_EXTRA: u32 = 6;
-pub const KOSM_BTN_WHEEL_LEFT: u32 = 7;
-pub const KOSM_BTN_WHEEL_RIGHT: u32 = 8;
+/// Canonical Guesthouse-Input button codes (matching `shared/guesthouse-bus-proto` & `mac/host/src/input_ring`).
+pub const GH_BTN_LEFT: u32 = 0;
+pub const GH_BTN_MIDDLE: u32 = 1;
+pub const GH_BTN_RIGHT: u32 = 2;
+pub const GH_BTN_WHEEL_UP: u32 = 3;
+pub const GH_BTN_WHEEL_DOWN: u32 = 4;
+pub const GH_BTN_SIDE: u32 = 5;
+pub const GH_BTN_EXTRA: u32 = 6;
+pub const GH_BTN_WHEEL_LEFT: u32 = 7;
+pub const GH_BTN_WHEEL_RIGHT: u32 = 8;
 
 /// Linux evdev `BTN_*` mouse button codes (`linux/input-event-codes.h`).
 const EVDEV_BTN_LEFT: u32 = 272;
@@ -32,7 +32,7 @@ const EVDEV_BTN_EXTRA: u32 = 276;
 /// Returns `true` for stateful pointer buttons that should be released on client disconnect.
 #[inline]
 pub fn is_stateful_button(code: u32) -> bool {
-    matches!(code, KOSM_BTN_LEFT | KOSM_BTN_MIDDLE | KOSM_BTN_RIGHT | KOSM_BTN_SIDE | KOSM_BTN_EXTRA)
+    matches!(code, GH_BTN_LEFT | GH_BTN_MIDDLE | GH_BTN_RIGHT | GH_BTN_SIDE | GH_BTN_EXTRA)
 }
 
 /// Translate a QEMU `QKeyCode` (or common MCP alias) into a Linux evdev `KEY_*` keycode.
@@ -257,25 +257,25 @@ fn parse_button_code(ev: &Value, index: usize) -> Result<u32, String> {
         };
         return match code {
             0..=8 => Ok(code),
-            EVDEV_BTN_LEFT => Ok(KOSM_BTN_LEFT),
-            EVDEV_BTN_RIGHT => Ok(KOSM_BTN_RIGHT),
-            EVDEV_BTN_MIDDLE => Ok(KOSM_BTN_MIDDLE),
-            EVDEV_BTN_SIDE => Ok(KOSM_BTN_SIDE),
-            EVDEV_BTN_EXTRA => Ok(KOSM_BTN_EXTRA),
+            EVDEV_BTN_LEFT => Ok(GH_BTN_LEFT),
+            EVDEV_BTN_RIGHT => Ok(GH_BTN_RIGHT),
+            EVDEV_BTN_MIDDLE => Ok(GH_BTN_MIDDLE),
+            EVDEV_BTN_SIDE => Ok(GH_BTN_SIDE),
+            EVDEV_BTN_EXTRA => Ok(GH_BTN_EXTRA),
             _ => Err(format!("events[{index}]: unknown button code {code}")),
         };
     }
     if let Some(name) = ev.get("button").and_then(Value::as_str) {
         return match name.trim().to_ascii_lowercase().as_str() {
-            "left" => Ok(KOSM_BTN_LEFT),
-            "middle" => Ok(KOSM_BTN_MIDDLE),
-            "right" => Ok(KOSM_BTN_RIGHT),
-            "wheel-up" | "wheel_up" => Ok(KOSM_BTN_WHEEL_UP),
-            "wheel-down" | "wheel_down" => Ok(KOSM_BTN_WHEEL_DOWN),
-            "side" | "back" => Ok(KOSM_BTN_SIDE),
-            "extra" | "forward" => Ok(KOSM_BTN_EXTRA),
-            "wheel-left" | "wheel_left" => Ok(KOSM_BTN_WHEEL_LEFT),
-            "wheel-right" | "wheel_right" => Ok(KOSM_BTN_WHEEL_RIGHT),
+            "left" => Ok(GH_BTN_LEFT),
+            "middle" => Ok(GH_BTN_MIDDLE),
+            "right" => Ok(GH_BTN_RIGHT),
+            "wheel-up" | "wheel_up" => Ok(GH_BTN_WHEEL_UP),
+            "wheel-down" | "wheel_down" => Ok(GH_BTN_WHEEL_DOWN),
+            "side" | "back" => Ok(GH_BTN_SIDE),
+            "extra" | "forward" => Ok(GH_BTN_EXTRA),
+            "wheel-left" | "wheel_left" => Ok(GH_BTN_WHEEL_LEFT),
+            "wheel-right" | "wheel_right" => Ok(GH_BTN_WHEEL_RIGHT),
             other => Err(format!("events[{index}]: unknown button '{other}'")),
         };
     }

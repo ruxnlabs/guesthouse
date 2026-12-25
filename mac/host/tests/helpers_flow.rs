@@ -159,7 +159,7 @@ fn a_start_from_the_bundle_or_a_link_to_it_runs_the_bundle_s_programs() {
         for (program, name) in [
             (env!("CARGO_BIN_EXE_guesthouse-vm"), "guesthouse-vm"),
             (env!("CARGO_BIN_EXE_fake_vmm"), "guesthouse-vmm"),
-            (env!("CARGO_BIN_EXE_fake_vmm"), "guesthouse-kosm-helper"),
+            (env!("CARGO_BIN_EXE_fake_vmm"), "guesthouse-bus-helper"),
             (env!("CARGO_BIN_EXE_fake_pvg_host"), "guesthouse-pvg-host"),
         ] {
             fs::copy(program, helpers.join(name)).unwrap();

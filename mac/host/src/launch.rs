@@ -25,7 +25,7 @@ pub const SCALE_FILE: &str = "opt/com.ruxn.guesthouse/scale";
 pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 
 /// Guest stream/serial port names for clipboard, guest agent, and video decode. A Linux guest has
-/// each as `/dev/virtio-ports/NAME` (or a Kosm-Bus stream channel), and a Windows guest with
+/// each as `/dev/virtio-ports/NAME` (or a Guesthouse-Bus stream channel), and a Windows guest with
 /// `vioser` as `\\.\Global\NAME`.
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
 pub const GUEST_AGENT_PORT: &str = crate::guest_channel::PORT_NAME;
@@ -46,15 +46,13 @@ pub const TSO_FILE: &str = "opt/com.ruxn.guesthouse/tso";
 mod memory;
 mod validate;
 
-#[cfg(test)]
-use memory::kosm_bus_services_with_override;
 pub use memory::{
-    COMPACT_HOST_RAM_MB, COMPACT_MAX_HOSTMEM_MB, DEFAULT_HOSTMEM_MB, GRAPHICS_FILE, GRAPHICS_KOSM,
-    HOST_MEMORY_RESERVE_MB, HOST_SWAP_MB_ENV, HOSTMEM_ENV, INPUT_RING_FILE, INPUT_SOCKET_FILE,
-    INPUT_WAKE_FILE, KOSM_BUS_DEFAULT_AUDIO_CHANNELS, KOSM_BUS_DEFAULT_AUDIO_RATE,
-    KOSM_BUS_DEFAULT_AUDIO_VOLUME, KOSM_BUS_DEFAULT_NET_MTU, KOSM_BUS_DEFAULT_NET_QUEUES, KOSM_BUS_ENV,
-    KOSM_BUS_SERVICES_ENV, KOSM_DYLIB, KOSM_ROM_FILE, KosmBusServices, MIN_AUTO_HOSTMEM_MB, MemoryBudget,
-    budget_for_launch_with_override, host_swap_mb_override, kosm_bus_services, kosm_cannot_start,
+    BUS_DEFAULT_AUDIO_CHANNELS, BUS_DEFAULT_AUDIO_RATE, BUS_DEFAULT_AUDIO_VOLUME, BUS_DEFAULT_NET_MTU,
+    BUS_DEFAULT_NET_QUEUES, BUS_ENV, BUS_SERVICES_ENV, BusServices, COMPACT_HOST_RAM_MB,
+    COMPACT_MAX_HOSTMEM_MB, DEFAULT_HOSTMEM_MB, GRAPHICS_FILE, GRAPHICS_KOSM, HOST_MEMORY_RESERVE_MB,
+    HOST_SWAP_MB_ENV, HOSTMEM_ENV, INPUT_RING_FILE, INPUT_SOCKET_FILE, INPUT_WAKE_FILE, KOSM_DYLIB,
+    KOSM_ROM_FILE, LEGACY_KOSM_BUS_ENV, LEGACY_KOSM_BUS_SERVICES_ENV, MIN_AUTO_HOSTMEM_MB, MemoryBudget,
+    budget_for_launch_with_override, bus_services, host_swap_mb_override, kosm_cannot_start,
     resolve_memory_budget,
 };
 pub(crate) use validate::NATIVE_RUN_SOCKETS;
@@ -90,7 +88,7 @@ pub struct InstallerBoot {
 pub enum ShareWay {
     /// Forward every stream to the WebDAV helper server in the run folder.
     WebDav { program: PathBuf, key: String, socket: bool, folders: Vec<crate::share::folders::Grant> },
-    /// Linux guest, served by `guesthouse-fsd` over Kosm-Bus FS.
+    /// Linux guest, served by `guesthouse-fsd` over Guesthouse-FS.
     VirtioFs { project_files: bool, cache_ms: u32, iothread: bool },
 }
 
@@ -155,7 +153,7 @@ pub struct Launch {
     /// own ordering out; the VMM ends the start if the Mac refuses the mode. Not passed to other
     /// guest kinds.
     pub tso: bool,
-    /// Whether the Linux NAT link advertises a larger MTU (32 KiB over Kosm-Net).
+    /// Whether the Linux NAT link advertises a larger MTU (32 KiB over Guesthouse-Net).
     pub large_mtu: bool,
     /// Whether a Linux machine enables the memory balloon that gives free guest pages back to the
     /// Mac, from `machine.json`'s `memory_give_back`. Not passed to other guests.
@@ -166,12 +164,12 @@ pub struct Launch {
     /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device), from
     /// `machine.json`'s `host_swap_mb` or `GUESTHOUSE_HOST_SWAP_MB`. Always `0` for non-Linux.
     pub host_swap_mb: u64,
-    /// Whether the machine attaches the Kosm-Bus PCIe hub (`kosm-bus-pci`) alongside `pvg-fwd`.
-    pub kosm_bus: bool,
-    /// Which Kosm-Bus services are active on `kosm-bus-pci` when `kosm_bus` is true.
-    pub kosm_bus_services: KosmBusServices,
-    /// Optional sibling `guesthouse-fsd` binary path used when Kosm-Bus FS is active.
-    pub kosm_fs_bin: Option<PathBuf>,
+    /// Whether the machine attaches the Guesthouse-Bus PCIe hub (`guesthouse-bus-pci`) alongside `pvg-fwd`.
+    pub guesthouse_bus: bool,
+    /// Which Guesthouse-Bus services are active on `guesthouse-bus-pci` when `guesthouse_bus` is true.
+    pub bus_services: BusServices,
+    /// Optional sibling `guesthouse-fsd` binary path used when Guesthouse-FS is active.
+    pub bus_fs_bin: Option<PathBuf>,
     /// Kosmodrom's option ROM (`KOSM_ROM_FILE`), where there is one.
     pub kosm_rom: Option<PathBuf>,
     /// Size in MiB of Kosmodrom's BAR 2 shared hostmem aperture for Linux machines (`0` disables

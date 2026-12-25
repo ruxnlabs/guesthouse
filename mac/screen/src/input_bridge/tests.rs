@@ -173,20 +173,20 @@ fn desktop_input_settings_remap_modifiers_and_release_cleanly_across_toggles() {
 #[test]
 fn input_conn_scroll_routes_hi_res_and_falls_back_to_coarse() {
     use guesthouse_core::input_ring::{
-        KIND_WHEEL, KIND_WHEEL_HI_RES, KOSM_BUS_INPUT_DEFAULT_CAPACITY, KOSM_BUS_INPUT_DESC_OFFSET,
-        KOSM_BUS_INPUT_SHM_FILE, KOSM_BUS_INPUT_WAKE_FILE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
-        KOSM_BUS_SVC_INPUT, KOSM_INPUT_CAP_HI_RES_WHEEL, KOSM_INPUT_CAP_TABLET, KOSM_INPUT_ENTRY_SIZE,
-        KOSM_INPUT_WHEEL_HORIZONTAL, KOSM_INPUT_WHEEL_VERTICAL, KOSM_IRQ_ARMED, KosmRingHdr, RingEvent,
+        BUS_INPUT_SHM_FILE, BUS_INPUT_WAKE_FILE, GH_BUS_INPUT_DEFAULT_CAPACITY, GH_BUS_INPUT_DESC_OFFSET,
+        GH_BUS_RING_MAGIC, GH_BUS_RING_VERSION, GH_BUS_SVC_INPUT, GH_INPUT_CAP_HI_RES_WHEEL,
+        GH_INPUT_CAP_TABLET, GH_INPUT_ENTRY_SIZE, GH_INPUT_WHEEL_HORIZONTAL, GH_INPUT_WHEEL_VERTICAL,
+        GH_IRQ_ARMED, GhRingHdr, KIND_WHEEL, KIND_WHEEL_HI_RES, RingEvent,
     };
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
     let tmp = tempfile::tempdir().unwrap();
-    let shm_path = tmp.path().join(KOSM_BUS_INPUT_SHM_FILE);
-    let wake_path = tmp.path().join(KOSM_BUS_INPUT_WAKE_FILE);
-    let cap = KOSM_BUS_INPUT_DEFAULT_CAPACITY;
-    let size = KOSM_BUS_INPUT_DESC_OFFSET + (cap as usize) * KOSM_INPUT_ENTRY_SIZE;
+    let shm_path = tmp.path().join(BUS_INPUT_SHM_FILE);
+    let wake_path = tmp.path().join(BUS_INPUT_WAKE_FILE);
+    let cap = GH_BUS_INPUT_DEFAULT_CAPACITY;
+    let size = GH_BUS_INPUT_DESC_OFFSET + (cap as usize) * GH_INPUT_ENTRY_SIZE;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -212,15 +212,15 @@ fn input_conn_scroll_routes_hi_res_and_falls_back_to_coarse() {
         )
     };
     assert_ne!(mapped, libc::MAP_FAILED);
-    let hdr = unsafe { &*(mapped as *const KosmRingHdr) };
-    hdr.version.store(KOSM_BUS_RING_VERSION, Ordering::Relaxed);
-    hdr.service_id.store(KOSM_BUS_SVC_INPUT, Ordering::Relaxed);
+    let hdr = unsafe { &*(mapped as *const GhRingHdr) };
+    hdr.version.store(GH_BUS_RING_VERSION, Ordering::Relaxed);
+    hdr.service_id.store(GH_BUS_SVC_INPUT, Ordering::Relaxed);
     hdr.capacity.store(cap, Ordering::Relaxed);
-    hdr.entry_size.store(KOSM_INPUT_ENTRY_SIZE as u32, Ordering::Relaxed);
-    hdr.desc_offset.store(KOSM_BUS_INPUT_DESC_OFFSET as u32, Ordering::Relaxed);
-    hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Relaxed);
-    hdr.caps.store(KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_HI_RES_WHEEL, Ordering::Relaxed);
-    hdr.magic.store(KOSM_BUS_RING_MAGIC, Ordering::Release);
+    hdr.entry_size.store(GH_INPUT_ENTRY_SIZE as u32, Ordering::Relaxed);
+    hdr.desc_offset.store(GH_BUS_INPUT_DESC_OFFSET as u32, Ordering::Relaxed);
+    hdr.irq_state.store(GH_IRQ_ARMED, Ordering::Relaxed);
+    hdr.caps.store(GH_INPUT_CAP_TABLET | GH_INPUT_CAP_HI_RES_WHEEL, Ordering::Relaxed);
+    hdr.magic.store(GH_BUS_RING_MAGIC, Ordering::Release);
 
     let read_events = || {
         let head = hdr.head.load(Ordering::Acquire);
@@ -228,9 +228,8 @@ fn input_conn_scroll_routes_hi_res_and_falls_back_to_coarse() {
         let mut out = Vec::new();
         for i in tail..head {
             let slot = (i as u32 & (cap - 1)) as usize;
-            let ptr = unsafe {
-                (mapped as *const u8).add(KOSM_BUS_INPUT_DESC_OFFSET).cast::<RingEvent>().add(slot)
-            };
+            let ptr =
+                unsafe { (mapped as *const u8).add(GH_BUS_INPUT_DESC_OFFSET).cast::<RingEvent>().add(slot) };
             out.push(unsafe { std::ptr::read(ptr) });
         }
         hdr.tail.store(head, Ordering::Release);
@@ -244,24 +243,21 @@ fn input_conn_scroll_routes_hi_res_and_falls_back_to_coarse() {
     conn.scroll(1.0, 2.5, true, Gesture::Start);
     let evs = read_events();
     assert_eq!(evs.len(), 2);
-    assert_eq!((evs[0].kind, evs[0].code, evs[0].value), (KIND_WHEEL_HI_RES, KOSM_INPUT_WHEEL_VERTICAL, 10));
-    assert_eq!(
-        (evs[1].kind, evs[1].code, evs[1].value),
-        (KIND_WHEEL_HI_RES, KOSM_INPUT_WHEEL_HORIZONTAL, -4)
-    );
+    assert_eq!((evs[0].kind, evs[0].code, evs[0].value), (KIND_WHEEL_HI_RES, GH_INPUT_WHEEL_VERTICAL, 10));
+    assert_eq!((evs[1].kind, evs[1].code, evs[1].value), (KIND_WHEEL_HI_RES, GH_INPUT_WHEEL_HORIZONTAL, -4));
 
     // Non-precise (mouse wheel) still emits coarse KIND_WHEEL.
     conn.scroll(0.0, -2.0, false, Gesture::During);
     let evs = read_events();
     assert_eq!(evs.len(), 1);
-    assert_eq!((evs[0].kind, evs[0].code, evs[0].value), (KIND_WHEEL, KOSM_INPUT_WHEEL_VERTICAL, -2));
+    assert_eq!((evs[0].kind, evs[0].code, evs[0].value), (KIND_WHEEL, GH_INPUT_WHEEL_VERTICAL, -2));
 
     // Dropping hi-res cap mid-gesture falls back immediately to coarse KIND_WHEEL.
-    hdr.caps.store(KOSM_INPUT_CAP_TABLET, Ordering::Release);
+    hdr.caps.store(GH_INPUT_CAP_TABLET, Ordering::Release);
     conn.scroll(0.0, 30.0, true, Gesture::During);
     let evs = read_events();
     assert_eq!(evs.len(), 1);
-    assert_eq!((evs[0].kind, evs[0].code, evs[0].value), (KIND_WHEEL, KOSM_INPUT_WHEEL_VERTICAL, 1));
+    assert_eq!((evs[0].kind, evs[0].code, evs[0].value), (KIND_WHEEL, GH_INPUT_WHEEL_VERTICAL, 1));
 
     drop(conn);
     unsafe { libc::munmap(mapped, size) };

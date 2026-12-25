@@ -7,11 +7,11 @@ use super::{
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
-use kosm_bus_host::{NetGuestFwd, NetHostFwd};
+use guesthouse_bus_host::{NetGuestFwd, NetHostFwd};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-const DEFAULT_KOSM_NET_MTU: u16 = 32_768;
+const DEFAULT_BUS_NET_MTU: u16 = 32_768;
 const DEFAULT_PVG_HOSTMEM_MB: u64 = 512;
 const DEFAULT_WINDOWS_PVG_SLOT: u8 = 0x06;
 
@@ -203,11 +203,12 @@ impl MachineConfig {
                     let v = next_val("--tso", &mut iter)?;
                     cfg.tso = parse_bool_flag("--tso", &v)?;
                 }
-                "--kosm-bus" => {
-                    let v = next_val("--kosm-bus", &mut iter)?;
+                // `--kosm-bus` is the option's earlier name, still taken from launchers that use it.
+                flag @ ("--guesthouse-bus" | "--kosm-bus") => {
+                    let v = next_val(flag, &mut iter)?;
                     // Validate service tokens eagerly.
-                    let _ = crate::pci::parse_kosm_bus_services(&v)?;
-                    cfg.kosm_bus = Some(v);
+                    let _ = crate::pci::parse_guesthouse_bus_services(&v)?;
+                    cfg.guesthouse_bus = Some(v);
                 }
                 "--console-log" => {
                     cfg.console_log = Some(PathBuf::from(next_val("--console-log", &mut iter)?));
@@ -541,7 +542,7 @@ impl MachineConfig {
         cfg.tpm_builtin = tpm_builtin_opt.unwrap_or(false);
 
         if !mtu_explicit {
-            cfg.mtu = if cfg.kosm_net_active() { DEFAULT_KOSM_NET_MTU } else { DEFAULT_VIRTIO_NET_MTU };
+            cfg.mtu = if cfg.bus_net_active() { DEFAULT_BUS_NET_MTU } else { DEFAULT_VIRTIO_NET_MTU };
         }
         if !pvg_hostmem_explicit {
             cfg.pvg_hostmem_mb =
@@ -697,7 +698,7 @@ Options:
                                   the VMBus and needs --hyperv (Windows, default: virtio)
   --mac <xx:xx:xx:xx:xx:xx>       Guest MAC address
   --hostfwd <tcp|udp:host:guest>  Forward 127.0.0.1:host -> 10.0.2.15:guest (repeatable)
-  --mtu <bytes>                   NIC MTU (default: 32768 with Kosm-Net, else 1500)
+  --mtu <bytes>                   NIC MTU (default: 32768 with Guesthouse-Net, else 1500)
   --fw-cfg <name=value>           Register fw_cfg file entry (repeatable)
   --fw-cfg-file <opt/...=path>    Register fw_cfg file loaded pre-jail with O_NOFOLLOW, <= 1 MiB (repeatable)
   --fw-cfg-string <opt/...=val>   Register fw_cfg string entry under opt/ (repeatable)
@@ -722,21 +723,21 @@ Options:
   --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd
   --pvg-hostmem-mb <MiB>          pvg-fwd BAR 2 hostmem in MiB (default: 512 Linux, 0 Windows; 0 disables)
   --pvg-kosm-only <0|1>           Expose Kosmodrom-only 1af4:10f1 identity (default: 1)
-  --kosm-bus <services>           Attach kosm-bus-pci at 00:<pvg-slot>.1 (input+stream+fs+net+audio)
-  --fs-path <path>                Shared folder root path for Kosm-FS
+  --guesthouse-bus <services>     Attach guesthouse-bus-pci at 00:<pvg-slot>.1 (input+stream+fs+net+audio)
+  --fs-path <path>                Shared folder root path for Guesthouse-FS
   --fs-bin <path>                 Optional path to guesthouse-fsd helper binary
-  --fs-supervisor-sock <path>     Out-of-process FsdSupervisor Unix socket for zero-spawn Kosm-FS
+  --fs-supervisor-sock <path>     Out-of-process FsdSupervisor Unix socket for zero-spawn Guesthouse-FS
   --audio-helper-sock <path>      Out-of-process AudioHelper Unix socket for sandboxed CoreAudio
-  --net-helper-sock <path>        NetHelper Unix socket the guest's network goes through, Kosm-Net's or virtio-net's
+  --net-helper-sock <path>        NetHelper Unix socket the guest's network goes through, Guesthouse-Net's or virtio-net's
   --link-net-helper-sock <path>   NetHelper Unix socket of a second card, the private link to the host (Linux)
   --link-net-mac <mac>            MAC address of the private link's card
-  --fs-tag <str>                  Kosm-FS mount tag (default: guesthouse-fs)
-  --fs-writable <0|1>             Allow writes in Kosm-FS (default: 0)
-  --fs-project <0|1>              Project-files optimization in Kosm-FS (default: 0)
-  --fs-noflush <0|1>              Disable fsync in Kosm-FS (default: 0)
-  --fs-quarantine <0|1>           Quarantine guest-created files in Kosm-FS (default: 0)
-  --fs-cache-ms <ms>              Kosm-FS metadata cache timeout in ms (default: 5000)
-  --net-queues <N>                Kosm-Net queue pairs (1..=4, default: 2)
+  --fs-tag <str>                  Guesthouse-FS mount tag (default: guesthouse-fs)
+  --fs-writable <0|1>             Allow writes in Guesthouse-FS (default: 0)
+  --fs-project <0|1>              Project-files optimization in Guesthouse-FS (default: 0)
+  --fs-noflush <0|1>              Disable fsync in Guesthouse-FS (default: 0)
+  --fs-quarantine <0|1>           Quarantine guest-created files in Guesthouse-FS (default: 0)
+  --fs-cache-ms <ms>              Guesthouse-FS metadata cache timeout in ms (default: 5000)
+  --net-queues <N>                Guesthouse-Net queue pairs (1..=4, default: 2)
   --net-host-loopback <0|1>       Allow guest access to host loopback (default: 0)
   --net-restrict <0|1>            Let the guest reach nothing and only answer forwards (Windows, default: 0)
   --net-helper-handles <list>     Handles of a net helper that is running already, by number (Windows)
@@ -747,11 +748,11 @@ Options:
   --call-handles <list>           Handles of the pipes to the program that calls it, by number, for one
                                   connection each (Windows)
   --net-guestfwd <ip:port:sock>   Forward guest TCP IP:port to host Unix socket (repeatable)
-  --audio-rate <hz>               Kosm-Audio sample rate in Hz (default: 48000)
-  --audio-channels <N>            Kosm-Audio channel count (1 or 2, default: 2)
-  --audio-volume <0..255>         Kosm-Audio initial volume (default: 204)
-  --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
-  --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
+  --audio-rate <hz>               Guesthouse-Audio sample rate in Hz (default: 48000)
+  --audio-channels <N>            Guesthouse-Audio channel count (1 or 2, default: 2)
+  --audio-volume <0..255>         Guesthouse-Audio initial volume (default: 204)
+  --audio-muted <0|1>             Guesthouse-Audio initial mute state (default: 0)
+  --audio-capture <0|1>           Enable Guesthouse-Audio capture ring (default: 0)
   --console-log <path>            Serial console log file path (up to 16 MiB; on Linux with its newest end, on a Mac appended to)
   --console-log-leave-out <text>  Leave each line out of that log from where it has this text (x86_64);
                                   --serial-sock still gets it

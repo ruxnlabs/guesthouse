@@ -26,13 +26,16 @@ param([Parameter(Mandatory)][ValidateSet('install', 'uninstall')][string]$Verb)
 $ErrorActionPreference = 'Stop'
 $app = $PSScriptRoot
 $driver = Join-Path $app 'driver'
-$kosmbus = Join-Path $app 'kosmbus'
+$ghbus = Join-Path $app 'ghbus'
 $log = Join-Path $app 'setup.log'
 $inf = Join-Path $driver 'ruxnwddm-full.inf'
 $catalog = 'ruxnwddm-full.cat'
-$kosmbusCatalog = 'kosmbus.cat'
-$kosmbusInfs = @('kosmbus.inf', 'kosminput.inf', 'kosmstream.inf', 'kosmnet.inf', 'kosmaudio.inf')
-$kosmbusDrivers = @('kosmbus.sys', 'kosminput.sys', 'kosmstream.sys', 'kosmnet.sys', 'kosmaudio.sys')
+$ghbusCatalog = 'ghbus.cat'
+$legacyKosmbusCatalog = 'kosmbus.cat'
+$ghbusParentInf = 'ghbus.inf'
+$ghbusChildInfs = @('ghinput.inf', 'ghstream.inf', 'ghnet.inf', 'ghaudio.inf')
+$ghbusInfs = @($ghbusParentInf) + $ghbusChildInfs
+$ghbusDrivers = @('ghbus.sys', 'ghinput.sys', 'ghstream.sys', 'ghnet.sys', 'ghaudio.sys')
 $certificate = Join-Path $driver 'ruxn-driver.cer'
 $resize = Join-Path $app 'GuesthouseResize.exe'
 $task = 'Guesthouse Display Resize'
@@ -148,12 +151,12 @@ function Remove-DisplayResize {
     Say 'The display helper''s task is removed'
 }
 
-# Whose clipboard program was stopped, for Start-KosmStreamClients to start again.
+# Whose clipboard program was stopped, for Start-BusStreamClients to start again.
 $script:clipboardUsers = @()
 
-# Release open handles on \\.\Kosm* before pnputil replaces kosmstream.sys so
-# upgrades from older drivers (which can bugcheck on live collision teardown) stay clean.
-function Stop-KosmStreamClients {
+# Release open handles on \\.\Guesthouse* and legacy \\.\Kosm* before pnputil replaces
+# ghstream.sys / kosmstream.sys so upgrades from older drivers stay clean.
+function Stop-BusStreamClients {
     $stopped = @()
     # Only a sign-in starts the clipboard's program (the Run key), so remember whose it was.
     $script:clipboardUsers = @(Get-Process -Name 'guesthouse-clipboard' -IncludeUserName -ErrorAction SilentlyContinue |
@@ -185,12 +188,12 @@ function Stop-KosmStreamClients {
     }
     if ($stopped.Count -gt 0 -or $agentProcs.Count -gt 0) {
         Start-Sleep -Milliseconds 500
-        Say 'Stopped Kosm-Bus stream clients before driver update'
+        Say 'Stopped Guesthouse-Bus stream clients before driver update'
     }
     return $stopped
 }
 
-function Start-KosmStreamClients([string[]]$StoppedTasks) {
+function Start-BusStreamClients([string[]]$StoppedTasks) {
     $hasExplorer = $null -ne (Get-Process -Name explorer -ErrorAction SilentlyContinue)
     $toStart = @('GuesthouseAgent')
     if ($hasExplorer) {
@@ -245,6 +248,79 @@ function Get-PublishedInfs {
     return $found
 }
 
+function Get-PnpDeviceService([object]$Device) {
+    $svc = (Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
+    if (-not $svc) { $svc = $Device.Service }
+    return [string]$svc
+}
+
+# Verifies that every present 1af4:10f2 Guesthouse-Bus hub is bound to ghbus and healthy,
+# all present driver-backed GHBUS\* child devices are bound to their gh* services and healthy,
+# and no legacy KOSMBUS\* child devices remain present, before cleaning up unused kosmbus.cat packages.
+function Test-GuesthouseBusBound {
+    $expectedChildServices = @{
+        'INPUT'  = 'ghinput'
+        'STREAM' = 'ghstream'
+        'NET'    = 'ghnet'
+        'AUDIO'  = 'ghaudio'
+    }
+    try {
+        $parents = @(Get-PnpDevice -PresentOnly -ErrorAction Stop |
+            Where-Object { $_.InstanceId -like 'PCI\VEN_1AF4&DEV_10F2*' })
+        if ($parents.Count -eq 0) {
+            Say 'Skipping legacy Kosm-Bus package cleanup: no present 1af4:10f2 bus device found'
+            return $false
+        }
+        foreach ($dev in $parents) {
+            $svc = Get-PnpDeviceService $dev
+            if ($svc -ne 'ghbus' -or $dev.Status -ne 'OK') {
+                Say "Skipping legacy Kosm-Bus package cleanup: $($dev.InstanceId) has service '$svc' status '$($dev.Status)'"
+                return $false
+            }
+        }
+        $legacyChildren = @(Get-PnpDevice -PresentOnly -ErrorAction Stop |
+            Where-Object { $_.InstanceId -like 'KOSMBUS\*' })
+        if ($legacyChildren.Count -gt 0) {
+            Say "Skipping legacy Kosm-Bus package cleanup: $($legacyChildren.Count) legacy KOSMBUS child device(s) still present"
+            return $false
+        }
+        $newChildren = @(Get-PnpDevice -PresentOnly -ErrorAction Stop |
+            Where-Object { $_.InstanceId -like 'GHBUS\*' })
+        if ($newChildren.Count -eq 0) {
+            Say 'Skipping legacy Kosm-Bus package cleanup: no GHBUS child devices enumerated yet'
+            return $false
+        }
+        foreach ($child in $newChildren) {
+            if ($child.InstanceId -match '^GHBUS\\(INPUT|STREAM|NET|AUDIO)(\\|$)') {
+                $expectedSvc = $expectedChildServices[$Matches[1]]
+                $svc = Get-PnpDeviceService $child
+                if ($svc -ne $expectedSvc -or $child.Status -ne 'OK') {
+                    Say "Skipping legacy Kosm-Bus package cleanup: $($child.InstanceId) has service '$svc' status '$($child.Status)'"
+                    return $false
+                }
+            }
+        }
+        return $true
+    } catch {
+        Say "Skipping legacy Kosm-Bus package cleanup: could not verify PnP state: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Best-effort rollback if a child INF fails after switching the parent from legacy kosmbus.sys.
+function Undo-GuesthouseBusInstall([string[]]$PriorGhbusInfs) {
+    try {
+        foreach ($oemInf in Get-PublishedInfs $ghbusCatalog) {
+            if ($PriorGhbusInfs -contains $oemInf) { continue }
+            $said = (pnputil /delete-driver $oemInf /uninstall /force) -join ' '
+            Say "Rolled back Guesthouse-Bus driver package ($oemInf) (code $(Hex $LASTEXITCODE)): $said"
+        }
+        $null = pnputil /scan-devices
+    } catch {
+        Say "Rollback of Guesthouse-Bus driver packages encountered an error: $($_.Exception.Message)"
+    }
+}
+
 # Hibernation switches the machine off, and with it goes the Mac's side of every program that draws.
 # Windows then resumes those programs, the desktop and the lock screen among them, with connections
 # to a helper that is gone, and the screen stays black. Fast Startup goes along with it. A machine
@@ -261,7 +337,7 @@ function Stop-Hibernation {
 
 function Install {
     $scanDirs = @($app, $driver)
-    if (Test-Path -LiteralPath $kosmbus -PathType Container) { $scanDirs += $kosmbus }
+    if (Test-Path -LiteralPath $ghbus -PathType Container) { $scanDirs += $ghbus }
     if (Get-ChildItem -Path $scanDirs -File | Where-Object { $_.Extension -in '.pfx', '.p12', '.pvk', '.key', '.snk' }) {
         Fail 0xe0000001 'The package has a private key in it, which no package may carry'
     }
@@ -286,29 +362,82 @@ function Install {
     Say 'Windows has the driver'
     Stop-Hibernation
 
-    if (Test-Path -LiteralPath $kosmbus -PathType Container) {
-        foreach ($name in @($kosmbusCatalog) + $kosmbusDrivers) {
-            $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $kosmbus $name)
-            if ($signature.Status -ne 'Valid') {
-                Fail 0x800b0109 "Windows does not trust the signature of kosmbus\${name}: $($signature.StatusMessage)"
+    if (Test-Path -LiteralPath $ghbus -PathType Container) {
+        foreach ($infName in $ghbusInfs) {
+            $infPath = Join-Path $ghbus $infName
+            if (-not (Test-Path -LiteralPath $infPath -PathType Leaf)) {
+                Fail 0xe0000002 "$infPath is not there"
             }
         }
-        $stoppedKosmClients = @()
+        foreach ($name in @($ghbusCatalog) + $ghbusDrivers) {
+            $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $ghbus $name)
+            if ($signature.Status -ne 'Valid') {
+                Fail 0x800b0109 "Windows does not trust the signature of ghbus\${name}: $($signature.StatusMessage)"
+            }
+        }
+        $priorGhbusInfs = @(Get-PublishedInfs $ghbusCatalog)
+        $legacyInfs = @(Get-PublishedInfs $legacyKosmbusCatalog)
+        $busRestart = $false
+        $parentInstalled = $false
+        $stoppedBusClients = @()
         try {
-            $stoppedKosmClients = @(Stop-KosmStreamClients)
-            foreach ($infName in $kosmbusInfs) {
-                $infPath = Join-Path $kosmbus $infName
+            $stoppedBusClients = @(Stop-BusStreamClients)
+            # Stage all child INFs into the Driver Store before switching the parent hub, so Windows
+            # can immediately bind GHBUS\* child PDOs as soon as ghbus.sys replaces kosmbus.sys.
+            foreach ($infName in $ghbusChildInfs) {
+                $infPath = Join-Path $ghbus $infName
+                $said = (pnputil /add-driver $infPath) -join ' '
+                $code = $LASTEXITCODE
+                if ($code -ne 0 -and $code -ne $restartNeeded -and $code -ne $alreadyExists) {
+                    Fail $code "Windows refused to stage the Guesthouse-Bus child driver ($infName) with error $(Hex $code): $said"
+                }
+                if ($code -eq $restartNeeded) { $busRestart = $true; $restart = $true }
+            }
+
+            $parentInfPath = Join-Path $ghbus $ghbusParentInf
+            $said = (pnputil /add-driver $parentInfPath /install) -join ' '
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -and $code -ne $restartNeeded -and $code -ne $alreadyExists) {
+                Fail $code "Windows turned the Guesthouse-Bus driver ($ghbusParentInf) away with error $(Hex $code): $said"
+            }
+            if ($code -eq $restartNeeded) { $busRestart = $true; $restart = $true }
+            $parentInstalled = $true
+
+            foreach ($infName in $ghbusChildInfs) {
+                $infPath = Join-Path $ghbus $infName
                 $said = (pnputil /add-driver $infPath /install) -join ' '
                 $code = $LASTEXITCODE
                 if ($code -ne 0 -and $code -ne $restartNeeded -and $code -ne $alreadyExists) {
-                    Fail $code "Windows turned the Kosm-Bus driver ($infName) away with error $(Hex $code): $said"
+                    if ($parentInstalled -and $legacyInfs.Count -gt 0) {
+                        Undo-GuesthouseBusInstall $priorGhbusInfs
+                    }
+                    Fail $code "Windows turned the Guesthouse-Bus driver ($infName) away with error $(Hex $code): $said"
                 }
-                if ($code -eq $restartNeeded) { $restart = $true }
+                if ($code -eq $restartNeeded) { $busRestart = $true; $restart = $true }
+            }
+
+            # Remove unused legacy kosmbus.cat driver packages only once the replacement parent and
+            # driver-backed GHBUS\* children are verified bound without a pending restart, and never
+            # with /uninstall /force during an upgrade.
+            if ($legacyInfs.Count -gt 0) {
+                if ($busRestart) {
+                    Say 'Deferring legacy Kosm-Bus driver package cleanup until after restart'
+                } elseif (Test-GuesthouseBusBound) {
+                    foreach ($legacyInf in $legacyInfs) {
+                        $said = (pnputil /delete-driver $legacyInf) -join ' '
+                        $code = $LASTEXITCODE
+                        if ($code -eq 0) {
+                            Say "Removed unused legacy Kosm-Bus driver package ($legacyInf)"
+                        } else {
+                            Say "Kept legacy Kosm-Bus driver package ($legacyInf) (code $(Hex $code)): $said"
+                        }
+                    }
+                }
             }
         } finally {
-            Start-KosmStreamClients $stoppedKosmClients
+            Start-BusStreamClients $stoppedBusClients
         }
-        Say 'Windows has the Kosm-Bus drivers'
+        Say 'Windows has the Guesthouse-Bus drivers'
     }
 
     try { Start-DisplayResize } catch { Fail 0xe0000004 "The display helper could not be set up: $($_.Exception.Message)" }
@@ -328,7 +457,7 @@ function Uninstall {
     Say 'The Guesthouse video decoder is unregistered'
     Remove-DisplayResize
     $restart = $false
-    foreach ($catName in $kosmbusCatalog, $catalog) {
+    foreach ($catName in $ghbusCatalog, $legacyKosmbusCatalog, $catalog) {
         foreach ($name in Get-PublishedInfs $catName) {
             $said = (pnputil /delete-driver $name /uninstall /force) -join ' '
             $code = $LASTEXITCODE

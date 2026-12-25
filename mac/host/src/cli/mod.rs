@@ -393,7 +393,7 @@ fn populate_share_for_command(
         way,
     });
     if is_virtiofs {
-        launch.kosm_bus_services.fs = true;
+        launch.bus_services.fs = true;
     }
     Ok(())
 }
@@ -407,8 +407,8 @@ fn show_command(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Resu
     let args = crate::vmm::native::command_args(
         &launch,
         &launch.run_dir,
-        launch.kosm_fs_bin.as_deref(),
-        launch.kosm_bus_services,
+        launch.bus_fs_bin.as_deref(),
+        launch.bus_services,
     );
     if machine.require_confinement && !args.windows(2).any(|w| w == ["--require-sandbox", "1"]) {
         return Err(Problem::Failed(

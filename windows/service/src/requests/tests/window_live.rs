@@ -167,7 +167,7 @@ impl Window for OfTest<'_> {
 #[test]
 fn a_window_is_given_each_vmm_that_a_real_guest_restarts_in_until_the_machine_stops() {
     let Some((vmm, kernel)) = vmm_and_kernel() else { return };
-    let helpers = ["guesthouse-kosm-helper.exe", "guesthouse-camera-helper.exe"].map(built);
+    let helpers = ["guesthouse-bus-helper.exe", "guesthouse-camera-helper.exe"].map(built);
     if helpers.iter().any(Option::is_none) {
         return skipped("the sound's and the camera's helpers aren't built");
     }

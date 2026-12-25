@@ -253,7 +253,7 @@ char *guesthouse_camera_close(GuesthouseCamera *camera);
 
 typedef struct GuesthouseInput GuesthouseInput;
 
-/* Starts sending input to the VMM control socket at `path` (preferring sibling `kosm-input.shm`
+/* Starts sending input to the VMM control socket at `path` (preferring sibling `guesthouse-input.shm`
  * when armed), which need not exist yet. NULL when `path` is NULL or not UTF-8. Close it with
  * guesthouse_input_close. */
 GuesthouseInput *guesthouse_input_open(const char *path);

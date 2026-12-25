@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! What `guesthouse-kosm-helper usb-helper` may ask the kernel: USB devices, and nothing else.
+//! What `guesthouse-bus-helper usb-helper` may ask the kernel: USB devices, and nothing else.
 
 use super::*;
 
 /// Linux `usbfs` ioctl magic (`'U'` = `0x55`) and exact `usbdevice_fs.h` ioctl numbers used by
-/// `UsbFsBackend` (matching `mac/kosm-bus-host/src/usb/usbfs.rs`, plus `USBDEVFS_IOCTL` for
+/// `UsbFsBackend` (matching `mac/guesthouse-bus-host/src/usb/usbfs.rs`, plus `USBDEVFS_IOCTL` for
 /// kernel driver reattach via `USBDEVFS_CONNECT`), alongside `FIONBIO` and `FIOCLEX`.
 pub(super) const USB_IOCTL_TYPE: u32 = b'U' as u32;
 pub(super) const USBDEVFS_CONTROL: u32 = _IOWR::<[u8; 24]>(USB_IOCTL_TYPE, 0) as u32;
@@ -42,7 +42,7 @@ pub(super) const USB_HELPER_IOCTLS: [u32; 15] = [
     FIOCLEX as u32,
 ];
 
-/// File and descriptor I/O for `guesthouse-kosm-helper usb-helper`.
+/// File and descriptor I/O for `guesthouse-bus-helper usb-helper`.
 ///
 /// `openat` is strictly Landlock-confined to `/dev/bus/usb` device nodes (or zero paths when no
 /// USB bus exists). Explicitly omits host path-stat and directory-listing syscalls (`newfstatat`,
@@ -71,7 +71,7 @@ const USB_HELPER_FILE_IO: &[c_long] = &[
     SYS_pipe2,
 ];
 
-/// Strict allow-list seccomp-BPF filter for the out-of-process `guesthouse-kosm-helper`
+/// Strict allow-list seccomp-BPF filter for the out-of-process `guesthouse-bus-helper`
 /// `usb-helper` worker (`usb-sup.sock` is pre-bound before jail entry).
 ///
 /// Must be constructed inside the `usb-helper` process (its `tgkill` rule pins `tgid` to
@@ -89,7 +89,7 @@ const USB_HELPER_FILE_IO: &[c_long] = &[
 /// socket creation, outbound connections, KVM/DRM/NVIDIA/TUN ioctls, `newfstatat`/`statx`/
 /// `getdents64`, `execve`/`execveat`, `fork`/`vfork`, `ptrace`, `io_uring_*`, `unshare`/`setns`,
 /// `mount`/`umount2`, `kill`, `bpf`, and `PROT_EXEC` mappings with `EPERM`.
-pub fn kosm_usb_helper() -> Filter {
+pub fn bus_usb_helper() -> Filter {
     // Only the exact pinned Linux `usbfs` ioctl numbers used by `UsbFsBackend` plus
     // non-blocking/CLOEXEC flags. Every other ioctl — including unpinned `'U'` ioctls
     // (`USBDEVFS_BULK`, `USBDEVFS_DISCSIGNAL`), KVM (`0xAE`), DRM (`'d'`), NVIDIA (`'F'`),

@@ -17,16 +17,21 @@ use std::path::{Path, PathBuf};
 pub const VMM_BACKEND_ENV: &str = "GUESTHOUSE_VMM_BACKEND";
 /// Environment variable overriding the `guesthouse-vmm` executable path.
 pub const VMM_BIN_ENV: &str = "GUESTHOUSE_VMM_BIN";
-/// Environment variable overriding the `guesthouse-kosm-helper` executable path.
-pub const KOSM_HELPER_BIN_ENV: &str = "GUESTHOUSE_KOSM_HELPER_BIN";
+/// Environment variable overriding the `guesthouse-bus-helper` executable path.
+pub const BUS_HELPER_BIN_ENV: &str = "GUESTHOUSE_BUS_HELPER_BIN";
+/// Legacy environment variable overriding the bus helper executable path when
+/// [`BUS_HELPER_BIN_ENV`] is unset.
+pub const LEGACY_KOSM_HELPER_BIN_ENV: &str = "GUESTHOUSE_KOSM_HELPER_BIN";
 /// Environment variable overriding the `guesthouse-nvfwd-worker` executable path.
 pub const NVFWD_WORKER_BIN_ENV: &str = "GUESTHOUSE_NVFWD_WORKER_BIN";
 /// Environment variable overriding the `guesthouse-virgl-worker` executable path.
 pub const VIRGL_WORKER_BIN_ENV: &str = "GUESTHOUSE_VIRGL_WORKER_BIN";
 /// Filename of the native Linux KVM VMM binary.
 pub const NATIVE_VMM_BINARY: &str = "guesthouse-vmm";
-/// Filename of the companion out-of-process Kosm-Bus helper binary.
-pub const KOSM_HELPER_BINARY: &str = "guesthouse-kosm-helper";
+/// Filename of the companion out-of-process Guesthouse-Bus helper binary.
+pub const BUS_HELPER_BINARY: &str = "guesthouse-bus-helper";
+/// Legacy filename of the companion out-of-process bus helper binary.
+pub(crate) const LEGACY_KOSM_HELPER_BINARY: &str = "guesthouse-kosm-helper";
 /// Filename of the companion out-of-process NVIDIA forwarding worker binary.
 pub const NVFWD_WORKER_BINARY: &str = "guesthouse-nvfwd-worker";
 /// Filename of the companion out-of-process VirtIO-GPU virgl/venus worker binary.
@@ -117,19 +122,24 @@ pub fn runs_native(machine: &Machine) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeVmmBinaries {
     pub vmm: PathBuf,
-    pub kosm_helper: Option<PathBuf>,
+    pub bus_helper: Option<PathBuf>,
     pub nvfwd_worker: Option<PathBuf>,
     pub virgl_worker: Option<PathBuf>,
 }
 
-/// Discovers `guesthouse-vmm` and optional companion workers (`guesthouse-kosm-helper`,
+fn resolve_bus_helper_env_from(get: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let non_empty = |key: &'static str| get(key).filter(|value| !value.is_empty()).map(PathBuf::from);
+    non_empty(BUS_HELPER_BIN_ENV).or_else(|| non_empty(LEGACY_KOSM_HELPER_BIN_ENV))
+}
+
+/// Discovers `guesthouse-vmm` and optional companion workers (`guesthouse-bus-helper`,
 /// `guesthouse-nvfwd-worker`, `guesthouse-virgl-worker`) from environment overrides, bundled app
 /// directories (`paths.binaries`, `paths.program`, `paths.program/bin`), and siblings of
 /// `current_exe()`.
 pub fn find_native_vmm_binaries(paths: &Paths) -> Option<NativeVmmBinaries> {
     let env_path = |key: &str| env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from);
     let vmm_env = env_path(VMM_BIN_ENV);
-    let helper_env = env_path(KOSM_HELPER_BIN_ENV);
+    let helper_env = resolve_bus_helper_env_from(env::var_os);
     let nvfwd_env = env_path(NVFWD_WORKER_BIN_ENV);
     let virgl_env = env_path(VIRGL_WORKER_BIN_ENV);
     let current_exe = env::current_exe().ok();
@@ -152,7 +162,7 @@ pub fn find_native_vmm_binaries(paths: &Paths) -> Option<NativeVmmBinaries> {
 /// 2. `extra_dirs` (bundled `binaries`, `program`, and `program/bin` directories).
 /// 3. Sibling to `current_exe` (and parent directory when `current_exe` is under Cargo's `deps/`).
 ///
-/// Search order for each companion binary (`guesthouse-kosm-helper`, `guesthouse-nvfwd-worker`,
+/// Search order for each companion binary (`guesthouse-bus-helper`, `guesthouse-nvfwd-worker`,
 /// `guesthouse-virgl-worker`):
 /// 1. Explicit environment override (`GUESTHOUSE_*_BIN`).
 /// 2. Sibling next to the discovered `vmm` binary (and its canonicalized target).
@@ -167,7 +177,7 @@ pub fn find_native_vmm_binaries_in(
 }
 
 /// Pure, testable binary discovery supporting explicit overrides for all companion workers
-/// (`guesthouse-kosm-helper`, `guesthouse-nvfwd-worker`, and `guesthouse-virgl-worker`).
+/// (`guesthouse-bus-helper`, `guesthouse-nvfwd-worker`, and `guesthouse-virgl-worker`).
 pub fn find_native_vmm_binaries_with_workers(
     vmm_env: Option<&Path>,
     helper_env: Option<&Path>,
@@ -178,10 +188,10 @@ pub fn find_native_vmm_binaries_with_workers(
 ) -> Option<NativeVmmBinaries> {
     let exe_dirs = exe_search_dirs(current_exe);
     let vmm = find_binary(vmm_env, NATIVE_VMM_BINARY, extra_dirs, &exe_dirs)?;
-    let kosm_helper = find_companion_binary(helper_env, KOSM_HELPER_BINARY, &vmm, extra_dirs, &exe_dirs);
+    let bus_helper = find_companion_binary(helper_env, BUS_HELPER_BINARY, &vmm, extra_dirs, &exe_dirs);
     let nvfwd_worker = find_companion_binary(nvfwd_env, NVFWD_WORKER_BINARY, &vmm, extra_dirs, &exe_dirs);
     let virgl_worker = find_companion_binary(virgl_env, VIRGL_WORKER_BINARY, &vmm, extra_dirs, &exe_dirs);
-    Some(NativeVmmBinaries { vmm, kosm_helper, nvfwd_worker, virgl_worker })
+    Some(NativeVmmBinaries { vmm, bus_helper, nvfwd_worker, virgl_worker })
 }
 
 fn find_binary(
@@ -350,13 +360,13 @@ mod tests {
 
         // Sibling in target/debug discovered from target/debug/deps/test-bin.
         let target_vmm = scratch.program("target/debug/guesthouse-vmm", "#!/bin/sh\n");
-        let target_helper = scratch.program("target/debug/guesthouse-kosm-helper", "#!/bin/sh\n");
+        let target_helper = scratch.program("target/debug/guesthouse-bus-helper", "#!/bin/sh\n");
         let found = find_native_vmm_binaries_in(None, None, Some(&deps_exe), &[&bundled]).unwrap();
         assert_eq!(
             found,
             NativeVmmBinaries {
                 vmm: target_vmm.clone(),
-                kosm_helper: Some(target_helper),
+                bus_helper: Some(target_helper),
                 nvfwd_worker: None,
                 virgl_worker: None,
             }
@@ -364,13 +374,13 @@ mod tests {
 
         // Bundled directory wins over current_exe sibling.
         let bundled_vmm = scratch.program("bundled/guesthouse-vmm", "#!/bin/sh\n");
-        let bundled_helper = scratch.program("bundled/guesthouse-kosm-helper", "#!/bin/sh\n");
+        let bundled_helper = scratch.program("bundled/guesthouse-bus-helper", "#!/bin/sh\n");
         let found = find_native_vmm_binaries_in(None, None, Some(&deps_exe), &[&bundled]).unwrap();
         assert_eq!(
             found,
             NativeVmmBinaries {
                 vmm: bundled_vmm,
-                kosm_helper: Some(bundled_helper.clone()),
+                bus_helper: Some(bundled_helper.clone()),
                 nvfwd_worker: None,
                 virgl_worker: None,
             }
@@ -390,7 +400,7 @@ mod tests {
             found,
             NativeVmmBinaries {
                 vmm: env_vmm,
-                kosm_helper: Some(env_helper),
+                bus_helper: Some(env_helper),
                 nvfwd_worker: None,
                 virgl_worker: None,
             }
@@ -401,7 +411,49 @@ mod tests {
         let found =
             find_native_vmm_binaries_in(Some(&non_exec), None, Some(&deps_exe), &[&explicit_dir]).unwrap();
         assert_eq!(found.vmm, target_vmm);
-        assert_ne!(found.kosm_helper.as_deref(), Some(bundled_helper.as_path()));
+        assert_ne!(found.bus_helper.as_deref(), Some(bundled_helper.as_path()));
+    }
+
+    #[test]
+    fn bus_helper_env_prefers_new_var_and_falls_back_to_legacy_var() {
+        use std::ffi::OsString;
+
+        let scratch = Scratch::new();
+        let bundled = scratch.path("bundled");
+        let vmm = scratch.program("bundled/guesthouse-vmm", "#!/bin/sh\n");
+        let primary = scratch.program("override/primary-bus-helper", "#!/bin/sh\n");
+        let legacy = scratch.program("override/legacy-kosm-helper", "#!/bin/sh\n");
+
+        // When both GUESTHOUSE_BUS_HELPER_BIN and GUESTHOUSE_KOSM_HELPER_BIN are set, the new var wins.
+        let resolved_both = resolve_bus_helper_env_from(|key| match key {
+            BUS_HELPER_BIN_ENV => Some(primary.as_os_str().to_os_string()),
+            LEGACY_KOSM_HELPER_BIN_ENV => Some(legacy.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(resolved_both.as_deref(), Some(primary.as_path()));
+        let found = find_native_vmm_binaries_in(None, resolved_both.as_deref(), None, &[&bundled]).unwrap();
+        assert_eq!(found.vmm, vmm);
+        assert_eq!(found.bus_helper, Some(primary));
+
+        // When GUESTHOUSE_BUS_HELPER_BIN is unset, legacy GUESTHOUSE_KOSM_HELPER_BIN is used.
+        let resolved_legacy = resolve_bus_helper_env_from(|key| match key {
+            LEGACY_KOSM_HELPER_BIN_ENV => Some(legacy.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(resolved_legacy.as_deref(), Some(legacy.as_path()));
+        let found = find_native_vmm_binaries_in(None, resolved_legacy.as_deref(), None, &[&bundled]).unwrap();
+        assert_eq!(found.bus_helper, Some(legacy.clone()));
+
+        // Empty GUESTHOUSE_BUS_HELPER_BIN also falls back to legacy GUESTHOUSE_KOSM_HELPER_BIN.
+        let resolved_empty = resolve_bus_helper_env_from(|key| match key {
+            BUS_HELPER_BIN_ENV => Some(OsString::new()),
+            LEGACY_KOSM_HELPER_BIN_ENV => Some(legacy.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(resolved_empty.as_deref(), Some(legacy.as_path()));
+
+        // Neither set yields None.
+        assert_eq!(resolve_bus_helper_env_from(|_| None), None);
     }
 
     #[test]

@@ -4,10 +4,10 @@ use super::*;
 
 #[test]
 fn usb_helper_filter_enforces_least_privilege_boundaries() {
-    let usb = kosm_usb_helper();
+    let usb = bus_usb_helper();
     assert_eq!(usb.otherwise, Action::Fail(EPERM));
-    assert!(seccomp::ready(&usb).is_ok(), "kosm_usb_helper must compile to valid BPF");
-    assert_wx_memory_rules(&usb, "kosm_usb_helper");
+    assert!(seccomp::ready(&usb).is_ok(), "bus_usb_helper must compile to valid BPF");
+    assert_wx_memory_rules(&usb, "bus_usb_helper");
 
     // `ioctl` must NEVER be unconditionally allowed or use a broad `'U'` type mask — ONLY the
     // exact pinned `USBDEVFS_*` ioctl numbers plus FIONBIO and FIOCLEX.
@@ -35,7 +35,7 @@ fn usb_helper_filter_enforces_least_privilege_boundaries() {
 
     let ioctl_allowed = |cmd: u32| USB_HELPER_IOCTLS.contains(&cmd);
     for allowed_cmd in USB_HELPER_IOCTLS {
-        assert!(ioctl_allowed(allowed_cmd), "kosm_usb_helper must allow pinned ioctl {allowed_cmd:#x}");
+        assert!(ioctl_allowed(allowed_cmd), "bus_usb_helper must allow pinned ioctl {allowed_cmd:#x}");
     }
     // Unpinned `'U'` ioctls (`USBDEVFS_BULK`, `USBDEVFS_DISCSIGNAL`, `USBDEVFS_CONNECT`,
     // arbitrary `_IO('U', 99)`), plus KVM (`0xAE`), DRM (`'d'`), NVIDIA (`'F'`), TUN (`'T'`),
@@ -54,7 +54,7 @@ fn usb_helper_filter_enforces_least_privilege_boundaries() {
         0x4004_54ca,
         TIOCSTI as u32,
     ] {
-        assert!(!ioctl_allowed(blocked_cmd), "kosm_usb_helper must reject ioctl {blocked_cmd:#x}");
+        assert!(!ioctl_allowed(blocked_cmd), "bus_usb_helper must reject ioctl {blocked_cmd:#x}");
     }
 
     // `fcntl` signal-owner commands must be refused ahead of the general `SYS_fcntl` allow rule.
@@ -141,7 +141,7 @@ fn usb_helper_filter_enforces_least_privilege_boundaries() {
         SYS_getuid,
         SYS_geteuid,
     ] {
-        assert!(has_any_allow(&usb, required), "kosm_usb_helper must allow {required}");
+        assert!(has_any_allow(&usb, required), "bus_usb_helper must allow {required}");
     }
 
     // Strictly omitted syscalls (must fail closed with EPERM).
@@ -219,6 +219,6 @@ fn usb_helper_filter_enforces_least_privilege_boundaries() {
         SYS_delete_module,
         SYS_reboot,
     ] {
-        assert!(!has_any_allow(&usb, forbidden), "kosm_usb_helper must not allow {forbidden}");
+        assert!(!has_any_allow(&usb, forbidden), "bus_usb_helper must not allow {forbidden}");
     }
 }

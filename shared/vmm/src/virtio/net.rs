@@ -10,7 +10,7 @@
 //! - Gateway IPv6: `fe80::2` / `fd00:10:0:2::2` (SLAAC RA `fd00:10:0:2::/64`, NDP, ICMPv6)
 //! - DNS IPv6: `fd00:10:0:2::3` (RDNSS + wire-validated UDP DNS proxy)
 //! - `guestfwd` TCP -> host Unix domain socket (verified via `getpeereid()`, bounded under `NatBudget`)
-//! - Shared `kosm_bus_host::net::egress::EgressPolicy` blocks loopback, unspecified,
+//! - Shared `guesthouse_bus_host::net::egress::EgressPolicy` blocks loopback, unspecified,
 //!   link-local, multicast/broadcast, IPv6 transition prefixes, and host interface IPs
 //!   when `host_loopback = false`.
 //!
@@ -45,9 +45,9 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use kosm_bus_host::net::{FramePush, NetHelperFrameBridge, egress};
+use guesthouse_bus_host::net::{FramePush, NetHelperFrameBridge, egress};
 #[cfg(target_os = "macos")]
-pub use kosm_bus_host::{NetGuestFwd, NetHostFwd};
+pub use guesthouse_bus_host::{NetGuestFwd, NetHostFwd};
 #[cfg(target_os = "macos")]
 use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv6Address};
 #[cfg(target_os = "macos")]
@@ -96,7 +96,7 @@ pub const SUBNET_MASK: Ipv4Address = Ipv4Address::new(255, 255, 255, 0);
 pub const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
 pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-/// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`), unified with Kosm-Net.
+/// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`), unified with Guesthouse-Net.
 #[cfg(target_os = "macos")]
 pub const GATEWAY_IPV6_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
 #[cfg(target_os = "macos")]

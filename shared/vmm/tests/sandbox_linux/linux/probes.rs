@@ -281,7 +281,7 @@ pub(super) fn run_positive_ipc_probe(
     assert_eq!(&reply, b"ack-vmm");
 
     // Direct `send` / `recv` (`sendto` / `recvfrom`) on a pre-connected Unix stream pair.
-    let msg = b"kosm-ping";
+    let msg = b"bus-ping!";
     // SAFETY: `pair_a` is connected and `msg` is a valid readable slice.
     let sent = unsafe { libc::send(pair_a.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
     assert_eq!(sent as usize, msg.len(), "send on pre-connected Unix pair inside jail");

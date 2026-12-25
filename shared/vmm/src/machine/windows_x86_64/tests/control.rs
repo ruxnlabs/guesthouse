@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 
-use kosm_bus_host::packet_pipe::PacketPipe;
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use serde_json::{Value, json};
 
 use super::*;

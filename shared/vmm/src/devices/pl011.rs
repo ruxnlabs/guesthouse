@@ -332,7 +332,7 @@ impl Pl011 {
 }
 
 /// Translate a QEMU `qcode` key name into ANSI/VT100 serial bytes for pre-OS UEFI console input
-/// (`ArmVirtQemu` `TerminalDxe` reads PL011 RX bytes when Kosm-Input is not yet active).
+/// (`ArmVirtQemu` `TerminalDxe` reads PL011 RX bytes when Guesthouse-Input is not yet active).
 pub fn uefi_qcode_to_bytes(qcode: &str) -> Option<&'static [u8]> {
     match qcode.trim().to_ascii_lowercase().as_str() {
         "spc" | "space" => Some(b" "),

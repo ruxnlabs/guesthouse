@@ -35,8 +35,10 @@ pub const ALSO_ENDED: &[(&str, &str)] = &[(VIEWER_EXE, "remoteman's viewer")];
 /// firmware for a new machine to start from.
 pub const OWN_FOLDERS: &[&str] = &["app", "viewer", "screen", "firmware", "licences"];
 /// The same for programs beside the service: those of Guesthouse's own VMM, whose licences go with that folder.
+/// Includes legacy `guesthouse-kosm-helper.exe` so upgrades stop and delete the renamed binary.
 pub const OWN_PROGRAMS: &[&str] = &[
     "guesthouse-vmm.exe",
+    "guesthouse-bus-helper.exe",
     "guesthouse-kosm-helper.exe",
     "guesthouse-camera-helper.exe",
     "guesthouse-tpm.exe",

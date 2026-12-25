@@ -10,16 +10,16 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use guesthouse_bus_host::{
+    AudioConfig, FsConfig, GH_BUS_HOST_SVC_AUDIO, GH_BUS_HOST_SVC_FS, GH_BUS_HOST_SVC_INPUT,
+    GH_BUS_HOST_SVC_NET, GH_BUS_HOST_SVC_STREAM, NetConfig,
+};
+use guesthouse_bus_proto::{
+    GH_DROP_SPACE_WAKE_FILE, GH_INPUT_SHM_FILE, GH_INPUT_WAKE_FILE, GH_STREAM_AGENT_SOCK,
+    GH_STREAM_APPS_SOCK, GH_STREAM_CLIP_SOCK, GH_STREAM_SHARE_SOCK, GH_STREAM_SHM_FILE, GH_STREAM_VDEC_SOCK,
+    GH_STREAM_WAKE_FILE,
+};
 use guesthouse_hvf_sys::{Vm, VmConfig};
-use guesthouse_kosm_bus_proto::{
-    KOSM_DROP_SPACE_WAKE_FILE, KOSM_INPUT_SHM_FILE, KOSM_INPUT_WAKE_FILE, KOSM_STREAM_AGENT_SOCK,
-    KOSM_STREAM_APPS_SOCK, KOSM_STREAM_CLIP_SOCK, KOSM_STREAM_SHARE_SOCK, KOSM_STREAM_SHM_FILE,
-    KOSM_STREAM_VDEC_SOCK, KOSM_STREAM_WAKE_FILE,
-};
-use kosm_bus_host::{
-    AudioConfig, FsConfig, KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_INPUT,
-    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM, NetConfig,
-};
 
 use crate::acpi::{self, AcpiConfig};
 use crate::control::ControlServer;
@@ -47,9 +47,9 @@ use crate::mmio::MmioRouter;
 use crate::pci::irq::PciIrqs;
 use crate::pci::xhci::StickImage;
 use crate::pci::{
-    AhciConfig, AhciPci, CameraSocketServer, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf,
-    PciBus, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig, XhciPci,
-    parse_kosm_bus_services,
+    AhciConfig, AhciPci, CameraSocketServer, GuesthouseBusPci, GuesthouseBusPciConfig, NvmePci,
+    NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig,
+    XhciPci, parse_guesthouse_bus_services,
 };
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, SandboxReport, SandboxStatus};
@@ -272,15 +272,15 @@ impl Machine {
             None
         };
 
-        // 7. Create shared `VmSyncState` BEFORE PCIe devices so `PvgFwdPci` and `KosmBusPci`
+        // 7. Create shared `VmSyncState` BEFORE PCIe devices so `PvgFwdPci` and `GuesthouseBusPci`
         //    observe the live `vtimer_offset` from initial handshake through every pause/resume.
         let sync = Arc::new(VmSyncState::new(cfg.cpus, host_counter_ticks()));
 
-        let kosm_svc_mask = match cfg.kosm_bus.as_deref() {
-            Some(spec) => parse_kosm_bus_services(spec)?,
+        let bus_svc_mask = match cfg.guesthouse_bus.as_deref() {
+            Some(spec) => parse_guesthouse_bus_services(spec)?,
             None => 0,
         };
-        let kosm_net_active = (kosm_svc_mask & KOSM_BUS_HOST_SVC_NET) != 0;
+        let bus_net_active = (bus_svc_mask & GH_BUS_HOST_SVC_NET) != 0;
         let slot_plan = PciSlotPlan::from_config(&cfg)?;
 
         // 8. Assemble PCIe Root Complex and exact non-overlapping Profil B devices.
@@ -290,7 +290,7 @@ impl Machine {
         // Every fourth slot is on the same INTx pin, so no function may drive the GIC's line alone.
         let pci_irqs = PciIrqs::new(Arc::clone(&gic));
 
-        // 00:01.0 virtio-net-pci (omitted when Kosm-Net is active so guest has one clean eth0)
+        // 00:01.0 virtio-net-pci (omitted when Guesthouse-Net is active so guest has one clean eth0)
         if let Some(net_bdf) = slot_plan.net_bdf {
             let mut net_spec = VirtioNetConfig {
                 mac: cfg.mac,
@@ -449,7 +449,7 @@ impl Machine {
         };
         let usb_helper = match cfg.usb_helper_sock.as_deref() {
             Some(sock) => Some(Arc::new(
-                kosm_bus_host::UsbHelperClient::connect(sock)
+                guesthouse_bus_host::UsbHelperClient::connect(sock)
                     .map_err(|e| format!("connect usb-helper {}: {e}", sock.display()))?,
             )),
             None => None,
@@ -546,23 +546,23 @@ impl Machine {
             pci_bus.add_device(pvg.clone())?;
             Some(pvg)
         } else {
-            if cfg.kosm_bus.is_some() {
+            if cfg.guesthouse_bus.is_some() {
                 // Attach benign multi-function function 0 at `00:<pvg_slot>.0` so EDK2 and
-                // guest PCIe enumeration scan function 1 (`kosm-bus-pci`).
+                // guest PCIe enumeration scan function 1 (`guesthouse-bus-pci`).
                 pci_bus.add_device(Arc::new(PciDummyFunc0::new(0, slot_plan.pvg_slot)))?;
             }
             None
         };
 
-        // 00:<pvg_slot>.1 optional native Kosm-Bus PCIe hub (Profil B Function 1)
-        let kosm_bus = if cfg.kosm_bus.is_some() {
-            let fs_cfg = if (kosm_svc_mask & KOSM_BUS_HOST_SVC_FS) != 0 {
+        // 00:<pvg_slot>.1 optional native Guesthouse-Bus PCIe hub (Profil B Function 1)
+        let guesthouse_bus = if cfg.guesthouse_bus.is_some() {
+            let fs_cfg = if (bus_svc_mask & GH_BUS_HOST_SVC_FS) != 0 {
                 let share_path = match (&cfg.fs_path, &cfg.fs_supervisor_sock) {
                     (Some(p), _) => p.clone(),
                     (None, Some(_)) => PathBuf::new(),
                     (None, None) => {
                         return Err(
-                            "--kosm-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
+                            "--guesthouse-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
                                 .to_string(),
                         );
                     }
@@ -581,7 +581,7 @@ impl Machine {
             } else {
                 None
             };
-            let net_cfg = if kosm_net_active {
+            let net_cfg = if bus_net_active {
                 Some(NetConfig {
                     mac: cfg.mac,
                     num_queues: cfg.net_queues.clamp(1, 4),
@@ -593,7 +593,7 @@ impl Machine {
             } else {
                 None
             };
-            let audio_cfg = if (kosm_svc_mask & KOSM_BUS_HOST_SVC_AUDIO) != 0 {
+            let audio_cfg = if (bus_svc_mask & GH_BUS_HOST_SVC_AUDIO) != 0 {
                 Some(AudioConfig {
                     sample_rate: cfg.audio_rate,
                     channels: cfg.audio_channels,
@@ -606,11 +606,11 @@ impl Machine {
             };
             let sync_kb = Arc::clone(&sync);
             let kb = Arc::new(
-                KosmBusPci::create_with_helpers(
-                    KosmBusPciConfig {
+                GuesthouseBusPci::create_with_helpers(
+                    GuesthouseBusPciConfig {
                         bdf: PciBdf::new(0, slot_plan.pvg_slot, 1),
                         run_dir: cfg.run_dir.clone(),
-                        service_mask: kosm_svc_mask,
+                        service_mask: bus_svc_mask,
                         fs: fs_cfg,
                         net: net_cfg,
                         audio: audio_cfg,
@@ -621,7 +621,7 @@ impl Machine {
                     pci_irqs.for_device(PciBdf::new(0, slot_plan.pvg_slot, 1)),
                     Arc::clone(&stage2),
                 )
-                .map_err(|e| format!("create kosm-bus-pci: {e}"))?,
+                .map_err(|e| format!("create guesthouse-bus-pci: {e}"))?,
             );
             pci_bus.add_device(kb.clone())?;
             Some(kb)
@@ -693,8 +693,12 @@ impl Machine {
                     xhci: xhci.clone(),
                     usb_helper: usb_helper.clone(),
                     pvg_fwd: pvg_fwd.clone(),
-                    kosm_bus: kosm_bus.clone(),
-                    input: MachineInputRouter::with_xhci(kosm_bus.clone(), xhci.clone(), Arc::clone(&pl011)),
+                    guesthouse_bus: guesthouse_bus.clone(),
+                    input: MachineInputRouter::with_xhci(
+                        guesthouse_bus.clone(),
+                        xhci.clone(),
+                        Arc::clone(&pl011),
+                    ),
                     mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
                     sandbox_report: Arc::clone(&sandbox_report),
                 });
@@ -730,7 +734,7 @@ impl Machine {
         //      sandbox-eligible, strictly BEFORE releasing vCPU 0 to execute guest code.
         let unlink_owned = collect_strict_unlink_paths(
             &cfg,
-            kosm_svc_mask,
+            bus_svc_mask,
             pid_file.as_ref().map(|file| file.path.as_path()),
             vmm_sock_path.as_deref(),
             camera_sock_path.as_deref(),
@@ -785,7 +789,7 @@ impl Machine {
         drop(nvme_primary);
         drop(blk_devices);
         drop(pvg_fwd);
-        drop(kosm_bus);
+        drop(guesthouse_bus);
         drop(pci_bus);
         drop(tpm_crb);
         drop(acpi_ged);
@@ -894,7 +898,7 @@ use files::{PidFile, canonicalize_parent_for_unlink, read_fw_cfg_file};
 
 fn collect_strict_unlink_paths(
     cfg: &MachineConfig,
-    kosm_svc_mask: u32,
+    bus_svc_mask: u32,
     pid_file: Option<&Path>,
     vmm_sock: Option<&Path>,
     camera_sock: Option<&Path>,
@@ -913,19 +917,19 @@ fn collect_strict_unlink_paths(
         paths.push(p.clone());
     }
     if !cfg.run_dir.as_os_str().is_empty() {
-        if (kosm_svc_mask & KOSM_BUS_HOST_SVC_INPUT) != 0 {
-            paths.push(cfg.run_dir.join(KOSM_INPUT_SHM_FILE));
-            paths.push(cfg.run_dir.join(KOSM_INPUT_WAKE_FILE));
+        if (bus_svc_mask & GH_BUS_HOST_SVC_INPUT) != 0 {
+            paths.push(cfg.run_dir.join(GH_INPUT_SHM_FILE));
+            paths.push(cfg.run_dir.join(GH_INPUT_WAKE_FILE));
         }
-        if (kosm_svc_mask & KOSM_BUS_HOST_SVC_STREAM) != 0 {
-            paths.push(cfg.run_dir.join(KOSM_STREAM_SHM_FILE));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_WAKE_FILE));
-            paths.push(cfg.run_dir.join(KOSM_DROP_SPACE_WAKE_FILE));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_AGENT_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_CLIP_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_APPS_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_SHARE_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_VDEC_SOCK));
+        if (bus_svc_mask & GH_BUS_HOST_SVC_STREAM) != 0 {
+            paths.push(cfg.run_dir.join(GH_STREAM_SHM_FILE));
+            paths.push(cfg.run_dir.join(GH_STREAM_WAKE_FILE));
+            paths.push(cfg.run_dir.join(GH_DROP_SPACE_WAKE_FILE));
+            paths.push(cfg.run_dir.join(GH_STREAM_AGENT_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_CLIP_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_APPS_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_SHARE_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_VDEC_SOCK));
         }
     }
     paths

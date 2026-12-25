@@ -63,7 +63,7 @@ fn q35_windows11_hyperv_vmbus_and_gpupv_render_topology() {
         "1",
         "--no-net",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
         "--gpupv-global-sock",
         global_sock.to_str().unwrap(),
@@ -146,19 +146,19 @@ fn q35_windows11_hyperv_vmbus_and_gpupv_render_topology() {
     assert!(platform.gpupv_vgpu.is_some());
     assert!(platform.gpupv_render.is_some());
 
-    // 2. Verify zero PCI slot conflicts across Q35 MCH, NVMe, RNG, Balloon, Kosm-Bus, gpupv-render,
+    // 2. Verify zero PCI slot conflicts across Q35 MCH, NVMe, RNG, Balloon, Guesthouse-Bus, gpupv-render,
     //    xHCI, and ICH9 LPC (00:1f.0).
     let nvme_bdf = platform.slot_plan.primary_disk_bdf.expect("NVMe BDF");
     let render_bdf = platform.slot_plan.gpupv_render_bdf.expect("gpupv-render BDF");
     let xhci_bdf = platform.slot_plan.xhci_bdf.expect("xHCI BDF");
-    let kosm_slot = platform.slot_plan.pvg_slot;
+    let bus_slot = platform.slot_plan.pvg_slot;
 
     let mut slots = HashSet::new();
     for (label, slot) in [
         ("Q35 MCH", 0u8),
         ("NVMe", nvme_bdf.dev),
         ("RNG", platform.slot_plan.rng_bdf.dev),
-        ("Kosm-Bus", kosm_slot),
+        ("Guesthouse-Bus", bus_slot),
         ("gpupv-render", render_bdf.dev),
         ("xHCI", xhci_bdf.dev),
         ("ICH9 LPC", 31u8),
@@ -175,7 +175,7 @@ fn q35_windows11_hyperv_vmbus_and_gpupv_render_topology() {
     };
     assert_eq!(read_ecam(PciBdf::new(0, 0, 0), 0x00), Some(0x29c0_8086)); // Q35 MCH
     assert_eq!(read_ecam(nvme_bdf, 0x00), Some(0x0010_1b36)); // NVMe
-    assert_eq!(read_ecam(PciBdf::new(0, kosm_slot, 1), 0x00), Some(0x10f2_1af4)); // Kosm-Bus
+    assert_eq!(read_ecam(PciBdf::new(0, bus_slot, 1), 0x00), Some(0x10f2_1af4)); // Guesthouse-Bus
     assert_eq!(read_ecam(xhci_bdf, 0x00), Some(0x000d_1b36)); // xHCI
     assert_eq!(read_ecam(PciBdf::new(0, 31, 0), 0x00), Some(0x2918_8086)); // ICH9 LPC
     assert_eq!(read_ecam(render_bdf, 0x00), Some(0x2684_10de)); // gpupv-render configured VID:DID
@@ -189,7 +189,7 @@ fn q35_windows11_hyperv_vmbus_and_gpupv_render_topology() {
     assert_eq!(ahci_plan.gpupv_render_bdf, Some(render_bdf));
     let ahci_bdf = ahci_plan.ahci_bdf.expect("AHCI BDF with --xhci 0 and --cdrom");
     assert_ne!(ahci_bdf.dev, render_bdf.dev);
-    assert_ne!(ahci_bdf.dev, kosm_slot);
+    assert_ne!(ahci_bdf.dev, bus_slot);
     assert_ne!(ahci_bdf.dev, 31);
 
     // 5. Verify post-jail start_hyperv_workers + deterministic shutdown succeed cleanly.

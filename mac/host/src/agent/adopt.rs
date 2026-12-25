@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Adopting and watching machines whose VMM outlived a previous agent.
 
-use super::{Agent, PID_FILE, ending, id_of, kosm_helpers, lock, pause, webdav};
+use super::{Agent, PID_FILE, bus_helpers, ending, id_of, lock, pause, webdav};
 use crate::process::{self, Pid};
 use crate::snapshots;
 use crate::state::Status;
@@ -33,7 +33,7 @@ impl Agent {
                     self.end_leftover_host(&id, &run_dir);
                     self.end_leftover_vdec(&id, &run_dir);
                     self.stop_tpm(&run_dir);
-                    kosm_helpers::stop_leftovers(&run_dir);
+                    bus_helpers::stop_leftovers(&run_dir);
                     webdav::stop_leftover(&run_dir);
                     crate::rest::remove_note(&run_dir);
                 }
@@ -42,7 +42,7 @@ impl Agent {
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
             let found = ending::Found::now(&run_dir);
             // Read now: once the VMM is gone, these files may name the next run's.
-            let mut helpers = kosm_helpers::named(&run_dir);
+            let mut helpers = bus_helpers::named(&run_dir);
             helpers.extend(webdav::named(&run_dir));
             let status = pause::found(&id, &crate::vmm::control_socket_for_run_dir(&run_dir));
             let (run, ticket) = {

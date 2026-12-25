@@ -7,12 +7,12 @@
 use super::each_line;
 use super::sound::{CAMERA, HeardBy, Kind, Listener, Player, Room};
 use crate::events::{Event, Sink};
+use guesthouse_bus_host::camera::{HANDLES, IS_OFF, IS_ON};
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use guesthouse_hcs::host::gives_few_rights;
 use guesthouse_hcs::process::Process;
 use guesthouse_hcs::signed_in::at_the_console;
 use guesthouse_jail::windows::name_handles;
-use kosm_bus_host::camera::{HANDLES, IS_OFF, IS_ON};
-use kosm_bus_host::packet_pipe::PacketPipe;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};

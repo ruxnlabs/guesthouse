@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! A stand-in for `guesthouse-vmm` and `guesthouse-kosm-helper`, for testing the agent with no guest.
+//! A stand-in for `guesthouse-vmm` and `guesthouse-bus-helper`, for testing the agent with no guest.
 //! The program is for macOS; on any other system it does nothing, so the workspace builds everywhere.
 
 #[cfg(target_os = "macos")]

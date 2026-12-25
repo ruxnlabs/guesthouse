@@ -5,12 +5,12 @@ use super::super::bridge::{HyperVs, Plugged, Switch};
 use super::super::keeper::Beside;
 use super::*;
 
-use kosm_bus_host::net::{FramePush, NetHelperFrameBridge, NetHelperHandles};
+use guesthouse_bus_host::net::{FramePush, NetHelperFrameBridge, NetHelperHandles};
 use std::os::windows::io::{AsHandle, BorrowedHandle, FromRawHandle, IntoRawHandle};
 use windows_sys::Win32::System::Diagnostics::Debug::{DebugActiveProcess, DebugActiveProcessStop};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
 
-#[path = "../../../../../../mac/kosm-bus-host/src/net/switch_port/stand_in.rs"]
+#[path = "../../../../../../mac/guesthouse-bus-host/src/net/switch_port/stand_in.rs"]
 mod stand_in;
 
 const MAC: [u8; 6] = [0x00, 0x15, 0x5d, 1, 2, 3];

@@ -87,9 +87,11 @@ impl Launch {
                 return Some("VirtIO-FS requires a Linux guest.".into());
             }
             if let ShareWay::WebDav { program, key, .. } = &share.way {
-                let has_kosm_stream = self.kosm_bus && self.kosm_bus_services.stream;
-                if self.network.mode != crate::network::NetworkMode::Nat && !has_kosm_stream {
-                    return Some("Windows shared folders require NAT networking or Kosm-Bus stream.".into());
+                let has_bus_stream = self.guesthouse_bus && self.bus_services.stream;
+                if self.network.mode != crate::network::NetworkMode::Nat && !has_bus_stream {
+                    return Some(
+                        "Windows shared folders require NAT networking or Guesthouse-Bus stream.".into(),
+                    );
                 }
                 if !program.is_file() {
                     return Some(format!("the share helper {} is not there", program.display()));
