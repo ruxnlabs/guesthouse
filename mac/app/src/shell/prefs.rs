@@ -98,6 +98,11 @@ pub struct Prefs {
     pub show_screen_statistics: bool,
     pub fullscreen_monitor: String,
     pub shortcuts_on_focus: bool,
+    pub input_cmd_sends_ctrl: bool,
+    pub input_right_cmd_altgr: bool,
+    pub input_pc_keyboard: bool,
+    pub input_natural_scroll: bool,
+    pub input_scroll_speed_pct: i32,
     pub skipped_version: String,
     pub dismissed_alerts: HashSet<String>,
     /// The update channel the person chose: Some(true) nightly, Some(false) releases. None follows
@@ -119,6 +124,11 @@ impl Default for Prefs {
             show_screen_statistics: false,
             fullscreen_monitor: String::new(),
             shortcuts_on_focus: true,
+            input_cmd_sends_ctrl: false,
+            input_right_cmd_altgr: false,
+            input_pc_keyboard: false,
+            input_natural_scroll: true,
+            input_scroll_speed_pct: guesthouse_core::input_settings::DEFAULT_SCROLL_SPEED_PCT,
             skipped_version: String::new(),
             dismissed_alerts: HashSet::new(),
             nightly_updates: None,
@@ -146,6 +156,24 @@ impl Prefs {
         }
         prefs.shortcuts_on_focus =
             shell.defaults_get_bool(suite, "shortcutsOnFocus", prefs.shortcuts_on_focus);
+        use guesthouse_core::input_settings::{
+            INPUT_CMD_SENDS_CTRL_KEY, INPUT_NATURAL_SCROLL_KEY, INPUT_PC_KEYBOARD_KEY,
+            INPUT_RIGHT_CMD_ALTGR_KEY, INPUT_SCROLL_SPEED_PCT_KEY, InputSettings,
+        };
+        prefs.input_cmd_sends_ctrl =
+            shell.defaults_get_bool(suite, INPUT_CMD_SENDS_CTRL_KEY, prefs.input_cmd_sends_ctrl);
+        prefs.input_right_cmd_altgr =
+            shell.defaults_get_bool(suite, INPUT_RIGHT_CMD_ALTGR_KEY, prefs.input_right_cmd_altgr);
+        prefs.input_pc_keyboard =
+            shell.defaults_get_bool(suite, INPUT_PC_KEYBOARD_KEY, prefs.input_pc_keyboard);
+        prefs.input_natural_scroll =
+            shell.defaults_get_bool(suite, INPUT_NATURAL_SCROLL_KEY, prefs.input_natural_scroll);
+        let speed_raw = shell.defaults_get_int(
+            suite,
+            INPUT_SCROLL_SPEED_PCT_KEY,
+            i64::from(prefs.input_scroll_speed_pct),
+        );
+        prefs.input_scroll_speed_pct = InputSettings::clamp_scroll_speed_pct(speed_raw as i32);
         prefs
     }
 
@@ -165,6 +193,19 @@ impl Prefs {
         let mon = (!self.fullscreen_monitor.is_empty()).then_some(self.fullscreen_monitor.as_str());
         shell.defaults_set_string(suite, "fullscreenMonitor", mon);
         shell.defaults_set_bool(suite, "shortcutsOnFocus", self.shortcuts_on_focus);
+        use guesthouse_core::input_settings::{
+            INPUT_CMD_SENDS_CTRL_KEY, INPUT_NATURAL_SCROLL_KEY, INPUT_PC_KEYBOARD_KEY,
+            INPUT_RIGHT_CMD_ALTGR_KEY, INPUT_SCROLL_SPEED_PCT_KEY, InputSettings,
+        };
+        shell.defaults_set_bool(suite, INPUT_CMD_SENDS_CTRL_KEY, self.input_cmd_sends_ctrl);
+        shell.defaults_set_bool(suite, INPUT_RIGHT_CMD_ALTGR_KEY, self.input_right_cmd_altgr);
+        shell.defaults_set_bool(suite, INPUT_PC_KEYBOARD_KEY, self.input_pc_keyboard);
+        shell.defaults_set_bool(suite, INPUT_NATURAL_SCROLL_KEY, self.input_natural_scroll);
+        shell.defaults_set_int(
+            suite,
+            INPUT_SCROLL_SPEED_PCT_KEY,
+            i64::from(InputSettings::clamp_scroll_speed_pct(self.input_scroll_speed_pct)),
+        );
     }
 
     /// Reads per-machine `ScreenPrefs` keys (`ScreenSizing.swift`).

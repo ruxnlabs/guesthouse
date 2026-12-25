@@ -145,6 +145,14 @@ pub enum DisplaySwitch {
     AndroidPlay,
     /// Retina pixel-exact scaling (Mac `ScreenPrefs.sharp`).
     SharpRetina,
+    /// Map Command to Control for Windows/Linux desktop viewer mode (Mac).
+    CmdSendsCtrl,
+    /// Map Right Command to AltGr / Right Alt (Mac).
+    RightCmdAltGr,
+    /// PC keyboard bottom-row preset: Ctrl, Win, Alt, AltGr, Right Ctrl (Mac).
+    PcKeyboard,
+    /// Keep macOS natural scroll direction in the guest viewer (Mac).
+    NaturalScroll,
 }
 
 /// The Display area's rows of chips.
@@ -159,6 +167,8 @@ pub enum DisplayChoice {
     AndroidCard,
     /// Mac fullscreen target monitor.
     FullscreenMonitor,
+    /// Viewer scroll speed multiplier preset (Mac).
+    ScrollSpeed,
 }
 
 /// What the area's controls ask of the host, as `UiAction::Display`.

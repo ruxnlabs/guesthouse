@@ -218,15 +218,30 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
     assert_eq!(tabs.len(), 8);
     assert!(tabs.contains(&TabId::Apps));
 
-    // Display: toggle MatchWindow + SharpRetina + Fixed Resolution
+    // Display: toggle MatchWindow + SharpRetina + Fixed Resolution + Input ergonomics
     app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Display)));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::MatchWindow))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::ChooseScreenSize(1))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::ChooseRate(2))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::CmdSendsCtrl))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::RightCmdAltGr))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::NaturalScroll))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Choose(
+        guesthouse_ui::areas::display::DisplayChoice::ScrollSpeed,
+        4,
+    ))));
     let sp = Prefs::machine_screen(shell.as_ref(), true, "win11");
     assert!(!sp.follows_window);
     assert_eq!(sp.fixed_resolution, "2560x1440");
     assert_eq!(sp.fixed_refresh_hz, 120);
+    assert!(app.prefs.input_cmd_sends_ctrl);
+    assert!(app.prefs.input_right_cmd_altgr);
+    assert!(!app.prefs.input_natural_scroll);
+    assert_eq!(app.prefs.input_scroll_speed_pct, 200);
+    assert!(*shell.defaults_bool.lock().unwrap().get("inputCmdSendsCtrl").unwrap());
+    assert!(*shell.defaults_bool.lock().unwrap().get("inputRightCmdAltGr").unwrap());
+    assert!(!*shell.defaults_bool.lock().unwrap().get("inputNaturalScroll").unwrap());
+    assert_eq!(*shell.defaults_int.lock().unwrap().get("inputScrollSpeedPct").unwrap(), 200);
 
     // Devices & Hardware & Security & Startup
     app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Step(DevicesStepper::Cores, 2))));

@@ -6,15 +6,17 @@ use crate::chord::{
 };
 use crate::cursor::{CursorAppearance, GuestCursorGlyph, appearance, apps_appearance};
 use crate::ffi::{
-    GHScreenUIPtr, cstr, gh_screen_prefs_bool, gh_screen_ui_capture_pointer,
+    GHScreenUIPtr, cstr, gh_screen_prefs_bool, gh_screen_prefs_int, gh_screen_ui_capture_pointer,
     gh_screen_ui_make_first_responder, gh_screen_ui_query_view_metrics, gh_screen_ui_set_capture_badge,
     gh_screen_ui_set_cursor, gh_screen_ui_set_pointer_note, gh_screen_ui_set_toolbar_state,
 };
 use crate::pasteboard::Bridge;
 use crate::sizing::ScreenPrefs;
 use guesthouse_core::input::{Button, Fit, Input, ModifierChange, Pointer};
+use guesthouse_core::input_settings::{DEFAULT_SCROLL_SPEED_PCT, InputSettings};
 use guesthouse_core::link::Link;
 use guesthouse_core::scroll::{Gesture, Notches};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -174,11 +176,12 @@ fn paired_modifier(code: u16) -> Option<u16> {
 pub struct InputConn {
     pub input: Input,
     pub link: Arc<Link>,
+    remapped_held: HashMap<u16, u16>,
 }
 
 impl InputConn {
     pub fn open(qmp_path: PathBuf) -> Self {
-        Self { input: Input::default(), link: Arc::new(Link::open(qmp_path)) }
+        Self { input: Input::default(), link: Arc::new(Link::open(qmp_path)), remapped_held: HashMap::new() }
     }
 
     pub fn pointer(&mut self, x: f64, y: f64, vw: f64, vh: f64, pw: i32, ph: i32) -> Option<(u32, u32)> {
@@ -225,15 +228,34 @@ impl InputConn {
     }
 
     pub fn modifier(&mut self, code: u16, flag_on: bool) {
-        match self.input.modifier_change(code, flag_on) {
+        self.modifier_mapped(code, code, flag_on);
+    }
+
+    pub fn modifier_mapped(&mut self, physical_code: u16, mapped_code: u16, flag_on: bool) {
+        let target = if let Some(&held_mapped) = self.remapped_held.get(&physical_code) {
+            held_mapped
+        } else {
+            mapped_code
+        };
+        match self.input.modifier_change(target, flag_on) {
             ModifierChange::None => {}
-            ModifierChange::Key { qcode, linux, down } => self.link.send_key(qcode, linux, down),
+            ModifierChange::Key { qcode, linux, down } => {
+                if down {
+                    self.remapped_held.insert(physical_code, target);
+                } else {
+                    self.remapped_held.remove(&physical_code);
+                }
+                self.link.send_key(qcode, linux, down);
+            }
             ModifierChange::Tap { qcode, linux } => self.link.send_key_tap(qcode, linux),
         }
         // When the whole modifier family is up, release the paired key too in case sync_modifiers
         // pressed the opposite side from generic modifierFlags without device masks.
-        if !flag_on && let Some(peer) = paired_modifier(code) {
-            self.key(peer, false);
+        if !flag_on && let Some(peer) = paired_modifier(physical_code) {
+            let peer_target = self.remapped_held.remove(&peer).unwrap_or(peer);
+            if peer_target != target {
+                self.key(peer_target, false);
+            }
         }
     }
 
@@ -244,6 +266,7 @@ impl InputConn {
     }
 
     pub fn release_all(&mut self) {
+        self.remapped_held.clear();
         let (keys, buttons) = self.input.release_all_raw();
         self.link.send_release_all(&keys, &buttons);
     }
@@ -284,6 +307,7 @@ pub struct InputState {
     pub machine_name: String,
     pub system_name: String,
     pub note_seq: u64,
+    pub input_settings_override: Option<InputSettings>,
 }
 
 impl InputState {
@@ -291,6 +315,47 @@ impl InputState {
         let suite = ScreenPrefs::shared_suite().map(cstr);
         let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         unsafe { gh_screen_prefs_bool(sp, cstr(ScreenPrefs::SHORTCUTS_ON_FOCUS_KEY).as_ptr(), true) }
+    }
+
+    pub fn input_settings(&self) -> InputSettings {
+        if let Some(ov) = self.input_settings_override {
+            return ov;
+        }
+        let suite = ScreenPrefs::shared_suite().map(cstr);
+        let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        unsafe {
+            InputSettings {
+                cmd_sends_ctrl: gh_screen_prefs_bool(
+                    sp,
+                    cstr(ScreenPrefs::INPUT_CMD_SENDS_CTRL_KEY).as_ptr(),
+                    false,
+                ),
+                right_cmd_altgr: gh_screen_prefs_bool(
+                    sp,
+                    cstr(ScreenPrefs::INPUT_RIGHT_CMD_ALTGR_KEY).as_ptr(),
+                    false,
+                ),
+                pc_keyboard: gh_screen_prefs_bool(
+                    sp,
+                    cstr(ScreenPrefs::INPUT_PC_KEYBOARD_KEY).as_ptr(),
+                    false,
+                ),
+                natural_scroll: gh_screen_prefs_bool(
+                    sp,
+                    cstr(ScreenPrefs::INPUT_NATURAL_SCROLL_KEY).as_ptr(),
+                    true,
+                ),
+                scroll_speed_pct: InputSettings::clamp_scroll_speed_pct(gh_screen_prefs_int(
+                    sp,
+                    cstr(ScreenPrefs::INPUT_SCROLL_SPEED_PCT_KEY).as_ptr(),
+                    DEFAULT_SCROLL_SPEED_PCT,
+                )),
+            }
+        }
+    }
+
+    fn guest_is_macos(&self) -> bool {
+        self.machine_kind == "macos"
     }
 
     pub fn handle_capture(&mut self, ui: GHScreenUIPtr) {
@@ -400,6 +465,7 @@ impl InputState {
             return;
         }
         let g = Gesture::from_code(gesture);
+        let (dx, dy) = self.input_settings().transform_scroll(dx, dy);
         if self.apps_active && precise && crate::session::fine_wheel() {
             let (up, left) = self.fine_wheel.add(dx, dy, g);
             if (up, left) != (0, 0) && !crate::session::turn_wheel(up, left) {
@@ -460,12 +526,19 @@ impl InputState {
             self.handle_release(ui, false);
             return;
         }
+        let settings = self.input_settings();
+        let guest_macos = self.guest_is_macos();
         let flag = modifier_flag_for_key(code);
-        if flag == MOD_COMMAND && !Self::shortcuts_on_focus() && !self.pointer_taken {
+        if flag == MOD_COMMAND
+            && !Self::shortcuts_on_focus()
+            && !self.pointer_taken
+            && !settings.remaps_command_key(code, guest_macos)
+        {
             return;
         }
+        let mapped = settings.map_key(code, guest_macos);
         if let Some(conn) = self.conn.as_mut() {
-            conn.modifier(code, (flags & flag) != 0);
+            conn.modifier_mapped(code, mapped, (flags & flag) != 0);
         }
     }
 
@@ -475,7 +548,13 @@ impl InputState {
         if mods == (MOD_CONTROL | MOD_COMMAND) && (key_lower == "f" || key_lower == "g") {
             return false;
         }
-        if !Self::shortcuts_on_focus() && !self.pointer_taken && (mods & MOD_COMMAND) != 0 {
+        let settings = self.input_settings();
+        let guest_macos = self.guest_is_macos();
+        if !Self::shortcuts_on_focus()
+            && !self.pointer_taken
+            && (mods & MOD_COMMAND) != 0
+            && !settings.forwards_command_equivalents(guest_macos)
+        {
             return false;
         }
         self.transfers.input_may_change_target();
@@ -782,5 +861,57 @@ mod tests {
         state.transfers.arm_drop_watch_for_test();
         state.on_send_keys_index(0);
         assert!(state.transfers.target_changed_for_test());
+    }
+
+    #[test]
+    fn desktop_input_settings_remap_modifiers_and_release_cleanly_across_toggles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = InputState {
+            conn: Some(InputConn::open(tmp.path().join("input.sock"))),
+            captured: true,
+            machine_kind: "windows".into(),
+            input_settings_override: Some(InputSettings {
+                cmd_sends_ctrl: true,
+                right_cmd_altgr: true,
+                pc_keyboard: false,
+                natural_scroll: false,
+                scroll_speed_pct: 200,
+            }),
+            ..Default::default()
+        };
+        let ui = std::ptr::null_mut();
+
+        // Left Cmd -> Left Ctrl; Right Cmd -> AltGr (Right Alt).
+        state.on_flags_changed(ui, 0x37, MOD_COMMAND);
+        assert!(state.conn.as_ref().unwrap().input.is_key_held(0x3B));
+        assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x37));
+
+        state.on_flags_changed(ui, 0x36, MOD_COMMAND);
+        assert!(state.conn.as_ref().unwrap().input.is_key_held(0x3D));
+
+        // Even if the user toggles settings mid-hold, releasing physical keys releases what went down.
+        state.input_settings_override = Some(InputSettings::default());
+        state.on_flags_changed(ui, 0x37, MOD_COMMAND);
+        assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x3B));
+        state.on_flags_changed(ui, 0x36, 0);
+        assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x3D));
+
+        // PC keyboard preset: Left Option -> Left Meta, Left Cmd -> Left Alt, Right Option -> Right Ctrl.
+        state.input_settings_override = Some(InputSettings { pc_keyboard: true, ..Default::default() });
+        state.on_flags_changed(ui, 0x3A, MOD_OPTION);
+        assert!(state.conn.as_ref().unwrap().input.is_key_held(0x37));
+        state.on_flags_changed(ui, 0x3A, 0);
+        assert!(!state.conn.as_ref().unwrap().input.is_key_held(0x37));
+
+        // Natural scroll OFF + 200% speed inverts and doubles notches.
+        state.input_settings_override = Some(InputSettings {
+            natural_scroll: false,
+            scroll_speed_pct: 200,
+            ..Default::default()
+        });
+        let (dx, dy) = state.input_settings().transform_scroll(0.0, 15.0);
+        assert_eq!((dx, dy), (0.0, -30.0));
+        let notches = state.conn.as_mut().unwrap().input.scroll_notches(dx, dy, true, Gesture::During);
+        assert_eq!(notches.up, -1);
     }
 }

@@ -113,6 +113,9 @@ pub struct Answers<'a> {
     pub ui_language: Option<&'a str>,
     /// The Windows time zone name (`Pacific Standard Time`), or `None` for UTC.
     pub time_zone: Option<&'a str>,
+    /// Optional Windows `<InputLocale>` (`LANGID:KLID`, e.g. `0407:00000407`) matching the Mac's
+    /// active keyboard layout; `None` falls back to the installer locale.
+    pub keyboard_locale: Option<&'a str>,
     /// Whether to include the Lean Windows specialize step in `autounattend.xml`.
     pub lean: bool,
 }
@@ -146,14 +149,15 @@ const LOCALE: &str = "en-US";
 /// the Linux host has it. Its UI language is the one thing left to the installer when none is known:
 /// naming one the installer does not carry makes Setup stop, and a single-language installer
 /// shows no language page.
-fn international_core(ui_language: Option<&str>) -> String {
+fn international_core(ui_language: Option<&str>, keyboard_locale: Option<&str>) -> String {
     let ui = ui_language.map_or(String::new(), |language| {
         let language = escape(language);
         format!("<SetupUILanguage><UILanguage>{language}</UILanguage></SetupUILanguage><UILanguage>{language}</UILanguage>")
     });
+    let input = escape(keyboard_locale.unwrap_or(LOCALE));
     format!(
         r#"<component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      {ui}<InputLocale>{LOCALE}</InputLocale><SystemLocale>{LOCALE}</SystemLocale><UserLocale>{LOCALE}</UserLocale>
+      {ui}<InputLocale>{input}</InputLocale><SystemLocale>{LOCALE}</SystemLocale><UserLocale>{LOCALE}</UserLocale>
     </component>
     "#
     )
@@ -161,11 +165,12 @@ fn international_core(ui_language: Option<&str>) -> String {
 
 /// The component that settles OOBE's country, region and keyboard pages, matching the Linux and
 /// Windows hosts' answer files.
-fn oobe_international_core(ui_language: Option<&str>) -> String {
+fn oobe_international_core(ui_language: Option<&str>, keyboard_locale: Option<&str>) -> String {
     let locale = escape(ui_language.unwrap_or(LOCALE));
+    let input = escape(keyboard_locale.unwrap_or(ui_language.unwrap_or(LOCALE)));
     format!(
         r#"<component name="Microsoft-Windows-International-Core" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <InputLocale>{locale}</InputLocale><SystemLocale>{locale}</SystemLocale><UILanguage>{locale}</UILanguage><UserLocale>{locale}</UserLocale>
+      <InputLocale>{input}</InputLocale><SystemLocale>{locale}</SystemLocale><UILanguage>{locale}</UILanguage><UserLocale>{locale}</UserLocale>
     </component>
     "#
     )
@@ -333,8 +338,8 @@ fn answer_file(answers: &Answers, express: bool) -> String {
   </settings>
 </unattend>
 "#,
-        international = international_core(answers.ui_language),
-        oobe_international = oobe_international_core(answers.ui_language),
+        international = international_core(answers.ui_language, answers.keyboard_locale),
+        oobe_international = oobe_international_core(answers.ui_language, answers.keyboard_locale),
         computer = escape(answers.computer_name),
     )
 }

@@ -423,6 +423,24 @@
 - (void)selectDisplay:(NSMenuItem *)item {
     [self.preferences setObject:item.representedObject forKey:@"fullscreenMonitor"];
 }
+- (void)toggleInputPref:(NSMenuItem *)item {
+    NSString *key = item.representedObject;
+    if (!key.length) return;
+    BOOL fallback = [key isEqualToString:@"inputNaturalScroll"];
+    BOOL cur = ([self.preferences objectForKey:key] != nil) ? [self.preferences boolForKey:key] : fallback;
+    [self.preferences setBool:!cur forKey:key];
+}
+- (void)selectScrollSpeed:(NSMenuItem *)item {
+    [self.preferences setInteger:item.tag forKey:@"inputScrollSpeedPct"];
+}
+- (BOOL)inputBoolForKey:(NSString *)key fallback:(BOOL)fallback {
+    return ([self.preferences objectForKey:key] != nil) ? [self.preferences boolForKey:key] : fallback;
+}
+- (NSInteger)inputScrollSpeedPct {
+    id obj = [self.preferences objectForKey:@"inputScrollSpeedPct"];
+    NSInteger v = obj ? [self.preferences integerForKey:@"inputScrollSpeedPct"] : 100;
+    return (v <= 0) ? 100 : MAX(25, MIN(400, v));
+}
 - (void)onMinimize:(id)sender { (void)sender; if (_isFullscreen) [NSApp hide:nil]; else [self.window miniaturize:nil]; }
 - (void)onClose:(id)sender { (void)sender; [self.window performClose:nil]; }
 - (void)onToggleStats:(id)sender { (void)sender; if (_cb.on_toggle_stats) _cb.on_toggle_stats(_cb.ctx); }
@@ -463,6 +481,40 @@
     clip.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
     clip.target = self;
     clip.enabled = _hasInput && _cb.on_send_clipboard;
+
+    NSMenuItem *inputRoot = [[NSMenuItem alloc] initWithTitle:@"Input" action:nil keyEquivalent:@""];
+    NSMenu *inputSub = [[NSMenu alloc] initWithTitle:@"Input"];
+    inputSub.autoenablesItems = NO;
+    BOOL pcMode = [self inputBoolForKey:@"inputPcKeyboard" fallback:NO];
+    NSArray<NSArray *> *toggles = @[
+        @[@"Command Sends Control", @"inputCmdSendsCtrl", @NO, @(!pcMode)],
+        @[@"Right Command as AltGr", @"inputRightCmdAltGr", @NO, @(!pcMode)],
+        @[@"PC Keyboard Layout", @"inputPcKeyboard", @NO, @YES],
+        @[@"Natural Scrolling", @"inputNaturalScroll", @YES, @YES],
+    ];
+    for (NSArray *spec in toggles) {
+        NSMenuItem *it = [inputSub addItemWithTitle:spec[0] action:@selector(toggleInputPref:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = spec[1];
+        it.state = [self inputBoolForKey:spec[1] fallback:[spec[2] boolValue]] ? NSControlStateValueOn : NSControlStateValueOff;
+        it.enabled = [spec[3] boolValue];
+    }
+    NSMenuItem *speedRoot = [[NSMenuItem alloc] initWithTitle:@"Scroll Speed" action:nil keyEquivalent:@""];
+    NSMenu *speedSub = [[NSMenu alloc] initWithTitle:@"Scroll Speed"];
+    NSInteger curSpeed = [self inputScrollSpeedPct];
+    NSArray<NSArray *> *speeds = @[
+        @[@"0.5×", @50], @[@"0.75×", @75], @[@"1×", @100], @[@"1.5×", @150], @[@"2×", @200], @[@"3×", @300],
+    ];
+    for (NSArray *sp in speeds) {
+        NSMenuItem *it = [speedSub addItemWithTitle:sp[0] action:@selector(selectScrollSpeed:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = [sp[1] integerValue];
+        it.state = (curSpeed == it.tag) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    speedRoot.submenu = speedSub;
+    [inputSub addItem:speedRoot];
+    inputRoot.submenu = inputSub;
+    [menu addItem:inputRoot];
 
     NSMenuItem *displayRoot = [[NSMenuItem alloc] initWithTitle:@"Full Screen Display" action:nil keyEquivalent:@""];
     displayRoot.submenu = [[NSMenu alloc] initWithTitle:displayRoot.title];

@@ -131,10 +131,33 @@ pub fn set_field(app: &mut App, field: DisplayField, value: String) {
 }
 
 fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
-    if sw == DisplaySwitch::Overlay {
-        app.prefs.show_screen_statistics = !app.prefs.show_screen_statistics;
-        app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        return;
+    match sw {
+        DisplaySwitch::Overlay => {
+            app.prefs.show_screen_statistics = !app.prefs.show_screen_statistics;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            return;
+        }
+        DisplaySwitch::CmdSendsCtrl => {
+            app.prefs.input_cmd_sends_ctrl = !app.prefs.input_cmd_sends_ctrl;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            return;
+        }
+        DisplaySwitch::RightCmdAltGr => {
+            app.prefs.input_right_cmd_altgr = !app.prefs.input_right_cmd_altgr;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            return;
+        }
+        DisplaySwitch::PcKeyboard => {
+            app.prefs.input_pc_keyboard = !app.prefs.input_pc_keyboard;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            return;
+        }
+        DisplaySwitch::NaturalScroll => {
+            app.prefs.input_natural_scroll = !app.prefs.input_natural_scroll;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            return;
+        }
+        _ => {}
     }
     let mut sp = Prefs::machine_screen(app.shell.as_ref(), app.custom_support_dir, id);
     match sw {
@@ -147,12 +170,21 @@ fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
 }
 
 fn choose(app: &mut App, choice: DisplayChoice, idx: usize) {
-    if choice == DisplayChoice::FullscreenMonitor {
-        let mut names = vec![String::new()];
-        names.extend(app.shell.screen_names());
-        if let Some(name) = names.get(idx) {
-            app.prefs.fullscreen_monitor = name.clone();
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+    match choice {
+        DisplayChoice::FullscreenMonitor => {
+            let mut names = vec![String::new()];
+            names.extend(app.shell.screen_names());
+            if let Some(name) = names.get(idx) {
+                app.prefs.fullscreen_monitor = name.clone();
+                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            }
         }
+        DisplayChoice::ScrollSpeed => {
+            if let Some(&pct) = guesthouse_core::input_settings::SCROLL_SPEED_PRESETS.get(idx) {
+                app.prefs.input_scroll_speed_pct = pct;
+                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            }
+        }
+        _ => {}
     }
 }

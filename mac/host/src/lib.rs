@@ -31,6 +31,7 @@ pub mod guest_manage;
 pub mod idle;
 pub mod input;
 pub mod input_ring;
+pub mod input_settings;
 pub mod install;
 pub mod keyboard_layout;
 pub mod keys;
