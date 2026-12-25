@@ -433,4 +433,26 @@ mod tests {
         assert_eq!(hostmem.gpa(), 0);
         assert!(bypass.hostmem.is_some());
     }
+
+    #[test]
+    fn reset_stops_running_dylib_consumer_and_releases_display() {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicUsize;
+
+        static STOPPED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn record_stop(_host: *mut c_void) {
+            STOPPED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 0x1_0000);
+        let mut bypass = Bypass::new(Taker::Stub, memory.clone(), Arc::new(|| {}), None);
+        bypass.running = Some(Consumer::Dylib(dylib::Running::for_clock_test(memory, record_stop, None)));
+        bypass.taken.set(true);
+        assert!(bypass.display_taken());
+
+        bypass.reset();
+        assert_eq!(STOPPED.load(Ordering::SeqCst), 1);
+        assert!(bypass.running.is_none());
+        assert!(!bypass.display_taken());
+    }
 }

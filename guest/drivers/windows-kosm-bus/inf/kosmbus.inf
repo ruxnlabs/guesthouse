@@ -24,9 +24,9 @@ DefaultDestDir = 13
 kosmbus.sys = 1
 
 [Manufacturer]
-%ruxn% = ruxn, NTarm64
+%ruxn% = ruxn, NTarm64.10.0...16299
 
-[ruxn.NTarm64]
+[ruxn.NTarm64.10.0...16299]
 %KosmBusDesc% = KosmBus_Install, PCI\VEN_1AF4&DEV_10F2&SUBSYS_4B425258
 %KosmBusDesc% = KosmBus_Install, PCI\VEN_1AF4&DEV_10F2
 

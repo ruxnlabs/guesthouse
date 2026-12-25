@@ -49,9 +49,9 @@ static NTSTATUS check_ids(RUXNWDDM_ADAPTER *a)
 }
 
 // Translated PCI memory descriptors follow the implemented BARs in order.
-// Match BAR 4 by its exact 32 KiB size (KOSM_BAR_BYTES) so an optional
-// BAR 2 host-memory window or expansion ROM is skipped. An MSI capability
-// is represented by one interrupt descriptor.
+// Match BAR 4 by its exact 32 KiB size (KOSM_BAR_BYTES) and capture an
+// optional >=256 MiB BAR 2 host-memory window (CmResourceTypeMemory or
+// CmResourceTypeMemoryLarge). An MSI capability is one interrupt descriptor.
 static void find_resources(RUXNWDDM_ADAPTER *a)
 {
 	PCM_RESOURCE_LIST list = a->device_info.TranslatedResourceList;
@@ -61,6 +61,8 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 
 	a->kosm_phys.QuadPart = 0;
 	a->kosm_length = a->interrupt_messages = 0;
+	a->hostmem_phys.QuadPart = 0;
+	a->hostmem_length = 0;
 	if (!list || list->Count == 0)
 		return;
 	partial = &list->List[0].PartialResourceList;
@@ -69,12 +71,20 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 
 		switch (d->Type) {
 		case CmResourceTypeMemory:
-			if (!a->kosm_length && d->u.Memory.Length == KOSM_BAR_BYTES) {
-				a->kosm_phys = d->u.Memory.Start;
-				a->kosm_length = d->u.Memory.Length;
+		case CmResourceTypeMemoryLarge: {
+			ULONGLONG start = 0;
+			ULONGLONG len = RtlCmDecodeMemIoResource(d, &start);
+
+			if (!a->kosm_length && len == KOSM_BAR_BYTES) {
+				a->kosm_phys.QuadPart = (LONGLONG)start;
+				a->kosm_length = (ULONG)len;
+			} else if (!a->hostmem_length && len >= KOSM_HOSTMEM_MIN) {
+				a->hostmem_phys.QuadPart = (LONGLONG)start;
+				a->hostmem_length = len;
 			}
 			memory_seen++;
 			break;
+		}
 		case CmResourceTypeInterrupt:
 			if (d->Flags & CM_RESOURCE_INTERRUPT_MESSAGE)
 				a->interrupt_messages++;
@@ -87,6 +97,8 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 	ruxnwddm_record_ulong(L"InterruptMessages", a->interrupt_messages);
 	ruxnwddm_record_ulong64(L"Bar4Address", (ULONG64)a->kosm_phys.QuadPart);
 	ruxnwddm_record_ulong(L"Bar4Length", a->kosm_length);
+	ruxnwddm_record_ulong64(L"Bar2Address", (ULONG64)a->hostmem_phys.QuadPart);
+	ruxnwddm_record_ulong64(L"Bar2Length", a->hostmem_length);
 }
 
 // The ROM writes FB_MODE to show the image. Only FB_SIZE can be read

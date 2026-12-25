@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Host memory budgeting, BAR 2 hostmem/host-swap overrides, and Kosmodrom startup/input options.
 
-use super::{LINUX, Launch};
+use super::{LINUX, Launch, WINDOWS};
 use std::path::Path;
 
 /// Environment variable overriding `Launch::host_swap_mb` in development/lane tests.
@@ -20,9 +20,9 @@ pub const KOSM_ROM_FILE: &str = "kosmfb.rom";
 /// Kosmodrom's half on the Mac, beside `guesthouse-pvg-host` (`mac/build-kosm-host.sh`).
 pub const KOSM_DYLIB: &str = "libkosm_host.dylib";
 
-/// Default BAR 2 shared hostmem size in MiB for Linux machines when QEMU supports `hostmem-size=`.
+/// Default BAR 2 shared hostmem size in MiB for Kosmodrom guests when the VMM supports `hostmem-size=`.
 pub const DEFAULT_HOSTMEM_MB: u64 = 2048;
-/// Environment variable overriding the Linux BAR 2 hostmem size in MiB (`0` disables it).
+/// Environment variable overriding the BAR 2 hostmem size in MiB (`0` disables it).
 pub const HOSTMEM_ENV: &str = "GUESTHOUSE_HOSTMEM_MB";
 /// Total Mac RAM threshold (16 GiB) at or below which automatic BAR 2 hostmem is capped conservatively.
 pub const COMPACT_HOST_RAM_MB: u64 = 16 * 1024;
@@ -38,8 +38,8 @@ fn dev_env(name: &str) -> Option<String> {
     crate::environment::development(name)?.into_string().ok()
 }
 
-/// Resolves the BAR 2 hostmem size in MiB for a machine of `kind` given whether QEMU supports
-/// `hostmem-size=`. Always `0` for non-Linux machines (including Windows).
+/// Resolves the BAR 2 hostmem size in MiB for a machine of `kind` given whether the VMM supports
+/// `hostmem-size=`. Enabled for Linux and Windows Kosmodrom guests; `0` for other kinds.
 pub fn hostmem_mb_for(kind: &str, qemu_supports_hostmem: bool) -> u64 {
     hostmem_mb_with_override(kind, qemu_supports_hostmem, dev_env(HOSTMEM_ENV).as_deref())
 }
@@ -57,7 +57,7 @@ pub(super) fn hostmem_mb_with_override(
     qemu_supports_hostmem: bool,
     env_override: Option<&str>,
 ) -> u64 {
-    if kind != LINUX || !qemu_supports_hostmem {
+    if !matches!(kind, LINUX | WINDOWS) || !qemu_supports_hostmem {
         return 0;
     }
     parse_hostmem_override(env_override).unwrap_or(DEFAULT_HOSTMEM_MB)
@@ -134,7 +134,7 @@ pub fn budget_for_launch_with_override(
 ) -> MemoryBudget {
     let reserve_mb = HOST_MEMORY_RESERVE_MB.min(host_ram_mb / 2);
     let safe_budget_mb = host_ram_mb.saturating_sub(reserve_mb);
-    let (hostmem_bar2_mb, hostmem_scaled) = if kind != LINUX || !qemu_supports_hostmem {
+    let (hostmem_bar2_mb, hostmem_scaled) = if !matches!(kind, LINUX | WINDOWS) || !qemu_supports_hostmem {
         (0, false)
     } else if let Some(explicit) = explicit_hostmem_mb.filter(|&mb| mb > 0) {
         (explicit, false)

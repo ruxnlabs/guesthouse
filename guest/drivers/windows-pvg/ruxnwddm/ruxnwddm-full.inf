@@ -40,9 +40,9 @@ ruxnvk32_icd.json = 1
 ruxngl32.dll     = 1
 
 [Manufacturer]
-%ruxn% = ruxn, NTarm64
+%ruxn% = ruxn, NTarm64.10.0...16299
 
-[ruxn.NTarm64]
+[ruxn.NTarm64.10.0...16299]
 %KosmDesc%   = ruxnwddm_Install, PCI\VEN_1AF4&DEV_10F1
 
 ; Display drivers must name a feature score, by which Windows ranks them (a

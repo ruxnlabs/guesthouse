@@ -202,6 +202,8 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 			umd_inner_wait(dev);
 			umd_sync_release_all(dev);
 		}
+		if (shown && shown->surface_token)
+			umd_surfsync_publish_write(shown->surface_token);
 	}
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;

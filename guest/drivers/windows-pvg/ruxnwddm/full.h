@@ -237,6 +237,8 @@ NTSTATUS ruxnwddm_destroy_device(RUXNWDDM_DEVICE *dev);
 NTSTATUS ruxnwddm_create_context(RUXNWDDM_DEVICE *dev, DXGKARG_CREATECONTEXT *args);
 NTSTATUS ruxnwddm_destroy_context(RUXNWDDM_CONTEXT *ctx);
 NTSTATUS ruxnwddm_create_process(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEPROCESS *args);
+NTSTATUS ruxnwddm_destroy_process(RUXNWDDM_ADAPTER *a, HANDLE process);
+void kosm_wake_stuck_contexts(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_fence_init(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_submit_virtual(RUXNWDDM_ADAPTER *a, const DXGKARG_SUBMITCOMMANDVIRTUAL *args);
 NTSTATUS ruxnwddm_submit(RUXNWDDM_ADAPTER *a, const DXGKARG_SUBMITCOMMAND *args);

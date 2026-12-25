@@ -369,7 +369,6 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
         ["--disk-controller", "nvme"],
         ["--disk-serial", "win0"],
         ["--pvg-slot", "0x06"],
-        ["--pvg-hostmem-mb", "0"],
         ["--pvg-kosm-only", "1"],
         ["--kosm-bus", "input+stream+audio"],
         ["--tso", "0"],
@@ -379,6 +378,9 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
         assert!(emitted.windows(2).any(|w| w == pair), "missing {pair:?} in {emitted:?}");
     }
     assert!(emitted.windows(2).any(|w| w[0] == "--pvg-socket" && w[1].ends_with("/host.sock")));
+    assert!(
+        emitted.windows(2).any(|w| w[0] == "--pvg-hostmem-mb" && w[1].parse::<u64>().unwrap_or(0) >= 256)
+    );
     assert!(emitted.windows(2).any(|w| w[0] == "--net-helper-sock" && w[1].ends_with("/net-sup.sock")));
     assert!(emitted.windows(2).any(|w| w[0] == "--audio-helper-sock" && w[1].ends_with("/audio-sup.sock")));
     let win_net_args: Vec<String> = fs::read_to_string(run_dir.join("fake-net-helper.args"))

@@ -36,10 +36,11 @@ C_ASSERT(RUXNWDDM_UMD_KOSM_MESH_VERSION >> 16 == KOSM_VERSION_MAJOR);
 
 static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 {
+	UNREFERENCED_PARAMETER(a);
 	// The structure grows with the interface version, and Windows passes
 	// the one for the version this driver registered: zero what it gave.
 	RtlZeroMemory(caps, size);
-	caps->WDDMVersion = ruxnwddm_hdr_timings && kosm_hdr10_scanout(a) ? DXGKDDI_WDDMv2_5 : DXGKDDI_WDDMv2_2;
+	caps->WDDMVersion = ruxnwddm_hdr_timings ? DXGKDDI_WDDMv2_5 : DXGKDDI_WDDMv2_2;
 	caps->InterruptMessageNumber = RUXNWDDM_MSG_KOSM;
 	caps->HighestAcceptableAddress.QuadPart = -1;
 	caps->MemoryManagementCaps.VirtualAddressingSupported = 1;

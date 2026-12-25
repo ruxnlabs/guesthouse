@@ -501,6 +501,15 @@ void kosm_dpc(RUXNWDDM_KOSM *kosm)
 		return;
 	}
 
+	// Dekker pair with the host's IRQ coalescer (KOSM_FEATURE_IRQ_ARMED):
+	// re-arm irq_state with a full barrier BEFORE draining reap, ctx_wait,
+	// display, or flip/video wakeups so any completion published after
+	// this store sees KOSM_IRQ_ARMED and raises a new MSI.
+	if (kosm->irq_armed) {
+		InterlockedExchange((volatile LONG *)&kosm->kb->irq_state, KOSM_IRQ_ARMED);
+		KeMemoryBarrier();
+	}
+
 	KeAcquireSpinLock(&kosm->reap_lock, &irql);
 	reap_nonempty = !IsListEmpty(&kosm->reap_regions) || !IsListEmpty(&kosm->reap_ctxs) ||
 		!IsListEmpty(&kosm->pending_closes);
@@ -651,12 +660,20 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a)
 		pool_init(kosm);
 	else
 		ruxnwddm_record_ulong(L"KosmPoolMiBActual", 0);
+	kosm_hostmem_init(kosm);
 	kosm_display_init(kosm);
 	kosm_surfaces_init(kosm);
+	kosm->irq_armed = ((*(volatile ULONG *)&kosm->dev->caps.features & KOSM_FEATURE_IRQ_ARMED) != 0 &&
+			   ruxnwddm_record_read_default(L"KosmIrqArmed", 1) != 0);
+	if (kosm->irq_armed) {
+		InterlockedExchange((volatile LONG *)&kosm->kb->irq_state, KOSM_IRQ_ARMED);
+		KeMemoryBarrier();
+	}
 	a->kosm = kosm;
 	ruxnwddm_record_ulong(L"KosmReady", 1);
 	ruxnwddm_record_ulong(L"KosmHelperVersion", kosm->helper_version);
 	ruxnwddm_record_ulong(L"KosmPagesEnabled", kosm->pages_enabled ? 1 : 0);
+	ruxnwddm_record_ulong(L"KosmIrqArmed", kosm->irq_armed ? 1 : 0);
 	return STATUS_SUCCESS;
 
 no_kosm:
@@ -687,6 +704,11 @@ void kosm_stop(RUXNWDDM_ADAPTER *a)
 	KeCancelTimer(&kosm->reap_timer);
 	KeReleaseSpinLock(&kosm->reap_lock, irql);
 	kosm_display_release(a);
+	if (kosm->irq_armed) {
+		kosm->irq_armed = FALSE;
+		InterlockedExchange((volatile LONG *)&kosm->kb->irq_state, KOSM_IRQ_LEGACY);
+		KeMemoryBarrier();
+	}
 	a->kosm = NULL;
 	KeFlushQueuedDpcs();
 
@@ -711,6 +733,7 @@ void kosm_stop(RUXNWDDM_ADAPTER *a)
 	KeReleaseSpinLock(&kosm->ctx_lock, irql);
 
 	reap_run(kosm);
+	kosm_hostmem_stop(kosm);
 	if (kosm->reap_item) {
 		IoFreeWorkItem(kosm->reap_item);
 		kosm->reap_item = NULL;

@@ -99,8 +99,8 @@
 
 #define ASYNC_MOST_MARKS	16	// as DXMT's 32 command buffers a queue, two a submit
 #define ASYNC_PENDING_WRITES	32
-#define ASYNC_TIMEOUT_MS	10000	// as umd12_queue_drain's wait
-#define ASYNC_STOP_MS		30000
+#define ASYNC_TIMEOUT_MS	8000	// sane production TDR bound (configurable via RUXNUMD_TIMEOUT_MS)
+#define ASYNC_STOP_MS		8000
 
 BOOL umd12_async_on;
 
@@ -411,6 +411,11 @@ void umd12_async_release_write(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mar
 
 	if (!token)
 		return;
+	if (umd_surfsync_gpu_enabled()) {
+		umd_surfsync_publish_write(token);
+		umd_surfsync_write_end(token);
+		return;
+	}
 	if (!a || !q->internal_fence || ID3D12Fence_GetCompletedValue(q->internal_fence) >= mark_v) {
 		umd_surfsync_write_end(token);
 		return;

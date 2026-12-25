@@ -22,9 +22,9 @@ DefaultDestDir = 13
 kosmnet.sys = 1
 
 [Manufacturer]
-%ruxn% = ruxn, NTarm64
+%ruxn% = ruxn, NTarm64.10.0...16299
 
-[ruxn.NTarm64]
+[ruxn.NTarm64.10.0...16299]
 %KosmNetDesc% = KosmNet_Install, KOSMBUS\NET
 
 [KosmNet_Install.NT]
