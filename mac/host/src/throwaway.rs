@@ -277,6 +277,9 @@ mod tests {
         cleanup_after_stop(&machines, "temp", &run_dir, true);
         assert!(!machines.join("temp").exists());
         assert!(!run_dir.exists());
-        assert!(!root.0.join("kosm/machines/temp").exists(), "stopped self-deleting copy must prune kosm cache");
+        assert!(
+            !root.0.join("kosm/machines/temp").exists(),
+            "stopped self-deleting copy must prune kosm cache"
+        );
     }
 }

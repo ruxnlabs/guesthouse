@@ -32,10 +32,11 @@ fn main() -> std::process::ExitCode {
                     })
                     .ok_or_else(|| "cannot locate Guesthouse support folder".to_owned());
                 support.and_then(|dir| {
-                    guesthouse_pvg_host::sandbox::cache_key::promote_vm_archive_to_shared(&dir, &vm_id)
-                        .map(|bytes| {
+                    guesthouse_pvg_host::sandbox::cache_key::promote_vm_archive_to_shared(&dir, &vm_id).map(
+                        |bytes| {
                             eprintln!("pvg-host: promoted {bytes}-byte pipeline archive for {vm_id}");
-                        })
+                        },
+                    )
                 })
             }
             None => Err("--promote-archive wants a VM id".to_owned()),

@@ -88,11 +88,7 @@ impl GpuCacheFingerprint {
             return None;
         }
         let read_cstr = |buf: &[u8]| -> String {
-            CStr::from_bytes_until_nul(buf)
-                .ok()
-                .and_then(|s| s.to_str().ok())
-                .unwrap_or("unknown")
-                .to_owned()
+            CStr::from_bytes_until_nul(buf).ok().and_then(|s| s.to_str().ok()).unwrap_or("unknown").to_owned()
         };
         Some(Self {
             family: read_cstr(&family),
@@ -109,7 +105,8 @@ impl GpuCacheFingerprint {
         let os = sanitize_segment(&self.os_build, "os", 16);
         let m4_tag = if self.metal4 { "-m4" } else { "" };
 
-        let mut payload = Vec::with_capacity(self.family.len() + self.device_name.len() + self.os_build.len() + 8);
+        let mut payload =
+            Vec::with_capacity(self.family.len() + self.device_name.len() + self.os_build.len() + 8);
         payload.extend_from_slice(self.family.as_bytes());
         payload.push(0);
         payload.push(u8::from(self.metal4));
@@ -266,8 +263,8 @@ pub fn promote_archive_to_shared(
 /// Convenience helper for host promotion of `vm_id`'s active GPU-keyed archive to the shared cache.
 pub fn promote_vm_archive_to_shared(support_dir: &Path, vm_id: &str) -> Result<u64, String> {
     let key = current_cache_key();
-    let src = vm_keyed_archive_path(support_dir, vm_id, &key)
-        .ok_or_else(|| "invalid cache key".to_owned())?;
+    let src =
+        vm_keyed_archive_path(support_dir, vm_id, &key).ok_or_else(|| "invalid cache key".to_owned())?;
     promote_archive_to_shared(&src, support_dir, &key, verify_mtl4_archive)
 }
 
@@ -320,10 +317,7 @@ fn open_trusted_regular_file(path: &Path) -> io::Result<(File, u64)> {
     }
     let size = meta.len();
     if size == 0 || size > MAX_SHARED_ARCHIVE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("archive size {size} out of bounds"),
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("archive size {size} out of bounds")));
     }
     Ok((file, size))
 }
@@ -338,9 +332,7 @@ fn atomic_stage_file(
     let tmp_path = dst_dir.join(format!(".archive.{}.{seq}.tmp", std::process::id()));
 
     let mut cloned = false;
-    if allow_clonefile
-        && let Ok(c_tmp) = CString::new(tmp_path.as_os_str().as_bytes())
-    {
+    if allow_clonefile && let Ok(c_tmp) = CString::new(tmp_path.as_os_str().as_bytes()) {
         // SAFETY: `src_file` is an open, O_NOFOLLOW-verified regular file descriptor and `c_tmp`
         // is NUL-terminated. `fclonefileat` with `CLONE_NOFOLLOW` eliminates path TOCTOU.
         if unsafe { fclonefileat(src_file.as_raw_fd(), libc::AT_FDCWD, c_tmp.as_ptr(), CLONE_NOFOLLOW) } == 0
@@ -437,7 +429,9 @@ mod tests {
 
     #[test]
     fn cache_key_validator_rejects_traversal_and_reserved_names() {
-        for bad in ["", ".", "..", "../etc", "metal-cache", "default", "a-b", "Apple10-m4-27d12-abcd", "a--b-c"] {
+        for bad in
+            ["", ".", "..", "../etc", "metal-cache", "default", "a-b", "Apple10-m4-27d12-abcd", "a--b-c"]
+        {
             assert!(!is_valid_cache_key(bad), "must reject {bad:?}");
         }
         assert!(is_valid_cache_key("apple10-m4-27d12-0123abcd"));

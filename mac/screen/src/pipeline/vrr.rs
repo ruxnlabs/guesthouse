@@ -247,18 +247,14 @@ impl AdaptivePacer {
         sorted[..self.window_len].copy_from_slice(&self.window[..self.window_len]);
         sorted[..self.window_len].sort_by(|a, b| a.total_cmp(b));
         let mid = self.window_len / 2;
-        if self.window_len.is_multiple_of(2) {
-            (sorted[mid - 1] + sorted[mid]) * 0.5
-        } else {
-            sorted[mid]
-        }
+        if self.window_len.is_multiple_of(2) { (sorted[mid - 1] + sorted[mid]) * 0.5 } else { sorted[mid] }
     }
 
     fn emit_update(&mut self, now_secs: f64, force_rate: bool) -> VrrUpdate {
         let target = self.current_target();
-        let min_duration_changed =
-            (target.min_duration_secs - self.last_sent_min_duration).abs() >= MIN_DURATION_EPSILON_SECS
-                || ((target.min_duration_secs == 0.0) != (self.last_sent_min_duration == 0.0));
+        let min_duration_changed = (target.min_duration_secs - self.last_sent_min_duration).abs()
+            >= MIN_DURATION_EPSILON_SECS
+            || ((target.min_duration_secs == 0.0) != (self.last_sent_min_duration == 0.0));
         if min_duration_changed {
             self.last_sent_min_duration = target.min_duration_secs;
         }

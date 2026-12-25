@@ -578,9 +578,8 @@ fn t_jail_pvg_shared_mtl4_archive_seed_and_sandbox_isolation() {
     if fp.metal4 {
         let built_archive = build_dir.join("probe.mtl4archive");
         assert!(built_archive.is_file(), "expected real MTL4 archive from probe ({probe_info})");
-        let promoted =
-            promote_archive_to_shared(&built_archive, &support, &gpu_key, verify_mtl4_archive)
-                .expect("verified real MTL4 archive must promote atomically");
+        let promoted = promote_archive_to_shared(&built_archive, &support, &gpu_key, verify_mtl4_archive)
+            .expect("verified real MTL4 archive must promote atomically");
         assert!(promoted > 0);
         assert_eq!(
             seed_vm_archive_from_shared(&support, "vm-clone", &gpu_key),
@@ -600,10 +599,7 @@ fn t_jail_pvg_shared_mtl4_archive_seed_and_sandbox_isolation() {
     if fp.metal4 {
         let seeded_path = vm_keyed_archive_path(&support, "vm-clone", &gpu_key).unwrap();
         let seeded_real = vm_clone_real.join(&gpu_key).join(seeded_path.file_name().unwrap());
-        assert!(
-            verify_mtl4_archive(&seeded_real),
-            "seeded MTL4Archive must open inside Seatbelt sandbox"
-        );
+        assert!(verify_mtl4_archive(&seeded_real), "seeded MTL4Archive must open inside Seatbelt sandbox");
         // Shared archive folder must remain strictly inaccessible inside Seatbelt.
         assert!(refused(fs::read_dir(&shared_real)), "VM must not list shared archive dir");
         assert!(

@@ -436,7 +436,8 @@ mod tests {
         fs::create_dir_all(src_kosm.join(bad_key)).unwrap();
         let secret = root.0.join("secret.bin");
         fs::write(&secret, b"secret").unwrap();
-        std::os::unix::fs::symlink(&secret, src_kosm.join(bad_key).join("kosm-pipelines.mtl4archive")).unwrap();
+        std::os::unix::fs::symlink(&secret, src_kosm.join(bad_key).join("kosm-pipelines.mtl4archive"))
+            .unwrap();
 
         let copy_id = duplicate(&machines, "win", "Warm Clone", false).unwrap();
         let dst_kosm = root.0.join("kosm/machines").join(&copy_id);
