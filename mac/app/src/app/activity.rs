@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The Activity Log on a machine's Overview (#997): the last lines of what was written about the
-//! machine, the agent's lines for it from `Run/agent.log` and the VMM's own from
-//! `Run/<id>/vmm.log` (native `guesthouse-vmm`) or `Run/<id>/qemu.log`, beside the graphics
-//! process's `host.out` and the screen's `screen.log`, which the card's Show in Finder reaches.
+//! machine, the agent's lines for it from `Run/agent.log` and `guesthouse-vmm`'s own from
+//! `Run/<id>/vmm.log`, beside the graphics process's `host.out` and the screen's `screen.log`,
+//! which the card's Show in Finder reaches.
 //!
 //! Cheap on purpose: only the shown machine's files are read, only while its Overview is shown,
 //! only the end of each (a bounded number of bytes, never the whole file), and only again when a
@@ -15,12 +15,12 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// How much of the end of QEMU's log is read.
-pub const QEMU_TAIL_BYTES: u64 = 16 * 1024;
+/// How much of the end of `vmm.log` (`guesthouse-vmm`) is read.
+pub const VMM_TAIL_BYTES: u64 = 16 * 1024;
 /// How much of the end of the agent's log is read; its lines are about every machine.
 pub const AGENT_TAIL_BYTES: u64 = 64 * 1024;
-/// How many of QEMU's last lines are shown.
-pub const QEMU_LINES: usize = 40;
+/// How many of `guesthouse-vmm`'s last lines are shown.
+pub const VMM_LINES: usize = 40;
 /// How many of the agent's last lines for the machine are shown.
 pub const AGENT_LINES: usize = 20;
 /// A line longer than this is cut, so one runaway line does not fill the card.
@@ -60,7 +60,7 @@ impl ActivityTails {
         let agent_log = guesthouse_core::agent_log::path(support);
         let (vm_log, vm_label) = vm_log_path(run_dir);
         let agent = self.tail(&agent_log, AGENT_TAIL_BYTES);
-        let vm = self.tail(&vm_log, QEMU_TAIL_BYTES);
+        let vm = self.tail(&vm_log, VMM_TAIL_BYTES);
         // Only the two files shown now are kept.
         self.kept.borrow_mut().retain(|tail| tail.path == agent_log || tail.path == vm_log);
 
@@ -70,7 +70,7 @@ impl ActivityTails {
         }
         if let Some(text) = vm {
             let lines = text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty());
-            out.extend(last(lines, QEMU_LINES).map(|line| format!("{vm_label}: {}", cut(line))));
+            out.extend(last(lines, VMM_LINES).map(|line| format!("{vm_label}: {}", cut(line))));
         }
         out
     }
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn the_end_of_a_long_log_starts_at_a_whole_line_and_is_bounded() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("qemu.log");
+        let path = tmp.path().join("vmm.log");
         let text: String = (0..5000).map(|n| format!("line {n}\n")).collect();
         fs::write(&path, &text).unwrap();
         let end = read_end(&path, text.len() as u64, 1024).unwrap();

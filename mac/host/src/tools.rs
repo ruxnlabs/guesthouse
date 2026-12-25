@@ -285,7 +285,8 @@ impl Programs {
             qemu: path(Tool::Qemu.environment()),
             native_vmm: path(Tool::NativeVmm.environment()).or_else(|| bundled_if_file(Tool::NativeVmm)),
             bus_helper: Tool::BusHelper.environment_path(&env).or_else(|| bundled_if_file(Tool::BusHelper)),
-            rmhost: path(Tool::Rmhost.environment()),
+            // An adopted CLI start has no app request naming its remote-view helper.
+            rmhost: path(Tool::Rmhost.environment()).or_else(|| bundled_if_file(Tool::Rmhost)),
             pvg_host: path(Tool::PvgHost.environment()),
             share: path(Tool::Share.environment()).or_else(|| bundled_if_file(Tool::Share)),
             vdec: path(Tool::Vdec.environment()).or_else(|| bundled_if_file(Tool::Vdec)),
@@ -704,6 +705,17 @@ mod tests {
         assert_eq!(chosen.driver_dir, Some(PathBuf::from("/e/driver")));
         assert_eq!(chosen.firmware_dir, Some(PathBuf::from("/e/firmware")));
         assert!(chosen.fake_install);
+    }
+
+    #[test]
+    fn an_unsigned_agent_can_resume_sharing_with_its_bundled_rmhost() {
+        let dir = Scratch::new("adopt-share");
+        let exe = dir.0.join("Contents/MacOS/guesthouse-agent");
+        let helpers = dir.0.join("Contents/Helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        let rmhost = dir.file("Contents/Helpers/rmhost");
+        assert_eq!(Programs::choose(false, Some(&exe), |_| None).rmhost, Some(rmhost));
+        assert_eq!(Programs::choose(false, Some(&exe), environment).rmhost, Some("/e/rmhost".into()));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 # exiting cleanly when no host-swap device is present.
 [Unit]
 Description=Guesthouse: activate paravirtual host-swap device
-After=systemd-udev-trigger.service swap.target local-fs.target
+After=systemd-udev-trigger.service swap.target dev-zram0.swap systemd-zram-setup@zram0.service local-fs.target
 Before=display-manager.service
 
 [Service]

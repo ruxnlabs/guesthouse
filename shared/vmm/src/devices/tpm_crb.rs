@@ -10,7 +10,7 @@ mod nv;
 mod p256;
 #[cfg(windows)]
 mod process;
-mod proto;
+pub(super) mod proto;
 mod sessions;
 mod state_file;
 mod storage;
@@ -113,7 +113,7 @@ const CRB_CTRL_START_INVOKE: u32 = 1 << 0;
 /// Takes the raw response to a command.
 pub type Answer = Box<dyn FnOnce(Vec<u8>) + Send>;
 
-/// Pluggable TPM 2.0 execution backend used by [`TpmCrb`].
+/// Pluggable TPM 2.0 execution backend used by [`TpmCrb`] and [`TpmTis`](super::TpmTis).
 pub trait TpmBackend: Send + Sync {
     /// Execute one raw TPM 2.0 command buffer and return the raw TPM 2.0 response buffer.
     fn execute(&self, cmd: &[u8]) -> Vec<u8>;
@@ -137,8 +137,31 @@ pub trait TpmBackend: Send + Sync {
     fn reset(&self) -> std::io::Result<()> {
         Ok(())
     }
+    /// Maximum command/response buffer size negotiated with or supported by this backend.
+    fn max_buffer_size(&self) -> usize {
+        TPM_CRB_DATA_BUFFER_SIZE
+    }
     /// Short backend name for logs and diagnostics.
     fn backend_name(&self) -> &'static str;
+}
+
+/// A TPM as a guest has it, whichever of the two register interfaces it is behind.
+pub trait TpmDevice: MmioDevice {
+    /// Shuts down the TPM behind the registers, and says whether everything the guest changed is saved.
+    fn shutdown(&self) -> bool;
+}
+
+pub(super) fn shut_down(backend: &dyn TpmBackend) -> bool {
+    backend.shutdown();
+    backend.saved()
+}
+
+/// For a reset of the machine.
+pub(super) fn restart(backend: &dyn TpmBackend) {
+    if let Err(err) = backend.reset() {
+        // The guest can boot without it: its commands fail, at least until the next reset.
+        eprintln!("guesthouse-vmm: {} reset failed: {err}", backend.backend_name());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -327,8 +350,7 @@ impl TpmCrb {
 
     /// Gracefully shut down the attached TPM backend, and say whether everything the guest changed is saved.
     pub fn shutdown(&self) -> bool {
-        self.backend.shutdown();
-        self.backend.saved()
+        shut_down(self.backend.as_ref())
     }
 
     /// Starts the TPM as firmware does, for a machine that has none, and returns when it has. The guest must not run
@@ -518,10 +540,7 @@ impl MmioDevice for TpmCrb {
         let mut state = locked(&self.state);
         *state = CrbState::new(state.command + 1);
         drop(state);
-        if let Err(err) = self.backend.reset() {
-            // The guest can boot without it: its commands fail, at least until the next reset.
-            eprintln!("guesthouse-vmm: {} reset failed: {err}", self.backend.backend_name());
-        }
+        restart(self.backend.as_ref());
     }
 
     fn name(&self) -> &'static str {
@@ -529,8 +548,14 @@ impl MmioDevice for TpmCrb {
     }
 }
 
+impl TpmDevice for TpmCrb {
+    fn shutdown(&self) -> bool {
+        shut_down(self.backend.as_ref())
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
 mod tests_builtin;
 #[cfg(test)]

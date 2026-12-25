@@ -26,17 +26,16 @@ use crate::control::ControlServer;
 use crate::devices::fw_cfg::{
     ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
 };
-use crate::devices::{
-    AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb, pl031,
-};
+use crate::devices::{AcpiGed, FwCfg, Ged, Pl011, Pl031, TpmDevice, pl031};
 use crate::dtb::{DtbConfig, build_guest_dtb};
 use crate::firmware::{PFlashNvram, PFlashRom};
 use crate::hypervisor::hvf::{GicController, HvfStage2Mapper, VcpuManager};
 use crate::layout::{
     ACPI_GED_BASE, ACPI_GED_SIZE, DTB_GPA, FW_CFG_BASE, FW_CFG_SIZE, GED_BASE, GED_SIZE, INTID_PCIE_INTA,
     IPA_BITS, IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
-    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
+    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE,
 };
+use crate::machine::arm_tpm::ArmTpm;
 use crate::machine::control_target::{MachineControlTarget, SignalWatcher, end_for_signal, signal_line};
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{
@@ -189,12 +188,13 @@ impl Machine {
             el2: cfg.nested,
             gic_maint_intid: gic_params.intid_maintenance,
             el2_timer_intid: gic_params.intid_el2_physical_timer,
-            tpm_enabled,
+            tpm_enabled: cfg.tpm_in_device_tree(),
         })?;
         mem.write_bytes(DTB_GPA, &dtb).ok_or_else(|| "failed to write DTB into guest RAM".to_string())?;
 
         // 6. Instantiate platform devices: PL011, PL031, fw_cfg (+ ACPI/SMBIOS),
-        //    GED/PL061, optional ACPI GED (`ACPI0013`), and optional TPM 2.0 CRB (`MSFT0101`).
+        //    GED/PL061, optional ACPI GED (`ACPI0013`), and optional TPM 2.0
+        //    (CRB `MSFT0101` with ACPI, else TIS).
         let console_path = cfg.resolved_console_log();
         if let Some(ref path) = console_path {
             ensure_console_log_not_storage(path, &cfg)?;
@@ -258,19 +258,7 @@ impl Machine {
         }
         let ged = Arc::new(Ged::new(Arc::clone(&gic)));
         let acpi_ged = if cfg.acpi { Some(Arc::new(AcpiGed::new(Arc::clone(&gic)))) } else { None };
-        let tpm_crb = if let Some(ref sock) = cfg.tpm_socket {
-            let backend: Arc<dyn TpmBackend> = Arc::new(
-                SwtpmBackend::connect(sock)
-                    .map_err(|e| format!("connect --tpm-socket {}: {e}", sock.display()))?,
-            );
-            Some(Arc::new(TpmCrb::new(backend)))
-        } else if cfg.tpm_builtin {
-            let backend: Arc<dyn TpmBackend> =
-                Arc::new(BuiltinTpm2Backend::try_new().map_err(|e| format!("init builtin TPM2: {e}"))?);
-            Some(Arc::new(TpmCrb::new(backend)))
-        } else {
-            None
-        };
+        let tpm = ArmTpm::from_config(&cfg)?;
 
         // 7. Create shared `VmSyncState` BEFORE PCIe devices so `PvgFwdPci` and `GuesthouseBusPci`
         //    observe the live `vtimer_offset` from initial handshake through every pause/resume.
@@ -644,8 +632,8 @@ impl Machine {
         if let Some(ref ag) = acpi_ged {
             router_b.register(ACPI_GED_BASE, ACPI_GED_SIZE, ag.clone());
         }
-        if let Some(ref tpm) = tpm_crb {
-            router_b.register(TPM_CRB_BASE, TPM_CRB_SIZE, tpm.clone());
+        if let Some(ref tpm) = tpm {
+            tpm.register(&mut router_b);
         }
         let mmio = Arc::new(router_b.build().map_err(|e| format!("MmioRouter: {e}"))?);
 
@@ -717,7 +705,7 @@ impl Machine {
             &blk_devices,
             xhci.as_ref().and_then(|x| x.stick.as_ref()),
             move || nvram.sync(),
-            tpm_crb.as_ref(),
+            tpm.as_ref().map(|tpm| Arc::clone(&tpm.device)),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
 
@@ -791,7 +779,7 @@ impl Machine {
         drop(pvg_fwd);
         drop(guesthouse_bus);
         drop(pci_bus);
-        drop(tpm_crb);
+        drop(tpm);
         drop(acpi_ged);
 
         // Unmap Stage-2 RAM and ROM before dropping VM.
@@ -806,7 +794,7 @@ impl Machine {
         // so it remains the final stderr line when exiting with status 0 on SIGTERM/SIGINT.
         let sig = termination_signal.load(Ordering::Acquire);
         if sig != 0 && matches!(exit_reason, ExitReason::Quit) {
-            eprintln!("{}", signal_line(sig));
+            crate::os::write_stderr_line(&signal_line(sig));
         }
 
         std::mem::forget(pvg_exit_hold);
@@ -853,7 +841,7 @@ fn last_saves<'a>(
     virtio: &[Arc<VirtioBlkDevice>],
     stick: Option<&Arc<StickImage>>,
     nvram: impl FnOnce() -> io::Result<()> + Send + 'static,
-    tpm: Option<&Arc<TpmCrb>>,
+    tpm: Option<Arc<dyn TpmDevice>>,
 ) -> Result<Arc<LastSaves>, String> {
     LastSaves::new(what_to_save(nvme, virtio, stick, nvram, tpm))
         .map_err(|e| format!("start the watch over the last flushes: {e}"))
@@ -864,12 +852,16 @@ fn what_to_save<'a>(
     virtio: &[Arc<VirtioBlkDevice>],
     stick: Option<&Arc<StickImage>>,
     nvram: impl FnOnce() -> io::Result<()> + Send + 'static,
-    tpm: Option<&Arc<TpmCrb>>,
+    tpm: Option<Arc<dyn TpmDevice>>,
 ) -> Vec<Save> {
     // One that fails says why at once. That it is missing is said at the end.
     let flushed = |what: &'static str, flush: io::Result<()>| {
         flush
-            .inspect_err(|err| eprintln!("guesthouse-vmm: the last flush of the {what} failed: {err}"))
+            .inspect_err(|err| {
+                crate::os::write_stderr_line(&format!(
+                    "guesthouse-vmm: the last flush of the {what} failed: {err}"
+                ));
+            })
             .is_ok()
     };
     let mut saves: Vec<Save> = Vec::new();
@@ -885,7 +877,7 @@ fn what_to_save<'a>(
         saves.push(("USB stick".into(), Box::new(move || stick.save())));
     }
     saves.push(("NVRAM".into(), Box::new(move || flushed("NVRAM", nvram()))));
-    if let Some(tpm) = tpm.cloned() {
+    if let Some(tpm) = tpm {
         saves.push(("TPM".into(), Box::new(move || tpm.shutdown())));
     }
     saves

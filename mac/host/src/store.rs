@@ -614,7 +614,8 @@ pub(crate) fn update_settings_json(
     // before the first was written. `edit` must not call this again for the same machine.
     let folder =
         fs::File::open(&machine.folder).map_err(|e| format!("Cannot open {}: {e}", machine.folder))?;
-    folder.lock().map_err(|e| format!("Cannot lock {} for a settings change: {e}", machine.name))?;
+    let _held = crate::file_lock::FileLock::lock(folder)
+        .map_err(|e| format!("Cannot lock {} for a settings change: {e}", machine.name))?;
     let file = Path::new(&machine.folder).join(MACHINE_FILE);
     let text = read_settings(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! TCG TPM 2.0 wire protocol constants and simple response builder.
 
-pub(super) const TPM2_HEADER_SIZE: usize = 10;
+pub(in crate::devices) const TPM2_HEADER_SIZE: usize = 10;
 
 pub(super) const TPM_ST_NO_SESSIONS: u16 = 0x8001;
 pub(super) const TPM_ST_SESSIONS: u16 = 0x8002;
@@ -11,7 +11,7 @@ pub(super) const TPM2_CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
 pub(super) const TPM2_CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
 pub(super) const TPM2_CC_CREATE_PRIMARY: u32 = 0x0000_0131;
 pub(super) const TPM2_CC_NV_WRITE: u32 = 0x0000_0137;
-pub(super) const TPM2_CC_SELF_TEST: u32 = 0x0000_0143;
+pub(in crate::devices) const TPM2_CC_SELF_TEST: u32 = 0x0000_0143;
 pub(super) const TPM2_CC_STARTUP: u32 = 0x0000_0144;
 pub(super) const TPM2_CC_SHUTDOWN: u32 = 0x0000_0145;
 pub(super) const TPM2_CC_NV_READ: u32 = 0x0000_014E;
@@ -28,7 +28,7 @@ pub(super) const TPM2_CC_READ_CLOCK: u32 = 0x0000_0181;
 pub(super) const TPM2_CC_PCR_EXTEND: u32 = 0x0000_0182;
 pub(super) const TPM2_CC_TEST_PARMS: u32 = 0x0000_018A;
 
-pub(super) const TPM_RC_SUCCESS: u32 = 0x0000_0000;
+pub(in crate::devices) const TPM_RC_SUCCESS: u32 = 0x0000_0000;
 pub(super) const TPM_RC_BAD_TAG: u32 = 0x0000_001E;
 pub(super) const TPM_RC_ATTRIBUTES: u32 = 0x0000_0082;
 pub(super) const TPM_RC_HASH: u32 = 0x0000_0083;
@@ -37,19 +37,19 @@ pub(super) const TPM_RC_HIERARCHY: u32 = 0x0000_0085;
 pub(super) const TPM_RC_TYPE: u32 = 0x0000_008A;
 pub(super) const TPM_RC_HANDLE: u32 = 0x0000_008B;
 pub(super) const TPM_RC_SCHEME: u32 = 0x0000_0092;
-pub(super) const TPM_RC_SIZE: u32 = 0x0000_0095;
+pub(in crate::devices) const TPM_RC_SIZE: u32 = 0x0000_0095;
 pub(super) const TPM_RC_SYMMETRIC: u32 = 0x0000_0096;
 pub(super) const TPM_RC_INTEGRITY: u32 = 0x0000_009F;
 pub(super) const TPM_RC_BAD_AUTH: u32 = 0x0000_00A2;
 pub(super) const TPM_RC_CURVE: u32 = 0x0000_00A6;
 pub(super) const TPM_RC_ECC_POINT: u32 = 0x0000_00A7;
 pub(super) const TPM_RC_INITIALIZE: u32 = 0x0000_0100;
-pub(super) const TPM_RC_FAILURE: u32 = 0x0000_0101;
+pub(in crate::devices) const TPM_RC_FAILURE: u32 = 0x0000_0101;
 /// The guest is to send the command again.
-pub(super) const TPM_RC_RETRY: u32 = 0x0000_0922;
+pub(in crate::devices) const TPM_RC_RETRY: u32 = 0x0000_0922;
 pub(super) const TPM_RC_AUTH_MISSING: u32 = 0x0000_0125;
 pub(super) const TPM_RC_AUTH_UNAVAILABLE: u32 = 0x0000_012F;
-pub(super) const TPM_RC_COMMAND_SIZE: u32 = 0x0000_0142;
+pub(in crate::devices) const TPM_RC_COMMAND_SIZE: u32 = 0x0000_0142;
 pub(super) const TPM_RC_COMMAND_CODE: u32 = 0x0000_0143;
 pub(super) const TPM_RC_NV_RANGE: u32 = 0x0000_0146;
 pub(super) const TPM_RC_NV_AUTHORIZATION: u32 = 0x0000_0149;
@@ -130,7 +130,7 @@ pub(super) const TPM_MAX_LOADED_OBJECTS: usize = 16;
 pub(super) const TPM_MAX_ACTIVE_SESSIONS: usize = 64;
 
 /// Build a 10-byte `TPM_ST_NO_SESSIONS` response (used for simple success and all error codes).
-pub(super) fn tpm2_simple_response(rc: u32) -> Vec<u8> {
+pub(in crate::devices) fn tpm2_simple_response(rc: u32) -> Vec<u8> {
     let mut rsp = Vec::with_capacity(TPM2_HEADER_SIZE);
     rsp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
     rsp.extend_from_slice(&(TPM2_HEADER_SIZE as u32).to_be_bytes());

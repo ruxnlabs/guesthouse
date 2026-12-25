@@ -2,6 +2,7 @@
 //! `guesthouse-vmm` native VMM executable entry point (Apple Silicon HVF on macOS, KVM on Linux, the
 //! Hypervisor Platform on Windows).
 
+use std::io::Write;
 use std::process::ExitCode;
 
 fn install_abort_panic_hook() {
@@ -28,20 +29,27 @@ fn new_tpm_state(path: &std::path::Path, made: std::io::Result<()>) -> ExitCode 
     }
 }
 
+/// Writes the last line of this process, whole and at once. By then `Machine::run` has ended every thread that says
+/// anything. An agent that found this process running has only that line to tell the end by. Not with `eprintln!`: if
+/// nobody reads the log any more, that panics, and the exit status would be that of a crash.
+fn say_last(log: &mut impl Write, line: &str) {
+    let _ = log.write_all(format!("{line}\n").as_bytes()).and_then(|()| log.flush());
+}
+
 fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> ExitCode {
     use guesthouse_vmm::ExitReason;
     let status = match res {
         Ok(ExitReason::PowerOff | ExitReason::Quit) => 0,
         Ok(ExitReason::Reset) => {
-            eprintln!("guesthouse-vmm: the guest restarts");
+            say_last(&mut std::io::stderr().lock(), "guesthouse-vmm: the guest restarts");
             EXIT_RESTART
         }
         Ok(ExitReason::Fatal(msg)) => {
-            eprintln!("guesthouse-vmm: fatal VM exit: {msg}");
+            say_last(&mut std::io::stderr().lock(), &format!("guesthouse-vmm: fatal VM exit: {msg}"));
             1
         }
         Err(err) => {
-            eprintln!("guesthouse-vmm: {err}");
+            say_last(&mut std::io::stderr().lock(), &format!("guesthouse-vmm: {err}"));
             1
         }
     };
@@ -144,6 +152,70 @@ mod tests {
     use super::*;
 
     const PANIC_CHILD_ENV: &str = "GUESTHOUSE_VMM_TEST_PANIC_ABORT";
+    const RESTART_CHILD_ENV: &str = "GUESTHOUSE_VMM_TEST_RESTART";
+
+    #[test]
+    fn the_last_line_is_written_at_once_and_then_flushed() {
+        #[derive(Default)]
+        struct Log(Vec<Option<Vec<u8>>>);
+        impl Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(Some(bytes.to_vec()));
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.push(None);
+                Ok(())
+            }
+        }
+        let mut log = Log::default();
+        say_last(&mut log, "the end");
+        assert_eq!(log.0, [Some(b"the end\n".to_vec()), None]);
+    }
+
+    #[test]
+    fn restart_child_ends_like_the_vmm() {
+        if std::env::var_os(RESTART_CHILD_ENV).is_none() {
+            return;
+        }
+        install_abort_panic_hook();
+        #[cfg(unix)]
+        guesthouse_vmm::os::ignore_sigpipe();
+        guesthouse_vmm::os::write_stderr_line("guesthouse-vmm: a diagnostic of the teardown");
+        assert_eq!(
+            exit_code_for_outcome(Ok(guesthouse_vmm::ExitReason::Reset)),
+            ExitCode::from(EXIT_RESTART)
+        );
+        std::process::exit(EXIT_RESTART.into());
+    }
+
+    fn restart_child() -> Command {
+        let mut child = Command::new(std::env::current_exe().expect("locate current test executable"));
+        child.args(["--exact", "tests::restart_child_ends_like_the_vmm", "--nocapture"]);
+        child.env(RESTART_CHILD_ENV, "1");
+        child
+    }
+
+    #[test]
+    fn a_restart_is_the_last_line_of_the_log() {
+        let output = restart_child().output().expect("spawn restart child process");
+        assert_eq!(output.status.code(), Some(75));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.ends_with("a diagnostic of the teardown\nguesthouse-vmm: the guest restarts\n"),
+            "{stderr}"
+        );
+    }
+
+    /// The agent may be gone, and its end of the log with it — teardown diagnostics must not abort exit 75.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_keeps_its_exit_status_when_nobody_reads_the_log() {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        let status = restart_child().stderr(write).status().unwrap();
+        assert_eq!(status.code(), Some(75), "{status:?}");
+    }
 
     #[test]
     fn t_panic_1_fatal_exit_reason_returns_nonzero_exit_code() {

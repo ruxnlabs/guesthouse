@@ -163,6 +163,11 @@ pub const TPM_CRB_SIZE: u64 = 0x0000_1000;
 pub const TPM_CRB_CTRL_AREA_IPA: u64 = TPM_CRB_BASE + 0x0040;
 /// TPM 2.0 CRB command/response data buffer IPA (`TPM_CRB_BASE + 0x80`, 3968 bytes).
 pub const TPM_CRB_DATA_BUFFER_IPA: u64 = TPM_CRB_BASE + 0x0080;
+/// TPM 2.0 TIS/FIFO (`tcg,tpm-tis-mmio`) base IPA. A machine has this one or the CRB, never both: the CRB is what
+/// ACPI describes, and this is what Linux looks for in a device tree.
+pub const TPM_TIS_BASE: u64 = TPM_CRB_BASE;
+/// TPM 2.0 TIS/FIFO MMIO region size (five localities of 4 KiB each).
+pub const TPM_TIS_SIZE: u64 = 0x0000_5000;
 
 // ---------------------------------------------------------------------------
 // PCIe MMIO windows, ECAM, and Guest RAM
@@ -279,6 +284,11 @@ mod tests {
             assert!(end <= IPA_LIMIT, "{name}: end 0x{end:x} exceeds 40-bit IPA limit 0x{IPA_LIMIT:x}");
             prev_end = end;
         }
+
+        // The TIS is there in place of the CRB, and is longer.
+        assert_eq!(TPM_TIS_BASE, TPM_CRB_BASE);
+        const { assert!(ACPI_GED_BASE + ACPI_GED_SIZE <= TPM_TIS_BASE) };
+        const { assert!(TPM_TIS_BASE + TPM_TIS_SIZE <= GICR_BASE) };
 
         // GIC alignment invariants (64 KiB minimum).
         assert_eq!(GICD_BASE % 0x10000, 0);

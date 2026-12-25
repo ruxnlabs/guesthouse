@@ -50,6 +50,7 @@ pub(crate) fn diagnose_child_exit(kind: VmmKind, run_dir: &Path, status: io::Res
         && let Some(sig_line) = diagnostics::find_tail(&log, 0, |line| line.contains(SIGNALLED))
     {
         ending.clean = false;
+        ending.restarts = false;
         ending.how = format!("{name} was ended from outside");
         ending.last_line = Some(sig_line);
     }
@@ -95,6 +96,9 @@ pub(crate) fn diagnose_found_exit(found: &FoundProcess, run_dir: &Path) -> Endin
     let last = diagnostics::last(&log, found.log_len, None, "");
     let gave_up = diagnostics::find_tail(&log, found.log_len, is_gave_up_line);
     let signalled = diagnostics::find_tail(&log, found.log_len, |line| line.contains(SIGNALLED));
+    // Teardown statistics can follow the restart marker. Only trust it for
+    // this run, after ruling out failures and checking the VMM removed its pid.
+    let restart = diagnostics::find_tail(&log, found.log_len, |line| line == NATIVE_RESTART_LINE);
     let left_pid_file = run_dir.join(kind.pid_file_name()).is_file();
     let (mut ending, chosen_line) = match (&gave_up, &signalled, &last, found.own_pid_file, left_pid_file) {
         (Some(line), _, _, _, _) => (not_saved(name), Some(line.clone())),
@@ -110,12 +114,12 @@ pub(crate) fn diagnose_found_exit(found: &FoundProcess, run_dir: &Path) -> Endin
             ),
             last,
         ),
-        (None, None, Some(line), true, false) if line == NATIVE_RESTART_LINE => (restarts(), last),
         // Removing its pid file is evidence of a normal exit. Only an explicit fatal
         // diagnostic overrides it, since harmless warnings may be hours old.
         (None, None, Some(line), true, false) if fatal_error(line) => {
             (Ending::new(false, format!("{name} ended without being asked")), last)
         }
+        (None, None, _, true, false) if restart.is_some() => (restarts(), restart),
         (None, None, _, true, false) => (Ending::new(true, ""), last),
         (None, None, _, false, _) => (
             Ending::new(
@@ -138,6 +142,16 @@ impl Found {
     /// What the run folder `run_dir` holds now.
     pub(crate) fn now(run_dir: &Path) -> Found {
         Found(crate::vmm::backend_for_run_dir(run_dir).snapshot_found(run_dir))
+    }
+
+    /// A CLI start publishes machine.pid before the VMM creates its own pid file.
+    /// Remember the latter once the monitor answers, keeping the original log offset.
+    pub(super) fn observe_pid(&mut self, run_dir: &Path, pid: &process::Pid) {
+        if !self.0.own_pid_file {
+            let path = run_dir.join(self.0.kind().pid_file_name());
+            self.0.own_pid_file = path.is_file()
+                && fs::read_to_string(path).is_ok_and(|text| text.trim() == pid.pid.to_string());
+        }
     }
 
     /// How the VMM found then ended, by what it left in `run_dir`.
@@ -257,6 +271,66 @@ mod tests {
         assert!(!found.ending(&dir.0).restarts);
         fs::remove_file(&own_pid).unwrap();
         assert_eq!(after_running(found.ending(&dir.0)), Status::Starting);
+    }
+
+    #[test]
+    fn an_adopted_restart_marker_must_be_exact_recent_and_followed_by_a_clean_exit() {
+        let dir = scratch();
+        let (log, pid) = (dir.0.join(LOG_FILE), dir.0.join(NATIVE_PID_FILE));
+        let before = format!("{NATIVE_RESTART_LINE}\nold statistics\n");
+        fs::write(&log, &before).unwrap();
+        fs::write(&pid, "123\n").unwrap();
+        let found = Found::now(&dir.0);
+        let teardown = "nvme0: reads=5 writes=2";
+        fs::write(&log, format!("{before}{NATIVE_RESTART_LINE}\n{teardown}\n")).unwrap();
+        let left_pid = found.ending(&dir.0);
+        assert!(!left_pid.restarts && !left_pid.clean);
+        fs::remove_file(pid).unwrap();
+        let restart = found.ending(&dir.0);
+        assert!(restart.restarts && restart.clean);
+        assert_eq!(restart.last_line.as_deref(), Some(NATIVE_RESTART_LINE));
+        assert_eq!(after_running(restart), Status::Starting);
+
+        for line in [
+            teardown,
+            "warning: guesthouse-vmm: the guest restarts",
+            "guesthouse-vmm: the guest restarts soon",
+        ] {
+            fs::write(&log, format!("{before}{line}\n")).unwrap();
+            assert_eq!(after_running(found.ending(&dir.0)), Status::Stopped);
+        }
+        // The log shrank since adoption. The new file starts at byte zero.
+        fs::write(&log, format!("{NATIVE_RESTART_LINE}\nlate\n")).unwrap();
+        assert!(found.ending(&dir.0).restarts);
+    }
+
+    #[test]
+    fn a_restart_marker_cannot_override_a_failed_save_signal_or_fatal_exit() {
+        let dir = scratch();
+        let (log, pid) = (dir.0.join(LOG_FILE), dir.0.join(NATIVE_PID_FILE));
+        fs::write(&pid, "123\n").unwrap();
+        let found = Found::now(&dir.0);
+        fs::remove_file(pid).unwrap();
+        let [before, after] = NATIVE_GAVE_UP;
+        let unsaved = format!("{before}NVMe disk 0 15{after}");
+        let signal = "guesthouse-vmm: terminating on signal 15";
+        let fatal = "guesthouse-vmm: fatal VM exit: HVF_ERROR";
+        for (tail, expected) in [
+            (format!("{signal}\n{NATIVE_RESTART_LINE}\nlate"), signal),
+            (format!("{NATIVE_RESTART_LINE}\n{unsaved}\n{signal}\nlate"), unsaved.as_str()),
+            (format!("{NATIVE_RESTART_LINE}\n{fatal}"), fatal),
+        ] {
+            fs::write(&log, tail).unwrap();
+            let ending = found.ending(&dir.0);
+            assert!(!ending.clean && !ending.restarts);
+            assert_eq!(ending.unsaved, expected == unsaved);
+            assert_eq!(ending.last_line.as_deref(), Some(expected));
+            assert_eq!(after_running(ending).stage(), Some(Stage::Run));
+        }
+        fs::write(&log, format!("{signal}\n{NATIVE_RESTART_LINE}\n")).unwrap();
+        let child = of_child(&dir.0, exit(NATIVE_RESTART_STATUS));
+        assert!(!child.clean && !child.restarts);
+        assert_eq!(after_running(child).stage(), Some(Stage::Run));
     }
 
     #[test]

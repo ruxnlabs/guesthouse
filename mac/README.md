@@ -50,7 +50,7 @@ If the kernel does not match the bundled module, the guest can keep using `simpl
 - With the machine off, use `guesthouse-vm set MACHINE disk-flush full`, `fsync` or `none`. Check the saved choice with `guesthouse-vm show MACHINE`. The `disk_flush` setting in `machine.json` applies to the main image, writable extra disks and the USB stick. The default `fsync` keeps the existing macOS sync behaviour, which can leave data in the drive's write cache. `full` also asks the drive to empty that cache, which can slow frequent writes. It requires a filesystem that supports `F_FULLFSYNC`. A failed full flush reports an I/O error. **Only use `none` for disposable data.** It ignores guest flushes and a crash can corrupt the disk.
 - The screen viewer can share the Mac's default microphone or camera with a running Linux or Windows machine. Each input starts off. Use its button in the screen window's top controls and grant Guesthouse Microphone or Camera access when macOS asks. These controls are per viewer and are not saved in `machine.json`. Turning one on connects a virtual USB Audio Class microphone or USB Video Class camera over `mic.sock` or `camera.sock` until you turn it off or close the viewer. The Rust viewer's media path has fixture coverage and the USB devices were exercised in Fedora. End-to-end capture on Windows with the Rust viewer has not been verified.
 - Shared folders for Linux (VirtIO-FS via `guesthouse-fsd`) and Windows (`guesthouse-share` WebDAV over NAT networking).
-- Hardware video decode for Windows guests through VideoToolbox in `guesthouse-vdec` (`mac/vdec/`). The agent starts it with each Windows machine when the helper binary is available. The guest reaches it over KosmVdec or the legacy virtio-serial port `com.ruxn.guesthouse.vdec`. Guesthouse Graphics setup registers a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), for ARM64, x64 and x86 programs. It takes H.264, HEVC, VP9 in profiles 0 and 2 and, on a Mac from M3 on, AV1 in profile 0. The output is NV12. The decoder asks the helper about VP9 and AV1 when a player selects a codec. An older helper can still decode H.264 and HEVC. The transform and the Mac negotiate presentation order and lossless LZ4 blocks on the serial port.
+- Hardware video decode for Windows guests through VideoToolbox in `guesthouse-vdec` (`mac/vdec/`). The agent starts it with each Windows machine when the helper binary is available. The guest reaches it over GuesthouseVdec (with legacy KosmVdec compatibility) or the legacy virtio-serial port `com.ruxn.guesthouse.vdec`. Guesthouse Graphics setup registers a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), for ARM64, x64 and x86 programs. It takes H.264, HEVC, VP9 in profiles 0 and 2 and, on a Mac from M3 on, AV1 in profile 0. The output is NV12. The decoder asks the helper about VP9 and AV1 when a player selects a codec. An older helper can still decode H.264 and HEVC. The transform and the Mac negotiate presentation order and lossless LZ4 blocks on the serial port.
 - Hardware video decode for browsers and players in a Linux guest, through the same `guesthouse-vdec`: H.264, HEVC, VP9 in profiles 0 and 2 and, on a Mac from M3 on, AV1 in profile 0. The guest's end is a VA-API driver, `kosm_drv_video.so` (`guest/drivers/linux-pvg/vdec/`), in the Linux driver's package from 0.1.24 on. The Mac's GPU copies each picture into memory of the guest's, which a browser shows without a copy of its own. Eight videos of 3840x2160 are decoded at a time, and pictures of 10 bits up to 5120x4368; what is beyond that a browser decodes itself, except HEVC, for which it has no decoder.
 - For a Linux machine on NAT, Large MTU is on by default (`"large_mtu": false` in `machine.json` opts out, and the switch in Network toggles it for the next start). When Guesthouse-Net is active, it uses a 32768-byte MTU on the virtual link; otherwise the link uses 1500 bytes.
 - A Linux machine's processors in x86's memory ordering, for x86 programs under FEX: **x86 Memory Ordering (TSO)** on the machine's Processor & Memory card, or `guesthouse-vm set MACHINE tso on`, from the next start. `auto` takes the choice out of `machine.json` again and is off for now, and `guesthouse-vm show MACHINE` says which it is. With it on, `guesthouse-vmm` sets the mode on every virtual processor, and a Mac that refuses it doesn't start the machine, as FEX would then run without any ordering. The guest learns it at every boot from the firmware file `opt/com.ruxn.guesthouse/tso`, which is there only when the mode is on; FEX's own ordering can be turned off in the guest then, and only then (`FEX_TSOENABLED=0`). The Linux driver package's desktop does that at every boot before anyone signs in (`guest/drivers/linux-pvg/package/desktop/fex-ordering`): `FEX_TSOENABLED=0` for every session while the file says 1, `1` otherwise. Tried with Fedora 45 and Plasma.
@@ -102,8 +102,7 @@ Linux device names and by-id links change with the controller. Check
 `/etc/fstab` and use filesystem UUIDs or partition UUIDs before switching.
 For a Linux guest whose initramfs includes `virtio_pci` and `virtio_blk`
 and whose mounts and kernel command line use UUIDs, you can also switch the
-boot disk (`bootindex=1`) to `virtio-blk-pci` on a dedicated non-polling
-IOThread (`sys-io`) while the machine is off:
+boot disk to VirtIO block while the machine is off:
 
 ```sh
 guesthouse-vm set Fedora system-disk-virtio on
@@ -166,7 +165,7 @@ mount service. The guest sees the folder at `/mnt/Guesthouse`.
 
 For an existing guest, copy `guesthouse-share.sh` and `guesthouse-share.service`
 from the app's `Contents/Resources/virtiofs/` or [the installer](host/src/install/)
-into the guest while 9p is still available. Run these commands in the guest
+into the guest. Run these commands in the guest
 from the directory containing the two files, then shut it down.
 
 ```sh
@@ -208,7 +207,7 @@ The share starts read-only with dotfiles hidden. Two separate choices under
   copy that you trust and can restore.
 
 Both choices are tied to the selected directory. Choosing a folder again or
-switching back to 9p turns **Read Only** back on and **Project Files** off.
+turning `share-virtiofs` off turns **Read Only** back on and **Project Files** off.
 Replacing the directory invalidates the grants for the new directory. Check
 the effective settings with `guesthouse-vm show NAME`.
 
@@ -218,8 +217,8 @@ by default (`cache-ms=1000`). With the machine off,
 value from 0 to 5000 milliseconds. A host deletion, rename, or attribute
 change can stay hidden until the last reply expires and the guest looks again.
 New names remain visible on the next lookup. A newly opened directory gets a
-fresh listing. Selecting another folder or switching to 9p resets this setting
-to its default.
+fresh listing. Selecting another folder or turning `share-virtiofs` off resets
+this setting to its default.
 
 ### Git and editors
 
@@ -249,9 +248,11 @@ file may remain readable after a move or replacement.
 If the mount fails, check `systemctl status guesthouse-share.service` in Linux.
 Use matching builds of `guesthouse-vmm` and `guesthouse-fsd`, and update the guest mount
 script even if read-only VirtIO-FS already worked. There is no automatic
-fallback. To return to 9p, shut down the machine and run
-`guesthouse-vm set NAME share-virtiofs off`. Enable writes separately for 9p
-if desired.
+fallback to 9p; on `guesthouse-vmm`, legacy 9p share settings are promoted to
+VirtIO-FS. For machines with VirtIO-FS explicitly enabled, `guesthouse-vm set NAME share-virtiofs off`
+resets **Read Only** on and **Project Files** off; for legacy shares without an explicit
+VirtIO-FS setting, use `guesthouse-vm set NAME share-read-only on` and check the effective
+settings with `guesthouse-vm show NAME`.
 
 ## Where things are
 

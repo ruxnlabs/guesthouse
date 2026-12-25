@@ -20,14 +20,13 @@ use crate::devices::fw_cfg::{
 use crate::devices::log_writer::LogWriter;
 use crate::devices::pl011::DEFAULT_CONSOLE_LOG_MAX_BYTES;
 use crate::devices::ramfb::{RamFb, RamFbFrameSink};
-use crate::devices::{
-    AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb,
-};
+use crate::devices::{AcpiGed, FwCfg, Ged, Pl011, Pl031, TpmDevice};
 use crate::dtb::{DtbConfig, FdtBuilder, PHANDLE_APB_PCLK, PHANDLE_GIC, PHANDLE_GPIO};
 use crate::error::VmmError;
 use crate::firmware::{PFlashNvram, PFlashRom};
 use crate::hypervisor::kvm::aarch64::{Arm64KvmCoordinator, Arm64VcpuInitPlan, arm64_cpu_affinity};
 use crate::layout::*;
+use crate::machine::arm_tpm::ArmTpm;
 use crate::machine::disks::pause::flush_disks;
 #[cfg(any(test, target_arch = "aarch64"))]
 use crate::machine::disks::saves::last_saves;
@@ -115,7 +114,7 @@ pub struct Arm64KvmAssembledTopology {
     pub pl031: Arc<Pl031>,
     pub ged: Arc<Ged>,
     pub acpi_ged: Option<Arc<AcpiGed>>,
-    pub tpm_crb: Option<Arc<TpmCrb>>,
+    pub tpm: Option<Arc<dyn TpmDevice>>,
     pub nvme: Vec<Arc<NvmePci>>,
     pub blk_devices: Vec<Arc<VirtioBlkDevice>>,
     /// Each SATA disk's controller.
@@ -180,7 +179,7 @@ impl Arm64KvmAssembledTopology {
     fn last_saves(&self) -> Result<Arc<LastSaves>, String> {
         let nvram = self.pflash1.clone().map(|vars| move || vars.sync());
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
-        last_saves(self.nvme.iter(), &self.blk_devices, &self.sata_disks, stick, nvram, self.tpm_crb.as_ref())
+        last_saves(self.nvme.iter(), &self.blk_devices, &self.sata_disks, stick, nvram, self.tpm.clone())
     }
 }
 
@@ -346,7 +345,7 @@ pub fn assemble_arm64_kvm_platform(
         crate::os::get_random_bytes(&mut random).map_err(|e| format!("ARM64 KASLR seed: {e}"))?;
         plan.dtb.kaslr_seed = Some(u64::from_ne_bytes(random));
     }
-    let dtb = build_arm64_kvm_dtb(&plan, boot, cfg.tpm_enabled())?;
+    let dtb = build_arm64_kvm_dtb(&plan, boot)?;
     mem.write_bytes(boot.dtb_gpa, &dtb).ok_or("write ARM64 DTB")?;
     let fw_cfg = Arc::new(FwCfg::new(cfg.cpus, mem.clone()));
     install_fw_cfg(cfg, &plan, &fw_cfg)?;
@@ -365,14 +364,7 @@ pub fn assemble_arm64_kvm_platform(
     let pl031 = Arc::new(Pl031::new(deps.irq.clone(), 0));
     let ged = Arc::new(Ged::new(deps.irq.clone()));
     let acpi_ged = plan.acpi.as_ref().map(|_| Arc::new(AcpiGed::new(deps.irq.clone())));
-    let tpm: Option<Arc<dyn TpmBackend>> = if let Some(sock) = &cfg.tpm_socket {
-        Some(Arc::new(SwtpmBackend::connect(sock).map_err(|e| format!("connect swtpm: {e}"))?))
-    } else if cfg.tpm_builtin {
-        Some(Arc::new(BuiltinTpm2Backend::try_new().map_err(|e| format!("init TPM2: {e}"))?))
-    } else {
-        None
-    };
-    let tpm_crb = tpm.map(|backend| Arc::new(TpmCrb::new(backend)));
+    let tpm = ArmTpm::from_config(cfg)?;
 
     let pci_bus = Arc::new(PciBus::new_with_windows(
         PCIE_MMIO32_BASE,
@@ -521,8 +513,8 @@ pub fn assemble_arm64_kvm_platform(
     if let Some(dev) = &acpi_ged {
         router.register(ACPI_GED_BASE, ACPI_GED_SIZE, dev.clone());
     }
-    if let Some(dev) = &tpm_crb {
-        router.register(TPM_CRB_BASE, TPM_CRB_SIZE, dev.clone());
+    if let Some(tpm) = &tpm {
+        tpm.register(&mut router);
     }
     if let (Some(code), Some(vars)) = (&pflash0, &pflash1) {
         router.register(PFLASH0_BASE, PFLASH0_SIZE, code.clone()).register(
@@ -552,7 +544,7 @@ pub fn assemble_arm64_kvm_platform(
         pl031,
         ged,
         acpi_ged,
-        tpm_crb,
+        tpm: tpm.map(|tpm| tpm.device),
         nvme,
         blk_devices,
         sata_disks,
@@ -841,7 +833,7 @@ impl Machine {
         let phys = crate::vcpu::GuestPhysMap::new(mem.clone(), platform.pflash0.clone());
         let result = manager
             .run(&phys, &platform.mmio, &platform.plan.cpu_affinity)
-            .inspect(|reason| eprintln!("{}", reason.last_line()))
+            .inspect(|reason| crate::os::write_stderr_line(&reason.last_line()))
             .map_err(|e| format!("run ARM64 vCPUs: {e}"));
         // In this order. Nothing before the wait may wait for a disk.
         last_saves.vcpus_have_ended();
@@ -849,7 +841,7 @@ impl Machine {
         last_saves.wait();
         drop((watcher, platform));
         if let Err(e) = stage2.unmap_guest_memory(&mem) {
-            eprintln!("guesthouse-vmm: unregister ARM64 RAM: {e}");
+            crate::os::write_stderr_line(&format!("guesthouse-vmm: unregister ARM64 RAM: {e}"));
         }
         result
     }

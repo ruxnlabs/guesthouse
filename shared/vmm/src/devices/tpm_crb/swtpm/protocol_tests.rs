@@ -186,7 +186,7 @@ fn swtpm_backend_full_protocol_handshake_and_crb_roundtrip() {
     assert_eq!(served, 2);
     assert_eq!(
         log,
-        vec!["GET_CAPABILITY", "SET_DATAFD", "SET_BUFFERSIZE(4096)", "INIT", "SET_LOCALITY(0)", "SHUTDOWN",]
+        vec!["GET_CAPABILITY", "SET_DATAFD", "SET_BUFFERSIZE(3968)", "INIT", "SET_LOCALITY(0)", "SHUTDOWN",]
     );
 }
 
@@ -300,4 +300,105 @@ fn t_teardown_1_unresponsive_swtpm_peer_returns_rc_failure_and_clamps_buffer_siz
 
     let _ = done_tx.send(());
     hang_server.join().unwrap();
+}
+
+#[test]
+fn tis_and_swtpm_agree_on_3968_3969_and_4096_byte_boundaries() {
+    use crate::devices::TpmDevice;
+    use crate::devices::tpm_tis::{TPM_TIS_BUFFER_SIZE, TpmTis};
+    use crate::traits::MmioDevice;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("swtpm-tis.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut ctrl, _) = listener.accept().unwrap();
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_GET_CAPABILITY);
+        ctrl.write_all(&[0u32.to_be_bytes(), SWTPM_REQUIRED_CAPS.to_be_bytes()].concat()).unwrap();
+
+        let (cmd, mut data_sock) = recv_cmd_with_fd(&mut ctrl).unwrap();
+        assert_eq!(cmd, CMD_SET_DATAFD);
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_SET_BUFFERSIZE);
+        let req_sz = swtpm_read_u32_be(&mut ctrl).unwrap();
+        assert_eq!(req_sz as usize, TPM_TIS_BUFFER_SIZE);
+        let mut buf_rsp = Vec::with_capacity(16);
+        buf_rsp.extend_from_slice(&0u32.to_be_bytes());
+        buf_rsp.extend_from_slice(&req_sz.to_be_bytes());
+        buf_rsp.extend_from_slice(&2048u32.to_be_bytes());
+        buf_rsp.extend_from_slice(&4096u32.to_be_bytes());
+        ctrl.write_all(&buf_rsp).unwrap();
+
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_INIT);
+        let _ = swtpm_read_u32_be(&mut ctrl).unwrap();
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        let data_thread = thread::spawn(move || {
+            let mut lengths = Vec::new();
+            loop {
+                let mut hdr = [0u8; TPM2_HEADER_SIZE];
+                if data_sock.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+                let mut body = vec![0u8; len - TPM2_HEADER_SIZE];
+                data_sock.read_exact(&mut body).unwrap();
+                lengths.push(len);
+                let mut rsp = vec![0x5Au8; len];
+                rsp[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                rsp[2..6].copy_from_slice(&(len as u32).to_be_bytes());
+                rsp[6..10].copy_from_slice(&TPM_RC_SUCCESS.to_be_bytes());
+                data_sock.write_all(&rsp).unwrap();
+            }
+            lengths
+        });
+
+        while let Ok(ctrl_cmd) = swtpm_read_u32_be(&mut ctrl) {
+            match ctrl_cmd {
+                CMD_SET_LOCALITY => {
+                    let mut loc = [0u8; 4];
+                    ctrl.read_exact(&mut loc).unwrap();
+                    ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+                }
+                CMD_SHUTDOWN => {
+                    ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+                    break;
+                }
+                other => panic!("unexpected swtpm ctrl cmd: {other}"),
+            }
+        }
+        data_thread.join().unwrap()
+    });
+
+    let backend = Arc::new(SwtpmBackend::connect_with_buffer_size(&sock_path, TPM_TIS_BUFFER_SIZE).unwrap());
+    assert_eq!(backend.max_buffer_size(), 4096);
+    let tis = TpmTis::new(backend);
+    tis.write(0x00, 1, 0x02);
+    for len in [3968usize, 3969, 4096] {
+        tis.write(0x18, 1, 0x40);
+        let cmd = build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_GET_RANDOM, &vec![0xA5; len - TPM2_HEADER_SIZE]);
+        assert_eq!(cmd.len(), len);
+        for (idx, &byte) in cmd.iter().enumerate() {
+            tis.write(0x24, 1, u64::from(byte));
+            let sts = tis.read(0x18, 1);
+            if idx + 1 < len {
+                assert_eq!(sts & 0x88, 0x88, "DATA_EXPECT must stay set at byte {idx}/{len}");
+            } else {
+                assert_eq!(sts & 0x88, 0x80, "DATA_EXPECT must clear on final byte {len}");
+            }
+        }
+        tis.write(0x18, 1, 0x20);
+        assert_eq!(tis.read(0x18, 1) & 0x90, 0x90, "DATA_AVAIL expected for {len}");
+        let mut rsp = Vec::with_capacity(len);
+        for _ in 0..len {
+            rsp.push(tis.read(0x24, 1) as u8);
+        }
+        assert_eq!(rsp.len(), len);
+        assert_eq!(parse_rsp_header(&rsp), (TPM_ST_NO_SESSIONS, len as u32, TPM_RC_SUCCESS));
+        assert_eq!(tis.read(0x18, 1) & 0x90, 0x80, "DATA_AVAIL must clear after {len}");
+    }
+    assert!(tis.shutdown());
+    assert_eq!(server.join().unwrap(), vec![3968, 3969, 4096]);
 }

@@ -211,7 +211,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
             }
             _ => {}
         },
-        // `system_profiler` takes 0.1 to 0.3 s, and QMP waits up to 2 s a line for a busy QEMU.
+        // `system_profiler` takes 0.1 to 0.3 s, and VMM control waits up to 2 s for a busy VMM.
         DevicesAction::LookAtUsb => {
             work::run(
                 app,

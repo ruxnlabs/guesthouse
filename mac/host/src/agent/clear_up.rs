@@ -106,6 +106,7 @@ impl Agent {
             let _ = fs::remove_file(run_dir.join(file));
         }
         self.share_stop(id);
+        let _ = fs::remove_file(run_dir.join(super::share::RMHOST_LOCK_FILE));
         self.stop_vdec(id, run_dir);
         bus_helpers::stop_leftovers(run_dir);
         webdav::stop_leftover(run_dir);

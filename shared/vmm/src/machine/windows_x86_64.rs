@@ -291,7 +291,7 @@ impl WindowsMachine {
             &board.sata_disks,
             board.xhci.as_ref().and_then(|x| x.stick.as_ref()),
             nvram.clone().map(|nvram| move || nvram.flush()),
-            board.tpm_crb.as_ref(),
+            board.tpm_crb.clone().map(|tpm| tpm as _),
         )?;
         vcpus.limit_the_end(Arc::clone(&last_saves));
         let vcpus = Arc::new(vcpus);

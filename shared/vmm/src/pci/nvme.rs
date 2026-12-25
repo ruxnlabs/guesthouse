@@ -235,7 +235,7 @@ impl NvmePci {
         let _life = self.core.lifecycle();
         self.core.end_queues(false);
         if self.core.stats.is_enabled() && self.core.stats.has_activity() {
-            eprintln!("{}", self.core.stats.summary(&self.core.serial));
+            crate::os::write_stderr_line(&self.core.stats.summary(&self.core.serial));
         }
         last_flush(self.core.backend.as_ref())
     }

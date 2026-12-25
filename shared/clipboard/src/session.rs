@@ -518,6 +518,21 @@ impl Session {
         None
     }
 
+    /// Completes an unsent `want` with `error` without tearing down the connection.
+    pub fn refuse_asked(&mut self, error: FetchError) {
+        if let Some(id) = self.asked.take() {
+            self.asked_kind.clear();
+            self.fetched = Some((id, Err(error)));
+        }
+    }
+
+    /// Clears `shared_image` if it matches `bytes`, used when a fetched PNG is revoked before delivery.
+    pub fn forget_shared_image_matching(&mut self, bytes: &[u8]) {
+        if self.shared_image == Some(wire::sha256(bytes)) {
+            self.shared_image = None;
+        }
+    }
+
     /// The guest's offer, once: the host shows it (a lazy item on its clipboard).
     pub fn take_offer(&mut self) -> Option<GuestOffer> {
         std::mem::take(&mut self.offer_new).then(|| self.offer.clone()).flatten()

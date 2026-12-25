@@ -164,7 +164,7 @@ fn dt_cpu_names_and_reg_match_clustered_kvm_affinities() {
     let cfg = MachineConfig { cpus: 20, ..firmware_config(Path::new("/test")) };
     let plan = plan_arm64_kvm_platform(&cfg, 40, 4096).unwrap();
     let boot = Arm64BootInfo { entry_pc: PFLASH0_BASE, dtb_gpa: DTB_GPA, initrd: None };
-    let dtb = build_arm64_kvm_dtb(&plan, boot, false).unwrap();
+    let dtb = build_arm64_kvm_dtb(&plan, boot).unwrap();
     assert_eq!(dtb_property(&dtb, "/cpus", "#address-cells"), &1u32.to_be_bytes());
     for mpidr in (0u32..16).chain(0x100..0x104) {
         let path = format!("/cpus/cpu@{mpidr:x}");
@@ -180,7 +180,7 @@ fn dt_ranges_and_acpi_match_the_wide_kvm_pci_aperture() {
     for (host, bits) in [(44, 44), (48, 48), (52, 48)] {
         let plan = plan_arm64_kvm_platform(&cfg, host, 4096).unwrap();
         assert_eq!(plan.vm_type, Some(bits));
-        let dtb = build_arm64_kvm_dtb(&plan, boot, false).unwrap();
+        let dtb = build_arm64_kvm_dtb(&plan, boot).unwrap();
         let ranges = dtb_property(&dtb, &format!("/pcie@{PCIE_ECAM_BASE:x}"), "ranges");
         let base = PCIE_MMIO64_BASE;
         let size = (1u64 << bits) - base;
@@ -290,7 +290,7 @@ fn firmware_platform_exposes_its_tables_mmio_pci_storage_and_ramfb_dma() {
     assert!(contains(&platform.dtb, b"arm,gic-v3-its\0"));
     assert!(!contains(&platform.dtb, b"arm,gic-v2m-frame"));
     assert!(contains(&platform.dtb, b"msi-map\0"));
-    assert!(contains(&platform.dtb, b"tcg,tpm-crb\0"));
+    assert!(!contains(&platform.dtb, b"tcg,tpm-"), "ACPI describes the CRB, and the tree would only mislead");
     configure_ramfb(&platform);
     assert_eq!(display.0.load(Ordering::Relaxed), 1);
     platform.acpi_ged.as_ref().unwrap().trigger_powerdown();
@@ -310,6 +310,39 @@ fn firmware_platform_exposes_its_tables_mmio_pci_storage_and_ramfb_dma() {
     drop(platform);
     assert!(stage2.mappings().is_empty());
     assert_eq!(disk.flushes.lock().unwrap().len(), 1, "nobody limits a second time");
+}
+
+/// With and without firmware, which finds it in the tree as well.
+#[test]
+fn a_tpm_without_acpi_is_the_tis_that_the_device_tree_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = dir.path().join("Image");
+    fs::write(&kernel, image()).unwrap();
+    let firmware = MachineConfig { acpi: false, tpm_builtin: true, ..firmware_config(dir.path()) };
+    fs::write(&firmware.code_path, b"CODE").unwrap();
+    fs::File::create(&firmware.vars_path).unwrap().set_len(PFLASH1_SIZE).unwrap();
+    let direct = MachineConfig {
+        code_path: PathBuf::new(),
+        vars_path: PathBuf::new(),
+        kernel: Some(kernel),
+        ..firmware.clone()
+    };
+    for cfg in [firmware, direct] {
+        let plan = plan_arm64_kvm_platform(&cfg, 44, 4096).unwrap();
+        let deps = deps(Arc::new(FakeStage2Mapper::new()), Arc::new(FakeIrqSink::new()));
+        let platform = assemble_arm64_kvm_platform(&cfg, plan, deps).unwrap();
+        let property = |name| dtb_property(&platform.dtb, "/tpm@90a0000", name);
+        assert_eq!(property("compatible"), b"tcg,tpm-tis-mmio\0");
+        let reg = [0, TPM_TIS_BASE as u32, 0, TPM_TIS_SIZE as u32].map(u32::to_be_bytes);
+        assert_eq!(property("reg"), reg.as_flattened());
+        assert_eq!(platform.mmio.read(TPM_TIS_BASE + 0xf00, 4), Some(0x0001_1014));
+        assert_eq!(platform.mmio.read(TPM_TIS_BASE + 0x4000, 1), Some(0x81));
+        let saves = platform.last_saves().unwrap();
+        assert!(saves.left().contains(&"TPM".to_string()));
+        saves.vcpus_have_ended();
+        saves.wait();
+        assert!(saves.left().is_empty());
+    }
 }
 
 #[test]

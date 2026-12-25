@@ -197,8 +197,12 @@ impl Agent {
                 self.set(id, slot, new);
             }
         } else if command == "cont" {
+            let adopted_run = slot.adopted.is_some().then_some(slot.run);
             drop(slots);
             self.sync_clock(Some(id));
+            if let Some(run) = adopted_run {
+                self.share_adopted(id, run);
+            }
         }
     }
 
@@ -308,7 +312,15 @@ impl Agent {
             && slot.ticket == ticket
             && slot.status() == Status::Unresponsive
         {
+            if let (Some(found), Some(pid)) = (&mut slot.adopted, &slot.pid) {
+                found.observe_pid(&crate::store::run_folder(&self.shared.config.machines, id), pid);
+            }
+            let running = status == Status::Running;
             self.set(id, slot, status);
+            drop(slots);
+            if running {
+                self.share_adopted(id, run);
+            }
         }
     }
 }

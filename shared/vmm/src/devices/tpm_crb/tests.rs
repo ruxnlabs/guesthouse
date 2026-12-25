@@ -13,7 +13,7 @@ use super::*;
 use crate::layout::TPM_CRB_DATA_BUFFER_IPA;
 use crate::traits::MmioDevice;
 
-pub(super) fn build_tpm2_cmd(tag: u16, cc: u32, body: &[u8]) -> Vec<u8> {
+pub(in crate::devices) fn build_tpm2_cmd(tag: u16, cc: u32, body: &[u8]) -> Vec<u8> {
     let size = (TPM2_HEADER_SIZE + body.len()) as u32;
     let mut cmd = Vec::with_capacity(size as usize);
     cmd.extend_from_slice(&tag.to_be_bytes());
@@ -487,10 +487,10 @@ fn builtin_tpm2_rng_fails_closed_without_fallback_on_getentropy_error() {
 
 /// Answers when the test says so.
 #[derive(Default)]
-struct Held(Mutex<Option<(Vec<u8>, Answer)>>);
+pub(in crate::devices) struct Held(Mutex<Option<(Vec<u8>, Answer)>>);
 
 impl Held {
-    fn answer(&self, code: u32) -> Vec<u8> {
+    pub(in crate::devices) fn answer(&self, code: u32) -> Vec<u8> {
         let (command, answer) = self.0.lock().unwrap().take().unwrap();
         answer(tpm2_simple_response(code));
         command

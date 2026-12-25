@@ -77,7 +77,7 @@ pub(crate) fn last_saves(
         &platform.sata_disks,
         platform.xhci.as_ref().and_then(|x| x.stick.as_ref()),
         nvram.cloned().map(|nvram| move || nvram.flush()),
-        platform.tpm_crb.as_ref(),
+        platform.tpm_crb.clone().map(|tpm| tpm as _),
     )
 }
 
