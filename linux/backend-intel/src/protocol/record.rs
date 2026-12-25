@@ -93,6 +93,9 @@ mod at {
     pub const SLICE_COUNT: usize = 0xB3C;
     pub const SUBSLICE_COUNT: usize = 0xB40;
     pub const DUAL_SUBSLICE_COUNT: usize = 0xB44;
+    pub const L3_CACHE_SIZE_KB: usize = 0xB48;
+    pub const L3_BANK_COUNT: usize = 0xB68;
+    pub const MAX_FILL_RATE: usize = 0xB6C;
     /// TotalVsThreads, then the hull, domain, geometry and pixel (windower range) stages' and
     /// TotalVsThreads_Pocs, a dword each.
     pub const STAGE_THREADS: usize = 0xB78;
@@ -116,6 +119,7 @@ mod at {
     /// The URB's size for the whole GPU in KB, inside GT_SYSTEM_INFO. A 3D driver divides it by
     /// [`SLICE_COUNT`] for a slice's share.
     pub const URB_SIZE: usize = 0x211C;
+    pub const SLM_SIZE_KB: usize = 0x2184;
     /// The least and most URB entries of each stage, a dword each, least first.
     pub const VS_URB_ENTRIES: usize = 0x2120;
     pub const HS_URB_ENTRIES: usize = 0x2130;
@@ -208,12 +212,6 @@ const KEPT_CLEAR: [Feature; 9] = [
     CROSS_ADAPTER_CAPABILITY,
 ];
 
-/// The hwconfig key for how many bits a bindless surface offset has. The record leaves its place
-/// at zero on every card, where a real card says 26 or so. With it set Intel's Direct3D 12 driver
-/// fills a heap of surface states in memory the guest's program was never given, and the program
-/// dies; with zero it makes no such heap.
-const BINDLESS_SURFACE_OFFSET_BITS_KEY: u32 = 60;
-
 /// The unnamed bit [`KEPT_CLEAR`] keeps for Direct3D 12.
 const CROSS_ADAPTER_CAPABILITY: Feature = features::bit("unnamed bit 505, a Direct3D 12 capability", 505);
 
@@ -294,6 +292,10 @@ pub struct GtSystem {
     pub slice_count: u32,
     pub subslice_count: u32,
     pub dual_subslice_count: u32,
+    pub l3_cache_size_kb: u64,
+    pub l3_bank_count: u32,
+    pub max_fill_rate: u32,
+    pub slm_size_kb: u32,
     pub max_eu_per_subslice: u32,
     pub max_slices: u32,
     pub max_subslices: u32,
@@ -564,14 +566,18 @@ pub fn build_telling(facts: &RecordFacts) -> (Vec<u8>, Telling) {
         (at::SLICE_COUNT, gt.slice_count),
         (at::SUBSLICE_COUNT, gt.subslice_count),
         (at::DUAL_SUBSLICE_COUNT, gt.dual_subslice_count),
+        (at::L3_BANK_COUNT, gt.l3_bank_count),
+        (at::MAX_FILL_RATE, gt.max_fill_rate),
         (at::MAX_EU_PER_SUBSLICE, gt.max_eu_per_subslice),
         (at::MAX_SLICES, gt.max_slices),
         (at::MAX_SUBSLICES, gt.max_subslices),
         (at::MAX_DUAL_SUBSLICES, gt.max_dual_subslices),
         (at::THREADS_PER_EU, gt.threads_per_eu),
+        (at::SLM_SIZE_KB, gt.slm_size_kb),
     ] {
         put_dword(&mut record, field, value);
     }
+    put_qword(&mut record, at::L3_CACHE_SIZE_KB, gt.l3_cache_size_kb);
     let most = &gt.engine_maxima;
     for (at, value) in
         [most.render, most.compute, most.video, most.video_enhance, most.copy].into_iter().enumerate()
@@ -691,9 +697,6 @@ fn fill_from_data(record: &mut [u8], facts: &RecordFacts, table: &card_data::Tab
     // Every hwconfig key the card gives, where the driver puts it. These come after this backend's
     // own fields, so a key the card gives wins over what was worked out without it.
     for &(key, value) in &facts.hwconfig {
-        if key == BINDLESS_SURFACE_OFFSET_BITS_KEY {
-            continue;
-        }
         let places = card_data::hwconfig_places(key);
         for &place in places {
             put_dword(record, place, value);

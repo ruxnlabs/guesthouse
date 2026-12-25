@@ -54,8 +54,9 @@ fn fingerprint(record: &[u8]) -> u64 {
 }
 
 /// What the record of the recorded card with its device made 0xE20D is, a Battlemage device
-/// that `card_data` has no table for, now including Xe2 FlatCCS compression flags.
-const UNLISTED_DEVICE_RECORD: u64 = 0x45FB_AE09_565B_8691;
+/// that `card_data` has no table for, now including Xe2 FlatCCS compression flags,
+/// L3CacheSizeInKb, L3BankCount, MaxFillRate, and SLMSizeInKb.
+const UNLISTED_DEVICE_RECORD: u64 = 0x0BD6_9EEF_A3AA_D181;
 
 #[test]
 fn a_device_the_kernel_drivers_data_does_not_list_gets_the_record_it_got_before() {
@@ -194,8 +195,7 @@ fn the_recorded_b580_gives_the_guest_every_hwconfig_field_where_the_kernel_drive
         ("DS_MIN_DEREF_BLOCK_SIZE_HANDLE_COUNT", 0x217C, 324),
         ("NUM_RT_STACKS_PER_DSS", 0x2180, 2048),
         ("MAX_NUM_L3_CONFIGS", 0x21B4, 0),
-        // Kept at zero on purpose: see the record.
-        ("BINDLESS_SURFACE_OFFSET_BIT_COUNT", 0x22FC, 0),
+        ("BINDLESS_SURFACE_OFFSET_BIT_COUNT", 0x22FC, 26),
         ("MAX_GSC", 0x2314, 1),
         ("MAX_GSC again", 0x23A4, 1),
         ("MAX_VCS again", 0x239C, 2),
@@ -207,4 +207,12 @@ fn the_recorded_b580_gives_the_guest_every_hwconfig_field_where_the_kernel_drive
     ] {
         assert_eq!(read(at), value, "{name}");
     }
+    assert_eq!(
+        u64::from_le_bytes(record[0xB48..0xB50].try_into().unwrap()),
+        18_432,
+        "L3CacheSizeInKb (24 L3 banks * 768 KiB)"
+    );
+    assert_eq!(read(0xB68), 24, "L3BankCount");
+    assert_eq!(read(0xB6C), 80, "MaxFillRate (5 slices * 16)");
+    assert_eq!(read(0x2184), 160, "SLMSizeInKb (160 KiB per Xe core on Xe2+)");
 }

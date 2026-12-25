@@ -154,6 +154,24 @@ impl CardFacts {
         self.dual_subslices().saturating_mul(self.eus_per_dual_subslice())
     }
 
+    /// L3 cache banks on the main GT: hwconfig's bank-group geometry when present, otherwise the
+    /// L3 bank topology mask.
+    pub fn l3_banks(&self) -> u32 {
+        match (
+            self.hwconfig.value(hwconfig::NUM_L3_BANKS_PER_GROUP).filter(|&v| v > 0),
+            self.hwconfig.value(hwconfig::NUM_L3_BANK_GROUPS).filter(|&v| v > 0),
+        ) {
+            (Some(per_group), Some(groups)) => per_group.saturating_mul(groups),
+            _ => self.main_mask_bits(&[TopologyMask::L3_BANK]),
+        }
+    }
+
+    /// Total L3 cache size in KiB on the main GT, or 0 when hwconfig or topology doesn't say.
+    pub fn l3_cache_size_kb(&self) -> u64 {
+        let bank_kb = self.hwconfig.value(hwconfig::L3_BANK_SIZE_IN_KB).unwrap_or(0);
+        u64::from(bank_kb).saturating_mul(u64::from(self.l3_banks()))
+    }
+
     /// How many dual subslices a slice holds, when hwconfig says how many slices and dual subslices
     /// the platform has.
     pub fn dual_subslices_per_slice(&self) -> Option<u32> {
@@ -375,5 +393,25 @@ pub(crate) mod tests {
         assert!(families.graphics && families.compute && families.copy && families.video);
         let bare = CardFacts { engines: vec![Engine { class: Engine::RENDER, instance: 0, gt: 0 }], ..card };
         assert_eq!(bare.engine_families(), AdapterEngines { graphics: true, ..AdapterEngines::default() });
+    }
+
+    #[test]
+    fn l3_cache_size_uses_bank_groups_when_present_and_topology_otherwise() {
+        let from_mask = CardFacts {
+            topology: vec![TopologyMask { gt: 0, kind: TopologyMask::L3_BANK, mask: vec![0xFF, 0xFF, 0xFF] }],
+            hwconfig: Hwconfig::parse(&table(&[(hwconfig::L3_BANK_SIZE_IN_KB, 768)])),
+            ..battlemage()
+        };
+        assert_eq!((from_mask.l3_banks(), from_mask.l3_cache_size_kb()), (24, 18_432));
+
+        let from_groups = CardFacts {
+            hwconfig: Hwconfig::parse(&table(&[
+                (hwconfig::L3_BANK_SIZE_IN_KB, 512),
+                (hwconfig::NUM_L3_BANKS_PER_GROUP, 4),
+                (hwconfig::NUM_L3_BANK_GROUPS, 2),
+            ])),
+            ..from_mask
+        };
+        assert_eq!((from_groups.l3_banks(), from_groups.l3_cache_size_kb()), (8, 4_096));
     }
 }

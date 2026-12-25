@@ -97,6 +97,26 @@ fn the_3d_stages_threads_go_where_gt_system_info_has_them() {
 }
 
 #[test]
+fn l3_cache_size_goes_where_gt_system_info_has_it() {
+    let mut facts = facts();
+    facts.gt.l3_cache_size_kb = 18_432;
+    let record = build(&facts);
+    assert_eq!(super::super::bytes::qword(&record, 0xB48), Some(18_432));
+}
+
+#[test]
+fn l3_bank_count_fill_rate_and_slm_size_go_where_gt_system_info_has_them() {
+    let mut facts = facts();
+    facts.gt.l3_bank_count = 24;
+    facts.gt.max_fill_rate = 80;
+    facts.gt.slm_size_kb = 160;
+    let record = build(&facts);
+    assert_eq!(dword(&record, 0xB68), Some(24));
+    assert_eq!(dword(&record, 0xB6C), Some(80));
+    assert_eq!(dword(&record, 0x2184), Some(160));
+}
+
+#[test]
 fn the_kernel_driver_runs_from_the_driver_store_and_says_nothing_else() {
     let record = build(&facts());
     assert_eq!(dword(&record, at::KERNEL_DRIVER_CAPS), Some(1 << 10));
