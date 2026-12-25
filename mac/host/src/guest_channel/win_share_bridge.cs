@@ -26,6 +26,15 @@ public static class GhShareBridge {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
 
+    sealed class SessionState {
+        public int Alive = 1;
+        public int HadTraffic = 0;
+        public bool IsAlive() { return Thread.VolatileRead(ref Alive) != 0; }
+        public void Stop() { Interlocked.Exchange(ref Alive, 0); }
+        public void MarkTraffic() { Interlocked.Exchange(ref HadTraffic, 1); }
+        public bool HasTraffic() { return Thread.VolatileRead(ref HadTraffic) != 0; }
+    }
+
     static int started = 0;
 
     public static void StartBackground() {
@@ -62,14 +71,20 @@ public static class GhShareBridge {
         }
     }
 
-    static bool ReadExact(FileStream dev, byte[] buf, int count) {
+    static bool ReadExact(FileStream dev, byte[] buf, int count, SessionState state, Dictionary<uint, TcpClient> conns, object connsLock) {
         int off = 0;
         while (off < count) {
+            if (!state.IsAlive()) return false;
             int n = dev.Read(buf, off, count - off);
             if (n <= 0) {
-                if (off == 0) { Thread.Sleep(50); continue; }
-                return false;
+                if (off > 0 || state.HasTraffic()) return false;
+                bool hasConns;
+                lock (connsLock) { hasConns = conns.Count > 0; }
+                if (hasConns) return false;
+                Thread.Sleep(50);
+                continue;
             }
+            state.MarkTraffic();
             off += n;
         }
         return true;
@@ -83,7 +98,7 @@ public static class GhShareBridge {
             Dictionary<uint, TcpClient> conns = new Dictionary<uint, TcpClient>();
             object connsLock = new object();
             object writeLock = new object();
-            bool alive = true;
+            SessionState state = new SessionState();
             try {
                 dev = OpenShareDevice();
                 if (dev == null) {
@@ -97,7 +112,7 @@ public static class GhShareBridge {
                 uint nextId = 1;
                 FileStream sessionDev = dev;
                 acceptThread = new Thread(delegate() {
-                    while (alive) {
+                    while (state.IsAlive()) {
                         TcpClient client = null;
                         try {
                             if (!listener.Pending()) { Thread.Sleep(10); continue; }
@@ -105,11 +120,12 @@ public static class GhShareBridge {
                             client.NoDelay = true;
                             uint id;
                             lock (connsLock) {
-                                if (!alive || conns.Count >= MAX_CONNS) { client.Close(); continue; }
+                                if (!state.IsAlive() || conns.Count >= MAX_CONNS) { client.Close(); continue; }
                                 id = nextId++;
                                 if (id == 0) id = nextId++;
                                 conns[id] = client;
                             }
+                            state.MarkTraffic();
                             WriteFrame(sessionDev, writeLock, FRAME_OPEN, id, null, 0);
                             uint cid = id;
                             TcpClient c = client;
@@ -117,7 +133,7 @@ public static class GhShareBridge {
                                 byte[] buf = new byte[65536];
                                 try {
                                     NetworkStream ns = c.GetStream();
-                                    while (alive) {
+                                    while (state.IsAlive()) {
                                         int n = ns.Read(buf, 0, buf.Length);
                                         if (n <= 0) {
                                             WriteFrame(sessionDev, writeLock, FRAME_CLOSE, cid, null, 0);
@@ -136,7 +152,7 @@ public static class GhShareBridge {
                             pump.Start();
                         } catch {
                             if (client != null) { try { client.Close(); } catch {} }
-                            if (!alive) break;
+                            if (!state.IsAlive()) break;
                             Thread.Sleep(50);
                         }
                     }
@@ -146,13 +162,13 @@ public static class GhShareBridge {
 
                 byte[] hdr = new byte[HEADER_LEN];
                 byte[] payload = new byte[MAX_PAYLOAD];
-                while (alive) {
-                    if (!ReadExact(dev, hdr, HEADER_LEN)) break;
+                while (state.IsAlive()) {
+                    if (!ReadExact(dev, hdr, HEADER_LEN, state, conns, connsLock)) break;
                     byte kind = hdr[0];
                     uint cid = (uint)(hdr[1] | (hdr[2] << 8) | (hdr[3] << 16) | (hdr[4] << 24));
                     int len = hdr[5] | (hdr[6] << 8) | (hdr[7] << 16) | (hdr[8] << 24);
                     if (len < 0 || len > MAX_PAYLOAD) break;
-                    if (len > 0 && !ReadExact(dev, payload, len)) break;
+                    if (len > 0 && !ReadExact(dev, payload, len, state, conns, connsLock)) break;
                     if (kind == FRAME_PING) {
                         WriteFrame(dev, writeLock, FRAME_PONG, 0, null, 0);
                         continue;
@@ -178,7 +194,7 @@ public static class GhShareBridge {
                 }
             } catch {
             } finally {
-                alive = false;
+                state.Stop();
                 if (acceptThread != null) { try { acceptThread.Join(500); } catch {} }
                 lock (connsLock) {
                     foreach (TcpClient c in conns.Values) { try { c.Close(); } catch {} }

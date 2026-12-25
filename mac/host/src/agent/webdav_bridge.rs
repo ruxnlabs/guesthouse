@@ -31,7 +31,7 @@ const MAX_PAYLOAD_LEN: usize = 256 * 1024;
 const READ_CHUNK_LEN: usize = 64 * 1024;
 const MAX_MUX_CONNS: usize = 64;
 const RETRY_POLL: Duration = Duration::from_millis(100);
-const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const IO_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Owns the background `share-stream.sock` bridge loop; stops it cleanly on drop.
 pub(super) struct BridgeGuard {
@@ -149,28 +149,37 @@ pub(crate) fn serve_stream(mut stream: UnixStream, share_sock: &Path, stop: &Ato
                     conns.lock().unwrap_or_else(|e| e.into_inner()).insert(conn_id, target);
                     let writer_bg = Arc::clone(&writer);
                     let conns_bg = Arc::clone(&conns);
-                    let _ = thread::Builder::new().name(format!("gh-share-{conn_id}")).spawn(move || {
-                        let mut buf = vec![0u8; READ_CHUNK_LEN];
-                        loop {
-                            match target_rx.read(&mut buf) {
-                                Ok(0) => {
-                                    let _ = send_locked(&writer_bg, FRAME_CLOSE, conn_id, &[]);
-                                    break;
-                                }
-                                Ok(n) => {
-                                    if send_locked(&writer_bg, FRAME_DATA, conn_id, &buf[..n]).is_err() {
+                    if thread::Builder::new()
+                        .name(format!("gh-share-{conn_id}"))
+                        .spawn(move || {
+                            let mut buf = vec![0u8; READ_CHUNK_LEN];
+                            loop {
+                                match target_rx.read(&mut buf) {
+                                    Ok(0) => {
+                                        let _ = send_locked(&writer_bg, FRAME_CLOSE, conn_id, &[]);
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        if send_locked(&writer_bg, FRAME_DATA, conn_id, &buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(_) => {
+                                        let _ = send_locked(&writer_bg, FRAME_RESET, conn_id, &[]);
                                         break;
                                     }
                                 }
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(_) => {
-                                    let _ = send_locked(&writer_bg, FRAME_RESET, conn_id, &[]);
-                                    break;
-                                }
                             }
+                            conns_bg.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn_id);
+                        })
+                        .is_err()
+                    {
+                        if let Some(s) = conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn_id) {
+                            let _ = s.shutdown(Shutdown::Both);
                         }
-                        conns_bg.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn_id);
-                    });
+                        send_locked(&writer, FRAME_RESET, conn_id, &[])?;
+                    }
                 }
                 FRAME_DATA => {
                     let target = conns
