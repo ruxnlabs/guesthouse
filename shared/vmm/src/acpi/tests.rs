@@ -847,6 +847,26 @@ fn acpi_el2_sets_fadt_smc_and_madt_vgic_maintenance_irq() {
         }
         assert_eq!(gicc_count, 4);
     }
+
+    let custom = AcpiConfig {
+        num_cpus: 2,
+        el2: true,
+        gic_maint_intid: Some(24),
+        el2_timer_intid: Some(28),
+        ..AcpiConfig::default()
+    };
+    let image = execute_linker_loader(&build_acpi_tables(&custom));
+    let tables = linked_tables(&image);
+    let mut entries = &tables[b"APIC"][44..];
+    while !entries.is_empty() {
+        let len = usize::from(entries[1]);
+        let (entry, rest) = entries.split_at(len);
+        if entry[0] == 0x0b {
+            assert_eq!(u32::from_le_bytes(entry[56..60].try_into().unwrap()), 24);
+        }
+        entries = rest;
+    }
+    assert_eq!(u32::from_le_bytes(tables[b"GTDT"][72..76].try_into().unwrap()), 28);
 }
 
 #[test]

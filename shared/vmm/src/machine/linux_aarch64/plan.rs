@@ -75,6 +75,8 @@ pub fn plan_arm64_kvm_platform(
             cache: crate::os::host_cache_geometry(),
             hyperv: None,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
         }),
         dtb: DtbConfig {
             num_vcpus: cfg.cpus,
@@ -83,6 +85,8 @@ pub fn plan_arm64_kvm_platform(
             kaslr_seed: None,
             ipa_layout: ipa.guest_layout(),
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
         },
         firmware,
         cpu_affinity,

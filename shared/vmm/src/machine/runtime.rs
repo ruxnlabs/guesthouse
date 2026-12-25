@@ -123,8 +123,10 @@ impl Machine {
         let vm = Arc::new(Vm::create(Some(&vm_cfg)).map_err(|e| format!("hv_vm_create: {e}"))?);
 
         // 2. Create in-kernel GICv3 controller.
-        let gic: Arc<dyn IrqSink> =
+        let gic_ctrl =
             Arc::new(GicController::create(&vm).map_err(|e| format!("GicController::create: {e}"))?);
+        let gic_params = gic_ctrl.params();
+        let gic: Arc<dyn IrqSink> = gic_ctrl;
         let stage2: Arc<dyn Stage2Mapper> =
             Arc::new(HvfStage2Mapper::with_ipa_limit(Arc::clone(&vm), ipa_layout.ipa_limit));
 
@@ -178,6 +180,8 @@ impl Machine {
             kaslr_seed: Some(u64::from_le_bytes(kaslr_bytes)),
             ipa_layout,
             el2: cfg.nested,
+            gic_maint_intid: gic_params.intid_maintenance,
+            el2_timer_intid: gic_params.intid_el2_physical_timer,
         })?;
         mem.write_bytes(DTB_GPA, &dtb).ok_or_else(|| "failed to write DTB into guest RAM".to_string())?;
 
@@ -215,6 +219,8 @@ impl Machine {
                 tpm_enabled,
                 ipa_layout,
                 el2: cfg.nested,
+                gic_maint_intid: gic_params.intid_maintenance,
+                el2_timer_intid: gic_params.intid_el2_physical_timer,
                 cache: crate::os::host_cache_geometry(),
                 ..AcpiConfig::default()
             });
