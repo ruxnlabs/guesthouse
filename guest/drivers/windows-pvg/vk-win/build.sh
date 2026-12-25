@@ -8,6 +8,7 @@ src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$1" && pwd)
 arm64x=${RUXN_ARM64X:-1}
 wow64=${RUXN_WOW64:-1}
+vk_split=${RUXN_VK_SPLIT:-auto}
 
 llvm="$root/.tools/llvm-mingw/bin"
 venv=${VENV:-$root/.venv/bin}
@@ -119,6 +120,10 @@ setup_arch() {
 	if [ "$arch" = x86 ]; then
 		set -- -Dc_link_args="-static -s -Wl,--kill-at" -Dcpp_link_args="-static -s -Wl,--kill-at"
 	fi
+	split_flag=
+	if [ "$vk_split" = 1 ] || { [ "$vk_split" = auto ] && [ -f "$mesa/src/kosmickrisp/split/ks_transport_win.c" ]; }; then
+		split_flag="-Dkosm-split=true"
+	fi
 	if [ ! -f "$bdir/build.ninja" ]; then
 		"$venv/meson" setup "$bdir" "$mesa" \
 			--cross-file "$cross" \
@@ -130,6 +135,7 @@ setup_arch() {
 			-Dgallium-drivers= \
 			-Dkosmickrisp-bridge=kosm \
 			-Dkosmickrisp-spirv="$spv_rel" \
+			$split_flag \
 			-Dprecomp-compiler=system \
 			-Dmesa-clc=system \
 			-Dllvm=disabled \
@@ -266,18 +272,18 @@ with open(sys.argv[2], "w", encoding="utf-8") as f:
 PY_SPV
 done
 
-cflags="-O2 -Wall -Wextra -Werror -mconsole -I$mesa/include -I$out/gen"
+cflags="-O2 -Wall -Wextra -Werror -mconsole -I$mesa/include -I$out/gen -I$src/../ruxnwddm -I$src/../dxmt-win"
 # shellcheck disable=SC2086
-"$llvm/aarch64-w64-mingw32-clang" $cflags "$src/vkprobe.c" -o "$out/obj/vkprobe-arm64.exe" -lgdi32 -luser32
+"$llvm/aarch64-w64-mingw32-clang" $cflags "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-arm64.exe" -lgdi32 -luser32
 # shellcheck disable=SC2086
-"$llvm/x86_64-w64-mingw32-clang" $cflags "$src/vkprobe.c" -o "$out/obj/vkprobe-x64.exe" -lgdi32 -luser32
+"$llvm/x86_64-w64-mingw32-clang" $cflags "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-x64.exe" -lgdi32 -luser32
 # shellcheck disable=SC2086
 "$llvm/aarch64-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-arm64.exe" -lgdi32 -luser32
 # shellcheck disable=SC2086
 "$llvm/x86_64-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-x64.exe" -lgdi32 -luser32
 if [ "$wow64" = 1 ]; then
 	# shellcheck disable=SC2086
-	"$llvm/i686-w64-mingw32-clang" $cflags "$src/vkprobe.c" -o "$out/obj/vkprobe-x86.exe" -lgdi32 -luser32
+	"$llvm/i686-w64-mingw32-clang" $cflags "$src/vkprobe.c" "$src/vk_split_win.c" -o "$out/obj/vkprobe-x86.exe" -lgdi32 -luser32
 	# shellcheck disable=SC2086
 	"$llvm/i686-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-x86.exe" -lgdi32 -luser32
 fi
