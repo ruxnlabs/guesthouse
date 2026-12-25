@@ -519,11 +519,29 @@ bool gh_screen_test_drag_boundary(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf emitSizeSettled]; });
 }
 
+CAFrameRateRange gh_screen_vrr_frame_rate_range(float maxHz, float preferredHz, BOOL adaptive) {
+    float hi = (!isfinite(maxHz) || maxHz <= 0.0f) ? 60.0f : MIN(MAX(maxHz, 30.0f), 240.0f);
+    if (!adaptive) {
+        return CAFrameRateRangeMake(hi, hi, hi);
+    }
+    float lo = MIN(30.0f, hi);
+    float pref = (!isfinite(preferredHz) || preferredHz <= 0.0f) ? hi : MIN(MAX(preferredHz, lo), hi);
+    return CAFrameRateRangeMake(lo, hi, pref);
+}
+
+- (void)setVrrPreferredHz:(float)preferredHz adaptive:(BOOL)adaptive {
+    self.vrrPreferredHz = preferredHz;
+    self.vrrAdaptive = adaptive;
+    if (self.displayLink && self.window) {
+        [self refreshDisplayLinkRate:self.displayLink forWindow:self.window];
+    }
+}
+
 - (void)refreshDisplayLinkRate:(CADisplayLink *)link forWindow:(NSWindow *)win {
     NSInteger hz = win.screen ? win.screen.maximumFramesPerSecond : (NSScreen.mainScreen ? NSScreen.mainScreen.maximumFramesPerSecond : 60);
     if (hz <= 0) hz = 60;
     if (hz > 240) hz = 240;
-    link.preferredFrameRateRange = CAFrameRateRangeMake((float)hz, (float)hz, (float)hz);
+    link.preferredFrameRateRange = gh_screen_vrr_frame_rate_range((float)hz, self.vrrPreferredHz, self.vrrAdaptive);
 }
 
 - (void)reportVisibility {

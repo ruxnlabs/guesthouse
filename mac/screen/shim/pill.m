@@ -452,6 +452,12 @@
 - (void)onMinimize:(id)sender { (void)sender; if (_isFullscreen) [NSApp hide:nil]; else [self.window miniaturize:nil]; }
 - (void)onClose:(id)sender { (void)sender; [self.window performClose:nil]; }
 - (void)onToggleStats:(id)sender { (void)sender; if (_cb.on_toggle_stats) _cb.on_toggle_stats(_cb.ctx); }
+- (void)onToggleAdaptivePacing:(id)sender {
+    (void)sender;
+    id existing = [self.preferences objectForKey:@"viewerAdaptivePacing"];
+    BOOL current = existing ? [self.preferences boolForKey:@"viewerAdaptivePacing"] : YES;
+    [self.preferences setBool:!current forKey:@"viewerAdaptivePacing"];
+}
 - (void)onShutDown:(id)sender { (void)sender; if (_cb.on_shut_down) _cb.on_shut_down(_cb.ctx); }
 
 - (void)onSendKeyItem:(NSMenuItem *)item {
@@ -550,6 +556,13 @@
     statsItem.target = self;
     statsItem.state = _statsOn ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:statsItem];
+
+    id vrrObj = [self.preferences objectForKey:@"viewerAdaptivePacing"];
+    BOOL vrrOn = vrrObj ? [self.preferences boolForKey:@"viewerAdaptivePacing"] : YES;
+    NSMenuItem *vrrItem = [[NSMenuItem alloc] initWithTitle:@"Adaptive Refresh (ProMotion VRR)" action:@selector(onToggleAdaptivePacing:) keyEquivalent:@""];
+    vrrItem.target = self;
+    vrrItem.state = vrrOn ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:vrrItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 

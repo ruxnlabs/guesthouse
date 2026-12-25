@@ -199,6 +199,14 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
                 app.prefs.viewer_metalfx,
                 true,
             ),
+            switch_row(
+                DisplaySwitch::AdaptivePacing,
+                "Adaptive Refresh (ProMotion VRR)",
+                "Match ProMotion refresh rate and Metal present timing to live guest cadence",
+                "Reduces judder on 40 to 120/240 Hz games without extra copies.",
+                app.prefs.viewer_adaptive_pacing,
+                true,
+            ),
             DisplayRow::Choice(ChoiceVm {
                 key: DisplayChoice::FullscreenMonitor,
                 title: "Fullscreen Display".into(),

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-use super::{apply_wanted_result, osmose_drop_uses_desktop};
+use super::{apply_wanted_result, osmose_drop_uses_desktop, should_send_wanted_screen};
 use crate::sizing::WantedScreen;
 use guesthouse_window_cells_core::{Caption, Cell, Layout, Model, Point, Rect, Size, State};
 
@@ -63,4 +63,20 @@ fn stale_wanted_result_does_not_overwrite_newer_success() {
     // Failure for current B matches and clears last.
     assert!(apply_wanted_result(&mut last, &wanted_b, true));
     assert_eq!(last, None);
+}
+
+#[test]
+fn dedups_wanted_screen_unless_changed_or_not_taken() {
+    let mut last = None;
+    let base = WantedScreen::wanted(1280.0, 760.0, true, 60);
+    assert!(should_send_wanted_screen(&mut last, &base, false));
+    assert!(!should_send_wanted_screen(&mut last, &base, false));
+    assert!(should_send_wanted_screen(&mut last, &base, true));
+    assert!(!should_send_wanted_screen(&mut last, &base, false));
+    let scale_changed = WantedScreen::wanted(1280.0, 760.0, false, 60);
+    assert!(should_send_wanted_screen(&mut last, &scale_changed, false));
+    let size_changed = WantedScreen::wanted(1440.0, 900.0, false, 60);
+    assert!(should_send_wanted_screen(&mut last, &size_changed, false));
+    let hz_changed = WantedScreen::wanted(1440.0, 900.0, false, 120);
+    assert!(should_send_wanted_screen(&mut last, &hz_changed, false));
 }

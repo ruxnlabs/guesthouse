@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 pub mod metal;
 pub mod pacing;
+pub mod vrr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct FrameSlotToken {

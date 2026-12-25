@@ -164,6 +164,11 @@ fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
         }
         _ => {}
     }
+    if sw == DisplaySwitch::AdaptivePacing {
+        app.prefs.viewer_adaptive_pacing = !app.prefs.viewer_adaptive_pacing;
+        app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+        return;
+    }
     let mut sp = Prefs::machine_screen(app.shell.as_ref(), app.custom_support_dir, id);
     match sw {
         DisplaySwitch::MatchWindow => sp.follows_window = !sp.follows_window,

@@ -155,6 +155,8 @@ pub enum DisplaySwitch {
     NaturalScroll,
     /// Opt-in viewer-side MetalFX Spatial upscaling when guest resolution is smaller than drawable (Mac).
     MetalFxUpscaling,
+    /// Adaptive ProMotion VRR frame pacing in the Mac Metal viewer.
+    AdaptivePacing,
 }
 
 /// The Display area's rows of chips.
