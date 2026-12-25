@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use super::held::{Held, InputTarget};
 use super::worker::{OpRequest, OpSender, is_offloaded_op};
-use super::{MAX_REQUEST_BYTES, parse_send_input_events};
+use super::{MAX_REQUEST_BYTES, parse_gamepad_state, parse_send_input_events};
 use crate::os::{OwnedObject, RawObject};
+use crate::traits::VmmGamepadState;
 
 /// Idle timeout for non-persistent connected clients (or stalled partial lines).
 pub(super) const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,6 +35,8 @@ pub(super) struct ClientConn<S> {
     pub(super) persistent_input: bool,
     /// Keys and buttons currently held down by this client (auto-released on disconnect).
     pub(super) held: Held,
+    /// Bitmask of virtual gamepad slots (`0..4`) connected by this client (unplugged on disconnect).
+    pub(super) connected_gamepads: u8,
 }
 
 impl<S> ClientConn<S> {
@@ -53,6 +56,20 @@ impl<S> ClientConn<S> {
             want_write_event: false,
             persistent_input: false,
             held: Held::default(),
+            connected_gamepads: 0,
+        }
+    }
+
+    pub(super) fn disconnect_gamepads(&mut self, target: &InputTarget<'_>) {
+        let mask = std::mem::take(&mut self.connected_gamepads);
+        for pad in 0..4u8 {
+            if (mask & (1u8 << pad)) != 0 {
+                let _ = target.vm.send_gamepad(VmmGamepadState {
+                    pad,
+                    connected: false,
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -149,6 +166,33 @@ pub(super) fn process_buffered_lines<S>(
                     continue;
                 }
             }
+        }
+
+        if req["op"].as_str() == Some("gamepad") {
+            drop(attached_fd);
+            let reply = match parse_gamepad_state(&req) {
+                Ok(state) => {
+                    client.persistent_input = true;
+                    match target.vm.send_gamepad(state) {
+                        Ok(()) => {
+                            let bit = 1u8 << state.pad;
+                            if state.connected {
+                                client.connected_gamepads |= bit;
+                            } else {
+                                client.connected_gamepads &= !bit;
+                            }
+                            json!({"ok": true})
+                        }
+                        Err(err) => json!({"ok": false, "error": err}),
+                    }
+                }
+                Err(err) => json!({"ok": false, "error": err}),
+            };
+            if !client.queue_json(&reply) {
+                client.close_after_write = true;
+                break;
+            }
+            continue;
         }
 
         if req["op"].as_str() == Some("send_input") {

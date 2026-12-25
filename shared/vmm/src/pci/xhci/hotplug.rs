@@ -51,8 +51,9 @@ impl XhciPci {
         }
         // By the ports this controller has, of the speed the device needs.
         let superspeed = xhci_speed == SPEED_SUPER;
+        let max_pt_port = port_count(st.mouse.is_some(), MORE_USB2_PORTS);
         let usable =
-            |&(_, (port_id, usb3)): &(usize, (usize, bool))| usb3 == superspeed && port_id <= st.port_count();
+            |&(_, (port_id, usb3)): &(usize, (usize, bool))| usb3 == superspeed && port_id <= max_pt_port;
         let ports: Vec<(usize, (usize, bool))> =
             PASSTHROUGH_PORTS.into_iter().enumerate().filter(usable).collect();
         let Some(&(pi, (port_id, _))) = ports.iter().find(|(i, _)| st.passthrough[*i].is_none()) else {

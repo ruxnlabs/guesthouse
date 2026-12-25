@@ -141,6 +141,31 @@ pub enum VmmInputEvent {
     Sync,
 }
 
+/// Host-to-guest gamepad state accepted by `{"op": "gamepad"}` on `<run_dir>/vmm.sock`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmGamepadState {
+    /// Controller slot (`0..4`).
+    pub pad: u8,
+    /// Whether this controller is connected (`false` unplugs the virtual USB gamepad).
+    pub connected: bool,
+    /// XInput-order button bitmask (D-pad `0x0001..=0x0008`, Menu `0x0010`, Options `0x0020`,
+    /// L3 `0x0040`, R3 `0x0080`, LB `0x0100`, RB `0x0200`, Home `0x0400`, A `0x1000`, B `0x2000`,
+    /// X `0x4000`, Y `0x8000`).
+    pub buttons: u16,
+    /// Left trigger (`0..=255`).
+    pub lt: u8,
+    /// Right trigger (`0..=255`).
+    pub rt: u8,
+    /// Left stick X (`-32767..=32767`, right positive).
+    pub lx: i16,
+    /// Left stick Y (`-32767..=32767`, up positive).
+    pub ly: i16,
+    /// Right stick X (`-32767..=32767`, right positive).
+    pub rx: i16,
+    /// Right stick Y (`-32767..=32767`, up positive).
+    pub ry: i16,
+}
+
 /// Error returned by removable disc control operations (such as `change_disc_fd`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscError {
@@ -206,6 +231,11 @@ pub trait VmControlTarget: Send + Sync {
     /// Inject a batch of structured input events (`send_input` RPC).
     fn send_input(&self, _events: &[VmmInputEvent]) -> Result<(), String> {
         Err("input device is not attached".to_string())
+    }
+
+    /// Update or hot-plug/unplug a virtual USB HID gamepad (`gamepad` RPC).
+    fn send_gamepad(&self, _state: VmmGamepadState) -> Result<(), String> {
+        Err("gamepad is not supported".to_string())
     }
 
     /// What the VM's sockets send its input through, one after the other. A VM with one socket needs none.

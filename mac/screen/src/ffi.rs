@@ -8,6 +8,21 @@ pub type IOSurfaceRef = *mut c_void;
 pub type RmfSubPtr = *mut c_void;
 pub type DispatchQueueT = *mut c_void;
 pub type GHScreenUIPtr = *mut c_void;
+pub type GHGamepadBridgeHandle = c_void;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GHGamepadState {
+    pub pad: u8,
+    pub connected: bool,
+    pub buttons: u16,
+    pub lt: u8,
+    pub rt: u8,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
 
 pub const RMF_HELLO_GPU_SYNC: u32 = 1 << 0;
 
@@ -343,6 +358,14 @@ unsafe extern "C" {
     pub fn gh_screen_test_pasteboard() -> c_int;
     #[cfg(test)]
     pub fn gh_screen_test_fast_input() -> c_int;
+    pub fn gh_screen_gamepad_start(
+        cb: Option<unsafe extern "C" fn(*mut c_void, *const GHGamepadState)>,
+        ctx: *mut c_void,
+    ) -> *mut GHGamepadBridgeHandle;
+    pub fn gh_screen_gamepad_set_active(handle: *mut GHGamepadBridgeHandle, active: bool);
+    pub fn gh_screen_gamepad_stop(handle: *mut GHGamepadBridgeHandle);
+    #[cfg(test)]
+    pub fn gh_screen_test_gamepad() -> c_int;
     pub fn gh_screen_pasteboard_set_string(text: *const c_char) -> bool;
 
     pub fn guesthouse_agent_socket_path() -> *mut c_char;

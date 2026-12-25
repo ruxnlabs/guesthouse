@@ -3,13 +3,14 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OBJECTIVE_C: [&str; 12] = [
+const OBJECTIVE_C: [&str; 13] = [
     "shim/apps.m",
     "shim/presenter.m",
     "shim/window.m",
     "shim/pill.m",
     "shim/helpers.m",
     "shim/fast_input.m",
+    "shim/gamepad.m",
     "shim/pasteboard.m",
     "shim/xpc.m",
     "shim/resources.m",
@@ -18,7 +19,7 @@ const OBJECTIVE_C: [&str; 12] = [
     "shim/output_mixer.m",
 ];
 const C_SOURCES: [&str; 2] = ["../rmframes/rmframes_sub.c", "../rmframes/rmframes_peer.c"];
-const HEADERS: [&str; 14] = [
+const HEADERS: [&str; 15] = [
     "../Resources/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png",
     "shim/apps_menu.h",
     "shim/apps_view.h",
@@ -27,6 +28,7 @@ const HEADERS: [&str; 14] = [
     "shim/screen_shim.h",
     "shim/screen_objc.h",
     "shim/fast_input.h",
+    "shim/gamepad.h",
     "shim/media_shim.h",
     "shim/output_mixer.h",
     "../host/include/guesthouse_core.h",

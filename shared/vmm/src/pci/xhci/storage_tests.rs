@@ -69,6 +69,7 @@ fn cdrom_and_answer_disc_report_distinct_usb_serials_and_check_bot_requests() {
         answer_disc: Some(ad.path().to_path_buf()),
         usb_stick: None,
         relative_mouse: false,
+        gamepad: false,
     };
     let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq).unwrap();
 
@@ -380,6 +381,7 @@ fn usb_stick_enumerates_on_port_9_and_persists_multipacket_write_and_sense() {
             answer_disc: Some(ad.path().to_path_buf()),
             usb_stick: Some(stick_path),
             relative_mouse: false,
+            gamepad: false,
         },
         Arc::clone(&mem),
         irq,

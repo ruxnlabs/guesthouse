@@ -19,7 +19,7 @@ use crate::psci::ExitReason;
 use crate::sandbox::SandboxReport;
 use crate::storage::patience::PAUSE_PATIENCE;
 use crate::traits::{
-    AccelStats, BlockStats, DiscError, PowerState, VmControlTarget, VmStatus, VmmInputEvent,
+    AccelStats, BlockStats, DiscError, PowerState, VmControlTarget, VmStatus, VmmGamepadState, VmmInputEvent,
 };
 use crate::virtio::VirtioBlkDevice;
 
@@ -123,6 +123,13 @@ impl VmControlTarget for MachineControlTarget {
 
     fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
         self.input.send_input(events)
+    }
+
+    fn send_gamepad(&self, state: VmmGamepadState) -> Result<(), String> {
+        let Some(ref xhci) = self.xhci else {
+            return Err("xHCI controller is not attached".to_string());
+        };
+        xhci.update_gamepad(state)
     }
 
     fn block_stats(&self) -> BlockStats {

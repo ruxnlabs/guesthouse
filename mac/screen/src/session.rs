@@ -157,9 +157,9 @@ impl ScreenSession {
         let frames_queue =
             unsafe { dispatch_queue_create(cstr("com.ruxn.guesthouse.frames").as_ptr(), std::ptr::null()) };
         let initial_sub = subtitle(MachineStatus::off().title(), None, false);
-        let input_conn = machine.qmp.as_deref().map(|p| InputConn::open(PathBuf::from(p)));
-        let fast_input = FastInputPath::new(input_conn.as_ref().map(|c| Arc::clone(&c.link)));
-
+        let qmp = machine.qmp.as_deref();
+        let input_conn = qmp.map(|p| InputConn::open(PathBuf::from(p)));
+        let fast_input = FastInputPath::new(input_conn.as_ref().map(|c| Arc::clone(&c.link)), qmp);
         let initial_app = apps::initial(&machine);
         let session = Arc::new_cyclic(|weak| {
             let ui_cb = GHScreenCallbacks {
@@ -907,6 +907,7 @@ impl ScreenSession {
         self.close_sub();
         self.report_intervals();
         self.agent.close();
+        self.fast_input.stop_gamepad();
         self.input.lock().unwrap().handle_release(self.ui, false);
         if let Some(path) = self.pid_file.lock().unwrap().take() {
             let _ = std::fs::remove_file(path);

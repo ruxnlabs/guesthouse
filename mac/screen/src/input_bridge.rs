@@ -42,6 +42,7 @@ fn uptime_ns() -> u64 {
 /// `input`, `frames`, or `status` mutexes on high-rate (1000-8000 Hz) mouse traffic.
 pub struct FastInputPath {
     link: Option<Arc<Link>>,
+    gamepad: Option<crate::gamepad::GamepadPassthrough>,
     paused: AtomicBool,
     pointer_taken: AtomicBool,
     picture_dims: AtomicU64,
@@ -51,9 +52,10 @@ pub struct FastInputPath {
 }
 
 impl FastInputPath {
-    pub fn new(link: Option<Arc<Link>>) -> Self {
+    pub fn new(link: Option<Arc<Link>>, qmp_path: Option<&str>) -> Self {
         Self {
             link,
+            gamepad: crate::gamepad::GamepadPassthrough::start(qmp_path),
             paused: AtomicBool::new(false),
             pointer_taken: AtomicBool::new(false),
             picture_dims: AtomicU64::new(0),
@@ -65,6 +67,15 @@ impl FastInputPath {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
+        if let Some(gp) = &self.gamepad {
+            gp.set_active(!paused);
+        }
+    }
+
+    pub fn stop_gamepad(&self) {
+        if let Some(gp) = &self.gamepad {
+            gp.stop();
+        }
     }
 
     pub fn set_pointer_taken(&self, taken: bool) {
@@ -750,7 +761,7 @@ mod tests {
 
     #[test]
     fn fast_input_path_gates_motion_and_abs_cleanly() {
-        let fast = FastInputPath::new(None);
+        let fast = FastInputPath::new(None, None);
         fast.set_picture_size(Some((1920, 1080)));
         // Safe no-ops with no link attached; state transitions stay clean.
         fast.send_abs_fast(500.0, 500.0, 1000.0, 1000.0);

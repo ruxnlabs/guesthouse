@@ -23,6 +23,8 @@ mod agent_link;
 #[cfg(target_os = "macos")]
 mod ffi;
 #[cfg(target_os = "macos")]
+mod gamepad;
+#[cfg(target_os = "macos")]
 mod input_bridge;
 #[cfg(target_os = "macos")]
 mod pasteboard;
