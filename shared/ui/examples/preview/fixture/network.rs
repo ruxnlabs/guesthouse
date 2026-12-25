@@ -97,7 +97,7 @@ fn network(state: &str, mac: bool, off: bool, windows: bool) -> NetworkVm {
         ),
         ("None", true) => ("No network interface attached to this machine.", ""),
         (_, true) => (
-            "Guest shares this Mac's internet connection via QEMU user-mode NAT.",
+            "Guest shares this Mac's internet connection via built-in NAT.",
             "Inbound access from the Mac uses Port Forwards below.",
         ),
         ("Bridged", false) => ("On this PC's network, with an address from its router", SECOND_ADAPTER),

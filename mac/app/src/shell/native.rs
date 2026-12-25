@@ -6,7 +6,10 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::Mutex;
 
-use super::{AgentRegistration, BundleInfo, MenuBarCallback, MenuBarItem, MetalGpuInfo, QuitChoice, Shell};
+use super::{
+    AgentRegistration, BundleInfo, LoginItemStatus, MenuBarCallback, MenuBarItem, MetalGpuInfo, QuitChoice,
+    Shell,
+};
 
 unsafe extern "C" {
     fn gh_mac_is_signed_build() -> bool;
@@ -51,6 +54,7 @@ unsafe extern "C" {
     fn gh_mac_show_in_finder(path: *const c_char);
     fn gh_mac_move_to_trash(path: *const c_char) -> bool;
     fn gh_mac_open_url(url: *const c_char);
+    fn gh_mac_copy_text(text: *const c_char) -> bool;
     fn gh_mac_activate_app();
     fn gh_mac_activate_pid(pid: c_int) -> bool;
     fn gh_mac_request_redraw();
@@ -76,6 +80,8 @@ unsafe extern "C" {
 
     fn gh_mac_sm_register_agent(err_buf: *mut c_char, err_cap: c_int) -> c_int;
     fn gh_mac_sm_unregister_agent(err_buf: *mut c_char, err_cap: c_int) -> bool;
+    fn gh_mac_sm_login_item_status() -> c_int;
+    fn gh_mac_sm_set_login_item(enable: bool, err_buf: *mut c_char, err_cap: c_int) -> c_int;
     fn gh_mac_free(ptr: *mut c_char);
 }
 
@@ -302,6 +308,11 @@ impl Shell for NativeShell {
         }
     }
 
+    fn copy_to_clipboard(&self, text: &str) -> bool {
+        let Some(t) = cstr(text) else { return false };
+        unsafe { gh_mac_copy_text(t.as_ptr()) }
+    }
+
     fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()> {
         let status = guesthouse_core::environment::Child::Tool
             .command("/usr/bin/open")
@@ -380,6 +391,24 @@ impl Shell for NativeShell {
             Err(unsafe { c_to_str(err.as_ptr()) })
         }
     }
+
+    fn login_item_status(&self) -> LoginItemStatus {
+        match unsafe { gh_mac_sm_login_item_status() } {
+            1 => LoginItemStatus::Enabled,
+            2 => LoginItemStatus::NeedsApproval,
+            _ => LoginItemStatus::Disabled,
+        }
+    }
+
+    fn set_login_item(&self, enabled: bool) -> Result<LoginItemStatus, String> {
+        let mut err = vec![0i8; 512];
+        match unsafe { gh_mac_sm_set_login_item(enabled, err.as_mut_ptr(), err.len() as c_int) } {
+            0 => Ok(LoginItemStatus::Disabled),
+            1 => Ok(LoginItemStatus::Enabled),
+            2 => Ok(LoginItemStatus::NeedsApproval),
+            _ => Err(unsafe { c_to_str(err.as_ptr()) }),
+        }
+    }
 }
 
 /// In-memory `Shell` double for unit tests.
@@ -401,6 +430,9 @@ pub struct MockShell {
     pub notifications: Mutex<Vec<(String, String, String)>>,
     pub revealed: Mutex<Vec<String>>,
     pub urls: Mutex<Vec<String>>,
+    pub copied_text: Mutex<Vec<String>>,
+    pub login_item_state: Mutex<LoginItemStatus>,
+    pub login_item_error: Mutex<Option<String>>,
     pub terminal_commands: Mutex<Vec<std::path::PathBuf>>,
     pub menu_items: Mutex<Option<(bool, Vec<MenuBarItem>)>>,
 }
@@ -494,6 +526,10 @@ impl Shell for MockShell {
     fn open_url(&self, url: &str) {
         self.urls.lock().unwrap().push(url.into());
     }
+    fn copy_to_clipboard(&self, text: &str) -> bool {
+        self.copied_text.lock().unwrap().push(text.into());
+        true
+    }
     fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()> {
         self.terminal_commands.lock().unwrap().push(command.to_path_buf());
         Ok(())
@@ -517,6 +553,17 @@ impl Shell for MockShell {
     }
     fn unregister_launch_agent(&self) -> Result<(), String> {
         Ok(())
+    }
+    fn login_item_status(&self) -> LoginItemStatus {
+        *self.login_item_state.lock().unwrap()
+    }
+    fn set_login_item(&self, enabled: bool) -> Result<LoginItemStatus, String> {
+        if let Some(err) = self.login_item_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        let next = if enabled { LoginItemStatus::Enabled } else { LoginItemStatus::Disabled };
+        *self.login_item_state.lock().unwrap() = next;
+        Ok(next)
     }
     fn agent_checks_out(&self, _pid: i32) -> bool {
         true

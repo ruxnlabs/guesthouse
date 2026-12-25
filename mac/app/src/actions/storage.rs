@@ -9,7 +9,7 @@ use super::work::{self, Key, Kind};
 
 use guesthouse_core::protocol::{Op, Response};
 use guesthouse_core::snapshots::Shown as SnapshotShown;
-use guesthouse_core::{auto_snapshot, carry, create, duplicate, extra_disks, snapshots, throwaway};
+use guesthouse_core::{auto_snapshot, backup, carry, create, duplicate, extra_disks, snapshots, throwaway};
 use guesthouse_core::{control, store};
 use guesthouse_ui::areas::storage::{StorageAction, StorageAsk, StorageField};
 use guesthouse_ui::{FileFilter, PathKind, PathRequest};
@@ -24,6 +24,7 @@ pub struct StorageState {
     locked: HashMap<String, PathBuf>,
     pub explained: Option<String>,
     pub snapshots: HashMap<String, Vec<SnapshotShown>>,
+    pub backup_excluded: HashMap<String, bool>,
     pub asking: Option<(String, StorageAsk)>,
 }
 
@@ -42,6 +43,13 @@ pub fn refresh_snapshots(app: &mut App, machine_id: &str) {
     if let Ok(list) = snapshots::list(&dir, machine_id) {
         app.areas.storage.snapshots.insert(machine_id.to_string(), list);
     }
+}
+
+/// Refreshes cached Time Machine exclusion status for every loaded machine.
+pub fn refresh_backup_excluded(app: &mut App) {
+    let map: HashMap<String, bool> =
+        app.machines.iter().map(|e| (e.machine.id.clone(), backup::machine_excluded(&e.machine))).collect();
+    app.areas.storage.backup_excluded = map;
 }
 
 pub fn act(app: &mut App, action: StorageAction) {
@@ -74,6 +82,7 @@ pub fn act(app: &mut App, action: StorageAction) {
             | StorageAction::Cancel
             | StorageAction::ToggleCopyThrowaway
             | StorageAction::ToggleCopyDelete
+            | StorageAction::ToggleExcludeFromBackup
     );
     if !looks && work::refuse(app, &id) {
         return;
@@ -235,6 +244,22 @@ pub fn act(app: &mut App, action: StorageAction) {
         StorageAction::ToggleAutoSnapshot => {
             let res = auto_snapshot::set_enabled(&app.machines_dir(), &id, !entry.machine.auto_snapshot);
             finish_sync(app, "Auto Snapshot", res);
+        }
+        StorageAction::ToggleExcludeFromBackup => {
+            let current = app
+                .areas
+                .storage
+                .backup_excluded
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| backup::machine_excluded(&entry.machine));
+            let next = !current;
+            match backup::set_machine_excluded(&app.machines_dir(), &id, next) {
+                Ok(()) => {
+                    app.areas.storage.backup_excluded.insert(id, next);
+                }
+                Err(e) => app.set_toast(e, true),
+            }
         }
         StorageAction::Duplicate => {
             app.areas.storage.asking = Some((

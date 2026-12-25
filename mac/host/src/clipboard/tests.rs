@@ -101,9 +101,11 @@ fn cli_clipboard_settings_round_trip_and_preserve_unrelated_keys() {
         Ok::<_, crate::cli::Problem>(String::from_utf8(out).unwrap())
     };
     assert!(run(&["show", "m"]).unwrap().contains("clipboard-to-guest: automatic"));
+    let initial = policy(&file);
+    assert!(initial.clipboard, "newly created machines default clipboard sharing on");
     for switch in Switch::ALL {
         let key = switch.key().replace('_', "-");
-        let value = if switch.on(Policy::default()) { "off" } else { "on" };
+        let value = if switch.on(initial) { "off" } else { "on" };
         run(&["set", "m", &key, value]).unwrap();
         assert!(run(&["show", "m"]).unwrap().contains(&format!("{key}: {value}")));
     }
@@ -120,12 +122,39 @@ fn cli_clipboard_settings_round_trip_and_preserve_unrelated_keys() {
 }
 
 #[test]
-fn sharing_is_off_when_the_key_is_absent_and_reads_back_what_was_set() {
+fn sharing_defaults_on_for_new_machines_and_off_when_absent() {
     let (root, machines) = a_machine();
     let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
+    assert!(store::find(&machines, "m").unwrap().clipboard_shared);
+    assert!(store::clipboard_enabled(&file));
+    let p = policy(&file);
+    assert!(
+        p.clipboard
+            && p.clipboard_to_guest == ToGuest::Automatic
+            && p.clipboard_to_mac
+            && !p.clipboard_plain_text
+    );
+    assert!(p.sends("text") && p.sends(PNG) && p.receives("text") && p.receives(PNG));
+
+    // Install-created machines also start with clipboard enabled.
+    let win_id = crate::install::machine::create_machine(
+        &machines,
+        "Win",
+        crate::install::plan::Guest::Windows,
+        4,
+        8192,
+    )
+    .unwrap();
+    assert!(store::find(&machines, &win_id).unwrap().clipboard_shared);
+
+    // An older machine.json without the clipboard key still defaults safely to off.
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("clipboard");
+    std::fs::write(&file, serde_json::to_string(&raw).unwrap()).unwrap();
     assert!(!store::find(&machines, "m").unwrap().clipboard_shared);
     assert!(!store::clipboard_enabled(&file));
     assert!(!store::clipboard_enabled(&root.join("nothing.json")), "no file is off");
+
     set_enabled(&machines, "m", true).unwrap();
     assert!(store::find(&machines, "m").unwrap().clipboard_shared);
     assert!(store::clipboard_enabled(&file));
@@ -165,6 +194,7 @@ fn the_plain_text_limit_is_off_unless_set_and_leaves_the_other_settings() {
 #[test]
 fn while_off_nothing_is_offered_or_taken_and_it_goes_on_when_turned_on() {
     let (root, machines) = a_machine();
+    set_enabled(&machines, "m", false).unwrap();
     let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
     let path = root.join("clip.sock");
     let listener = UnixListener::bind(&path).unwrap();

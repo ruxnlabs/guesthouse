@@ -175,3 +175,39 @@ bool gh_mac_sm_unregister_agent(char *err_buf, int err_cap) {
     }
     return true;
 }
+
+static int login_item_code(SMAppServiceStatus status) {
+    if (status == SMAppServiceStatusEnabled) return 1;
+    if (status == SMAppServiceStatusRequiresApproval) return 2;
+    return 0;
+}
+
+int gh_mac_sm_login_item_status(void) {
+    return login_item_code(SMAppService.mainAppService.status);
+}
+
+int gh_mac_sm_set_login_item(bool enable, char *err_buf, int err_cap) {
+    SMAppService *svc = SMAppService.mainAppService;
+    NSError *err = nil;
+    if (enable) {
+        if (svc.status == SMAppServiceStatusNotRegistered || svc.status == SMAppServiceStatusNotFound) {
+            if (![svc registerAndReturnError:&err]) {
+                if (err_buf && err_cap > 0) {
+                    strlcpy(err_buf, err.localizedDescription.UTF8String ?: "register failed", (size_t)err_cap);
+                }
+                return -1;
+            }
+        }
+        return login_item_code(svc.status);
+    }
+    if (svc.status == SMAppServiceStatusNotRegistered || svc.status == SMAppServiceStatusNotFound) {
+        return 0;
+    }
+    if (![svc unregisterAndReturnError:&err]) {
+        if (err_buf && err_cap > 0) {
+            strlcpy(err_buf, err.localizedDescription.UTF8String ?: "unregister failed", (size_t)err_cap);
+        }
+        return -1;
+    }
+    return login_item_code(svc.status);
+}

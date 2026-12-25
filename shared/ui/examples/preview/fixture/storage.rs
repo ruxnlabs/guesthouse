@@ -165,6 +165,7 @@ pub fn dress(m: &mut MachineVm, mac: bool) {
         } else {
             "It can only grow while the VM is off."
         }),
+        exclude_from_backup: mac.then_some(true),
     });
     area.starts_from = (!mac && m.is_windows).then(|| StartsFromVm {
         subtitle: "Its disk image".to_owned(),

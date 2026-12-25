@@ -29,6 +29,8 @@ pub struct DialogsArea {
 /// The Mac app's own rows on the Settings page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MacSettingsVm {
+    pub start_at_login: bool,
+    pub start_at_login_note: String,
     pub menu_bar_item: bool,
     /// `0` = Ask, `1` = Keep Running, `2` = Shut Down All.
     pub quit_behavior: usize,
@@ -193,6 +195,7 @@ pub enum MacUiAction {
     RefreshTelemetry,
     InstallChoice(String),
     MarkInstallSeen,
+    ToggleStartAtLogin,
     ToggleMenuBarItem,
     SetQuitBehavior(usize),
     ToggleNotifications,
@@ -200,6 +203,7 @@ pub enum MacUiAction {
     ToggleNightlyUpdates,
     ShowMachinesInFinder,
     CopyCliPath,
+    InstallCliSymlink,
     /// One of the more menu's power entries (`MachineVm::power_menu`) for the machine of that key.
     Power(String, PowerAsk),
 }
