@@ -646,11 +646,8 @@ script = "echo rust-ready"
     let vm = details(&app);
     let recipes_vm = vm.recipes.expect("Ubuntu shows available recipes");
     assert_eq!(recipes_vm.chosen, 0);
-    let rust_idx = recipes_vm
-        .labels
-        .iter()
-        .position(|label| label == "Rust Dev")
-        .expect("user recipe listed");
+    let rust_idx =
+        recipes_vm.labels.iter().position(|label| label == "Rust Dev").expect("user recipe listed");
     ui(&mut app, NewMachineAction::ChooseRecipe(rust_idx));
     let vm = details(&app);
     assert_eq!((vm.cores.value, vm.ram.value, vm.disk.value), (6, 6, 48));

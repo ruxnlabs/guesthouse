@@ -423,11 +423,8 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             if let Some(entry) = app.areas.new_machine.chosen_recipe() {
                 let file = entry.file.display().to_string();
                 let text = recipes::what_it_will_run(&entry.recipe, entry.source, &file);
-                app.areas.new_machine.viewer = Some(RecipeViewer {
-                    title: entry.recipe.name.clone(),
-                    text,
-                    yes: false,
-                });
+                app.areas.new_machine.viewer =
+                    Some(RecipeViewer { title: entry.recipe.name.clone(), text, yes: false });
             }
         }
         NewMachineAction::Create => submit_create_inner(app, false),
@@ -454,13 +451,7 @@ fn reload_recipes(app: &mut App) {
     }
 }
 
-fn choose_recipe(
-    st: &mut NewMachineState,
-    n: usize,
-    host_cores: u32,
-    host_mem_mb: u64,
-    max_ram: u32,
-) {
+fn choose_recipe(st: &mut NewMachineState, n: usize, host_cores: u32, host_mem_mb: u64, max_ram: u32) {
     if n > st.recipes.len() {
         return;
     }

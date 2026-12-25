@@ -604,7 +604,8 @@ impl NetEngine {
         if let Some(ref pipe) = self.fwd_ctl_pipe {
             pipe.drain();
         }
-        let cmds: Vec<NetEngineCmd> = self.fwd_ctl_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let cmds: Vec<NetEngineCmd> =
+            self.fwd_ctl_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         for cmd in cmds {
             match cmd {
                 NetEngineCmd::Add { fd, udp, host_port, guest_port, reply } => {
@@ -620,7 +621,13 @@ impl NetEngine {
     }
 
     #[cfg(unix)]
-    fn add_live_hostfwd(&mut self, fd: OwnedFd, udp: bool, host_port: u16, guest_port: u16) -> io::Result<u16> {
+    fn add_live_hostfwd(
+        &mut self,
+        fd: OwnedFd,
+        udp: bool,
+        host_port: u16,
+        guest_port: u16,
+    ) -> io::Result<u16> {
         let id = self.next_hostfwd_id;
         self.next_hostfwd_id = self.next_hostfwd_id.saturating_add(1);
         if udp {
@@ -651,13 +658,17 @@ impl NetEngine {
     #[cfg(unix)]
     fn remove_live_hostfwd(&mut self, udp: bool, host_port: u16, guest_port: u16) -> io::Result<()> {
         if udp {
-            let Some(pos) = self.hostfwd_udp.iter().position(|u| u.host_port == host_port && u.guest_port == guest_port) else {
+            let Some(pos) =
+                self.hostfwd_udp.iter().position(|u| u.host_port == host_port && u.guest_port == guest_port)
+            else {
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
             };
             let entry = self.hostfwd_udp.remove(pos);
             self.kq.delete_read(entry.fd.as_raw_fd());
         } else {
-            let Some(pos) = self.hostfwd_tcp.iter().position(|t| t.host_port == host_port && t.guest_port == guest_port) else {
+            let Some(pos) =
+                self.hostfwd_tcp.iter().position(|t| t.host_port == host_port && t.guest_port == guest_port)
+            else {
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
             };
             let entry = self.hostfwd_tcp.remove(pos);

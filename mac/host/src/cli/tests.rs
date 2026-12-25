@@ -86,15 +86,11 @@ fn disk_controller_round_trip_and_rejection() {
     }
     // A copy keeps every key of the entry, a newer version's too.
     let copied: serde_json::Value =
-        serde_json::from_slice(&fs::read(machines.join(&copy).join(store::MACHINE_FILE)).unwrap())
-            .unwrap();
+        serde_json::from_slice(&fs::read(machines.join(&copy).join(store::MACHINE_FILE)).unwrap()).unwrap();
     assert_eq!(copied["extra_disks"][0]["future"], 1);
     assert_eq!(copied["extra_disks"][0]["path"], "extra-1.img");
     change("1", "nvme").unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&fs::read(config).unwrap()).unwrap(),
-        settings
-    );
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(config).unwrap()).unwrap(), settings);
 }
 
 #[test]
@@ -408,9 +404,7 @@ fn system_disk_virtio_round_trip_and_rejection() {
     assert!(before.contains("--disk-controller") && before.contains("nvme"), "{before}");
 
     run_str(&machines, &["set", "linux", "system-disk-virtio", "on"]).unwrap();
-    assert!(
-        run_str(&machines, &["show", "linux"]).unwrap().contains("System disk:     virtio-blk-iothread")
-    );
+    assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("System disk:     virtio-blk-iothread"));
     assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             auto"));
     run_str(&machines, &["set", "linux", "vmm", "qemu"]).unwrap();
     assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             auto"));
@@ -444,8 +438,7 @@ fn system_disk_virtio_round_trip_and_rejection() {
     run_str(&machines, &["set", "linux", "system-disk-virtio", "off"]).unwrap();
     assert_eq!(run_str(&machines, &["command", "linux"]).unwrap(), before);
     let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(machines.join("linux").join(store::MACHINE_FILE)).unwrap())
-            .unwrap();
+        serde_json::from_slice(&fs::read(machines.join("linux").join(store::MACHINE_FILE)).unwrap()).unwrap();
     assert!(saved.get("system_disk_virtio").is_none());
 }
 

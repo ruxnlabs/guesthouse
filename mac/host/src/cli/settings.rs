@@ -557,7 +557,11 @@ pub fn new_machine(
                 writeln!(
                     out,
                     "{}",
-                    crate::recipes::what_it_will_run(&entry.recipe, entry.source, &entry.file.display().to_string())
+                    crate::recipes::what_it_will_run(
+                        &entry.recipe,
+                        entry.source,
+                        &entry.file.display().to_string()
+                    )
                 )?;
                 return Err(Problem::Usage(
                     "Pass --yes to confirm creating a machine with your own recipe.".into(),

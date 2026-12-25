@@ -418,7 +418,8 @@ impl Agent {
         if let Some(chosen) = recipe_to_save {
             let _ = crate::recipes::write_chosen(&machine_dir, &chosen);
             if skip_scanning && guest == Guest::Windows && !chosen.recipe.scan_exclusions.is_empty() {
-                let _ = crate::scan_exclusions::write_exclusions(&machine_dir, &chosen.recipe.scan_exclusions);
+                let _ =
+                    crate::scan_exclusions::write_exclusions(&machine_dir, &chosen.recipe.scan_exclusions);
             }
         }
         self.publish_install(&id, info);

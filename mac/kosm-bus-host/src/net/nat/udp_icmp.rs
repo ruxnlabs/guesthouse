@@ -21,6 +21,7 @@ pub(super) const ICMP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) struct HostFwdUdpSocket {
     pub(super) id: usize,
     pub(super) fd: OwnedFd,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) host_port: u16,
     pub(super) guest_port: u16,
     /// Maps ephemeral virtual gateway source port -> remote host SocketAddr + last activity.

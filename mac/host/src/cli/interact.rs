@@ -109,7 +109,11 @@ pub fn exec_cmd(
 
 /// Resolves the SSH host port for `machine`: explicit `--port`, saved TCP forward to guest 22,
 /// or a dynamic temporary TCP forward to guest 22 via `net-ctl.sock`.
-pub(crate) fn resolve_ssh_port(machines: &Path, machine: &Machine, explicit: Option<u16>) -> Result<u16, Problem> {
+pub(crate) fn resolve_ssh_port(
+    machines: &Path,
+    machine: &Machine,
+    explicit: Option<u16>,
+) -> Result<u16, Problem> {
     if let Some(port) = explicit {
         return Ok(port);
     }
@@ -275,18 +279,18 @@ pub fn app_cmd(
     let cmd = format!("nohup {quoted} >/dev/null 2>&1 </dev/null &");
     let res = guest_channel::exec(
         &socket,
-        &ExecRequest {
-            argv: Vec::new(),
-            command: Some(cmd),
-            cwd: None,
-            timeout: Duration::from_secs(10),
-        },
+        &ExecRequest { argv: Vec::new(), command: Some(cmd), cwd: None, timeout: Duration::from_secs(10) },
     )
     .map_err(fail)?;
     if res.exit_code != 0 {
         return Err(fail(format!("Could not start `{program}` in {}: {}", machine.name, res.stderr.trim())));
     }
-    writeln!(out, "Started `{program}` in {} ({}).", machine.name, local_dns::machine_hostname(&machine.name))?;
+    writeln!(
+        out,
+        "Started `{program}` in {} ({}).",
+        machine.name,
+        local_dns::machine_hostname(&machine.name)
+    )?;
     Ok(())
 }
 
@@ -358,8 +362,11 @@ mod tests {
             let (mut s, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
-            writeln!(s, r#"{{"ok":true,"exit_code":0,"stdout":"ok-output\n","stderr":"","timed_out":false}}"#)
-                .unwrap();
+            writeln!(
+                s,
+                r#"{{"ok":true,"exit_code":0,"stdout":"ok-output\n","stderr":"","timed_out":false}}"#
+            )
+            .unwrap();
         });
 
         let machine = store::find(&machines, "dev").unwrap();

@@ -387,7 +387,9 @@ fn parse_ssh(rest: &[String], force_tty: bool) -> Result<Command, Problem> {
                 i += 2;
             }
             other if other.starts_with('-') => {
-                return Err(usage_err(format!("Unexpected flag `{other}` for ssh/shell (use `--` before remote args).")));
+                return Err(usage_err(format!(
+                    "Unexpected flag `{other}` for ssh/shell (use `--` before remote args)."
+                )));
             }
             _ => {
                 command.extend(rest[i..].iter().cloned());
@@ -419,7 +421,9 @@ fn parse_exec(rest: &[String]) -> Result<Command, Problem> {
                 i += 2;
             }
             other if other.starts_with('-') => {
-                return Err(usage_err(format!("Unexpected flag `{other}` for exec (use `--` before command flags).")));
+                return Err(usage_err(format!(
+                    "Unexpected flag `{other}` for exec (use `--` before command flags)."
+                )));
             }
             _ => {
                 argv.extend(rest[i..].iter().cloned());

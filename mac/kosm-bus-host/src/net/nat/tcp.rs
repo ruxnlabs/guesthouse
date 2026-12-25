@@ -99,6 +99,7 @@ pub(super) fn is_passing(err: &io::Error) -> bool {
 pub(super) struct HostFwdTcpListener {
     pub(super) id: usize,
     pub(super) fd: OwnedFd,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) host_port: u16,
     pub(super) guest_port: u16,
 }

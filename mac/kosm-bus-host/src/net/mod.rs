@@ -22,8 +22,6 @@ mod gso;
 mod guard;
 #[cfg(unix)]
 pub mod helper;
-#[cfg(unix)]
-mod helper_server;
 #[cfg(windows)]
 #[path = "helper/windows.rs"]
 pub mod helper;
@@ -34,6 +32,8 @@ mod helper_client;
 mod helper_client;
 #[cfg(unix)]
 mod helper_proto;
+#[cfg(unix)]
+mod helper_server;
 #[cfg(unix)]
 mod mapped;
 mod nat;

@@ -10,8 +10,8 @@
 //! - On `REMOVE`, `NetEngine` unregisters the FD from its `Poller` and closes it immediately.
 
 use super::helper_proto::{
-    NET_SUP_MSG_BYTES, RecvMsgOutcome, recv_frame_timeout, recv_msg_with_fds,
-    reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe,
+    NET_SUP_MSG_BYTES, RecvMsgOutcome, recv_frame_timeout, recv_msg_with_fds, reject_symlink_socket_path,
+    send_frame_timeout, set_sock_nosigpipe,
 };
 use super::nat::PreboundHostFwds;
 use crate::shm::{PipePair, UnixStreamListener, set_cloexec, set_nonblock};
@@ -272,7 +272,12 @@ pub(crate) fn serve_ctl_peer(
     }
     let req = FwdCtlReq::from_bytes(&buf);
     if !req.valid() || req.guest_port == 0 {
-        let _ = send_frame_timeout(fd, &FwdCtlRep::err(req.op, libc::EINVAL, req.seq).to_bytes(), &[], CTL_IO_TIMEOUT);
+        let _ = send_frame_timeout(
+            fd,
+            &FwdCtlRep::err(req.op, libc::EINVAL, req.seq).to_bytes(),
+            &[],
+            CTL_IO_TIMEOUT,
+        );
         return;
     }
     let udp = req.udp != 0;

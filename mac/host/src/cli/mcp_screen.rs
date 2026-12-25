@@ -51,8 +51,11 @@ pub(super) fn run(machines: &Path, machine: &Machine) -> Result<(), Problem> {
     let run_dir = store::run_folder(machines, &machine.id);
     // `vmm.sock` supports concurrent multi-client sessions directly.
     let control_socket = run_dir.join(vmm::NATIVE_CONTROL_SOCKET);
-    let host_control =
-        machine.launch.as_ref().map(|l| l.host_control.clone()).unwrap_or_else(|| run_dir.join("control.sock"));
+    let host_control = machine
+        .launch
+        .as_ref()
+        .map(|l| l.host_control.clone())
+        .unwrap_or_else(|| run_dir.join("control.sock"));
     let guest_agent = machine
         .guest_agent
         .as_deref()
@@ -205,9 +208,7 @@ impl LocalScreenBackend for MacScreenBackend {
     fn clipboard_get(&mut self) -> Result<String, RpcError> {
         let policy = crate::clipboard::policy(&self.machine_folder.join(MACHINE_FILE));
         if !policy.receives("text") {
-            return Err(RpcError::unsupported(
-                "clipboard sharing from guest is off for this machine",
-            ));
+            return Err(RpcError::unsupported("clipboard sharing from guest is off for this machine"));
         }
         let sock = self
             .clipboard
@@ -256,12 +257,11 @@ impl LocalScreenBackend for MacScreenBackend {
 }
 
 fn read_guest_clipboard_text(sock: &Path) -> Result<String, RpcError> {
-    let stream = connect_long(sock)
-        .map_err(|e| RpcError::transport(format!("connect clipboard socket: {e}")))?;
+    let stream =
+        connect_long(sock).map_err(|e| RpcError::transport(format!("connect clipboard socket: {e}")))?;
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| RpcError::transport(format!("clone clipboard socket: {e}")))?;
+    let mut writer =
+        stream.try_clone().map_err(|e| RpcError::transport(format!("clone clipboard socket: {e}")))?;
     let mut reader = BufReader::new(stream);
     let mut session = Session::default();
     let deadline = Instant::now() + CLIPBOARD_GET_TIMEOUT;
@@ -338,12 +338,10 @@ fn write_clip_out(writer: &mut UnixStream, out: &Out) -> Result<(), RpcError> {
         Out::Line(line) => writer
             .write_all(line.as_bytes())
             .map_err(|e| RpcError::transport(format!("write clipboard: {e}"))),
-        Out::Data { header, body } => {
-            writer
-                .write_all(header.as_bytes())
-                .and_then(|()| writer.write_all(body))
-                .map_err(|e| RpcError::transport(format!("write clipboard body: {e}")))
-        }
+        Out::Data { header, body } => writer
+            .write_all(header.as_bytes())
+            .and_then(|()| writer.write_all(body))
+            .map_err(|e| RpcError::transport(format!("write clipboard body: {e}"))),
     }
 }
 
@@ -711,16 +709,12 @@ mod tests {
             height: 800,
         };
 
-        let (w, h) = backend
-            .resize(ResizeAsk { width: 1920, height: 1080, scale: None, refresh: Some(120) })
-            .unwrap();
+        let (w, h) =
+            backend.resize(ResizeAsk { width: 1920, height: 1080, scale: None, refresh: Some(120) }).unwrap();
         assert_eq!((w, h), (1920, 1080));
         let sent = srv.join().unwrap();
         assert!(sent.starts_with("modes 1920x1080@120"), "sent: {sent}");
-        assert_eq!(
-            fs::read_to_string(dir.path().join(store::SCREEN_MODE_FILE)).unwrap(),
-            "1920x1080@120\n"
-        );
+        assert_eq!(fs::read_to_string(dir.path().join(store::SCREEN_MODE_FILE)).unwrap(), "1920x1080@120\n");
     }
 
     #[test]
@@ -728,7 +722,11 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let clip_sock = dir.path().join("clip.sock");
         let settings = dir.path().join(MACHINE_FILE);
-        fs::write(&settings, r#"{"name":"M","kind":"linux","cores":2,"memory_mb":2048,"disk":"d","clipboard":false}"#).unwrap();
+        fs::write(
+            &settings,
+            r#"{"name":"M","kind":"linux","cores":2,"memory_mb":2048,"disk":"d","clipboard":false}"#,
+        )
+        .unwrap();
 
         let mut backend = MacScreenBackend {
             machine_id: "mcp-clip-test".into(),
@@ -746,7 +744,11 @@ mod tests {
         };
         assert_eq!(backend.clipboard_get().unwrap_err().code, "unsupported");
 
-        fs::write(&settings, r#"{"name":"M","kind":"linux","cores":2,"memory_mb":2048,"disk":"d","clipboard":true}"#).unwrap();
+        fs::write(
+            &settings,
+            r#"{"name":"M","kind":"linux","cores":2,"memory_mb":2048,"disk":"d","clipboard":true}"#,
+        )
+        .unwrap();
         let listener = UnixListener::bind(&clip_sock).unwrap();
         let srv = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();

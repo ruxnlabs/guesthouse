@@ -213,8 +213,7 @@ pub fn remove_forward(machines: &Path, id: &str, rule: PortForward) -> Result<()
     let machine = store::find(machines, id).map_err(|e| vec![e])?;
     let mut next = machine.network.clone();
     let before = next.forwards.len();
-    next.forwards
-        .retain(|r| !(r.protocol == rule.protocol && r.host == rule.host && r.guest == rule.guest));
+    next.forwards.retain(|r| !(r.protocol == rule.protocol && r.host == rule.host && r.guest == rule.guest));
     if next.forwards.len() == before {
         return Err(vec!["No matching port forward rule was found.".into()]);
     }
@@ -270,13 +269,8 @@ pub fn sync_guest_auto_forwards(machines: &Path, id: &str) -> Result<Vec<PortFor
     }
     let sock = guest_channel::socket_path(machines, &machine.id);
     let listening: BTreeSet<u16> = guest_channel::listening_ports(&sock)?.into_iter().collect();
-    let static_guests: BTreeSet<u16> = machine
-        .network
-        .forwards
-        .iter()
-        .filter(|f| f.protocol == Protocol::Tcp)
-        .map(|f| f.guest)
-        .collect();
+    let static_guests: BTreeSet<u16> =
+        machine.network.forwards.iter().filter(|f| f.protocol == Protocol::Tcp).map(|f| f.guest).collect();
 
     let mut state = read_auto_forwards(&run_dir);
     let mut kept = Vec::new();
@@ -288,7 +282,9 @@ pub fn sync_guest_auto_forwards(machines: &Path, id: &str) -> Result<Vec<PortFor
         }
     }
     for &guest_port in &listening {
-        if guest_port == 0 || static_guests.contains(&guest_port) || kept.iter().any(|r| r.guest == guest_port)
+        if guest_port == 0
+            || static_guests.contains(&guest_port)
+            || kept.iter().any(|r| r.guest == guest_port)
         {
             continue;
         }
@@ -355,7 +351,8 @@ mod tests {
                     let level = unsafe { (*cmsg).cmsg_level };
                     let ty = unsafe { (*cmsg).cmsg_type };
                     if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS {
-                        let fd = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>()) };
+                        let fd =
+                            unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>()) };
                         if fd >= 0 {
                             unsafe { libc::close(fd) };
                         }

@@ -465,9 +465,10 @@ impl HelperLoop {
             return;
         };
         while let Ok(Some(peer_fd)) = ctl.accept_nonblocking() {
-            let engine_tx = self.active.as_ref().and_then(|s| {
-                Some((s.engine_fwd_tx.as_ref()?, s.engine_fwd_pipe.as_deref()?))
-            });
+            let engine_tx = self
+                .active
+                .as_ref()
+                .and_then(|s| Some((s.engine_fwd_tx.as_ref()?, s.engine_fwd_pipe.as_deref()?)));
             serve_ctl_peer(
                 peer_fd,
                 engine_tx,
