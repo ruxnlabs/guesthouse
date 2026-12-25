@@ -1,10 +1,10 @@
 //! Launch planner for the native Linux x86_64 KVM hypervisor (`guesthouse-vmm`) and its
-//! out-of-process companion workers (`guesthouse-kosm-helper`, `guesthouse-nvfwd-worker`, and
+//! out-of-process companion workers (`guesthouse-bus-helper`, `guesthouse-nvfwd-worker`, and
 //! `guesthouse-virgl-worker`).
 //!
 //! Every CLI flag emitted here is verified against `shared/vmm/src/machine/cli.rs` (including
 //! the Hyper-V / VMBus / GPU-PV flags and those of the graphics workers),
-//! `mac/kosm-bus-host/src/bin/kosm_helper/linux.rs`, `linux/nvfwd-worker`, and
+//! `mac/guesthouse-bus-host`, `linux/nvfwd-worker`, and
 //! `linux/virgl-worker`. Nothing in this module spawns processes, so launch plans can be
 //! thoroughly unit-tested as data.
 
@@ -92,32 +92,40 @@ pub const TPM_SOCKET: &str = "tpm.sock";
 pub const SWTPM_LOG: &str = "swtpm.log";
 
 /// Capped stdout/stderr log for native `swtpm` / `swtpm-jail` inside `<run>`.
-pub const KOSM_SWTPM_LOG: &str = "kosm-swtpm.log";
+pub const BUS_SWTPM_LOG: &str = "bus-swtpm.log";
+pub(crate) const LEGACY_KOSM_SWTPM_LOG: &str = "kosm-swtpm.log";
 
 /// App-owned `(pid, start_time)` note files for companion helpers and GPU workers inside `<notes>`.
-pub const KOSM_NET_PID_FILE: &str = "kosm-net.pid";
+pub const BUS_NET_PID_FILE: &str = "bus-net.pid";
 
-pub const KOSM_BRIDGE_PID_FILE: &str = "kosm-bridge.pid";
-pub const KOSM_AUDIO_PID_FILE: &str = "kosm-audio.pid";
-pub const KOSM_FS_PID_FILE: &str = "kosm-fs.pid";
-pub const KOSM_USB_PID_FILE: &str = "kosm-usb.pid";
-pub const KOSM_SWTPM_PID_FILE: &str = "kosm-swtpm.pid";
+pub const BUS_BRIDGE_PID_FILE: &str = "bus-bridge.pid";
+pub const BUS_AUDIO_PID_FILE: &str = "bus-audio.pid";
+pub const BUS_FS_PID_FILE: &str = "bus-fs.pid";
+pub const BUS_USB_PID_FILE: &str = "bus-usb.pid";
+pub const BUS_SWTPM_PID_FILE: &str = "bus-swtpm.pid";
+pub(crate) const LEGACY_KOSM_NET_PID_FILE: &str = "kosm-net.pid";
+pub(crate) const LEGACY_KOSM_BRIDGE_PID_FILE: &str = "kosm-bridge.pid";
+pub(crate) const LEGACY_KOSM_AUDIO_PID_FILE: &str = "kosm-audio.pid";
+pub(crate) const LEGACY_KOSM_FS_PID_FILE: &str = "kosm-fs.pid";
+pub(crate) const LEGACY_KOSM_USB_PID_FILE: &str = "kosm-usb.pid";
+pub(crate) const LEGACY_KOSM_SWTPM_PID_FILE: &str = "kosm-swtpm.pid";
 pub const NVFWD_PID_FILE: &str = "nvfwd.pid";
 pub const VIRGL_PID_FILE: &str = "virgl.pid";
 
-/// Out-of-process `guesthouse-kosm-helper` and GPU worker socket filenames inside `<run>`.
+/// Out-of-process `guesthouse-bus-helper` and GPU worker socket filenames inside `<run>`.
 /// The net helper with the host's forwards has this socket whatever the machine's network, as
 /// [`crate::guest_end`] knows it by that. A bridge's helper is a second one, with its own.
-pub const NET_HELPER_SOCKET: &str = "kosm-net.sock";
+pub const NET_HELPER_SOCKET: &str = "bus-net.sock";
+pub(crate) const LEGACY_NET_HELPER_SOCKET: &str = "kosm-net.sock";
 
-pub const BRIDGE_HELPER_SOCKET: &str = "kosm-bridge.sock";
+pub const BRIDGE_HELPER_SOCKET: &str = "bus-bridge.sock";
 
 /// Capped stdout/stderr log for a bridge's net helper inside `<run>`.
-pub const KOSM_BRIDGE_LOG: &str = "kosm-bridge.log";
+pub const BUS_BRIDGE_LOG: &str = "bus-bridge.log";
 
-pub const AUDIO_HELPER_SOCKET: &str = "kosm-audio.sock";
-pub const FS_HELPER_SOCKET: &str = "kosm-fs.sock";
-pub const USB_HELPER_SOCKET: &str = "kosm-usb.sock";
+pub const AUDIO_HELPER_SOCKET: &str = "bus-audio.sock";
+pub const FS_HELPER_SOCKET: &str = "bus-fs.sock";
+pub const USB_HELPER_SOCKET: &str = "bus-usb.sock";
 pub const NVFWD_WORKER_SOCKET: &str = "nvfwd.sock";
 pub const VIRGL_WORKER_SOCKET: &str = "virgl.sock";
 
@@ -162,8 +170,8 @@ pub const VMBUS_MMIO_BASE: u64 = WINDOW_BASE;
 pub const VMBUS_MMIO_SIZE: u64 = WINDOW_SIZE;
 
 const UBUNTU_INSTALL_CMDLINE: &str = "autoinstall ds=nocloud console=tty0 console=ttyS0,115200";
-const KOSM_FS_TAG: &str = "guesthouse-fs";
-const KOSM_FS_CACHE_MS: u32 = 5000;
+const BUS_FS_TAG: &str = "guesthouse-fs";
+const BUS_FS_CACHE_MS: u32 = 5000;
 const GUEST_SSH_PORT: u16 = 22;
 const SWTPM_BINARY: &str = "swtpm";
 const TASKSET: &str = "taskset";
@@ -264,11 +272,11 @@ impl NativeHelperKind {
     /// Human-readable executable/subcommand name for startup diagnostics.
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Net => "guesthouse-kosm-helper net-helper",
-            Self::Bridge => "guesthouse-kosm-helper net-helper --bridge",
-            Self::Audio => "guesthouse-kosm-helper sound-helper",
-            Self::Fs => "guesthouse-kosm-helper fs-supervisor",
-            Self::Usb => "guesthouse-kosm-helper usb-helper",
+            Self::Net => "guesthouse-bus-helper net-helper",
+            Self::Bridge => "guesthouse-bus-helper net-helper --bridge",
+            Self::Audio => "guesthouse-bus-helper sound-helper",
+            Self::Fs => "guesthouse-bus-helper fs-supervisor",
+            Self::Usb => "guesthouse-bus-helper usb-helper",
             Self::Nvfwd => "guesthouse-nvfwd-worker",
             Self::Virgl => "guesthouse-virgl-worker",
         }
@@ -276,11 +284,11 @@ impl NativeHelperKind {
 
     pub fn log_name(self) -> &'static str {
         match self {
-            Self::Net => "kosm-net.log",
-            Self::Bridge => KOSM_BRIDGE_LOG,
-            Self::Audio => "kosm-audio.log",
-            Self::Fs => "kosm-fs.log",
-            Self::Usb => "kosm-usb.log",
+            Self::Net => "bus-net.log",
+            Self::Bridge => BUS_BRIDGE_LOG,
+            Self::Audio => "bus-audio.log",
+            Self::Fs => "bus-fs.log",
+            Self::Usb => "bus-usb.log",
             Self::Nvfwd => NVFWD_WORKER_LOG,
             Self::Virgl => VIRGL_WORKER_LOG,
         }
@@ -288,18 +296,18 @@ impl NativeHelperKind {
 
     pub fn pid_file_name(self) -> &'static str {
         match self {
-            Self::Net => KOSM_NET_PID_FILE,
-            Self::Bridge => KOSM_BRIDGE_PID_FILE,
-            Self::Audio => KOSM_AUDIO_PID_FILE,
-            Self::Fs => KOSM_FS_PID_FILE,
-            Self::Usb => KOSM_USB_PID_FILE,
+            Self::Net => BUS_NET_PID_FILE,
+            Self::Bridge => BUS_BRIDGE_PID_FILE,
+            Self::Audio => BUS_AUDIO_PID_FILE,
+            Self::Fs => BUS_FS_PID_FILE,
+            Self::Usb => BUS_USB_PID_FILE,
             Self::Nvfwd => NVFWD_PID_FILE,
             Self::Virgl => VIRGL_PID_FILE,
         }
     }
 }
 
-/// Complete launch specification for one companion worker process (`guesthouse-kosm-helper`,
+/// Complete launch specification for one companion worker process (`guesthouse-bus-helper`,
 /// `guesthouse-nvfwd-worker`, or `guesthouse-virgl-worker`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeHelperSpec {
@@ -313,7 +321,7 @@ pub struct NativeHelperSpec {
 }
 
 /// Complete launch specification for a native run's virtual TPM (`swtpm`), jailed via
-/// `guesthouse-kosm-helper swtpm-jail` or `guesthouse-jail --tpm` when sandboxing is required.
+/// `guesthouse-bus-helper swtpm-jail` or `guesthouse-jail --tpm` when sandboxing is required.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTpmSpec {
     pub program: PathBuf,
@@ -455,34 +463,34 @@ impl NativeVmmLaunchPlan {
         };
 
         let is_bridged = guest_reach == GuestReach::Bridge;
-        let card = Card::of(machine, binaries.kosm_helper.is_some());
+        let card = Card::of(machine, binaries.bus_helper.is_some());
         let forwards = allocate_native_forwards(plan, is_windows)?;
         // The VMM's own NAT lets a guest go anywhere, so without the helper it would break the
         // machine's network settings and not only its isolation. A guest that's to reach nothing
         // and isn't reached either can do without a card.
-        let net_enabled = binaries.kosm_helper.is_some() || guest_reach == GuestReach::Anywhere;
+        let net_enabled = binaries.bus_helper.is_some() || guest_reach == GuestReach::Anywhere;
         if !net_enabled && !(guest_reach == GuestReach::HostOnly && forwards.is_empty()) {
             return Err(Failure(format!(
-                "guesthouse-kosm-helper was not found beside guesthouse-vmm; {} can't be kept without it.",
+                "guesthouse-bus-helper was not found beside guesthouse-vmm; {} can't be kept without it.",
                 guest_reach.setting()
             )));
         }
         let audio_enabled = machine.sound;
-        // The folder is served over WebDAV. Kosm-FS is an extra, whose supervisor needs
+        // The folder is served over WebDAV. Guesthouse-FS is an extra, whose supervisor needs
         // Landlock signal scoping for the processes it starts. Never move it into the VMM.
         let fs_share = plan.share.as_deref().filter(|_| host.landlock_abi >= SIGNAL_SCOPE_ABI);
         let fs_enabled = fs_share.is_some();
         // Windows enables xHCI + USB passthrough by default; Linux/Plain can opt in when helper exists.
-        let usb_enabled = is_windows && binaries.kosm_helper.is_some();
+        let usb_enabled = is_windows && binaries.bus_helper.is_some();
 
         let needs_mandatory_helper = net_enabled || audio_enabled || fs_enabled;
-        if needs_mandatory_helper && binaries.kosm_helper.is_none() && !machine.start_without_jail {
+        if needs_mandatory_helper && binaries.bus_helper.is_none() && !machine.start_without_jail {
             return Err(Failure::new(
-                "guesthouse-kosm-helper was not found beside guesthouse-vmm; refusing to start without helper isolation unless Start without a jail is enabled.",
+                "guesthouse-bus-helper was not found beside guesthouse-vmm; refusing to start without helper isolation unless Start without a jail is enabled.",
             ));
         }
 
-        let (has_helper, jailed) = (binaries.kosm_helper.is_some(), !machine.start_without_jail);
+        let (has_helper, jailed) = (binaries.bus_helper.is_some(), !machine.start_without_jail);
         let share_problem = share::problem(plan, &guest_reach, has_helper, jailed);
         // Windows' agent says itself that the folder didn't come, and an install needs none.
         if let Some(problem) = share_problem.as_ref().filter(|_| !is_windows && !machine.installing) {
@@ -498,7 +506,7 @@ impl NativeVmmLaunchPlan {
         let mut fs_sock: Option<PathBuf> = None;
         let mut usb_sock: Option<PathBuf> = None;
 
-        if let Some(helper_bin) = binaries.kosm_helper.as_deref() {
+        if let Some(helper_bin) = binaries.bus_helper.as_deref() {
             let mut spec = build_net_helper(helper_bin, run_dir, plan, &guest_reach, card, &forwards);
             if share_problem.is_none() {
                 share::serve_beside(&mut spec, plan);
@@ -718,15 +726,15 @@ impl NativeVmmLaunchPlan {
             }
         }
 
-        // Kosm-Bus services and split-helper wiring.
-        let mut kosm_services = vec!["input", "stream"];
+        // Guesthouse-Bus services and split-helper wiring.
+        let mut bus_services = vec!["input", "stream"];
         if fs_enabled {
-            kosm_services.push("fs");
+            bus_services.push("fs");
         }
-        if net_enabled && card == Card::KosmNet {
-            kosm_services.push("net");
+        if net_enabled && card == Card::BusNet {
+            bus_services.push("net");
         }
-        push("--kosm-bus", kosm_services.join("+"));
+        push("--guesthouse-bus", bus_services.join("+"));
 
         if let Some(share_path) = fs_share {
             if let Some(ref sock) = fs_sock {
@@ -734,12 +742,12 @@ impl NativeVmmLaunchPlan {
             } else {
                 push("--fs-path", share_path.to_owned());
             }
-            push("--fs-tag", KOSM_FS_TAG.to_owned());
+            push("--fs-tag", BUS_FS_TAG.to_owned());
             push("--fs-writable", bool01(!plan.share_read_only));
             push("--fs-project", "0".to_owned());
             push("--fs-noflush", "0".to_owned());
             push("--fs-quarantine", "0".to_owned());
-            push("--fs-cache-ms", KOSM_FS_CACHE_MS.to_string());
+            push("--fs-cache-ms", BUS_FS_CACHE_MS.to_string());
         }
         if let Some(sock) = &audio_sock {
             push("--sound-sock", sock.display().to_string());
@@ -747,7 +755,7 @@ impl NativeVmmLaunchPlan {
         }
 
         // xHCI 1.1 + out-of-process USB passthrough helper. Every guest gets the controller, for its
-        // keyboard, tablet and mouse: there is no PS/2 here, and a guest without a Kosm driver has no other.
+        // keyboard, tablet and mouse: there is no PS/2 here, and a guest without a Guesthouse-Bus driver has no other.
         push("--xhci", "1".to_owned());
         if let Some(ref sock) = usb_sock {
             push("--usb-helper-sock", sock.display().to_string());

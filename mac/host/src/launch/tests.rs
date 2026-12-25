@@ -13,9 +13,9 @@ fn launch() -> Launch {
         memory_give_back: false,
         nested: false,
         host_swap_mb: 0,
-        kosm_bus: false,
-        kosm_bus_services: KosmBusServices::default(),
-        kosm_fs_bin: None,
+        guesthouse_bus: false,
+        bus_services: BusServices::default(),
+        bus_fs_bin: None,
         kosm_rom: Some("/s/Run/win/kosmfb.rom".into()),
         hostmem_mb: 0,
         cores: 4,
@@ -171,3 +171,27 @@ fn long_native_helper_and_vmm_sockets_in_run_dir_are_validated_against_max_socke
 
 #[path = "kosm_tests.rs"]
 mod kosm_tests;
+
+#[test]
+fn bus_services_override_defaults_to_input_stream_and_parses_wave2_services() {
+    assert_eq!(
+        bus_services(None),
+        BusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+    assert_eq!(
+        bus_services(Some("")),
+        BusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+    assert_eq!(
+        bus_services(Some("input+stream+fs+net+audio")),
+        BusServices { input: true, stream: true, fs: true, net: true, audio: true }
+    );
+    assert_eq!(
+        bus_services(Some("fs:net|audio")),
+        BusServices { input: false, stream: false, fs: true, net: true, audio: true }
+    );
+    assert_eq!(
+        bus_services(Some("unknown")),
+        BusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+}

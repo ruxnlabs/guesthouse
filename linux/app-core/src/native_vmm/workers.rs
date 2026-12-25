@@ -50,7 +50,7 @@ pub(super) fn build_fs_helper(
         "--share-path".to_owned(),
         share_path.to_owned(),
         "--tag".to_owned(),
-        KOSM_FS_TAG.to_owned(),
+        BUS_FS_TAG.to_owned(),
         "--writable".to_owned(),
         bool01(!read_only),
         "--project".to_owned(),
@@ -60,7 +60,7 @@ pub(super) fn build_fs_helper(
         "--quarantine".to_owned(),
         "0".to_owned(),
         "--cache-ms".to_owned(),
-        KOSM_FS_CACHE_MS.to_string(),
+        BUS_FS_CACHE_MS.to_string(),
     ];
     NativeHelperSpec {
         kind: NativeHelperKind::Fs,

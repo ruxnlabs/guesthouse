@@ -49,7 +49,7 @@ impl Q35Board {
     /// after [`Self::wait_devices_quiet`] and before anything is loaded into RAM.
     ///
     /// This is guest RAM only. Not cleared are the card's memory, which the GPU daemon or worker has
-    /// given back to the host's driver by now, and the shared memory of the Kosm bus, which belongs
+    /// given back to the host's driver by now, and the shared memory of the Guesthouse-Bus, which belongs
     /// to its hubs on the host and which the next guest finds in the BARs as the last one left it.
     pub(crate) fn clear_memory_if_requested(&self, mem: &GuestMemory) {
         if self.tpm_ppi.as_ref().is_some_and(|ppi| ppi.memory_clear_requested()) {

@@ -5,7 +5,7 @@
 use super::super::passthrough::tell;
 use super::super::ring_exec::{Transfer, process_command};
 use super::*;
-use kosm_bus_host::{
+use guesthouse_bus_host::{
     UsbControlReply, UsbDeviceSpeed, UsbEvent, UsbHelperClient, UsbHelperConfig, UsbHelperServer,
     UsbHostBackend, UsbTransferReply,
 };

@@ -881,9 +881,9 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         } else {
             0
         },
-        kosm_bus: false,
-        kosm_bus_services: Default::default(),
-        kosm_fs_bin: None,
+        guesthouse_bus: false,
+        bus_services: Default::default(),
+        bus_fs_bin: None,
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         hostmem_mb: 0,
         host_socket: run_dir.join("host.sock"),

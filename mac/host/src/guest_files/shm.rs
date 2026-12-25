@@ -1,22 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Kosm-Bus BAR 4 shared-memory fast-path (`kosm-stream.shm`, Ch 2 RX ring) for drag-and-drop
+//! Guesthouse-Bus BAR 4 shared-memory fast-path (`guesthouse-stream.shm`, Ch 2 RX ring) for drag-and-drop
 //! file transfer into the guest.
 
 use super::{
-    DROP_TIMEOUT, Entry, KOSM_DROP_SPACE_WAKE_FILE, KOSM_STREAM_SHM_FILE, KOSM_STREAM_WAKE_FILE,
-    NEXT_TRANSFER_ID, TransferReport,
+    BUS_STREAM_FILES, DROP_TIMEOUT, Entry, LEGACY_BUS_STREAM_FILES, NEXT_TRANSFER_ID, TransferReport,
 };
 use crate::guest_channel;
 use crate::input_ring::{
-    KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED, KOSM_IRQ_FIRED, KosmRingHdr,
+    GH_BUS_RING_MAGIC, GH_BUS_RING_VERSION, GH_IRQ_ALWAYS, GH_IRQ_ARMED, GH_IRQ_FIRED, GhRingHdr,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
 use std::fs::File;
-use std::io::{BufReader, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::io::{self, BufReader, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -24,10 +22,10 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 const SHM_CHUNK_BYTES: usize = 1024 * 1024;
-const DROP_RING_RESET: &str = "Kosm-Bus drop ring was reset during file transfer.";
+const DROP_RING_RESET: &str = "Guesthouse-Bus drop ring was reset during file transfer.";
 
-pub(super) const KOSM_STREAM_SHM_SIZE: usize = 12 * 1024 * 1024;
-/// Ch 2 (`drop`) Host → Guest RX ring inside the 12 MiB `kosm-stream.shm` slice.
+pub(super) const BUS_STREAM_SHM_SIZE: usize = 12 * 1024 * 1024;
+/// Ch 2 (`drop`) Host → Guest RX ring inside the 12 MiB `guesthouse-stream.shm` slice.
 pub(super) const DROP_RX_HDR_OFFSET: usize = 0x35_4000;
 pub(super) const DROP_RX_DATA_OFFSET: usize = 0x35_8000;
 pub(super) const DROP_RX_DATA_SIZE: usize = 0x40_0000; // 4 MiB
@@ -37,12 +35,8 @@ pub(super) const DROP_CHANNEL_WAKE_BYTE: u8 = 2;
 const _: () = {
     assert!(DROP_RX_DATA_SIZE.is_power_of_two());
     assert!(DROP_RX_DATA_OFFSET - DROP_RX_HDR_OFFSET == 0x4000);
-    assert!(DROP_RX_DATA_OFFSET + DROP_RX_DATA_SIZE <= KOSM_STREAM_SHM_SIZE);
+    assert!(DROP_RX_DATA_OFFSET + DROP_RX_DATA_SIZE <= BUS_STREAM_SHM_SIZE);
 };
-
-pub(super) fn c_path(path: &Path) -> Option<CString> {
-    CString::new(path.as_os_str().as_bytes()).ok()
-}
 
 pub(super) struct DropShmChannel {
     base: NonNull<u8>,
@@ -53,30 +47,32 @@ pub(super) struct DropShmChannel {
 
 impl DropShmChannel {
     pub(super) fn try_open(run_dir: &Path) -> Option<Self> {
-        let shm_path = run_dir.join(KOSM_STREAM_SHM_FILE);
-        let wake_path = run_dir.join(KOSM_STREAM_WAKE_FILE);
-        let c_shm = c_path(&shm_path)?;
-        // SAFETY: nul-terminated path; returned fd is immediately owned.
-        let raw_shm =
-            unsafe { libc::open(c_shm.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if raw_shm < 0 {
+        let open = |[shm, wake, space]: [&str; 3]| -> io::Result<_> {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(run_dir.join(shm))?;
+            let wake = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(run_dir.join(wake))?;
+            Ok((file, OwnedFd::from(wake), run_dir.join(space)))
+        };
+        let (shm_fd, wake_fd, space_path) = match open(BUS_STREAM_FILES) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => open(LEGACY_BUS_STREAM_FILES).ok()?,
+            result => result.ok()?,
+        };
+        let metadata = shm_fd.metadata().ok()?;
+        if !metadata.is_file() {
             return None;
         }
-        let shm_fd = unsafe { OwnedFd::from_raw_fd(raw_shm) };
-
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(shm_fd.as_raw_fd(), &mut st) } < 0 {
-            return None;
-        }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return None;
-        }
-        let file_len = usize::try_from(st.st_size).ok()?;
+        let file_len = usize::try_from(metadata.len()).ok()?;
         let min_len = DROP_RX_DATA_OFFSET + DROP_RX_DATA_SIZE;
         if file_len < min_len {
             return None;
         }
-        let map_size = file_len.min(KOSM_STREAM_SHM_SIZE);
+        let map_size = file_len.min(BUS_STREAM_SHM_SIZE);
 
         let mapped = unsafe {
             libc::mmap(
@@ -95,9 +91,9 @@ impl DropShmChannel {
 
         let valid = {
             // SAFETY: `map_size >= DROP_RX_DATA_OFFSET + DROP_RX_DATA_SIZE > DROP_RX_HDR_OFFSET + 512`.
-            let hdr = unsafe { &*(base.as_ptr().add(DROP_RX_HDR_OFFSET) as *const KosmRingHdr) };
-            hdr.magic.load(Ordering::Acquire) == KOSM_BUS_RING_MAGIC
-                && hdr.version.load(Ordering::Relaxed) == KOSM_BUS_RING_VERSION
+            let hdr = unsafe { &*(base.as_ptr().add(DROP_RX_HDR_OFFSET) as *const GhRingHdr) };
+            hdr.magic.load(Ordering::Acquire) == GH_BUS_RING_MAGIC
+                && hdr.version.load(Ordering::Relaxed) == GH_BUS_RING_VERSION
                 && hdr.data_offset.load(Ordering::Relaxed) as usize
                     == (DROP_RX_DATA_OFFSET - DROP_RX_HDR_OFFSET)
                 && hdr.data_size.load(Ordering::Relaxed) as usize == DROP_RX_DATA_SIZE
@@ -107,39 +103,24 @@ impl DropShmChannel {
             return None;
         }
 
-        let c_wake = c_path(&wake_path)?;
-        let raw_wake = unsafe {
-            libc::open(
-                c_wake.as_ptr(),
-                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw_wake < 0 {
-            unsafe { libc::munmap(base.as_ptr().cast(), map_size) };
-            return None;
-        }
-        let wake_fd = unsafe { OwnedFd::from_raw_fd(raw_wake) };
+        // SAFETY: wake_fd remains open for the life of this channel.
         unsafe {
             libc::fcntl(wake_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1);
         }
-
-        let space_fd = c_path(&run_dir.join(KOSM_DROP_SPACE_WAKE_FILE)).and_then(|c_space| {
-            let raw = unsafe {
-                libc::open(
-                    c_space.as_ptr(),
-                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
-        });
+        let space_fd = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(space_path)
+            .ok()
+            .map(OwnedFd::from);
 
         Some(Self { base, map_size, wake_fd, space_fd })
     }
 
     #[inline]
-    fn hdr(&self) -> &KosmRingHdr {
+    fn hdr(&self) -> &GhRingHdr {
         // SAFETY: `map_size >= DROP_RX_DATA_OFFSET + DROP_RX_DATA_SIZE`.
-        unsafe { &*(self.base.as_ptr().add(DROP_RX_HDR_OFFSET) as *const KosmRingHdr) }
+        unsafe { &*(self.base.as_ptr().add(DROP_RX_HDR_OFFSET) as *const GhRingHdr) }
     }
 
     #[inline]
@@ -151,11 +132,11 @@ impl DropShmChannel {
     fn maybe_wake(&self) -> Result<(), String> {
         let hdr = self.hdr();
         let irq = hdr.irq_state.load(Ordering::Acquire);
-        let should_wake = if irq == KOSM_IRQ_ALWAYS {
+        let should_wake = if irq == GH_IRQ_ALWAYS {
             true
-        } else if irq == KOSM_IRQ_ARMED {
+        } else if irq == GH_IRQ_ARMED {
             hdr.irq_state
-                .compare_exchange(KOSM_IRQ_ARMED, KOSM_IRQ_FIRED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(GH_IRQ_ARMED, GH_IRQ_FIRED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         } else {
             false
@@ -173,7 +154,7 @@ impl DropShmChannel {
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
             Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(()),
-            _ => Err(format!("Could not wake Kosm-Bus drop channel: {err}")),
+            _ => Err(format!("Could not wake Guesthouse-Bus drop channel: {err}")),
         }
     }
 
@@ -234,8 +215,8 @@ impl DropShmChannel {
             check()?;
             let (head, free) = {
                 let hdr = self.hdr();
-                if hdr.magic.load(Ordering::Acquire) != KOSM_BUS_RING_MAGIC {
-                    return Err("Kosm-Bus stream ring closed during file transfer.".to_owned());
+                if hdr.magic.load(Ordering::Acquire) != GH_BUS_RING_MAGIC {
+                    return Err("Guesthouse-Bus stream ring closed during file transfer.".to_owned());
                 }
                 let head = hdr.head.load(Ordering::Relaxed);
                 let tail = hdr.tail.load(Ordering::Acquire);
@@ -244,7 +225,7 @@ impl DropShmChannel {
                 }
                 let used = head.wrapping_sub(tail);
                 if used > DROP_RX_DATA_SIZE as u64 {
-                    return Err("Kosm-Bus drop ring indices are corrupt.".to_owned());
+                    return Err("Guesthouse-Bus drop ring indices are corrupt.".to_owned());
                 }
                 (head, (DROP_RX_DATA_SIZE as u64 - used) as usize)
             };
@@ -352,12 +333,52 @@ pub(super) fn transfer_files_shm(
 }
 
 #[test]
+fn drop_prefers_the_current_stream_and_keeps_each_pair_of_wakes_with_its_ring() {
+    use std::io::Write;
+    use std::mem::offset_of;
+    use std::os::unix::fs::FileExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let create = |[shm, wake, space]: [&str; 3], epoch: u32| {
+        let file = File::create(dir.path().join(shm)).unwrap();
+        file.set_len(BUS_STREAM_SHM_SIZE as u64).unwrap();
+        for (offset, value) in [
+            (offset_of!(GhRingHdr, magic), GH_BUS_RING_MAGIC),
+            (offset_of!(GhRingHdr, version), GH_BUS_RING_VERSION),
+            (offset_of!(GhRingHdr, data_offset), (DROP_RX_DATA_OFFSET - DROP_RX_HDR_OFFSET) as u32),
+            (offset_of!(GhRingHdr, data_size), DROP_RX_DATA_SIZE as u32),
+            (offset_of!(GhRingHdr, epoch), epoch),
+        ] {
+            file.write_all_at(&value.to_ne_bytes(), (DROP_RX_HDR_OFFSET + offset) as u64).unwrap();
+        }
+        (super::tests::fifo(&dir.path().join(wake)), super::tests::fifo(&dir.path().join(space)))
+    };
+    let check = |(mut wake, mut space): (File, File), epoch: u32| {
+        let mut channel = DropShmChannel::try_open(dir.path()).unwrap();
+        assert_eq!(channel.hdr().epoch.load(Ordering::Acquire), epoch);
+        channel.write_all(b"file", &|| Ok(())).unwrap();
+        let mut byte = [0];
+        wake.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [DROP_CHANNEL_WAKE_BYTE]);
+        space.write_all(&[1]).unwrap();
+        File::from(channel.space_fd.take().unwrap()).read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [1]);
+    };
+    let legacy = create(["kosm-stream.shm", "kosm-stream.wake", "kosm-drop-space.wake"], 1);
+    let current =
+        create(["guesthouse-stream.shm", "guesthouse-stream.wake", "guesthouse-drop-space.wake"], 2);
+    check(current, 2);
+    std::fs::remove_file(dir.path().join("guesthouse-stream.shm")).unwrap();
+    check(legacy, 1);
+}
+
+#[test]
 fn reset_mid_write_aborts_the_rest_of_the_drop() {
     // SAFETY: anonymous writable mapping with the same size as the real stream file.
     let mapped = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            KOSM_STREAM_SHM_SIZE,
+            BUS_STREAM_SHM_SIZE,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANON,
             -1,
@@ -368,13 +389,13 @@ fn reset_mid_write_aborts_the_rest_of_the_drop() {
     let (wake, _reader) = UnixStream::pair().unwrap();
     let mut channel = DropShmChannel {
         base: NonNull::new(mapped.cast()).unwrap(),
-        map_size: KOSM_STREAM_SHM_SIZE,
+        map_size: BUS_STREAM_SHM_SIZE,
         wake_fd: wake.into(),
         space_fd: None,
     };
     // SAFETY: the aligned header is inside the live mapping owned by `channel`.
-    let hdr = unsafe { &*mapped.byte_add(DROP_RX_HDR_OFFSET).cast::<KosmRingHdr>() };
-    hdr.magic.store(KOSM_BUS_RING_MAGIC, Ordering::Release);
+    let hdr = unsafe { &*mapped.byte_add(DROP_RX_HDR_OFFSET).cast::<GhRingHdr>() };
+    hdr.magic.store(GH_BUS_RING_MAGIC, Ordering::Release);
     hdr.epoch.store(1, Ordering::Release);
     // Only the first byte fits before the next cancellation check.
     hdr.head.store(DROP_RX_DATA_SIZE as u64 - 1, Ordering::Release);

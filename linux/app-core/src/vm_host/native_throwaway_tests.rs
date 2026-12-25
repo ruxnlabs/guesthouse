@@ -88,7 +88,7 @@ echo $$ > {pid}; touch {ready}; exec sleep {PRETEND_LIFE_SECONDS}
     );
     let binaries = NativeVmmBinaries {
         vmm: scratch.program("bin/guesthouse-vmm", &vmm),
-        kosm_helper: Some(scratch.program("bin/guesthouse-kosm-helper", &helper)),
+        bus_helper: Some(scratch.program("bin/guesthouse-bus-helper", &helper)),
         nvfwd_worker: None,
         virgl_worker: None,
     };

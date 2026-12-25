@@ -23,7 +23,7 @@ const SWTPM_PRCTL_OPTIONS: [c_int; 10] = [
     PR_SET_VMA,
 ];
 
-/// Socket syscalls for `kosm_swtpm` (server-side `AF_UNIX` `SOCK_STREAM` bind/listen/accept +
+/// Socket syscalls for `bus_swtpm` (server-side `AF_UNIX` `SOCK_STREAM` bind/listen/accept +
 /// control I/O — explicitly NO `SYS_connect`).
 const SWTPM_SOCKET_OPS: &[c_long] = &[
     SYS_bind,
@@ -162,7 +162,7 @@ const SWTPM_OWN_FILTER: &[Condition] = &[
     Condition::HasNone(1, SECCOMP_FILTER_FLAG_NEW_LISTENER as u32),
 ];
 
-/// Strict allow-list seccomp-BPF filter for `guesthouse-kosm-helper swtpm-jail` and its in-place
+/// Strict allow-list seccomp-BPF filter for `guesthouse-bus-helper swtpm-jail` and its in-place
 /// `execv`'d `swtpm` process.
 ///
 /// Must be constructed inside the `swtpm-jail` process (its `tgkill` rule pins `tgid` to
@@ -173,7 +173,7 @@ const SWTPM_OWN_FILTER: &[Condition] = &[
 /// (`fchmodat2`/`utimensat`), `fork`/`vfork`, `kill`, `ptrace`, `io_uring_*`, `unshare`/`setns`,
 /// `mount`, `bpf`, and GPU/KVM ioctls with `EPERM`. `chmod`/`fchmodat` are not executed either, but
 /// report success: see [`SWTPM_CHMOD`].
-pub fn kosm_swtpm() -> Filter {
+pub fn bus_swtpm() -> Filter {
     let mut rules = vec![
         Rule::when(SYS_ioctl, Condition::Equals(1, FIONBIO as u32), Action::Allow),
         Rule::when(SYS_ioctl, Condition::Equals(1, FIOCLEX as u32), Action::Allow),

@@ -2,7 +2,7 @@
 //!
 //! The VMM's end of it is a pipe that is served here, so the guest has its sound card however things stand on this
 //! PC. What plays it is a program in a jail of its own, as the user who is to hear the machine and in their session
-//! ([`kosm_bus_host::sound_player`]). It's there while the guest plays something, that user is at this PC and there is
+//! ([`guesthouse_bus_host::sound_player`]). It's there while the guest plays something, that user is at this PC and there is
 //! a speaker. When any of that changes, or it dies, it's ended, and the next one started when it can be. Meanwhile the
 //! guest plays to nobody, and the machine never waits for it.
 //!
@@ -11,10 +11,10 @@
 use super::each_line;
 use crate::events::Sink;
 use crate::identity::MachineId;
+use guesthouse_bus_host::packet_pipe::PacketPipe;
+use guesthouse_bus_host::sound_player::{DefaultSpeaker, End, start};
 use guesthouse_hcs::signed_in::{SignedIn, at_the_console, is_the_system};
 use guesthouse_jail::windows::Jailed;
-use kosm_bus_host::packet_pipe::PacketPipe;
-use kosm_bus_host::sound_player::{DefaultSpeaker, End, start};
 use std::io::{self, Read};
 use std::os::windows::io::OwnedHandle;
 use std::path::PathBuf;
@@ -71,7 +71,7 @@ const SOUND: Kind = Kind {
 
 /// The camera's helper is started and ended in the same way, for a guest that films ([`super::camera`]).
 pub(super) const CAMERA: Kind = Kind {
-    hello: kosm_bus_host::camera::HELLO.len(),
+    hello: guesthouse_bus_host::camera::HELLO.len(),
     is_off: "The machine's camera gives no pictures for now",
     program: "The program that has this PC's camera for the machine",
     has_none: "The machine has no camera",

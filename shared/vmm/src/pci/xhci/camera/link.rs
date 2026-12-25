@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::camera::{ASK_EVERY, HELLO, LONGEST_PACKET, Picture, ask};
-use kosm_bus_host::packet_pipe::PacketPipe;
+use guesthouse_bus_host::camera::{ASK_EVERY, HELLO, LONGEST_PACKET, Picture, ask};
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 
 use crate::pci::xhci::XhciPci;
 use crate::pci::xhci::regs::{PORT_CAMERA, SPEED_HIGH};

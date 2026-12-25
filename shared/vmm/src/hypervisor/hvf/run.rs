@@ -98,7 +98,7 @@ impl VcpuManager {
     }
 
     /// Spawn `cfg.num_vcpus` OS threads sharing a pre-constructed [`VmSyncState`] so PCIe
-    /// devices (`PvgFwdPci`, `KosmBusPci`) created beforehand read the live `vtimer_offset`.
+    /// devices (`PvgFwdPci`, `GuesthouseBusPci`) created beforehand read the live `vtimer_offset`.
     pub fn spawn_with_sync(
         vm: Arc<Vm>,
         cfg: VcpuRunConfig,

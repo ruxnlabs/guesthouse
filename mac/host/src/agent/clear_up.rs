@@ -6,11 +6,32 @@
 //! start was faster the folder is that run's already: then only the processes this run is known to
 //! have are ended, and no file is touched.
 
-use super::{Agent, PID_FILE, kosm_helpers, lock, webdav};
+use super::{Agent, PID_FILE, bus_helpers, lock, webdav};
 use crate::state::{Ending, Event, Stage, Status};
 use crate::{guest_files, input_ring, launch, snapshots, store, throwaway};
 use std::fs;
 use std::path::Path;
+
+/// Called under the machine lock both before a start and after a stop. A VMM from
+/// an earlier release may have left any of these in the same run folder.
+pub(super) fn remove_bus_files(run_dir: &Path) {
+    let files = [
+        input_ring::BUS_INPUT_SHM_FILE,
+        input_ring::BUS_INPUT_WAKE_FILE,
+        input_ring::LEGACY_BUS_INPUT_SHM_FILE,
+        input_ring::LEGACY_BUS_INPUT_WAKE_FILE,
+        launch::INPUT_RING_FILE,
+        launch::INPUT_WAKE_FILE,
+        launch::INPUT_SOCKET_FILE,
+        "qmp.sock",
+        "remote.sock",
+    ];
+    for name in
+        files.into_iter().chain(guest_files::BUS_STREAM_FILES).chain(guest_files::LEGACY_BUS_STREAM_FILES)
+    {
+        let _ = fs::remove_file(run_dir.join(name));
+    }
+}
 
 impl Agent {
     /// Clears up after `run` and says how it ended. What a throwaway machine wrote goes with the
@@ -71,6 +92,7 @@ impl Agent {
             self.end_tracked(id, run, run_dir);
             return;
         };
+        remove_bus_files(run_dir);
         for file in [
             PID_FILE,
             "camera.sock",
@@ -78,27 +100,14 @@ impl Agent {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
-            input_ring::KOSM_BUS_INPUT_SHM_FILE,
-            input_ring::KOSM_BUS_INPUT_WAKE_FILE,
-            guest_files::KOSM_STREAM_SHM_FILE,
-            guest_files::KOSM_STREAM_WAKE_FILE,
-            guest_files::KOSM_DROP_SPACE_WAKE_FILE,
             // The next run begins with its own size.
             crate::screen_size::LEFT_FILE,
-            // Pre-native builds could leave these sockets and input files in Run/<id>.
-            // Keep the old names here for cleanup on stop after an upgrade. Native runs
-            // use vmm.sock and the Kosm-Bus input files above.
-            "qmp.sock",
-            "input.sock",
-            "remote.sock",
-            launch::INPUT_RING_FILE,
-            launch::INPUT_WAKE_FILE,
         ] {
             let _ = fs::remove_file(run_dir.join(file));
         }
         self.share_stop(id);
         self.stop_vdec(id, run_dir);
-        kosm_helpers::stop_leftovers(run_dir);
+        bus_helpers::stop_leftovers(run_dir);
         webdav::stop_leftover(run_dir);
         self.stop_host(id);
         self.stop_tpm(run_dir);
@@ -142,11 +151,16 @@ mod tests {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
-            input_ring::KOSM_BUS_INPUT_SHM_FILE,
-            input_ring::KOSM_BUS_INPUT_WAKE_FILE,
-            guest_files::KOSM_STREAM_SHM_FILE,
-            guest_files::KOSM_STREAM_WAKE_FILE,
-            guest_files::KOSM_DROP_SPACE_WAKE_FILE,
+            "guesthouse-input.shm",
+            "guesthouse-input.wake",
+            "guesthouse-stream.shm",
+            "guesthouse-stream.wake",
+            "guesthouse-drop-space.wake",
+            "kosm-input.shm",
+            "kosm-input.wake",
+            "kosm-stream.shm",
+            "kosm-stream.wake",
+            "kosm-drop-space.wake",
             crate::screen_size::LEFT_FILE,
             "qmp.sock",
             "input.sock",

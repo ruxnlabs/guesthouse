@@ -68,11 +68,11 @@ pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader, GuestRamSpan};
 pub use mmio::{MmioRegion, MmioRouter, MmioRouterBuilder, MmioRouterError};
 pub use pci::{
-    BarDef, BarKind, KosmBusPci, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDevice, PciDummyFunc0,
-    PciHostBridge, parse_kosm_bus_services, parse_service_mask,
+    BarDef, BarKind, GuesthouseBusPci, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDevice,
+    PciDummyFunc0, PciHostBridge, parse_guesthouse_bus_services, parse_service_mask,
 };
 #[cfg(unix)]
-pub use pci::{KosmBusPciConfig, PvgFwdConfig, PvgFwdPci};
+pub use pci::{GuesthouseBusPciConfig, PvgFwdConfig, PvgFwdPci};
 pub use pio::{PioDevice, PioRegion, PioRouter, PioRouterBuilder, PioRouterError};
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
 pub use smbios::{PcProcessor, SmbiosBlobs, SmbiosConfig, SmbiosPlatform};

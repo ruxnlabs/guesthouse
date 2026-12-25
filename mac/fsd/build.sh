@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-# Builds guesthouse-fsd (the sandboxed VirtIO-FS / Kosm-FS helper, for macOS and Linux) standalone
+# Builds guesthouse-fsd (the sandboxed VirtIO-FS / Guesthouse-FS helper, for macOS and Linux) standalone
 # from mac/fsd/src/guesthouse-fsd.c using the vendored Linux FUSE header in
 # mac/fsd/include/, without requiring a QEMU source checkout or build.
 #

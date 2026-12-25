@@ -33,8 +33,8 @@ use crate::mem::GuestMemory;
 use crate::pci::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
-    HdaConfig, HdaPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci, PciBdf, PciDummyFunc0,
-    SoundLink, parse_kosm_bus_services,
+    GuesthouseBusPci, GuesthouseBusPciConfig, HdaConfig, HdaPci, NvfwdProxyConfig, NvfwdProxyPci, PciBdf,
+    PciDummyFunc0, SoundLink, parse_guesthouse_bus_services,
 };
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, NamespaceIsolation, SandboxReport, SandboxStatus};
@@ -42,14 +42,14 @@ use crate::traits::{IoeventRegistry, IrqChip, Stage2Mapper, VmClock, VmControlTa
 use crate::virtio::{
     HelperNetCard, VirtioGpuConfig, VirtioGpuDevice, VirtioPciDevice, VirtioSerialDevice, serial,
 };
-use guesthouse_kosm_bus_proto::{
-    KOSM_DROP_SPACE_WAKE_FILE, KOSM_INPUT_SHM_FILE, KOSM_INPUT_WAKE_FILE, KOSM_STREAM_AGENT_SOCK,
-    KOSM_STREAM_APPS_SOCK, KOSM_STREAM_CLIP_SOCK, KOSM_STREAM_SHARE_SOCK, KOSM_STREAM_SHM_FILE,
-    KOSM_STREAM_VDEC_SOCK, KOSM_STREAM_WAKE_FILE,
+use guesthouse_bus_host::{
+    AudioConfig, FsConfig, GH_BUS_HOST_SVC_AUDIO, GH_BUS_HOST_SVC_FS, GH_BUS_HOST_SVC_INPUT,
+    GH_BUS_HOST_SVC_NET, GH_BUS_HOST_SVC_STREAM, NetConfig, UsbHelperClient,
 };
-use kosm_bus_host::{
-    AudioConfig, FsConfig, KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_INPUT,
-    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM, NetConfig, UsbHelperClient,
+use guesthouse_bus_proto::{
+    GH_DROP_SPACE_WAKE_FILE, GH_INPUT_SHM_FILE, GH_INPUT_WAKE_FILE, GH_STREAM_AGENT_SOCK,
+    GH_STREAM_APPS_SOCK, GH_STREAM_CLIP_SOCK, GH_STREAM_SHARE_SOCK, GH_STREAM_SHM_FILE, GH_STREAM_VDEC_SOCK,
+    GH_STREAM_WAKE_FILE,
 };
 use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY};
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -125,9 +125,9 @@ impl Q35HypervPlatformDeps {
 pub(crate) struct AssembledQ35Platform {
     pub(crate) board: Q35Board,
     pub(crate) sound: Option<Arc<HdaPci>>,
-    pub(crate) kosm_bus: Option<Arc<KosmBusPci>>,
+    pub(crate) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) net_cards: Vec<Arc<HelperNetCard>>,
-    pub(crate) link_bus: Option<Arc<KosmBusPci>>,
+    pub(crate) link_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) vmbus: Option<Arc<VmbusBridge>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
     pub(crate) gpupv_window: Option<Arc<GpupvIomemWindow>>,
@@ -617,9 +617,9 @@ impl Machine {
             }
         }
 
-        let kosm_svc_mask = cfg.kosm_bus_service_mask();
+        let bus_svc_mask = cfg.guesthouse_bus_service_mask();
         let unlink_owned =
-            collect_strict_unlink_paths(&cfg, kosm_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
+            collect_strict_unlink_paths(&cfg, bus_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
         let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
         let sandbox_status =
             match crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs) {
@@ -712,14 +712,14 @@ impl Machine {
             platform.shutdown_hyperv_devices();
             return Err(err);
         }
-        let mut kosm_hubs = platform.kosm_bus.iter().chain(&platform.link_bus);
-        let started = kosm_hubs.try_for_each(|kb| kb.start_workers());
+        let mut bus_hubs = platform.guesthouse_bus.iter().chain(&platform.link_bus);
+        let started = bus_hubs.try_for_each(|kb| kb.start_workers());
         if let Err(e) = started.and_then(|()| net_cards::start(&platform.net_cards)) {
             drop(start_guard);
             let _ = vcpus.wait();
             platform.shutdown_gpu_devices();
             platform.shutdown_hyperv_devices();
-            return Err(format!("start kosm-bus and network workers: {e}"));
+            return Err(format!("start guesthouse-bus and network workers: {e}"));
         }
         if let Err(e) = platform.com1.start_threads() {
             drop(start_guard);
@@ -757,12 +757,12 @@ impl Machine {
             xhci: platform.xhci.clone(),
             sound: platform.sound.clone(),
             usb_helper: usb_helper.clone(),
-            kosm_bus: platform.kosm_bus.clone(),
+            guesthouse_bus: platform.guesthouse_bus.clone(),
             timesync: platform.timesync.clone(),
             link_bus: platform.link_bus.clone(),
             ramfb: platform.ramfb.clone(),
             input: MachineInputRouter::with_com1(
-                platform.kosm_bus.clone(),
+                platform.guesthouse_bus.clone(),
                 platform.xhci.clone(),
                 Arc::clone(&platform.com1),
             ),
@@ -873,7 +873,7 @@ fn canonicalize_parent_for_unlink(path: PathBuf) -> PathBuf {
 
 fn collect_strict_unlink_paths(
     cfg: &MachineConfig,
-    kosm_svc_mask: u32,
+    bus_svc_mask: u32,
     pid_file: Option<&Path>,
     vmm_sock: Option<&Path>,
 ) -> Vec<PathBuf> {
@@ -890,19 +890,19 @@ fn collect_strict_unlink_paths(
     paths.extend(cfg.input_sock.iter().chain(&cfg.frame_sock).cloned());
     paths.extend(cfg.virtio_serial.socket_paths().map(Path::to_path_buf));
     if !cfg.run_dir.as_os_str().is_empty() {
-        if (kosm_svc_mask & KOSM_BUS_HOST_SVC_INPUT) != 0 {
-            paths.push(cfg.run_dir.join(KOSM_INPUT_SHM_FILE));
-            paths.push(cfg.run_dir.join(KOSM_INPUT_WAKE_FILE));
+        if (bus_svc_mask & GH_BUS_HOST_SVC_INPUT) != 0 {
+            paths.push(cfg.run_dir.join(GH_INPUT_SHM_FILE));
+            paths.push(cfg.run_dir.join(GH_INPUT_WAKE_FILE));
         }
-        if (kosm_svc_mask & KOSM_BUS_HOST_SVC_STREAM) != 0 {
-            paths.push(cfg.run_dir.join(KOSM_STREAM_SHM_FILE));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_WAKE_FILE));
-            paths.push(cfg.run_dir.join(KOSM_DROP_SPACE_WAKE_FILE));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_AGENT_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_CLIP_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_APPS_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_SHARE_SOCK));
-            paths.push(cfg.run_dir.join(KOSM_STREAM_VDEC_SOCK));
+        if (bus_svc_mask & GH_BUS_HOST_SVC_STREAM) != 0 {
+            paths.push(cfg.run_dir.join(GH_STREAM_SHM_FILE));
+            paths.push(cfg.run_dir.join(GH_STREAM_WAKE_FILE));
+            paths.push(cfg.run_dir.join(GH_DROP_SPACE_WAKE_FILE));
+            paths.push(cfg.run_dir.join(GH_STREAM_AGENT_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_CLIP_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_APPS_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_SHARE_SOCK));
+            paths.push(cfg.run_dir.join(GH_STREAM_VDEC_SOCK));
         }
     }
     paths

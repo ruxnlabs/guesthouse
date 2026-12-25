@@ -354,7 +354,7 @@ mod crash_names {
             "Guesthouse-2026-12-12-101010.ips",
             "guesthouse-agent-2026-12-12-101010.ips",
             "guesthouse-vmm-2026-12-12-101010.ips",
-            "guesthouse-kosm-helper-2026-12-12-101010.ips",
+            "guesthouse-bus-helper-2026-12-12-101010.ips",
             "guesthouse-screen-2026-12-12-101010.ips",
             "guesthouse-pvg-host-2026-12-12-101010.ips",
             "rmhost-2026-12-12-101010.crash",

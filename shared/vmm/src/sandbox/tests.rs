@@ -34,25 +34,26 @@ fn eligibility_matrix_blocks_only_in_process_privileged_subsystems() {
     #[cfg(target_os = "linux")]
     assert_eq!(check_strict_eligibility(&MachineConfig::default(), false), Ok(()));
 
-    // Offline VM without Kosm-Bus is immediately eligible.
+    // Offline VM without Guesthouse-Bus is immediately eligible.
     assert_eq!(check_strict_eligibility(&offline_cfg(), false), Ok(()));
 
-    // Offline VM with input + stream Kosm-Bus services is eligible.
+    // Offline VM with input + stream Guesthouse-Bus services is eligible.
     let mut cfg = offline_cfg();
-    cfg.kosm_bus = Some("input+stream".to_string());
+    cfg.guesthouse_bus = Some("input+stream".to_string());
     assert_eq!(check_strict_eligibility(&cfg, false), Ok(()));
 
     // Offline VM with in-process FS is blocked unless backed by FsdSupervisor.
-    cfg.kosm_bus = Some("input+fs".to_string());
+    cfg.guesthouse_bus = Some("input+fs".to_string());
     assert_eq!(check_strict_eligibility(&cfg, false), Err(vec!["in-process fsd spawner/FSEvents"]));
     assert_eq!(check_strict_eligibility(&cfg, true), Ok(()));
 
     // Offline VM with in-process CoreAudio is blocked.
-    cfg.kosm_bus = Some("input+audio".to_string());
+    cfg.guesthouse_bus = Some("input+audio".to_string());
     assert_eq!(check_strict_eligibility(&cfg, true), Err(vec!["in-process CoreAudio"]));
 
     // All three blockers active simultaneously.
-    let full = MachineConfig { kosm_bus: Some("input+fs+net+audio".to_string()), ..MachineConfig::default() };
+    let full =
+        MachineConfig { guesthouse_bus: Some("input+fs+net+audio".to_string()), ..MachineConfig::default() };
     assert_eq!(
         check_strict_eligibility(&full, false),
         Err(vec!["in-process network NAT", "in-process CoreAudio", "in-process fsd spawner/FSEvents"])
@@ -62,9 +63,9 @@ fn eligibility_matrix_blocks_only_in_process_privileged_subsystems() {
         Err(vec!["in-process network NAT", "in-process CoreAudio"])
     );
 
-    // Even an unvalidated config with no_net=true + kosm-net fails closed.
+    // Even an unvalidated config with no_net=true + guesthouse-net fails closed.
     let mut mis = offline_cfg();
-    mis.kosm_bus = Some("net".to_string());
+    mis.guesthouse_bus = Some("net".to_string());
     assert_eq!(check_strict_eligibility(&mis, true), Err(vec!["in-process network NAT"]));
 }
 
@@ -73,7 +74,7 @@ fn eligibility_matrix_blocks_only_in_process_privileged_subsystems() {
 fn default_linux_config_is_eligible_for_strict_confinement() {
     let cfg = MachineConfig::default();
     assert!(!cfg.no_net);
-    assert!(cfg.kosm_bus.is_none());
+    assert!(cfg.guesthouse_bus.is_none());
     assert_eq!(check_strict_eligibility(&cfg, false), Ok(()));
     assert_eq!(check_strict_eligibility_with_helpers(&cfg, HelperIsolation::default()), Ok(()));
 }
@@ -83,7 +84,7 @@ fn enter_strict_if_eligible_defers_when_blockers_present() {
     #[cfg(not(target_os = "linux"))]
     let cfg = MachineConfig::default();
     #[cfg(target_os = "linux")]
-    let cfg = MachineConfig { kosm_bus: Some("net".to_string()), ..MachineConfig::default() };
+    let cfg = MachineConfig { guesthouse_bus: Some("net".to_string()), ..MachineConfig::default() };
     let status = enter_strict_if_eligible(&cfg, false, &[]).expect("deferred must not fail");
     assert_eq!(status, SandboxStatus::Deferred { reasons: vec!["in-process network NAT"] });
 }
@@ -92,7 +93,7 @@ fn enter_strict_if_eligible_defers_when_blockers_present() {
 fn full_split_helper_isolation_enables_online_fedora_desktop_strict_eligibility() {
     let full_online = MachineConfig {
         no_net: false,
-        kosm_bus: Some("input+stream+fs+net+audio".to_string()),
+        guesthouse_bus: Some("input+stream+fs+net+audio".to_string()),
         ..MachineConfig::default()
     };
     let all_helpers =
@@ -128,12 +129,12 @@ fn full_split_helper_isolation_enables_online_fedora_desktop_strict_eligibility(
         Err(vec!["in-process network NAT", "in-process CoreAudio", "in-process fsd spawner/FSEvents"])
     );
 
-    // `virtio-net-pci` (no_net=false, no `net` in kosm_bus) is eligible once backed by
+    // `virtio-net-pci` (no_net=false, no `net` in guesthouse_bus) is eligible once backed by
     // `NetHelper` (`has_net_helper = true`). On macOS it is blocked when `has_net_helper = false`;
     // on Linux there is no in-process `virtio-net` NAT so it stays eligible.
     let virtio_net = MachineConfig {
         no_net: false,
-        kosm_bus: Some("input+stream+fs+audio".to_string()),
+        guesthouse_bus: Some("input+stream+fs+audio".to_string()),
         ..MachineConfig::default()
     };
     assert_eq!(check_strict_eligibility_with_helpers(&virtio_net, all_helpers), Ok(()));
@@ -170,7 +171,7 @@ fn full_split_helper_isolation_enables_online_fedora_desktop_strict_eligibility(
 fn require_sandbox_refuses_deferred_and_release_disabled_and_formats_reports() {
     let mut cfg = MachineConfig {
         no_net: false,
-        kosm_bus: Some("input+net+audio".to_string()),
+        guesthouse_bus: Some("input+net+audio".to_string()),
         require_sandbox: true,
         ..MachineConfig::default()
     };
@@ -367,7 +368,7 @@ fn windows_hyperv_vmbus_gpupv_config_is_strict_sandbox_eligible() {
         gpupv_iomem_fd: Some(12),
         gpupv_global_sock: Some(PathBuf::from("/tmp/run/global.sock")),
         gpupv_vgpu_sock: Some(PathBuf::from("/tmp/run/vgpu.sock")),
-        kosm_bus: Some("input+stream+fs+net+audio".to_string()),
+        guesthouse_bus: Some("input+stream+fs+net+audio".to_string()),
         fs_supervisor_sock: Some(PathBuf::from("/tmp/run/fsd-sup.sock")),
         audio_helper_sock: Some(PathBuf::from("/tmp/run/audio-sup.sock")),
         net_helper_sock: Some(PathBuf::from("/tmp/run/net-sup.sock")),
@@ -393,7 +394,7 @@ fn linux_nvfwd_and_virgl_gpu_worker_configs_are_strict_sandbox_eligible() {
         nvfwd_sock: Some(PathBuf::from("/tmp/run/nvfwd.sock")),
         nvfwd_win_gb: 64,
         fw_cfg_strings: vec![("opt/guesthouse/tag".to_string(), "nv".to_string())],
-        kosm_bus: Some("input+stream+fs+net+audio".to_string()),
+        guesthouse_bus: Some("input+stream+fs+net+audio".to_string()),
         fs_supervisor_sock: Some(PathBuf::from("/tmp/run/fsd-sup.sock")),
         audio_helper_sock: Some(PathBuf::from("/tmp/run/audio-sup.sock")),
         net_helper_sock: Some(PathBuf::from("/tmp/run/net-sup.sock")),
@@ -402,7 +403,7 @@ fn linux_nvfwd_and_virgl_gpu_worker_configs_are_strict_sandbox_eligible() {
     };
     assert_eq!(check_strict_eligibility_with_helpers(&nvfwd_cfg, full_helpers), Ok(()));
 
-    // Standalone `--nvfwd-sock` without Kosm-Bus is immediately eligible with default helpers.
+    // Standalone `--nvfwd-sock` without Guesthouse-Bus is immediately eligible with default helpers.
     let nvfwd_minimal = MachineConfig {
         guest: crate::machine::GuestOs::Linux,
         nvfwd_sock: Some(PathBuf::from("/tmp/run/nvfwd.sock")),
@@ -421,7 +422,7 @@ fn linux_nvfwd_and_virgl_gpu_worker_configs_are_strict_sandbox_eligible() {
             ("opt/guesthouse/amd-mode".to_string(), "native".to_string()),
             ("opt/guesthouse/gpu-maker".to_string(), "intel".to_string()),
         ],
-        kosm_bus: Some("input+stream+fs+net+audio".to_string()),
+        guesthouse_bus: Some("input+stream+fs+net+audio".to_string()),
         fs_supervisor_sock: Some(PathBuf::from("/tmp/run/fsd-sup.sock")),
         audio_helper_sock: Some(PathBuf::from("/tmp/run/audio-sup.sock")),
         net_helper_sock: Some(PathBuf::from("/tmp/run/net-sup.sock")),

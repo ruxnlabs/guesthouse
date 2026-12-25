@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unsandboxed macOS `SCDynamicStore` DNS and split-DNS watcher feeding a pipe to sandboxed
-//! `guesthouse-kosm-helper net-helper` instances so Tailscale, WireGuard, corporate VPN, and
+//! `guesthouse-bus-helper net-helper` instances so Tailscale, WireGuard, corporate VPN, and
 //! Wi-Fi DNS changes take effect immediately without restarting the VM.
 
 use std::ffi::{CStr, c_void};

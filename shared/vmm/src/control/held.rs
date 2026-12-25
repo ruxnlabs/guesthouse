@@ -22,7 +22,7 @@ const LONGEST_PAUSE: Duration = Duration::from_millis(250);
 /// How long new input waits behind what is owed. A key that may come out wrong is better than none ever again.
 const LONGEST_BLOCK: Duration = Duration::from_secs(1);
 
-/// Linux evdev keycodes and canonical Kosm-Input button codes that are down.
+/// Linux evdev keycodes and canonical Guesthouse-Input button codes that are down.
 #[derive(Clone, Default)]
 pub(super) struct Held {
     keys: BTreeSet<u16>,

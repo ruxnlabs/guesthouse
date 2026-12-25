@@ -132,7 +132,8 @@ $ErrorActionPreference = 'Continue'
 $helperVersion = 5
 $script:confirmedHere = $false
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
-$kosmPortName = '\\.\KosmAgent'
+$busPortName = '\\.\GuesthouseAgent'
+$legacyKosmPortName = '\\.\KosmAgent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
 $drops = @{}
 
@@ -194,7 +195,10 @@ public static class GhVioPort {
                     throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
         }
-        foreach (string name in new string[] { "KosmClipboard", "KosmApps", "KosmVdec" }) {
+        foreach (string name in new string[] {
+            "GuesthouseClipboard", "GuesthouseApps", "GuesthouseVdec",
+            "KosmClipboard", "KosmApps", "KosmVdec"
+        }) {
             using (var h = CreateFileW(@"\\.\" + name, WRITE_DAC, 0,
                     IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
                 if (h.IsInvalid) continue; // optional or already held by its user
@@ -724,7 +728,7 @@ Write-AgentLog 'agent starting'
 while ($true) {
     $stream = $null
     try {
-        $stream = [GhVioPort]::OpenAny(@($portName, $kosmPortName))
+        $stream = [GhVioPort]::OpenAny(@($portName, $busPortName, $legacyKosmPortName))
         try { [GhVioPort]::GrantSessionPorts() } catch { Write-AgentLog 'Session port grant failed' }
         $pending = New-Object 'System.Collections.Generic.List[byte]'
         Write-AgentLog 'port opened'
@@ -849,9 +853,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_agent_falls_back_to_kosm_stream_devices_and_handles_idle_eof() {
-        assert!(WIN_AGENT_SCRIPT.contains(r"$kosmPortName = '\\.\KosmAgent'"));
-        assert!(WIN_AGENT_SCRIPT.contains("[GhVioPort]::OpenAny(@($portName, $kosmPortName))"));
+    fn windows_agent_tries_both_bus_port_names_and_handles_idle_eof() {
+        assert!(WIN_AGENT_SCRIPT.contains(r"$portName = '\\.\Global\com.ruxn.guesthouse.agent'"));
+        assert!(WIN_AGENT_SCRIPT.contains(r"$busPortName = '\\.\GuesthouseAgent'"));
+        assert!(WIN_AGENT_SCRIPT.contains(r"$legacyKosmPortName = '\\.\KosmAgent'"));
+        assert!(
+            WIN_AGENT_SCRIPT
+                .contains("[GhVioPort]::OpenAny(@($portName, $busPortName, $legacyKosmPortName))")
+        );
         let grants = WIN_AGENT_SCRIPT
             .split("void GrantSessionPorts()")
             .nth(1)
@@ -859,7 +868,11 @@ mod tests {
             .split("public static FileStream")
             .next()
             .unwrap();
-        assert!(grants.contains(r#"new string[] { "KosmClipboard", "KosmApps", "KosmVdec" }"#));
+        assert!(grants.contains(r#"new string[] { "clipboard", "apps", "vdec" }"#));
+        assert!(grants.contains(r#"@"\\.\Global\com.ruxn.guesthouse." + name"#));
+        assert!(grants.contains(r#""GuesthouseClipboard", "GuesthouseApps", "GuesthouseVdec""#));
+        assert!(grants.contains(r#""KosmClipboard", "KosmApps", "KosmVdec""#));
+        assert!(!grants.contains("GuesthouseAgent"));
         assert!(!grants.contains("KosmAgent"));
         let read_line = WIN_AGENT_SCRIPT
             .split("public static string ReadLine(")

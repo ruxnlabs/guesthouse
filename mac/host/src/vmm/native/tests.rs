@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
-use crate::launch::{self, DiskFlush, KosmBusServices, Launch, ShareWay, SharedFolder};
+use crate::launch::{self, BusServices, DiskFlush, Launch, ShareWay, SharedFolder};
 
 #[path = "control_tests.rs"]
 mod control_tests;
@@ -21,9 +21,9 @@ fn linux_desktop_launch() -> Launch {
         memory_give_back: true,
         nested: false,
         host_swap_mb: 2048,
-        kosm_bus: true,
-        kosm_bus_services: KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true },
-        kosm_fs_bin: Some("/helpers/guesthouse-fsd".into()),
+        guesthouse_bus: true,
+        bus_services: BusServices { input: true, stream: true, fs: true, net: true, audio: true },
+        bus_fs_bin: Some("/helpers/guesthouse-fsd".into()),
         kosm_rom: Some("/fw/kosmfb.rom".into()),
         hostmem_mb: 0,
         cores: 6,
@@ -127,11 +127,11 @@ fn env_32g(helpers: NativeHelperSockets<'_>) -> NativeArgsEnv<'_> {
 }
 
 #[test]
-fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contract() {
+fn command_args_emits_full_linux_desktop_guesthouse_bus_pvg_balloon_and_ram_swap_contract() {
     let launch = linux_desktop_launch();
     let run_dir = Path::new("/s/Run/fed");
     let fsd = Path::new("/helpers/guesthouse-fsd");
-    let all = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
+    let all = BusServices { input: true, stream: true, fs: true, net: true, audio: true };
 
     // 16 GiB Mac guardrail caps auto BAR 2 hostmem to 1024 MiB.
     let args =
@@ -145,7 +145,7 @@ fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contr
          --mtu=32768 --tso=1 --balloon=1 --console-log=/s/Run/fed/serial.log \
          --vmm-sock=/s/Run/fed/vmm.sock --pid-file=/s/Run/fed/vmm.pid --pvg-slot=0x10 \
          --pvg-socket=/s/Run/fed/host.sock --pvg-rom=/fw/kosmfb.rom --pvg-hostmem-mb=1024 \
-         --pvg-kosm-only=1 --kosm-bus=input+stream+fs+net+audio --fs-path=/Users/alex/Work \
+         --pvg-kosm-only=1 --guesthouse-bus=input+stream+fs+net+audio --fs-path=/Users/alex/Work \
          --fs-bin=/helpers/guesthouse-fsd --fs-tag=guesthouse-fs --fs-writable=1 --fs-project=1 \
          --fs-noflush=0 --fs-quarantine=1 --fs-cache-ms=1000 --net-queues=2 --net-host-loopback=0 \
          --audio-rate=48000 --audio-channels=2 --audio-volume=204 --audio-muted=0 --audio-capture=1",
@@ -192,12 +192,12 @@ fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd(
     minimal.network.mac = None;
     minimal.network.forwards.clear();
 
-    let default_svc = KosmBusServices::default(); // input+stream only
+    let default_svc = BusServices::default(); // input+stream only
     let args = NativeLaunch::new(&minimal, Path::new("/tmp/run"), None, default_svc).build_args();
     assert_flags(
         &args,
         "--disk=/vm/disk.img --disk-queues=2 --disk-flush=barrier --mtu=1500 --tso=0 --balloon=0 \
-         --pvg-socket=/tmp/run/host.sock --pvg-hostmem-mb=512 --kosm-bus=input+stream",
+         --pvg-socket=/tmp/run/host.sock --pvg-hostmem-mb=512 --guesthouse-bus=input+stream",
     );
     assert_eq!(flag_values(&args, "--mac"), [crate::network::DEFAULT_MAC]);
     assert_absent(
@@ -216,8 +216,8 @@ fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd(
     assert_absent(&h_args, &["--pvg-socket", "--pvg-hostmem-mb", "--pvg-kosm-only"]);
     assert_eq!(flag_values(&h_args, "--fw-cfg"), ["opt/com.ruxn.guesthouse/scale=2"]);
 
-    // WebDAV socket share emits --net-guestfwd once both over virtio-net-pci (kosm_net_active=false)
-    // and over Kosm-Net (kosm_net_active=true), with zero duplication.
+    // WebDAV socket share emits --net-guestfwd once both over virtio-net-pci (bus_net_active=false)
+    // and over Guesthouse-Net (bus_net_active=true), with zero duplication.
     let with_webdav = Launch {
         shared_folder: Some(SharedFolder {
             path: PathBuf::from("/Users/alex/Shared"),
@@ -235,14 +235,14 @@ fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd(
     let virtio_webdav = command_args(&with_webdav, Path::new("/tmp/run"), None, default_svc);
     assert_flags(
         &virtio_webdav,
-        "--kosm-bus=input+stream --mtu=1500 --net-guestfwd=10.0.2.4:80:/tmp/run/share.sock",
+        "--guesthouse-bus=input+stream --mtu=1500 --net-guestfwd=10.0.2.4:80:/tmp/run/share.sock",
     );
 
-    let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+    let net_svc = BusServices { input: true, stream: true, fs: false, net: true, audio: false };
     let w_args = command_args(&with_webdav, Path::new("/tmp/run"), None, net_svc);
     assert_flags(
         &w_args,
-        "--kosm-bus=input+stream+net --mtu=32768 --net-guestfwd=10.0.2.4:80:/tmp/run/share.sock",
+        "--guesthouse-bus=input+stream+net --mtu=32768 --net-guestfwd=10.0.2.4:80:/tmp/run/share.sock",
     );
 }
 
@@ -259,8 +259,8 @@ fn command_args_emits_full_windows_11_arm64_contract() {
         large_mtu: false,
         memory_give_back: false,
         host_swap_mb: 0,
-        kosm_bus_services: KosmBusServices::default(),
-        kosm_fs_bin: None,
+        bus_services: BusServices::default(),
+        bus_fs_bin: None,
         cores: 4,
         disk: "/vm/win11/disk.img".into(),
         disk_flush: DiskFlush::Fsync,
@@ -293,7 +293,7 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     };
 
     let run_dir = Path::new("/s/Run/win11");
-    let svc = KosmBusServices::default(); // input+stream
+    let svc = BusServices::default(); // input+stream
     let args = command_args_with_env(&win, run_dir, None, svc, env_32g(Default::default()));
     assert_no_duplicate_flags(&args);
     assert_flags(
@@ -301,7 +301,7 @@ fn command_args_emits_full_windows_11_arm64_contract() {
         "--guest=windows --acpi=1 --smbios=1 --disk=/vm/win11/disk.img --disk-controller=nvme \
          --disk-serial=win0 --disk-queues=4 --pvg-slot=0x06 --pvg-socket=/s/Run/win11/host.sock \
          --pvg-rom=/fw/kosmfb.rom --pvg-hostmem-mb=2048 --pvg-kosm-only=1 \
-         --tpm-socket=/s/Run/win11/tpm.sock --kosm-bus=input+stream --hostfwd=tcp:3389:3389 \
+         --tpm-socket=/s/Run/win11/tpm.sock --guesthouse-bus=input+stream --hostfwd=tcp:3389:3389 \
          --tso=0 --balloon=0",
     );
     assert_eq!(
@@ -352,12 +352,12 @@ fn command_args_emits_full_windows_11_arm64_contract() {
         &offline_win,
         run_dir,
         None,
-        KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false },
+        BusServices { input: true, stream: true, fs: false, net: true, audio: false },
         NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
     );
     assert_eq!(offline_args.len() % 2, 0, "all flags take one value: {offline_args:?}");
     assert_eq!(flag_values(&offline_args, "--no-net"), ["1"]);
-    assert_eq!(flag_values(&offline_args, "--kosm-bus"), ["input+stream"]);
+    assert_eq!(flag_values(&offline_args, "--guesthouse-bus"), ["input+stream"]);
     assert!(flag_values(&offline_args, "--mac").is_empty());
     assert!(flag_values(&offline_args, "--hostfwd").is_empty());
     assert!(flag_values(&offline_args, "--mtu").is_empty());
@@ -370,14 +370,14 @@ fn command_args_emits_full_windows_11_arm64_contract() {
 }
 
 #[test]
-fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_policy() {
+fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_guesthouse_bus_policy() {
     let mut lin = linux_desktop_launch();
     lin.system_disk_virtio = false;
     lin.answer_disc = Some("/vm/seed.iso".into());
     lin.manual_linux = false;
 
     let run_dir = Path::new("/s/Run/fed");
-    let svc = KosmBusServices::default();
+    let svc = BusServices::default();
 
     // Linux with !system_disk_virtio uses NVMe, --pvg-slot 0x10, --acpi 0 by default,
     // and emits NoCloud SMBIOS OEM string when answer_disc is attached.
@@ -454,20 +454,20 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_pol
     assert_eq!(flag_values(&manual_args, "--serial-sock"), ["/s/Run/fed/serial.sock"]);
     assert!(flag_values(&manual_args, "--console-log").is_empty());
 
-    // Native Kosm-Bus defaults on for Linux and Windows, honors opt-out, off for unknown kinds.
-    assert!(kosm_bus_for_with_override(launch::LINUX, None));
-    assert!(kosm_bus_for_with_override(launch::WINDOWS, None));
-    assert!(kosm_bus_for_with_override(launch::WINDOWS, Some("1")));
-    assert!(!kosm_bus_for_with_override(launch::WINDOWS, Some("0")));
-    assert!(!kosm_bus_for_with_override(launch::LINUX, Some("false")));
-    assert!(!kosm_bus_for_with_override("freebsd", None));
+    // Native Guesthouse-Bus defaults on for Linux and Windows, honors opt-out, off for unknown kinds.
+    assert!(guesthouse_bus_for(launch::LINUX, None));
+    assert!(guesthouse_bus_for(launch::WINDOWS, None));
+    assert!(guesthouse_bus_for(launch::WINDOWS, Some("1")));
+    assert!(!guesthouse_bus_for(launch::WINDOWS, Some("0")));
+    assert!(!guesthouse_bus_for(launch::LINUX, Some("false")));
+    assert!(!guesthouse_bus_for("freebsd", None));
 }
 
 #[test]
 fn command_args_emits_no_net_for_offline_network_mode_and_omits_all_net_flags() {
     use crate::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
 
-    let all = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+    let all = BusServices { input: true, stream: true, fs: false, net: true, audio: false };
     for kind in [launch::LINUX, launch::WINDOWS] {
         let mut offline = linux_desktop_launch();
         offline.kind = kind.into();
@@ -498,7 +498,7 @@ fn command_args_emits_no_net_for_offline_network_mode_and_omits_all_net_flags() 
                 "{kind}: unexpected {forbidden} in offline args {args:?}"
             );
         }
-        assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream"]);
+        assert_eq!(flag_values(&args, "--guesthouse-bus"), ["input+stream"]);
     }
 }
 
@@ -524,7 +524,7 @@ fn command_args_emits_disk_spec_for_ro_virtio_rw_nvme_ro_nvme_and_special_paths(
         &launch,
         Path::new("/s/Run/fed"),
         None,
-        KosmBusServices::default(),
+        BusServices::default(),
         NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
     );
     assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
@@ -555,7 +555,7 @@ fn command_args_emits_disk_spec_for_ro_virtio_rw_nvme_ro_nvme_and_special_paths(
         &launch,
         Path::new("/s/Run/fed"),
         None,
-        KosmBusServices::default(),
+        BusServices::default(),
         env_32g(Default::default()),
     );
     assert_eq!(flag_values(&io_args, "--disk"), ["/vm/disk.img", "/vm/iothread-rw.img"]);
@@ -576,7 +576,7 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
     use crate::launch::InstallerBoot;
 
     let run_dir = Path::new("/s/Run/vm");
-    let svc = KosmBusServices::default();
+    let svc = BusServices::default();
     let env = env_32g(Default::default());
 
     // 1. User removable CD (`disc`) emits --cdrom without --boot-order cd,hd.
@@ -634,8 +634,8 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
     assert_absent(&command_args_with_env(&ubuntu, run_dir, None, svc, env), &["--append"]);
 
     // 4. Windows Express/WebDAV emits --usb-stick (not NVMe --disk-spec), --cdrom, --answer-disc,
-    //    --boot-order cd,hd, and single --net-guestfwd over virtio-net-pci (kosm_net_active=false)
-    //    as well as without duplication when kosm_net_active=true.
+    //    --boot-order cd,hd, and single --net-guestfwd over virtio-net-pci (bus_net_active=false)
+    //    as well as without duplication when bus_net_active=true.
     let win = Launch {
         kind: launch::WINDOWS.into(),
         system_disk_virtio: false,
@@ -665,7 +665,7 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
     );
     assert_absent(&win_args, &["--smbios-oem", "--disk-spec"]);
 
-    let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+    let net_svc = BusServices { input: true, stream: true, fs: false, net: true, audio: false };
     let win_knet_args = command_args_with_env(&win, run_dir, None, net_svc, env);
     assert_eq!(flag_values(&win_knet_args, "--net-guestfwd"), ["10.0.2.4:80:/s/Run/vm/share.sock"]);
 }
@@ -682,7 +682,7 @@ fn command_args_with_helpers_emits_supervisor_and_helper_sockets() {
         sound: true,
         ..linux_desktop_launch()
     };
-    let svc = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
+    let svc = BusServices { input: true, stream: true, fs: true, net: true, audio: true };
     let run_dir = Path::new("/s/Run/vm");
     let helpers = NativeHelperSockets {
         fs: Some(Path::new("/s/Run/vm/fsd-sup.sock")),
@@ -706,17 +706,17 @@ fn command_args_wires_split_nat_for_default_linux_and_windows_and_gates_require_
     let net_sock = Path::new("/s/Run/vm/net-sup.sock");
     let audio_sock = Path::new("/s/Run/vm/audio-sup.sock");
     let fs_sock = Path::new("/s/Run/vm/fsd-sup.sock");
-    let default_svc = KosmBusServices::default(); // input+stream (net=false, audio=false, fs=false)
+    let default_svc = BusServices::default(); // input+stream (net=false, audio=false, fs=false)
     let net_only = NativeHelperSockets { net: Some(net_sock), ..Default::default() };
 
-    // 1. Default Linux NAT (virtio-net-pci, kosm_services.net == false) with net helper emits
+    // 1. Default Linux NAT (virtio-net-pci, bus_services.net == false) with net helper emits
     //    both --net-helper-sock and --require-sandbox 1, and omits --audio-capture when audio off.
     let lin = Launch { shared_folder: None, sound: false, ..linux_desktop_launch() };
     let lin_args = command_args_with_env(&lin, run_dir, None, default_svc, env_32g(net_only));
     assert_flags(&lin_args, "--net-helper-sock=/s/Run/vm/net-sup.sock --require-sandbox=1");
     assert_absent(&lin_args, &["--audio-capture"]);
 
-    // 2. Default Windows NAT (virtio-net-pci, kosm_services.net == false) with net helper emits
+    // 2. Default Windows NAT (virtio-net-pci, bus_services.net == false) with net helper emits
     //    both --net-helper-sock and --require-sandbox 1.
     let win = Launch { kind: launch::WINDOWS.into(), shared_folder: None, ..linux_desktop_launch() };
     let win_args = command_args_with_env(&win, run_dir, None, default_svc, env_32g(net_only));
@@ -726,10 +726,10 @@ fn command_args_wires_split_nat_for_default_linux_and_windows_and_gates_require_
     let no_helpers = command_args(&lin, run_dir, None, default_svc);
     assert_absent(&no_helpers, &["--net-helper-sock", "--require-sandbox"]);
 
-    // 4. Full Linux NAT + VirtIO-FS + Kosm-Audio requires all 3 helpers for --require-sandbox 1,
+    // 4. Full Linux NAT + VirtIO-FS + Guesthouse-Audio requires all 3 helpers for --require-sandbox 1,
     //    and GUESTHOUSE_JAIL=off suppresses --require-sandbox.
     let full = linux_desktop_launch();
-    let all_svc = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
+    let all_svc = BusServices { input: true, stream: true, fs: true, net: true, audio: true };
     let all_helpers =
         NativeHelperSockets { fs: Some(fs_sock), audio: Some(audio_sock), net: Some(net_sock), usb: None };
     let covered = command_args_with_env(&full, run_dir, None, all_svc, env_32g(all_helpers));
@@ -755,7 +755,7 @@ fn command_args_wires_split_nat_for_default_linux_and_windows_and_gates_require_
 #[test]
 fn command_args_emits_nested_only_when_opted_in_or_enabled_via_env() {
     let run_dir = Path::new("/s/Run/fed");
-    let svc = KosmBusServices::default();
+    let svc = BusServices::default();
     let env = env_32g(Default::default());
 
     let default_lin = linux_desktop_launch();
@@ -804,7 +804,7 @@ fn bridged_command_args_emit_mtu_1500_and_helper_without_hostfwd() {
     launch.network.forwards =
         vec![crate::network::PortForward { protocol: crate::network::Protocol::Tcp, host: 2222, guest: 22 }];
     let helpers = NativeHelperSockets { net: Some(Path::new("/run/fed/net-sup.sock")), ..Default::default() };
-    let svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+    let svc = BusServices { input: true, stream: true, fs: false, net: true, audio: false };
     let args = command_args_with_helpers(&launch, Path::new("/run/fed"), None, svc, helpers);
     assert!(args.windows(2).any(|w| w[0] == "--mtu" && w[1] == "1500"), "{args:?}");
     assert!(
@@ -817,7 +817,7 @@ fn bridged_command_args_emit_mtu_1500_and_helper_without_hostfwd() {
 #[test]
 fn command_args_scales_disk_queues_for_the_system_disk() {
     let run_dir = Path::new("/s/Run/onecpu");
-    let svc = KosmBusServices::default();
+    let svc = BusServices::default();
 
     for (kind, system_disk_virtio, cores, expected_ctrl, expected_queues) in [
         (launch::LINUX, false, 1, "nvme", "2"),
@@ -846,7 +846,7 @@ fn an_extra_nvme_disk_needs_two_queues_even_with_a_single_core_and_virtio_system
         &launch,
         &launch.run_dir,
         None,
-        KosmBusServices::default(),
+        BusServices::default(),
         env_32g(Default::default()),
     );
     assert_eq!(flag_values(&args, "--disk-controller"), ["virtio"]);
@@ -857,7 +857,7 @@ fn an_extra_nvme_disk_needs_two_queues_even_with_a_single_core_and_virtio_system
 #[test]
 fn tpm_builtin_env_never_activates_tpm_when_vm_has_tpm_disabled_and_honors_explicit_tpm_intent() {
     let run_dir = Path::new("/s/Run/tpm-gate");
-    let svc = KosmBusServices::default();
+    let svc = BusServices::default();
 
     // 1. VM with tpm: false (`tpm_socket: None, tpm_state: None`) + GUESTHOUSE_VMM_TPM_BUILTIN=1:
     //    must emit NEITHER --tpm-builtin NOR --tpm-socket.

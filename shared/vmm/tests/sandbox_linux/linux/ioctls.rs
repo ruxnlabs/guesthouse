@@ -28,7 +28,7 @@ pub(super) const KVM_SET_GSI_ROUTING: u32 = 0x4008_AE6A;
 /// KVM irqfd ioctl (`_IOW(0xAE, 0x76, struct kvm_irqfd [32B])`).
 pub(super) const KVM_IRQFD: u32 = 0x4020_AE76;
 
-/// Exact pinned Linux `usbfs` ioctl numbers permitted by `kosm_usb_helper`.
+/// Exact pinned Linux `usbfs` ioctl numbers permitted by `bus_usb_helper`.
 pub(super) const USBDEVFS_CONTROL: u32 = 0xc018_5500;
 
 pub(super) const USBDEVFS_SUBMITURB: u32 = 0x8038_550a;
@@ -44,7 +44,7 @@ pub(super) const USBDEVFS_RESET: u32 = 0x0000_5514;
 pub(super) const USBDEVFS_DISCONNECT_CLAIM: u32 = 0x8108_551b;
 pub(super) const USBDEVFS_GET_SPEED: u32 = 0x0000_551f;
 
-/// Unpinned `'U'` ioctl numbers that MUST be rejected with `EPERM` by `kosm_usb_helper`.
+/// Unpinned `'U'` ioctl numbers that MUST be rejected with `EPERM` by `bus_usb_helper`.
 pub(super) const USBDEVFS_BULK: u32 = 0xc018_5502;
 
 pub(super) const USBDEVFS_DISCSIGNAL: u32 = 0x8010_550e;

@@ -1,7 +1,7 @@
 # A nightly build of the Mac app: built on a GitHub-hosted Mac from main, signed with the team's
 # Developer ID, notarised, and put on files.ruxn.com in the project guesthouse-nightly (/p/guesthouse-nightly/) with its hash and a
 # small guesthouse-macos-nightly.json that the app's nightly channel reads. The app carries what it runs:
-# standalone guesthouse-vmm, guesthouse-kosm-helper, guesthouse-fsd, EDK2 firmware, swtpm, the graphics
+# standalone guesthouse-vmm, guesthouse-bus-helper, guesthouse-fsd, EDK2 firmware, swtpm, the graphics
 # process, rmhost, and kosmfb.rom (no bundled QEMU), each signed with the hardened runtime and
 # guesthouse-vmm with the hypervisor entitlement only. mac/nightly.sh does the building, and its comments
 # say what it needs. docs/mac-host.md has the whole of it.

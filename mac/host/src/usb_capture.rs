@@ -58,7 +58,14 @@ const CS_ADHOC: u32 = 0x0000_0002;
 const CS_RUNTIME: u32 = 0x0001_0000;
 const CS_DEBUGGED: u32 = 0x1000_0000;
 
-const ALLOWED_CAPTURE_PEER_IDS: &[&str] = &["com.ruxn.guesthouse.kosm-helper", "com.ruxn.guesthouse.vmm"];
+const ALLOWED_CAPTURE_PEER_IDS: &[&str] = &[
+    "com.ruxn.guesthouse.bus-helper",
+    // Accept the previous helper signing ID for one release so a VM already running across an
+    // app update keeps microphone streaming (Team ID, CS_VALID, !CS_ADHOC, CS_RUNTIME, and
+    // !CS_DEBUGGED remain strictly enforced).
+    "com.ruxn.guesthouse.kosm-helper",
+    "com.ruxn.guesthouse.vmm",
+];
 
 /// Kernel `audit_token_t` layout returned by `LOCAL_PEERTOKEN`.
 #[repr(C)]
@@ -658,7 +665,7 @@ mod tests {
         let no_runtime = CodeIdentity {
             cs_flags: CS_VALID,
             team_id: Some("TEAM123456".to_owned()),
-            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
         };
         let err = verify_peer_identity_policy(&team_self, &no_runtime).unwrap_err();
         assert!(err.contains("CS_RUNTIME"), "expected CS_RUNTIME rejection, got: {err}");
@@ -666,7 +673,7 @@ mod tests {
         let debugged = CodeIdentity {
             cs_flags: CS_VALID | CS_RUNTIME | CS_DEBUGGED,
             team_id: Some("TEAM123456".to_owned()),
-            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
         };
         let err = verify_peer_identity_policy(&team_self, &debugged).unwrap_err();
         assert!(err.contains("CS_DEBUGGED"), "expected CS_DEBUGGED rejection, got: {err}");
@@ -677,15 +684,20 @@ mod tests {
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME | CS_ADHOC,
                 team_id: Some("TEAM123456".to_owned()),
-                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
             },
             CodeIdentity {
                 cs_flags: 0,
                 team_id: Some("TEAM123456".to_owned()),
-                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
             },
             no_runtime,
             debugged,
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: Some("EVIL999999".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
+            },
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: Some("EVIL999999".to_owned()),
@@ -694,7 +706,7 @@ mod tests {
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: None,
-                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.bus-helper".to_owned()),
             },
             CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME,
@@ -728,11 +740,11 @@ mod tests {
 
         // Kernel csops blob framing parser validation.
         let mut blob = Vec::new();
-        let id = b"com.ruxn.guesthouse.kosm-helper\0";
+        let id = b"com.ruxn.guesthouse.bus-helper\0";
         blob.extend_from_slice(&0u32.to_be_bytes());
         blob.extend_from_slice(&((8 + id.len()) as u32).to_be_bytes());
         blob.extend_from_slice(id);
-        assert_eq!(parse_csops_blob(&blob).as_deref(), Some("com.ruxn.guesthouse.kosm-helper"));
+        assert_eq!(parse_csops_blob(&blob).as_deref(), Some("com.ruxn.guesthouse.bus-helper"));
         assert_eq!(parse_csops_blob(&blob[..7]), None);
         assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 0, 9, 0]), None);
         assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 1, 0, b'a', 0]), None);

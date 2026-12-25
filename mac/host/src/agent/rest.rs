@@ -268,7 +268,7 @@ mod tests {
     const CPU_WINDOW: Duration = Duration::from_millis(20);
     const NOTHING_POWER: &str = "DISPLAY:\nNone.\n\nSYSTEM:\nNone.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
     const VIDEO_POWER: &str = "DISPLAY:\n[PROCESS] vlc.exe\nPlaying video\n\nSYSTEM:\nNone.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
-    const SOUND_POWER: &str = "DISPLAY:\nNone.\n\nSYSTEM:\n[DRIVER] Kosm Audio\nAn audio stream is currently in use.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
+    const SOUND_POWER: &str = "DISPLAY:\nNone.\n\nSYSTEM:\n[DRIVER] Guesthouse Audio\nAn audio stream is currently in use.\n\nAWAYMODE:\nNone.\n\nEXECUTION:\nNone.\n\nPERFBOOST:\nNone.\n\nACTIVELOCKSCREEN:\nNone.\n";
 
     struct Rig {
         _dir: tempfile::TempDir,

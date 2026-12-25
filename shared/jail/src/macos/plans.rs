@@ -44,7 +44,7 @@ fn resolv_conf_target() -> io::Result<PathBuf> {
     }
 }
 
-/// Seatbelt plan for `guesthouse-kosm-helper net-helper` (the out-of-process `smoltcp` + BSD
+/// Seatbelt plan for `guesthouse-bus-helper net-helper` (the out-of-process `smoltcp` + BSD
 /// socket NAT engine), entered after `net-sup.sock` and all `hostfwd` sockets are pre-bound.
 ///
 /// Defaults to strict loopback isolation (`allow_loopback = false`, `allow_loopback_dns = false`).
@@ -54,7 +54,7 @@ pub fn net_helper(unlink_paths: &[&Path], guestfwd_sockets: &[&Path]) -> io::Res
     net_helper_with_policy(unlink_paths, guestfwd_sockets, false, false)
 }
 
-/// Seatbelt plan for `guesthouse-kosm-helper net-helper` with explicit host-loopback and
+/// Seatbelt plan for `guesthouse-bus-helper net-helper` with explicit host-loopback and
 /// loopback-DNS policy.
 ///
 /// Denies everything by default: no fork/exec, no Mach service lookups, no `network-bind`
@@ -98,7 +98,7 @@ pub fn net_helper_with_policy(
     })
 }
 
-/// Seatbelt plan for `guesthouse-kosm-helper net-helper --bridge-interface <ifname>`, entered
+/// Seatbelt plan for `guesthouse-bus-helper net-helper --bridge-interface <ifname>`, entered
 /// strictly after `BoundNetHelper::bind` has opened the `vmnet.framework` bridged interface
 /// (`vmnet_start_interface`) and bound `net-sup.sock`.
 ///
@@ -116,7 +116,7 @@ pub fn net_helper_bridged(unlink_paths: &[&Path]) -> io::Result<Plan> {
     Ok(Plan { rules, net_helper_bridged: true, ..Plan::nothing() })
 }
 
-/// Seatbelt plan for `guesthouse-kosm-helper usb-helper`, entered after `BoundUsbHelper::bind`
+/// Seatbelt plan for `guesthouse-bus-helper usb-helper`, entered after `BoundUsbHelper::bind`
 /// has bound `usb-sup.sock`.
 ///
 /// Denies everything by default: zero networking, zero fork/exec, zero arbitrary file reads or
@@ -139,7 +139,7 @@ pub fn usb_helper(unlink_paths: &[&Path], vmm_pid_file: Option<&Path>) -> io::Re
     Ok(Plan { rules, usb_helper: true, ..Plan::nothing() })
 }
 
-/// Seatbelt plan for `guesthouse-kosm-helper fs-supervisor`, entered after
+/// Seatbelt plan for `guesthouse-bus-helper fs-supervisor`, entered after
 /// `BoundFsdSupervisor::bind` has canonicalized `share_path`, bound `fsd-sup.sock`, and
 /// detached its pre-Seatbelt fixed-spec `guesthouse-fsd` launcher while still single-threaded.
 ///
@@ -164,7 +164,7 @@ pub fn fs_supervisor(share_path: Option<&Path>, unlink_paths: &[&Path]) -> io::R
     Ok(Plan { rules, fs_supervisor: true, ..Plan::nothing() })
 }
 
-/// Seatbelt plan for `guesthouse-kosm-helper audio-helper` (the out-of-process CoreAudio +
+/// Seatbelt plan for `guesthouse-bus-helper audio-helper` (the out-of-process CoreAudio +
 /// `mic.sock` PCM engine), entered after `audio-sup.sock` and `mic.sock` are bound.
 ///
 /// Denies everything by default: no network, no fork/exec, no arbitrary file access, and no
@@ -298,7 +298,7 @@ fn push_ancestor_stats(rules: &mut Vec<Rule>, path: &Path) {
     }
 }
 
-/// Seatbelt plan for `swtpm` (virtual TPM 2.0 daemon), applied by `guesthouse-kosm-helper
+/// Seatbelt plan for `swtpm` (virtual TPM 2.0 daemon), applied by `guesthouse-bus-helper
 /// swtpm-jail` immediately before `execv(swtpm_bin, argv)`.
 ///
 /// Denies everything by default: zero IP networking, zero `process-fork`, zero Mach service

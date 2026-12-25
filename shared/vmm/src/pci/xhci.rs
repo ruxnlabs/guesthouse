@@ -727,7 +727,7 @@ impl XhciPci {
     }
 
     /// Release any held keys, modifiers, and tablet buttons on xHCI HID devices.
-    /// Called when input routing hands off to `kosm-input.shm` so keys pressed on xHCI
+    /// Called when input routing hands off to `guesthouse-input.shm` so keys pressed on xHCI
     /// before the guest driver probed do not remain stuck.
     pub fn release_all_input(&self) {
         let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());

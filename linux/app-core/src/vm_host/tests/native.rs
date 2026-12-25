@@ -18,12 +18,12 @@ fn native_windows_gpupv_launch_hands_sealed_memfds_and_starts_helpers_and_daemon
     let vmm_seen_fds = scratch.path("vmm-fds");
     let helper_pids = scratch.path("helper-pids");
 
-    // Pretend `guesthouse-kosm-helper` that creates its `--socket` path and sleeps.
+    // Pretend `guesthouse-bus-helper` that creates its `--socket` path and sleeps.
     let helper_script = format!(
         "#!/bin/sh\necho $$ >> {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         helper_pids.display()
     );
-    let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
+    let helper_bin = scratch.program("bin/guesthouse-bus-helper", &helper_script);
 
     // Pretend `guesthouse-vmm` that records argv and checks inherited memfds at fd 12 & fd 13,
     // writing its pid last so `left_running(&vmm_pid)` guarantees both output files are complete.
@@ -41,7 +41,7 @@ fn native_windows_gpupv_launch_hands_sealed_memfds_and_starts_helpers_and_daemon
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
     let bins = NativeVmmBinaries {
         vmm: vmm_bin,
-        kosm_helper: Some(helper_bin),
+        bus_helper: Some(helper_bin),
         nvfwd_worker: None,
         virgl_worker: None,
     };
@@ -111,7 +111,7 @@ fn a_raw_disk_is_never_read_as_one_that_is_built_on_a_file() {
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
     let bins = NativeVmmBinaries {
         vmm: scratch.path("guesthouse-vmm"),
-        kosm_helper: None,
+        bus_helper: None,
         nvfwd_worker: None,
         virgl_worker: None,
     };
@@ -143,7 +143,7 @@ fn native_start_refuses_a_host_drive_it_cannot_take_before_anything_runs() {
         };
         let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
         let bins =
-            NativeVmmBinaries { vmm: vmm.clone(), kosm_helper: None, nvfwd_worker: None, virgl_worker: None };
+            NativeVmmBinaries { vmm: vmm.clone(), bus_helper: None, nvfwd_worker: None, virgl_worker: None };
         let refused = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins));
         assert!(refused.unwrap_err().0.contains(why), "{id}");
         assert!(!vmm_pid.exists(), "nothing was started");
@@ -178,7 +178,7 @@ fn native_plain_launch_answers_via_vmm_sock_and_early_helper_failure_cleans_up()
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
     let bins = NativeVmmBinaries {
         vmm: vmm_bin.clone(),
-        kosm_helper: Some(helper_bin),
+        bus_helper: Some(helper_bin),
         nvfwd_worker: None,
         virgl_worker: None,
     };
@@ -225,7 +225,7 @@ fn native_plain_launch_answers_via_vmm_sock_and_early_helper_failure_cleans_up()
         }
     });
     let bins =
-        NativeVmmBinaries { vmm: plain_vmm_bin, kosm_helper: None, nvfwd_worker: None, virgl_worker: None };
+        NativeVmmBinaries { vmm: plain_vmm_bin, bus_helper: None, nvfwd_worker: None, virgl_worker: None };
     let started = LocalHost::new(&context).start_with_resolution(&offline_plan, &offline, None, Some(bins));
     let _ = responder.join();
     end_pretend_program(&vmm_pid);
@@ -234,7 +234,7 @@ fn native_plain_launch_answers_via_vmm_sock_and_early_helper_failure_cleans_up()
 
 #[test]
 fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs() {
-    use crate::native_vmm::{KOSM_NET_PID_FILE, NATIVE_FORWARDS_FILE, NativeForwardsNote, VMM_NOTE_FILE};
+    use crate::native_vmm::{BUS_NET_PID_FILE, NATIVE_FORWARDS_FILE, NativeForwardsNote, VMM_NOTE_FILE};
     use crate::network::{GUEST_AGENT_PORT, GUEST_FILES_PORT, Protocol};
     use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
     use std::os::unix::fs::PermissionsExt;
@@ -249,7 +249,7 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
     let run = context.run_folder(None);
     let victim_log = scratch.write("victim.log", "do-not-touch");
     let victim_fwds = scratch.write("victim-fwds.json", "keep-me");
-    std::os::unix::fs::symlink(&victim_log, run.join("kosm-net.log")).unwrap();
+    std::os::unix::fs::symlink(&victim_log, run.join("bus-net.log")).unwrap();
     std::os::unix::fs::symlink(&victim_fwds, run.join(NATIVE_FORWARDS_FILE)).unwrap();
 
     let vmm_pid = scratch.path("vmm-env-pid");
@@ -264,7 +264,7 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
         net_env.display(),
         audio_env.display()
     );
-    let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
+    let helper_bin = scratch.program("bin/guesthouse-bus-helper", &helper_script);
     let vmm_script = format!(
         "#!/bin/sh\nenv > {}\necho $$ > {}\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         vmm_env.display(),
@@ -283,7 +283,7 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
     let bins = NativeVmmBinaries {
         vmm: vmm_bin,
-        kosm_helper: Some(helper_bin),
+        bus_helper: Some(helper_bin),
         nvfwd_worker: None,
         virgl_worker: None,
     };
@@ -316,7 +316,7 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
     // App-owned PID notes in `<notes>` exist with `0600`.
     let notes = context.notes_folder(None);
     assert_eq!(
-        fs::symlink_metadata(notes.join(KOSM_NET_PID_FILE)).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(notes.join(BUS_NET_PID_FILE)).unwrap().permissions().mode() & 0o777,
         0o600
     );
     assert_eq!(fs::symlink_metadata(notes.join(VMM_NOTE_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
@@ -378,7 +378,7 @@ fn native_jailed_swtpm_is_terminated_when_a_later_helper_fails() {
         swtpm_args_file.display(),
         swtpm_pid.display()
     );
-    let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
+    let helper_bin = scratch.program("bin/guesthouse-bus-helper", &helper_script);
     let vmm_bin =
         scratch.program("bin/guesthouse-vmm", &format!("#!/bin/sh\nexec sleep {PRETEND_LIFE_SECONDS}\n"));
 
@@ -393,7 +393,7 @@ fn native_jailed_swtpm_is_terminated_when_a_later_helper_fails() {
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
     let bins = NativeVmmBinaries {
         vmm: vmm_bin,
-        kosm_helper: Some(helper_bin),
+        bus_helper: Some(helper_bin),
         nvfwd_worker: None,
         virgl_worker: None,
     };
@@ -419,8 +419,8 @@ fn native_jailed_swtpm_is_terminated_when_a_later_helper_fails() {
 }
 
 #[test]
-fn native_end_kosm_helpers_escalates_from_sigterm_to_sigkill() {
-    use crate::native_vmm::KOSM_NET_PID_FILE;
+fn native_end_bus_helpers_escalates_from_sigterm_to_sigkill() {
+    use crate::native_vmm::BUS_NET_PID_FILE;
 
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
@@ -437,7 +437,7 @@ fn native_end_kosm_helpers_escalates_from_sigterm_to_sigkill() {
     thread::sleep(Duration::from_millis(50));
     let stat = fs::read_to_string(format!("/proc/{}/stat", stubborn.id())).unwrap();
     let started = guesthouse_jail::launch::start_time(&stat).unwrap();
-    let note_file = context.notes_folder(None).join(KOSM_NET_PID_FILE);
+    let note_file = context.notes_folder(None).join(BUS_NET_PID_FILE);
     fs::write(&note_file, format!("{} {started}\n", stubborn.id())).unwrap();
 
     let plain = Machine { kind: Kind::Plain, ..Machine::new("vm", "VM", "/d", "/v") };
@@ -456,15 +456,62 @@ fn native_end_kosm_helpers_escalates_from_sigterm_to_sigkill() {
         let _ = stubborn.kill();
     }
     let _ = stubborn.wait();
-    assert!(ended, "end_kosm_helpers must escalate to SIGKILL for helpers ignoring SIGTERM");
+    assert!(ended, "end_bus_helpers must escalate to SIGKILL for helpers ignoring SIGTERM");
     assert!(!note_file.exists(), "stale helper pid note should be removed once helpers exit");
+}
+
+#[test]
+fn native_stop_cleans_up_legacy_kosm_net_pid_alongside_bus_net_pid() {
+    use crate::native_vmm::{BUS_NET_PID_FILE, LEGACY_KOSM_NET_PID_FILE};
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.processes = "/proc".into();
+    context.clock = Arc::new(QuickClock::default());
+    context.make_run_folder(None).unwrap();
+
+    let notes = context.notes_folder(None);
+    let mut children = Vec::new();
+    let mut note_files = Vec::new();
+    for note_name in [BUS_NET_PID_FILE, LEGACY_KOSM_NET_PID_FILE] {
+        let child = Command::new("sleep").arg(PRETEND_LIFE_SECONDS.to_string()).spawn().unwrap();
+        let stat = fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        let started = guesthouse_jail::launch::start_time(&stat).unwrap();
+        let note_file = notes.join(note_name);
+        fs::write(&note_file, format!("{} {started}\n", child.id())).unwrap();
+        children.push((note_name, child));
+        note_files.push(note_file);
+    }
+
+    let plain = Machine { kind: Kind::Plain, ..Machine::new("vm", "VM", "/d", "/v") };
+    LocalHost::new(&context).stop(&plain, 1).unwrap();
+
+    for (note_name, mut child) in children {
+        let end = Instant::now() + NOTICE_WITHIN;
+        let mut ended = false;
+        while Instant::now() < end {
+            if child.try_wait().unwrap().is_some() {
+                ended = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !ended {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        assert!(ended, "{note_name}: stop must terminate helper");
+    }
+    for note_file in note_files {
+        assert!(!note_file.exists(), "{}: stale helper pid note should be removed", note_file.display());
+    }
 }
 
 #[test]
 fn native_nvidia_nvfwd_worker_clears_env_protects_symlinks_and_cleans_up_on_early_failure() {
     use crate::linux::card::ForwardedCard;
     use crate::native_vmm::{
-        KOSM_NET_PID_FILE, NVFWD_CALLS_LOG, NVFWD_PID_FILE, NVFWD_SHOW_DISPLAY, NVFWD_SHOW_SOCKET,
+        BUS_NET_PID_FILE, NVFWD_CALLS_LOG, NVFWD_PID_FILE, NVFWD_SHOW_DISPLAY, NVFWD_SHOW_SOCKET,
         NVFWD_WORKER_LOG,
     };
     use crate::vm_args::UbuntuBoot;
@@ -496,7 +543,7 @@ fn native_nvidia_nvfwd_worker_clears_env_protects_symlinks_and_cleans_up_on_earl
         "#!/bin/sh\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho $$ > {}\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         net_pid.display()
     );
-    let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
+    let helper_bin = scratch.program("bin/guesthouse-bus-helper", &helper_script);
 
     let nvfwd_script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'nvfwd-started'\nexec sleep {PRETEND_LIFE_SECONDS}\n",
@@ -534,7 +581,7 @@ fn native_nvidia_nvfwd_worker_clears_env_protects_symlinks_and_cleans_up_on_earl
     let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
     let bins = NativeVmmBinaries {
         vmm: vmm_bin,
-        kosm_helper: Some(helper_bin),
+        bus_helper: Some(helper_bin),
         nvfwd_worker: Some(nvfwd_bin),
         virgl_worker: None,
     };
@@ -556,7 +603,7 @@ fn native_nvidia_nvfwd_worker_clears_env_protects_symlinks_and_cleans_up_on_earl
     assert_eq!(fs::read_to_string(&victim_show_disp).unwrap(), "untouched-show-display");
     let notes = context.notes_folder(None);
     assert!(!notes.join(NVFWD_PID_FILE).exists());
-    assert!(!notes.join(KOSM_NET_PID_FILE).exists());
+    assert!(!notes.join(BUS_NET_PID_FILE).exists());
 
     // Cleared environment on `guesthouse-nvfwd-worker`.
     let env_text = fs::read_to_string(&nvfwd_env).unwrap();
@@ -675,7 +722,7 @@ fn native_virgl_worker_creates_private_cache_sets_vendor_env_and_stops_cleanly()
 
     let bins = NativeVmmBinaries {
         vmm: vmm_bin,
-        kosm_helper: Some(pretend_net_helper(&scratch, &scratch.path("virgl-net-helper-pid"))),
+        bus_helper: Some(pretend_net_helper(&scratch, &scratch.path("virgl-net-helper-pid"))),
         nvfwd_worker: None,
         virgl_worker: Some(virgl_bin),
     };
@@ -718,12 +765,12 @@ fn native_virgl_worker_creates_private_cache_sets_vendor_env_and_stops_cleanly()
     );
     assert!(!recorded_vmm_args.contains("--frame-sock\n"), "VMM must omit --frame-sock: {recorded_vmm_args}");
 
-    // `<notes>/virgl.pid` is `0600` and recognized by `processes::kosm_helper_pids` against real `/proc`.
+    // `<notes>/virgl.pid` is `0600` and recognized by `processes::bus_helper_pids` against real `/proc`.
     let virgl_note = context.notes_folder(None).join(VIRGL_PID_FILE);
     assert_eq!(fs::symlink_metadata(&virgl_note).unwrap().permissions().mode() & 0o777, 0o600);
     let live_virgl_pid = read_pid(&virgl_pid).unwrap();
     assert!(
-        crate::processes::kosm_helper_pids(&context, None).contains(&live_virgl_pid),
+        crate::processes::bus_helper_pids(&context, None).contains(&live_virgl_pid),
         "live virgl-worker pid {live_virgl_pid} must be detected via verified note"
     );
 
@@ -774,189 +821,10 @@ fn native_gpu_workers_escalate_from_sigterm_to_sigkill_on_stop() {
             let _ = stubborn.kill();
         }
         let _ = stubborn.wait();
-        assert!(ended, "{note_name}: end_kosm_helpers must escalate to SIGKILL");
+        assert!(ended, "{note_name}: end_bus_helpers must escalate to SIGKILL");
         assert!(!note_file.exists(), "{note_name}: stale note must be removed");
     }
 }
 
-#[test]
-fn native_smm_policy_keeps_linux_nogpu_auto_and_windows_tpm_on() {
-    use crate::vm_args::UbuntuBoot;
-    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
-
-    let scratch = Scratch::new();
-    let mut context = scratch_context(&scratch);
-    let (daemon_pid, _) = pretend_programs(&scratch, &mut context);
-    context.paths.firmware.code_secure = scratch.write("firmware/OVMF_CODE.secboot.fd", vec![0u8; 64]);
-    context.agent = Arc::new(ScriptedAgent::answering(&["up"]));
-
-    // 1. Linux `UbuntuBoot::NoGpu` keeps `--smm auto`.
-    let linux_vmm_args = scratch.path("linux-nogpu-vmm-args");
-    let linux_vmm_script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho 'simulated stop' >&2\nexit 1\n",
-        linux_vmm_args.display()
-    );
-    let linux_vmm_bin = scratch.program("bin/linux-nogpu-vmm", &linux_vmm_script);
-    let linux_machine = Machine {
-        kind: Kind::Linux,
-        vmm_backend: VmmBackend::Native,
-        sound: false,
-        network_mode: crate::network::Mode::None,
-        ..Machine::new("ubuntu-nogpu", "Ubuntu NoGPU", "/vm/ubuntu.raw", "/vm/vars.fd")
-    };
-    let linux_plan = VmPlan::new(
-        &context,
-        &linux_machine,
-        Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: PathBuf::from("/r/reason") }),
-        slots::first(),
-        0,
-    );
-    let kosm_helper = Some(pretend_net_helper(&scratch, &scratch.path("linux-nogpu-helper-pid")));
-    let linux_bins =
-        NativeVmmBinaries { vmm: linux_vmm_bin, kosm_helper, nvfwd_worker: None, virgl_worker: None };
-    let err = LocalHost::new(&context)
-        .start_with_resolution(&linux_plan, &linux_machine, None, Some(linux_bins))
-        .unwrap_err();
-    assert!(err.0.contains("simulated stop"), "{err}");
-    let recorded_linux_args = fs::read_to_string(&linux_vmm_args).unwrap();
-    assert!(recorded_linux_args.contains("--smm\nauto\n"), "{recorded_linux_args}");
-
-    // 2. Windows + TPM + GPU-PV stays strictly `--smm on`.
-    let win_vmm_pid = scratch.path("win-tpm-vmm-pid");
-    let win_vmm_args = scratch.path("win-tpm-vmm-args");
-    let helper_pids = scratch.path("win-tpm-helper-pids");
-    let helper_script = format!(
-        "#!/bin/sh\necho $$ >> {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ] || [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
-        helper_pids.display()
-    );
-    let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
-    let win_vmm_script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho $$ > {}\nexec sleep {PRETEND_LIFE_SECONDS}\n",
-        win_vmm_args.display(),
-        win_vmm_pid.display()
-    );
-    let win_vmm_bin = scratch.program("bin/guesthouse-vmm", &win_vmm_script);
-    let win_machine = Machine {
-        kind: Kind::Windows,
-        vmm_backend: VmmBackend::Native,
-        start_without_jail: false,
-        tpm: true,
-        sound: false,
-        ..Machine::new("win-tpm", "Win TPM", "/vm/win.raw", "/vm/vars.fd")
-    };
-    win_machine.save(&context).unwrap();
-    make_token(&context, &win_machine).unwrap();
-    let win_plan = VmPlan::new(&context, &win_machine, Boot::Gpu, slots::first(), 0);
-    let win_bins = NativeVmmBinaries {
-        vmm: win_vmm_bin,
-        kosm_helper: Some(helper_bin),
-        nvfwd_worker: None,
-        virgl_worker: None,
-    };
-    let started =
-        LocalHost::new(&context).start_with_resolution(&win_plan, &win_machine, None, Some(win_bins));
-    left_running(&win_vmm_pid);
-    end_pretend_program(&win_vmm_pid);
-    end_pretend_program(&daemon_pid);
-    if let Ok(pids) = fs::read_to_string(&helper_pids) {
-        for pid in pids.lines().filter_map(|line| line.trim().parse::<u32>().ok()) {
-            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
-        }
-    }
-    assert_eq!(started, Ok(()));
-    let recorded_win_args = fs::read_to_string(&win_vmm_args).unwrap();
-    let expected_tpm_sock =
-        win_plan.run_folder.join(crate::native_vmm::TPM_SUBDIR).join(crate::native_vmm::TPM_SOCKET);
-    assert!(recorded_win_args.contains("--smm\non\n"), "{recorded_win_args}");
-    assert!(recorded_win_args.contains("--hyperv\non\n"), "{recorded_win_args}");
-    assert!(
-        recorded_win_args.contains(&format!("--tpm-socket\n{}\n", expected_tpm_sock.display())),
-        "{recorded_win_args}"
-    );
-}
-
-#[test]
-fn a_native_start_without_namespaces_notes_that_on_its_row() {
-    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
-
-    let scratch = Scratch::new();
-    let mut context = scratch_context(&scratch);
-    context.clock = Arc::new(QuickClock::default());
-    context.make_run_folder(None).unwrap();
-
-    let helper_pid = scratch.path("ns-net-helper-pid");
-    let vmm_bin = scratch.program("bin/guesthouse-vmm", "#!/bin/sh\necho 'stopped' >&2\nexit 1\n");
-    let bins = NativeVmmBinaries {
-        vmm: vmm_bin,
-        kosm_helper: Some(pretend_net_helper(&scratch, &helper_pid)),
-        nvfwd_worker: None,
-        virgl_worker: None,
-    };
-
-    let machine = Machine {
-        kind: Kind::Plain,
-        vmm_backend: VmmBackend::Native,
-        sound: false,
-        start_without_jail: false,
-        ..Machine::new("plain-ns", "Plain NS", "/vm/plain.raw", "/vm/vars.fd")
-    };
-    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
-    // `scratch_context` offers no namespaces, matching a host where bubblewrap cannot make them.
-    let _ = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins));
-    end_pretend_program(&helper_pid);
-
-    let note = crate::jailing::read_note(&plan.run_folder);
-    assert_eq!(note.as_deref(), Some("Jailed, without namespaces: bubblewrap can't make them on this PC."));
-}
-
-#[test]
-fn start_without_a_jail_keeps_helpers_jailed_when_kernel_supports_it() {
-    use crate::vmm_backend::{NativeVmmBinaries, VmmBackend};
-
-    let support = guesthouse_jail::Support::probe();
-    if support.landlock_abi < 4 || !support.seccomp {
-        return;
-    }
-
-    let scratch = Scratch::new();
-    let mut context = scratch_context(&scratch);
-    context.clock = Arc::new(QuickClock::default());
-    context.make_run_folder(None).unwrap();
-
-    let helper_pid = scratch.path("jail-keep-helper-pid");
-    let helper_env = scratch.path("jail-keep-helper-env");
-    let helper_script = format!(
-        "#!/bin/sh\necho \"JAIL=${{GUESTHOUSE_JAIL:-}}\" >> {env}\nprintf '%s ' \"$@\" >> {env}\necho >> {env}\necho $$ >> {pid}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ] || [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
-        env = helper_env.display(),
-        pid = helper_pid.display(),
-    );
-    let helper_bin = scratch.program("bin/guesthouse-kosm-helper", &helper_script);
-    let vmm_bin = scratch.program("bin/guesthouse-vmm", "#!/bin/sh\necho 'stopped' >&2\nexit 1\n");
-    let bins = NativeVmmBinaries {
-        vmm: vmm_bin,
-        kosm_helper: Some(helper_bin),
-        nvfwd_worker: None,
-        virgl_worker: None,
-    };
-
-    let machine = Machine {
-        kind: Kind::Plain,
-        vmm_backend: VmmBackend::Native,
-        sound: true,
-        start_without_jail: true,
-        ..Machine::new("plain-swj", "Plain SWJ", "/vm/plain.raw", "/vm/vars.fd")
-    };
-    let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
-    let _ = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins));
-    if let Ok(pids) = fs::read_to_string(&helper_pid) {
-        for pid in pids.lines().filter_map(|line| line.trim().parse::<u32>().ok()) {
-            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
-        }
-    }
-
-    let recorded = fs::read_to_string(&helper_env).unwrap();
-    assert!(recorded.contains("net-helper"), "{recorded}");
-    assert!(recorded.contains("sound-helper"), "{recorded}");
-    assert!(!recorded.contains("JAIL=off"), "helpers must stay jailed on ABI >= 4 + seccomp: {recorded}");
-    assert!(recorded.contains("--require-sandbox 0"), "{recorded}");
-}
+#[path = "native_extra.rs"]
+mod native_extra;

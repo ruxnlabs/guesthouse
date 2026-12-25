@@ -50,17 +50,17 @@ fn assert_wx_memory_rules(filter: &Filter, name: &str) {
 fn no_duplicate_unconditional_syscalls() {
     assert_no_duplicate_unconditional_syscalls(&vmm_strict(), "vmm_strict");
     assert_no_duplicate_unconditional_syscalls(&vmm_strict_with_drives(), "vmm_strict_with_drives");
-    assert_no_duplicate_unconditional_syscalls(&kosm_net_helper(), "kosm_net_helper");
-    assert_no_duplicate_unconditional_syscalls(&kosm_net_helper_bridged(), "kosm_net_helper_bridged");
+    assert_no_duplicate_unconditional_syscalls(&bus_net_helper(), "bus_net_helper");
+    assert_no_duplicate_unconditional_syscalls(&bus_net_helper_bridged(), "bus_net_helper_bridged");
     assert_no_duplicate_unconditional_syscalls(
-        &kosm_net_helper_with_guestfwd(),
-        "kosm_net_helper_with_guestfwd",
+        &bus_net_helper_with_guestfwd(),
+        "bus_net_helper_with_guestfwd",
     );
-    assert_no_duplicate_unconditional_syscalls(&kosm_audio_helper(), "kosm_audio_helper");
-    assert_no_duplicate_unconditional_syscalls(&kosm_usb_helper(), "kosm_usb_helper");
-    assert_no_duplicate_unconditional_syscalls(&kosm_fs_supervisor(false), "kosm_fs_supervisor(false)");
-    assert_no_duplicate_unconditional_syscalls(&kosm_fs_supervisor(true), "kosm_fs_supervisor(true)");
-    assert_no_duplicate_unconditional_syscalls(&kosm_swtpm(), "kosm_swtpm");
+    assert_no_duplicate_unconditional_syscalls(&bus_audio_helper(), "bus_audio_helper");
+    assert_no_duplicate_unconditional_syscalls(&bus_usb_helper(), "bus_usb_helper");
+    assert_no_duplicate_unconditional_syscalls(&bus_fs_supervisor(false), "bus_fs_supervisor(false)");
+    assert_no_duplicate_unconditional_syscalls(&bus_fs_supervisor(true), "bus_fs_supervisor(true)");
+    assert_no_duplicate_unconditional_syscalls(&bus_swtpm(), "bus_swtpm");
     assert_no_duplicate_unconditional_syscalls(&nvfwd_worker(false), "nvfwd_worker(false)");
     assert_no_duplicate_unconditional_syscalls(&nvfwd_worker(true), "nvfwd_worker(true)");
     assert_no_duplicate_unconditional_syscalls(&nvfwd_sensord(), "nvfwd_sensord");
@@ -76,26 +76,26 @@ fn all_vmm_and_helper_filters_compile_to_valid_bpf() {
         seccomp::ready(&vmm_strict_with_drives()).is_ok(),
         "vmm_strict_with_drives BPF compilation failed"
     );
-    assert!(seccomp::ready(&kosm_net_helper()).is_ok(), "kosm_net_helper BPF compilation failed");
+    assert!(seccomp::ready(&bus_net_helper()).is_ok(), "bus_net_helper BPF compilation failed");
     assert!(
-        seccomp::ready(&kosm_net_helper_bridged()).is_ok(),
-        "kosm_net_helper_bridged BPF compilation failed"
+        seccomp::ready(&bus_net_helper_bridged()).is_ok(),
+        "bus_net_helper_bridged BPF compilation failed"
     );
     assert!(
-        seccomp::ready(&kosm_net_helper_with_guestfwd()).is_ok(),
-        "kosm_net_helper_with_guestfwd BPF compilation failed"
+        seccomp::ready(&bus_net_helper_with_guestfwd()).is_ok(),
+        "bus_net_helper_with_guestfwd BPF compilation failed"
     );
-    assert!(seccomp::ready(&kosm_audio_helper()).is_ok(), "kosm_audio_helper BPF compilation failed");
-    assert!(seccomp::ready(&kosm_usb_helper()).is_ok(), "kosm_usb_helper BPF compilation failed");
+    assert!(seccomp::ready(&bus_audio_helper()).is_ok(), "bus_audio_helper BPF compilation failed");
+    assert!(seccomp::ready(&bus_usb_helper()).is_ok(), "bus_usb_helper BPF compilation failed");
     assert!(
-        seccomp::ready(&kosm_fs_supervisor(false)).is_ok(),
-        "kosm_fs_supervisor(false) BPF compilation failed"
+        seccomp::ready(&bus_fs_supervisor(false)).is_ok(),
+        "bus_fs_supervisor(false) BPF compilation failed"
     );
     assert!(
-        seccomp::ready(&kosm_fs_supervisor(true)).is_ok(),
-        "kosm_fs_supervisor(true) BPF compilation failed"
+        seccomp::ready(&bus_fs_supervisor(true)).is_ok(),
+        "bus_fs_supervisor(true) BPF compilation failed"
     );
-    assert!(seccomp::ready(&kosm_swtpm()).is_ok(), "kosm_swtpm BPF compilation failed");
+    assert!(seccomp::ready(&bus_swtpm()).is_ok(), "bus_swtpm BPF compilation failed");
     assert!(seccomp::ready(&nvfwd_worker(false)).is_ok(), "nvfwd_worker(false) BPF compilation failed");
     assert!(seccomp::ready(&nvfwd_worker(true)).is_ok(), "nvfwd_worker(true) BPF compilation failed");
     assert!(seccomp::ready(&nvfwd_sensord()).is_ok(), "nvfwd_sensord BPF compilation failed");
@@ -262,13 +262,13 @@ fn only_the_graphics_driver_places_threads_by_their_number() {
         assert_eq!(on(&filter, 1), Action::Fail(EPERM), "and no other");
     }
     for filter in [
-        kosm_net_helper(),
-        kosm_net_helper_with_guestfwd(),
-        kosm_net_helper_bridged(),
-        kosm_audio_helper(),
-        kosm_usb_helper(),
-        kosm_fs_supervisor(true),
-        kosm_swtpm(),
+        bus_net_helper(),
+        bus_net_helper_with_guestfwd(),
+        bus_net_helper_bridged(),
+        bus_audio_helper(),
+        bus_usb_helper(),
+        bus_fs_supervisor(true),
+        bus_swtpm(),
         nvfwd_worker(false),
         nvfwd_worker(true),
         nvfwd_sensord(),

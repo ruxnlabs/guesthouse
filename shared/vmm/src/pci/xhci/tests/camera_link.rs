@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::pci::CameraLink;
-use kosm_bus_host::camera::{HELLO, LONGEST_PACKET, PICTURE_BYTES, asked, in_parts, made_up};
-use kosm_bus_host::packet_pipe::PacketPipe;
+use guesthouse_bus_host::camera::{HELLO, LONGEST_PACKET, PICTURE_BYTES, asked, in_parts, made_up};
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;

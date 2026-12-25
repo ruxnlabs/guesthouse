@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Complete ARM64 Hypervisor.framework virtual machine assembler (`MachineConfig` + `Machine`),
-//! wiring firmware, DTB, platform peripherals, PCIe/VirtIO/Kosm-Bus devices, `<run_dir>/vmm.sock`
+//! wiring firmware, DTB, platform peripherals, PCIe/VirtIO/Guesthouse-Bus devices, `<run_dir>/vmm.sock`
 //! control server, `SIGTERM`/`SIGINT` handling, and clean shutdown teardown.
 
 mod cli;
@@ -46,7 +46,7 @@ use crate::virtio::net::DEFAULT_GUEST_MAC;
 use crate::virtio::serial::VirtioSerialConfig;
 pub use cli::{CLI_USAGE, CliParseOutcome};
 pub use disks::{DiskController, DiskCowMode, DiskSpec, HandedDrive, HandedDriveKind};
-use kosm_bus_host::{KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetGuestFwd, NetHostFwd};
+use guesthouse_bus_host::{GH_BUS_HOST_SVC_FS, GH_BUS_HOST_SVC_NET, NetGuestFwd, NetHostFwd};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use linux_aarch64::Machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -262,7 +262,7 @@ fn parse_pci_place(option: &str, v: &str) -> Result<PciBdf, String> {
     place.ok_or_else(|| format!("invalid {option} '{v}' (expected a place on the PCI bus such as 0b:00.0)"))
 }
 
-/// The network card of a guest without Kosm-Net (`--net-card <virtio|hyperv>`).
+/// The network card of a guest without Guesthouse-Net (`--net-card <virtio|hyperv>`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum NetCard {
     #[default]
@@ -383,7 +383,7 @@ pub struct MachineConfig {
     pub mtu: u16,
     pub fw_cfg: Vec<(String, Vec<u8>)>,
     pub tso: bool,
-    pub kosm_bus: Option<String>,
+    pub guesthouse_bus: Option<String>,
     pub console_log: Option<PathBuf>,
     /// The console log has no line from where it has this text.
     pub console_log_leave_out: Option<String>,
@@ -570,7 +570,7 @@ impl Default for MachineConfig {
             mtu: DEFAULT_VIRTIO_NET_MTU,
             fw_cfg: Vec::new(),
             tso: true,
-            kosm_bus: None,
+            guesthouse_bus: None,
             console_log: None,
             console_log_leave_out: None,
             serial_sock: None,
@@ -661,9 +661,12 @@ impl Default for MachineConfig {
 }
 
 impl MachineConfig {
-    /// Parsed Kosm-Bus service bitmask (`0` when `--kosm-bus` is unset).
-    pub fn kosm_bus_service_mask(&self) -> u32 {
-        self.kosm_bus.as_deref().and_then(|spec| crate::pci::parse_kosm_bus_services(spec).ok()).unwrap_or(0)
+    /// Parsed Guesthouse-Bus service bitmask (`0` when `--guesthouse-bus` is unset).
+    pub fn guesthouse_bus_service_mask(&self) -> u32 {
+        self.guesthouse_bus
+            .as_deref()
+            .and_then(|spec| crate::pci::parse_guesthouse_bus_services(spec).ok())
+            .unwrap_or(0)
     }
 
     /// Whether the xHCI 1.1 controller (`qemu-xhci`) should be attached.
@@ -682,9 +685,9 @@ impl MachineConfig {
         )
     }
 
-    /// Whether `net` is enabled in `--kosm-bus` (omitting `virtio-net-pci` at `00:01.0`).
-    pub fn kosm_net_active(&self) -> bool {
-        (self.kosm_bus_service_mask() & KOSM_BUS_HOST_SVC_NET) != 0
+    /// Whether `net` is enabled in `--guesthouse-bus` (omitting `virtio-net-pci` at `00:01.0`).
+    pub fn bus_net_active(&self) -> bool {
+        (self.guesthouse_bus_service_mask() & GH_BUS_HOST_SVC_NET) != 0
     }
 
     /// Whether a TPM 2.0 CRB device (`swtpm` socket, the built-in one or the full one) is enabled.

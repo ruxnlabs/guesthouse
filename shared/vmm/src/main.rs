@@ -66,7 +66,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == guesthouse_vmm::virtio::NET_HELPER) {
         // It has told the VMM that started it already, and nobody else is there to be told.
-        return kosm_bus_host::net::run_net_helper().map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+        return guesthouse_bus_host::net::run_net_helper().map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
     }
 
     #[cfg(windows)]

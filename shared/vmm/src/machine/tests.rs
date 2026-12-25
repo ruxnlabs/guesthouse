@@ -86,7 +86,7 @@ fn hyper_v_s_network_card_is_asked_for_by_name_and_needs_hyper_v() {
 }
 
 #[test]
-fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
+fn no_net_flag_omits_virtio_net_slot_and_rejects_bus_net_conflict() {
     let base = [
         "--guest",
         "windows",
@@ -96,7 +96,7 @@ fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
         "/fw/code.fd",
         "--vars",
         "/fw/vars.fd",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream",
     ];
 
@@ -118,7 +118,7 @@ fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
     let plan_offline = PciSlotPlan::from_config(&cfg_offline).unwrap();
     assert_eq!(plan_offline.net_bdf, None);
 
-    // --no-net 1 combined with --kosm-bus containing 'net' is rejected cleanly.
+    // --no-net 1 combined with --guesthouse-bus containing 'net' is rejected cleanly.
     let conflict = MachineConfig::parse_args([
         "--run-dir",
         "/tmp/run",
@@ -126,7 +126,7 @@ fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
         "/fw/code.fd",
         "--vars",
         "/fw/vars.fd",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+net",
         "--no-net",
         "1",

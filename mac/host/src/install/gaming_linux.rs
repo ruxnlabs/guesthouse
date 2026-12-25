@@ -436,7 +436,7 @@ mod tests {
     fn gaming_linux_machine_enables_entso_balloon_ramswap_and_direct_kernel_boot() {
         use crate::install::machine::create_machine;
         use crate::install::plan::Guest;
-        use crate::launch::KosmBusServices;
+        use crate::launch::BusServices;
         use crate::store;
         use crate::vmm::native::command_args;
 
@@ -456,7 +456,7 @@ mod tests {
         // Before direct-boot kernel/initrd exist on disk, launch falls back safely to UEFI.
         let launch_uefi = m.launch.as_ref().expect("startable");
         assert!(launch_uefi.installer_boot.is_none());
-        let args_uefi = command_args(launch_uefi, &launch_uefi.run_dir, None, KosmBusServices::default());
+        let args_uefi = command_args(launch_uefi, &launch_uefi.run_dir, None, BusServices::default());
         assert!(args_uefi.windows(2).any(|w| w == ["--tso", "1"]));
         assert!(args_uefi.windows(2).any(|w| w == ["--balloon", "1"]));
         assert!(args_uefi.windows(2).any(|w| w == ["--ram-swap-mb", "4096"]));
@@ -471,8 +471,7 @@ mod tests {
         let m2 = store::find(&machines, &id).unwrap();
         let launch_direct = m2.launch.as_ref().expect("startable");
         assert!(launch_direct.installer_boot.is_some());
-        let args_direct =
-            command_args(launch_direct, &launch_direct.run_dir, None, KosmBusServices::default());
+        let args_direct = command_args(launch_direct, &launch_direct.run_dir, None, BusServices::default());
         assert!(args_direct.windows(2).any(|w| w[0] == "--kernel" && w[1].ends_with(DIRECT_BOOT_KERNEL)));
         assert!(args_direct.windows(2).any(|w| w[0] == "--initrd" && w[1].ends_with(DIRECT_BOOT_INITRD)));
         assert!(args_direct.windows(2).any(|w| w == ["--append", DIRECT_BOOT_CMDLINE]));

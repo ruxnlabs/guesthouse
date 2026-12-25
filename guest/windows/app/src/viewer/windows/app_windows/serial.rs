@@ -111,6 +111,14 @@ pub fn run() -> i32 {
                 .write(true)
                 .share_mode(0)
                 .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(r"\\.\GuesthouseApps");
+        }
+        if file.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
                 .open(r"\\.\KosmApps");
         }
         // The user can leave Osmose disabled. No port will be added until reboot.

@@ -39,7 +39,7 @@ use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
 use crate::pci::irq::PciIrqs;
 use crate::pci::{
-    AhciConfig, AhciPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci, NvmePci,
+    AhciConfig, AhciPci, GuesthouseBusPci, GuesthouseBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci, NvmePci,
     NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, PciHostBridge, XhciConfig, XhciPci,
 };
 use crate::psci::ExitReason;
@@ -58,8 +58,8 @@ use crate::virtio::{
     VirtioPciDevice, VirtioRngDevice, VirtioSerialDevice, serial,
 };
 pub use control::Arm64LinuxControlTarget;
-use kosm_bus_host::{
-    AudioConfig, FsConfig, KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetConfig,
+use guesthouse_bus_host::{
+    AudioConfig, FsConfig, GH_BUS_HOST_SVC_AUDIO, GH_BUS_HOST_SVC_FS, GH_BUS_HOST_SVC_NET, NetConfig,
     UsbHelperClient,
 };
 pub use plan::{Arm64BootInfo, Arm64KvmPlatformPlan, load_arm64_linux_image, plan_arm64_kvm_platform};
@@ -122,9 +122,9 @@ pub struct Arm64KvmAssembledTopology {
     pub sata_disks: Vec<Arc<AhciPci>>,
     pub xhci: Option<Arc<XhciPci>>,
     pub ahci: Option<Arc<AhciPci>>,
-    pub kosm_bus: Option<Arc<KosmBusPci>>,
+    pub guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     net_cards: Vec<Arc<HelperNetCard>>,
-    pub link_bus: Option<Arc<KosmBusPci>>,
+    pub link_bus: Option<Arc<GuesthouseBusPci>>,
     pub nvfwd: Option<Arc<NvfwdProxyPci>>,
     pub virtio_gpu: Option<Arc<VirtioGpuDevice>>,
     pub virtio_serial: Option<Arc<VirtioSerialDevice>>,
@@ -149,8 +149,8 @@ impl Arm64KvmAssembledTopology {
         if let Some(dev) = &self.virtio_serial {
             dev.start_worker().map_err(|e| format!("virtio-serial: {e}"))?;
         }
-        for dev in self.kosm_bus.iter().chain(&self.link_bus) {
-            dev.start_workers().map_err(|e| format!("Kosm-Bus: {e}"))?;
+        for dev in self.guesthouse_bus.iter().chain(&self.link_bus) {
+            dev.start_workers().map_err(|e| format!("Guesthouse-Bus: {e}"))?;
         }
         net_cards::start(&self.net_cards).map_err(|e| format!("virtio-net: {e}"))
     }
@@ -252,14 +252,14 @@ fn install_fw_cfg(cfg: &MachineConfig, plan: &Arm64KvmPlatformPlan, fw: &FwCfg) 
     Ok(())
 }
 
-fn create_kosm_bus(
+fn create_guesthouse_bus(
     cfg: &MachineConfig,
     bdf: PciBdf,
     deps: &Arm64KvmPlatformDeps,
     irq: Arc<dyn IrqChip>,
-) -> Result<Arc<KosmBusPci>, String> {
-    let mask = cfg.kosm_bus_service_mask();
-    let fs = (mask & KOSM_BUS_HOST_SVC_FS != 0).then(|| FsConfig {
+) -> Result<Arc<GuesthouseBusPci>, String> {
+    let mask = cfg.guesthouse_bus_service_mask();
+    let fs = (mask & GH_BUS_HOST_SVC_FS != 0).then(|| FsConfig {
         share_path: cfg.fs_path.clone().unwrap_or_default(),
         fsd_bin: cfg.fs_bin.clone(),
         tag: cfg.fs_tag.clone(),
@@ -270,7 +270,7 @@ fn create_kosm_bus(
         quarantine: cfg.fs_quarantine,
         fs_supervisor_socket: cfg.fs_supervisor_sock.clone(),
     });
-    let net = (mask & KOSM_BUS_HOST_SVC_NET != 0).then(|| NetConfig {
+    let net = (mask & GH_BUS_HOST_SVC_NET != 0).then(|| NetConfig {
         mac: cfg.mac,
         num_queues: cfg.net_queues,
         mtu: u32::from(cfg.mtu),
@@ -278,15 +278,15 @@ fn create_kosm_bus(
         host_fwds: cfg.hostfwds.clone(),
         guest_fwds: cfg.net_guestfwds.clone(),
     });
-    let audio = (mask & KOSM_BUS_HOST_SVC_AUDIO != 0).then_some(AudioConfig {
+    let audio = (mask & GH_BUS_HOST_SVC_AUDIO != 0).then_some(AudioConfig {
         sample_rate: cfg.audio_rate,
         channels: cfg.audio_channels,
         initial_volume: cfg.audio_volume,
         initial_muted: cfg.audio_muted,
         enable_capture: cfg.audio_capture,
     });
-    let bus = KosmBusPci::create_deferred_with_helpers(
-        KosmBusPciConfig {
+    let bus = GuesthouseBusPci::create_deferred_with_helpers(
+        GuesthouseBusPciConfig {
             bdf,
             run_dir: cfg.run_dir.clone(),
             service_mask: mask,
@@ -300,7 +300,7 @@ fn create_kosm_bus(
         irq,
         deps.stage2.clone(),
     )
-    .map_err(|e| format!("create Kosm-Bus: {e}"))?;
+    .map_err(|e| format!("create Guesthouse-Bus: {e}"))?;
     Ok(Arc::new(bus.with_ioevent(deps.ioevent.clone())))
 }
 
@@ -465,9 +465,9 @@ pub fn assemble_arm64_kvm_platform(
     } else {
         None
     };
-    let kosm_bus = if let Some(bdf) = plan.kosm_bdf {
+    let guesthouse_bus = if let Some(bdf) = plan.bus_bdf {
         pci_bus.add_device(Arc::new(PciDummyFunc0::new(0, bdf.dev)))?;
-        let bus = create_kosm_bus(cfg, bdf, &deps, irqs.for_device(bdf))?;
+        let bus = create_guesthouse_bus(cfg, bdf, &deps, irqs.for_device(bdf))?;
         pci_bus.add_device(bus.clone())?;
         Some(bus)
     } else {
@@ -476,8 +476,7 @@ pub fn assemble_arm64_kvm_platform(
     let irq_of = |bdf| irqs.for_device(bdf);
     let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of)?;
     let clock = deps.clock_offset.clone();
-    let link_bus =
-        net_cards::add_kosm_link(cfg, slots, &pci_bus, clock, irq_of, &deps.stage2, &deps.ioevent)?;
+    let link_bus = net_cards::add_bus_link(cfg, slots, &pci_bus, clock, irq_of, &deps.stage2, &deps.ioevent)?;
     if cfg.nvfwd_sock.is_some() || cfg.virgl_sock.is_some() {
         mem.mark_shared_with_external_worker().map_err(|e| format!("share GPU RAM: {e}"))?;
     }
@@ -559,7 +558,7 @@ pub fn assemble_arm64_kvm_platform(
         sata_disks,
         xhci,
         ahci,
-        kosm_bus,
+        guesthouse_bus,
         net_cards,
         link_bus,
         nvfwd,

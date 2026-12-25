@@ -426,8 +426,8 @@ fn send_input_parses_all_event_kinds_and_enforces_batch_cap() {
         vec![
             VmmInputEvent::Key { code: 30, down: true },
             VmmInputEvent::Key { code: 30, down: false },
-            VmmInputEvent::Button { code: input::KOSM_BTN_RIGHT, down: true },
-            VmmInputEvent::Button { code: input::KOSM_BTN_RIGHT, down: false },
+            VmmInputEvent::Button { code: input::GH_BTN_RIGHT, down: true },
+            VmmInputEvent::Button { code: input::GH_BTN_RIGHT, down: false },
             VmmInputEvent::Rel { axis: 0, value: -12 },
             VmmInputEvent::Abs { axis: 0, value: 32767 },
             VmmInputEvent::Abs { axis: 1, value: 0 },
@@ -579,7 +579,7 @@ fn send_input_releases_only_disconnecting_clients_held_keys_and_buttons() {
         vec![
             VmmInputEvent::Key { code: 30, down: false },
             VmmInputEvent::Key { code: 42, down: false },
-            VmmInputEvent::Button { code: input::KOSM_BTN_LEFT, down: false },
+            VmmInputEvent::Button { code: input::GH_BTN_LEFT, down: false },
             VmmInputEvent::Sync,
         ]
     );
@@ -604,7 +604,7 @@ fn send_input_releases_only_disconnecting_clients_held_keys_and_buttons() {
         released_b[0],
         vec![
             VmmInputEvent::Key { code: 48, down: false },
-            VmmInputEvent::Button { code: input::KOSM_BTN_RIGHT, down: false },
+            VmmInputEvent::Button { code: input::GH_BTN_RIGHT, down: false },
             VmmInputEvent::Sync,
         ]
     );

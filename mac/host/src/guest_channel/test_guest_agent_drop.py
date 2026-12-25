@@ -200,9 +200,23 @@ class DropTests(unittest.TestCase):
         self.assertFalse(self.drops.active)
         self.assertEqual(list(self.desktop.iterdir()), [])
 
+    def test_drop_device_prefers_override_then_the_current_bus_then_the_legacy_bus(self):
+        device = HELPER["drop_shm_device"]
+        bus, legacy = "/dev/guesthouse/drop", "/dev/kosm/drop"
+        present = set()
+        with patch.dict(os.environ), patch("os.path.exists", side_effect=present.__contains__):
+            os.environ.pop("GUESTHOUSE_DROP_SHM_DEV", None)
+            self.assertEqual(device(), bus)
+            present.add(legacy)
+            self.assertEqual(device(), legacy)
+            present.add(bus)
+            self.assertEqual(device(), bus)
+            os.environ["GUESTHOUSE_DROP_SHM_DEV"] = "/custom/drop"
+            self.assertEqual(device(), "/custom/drop")
+
     def test_drop_shm_advertised_only_when_device_exists_and_streams_large_file(self):
         # Absent device -> hello does not advertise drop_shm.
-        absent = str(self.desktop / "no-such-kosm-drop")
+        absent = str(self.desktop / "no-such-guesthouse-drop")
         with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": absent}):
             replies = self.exchange(request("hello"))
             self.assertEqual(replies[0]["version"], HELPER["HELPER_VERSION"])
@@ -214,7 +228,7 @@ class DropTests(unittest.TestCase):
         payload = bytes((i * 53 + 7) % 256 for i in range(2 * 1024 * 1024 + 345_678))
         checksum = hashlib.sha256(payload).hexdigest()
         with tempfile.TemporaryDirectory() as dev_dir:
-            shm_file = Path(dev_dir) / "kosm-drop"
+            shm_file = Path(dev_dir) / "guesthouse-drop"
             shm_file.write_bytes(payload)
             with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(shm_file)}):
                 replies = self.exchange(

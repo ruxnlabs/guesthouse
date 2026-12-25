@@ -152,7 +152,7 @@ pub struct GuesthouseInput {
     link: Link,
 }
 
-/// Starts sending input to the VMM control socket at `path` (preferring sibling `kosm-input.shm`
+/// Starts sending input to the VMM control socket at `path` (preferring sibling `guesthouse-input.shm`
 /// when armed). Returns null when `path` is null or not UTF-8. The socket need not exist yet: it
 /// is retried in the background.
 ///

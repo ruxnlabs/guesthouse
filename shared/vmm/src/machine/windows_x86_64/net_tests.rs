@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kosm_bus_host::NetHostFwd;
-use kosm_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
+use guesthouse_bus_host::NetHostFwd;
+use guesthouse_bus_host::net::{NetHelperSetup, StartedNetHelper, start_net_helper};
 
 use super::tests::{
     DISK, GREETING, POWER_OFF, Place, Program, RESTART, all_of, disk_contents, in_a_folder, run_with,

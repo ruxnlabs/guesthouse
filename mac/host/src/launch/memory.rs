@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Host memory budgeting, BAR 2 hostmem/host-swap overrides, and Kosmodrom startup/input options.
+//! Host memory budgeting, BAR 2 overrides, Kosmodrom startup and Guesthouse-Bus options.
 
 use super::{LINUX, Launch, WINDOWS};
 use std::path::Path;
@@ -195,23 +195,25 @@ pub const INPUT_RING_FILE: &str = "input.ring";
 /// upgrade cleanup and compatibility.
 pub const INPUT_WAKE_FILE: &str = "input.wake";
 
-/// Opt-out environment variable for Kosm-Bus (`0` disables).
-pub const KOSM_BUS_ENV: &str = "GUESTHOUSE_KOSM_BUS";
+/// Opt-out environment variable for Guesthouse-Bus (`0` disables).
+pub const BUS_ENV: &str = "GUESTHOUSE_BUS";
+pub const LEGACY_KOSM_BUS_ENV: &str = "GUESTHOUSE_KOSM_BUS";
 
-/// Environment variable selecting active Kosm-Bus services (default: `input+stream`).
-pub const KOSM_BUS_SERVICES_ENV: &str = "GUESTHOUSE_KOSM_BUS_SERVICES";
-/// Default Kosm-Bus Net/Audio parameters passed to `guesthouse-vmm` and `guesthouse-kosm-helper`.
-pub const KOSM_BUS_DEFAULT_NET_MTU: u32 = 32_768;
-pub const KOSM_BUS_DEFAULT_NET_QUEUES: u16 = 2;
-pub const KOSM_BUS_DEFAULT_AUDIO_RATE: u32 = 48_000;
-pub const KOSM_BUS_DEFAULT_AUDIO_CHANNELS: u16 = 2;
-pub const KOSM_BUS_DEFAULT_AUDIO_VOLUME: u8 = 204;
+/// Environment variable selecting active Guesthouse-Bus services (default: `input+stream`).
+pub const BUS_SERVICES_ENV: &str = "GUESTHOUSE_BUS_SERVICES";
+pub const LEGACY_KOSM_BUS_SERVICES_ENV: &str = "GUESTHOUSE_KOSM_BUS_SERVICES";
+/// Default Guesthouse-Bus Net/Audio parameters passed to `guesthouse-vmm` and `guesthouse-bus-helper`.
+pub const BUS_DEFAULT_NET_MTU: u32 = 32_768;
+pub const BUS_DEFAULT_NET_QUEUES: u16 = 2;
+pub const BUS_DEFAULT_AUDIO_RATE: u32 = 48_000;
+pub const BUS_DEFAULT_AUDIO_CHANNELS: u16 = 2;
+pub const BUS_DEFAULT_AUDIO_VOLUME: u8 = 204;
 
-/// Active Kosm-Bus services for `kosm-bus-pci`. Defaults to `input+stream` so existing Linux
-/// images without `kosm_{fs,net,audio}.ko` remain unaffected unless `GUESTHOUSE_KOSM_BUS_SERVICES`
+/// Active Guesthouse-Bus services for `guesthouse-bus-pci`. Defaults to `input+stream` so existing Linux
+/// images without the FS, network and audio drivers remain unaffected unless `GUESTHOUSE_BUS_SERVICES`
 /// opts into additional services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KosmBusServices {
+pub struct BusServices {
     pub input: bool,
     pub stream: bool,
     pub fs: bool,
@@ -219,23 +221,19 @@ pub struct KosmBusServices {
     pub audio: bool,
 }
 
-impl Default for KosmBusServices {
+impl Default for BusServices {
     fn default() -> Self {
         Self { input: true, stream: true, fs: false, net: false, audio: false }
     }
 }
 
-/// Resolves the requested Kosm-Bus services from `GUESTHOUSE_KOSM_BUS_SERVICES`,
+/// Resolves the requested Guesthouse-Bus services from `GUESTHOUSE_BUS_SERVICES`,
 /// defaulting to `input+stream`.
-pub fn kosm_bus_services() -> KosmBusServices {
-    kosm_bus_services_with_override(dev_env(KOSM_BUS_SERVICES_ENV).as_deref())
-}
-
-pub(crate) fn kosm_bus_services_with_override(env_override: Option<&str>) -> KosmBusServices {
+pub fn bus_services(env_override: Option<&str>) -> BusServices {
     let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) else {
-        return KosmBusServices::default();
+        return BusServices::default();
     };
-    let mut svc = KosmBusServices { input: false, stream: false, fs: false, net: false, audio: false };
+    let mut svc = BusServices { input: false, stream: false, fs: false, net: false, audio: false };
     let mut any = false;
     for tok in raw.split(['+', ':', '|', ',', ' ', '\t']) {
         match tok.trim().to_ascii_lowercase().as_str() {
@@ -263,5 +261,5 @@ pub(crate) fn kosm_bus_services_with_override(env_override: Option<&str>) -> Kos
             _ => {}
         }
     }
-    if any { svc } else { KosmBusServices::default() }
+    if any { svc } else { BusServices::default() }
 }

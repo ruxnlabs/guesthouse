@@ -3,10 +3,10 @@
 use super::super::camera::{Films, Log, tell, that_may_film, windows_folder};
 use super::super::sound::{HeardBy, Listener, Room};
 use super::*;
+use guesthouse_bus_host::camera::{IS_OFF, IS_ON, LONGEST_PACKET, Picture, ask, made_up};
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use guesthouse_hcs::host::{gives_few_rights, has_few_rights};
 use guesthouse_hcs::signed_in::of_this_process;
-use kosm_bus_host::camera::{IS_OFF, IS_ON, LONGEST_PACKET, Picture, ask, made_up};
-use kosm_bus_host::packet_pipe::PacketPipe;
 
 const SOON: Duration = Duration::from_secs(20);
 

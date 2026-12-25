@@ -14,7 +14,7 @@ use crate::vm_args::{UbuntuBoot, UbuntuInstall};
 pub(super) fn fake_binaries(scratch: &Scratch) -> NativeVmmBinaries {
     NativeVmmBinaries {
         vmm: scratch.path("bin/guesthouse-vmm"),
-        kosm_helper: Some(scratch.path("bin/guesthouse-kosm-helper")),
+        bus_helper: Some(scratch.path("bin/guesthouse-bus-helper")),
         nvfwd_worker: Some(scratch.path("bin/guesthouse-nvfwd-worker")),
         virgl_worker: Some(scratch.path("bin/guesthouse-virgl-worker")),
     }
@@ -65,7 +65,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.args, "--vmm-sock"), Some(run.join(VMM_CONTROL_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--frame-sock"), Some(run.join(FRAME_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--serial-sock"), Some(run.join(SERIAL_SOCKET).to_str().unwrap()));
-    assert_eq!(flag_value(&native.args, "--kosm-bus"), Some("input+stream+fs"));
+    assert_eq!(flag_value(&native.args, "--guesthouse-bus"), Some("input+stream+fs"));
     assert_eq!(
         flag_value(&native.args, "--net-helper-sock"),
         Some(run.join(NET_HELPER_SOCKET).to_str().unwrap())
@@ -187,7 +187,7 @@ fn windows_11_gpupv_launch_plan_wires_tpm_smm_fds_identity_and_all_helpers() {
     // Jailed swtpm spec uses `swtpm-jail --detached` and strips `--daemon`.
     let tpm = native.tpm.as_ref().unwrap();
     assert!(tpm.jailed);
-    assert_eq!(tpm.program, bins.kosm_helper.clone().unwrap());
+    assert_eq!(tpm.program, bins.bus_helper.clone().unwrap());
     assert_eq!(tpm.args[0], "swtpm-jail");
     assert!(tpm.args.contains(&"--detached".to_owned()), "{:?}", tpm.args);
     assert!(!tpm.args.contains(&"--daemon".to_owned()), "{:?}", tpm.args);
@@ -280,7 +280,7 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
     let run = &plan.run_folder;
 
     assert_eq!(flag_value(&native.args, "--cpu-pin"), Some("0,8,1,9"));
-    assert_eq!(flag_value(&native.args, "--kosm-bus"), Some("input+stream"));
+    assert_eq!(flag_value(&native.args, "--guesthouse-bus"), Some("input+stream"));
     assert_eq!(flag_value(&native.args, "--net-queues"), None);
     assert_eq!(flag_value(&native.args, "--mtu"), Some("1500"));
     assert_eq!(
@@ -296,7 +296,7 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
 
     // Bridged mode without helper fails closed even without a jail, as the VMM's own NAT would
     // take the bridge's place.
-    let no_helper = NativeVmmBinaries { kosm_helper: None, ..bins.clone() };
+    let no_helper = NativeVmmBinaries { bus_helper: None, ..bins.clone() };
     for start_without_jail in [false, true] {
         let machine = Machine { start_without_jail, ..machine.clone() };
         let err = NativeVmmLaunchPlan::build(&plan, &machine, &no_helper).unwrap_err();
@@ -320,14 +320,14 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
     }
     assert!(!offline_native.helpers.is_empty());
     assert_eq!(flag_value(&offline_native.args, "--no-net"), None);
-    assert_eq!(flag_value(&offline_native.args, "--kosm-bus"), Some("input+stream"));
+    assert_eq!(flag_value(&offline_native.args, "--guesthouse-bus"), Some("input+stream"));
     assert_eq!(offline_native.helpers.len(), 1);
     assert_eq!(flag_value(&offline_native.helpers[0].args, "--restrict"), Some("1"));
 
     // Without a helper it has no card at all, unless a forward has to arrive by one.
     let cardless = NativeVmmLaunchPlan::build(&offline_plan, &offline, &no_helper).unwrap();
     assert_eq!(flag_value(&cardless.args, "--no-net"), Some("1"));
-    assert_eq!(flag_value(&cardless.args, "--kosm-bus"), Some("input+stream"));
+    assert_eq!(flag_value(&cardless.args, "--guesthouse-bus"), Some("input+stream"));
     assert!(cardless.helpers.is_empty());
     offline_plan.network.forwards = vec![Forward::new(Protocol::Tcp, 2222, 22)];
     let err = NativeVmmLaunchPlan::build(&offline_plan, &offline, &no_helper).unwrap_err();
@@ -335,19 +335,19 @@ fn cpu_pinning_throwaway_bridged_and_offline_modes_are_planned_accurately() {
 }
 
 #[test]
-fn missing_kosm_helper_fails_closed_unless_start_without_jail_is_set() {
+fn missing_bus_helper_fails_closed_unless_start_without_jail_is_set() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let no_helper = NativeVmmBinaries {
         vmm: scratch.path("bin/guesthouse-vmm"),
-        kosm_helper: None,
+        bus_helper: None,
         nvfwd_worker: None,
         virgl_worker: None,
     };
     let machine = Machine { kind: Kind::Plain, ..Machine::new("vm", "VM", "/vm/d.raw", "/vm/v.fd") };
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
     let err = NativeVmmLaunchPlan::build(&plan, &machine, &no_helper).unwrap_err();
-    assert!(err.0.contains("guesthouse-kosm-helper"), "{err}");
+    assert!(err.0.contains("guesthouse-bus-helper"), "{err}");
 
     let allowed = Machine { start_without_jail: true, ..machine };
     let native = NativeVmmLaunchPlan::build(&plan, &allowed, &no_helper).unwrap();
@@ -541,14 +541,14 @@ fn jailed_swtpm_construction_and_fail_closed_when_no_wrapper_available() {
     };
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
 
-    // 1. With kosm_helper available -> confined via `swtpm-jail --detached` inside `<run>/tpm/`.
+    // 1. With bus_helper available -> confined via `swtpm-jail --detached` inside `<run>/tpm/`.
     let with_helper = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
     let tpm_dir = plan.run_folder.join(TPM_SUBDIR);
     let expected_sock = tpm_dir.join(TPM_SOCKET);
     let expected_log = tpm_dir.join(SWTPM_LOG);
     let tpm = with_helper.tpm.as_ref().unwrap();
     assert!(tpm.jailed);
-    assert_eq!(tpm.program, bins.kosm_helper.clone().unwrap());
+    assert_eq!(tpm.program, bins.bus_helper.clone().unwrap());
     assert_eq!(tpm.socket, expected_sock);
     assert_eq!(tpm.swtpm_log, expected_log);
     assert_eq!(with_helper.tpm_sock.as_ref(), Some(&expected_sock));
@@ -564,12 +564,12 @@ fn jailed_swtpm_construction_and_fail_closed_when_no_wrapper_available() {
     assert!(tpm.args.contains(&"--".to_owned()));
     assert!(!tpm.args.contains(&"--daemon".to_owned()));
 
-    // 2. Without kosm_helper AND without plan.jail while require_sandbox == true -> FAILS CLOSED!
-    let no_helper = NativeVmmBinaries { kosm_helper: None, ..bins };
+    // 2. Without bus_helper AND without plan.jail while require_sandbox == true -> FAILS CLOSED!
+    let no_helper = NativeVmmBinaries { bus_helper: None, ..bins };
     let err = NativeVmmLaunchPlan::build(&plan, &machine, &no_helper).unwrap_err();
     assert!(err.0.contains("swtpm") && err.0.contains("Start without a jail"), "{err}");
 
-    // 3. Without kosm_helper, WITH plan.jail configured -> falls back to `guesthouse-jail --tpm`
+    // 3. Without bus_helper, WITH plan.jail configured -> falls back to `guesthouse-jail --tpm`
     //    granting only `<run>/tpm` instead of `<run>`.
     let mut plan_with_jail = plan.clone();
     plan_with_jail.jail = Some(crate::vm_args::QemuJail {
@@ -641,7 +641,7 @@ fn fails_closed_for_only_through_without_dns_and_unsupported_vm_plan_features() 
         assert!(err.0.contains("wg0") && err.0.contains("DNS server"), "{err}");
     }
     vpn_plan.network.resolver = Some("10.64.0.1".into());
-    let no_helper = NativeVmmBinaries { kosm_helper: None, ..bins.clone() };
+    let no_helper = NativeVmmBinaries { bus_helper: None, ..bins.clone() };
     let unjailed = Machine { start_without_jail: true, ..plain.clone() };
     let err = NativeVmmLaunchPlan::build(&vpn_plan, &unjailed, &no_helper).unwrap_err();
     assert!(err.0.contains("wg0 as the only way out can't be kept"), "{err}");

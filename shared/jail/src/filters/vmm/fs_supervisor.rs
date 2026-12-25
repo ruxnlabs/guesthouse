@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! `guesthouse-kosm-helper fs-supervisor` and the `guesthouse-fsd` processes it starts.
+//! `guesthouse-bus-helper fs-supervisor` and the `guesthouse-fsd` processes it starts.
 
 use super::{
     EVENTS_TIMERS, MEMORY_BASE, MEMORY_EXEC, NAMESPACE_FLAGS, THREADS_SIGNALS, UNIX_SEQPACKET_PAIR,
@@ -9,7 +9,7 @@ use crate::filters::{SYS_GETRLIMIT, SYS_RENAMEAT, SYS_SETRLIMIT, all, share_writ
 use crate::seccomp::{Action, Condition, Filter, Rule};
 use libc::*;
 
-/// `prctl` options permitted for `guesthouse-kosm-helper fs-supervisor` and its `guesthouse-fsd`
+/// `prctl` options permitted for `guesthouse-bus-helper fs-supervisor` and its `guesthouse-fsd`
 /// child processes (`PR_SET_NO_NEW_PRIVS` is re-asserted in `pre_exec`, `PR_SET_PDEATHSIG` for
 /// parent-death cleanup, plus thread naming and read-only queries).
 const FS_SUPERVISOR_PRCTL_OPTIONS: [c_int; 9] = [
@@ -24,7 +24,7 @@ const FS_SUPERVISOR_PRCTL_OPTIONS: [c_int; 9] = [
     PR_GET_DUMPABLE,
 ];
 
-/// Socket syscalls for `kosm_fs_supervisor` on its pre-bound `fsd-sup.sock` listener and Rust
+/// Socket syscalls for `bus_fs_supervisor` on its pre-bound `fsd-sup.sock` listener and Rust
 /// `Command::spawn`'s connected `SOCK_SEQPACKET` exec-error pipe (`recv`/`send` -> `recvfrom`/
 /// `sendto`). Explicitly omits `socket`, `bind`, `listen`, and `connect` (`BoundFsdSupervisor::bind`
 /// runs before Landlock + seccomp).
@@ -40,7 +40,7 @@ const FS_SUPERVISOR_SOCKET_OPS: &[c_long] = &[
     SYS_shutdown,
 ];
 
-/// `inotify` syscalls for `kosm_fs_supervisor` host share directory change notifications.
+/// `inotify` syscalls for `bus_fs_supervisor` host share directory change notifications.
 const FS_SUPERVISOR_INOTIFY: &[c_long] = &[
     #[cfg(target_arch = "x86_64")]
     SYS_inotify_init,
@@ -49,7 +49,7 @@ const FS_SUPERVISOR_INOTIFY: &[c_long] = &[
     SYS_inotify_rm_watch,
 ];
 
-/// Filesystem and descriptor syscalls for `kosm_fs_supervisor` and its `guesthouse-fsd` children
+/// Filesystem and descriptor syscalls for `bus_fs_supervisor` and its `guesthouse-fsd` children
 /// (Landlock confines every path operation strictly to the exported share directory).
 ///
 /// Explicitly excludes path-based metadata mutation syscalls (`chmod`, `fchmod`, `fchmodat`,
@@ -157,7 +157,7 @@ const FS_SUPERVISOR_PROCESS: &[c_long] = &[
 /// Additional read-only process/system queries needed by glibc / `guesthouse-fsd` after `execve`.
 const FS_SUPERVISOR_SYS_INFO: &[c_long] = &[SYS_getgroups, SYS_uname, SYS_sysinfo];
 
-/// Strict allow-list seccomp-BPF filter for the out-of-process `guesthouse-kosm-helper`
+/// Strict allow-list seccomp-BPF filter for the out-of-process `guesthouse-bus-helper`
 /// `fs-supervisor` worker and its `guesthouse-fsd` child processes (`BoundFsdSupervisor::bind`
 /// pre-binds `fsd-sup.sock` before jail entry).
 ///
@@ -170,7 +170,7 @@ const FS_SUPERVISOR_SYS_INFO: &[c_long] = &[SYS_getgroups, SYS_uname, SYS_sysinf
 /// mutations (`chmod`/`fchmod`/`fchmodat`/`fchmodat2`/`utimensat`), `ptrace`, `io_uring_*`,
 /// `unshare`, `setns`, `mount`/`umount2`/`pivot_root`, `bpf`, `kexec_load`, `init_module`/
 /// `finit_module`, `reboot`, and GPU/KVM ioctls with `EPERM`.
-pub fn kosm_fs_supervisor(writable: bool) -> Filter {
+pub fn bus_fs_supervisor(writable: bool) -> Filter {
     // Descriptor flags, buffer-length queries, and glibc `isatty` (`TCGETS`) only — strictly no
     // GPU (`'F'`/`'d'`), KVM (`0xAE`), or `TIOCSTI` ioctls.
     let mut rules = vec![

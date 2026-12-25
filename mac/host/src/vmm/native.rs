@@ -14,12 +14,10 @@ mod tests;
 
 pub use args::{
     LINUX_PVG_SLOT, NativeHelperSockets, NativeLaunch, VMM_ACPI_ENV, VMM_NESTED_ENV, VMM_TPM_BUILTIN_ENV,
-    WINDOWS_PVG_SLOT, command_args, command_args_with_helpers, kosm_bus_for, tpm_builtin_from_env,
+    WINDOWS_PVG_SLOT, command_args, command_args_with_helpers, guesthouse_bus_for, tpm_builtin_from_env,
 };
 #[cfg(test)]
-pub(crate) use args::{
-    NativeArgsEnv, command_args_with_env, command_args_with_host_ram, kosm_bus_for_with_override,
-};
+pub(crate) use args::{NativeArgsEnv, command_args_with_env, command_args_with_host_ram};
 
 use super::{FoundProcess, VmmBackend, VmmControl, VmmKind};
 use crate::control::{DISC_LOCKED, Stop};

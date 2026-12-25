@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Manages the per-VM `swtpm` TPM 2.0 emulator subprocess alongside `guesthouse-vmm`,
-//! wrapping it inside `guesthouse-kosm-helper swtpm-jail` whenever available (and failing closed
-//! in signed builds when `guesthouse-kosm-helper` is absent). It is started before the VMM and
+//! wrapping it inside `guesthouse-bus-helper swtpm-jail` whenever available (and failing closed
+//! in signed builds when `guesthouse-bus-helper` is absent). It is started before the VMM and
 //! must open its control socket first; `--terminate` ends it when the VMM goes, and an end of its
 //! own is only collected.
 
@@ -20,7 +20,7 @@ const SOCKET_WAIT: Duration = Duration::from_secs(5);
 const SWTPM_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const MISSING_SWTPM_ERR: &str =
     "This machine has vTPM 2.0 enabled, but swtpm was not found (install with: brew install swtpm).";
-const MISSING_HELPER_SIGNED_ERR: &str = "This machine has vTPM 2.0 enabled, but guesthouse-kosm-helper was not found; refusing to run swtpm unconfined in a signed build.";
+const MISSING_HELPER_SIGNED_ERR: &str = "This machine has vTPM 2.0 enabled, but guesthouse-bus-helper was not found; refusing to run swtpm unconfined in a signed build.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SwtpmCommand {
@@ -28,12 +28,12 @@ struct SwtpmCommand {
     args: Vec<OsString>,
 }
 
-/// Plans the `swtpm` command line: wraps `swtpm` inside `guesthouse-kosm-helper swtpm-jail`
-/// whenever `kosm_helper_bin` is available, fails closed in signed builds if missing, and falls
-/// back to raw `swtpm` only in unsigned dev/test environments without `guesthouse-kosm-helper`.
+/// Plans the `swtpm` command line: wraps `swtpm` inside `guesthouse-bus-helper swtpm-jail`
+/// whenever `bus_helper_bin` is available, fails closed in signed builds if missing, and falls
+/// back to raw `swtpm` only in unsigned dev/test environments without `guesthouse-bus-helper`.
 fn plan_swtpm_launch(
     swtpm_bin: Option<PathBuf>,
-    kosm_helper_bin: Option<PathBuf>,
+    bus_helper_bin: Option<PathBuf>,
     state_dir: &Path,
     socket: &Path,
     log_path: &Path,
@@ -41,7 +41,7 @@ fn plan_swtpm_launch(
 ) -> Result<SwtpmCommand, String> {
     let swtpm = swtpm_bin.ok_or_else(|| MISSING_SWTPM_ERR.to_owned())?;
     let swtpm_args = security::swtpm_args(state_dir, socket, log_path);
-    match kosm_helper_bin {
+    match bus_helper_bin {
         Some(helper) => {
             let mut args = Vec::with_capacity(10 + swtpm_args.len());
             args.push(OsString::from("swtpm-jail"));
@@ -65,7 +65,7 @@ fn plan_swtpm_launch(
 }
 
 /// Validates before launching auxiliary processes that `swtpm` (and in signed builds
-/// `guesthouse-kosm-helper` for `swtpm-jail` confinement) is present.
+/// `guesthouse-bus-helper` for `swtpm-jail` confinement) is present.
 pub(super) fn preflight(vmm_bin: Option<&Path>, signed: bool) -> Result<(), String> {
     let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
     if security::find_swtpm(exe.as_deref(), signed).is_none() {
@@ -74,7 +74,7 @@ pub(super) fn preflight(vmm_bin: Option<&Path>, signed: bool) -> Result<(), Stri
                 .to_owned(),
         );
     }
-    if signed && crate::tools::find_kosm_helper(vmm_bin, true).is_none() {
+    if signed && crate::tools::find_bus_helper(vmm_bin, true).is_none() {
         return Err(MISSING_HELPER_SIGNED_ERR.to_owned());
     }
     Ok(())
@@ -121,8 +121,8 @@ impl Agent {
         let signed = self.shared.config.signed;
         let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
         let swtpm_bin = security::find_swtpm(exe.as_deref(), signed);
-        let kosm_helper_bin = crate::tools::find_kosm_helper(vmm_bin, signed);
-        let planned = plan_swtpm_launch(swtpm_bin, kosm_helper_bin, state_dir, socket, &log_path, signed)?;
+        let bus_helper_bin = crate::tools::find_bus_helper(vmm_bin, signed);
+        let planned = plan_swtpm_launch(swtpm_bin, bus_helper_bin, state_dir, socket, &log_path, signed)?;
         let program = planned.program;
         let swtpm = Helper {
             program: Arc::new(move || Some(program.clone())),
@@ -171,12 +171,12 @@ mod tests {
     #[test]
     fn swtpm_jail_argv_assembly_matches_helper_contract_and_signed_fails_closed() {
         let swtpm = PathBuf::from("/opt/homebrew/bin/swtpm");
-        let helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-kosm-helper");
+        let helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-bus-helper");
         let state = Path::new("/tmp/vm/tpm");
         let sock = Path::new("/tmp/run/tpm.sock");
         let log = Path::new("/tmp/run/swtpm.log");
 
-        // When guesthouse-kosm-helper is present (both unsigned and signed), wrap swtpm in swtpm-jail.
+        // When guesthouse-bus-helper is present (both unsigned and signed), wrap swtpm in swtpm-jail.
         for signed in [false, true] {
             let cmd = plan_swtpm_launch(Some(swtpm.clone()), Some(helper.clone()), state, sock, log, signed)
                 .expect("swtpm-jail command should assemble cleanly");
@@ -198,13 +198,13 @@ mod tests {
             assert_eq!(args, expected);
         }
 
-        // Signed build MUST fail closed when guesthouse-kosm-helper is absent.
+        // Signed build MUST fail closed when guesthouse-bus-helper is absent.
         let err = plan_swtpm_launch(Some(swtpm.clone()), None, state, sock, log, true)
             .expect_err("signed build must refuse unconfined swtpm when helper is missing");
-        assert!(err.contains("guesthouse-kosm-helper"), "{err}");
+        assert!(err.contains("guesthouse-bus-helper"), "{err}");
         assert!(err.contains("unconfined"), "{err}");
 
-        // Unsigned dev/test build falls back to raw swtpm only when guesthouse-kosm-helper is absent.
+        // Unsigned dev/test build falls back to raw swtpm only when guesthouse-bus-helper is absent.
         let raw = plan_swtpm_launch(Some(swtpm.clone()), None, state, sock, log, false)
             .expect("unsigned fallback should allow raw swtpm");
         assert_eq!(raw.program, swtpm);

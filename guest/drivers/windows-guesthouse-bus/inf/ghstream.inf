@@ -1,0 +1,56 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; ghstream.inf: installs ghstream.sys (multiplexed Win32 stream devices
+; \\.\GuesthouseAgent, \\.\GuesthouseClipboard, \\.\GuesthouseDrop,
+; \\.\GuesthouseVdec, \\.\GuesthouseApps) on child PDO GHBUS\STREAM.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ruxn%
+CatalogFile = ghbus.cat
+DriverVer   = 12/25/2026,1.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ghstream.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64.10.0...16299
+
+[ruxn.NTarm64.10.0...16299]
+%GhStreamDesc% = GhStream_Install, GHBUS\STREAM
+
+[GhStream_Install.NT]
+CopyFiles = GhStream_CopyFiles
+
+[GhStream_CopyFiles]
+ghstream.sys
+
+[GhStream_Install.NT.Services]
+AddService = ghstream, 0x00000002, GhStream_Service
+
+[GhStream_Service]
+DisplayName   = %GhStreamDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ghstream.sys
+
+[GhStream_Install.NT.Wdf]
+KmdfService = ghstream, GhStream_WdfSect
+
+[GhStream_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ruxn         = "ruxn"
+GhStreamDesc = "Guesthouse-Bus Multiplexed Stream Controller"
+DiskName     = "Guesthouse-Bus Driver Disk"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Bounded non-blocking `<run_dir>/vmm.sock` `send_input` fallback used while `kosm-input.shm`
+//! Bounded non-blocking `<run_dir>/vmm.sock` `send_input` fallback used while `guesthouse-input.shm`
 //! is not yet attached or not guest-ready (pre-OS UEFI, WinPE, OOBE, and pre-`0.4.0` guests).
 
 use super::{SharedRing, connect_long};

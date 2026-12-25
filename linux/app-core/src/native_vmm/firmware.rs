@@ -109,7 +109,7 @@ pub(super) fn build_native_tpm(
     let tpm_dir = run_dir.join(TPM_SUBDIR);
     let socket = tpm_dir.join(TPM_SOCKET);
     let swtpm_log = tpm_dir.join(SWTPM_LOG);
-    let log_file = run_dir.join(KOSM_SWTPM_LOG);
+    let log_file = run_dir.join(BUS_SWTPM_LOG);
 
     // Run `swtpm` foreground (without `--daemon`) with its control socket and internal log inside
     // `<run>/tpm/` so directory-scoped Landlock `Grant::Own` never reaches sibling VMM sockets.
@@ -127,7 +127,7 @@ pub(super) fn build_native_tpm(
     let swtpm_bin = program_on_path(SWTPM_BINARY).unwrap_or_else(|| PathBuf::from(SWTPM_BINARY));
 
     if jailed {
-        if let Some(helper_bin) = binaries.kosm_helper.as_deref() {
+        if let Some(helper_bin) = binaries.bus_helper.as_deref() {
             let mut args = vec![
                 "swtpm-jail".to_owned(),
                 "--detached".to_owned(),
@@ -177,7 +177,7 @@ pub(super) fn build_native_tpm(
         }
         if !may_go_without {
             return Err(Failure::new(
-                "Native guesthouse-vmm requires guesthouse-kosm-helper (swtpm-jail) or guesthouse-jail to confine swtpm; \
+                "Native guesthouse-vmm requires guesthouse-bus-helper (swtpm-jail) or guesthouse-jail to confine swtpm; \
                  refusing to start an unjailed TPM unless Start without a jail is enabled.",
             ));
         }

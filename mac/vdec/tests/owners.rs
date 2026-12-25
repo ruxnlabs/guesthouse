@@ -3,7 +3,7 @@
 //! the next one its answer, and one that is only slow must not lose its message.
 //!
 //! The decoder is connected as in the app, by shared rings, to the host's own end of them. The test is
-//! the guest's driver (guest/drivers/linux-kosm-bus/kosm_stream_ops.h) and the programs above it.
+//! the guest's driver (guest/drivers/linux-guesthouse-bus/guesthouse_stream_ops.h) and the programs above it.
 #![cfg(target_os = "macos")]
 
 use std::path::PathBuf;
@@ -12,12 +12,12 @@ use std::sync::atomic::Ordering;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use guesthouse_kosm_bus_proto::{
-    KOSM_BUS_BAR4_VDEC_SIZE, KOSM_BUS_SVC_STREAM, KOSM_STREAM_CH_VDEC, KOSM_STREAM_RING_DATA_OFFSET,
-    KOSM_STREAM_STATE_GUEST_CONN_OFF, KOSM_STREAM_STATE_HOST_CONN_OFF, KOSM_STREAM_VDEC_RX_DATA_SIZE,
-    KOSM_STREAM_VDEC_RX_OFFSET, KOSM_STREAM_VDEC_TX_DATA_SIZE, KOSM_STREAM_VDEC_TX_OFFSET, KosmRingHdr,
+use guesthouse_bus_host::{GH_BUS_HOST_SVC_STREAM, GuesthouseBusHost, HostCallbacks, HostConfig};
+use guesthouse_bus_proto::{
+    GH_BUS_BAR4_VDEC_SIZE, GH_BUS_SVC_STREAM, GH_STREAM_CH_VDEC, GH_STREAM_RING_DATA_OFFSET,
+    GH_STREAM_STATE_GUEST_CONN_OFF, GH_STREAM_STATE_HOST_CONN_OFF, GH_STREAM_VDEC_RX_DATA_SIZE,
+    GH_STREAM_VDEC_RX_OFFSET, GH_STREAM_VDEC_TX_DATA_SIZE, GH_STREAM_VDEC_TX_OFFSET, GhRingHdr,
 };
-use kosm_bus_host::{HostCallbacks, HostConfig, KOSM_BUS_HOST_SVC_STREAM, KosmBusHost};
 
 const MAGIC: u32 = 0x43454456;
 const OPEN: u32 = 1;
@@ -34,7 +34,7 @@ const SETS: usize = 23;
 
 struct Port {
     decoder: Child,
-    host: KosmBusHost,
+    host: GuesthouseBusHost,
     shm: *mut u8,
     folder: PathBuf,
     /// Whether the guest's driver says when a program opens the port and when it has gone.
@@ -46,7 +46,7 @@ impl Drop for Port {
         let _ = self.decoder.kill();
         let _ = self.decoder.wait();
         // SAFETY: mapped in start() with this size, and no reference to it outlives self.
-        unsafe { libc::munmap(self.shm.cast(), KOSM_BUS_BAR4_VDEC_SIZE as usize) };
+        unsafe { libc::munmap(self.shm.cast(), GH_BUS_BAR4_VDEC_SIZE as usize) };
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
@@ -61,17 +61,17 @@ impl Port {
     fn start(name: &str, tells: bool) -> Self {
         let folder = std::env::temp_dir().join(format!("vdec-own-{name}-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
-        let host = KosmBusHost::create(HostConfig {
+        let host = GuesthouseBusHost::create(HostConfig {
             run_dir: folder.clone(),
-            service_mask: KOSM_BUS_HOST_SVC_STREAM,
+            service_mask: GH_BUS_HOST_SVC_STREAM,
             callbacks: HostCallbacks::default(),
             fs: None,
             net: None,
             audio: None,
         })
         .unwrap();
-        let size = KOSM_BUS_BAR4_VDEC_SIZE;
-        let slice = host.slices().iter().find(|s| s.service_id == KOSM_BUS_SVC_STREAM && s.size == size);
+        let size = GH_BUS_BAR4_VDEC_SIZE;
+        let slice = host.slices().iter().find(|s| s.service_id == GH_BUS_SVC_STREAM && s.size == size);
         let fd = slice.unwrap().fd;
         // SAFETY: a new shared mapping of the whole of a descriptor that the host keeps open.
         let shm = unsafe {
@@ -86,7 +86,7 @@ impl Port {
             .unwrap();
         let port = Self { decoder, host, shm: shm.cast(), folder, tells };
         let connected =
-            || port.tx().svc_state_load_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire) != 0;
+            || port.tx().svc_state_load_u32(GH_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire) != 0;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !connected() {
             assert!(Instant::now() < deadline, "the decoder did not connect");
@@ -95,32 +95,28 @@ impl Port {
         port
     }
 
-    fn ring(&self, offset: u32) -> &KosmRingHdr {
+    fn ring(&self, offset: u32) -> &GhRingHdr {
         // SAFETY: the offset is one of a ring in the mapping, all of whose fields are atomics.
         unsafe { &*self.shm.add(offset as usize).cast() }
     }
 
-    fn tx(&self) -> &KosmRingHdr {
-        self.ring(KOSM_STREAM_VDEC_TX_OFFSET)
+    fn tx(&self) -> &GhRingHdr {
+        self.ring(GH_STREAM_VDEC_TX_OFFSET)
     }
 
     fn data(&self, offset: u32, at: u64, size: u32) -> *mut u8 {
         let at = (at % u64::from(size)) as usize;
         // SAFETY: at is below the ring's size, and its data lie in the mapping.
-        unsafe { self.shm.add((offset + KOSM_STREAM_RING_DATA_OFFSET) as usize + at) }
+        unsafe { self.shm.add((offset + GH_STREAM_RING_DATA_OFFSET) as usize + at) }
     }
 
     fn ring_bell(&self) {
-        self.host.doorbell_kick(KOSM_BUS_SVC_STREAM, KOSM_STREAM_CH_VDEC * 2, 1);
+        self.host.doorbell_kick(GH_BUS_SVC_STREAM, GH_STREAM_CH_VDEC * 2, 1);
     }
 
     fn set_open(&self, open: bool) {
         if self.tells {
-            self.tx().svc_state_store_u32(
-                KOSM_STREAM_STATE_GUEST_CONN_OFF,
-                u32::from(open),
-                Ordering::Release,
-            );
+            self.tx().svc_state_store_u32(GH_STREAM_STATE_GUEST_CONN_OFF, u32::from(open), Ordering::Release);
         }
         self.ring_bell();
     }
@@ -129,9 +125,9 @@ impl Port {
         let tx = self.tx();
         let head = tx.head.load(Ordering::Relaxed);
         let used = head - tx.tail.load(Ordering::Acquire);
-        assert!(used + bytes.len() as u64 <= u64::from(KOSM_STREAM_VDEC_TX_DATA_SIZE));
+        assert!(used + bytes.len() as u64 <= u64::from(GH_STREAM_VDEC_TX_DATA_SIZE));
         for (i, byte) in (0u64..).zip(bytes) {
-            let at = self.data(KOSM_STREAM_VDEC_TX_OFFSET, head + i, KOSM_STREAM_VDEC_TX_DATA_SIZE);
+            let at = self.data(GH_STREAM_VDEC_TX_OFFSET, head + i, GH_STREAM_VDEC_TX_DATA_SIZE);
             // SAFETY: inside the ring, and the decoder reads it only once head says so.
             unsafe { at.write_volatile(*byte) };
         }
@@ -143,7 +139,7 @@ impl Port {
 
     /// The next bytes from the decoder, or None if they do not come in time.
     fn read(&self, len: usize) -> Option<Vec<u8>> {
-        let rx = self.ring(KOSM_STREAM_VDEC_RX_OFFSET);
+        let rx = self.ring(GH_STREAM_VDEC_RX_OFFSET);
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut out = vec![];
         while out.len() < len {
@@ -155,7 +151,7 @@ impl Port {
                 sleep(Duration::from_micros(200));
                 continue;
             }
-            let at = self.data(KOSM_STREAM_VDEC_RX_OFFSET, tail, KOSM_STREAM_VDEC_RX_DATA_SIZE);
+            let at = self.data(GH_STREAM_VDEC_RX_OFFSET, tail, GH_STREAM_VDEC_RX_DATA_SIZE);
             // SAFETY: a byte that the decoder has written and published.
             out.push(unsafe { at.read_volatile() });
             rx.tail.store(tail + 1, Ordering::Release);

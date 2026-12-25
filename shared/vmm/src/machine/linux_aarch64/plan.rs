@@ -11,7 +11,7 @@ pub struct Arm64KvmPlatformPlan {
     pub dtb: DtbConfig,
     pub firmware: bool,
     pub cpu_affinity: Vec<Option<usize>>,
-    pub kosm_bdf: Option<PciBdf>,
+    pub bus_bdf: Option<PciBdf>,
     pub disk_bdfs: Vec<PciBdf>,
     pub(super) slots: PciSlotPlan,
 }
@@ -47,7 +47,7 @@ pub fn plan_arm64_kvm_platform(
     let ram_size = cfg.memory_mb.checked_mul(1 << 20).ok_or("--memory-mb overflow")?;
     let high_mmio = cfg.nvfwd_sock.is_some()
         || cfg.virgl_sock.is_some()
-        || cfg.kosm_bus.is_some()
+        || cfg.guesthouse_bus.is_some()
         || cfg.link_net_helper_sock.is_some();
     let bits = select_ipa_bits(host_ipa_bits, ram_size, high_mmio).map_err(|e| e.to_string())?;
     let ipa =
@@ -91,7 +91,7 @@ pub fn plan_arm64_kvm_platform(
         },
         firmware,
         cpu_affinity,
-        kosm_bdf: cfg.kosm_bus.as_ref().map(|_| PciBdf::new(0, slots.pvg_slot, 1)),
+        bus_bdf: cfg.guesthouse_bus.as_ref().map(|_| PciBdf::new(0, slots.pvg_slot, 1)),
         disk_bdfs,
         slots,
     })

@@ -2,7 +2,7 @@
 //! The link on a named pipe, which is what Windows has for a socket that keeps its packets apart.
 
 use super::{HEADER, SoundLink};
-use kosm_bus_host::packet_pipe::PacketPipe;
+use guesthouse_bus_host::packet_pipe::PacketPipe;
 use std::io;
 use std::path::Path;
 use std::time::Duration;

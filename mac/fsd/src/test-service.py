@@ -38,7 +38,7 @@ MKDIR = pack("=II", 0o40700, 0)
 
 
 def service(helper, *args):
-    """What starts the service. On Linux it only runs confined, and guesthouse-kosm-helper sees to that."""
+    """What starts the service. On Linux it only runs confined, and guesthouse-bus-helper sees to that."""
     if sys.platform == "darwin":
         return [helper, *args]
     return [sys.executable, "-IB", Path(__file__).with_name("confine.py"), helper, *args]

@@ -11,9 +11,13 @@ mod virgl;
 mod vmm;
 
 use drives::{handed_drives_and_moved_threads, run_handed_drives_and_moved_threads_child};
-use files::run_kosm_fs_supervisor_child;
+use files::run_bus_fs_supervisor_child;
+use guesthouse_bus_host::{
+    AudioConfig, AudioHelperConfig, AudioHelperServer, GH_BUS_HOST_SVC_AUDIO, GH_BUS_HOST_SVC_INPUT,
+    GH_BUS_HOST_SVC_NET, GH_BUS_HOST_SVC_STREAM, NetConfig, NetHelperConfig, NetHelperServer,
+};
+use guesthouse_bus_proto::GH_BUS_MSIX_TABLE_OFFSET;
 use guesthouse_frame_socket::{Format, FrameSocket, Hello, Message};
-use guesthouse_kosm_bus_proto::KOSM_BUS_MSIX_TABLE_OFFSET;
 use guesthouse_nbd_server::{BlockDevice, BlockError, serve};
 use guesthouse_vmm::control::qmp_input::BoundInputSocket;
 use guesthouse_vmm::devices::gpupv::{
@@ -42,8 +46,8 @@ use guesthouse_vmm::traits::{
 };
 use guesthouse_vmm::virtio::{VirtioGpuConfig, VirtioGpuDevice, VirtioPciDevice};
 use guesthouse_vmm::{
-    FakeIrqSink, FakeStage2Mapper, FwCfg, GuestMemory, IrqEvent, KosmBusPci, KosmBusPciConfig, MmioDevice,
-    PciBdf, PciBus, VmmError,
+    FakeIrqSink, FakeStage2Mapper, FwCfg, GuestMemory, GuesthouseBusPci, GuesthouseBusPciConfig, IrqEvent,
+    MmioDevice, PciBdf, PciBus, VmmError,
 };
 use ioctls::{
     DMA_BUF_IOCTL_SYNC, DRM_IOCTL_VERSION, KVM_GET_API_VERSION, KVM_HYPERV_EVENTFD, KVM_IRQFD,
@@ -54,13 +58,9 @@ use ioctls::{
     USBDEVFS_SETCONFIGURATION, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB, UVM_DEINITIALIZE_IOCTL,
     UVM_INITIALIZE_IOCTL, UVM_IS_8_SUPPORTED_IOCTL,
 };
-use kosm_bus_host::{
-    AudioConfig, AudioHelperConfig, AudioHelperServer, KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_INPUT,
-    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM, NetConfig, NetHelperConfig, NetHelperServer,
-};
 use net_audio::{
-    run_kosm_audio_helper_child, run_kosm_net_helper_bridged_child, run_kosm_net_helper_child,
-    run_kosm_net_helper_with_guestfwd_child,
+    run_bus_audio_helper_child, run_bus_net_helper_bridged_child, run_bus_net_helper_child,
+    run_bus_net_helper_with_guestfwd_child,
 };
 use nvfwd::{nvfwd_sensord_confinement, nvfwd_worker_confinement};
 use probes::{
@@ -79,10 +79,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
-use usb::run_kosm_usb_helper_child;
+use usb::run_bus_usb_helper_child;
 use virgl::{virgl_worker_confinement, virgl_worker_native_confinement, virgl_worker_software_confinement};
 use vmm::{
-    run_kosm_bus_deferred_enter_strict_child, run_positive_preopened_io_uring_probe,
+    run_guesthouse_bus_deferred_enter_strict_child, run_positive_preopened_io_uring_probe,
     run_positive_ramfb_frame_socket_probe, vmm_strict_gpu_worker_deferred_start_workers,
     vmm_strict_permits_gpupv_map_fixed_and_scm_rights_while_denying_gpu_devices,
     vmm_strict_vmbus_deferred_start_workers,
@@ -162,23 +162,23 @@ pub(super) fn main() {
     let mode3 = if cfg!(debug_assertions) { "disabled" } else { "enforce" };
     run_subprocess(&exe, mode3, dir3.path(), Some(JAIL_ENV_OFF));
 
-    // Subprocess 4..9: real kernel verification of `kosm_net_helper`,
-    // `kosm_net_helper_bridged`, `kosm_net_helper_with_guestfwd`, `kosm_audio_helper`,
-    // `kosm_fs_supervisor`, and `kosm_usb_helper`.
+    // Subprocess 4..9: real kernel verification of `bus_net_helper`,
+    // `bus_net_helper_bridged`, `bus_net_helper_with_guestfwd`, `bus_audio_helper`,
+    // `bus_fs_supervisor`, and `bus_usb_helper`.
     let dir4 = tempfile::tempdir().expect("tempdir");
-    run_subprocess(&exe, "kosm_net_helper", dir4.path(), None);
+    run_subprocess(&exe, "bus_net_helper", dir4.path(), None);
     let dir4b = tempfile::tempdir().expect("tempdir");
-    run_subprocess(&exe, "kosm_net_helper_bridged", dir4b.path(), None);
+    run_subprocess(&exe, "bus_net_helper_bridged", dir4b.path(), None);
     let dir4g = tempfile::tempdir().expect("tempdir");
-    run_subprocess(&exe, "kosm_net_helper_with_guestfwd", dir4g.path(), None);
+    run_subprocess(&exe, "bus_net_helper_with_guestfwd", dir4g.path(), None);
     let dir5 = tempfile::tempdir().expect("tempdir");
-    run_subprocess(&exe, "kosm_audio_helper", dir5.path(), None);
+    run_subprocess(&exe, "bus_audio_helper", dir5.path(), None);
     let dir6 = tempfile::tempdir().expect("tempdir");
-    run_subprocess(&exe, "kosm_fs_supervisor", dir6.path(), None);
+    run_subprocess(&exe, "bus_fs_supervisor", dir6.path(), None);
     let dir6u = tempfile::tempdir().expect("tempdir");
-    run_subprocess(&exe, "kosm_usb_helper", dir6u.path(), None);
+    run_subprocess(&exe, "bus_usb_helper", dir6u.path(), None);
 
-    // Subprocess 7: deferred KosmBusPci (`INPUT | STREAM | NET | AUDIO`) backed by
+    // Subprocess 7: deferred GuesthouseBusPci (`INPUT | STREAM | NET | AUDIO`) backed by
     // out-of-process `NetHelperServer` + `AudioHelperServer` running in this parent process,
     // proving zero threads exist in the child before `enter_strict()` and `start_workers()`,
     // `audio_mixer`, and `vm_state_change` operate cleanly inside `vmm_strict`.
@@ -204,7 +204,7 @@ pub(super) fn main() {
             enable_capture: false,
         })
         .expect("start parent AudioHelperServer");
-        run_subprocess(&exe, "kosm_bus_deferred_enter_strict", dir7.path(), None);
+        run_subprocess(&exe, "guesthouse_bus_deferred_enter_strict", dir7.path(), None);
     }
 
     // Subprocess 8: GPU-PV `MAP_FIXED` DMA-BUF overlay + `recvmsg(MSG_CMSG_CLOEXEC)`
@@ -259,7 +259,7 @@ pub(super) fn main() {
     }
 
     println!(
-        "sandbox_linux: enforce + namespaces_and_enforce + env-override ({mode3}) + kosm_net_helper + kosm_net_helper_bridged + kosm_net_helper_with_guestfwd + kosm_audio_helper + kosm_fs_supervisor + kosm_usb_helper + kosm_bus_deferred_enter_strict + vmm_strict_permits_gpupv_map_fixed_and_scm_rights_while_denying_gpu_devices + vmm_strict_vmbus_deferred_start_workers + nvfwd_worker_confinement + nvfwd_sensord_confinement + virgl_worker_confinement + virgl_worker_native_confinement + virgl_worker_software_confinement + vmm_strict_gpu_worker_deferred_start_workers + handed_drives_and_moved_threads passed"
+        "sandbox_linux: enforce + namespaces_and_enforce + env-override ({mode3}) + bus_net_helper + bus_net_helper_bridged + bus_net_helper_with_guestfwd + bus_audio_helper + bus_fs_supervisor + bus_usb_helper + guesthouse_bus_deferred_enter_strict + vmm_strict_permits_gpupv_map_fixed_and_scm_rights_while_denying_gpu_devices + vmm_strict_vmbus_deferred_start_workers + nvfwd_worker_confinement + nvfwd_sensord_confinement + virgl_worker_confinement + virgl_worker_native_confinement + virgl_worker_software_confinement + vmm_strict_gpu_worker_deferred_start_workers + handed_drives_and_moved_threads passed"
     );
 }
 
@@ -319,32 +319,32 @@ fn run_child(mode: &str) {
         run_handed_drives_and_moved_threads_child(mode.ends_with("_in_namespaces"));
         return;
     }
-    if mode == "kosm_net_helper" {
-        run_kosm_net_helper_child(&real_dir);
+    if mode == "bus_net_helper" {
+        run_bus_net_helper_child(&real_dir);
         return;
     }
-    if mode == "kosm_net_helper_bridged" {
-        run_kosm_net_helper_bridged_child(&real_dir);
+    if mode == "bus_net_helper_bridged" {
+        run_bus_net_helper_bridged_child(&real_dir);
         return;
     }
-    if mode == "kosm_net_helper_with_guestfwd" {
-        run_kosm_net_helper_with_guestfwd_child(&real_dir);
+    if mode == "bus_net_helper_with_guestfwd" {
+        run_bus_net_helper_with_guestfwd_child(&real_dir);
         return;
     }
-    if mode == "kosm_audio_helper" {
-        run_kosm_audio_helper_child(&real_dir);
+    if mode == "bus_audio_helper" {
+        run_bus_audio_helper_child(&real_dir);
         return;
     }
-    if mode == "kosm_fs_supervisor" {
-        run_kosm_fs_supervisor_child(&real_dir);
+    if mode == "bus_fs_supervisor" {
+        run_bus_fs_supervisor_child(&real_dir);
         return;
     }
-    if mode == "kosm_usb_helper" {
-        run_kosm_usb_helper_child(&real_dir);
+    if mode == "bus_usb_helper" {
+        run_bus_usb_helper_child(&real_dir);
         return;
     }
-    if mode == "kosm_bus_deferred_enter_strict" {
-        run_kosm_bus_deferred_enter_strict_child(&real_dir);
+    if mode == "guesthouse_bus_deferred_enter_strict" {
+        run_guesthouse_bus_deferred_enter_strict_child(&real_dir);
         return;
     }
     if mode == "vmm_strict_permits_gpupv_map_fixed_and_scm_rights_while_denying_gpu_devices" {

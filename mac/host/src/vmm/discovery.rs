@@ -11,7 +11,7 @@ pub const VMM_BIN_ENV: &str = "GUESTHOUSE_VMM_BIN";
 pub const NATIVE_VMM_BINARY: &str = "guesthouse-vmm";
 /// Standard macOS app-bundle helper path for `guesthouse-vmm`.
 const BUNDLED_NATIVE_VMM: &str = "/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vmm";
-/// Companion VirtIO-FS / Kosm-FS helper executable name.
+/// Companion VirtIO-FS / Guesthouse-FS helper executable name.
 const FSD_BINARY: &str = "guesthouse-fsd";
 
 /// Pure testable native `guesthouse-vmm` binary lookup.

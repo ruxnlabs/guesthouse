@@ -120,14 +120,14 @@ pub(super) fn run_positive_ramfb_frame_socket_probe(sink: &Arc<FrameSocketRamFbS
     publish_and_verify(128, 64, 0x99);
 }
 
-pub(super) fn run_kosm_bus_deferred_enter_strict_child(real_dir: &Path) {
+pub(super) fn run_guesthouse_bus_deferred_enter_strict_child(real_dir: &Path) {
     let support = guesthouse_jail::Support::probe();
     if support.landlock_abi < 4 || !support.seccomp {
         return;
     }
 
     assert!(
-        guesthouse_jail::only_thread().expect("only_thread before KosmBusPci"),
+        guesthouse_jail::only_thread().expect("only_thread before GuesthouseBusPci"),
         "child must start single-threaded"
     );
 
@@ -142,15 +142,15 @@ pub(super) fn run_kosm_bus_deferred_enter_strict_child(real_dir: &Path) {
     let stage2 = Arc::new(FakeStage2Mapper::new());
     let bdf = PciBdf::new(0, 0x10, 1);
 
-    let kosm_bus = Arc::new(
-        KosmBusPci::create_deferred_with_helpers(
-            KosmBusPciConfig {
+    let guesthouse_bus = Arc::new(
+        GuesthouseBusPci::create_deferred_with_helpers(
+            GuesthouseBusPciConfig {
                 bdf,
                 run_dir,
-                service_mask: KOSM_BUS_HOST_SVC_INPUT
-                    | KOSM_BUS_HOST_SVC_STREAM
-                    | KOSM_BUS_HOST_SVC_NET
-                    | KOSM_BUS_HOST_SVC_AUDIO,
+                service_mask: GH_BUS_HOST_SVC_INPUT
+                    | GH_BUS_HOST_SVC_STREAM
+                    | GH_BUS_HOST_SVC_NET
+                    | GH_BUS_HOST_SVC_AUDIO,
                 fs: None,
                 net: Some(NetConfig { num_queues: 1, ..NetConfig::default() }),
                 audio: Some(AudioConfig {
@@ -167,19 +167,19 @@ pub(super) fn run_kosm_bus_deferred_enter_strict_child(real_dir: &Path) {
             irq.clone(),
             stage2.clone(),
         )
-        .expect("KosmBusPci::create_deferred_with_helpers"),
+        .expect("GuesthouseBusPci::create_deferred_with_helpers"),
     );
 
-    // Zero background threads may exist after deferred KosmBusPci creation.
+    // Zero background threads may exist after deferred GuesthouseBusPci creation.
     assert!(
-        guesthouse_jail::only_thread().expect("only_thread after deferred KosmBusPci"),
-        "KosmBusPci::create_deferred_with_helpers must spawn zero threads"
+        guesthouse_jail::only_thread().expect("only_thread after deferred GuesthouseBusPci"),
+        "GuesthouseBusPci::create_deferred_with_helpers must spawn zero threads"
     );
 
     // Map BAR 0/BAR 4 and arm admin MSI-X vector 0 so `vm_state_change(true)` delivers a
     // verifiable MSI-X event inside `vmm_strict`.
     let bus = Arc::new(PciBus::new());
-    bus.add_device(kosm_bus.clone()).expect("add KosmBusPci to PciBus");
+    bus.add_device(guesthouse_bus.clone()).expect("add GuesthouseBusPci to PciBus");
     let ecam = bus.ecam_device();
     let mmio32 = bus.mmio32_device();
     ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
@@ -188,7 +188,7 @@ pub(super) fn run_kosm_bus_deferred_enter_strict_child(real_dir: &Path) {
 
     let bar0_ipa = bus.mapped_bar_ipa(bdf, 0).expect("BAR 0 mapped");
     let rel = bar0_ipa - guesthouse_vmm::layout::PCIE_MMIO32_BASE;
-    let tbl = rel + u64::from(KOSM_BUS_MSIX_TABLE_OFFSET);
+    let tbl = rel + u64::from(GH_BUS_MSIX_TABLE_OFFSET);
     let msi_addr = 0xfee0_0000_u64;
     let msi_data = guesthouse_vmm::layout::MSI_INTID_BASE;
     mmio32.write(tbl, 8, msi_addr);
@@ -197,26 +197,26 @@ pub(super) fn run_kosm_bus_deferred_enter_strict_child(real_dir: &Path) {
     ecam.write(PciEcamDevice::encode_offset(bdf, 0x40 + 2), 2, 1 << 15); // enable MSI-X
 
     // Enter strict Linux confinement (zero-grant Landlock + `vmm_strict` seccomp-BPF).
-    let status = enter_strict(&[]).expect("enter_strict after deferred KosmBusPci");
+    let status = enter_strict(&[]).expect("enter_strict after deferred GuesthouseBusPci");
     assert_eq!(status, SandboxStatus::Applied { unlink_rules: 0 });
     assert_confined_thread_flags();
     assert_vmm_non_dumpable();
-    assert_eperm(&File::open("/etc/passwd").unwrap_err(), "kosm_bus_deferred open(/etc/passwd)");
+    assert_eperm(&File::open("/etc/passwd").unwrap_err(), "guesthouse_bus_deferred open(/etc/passwd)");
 
-    // Start all deferred Kosm-Bus workers inside `vmm_strict` (and verify idempotency).
-    kosm_bus.start_workers().expect("KosmBusPci::start_workers inside vmm_strict");
-    kosm_bus.start_workers().expect("second KosmBusPci::start_workers call must be idempotent");
+    // Start all deferred Guesthouse-Bus workers inside `vmm_strict` (and verify idempotency).
+    guesthouse_bus.start_workers().expect("GuesthouseBusPci::start_workers inside vmm_strict");
+    guesthouse_bus.start_workers().expect("second GuesthouseBusPci::start_workers call must be idempotent");
 
     // Verify Audio mixer RPCs and VM pause/resume work cleanly inside `vmm_strict`.
-    assert_eq!(kosm_bus.audio_mixer(None), Some((204, false)));
-    assert_eq!(kosm_bus.audio_mixer(Some((128, true))), Some((128, true)));
-    assert_eq!(kosm_bus.audio_mixer(None), Some((128, true)));
-    assert_eq!(kosm_bus.audio_mixer(Some((255, false))), Some((255, false)));
-    assert_eq!(kosm_bus.audio_mixer(None), Some((255, false)));
+    assert_eq!(guesthouse_bus.audio_mixer(None), Some((204, false)));
+    assert_eq!(guesthouse_bus.audio_mixer(Some((128, true))), Some((128, true)));
+    assert_eq!(guesthouse_bus.audio_mixer(None), Some((128, true)));
+    assert_eq!(guesthouse_bus.audio_mixer(Some((255, false))), Some((255, false)));
+    assert_eq!(guesthouse_bus.audio_mixer(None), Some((255, false)));
 
     let _ = irq.take_events();
-    kosm_bus.vm_state_change(false);
-    kosm_bus.vm_state_change(true);
+    guesthouse_bus.vm_state_change(false);
+    guesthouse_bus.vm_state_change(true);
     assert!(
         irq.take_events().contains(&IrqEvent::Msi { address: msi_addr, intid: msi_data }),
         "vm_state_change(true) must raise admin MSI-X vector 0 inside vmm_strict"
@@ -228,7 +228,7 @@ pub(super) fn run_kosm_bus_deferred_enter_strict_child(real_dir: &Path) {
     drop(ecam);
     drop(mmio32);
     drop(bus);
-    drop(kosm_bus);
+    drop(guesthouse_bus);
 }
 
 pub(super) fn vmm_strict_permits_gpupv_map_fixed_and_scm_rights_while_denying_gpu_devices() {

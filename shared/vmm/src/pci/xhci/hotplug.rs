@@ -29,7 +29,7 @@ impl XhciPci {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn attach_passthrough(
         &self,
-        client: &Arc<kosm_bus_host::UsbHelperClient>,
+        client: &Arc<guesthouse_bus_host::UsbHelperClient>,
         device_id: &str,
         vendor_id: u16,
         product_id: u16,

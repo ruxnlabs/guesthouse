@@ -92,7 +92,7 @@ pub trait PciDevice: Send + Sync {
     fn bar_write(&self, bar: u8, offset: u64, size: usize, val: u64);
 
     /// Invoked after BAR `bar` becomes actively mapped at guest physical address `ipa`
-    /// (used by Stage-2 direct-SHM devices such as `KosmBusPci` BAR 4).
+    /// (used by Stage-2 direct-SHM devices such as `GuesthouseBusPci` BAR 4).
     ///
     /// `false` says that nothing of the BAR is there. The bus then takes it for unmapped, and calls again
     /// the next time the guest writes a BAR or switches decoding. Devices that see to a failure

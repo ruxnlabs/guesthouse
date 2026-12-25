@@ -2461,6 +2461,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-bus-host"
+version = "0.24.0"
+dependencies = [
+ "guesthouse-bus-proto",
+ "guesthouse-jail",
+ "libc",
+ "smoltcp",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "guesthouse-bus-proto"
+version = "0.24.0"
+
+[[package]]
 name = "guesthouse-card-check"
 version = "0.24.0"
 dependencies = [
@@ -2723,6 +2740,7 @@ dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
  "guesthouse-basics",
+ "guesthouse-bus-host",
  "guesthouse-control",
  "guesthouse-drive-layout",
  "guesthouse-firmware-store",
@@ -2732,7 +2750,6 @@ dependencies = [
  "guesthouse-hcs",
  "guesthouse-iscsi-target",
  "guesthouse-jail",
- "guesthouse-kosm-bus-host",
  "guesthouse-mcp-core",
  "guesthouse-nbd-server",
  "guesthouse-relay",
@@ -2796,23 +2813,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "guesthouse-kosm-bus-host"
-version = "0.24.0"
-dependencies = [
- "guesthouse-jail",
- "guesthouse-kosm-bus-proto",
- "libc",
- "smoltcp",
- "windows 0.101.0",
- "windows-core 0.101.0",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "guesthouse-kosm-bus-proto"
-version = "0.24.0"
 
 [[package]]
 name = "guesthouse-kosm-panel"
@@ -3154,9 +3154,9 @@ dependencies = [
 name = "guesthouse-vdec-mac"
 version = "0.24.0"
 dependencies = [
+ "guesthouse-bus-host",
+ "guesthouse-bus-proto",
  "guesthouse-helper-mac",
- "guesthouse-kosm-bus-host",
- "guesthouse-kosm-bus-proto",
  "libc",
 ]
 
@@ -3180,6 +3180,8 @@ name = "guesthouse-vmm"
 version = "0.24.0"
 dependencies = [
  "guesthouse-basics",
+ "guesthouse-bus-host",
+ "guesthouse-bus-proto",
  "guesthouse-drive-layout",
  "guesthouse-firmware-store",
  "guesthouse-folders",
@@ -3189,8 +3191,6 @@ dependencies = [
  "guesthouse-gpupv",
  "guesthouse-hvf-sys",
  "guesthouse-jail",
- "guesthouse-kosm-bus-host",
- "guesthouse-kosm-bus-proto",
  "guesthouse-messages",
  "guesthouse-nbd-server",
  "guesthouse-surface-data-core",

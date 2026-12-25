@@ -55,7 +55,7 @@ impl PciDevice for PciHostBridge {
     fn reset(&self) {}
 }
 
-/// Minimal benign Function 0 bridge placeholder when `00:10.1` (`kosm-bus-pci`) is attached
+/// Minimal benign Function 0 bridge placeholder when `00:10.1` (`guesthouse-bus-pci`) is attached
 /// without a companion GPU at `00:10.0`, ensuring EDK2 and Linux scan function 1.
 pub struct PciDummyFunc0 {
     bdf: PciBdf,

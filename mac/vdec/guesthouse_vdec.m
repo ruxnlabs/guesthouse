@@ -41,26 +41,26 @@ struct vdec_timing {
 #include "vdec_parameters.h"
 #include "vdec_proto.h"
 #include "vdec_vp9.h"
-#if __has_include("kosm_bus_proto.h")
-#include "kosm_bus_proto.h"
+#if __has_include("guesthouse_bus_proto.h")
+#include "guesthouse_bus_proto.h"
 #else
-#include "../../shared/kosm-bus-proto/include/kosm_bus_proto.h"
+#include "../../shared/guesthouse-bus-proto/include/guesthouse_bus_proto.h"
 #endif
 
-#define KOSM_VDEC_SHM_MAX_SLICE (64ULL << 20)
+#define GH_VDEC_SHM_MAX_SLICE (64ULL << 20)
 
 struct vdec_transport {
 	int sock_fd;
-	uint8_t preread[sizeof(struct kosm_vdec_shm_hello)];
+	uint8_t preread[sizeof(struct gh_vdec_shm_hello)];
 	size_t preread_pos;
 	size_t preread_len;
 	bool use_shm;
 	uint8_t *shm_base;
 	size_t shm_size;
-	struct kosm_ring_hdr *tx;
+	struct gh_ring_hdr *tx;
 	uint8_t *tx_data;
 	size_t tx_size;
-	struct kosm_ring_hdr *rx;
+	struct gh_ring_hdr *rx;
 	uint8_t *rx_data;
 	size_t rx_size;
 	int kick_rx_fd;
@@ -315,7 +315,7 @@ enum vdec_read {
 /* The guest's driver sets this word when a program opens the port and clears it when the program is
  * gone, after its last byte, and rings both times. One that never sets it does not tell. */
 static bool shm_guest_left(struct vdec_transport *io) {
-	const uint32_t *open = (const uint32_t *)(io->tx->svc_state + KOSM_STREAM_STATE_GUEST_CONN_OFF);
+	const uint32_t *open = (const uint32_t *)(io->tx->svc_state + GH_STREAM_STATE_GUEST_CONN_OFF);
 	if (__atomic_load_n(open, __ATOMIC_ACQUIRE) != 0) {
 		io->guest_tells = true;
 		return false;
@@ -327,7 +327,7 @@ static bool shm_guest_left(struct vdec_transport *io) {
 static enum vdec_read shm_read_some(struct vdec_transport *io, void *buf, size_t len, bool inside, int timeout_ms,
 				    size_t *got) {
 	uint8_t *dst = buf;
-	struct kosm_ring_hdr *tx = io->tx;
+	struct gh_ring_hdr *tx = io->tx;
 	const uint8_t *ring = io->tx_data;
 	const size_t cap = io->tx_size;
 	const size_t mask = cap - 1;
@@ -372,7 +372,7 @@ static enum vdec_read shm_read_some(struct vdec_transport *io, void *buf, size_t
 static bool shm_write_all(struct vdec_transport *io, const void *buf, size_t len) {
 	const uint8_t *src = buf;
 	size_t rem = len;
-	struct kosm_ring_hdr *rx = io->rx;
+	struct gh_ring_hdr *rx = io->rx;
 	uint8_t *ring = io->rx_data;
 	const size_t cap = io->rx_size;
 	const size_t mask = cap - 1;
@@ -389,9 +389,9 @@ static bool shm_write_all(struct vdec_transport *io, const void *buf, size_t len
 			tail = __atomic_load_n(&rx->tail, __ATOMIC_ACQUIRE);
 			if (head - tail >= cap) {
 				uint32_t st = __atomic_load_n(&rx->irq_state, __ATOMIC_ACQUIRE);
-				if (st == KOSM_IRQ_ALWAYS ||
-				    (st == KOSM_IRQ_ARMED &&
-				     __atomic_compare_exchange_n(&rx->irq_state, &st, KOSM_IRQ_FIRED, false,
+				if (st == GH_IRQ_ALWAYS ||
+				    (st == GH_IRQ_ARMED &&
+				     __atomic_compare_exchange_n(&rx->irq_state, &st, GH_IRQ_FIRED, false,
 								 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) {
 					__atomic_fetch_add(&rx->prod_kicks, 1u, __ATOMIC_RELAXED);
 					if (!shm_send_irq(io->irq_tx_fd)) {
@@ -418,9 +418,9 @@ static bool shm_write_all(struct vdec_transport *io, const void *buf, size_t len
 		__atomic_store_n(&rx->head, head, __ATOMIC_RELEASE);
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		uint32_t st = __atomic_load_n(&rx->irq_state, __ATOMIC_ACQUIRE);
-		if (st == KOSM_IRQ_ALWAYS ||
-		    (st == KOSM_IRQ_ARMED &&
-		     __atomic_compare_exchange_n(&rx->irq_state, &st, KOSM_IRQ_FIRED, false,
+		if (st == GH_IRQ_ALWAYS ||
+		    (st == GH_IRQ_ARMED &&
+		     __atomic_compare_exchange_n(&rx->irq_state, &st, GH_IRQ_FIRED, false,
 						 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) {
 			__atomic_fetch_add(&rx->prod_kicks, 1u, __ATOMIC_RELAXED);
 			if (!shm_send_irq(io->irq_tx_fd)) return false;
@@ -437,7 +437,7 @@ static bool vdec_transport_init(struct vdec_transport *io, int sock_fd) {
 	io->kick_rx_fd = -1;
 	io->irq_tx_fd = -1;
 
-	uint8_t buf[sizeof(struct kosm_vdec_shm_hello)];
+	uint8_t buf[sizeof(struct gh_vdec_shm_hello)];
 	union {
 		char buf[CMSG_SPACE(3 * sizeof(int))];
 		struct cmsghdr align;
@@ -496,11 +496,11 @@ static bool vdec_transport_init(struct vdec_transport *io, int sock_fd) {
 			}
 			got += (size_t)more;
 		}
-		struct kosm_vdec_shm_hello hello;
+		struct gh_vdec_shm_hello hello;
 		memcpy(&hello, buf, sizeof(hello));
-		if (hello.magic == KOSM_VDEC_SHM_MAGIC && hello.version == KOSM_VDEC_SHM_VERSION &&
-		    hello.slice_size >= KOSM_STREAM_VDEC_USED_SIZE &&
-		    hello.slice_size <= KOSM_VDEC_SHM_MAX_SLICE &&
+		if (hello.magic == GH_VDEC_SHM_MAGIC && hello.version == GH_VDEC_SHM_VERSION &&
+		    hello.slice_size >= GH_STREAM_VDEC_USED_SIZE &&
+		    hello.slice_size <= GH_VDEC_SHM_MAX_SLICE &&
 		    fds[0] >= 0 && fds[1] >= 0 && fds[2] >= 0) {
 			void *mapped = mmap(NULL, (size_t)hello.slice_size, PROT_READ | PROT_WRITE,
 					    MAP_SHARED, fds[0], 0);
@@ -519,16 +519,16 @@ static bool vdec_transport_init(struct vdec_transport *io, int sock_fd) {
 			io->use_shm = true;
 			io->shm_base = mapped;
 			io->shm_size = (size_t)hello.slice_size;
-			io->tx = (struct kosm_ring_hdr *)(io->shm_base + KOSM_STREAM_VDEC_TX_OFFSET);
-			io->tx_data = io->shm_base + KOSM_STREAM_VDEC_TX_OFFSET + KOSM_STREAM_RING_DATA_OFFSET;
-			io->tx_size = KOSM_STREAM_VDEC_TX_DATA_SIZE;
-			io->rx = (struct kosm_ring_hdr *)(io->shm_base + KOSM_STREAM_VDEC_RX_OFFSET);
-			io->rx_data = io->shm_base + KOSM_STREAM_VDEC_RX_OFFSET + KOSM_STREAM_RING_DATA_OFFSET;
-			io->rx_size = KOSM_STREAM_VDEC_RX_DATA_SIZE;
+			io->tx = (struct gh_ring_hdr *)(io->shm_base + GH_STREAM_VDEC_TX_OFFSET);
+			io->tx_data = io->shm_base + GH_STREAM_VDEC_TX_OFFSET + GH_STREAM_RING_DATA_OFFSET;
+			io->tx_size = GH_STREAM_VDEC_TX_DATA_SIZE;
+			io->rx = (struct gh_ring_hdr *)(io->shm_base + GH_STREAM_VDEC_RX_OFFSET);
+			io->rx_data = io->shm_base + GH_STREAM_VDEC_RX_OFFSET + GH_STREAM_RING_DATA_OFFSET;
+			io->rx_size = GH_STREAM_VDEC_RX_DATA_SIZE;
 			io->kick_rx_fd = fds[1];
 			io->irq_tx_fd = fds[2];
 			if (log_line())
-				fprintf(stderr, "guesthouse-vdec: connected via Kosm-Bus SHM (4 MiB isolated slice)\n");
+				fprintf(stderr, "guesthouse-vdec: connected via Guesthouse-Bus SHM (4 MiB isolated slice)\n");
 			return true;
 		}
 		for (size_t i = 0; i < 3; i++)

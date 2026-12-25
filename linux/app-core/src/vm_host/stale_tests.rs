@@ -33,7 +33,7 @@ fn a_native_start_takes_nothing_another_machines_guest_left_for_its_own() {
 
     // It ends at once: what matters is what was cleared before it ran.
     let vmm = scratch.program("bin/ends-at-once", "#!/bin/sh\nexit 1\n");
-    let binaries = NativeVmmBinaries { vmm, kosm_helper: None, nvfwd_worker: None, virgl_worker: None };
+    let binaries = NativeVmmBinaries { vmm, bus_helper: None, nvfwd_worker: None, virgl_worker: None };
     LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(binaries)).unwrap_err();
     assert_eq!(amd_says::read(run), None);
     assert_eq!(passt_remote_view_port(run), None);

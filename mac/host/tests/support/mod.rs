@@ -27,13 +27,13 @@ fn place_regular_exec(src: &Path, dst: &Path) {
 }
 
 /// Installs the stand-in native VMM (`fake_vmm`) as regular executable files inside `root/vmm/`
-/// alongside `guesthouse-kosm-helper` (and `guesthouse-fsd` if needed). Returns `guesthouse-vmm`.
+/// alongside `guesthouse-bus-helper` (and `guesthouse-fsd` if needed). Returns `guesthouse-vmm`.
 pub fn vmm_binary(root: &Path) -> PathBuf {
     let folder = root.join("vmm");
     fs::create_dir_all(&folder).unwrap();
     let src = Path::new(env!("CARGO_BIN_EXE_fake_vmm"));
     let vmm = folder.join("guesthouse-vmm");
-    let helper = folder.join("guesthouse-kosm-helper");
+    let helper = folder.join("guesthouse-bus-helper");
     let fsd = folder.join("guesthouse-fsd");
     place_regular_exec(src, &vmm);
     place_regular_exec(src, &helper);
@@ -48,9 +48,10 @@ pub fn graphics_process(root: &Path) -> PathBuf {
     let folder = root.join("graphics");
     fs::create_dir_all(&folder).unwrap();
     let program = folder.join("guesthouse-pvg-host");
-    if !program.exists() {
-        place_regular_exec(Path::new(env!("CARGO_BIN_EXE_fake_pvg_host")), &program);
-    }
+    // Copy rather than symlinking into `target/debug/`, so canonicalizing `pvg_host` as a
+    // sibling discovery hint cannot accidentally pick up a real `guesthouse-vmm` binary in
+    // `target/debug/` when a test exercises missing-VMM behavior.
+    place_regular_exec(Path::new(env!("CARGO_BIN_EXE_fake_pvg_host")), &program);
     fs::write(folder.join(guesthouse_core::launch::KOSM_DYLIB), b"").unwrap();
     program
 }

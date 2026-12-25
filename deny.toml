@@ -20,7 +20,7 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    # smoltcp and managed, used by Kosm-Net in guesthouse-kosm-bus-host.
+    # smoltcp and managed, used by Guesthouse-Net in guesthouse-bus-host.
     "0BSD",
     "ISC",
     "Unicode-3.0",

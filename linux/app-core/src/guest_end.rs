@@ -11,7 +11,9 @@
 use crate::context::Context;
 use crate::machine::Machine;
 use crate::monitor::{Command, MAIN_SOCKET, ask_with_listener};
-use crate::native_vmm::{KOSM_NET_PID_FILE, NET_HELPER_SOCKET};
+use crate::native_vmm::{
+    BUS_NET_PID_FILE, LEGACY_KOSM_NET_PID_FILE, LEGACY_NET_HELPER_SOCKET, NET_HELPER_SOCKET,
+};
 use crate::paths::notes_beside;
 use crate::processes::verified_noted_pid;
 use guesthouse_daemon::slot::Slot;
@@ -166,7 +168,7 @@ impl GuestEnd {
     /// Whether the helper was started with this very forward. That is as good as seeing the socket: the
     /// helper listens on every forward before it closes its files to others, ends if it can't, and has a
     /// descriptor of each listener that only the end of its process closes (`with_forwards_until_exit` in
-    /// `mac/kosm-bus-host/src/net/helper.rs`). While it lives, no other program can listen on that port.
+    /// `mac/guesthouse-bus-host/src/net/helper.rs`). While it lives, no other program can listen on that port.
     fn was_given(&self, helper: u32, port: u16) -> bool {
         let Ok(words) = fs::read(self.processes.join(helper.to_string()).join("cmdline")) else {
             return false;
@@ -177,18 +179,22 @@ impl GuestEnd {
     }
 
     /// Returns this slot's verified `net-helper` PID when its `(pid, start_time)` matches the
-    /// app-owned `<notes>/kosm-net.pid` note file AND its `/proc/<pid>/cmdline` references
-    /// `<run>/kosm-net.sock`.
+    /// app-owned `<notes>/bus-net.pid` (or legacy `<notes>/kosm-net.pid`) note file AND its
+    /// `/proc/<pid>/cmdline` references `<run>/bus-net.sock` (or legacy `<run>/kosm-net.sock`).
     fn verified_net_helper_pid(&self) -> Option<u32> {
-        let note_path = notes_beside(self.run_folder()).join(KOSM_NET_PID_FILE);
-        let pid = verified_noted_pid(&self.processes, &note_path)?;
+        let notes = notes_beside(self.run_folder());
+        let pid = verified_noted_pid(&self.processes, &notes.join(BUS_NET_PID_FILE))
+            .or_else(|| verified_noted_pid(&self.processes, &notes.join(LEGACY_KOSM_NET_PID_FILE)))?;
         let expected_sock = self.run_folder().join(NET_HELPER_SOCKET);
         let expected_bytes = expected_sock.as_os_str().as_encoded_bytes();
+        let legacy_sock = self.run_folder().join(LEGACY_NET_HELPER_SOCKET);
+        let legacy_bytes = legacy_sock.as_os_str().as_encoded_bytes();
         let data = fs::read(self.processes.join(pid.to_string()).join("cmdline")).ok()?;
         let words: Vec<&[u8]> = data.split(|byte| *byte == 0).collect();
-        let names_net_sock = words
-            .windows(2)
-            .any(|pair| (pair[0] == b"--socket" || pair[0] == b"--sock") && pair[1] == expected_bytes);
+        let names_net_sock = words.windows(2).any(|pair| {
+            (pair[0] == b"--socket" || pair[0] == b"--sock")
+                && (pair[1] == expected_bytes || pair[1] == legacy_bytes)
+        });
         names_net_sock.then_some(pid)
     }
 }
@@ -502,7 +508,7 @@ mod tests {
 
     /// Starts a minimal native `vmm.sock` server replying `ok` to `status` and sets up fake `/proc`
     /// for the VMM listener (with NO open TCP sockets of its own) and a separate child process
-    /// playing `guesthouse-kosm-helper net-helper`.
+    /// playing `guesthouse-bus-helper net-helper`.
     #[test]
     fn native_vmm_discovers_port_via_vmm_sock_and_authenticates_verified_net_helper_pid() {
         use crate::native_vmm::{NATIVE_FORWARDS_FILE, NativeForward, NativeForwardsNote};
@@ -568,7 +574,7 @@ mod tests {
             fs::write(
                 dir.join("cmdline"),
                 format!(
-                    "/usr/libexec/guesthouse/guesthouse-kosm-helper\0net-helper\0--detached\0--socket\0{}\0\
+                    "/usr/libexec/guesthouse/guesthouse-bus-helper\0net-helper\0--detached\0--socket\0{}\0\
                      --hostfwd\0{forward}\0",
                     sock_arg.display()
                 ),
@@ -589,12 +595,12 @@ mod tests {
             fs::write(run.join(NATIVE_FORWARDS_FILE), serde_json::to_vec(&note).unwrap()).unwrap();
         };
 
-        // 1. Happy path: verified `(pid, start_time)` in `<notes>/kosm-net.pid` + matching `<run>/kosm-net.sock`.
+        // 1. Happy path: verified `(pid, start_time)` in `<notes>/bus-net.pid` + matching `<run>/bus-net.sock`.
         let (helper, port) = other_listener();
         let helper_pid = helper.id();
         let started = setup_helper_proc(helper_pid, &run.join(NET_HELPER_SOCKET));
         write_fwds(port, helper_pid, started);
-        fs::write(notes.join(KOSM_NET_PID_FILE), format!("{helper_pid} {started}\n")).unwrap();
+        fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper_pid} {started}\n")).unwrap();
 
         let mut stream = GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).unwrap();
         stream.write_all(b"native-ok").unwrap();
@@ -607,7 +613,7 @@ mod tests {
         let helper2_pid = helper2.id();
         let started2 = setup_helper_proc(helper2_pid, &run.join(NET_HELPER_SOCKET));
         write_fwds(port2, helper2_pid, started2);
-        fs::write(notes.join(KOSM_NET_PID_FILE), format!("{helper2_pid} {}\n", started2 + 1)).unwrap();
+        fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper2_pid} {}\n", started2 + 1)).unwrap();
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said2 = String::from_utf8(helper2.wait_with_output().unwrap().stdout).unwrap();
         assert!(said2.contains("heard 0\n"), "mismatched start_time must send nothing: {said2}");
@@ -615,20 +621,20 @@ mod tests {
         // 3. Wrong `--socket` path in cmdline (different slot) fails closed and sends 0 bytes.
         let (helper3, port3) = other_listener();
         let helper3_pid = helper3.id();
-        let started3 = setup_helper_proc(helper3_pid, &scratch.path("other-slot/kosm-net.sock"));
+        let started3 = setup_helper_proc(helper3_pid, &scratch.path("other-slot/bus-net.sock"));
         write_fwds(port3, helper3_pid, started3);
-        fs::write(notes.join(KOSM_NET_PID_FILE), format!("{helper3_pid} {started3}\n")).unwrap();
+        fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper3_pid} {started3}\n")).unwrap();
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said3 = String::from_utf8(helper3.wait_with_output().unwrap().stdout).unwrap();
         assert!(said3.contains("heard 0\n"), "wrong socket path must send nothing: {said3}");
 
-        // 4. Rogue `kosm-net.pid` dropped inside `<run>/` (not `<notes>/`) is ignored.
+        // 4. Rogue `bus-net.pid` dropped inside `<run>/` (not `<notes>/`) is ignored.
         let (helper4, port4) = other_listener();
         let helper4_pid = helper4.id();
         let started4 = setup_helper_proc(helper4_pid, &run.join(NET_HELPER_SOCKET));
         write_fwds(port4, helper4_pid, started4);
-        let _ = fs::remove_file(notes.join(KOSM_NET_PID_FILE));
-        fs::write(run.join(KOSM_NET_PID_FILE), format!("{helper4_pid} {started4}\n")).unwrap();
+        let _ = fs::remove_file(notes.join(BUS_NET_PID_FILE));
+        fs::write(run.join(BUS_NET_PID_FILE), format!("{helper4_pid} {started4}\n")).unwrap();
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said4 = String::from_utf8(helper4.wait_with_output().unwrap().stdout).unwrap();
         assert!(said4.contains("heard 0\n"), "run-folder pid note must never be trusted: {said4}");
@@ -642,7 +648,7 @@ mod tests {
             let word = if forward == 0 { format!("tcp:1:{AGENT}") } else { format!("tcp:{port}:{forward}") };
             let started = setup_helper(pid, &run.join(NET_HELPER_SOCKET), &word);
             write_fwds(port, pid, started);
-            fs::write(notes.join(KOSM_NET_PID_FILE), format!("{pid} {started}\n")).unwrap();
+            fs::write(notes.join(BUS_NET_PID_FILE), format!("{pid} {started}\n")).unwrap();
             let connected = GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2));
             assert_eq!(connected.is_ok(), reached, "{word}: {connected:?}");
             if let Ok(mut stream) = connected {

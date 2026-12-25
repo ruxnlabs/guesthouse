@@ -123,7 +123,7 @@ fn windows11_x64_defaults_and_usb_helper_strict_sandbox_eligibility() {
         "/tmp/win11-run/win11.raw",
         "--tpm-builtin",
         "1",
-        "--kosm-bus",
+        "--guesthouse-bus",
         "input+stream+fs+net+audio",
         "--fs-supervisor-sock",
         "/tmp/win11-run/fsd-sup.sock",
