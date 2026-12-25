@@ -184,6 +184,18 @@ fn osmose_open_maps_shared_and_mac_folders_refuses_escapes_and_launches_silently
         map_guest_files(&app.machines[0], &app.machines_dir(), None, &[escape_link.to_string_lossy().into()])
             .is_err()
     );
+    // Reject filenames containing backslashes or quotes (prevents Windows CommandLineToArgvW quote escapes).
+    let backslash_file = sub.join(r"bad\name.txt");
+    std::fs::write(&backslash_file, "x").unwrap();
+    assert!(
+        map_guest_files(
+            &app.machines[0],
+            &app.machines_dir(),
+            None,
+            &[backslash_file.to_string_lossy().into()],
+        )
+        .is_err()
+    );
 
     // End-to-end silent OsmoseOpen forwards open:notepad.exe\n"Z:\Projects\notes.txt" over apps.ctl.
     let run = support.join("Run/win11");

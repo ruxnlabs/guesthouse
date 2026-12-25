@@ -12,6 +12,9 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+static LIST_LOCK: Mutex<()> = Mutex::new(());
 
 const MAX_BYTES: u64 = 512 * 1024;
 const MAX_ENTRIES: usize = 128;
@@ -167,6 +170,7 @@ pub fn change(app: &mut App, entry: &MachineEntry, machine: String, key: String,
         work::Key::Machine(machine.clone()),
         work::Kind::MacShortcut,
         move || {
+            let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut list = List::read(&support, &machine)?;
             list.change(&support, &root?, key, program, &run, register)
         },
@@ -179,9 +183,13 @@ pub fn change(app: &mut App, entry: &MachineEntry, machine: String, key: String,
 
 // Read the receipt before the machine moves to the Trash. A failed move changes nothing.
 pub fn cleanup(app: &App, id: &str) -> impl FnOnce(&mut App) + use<> {
-    let list = List::read(&app.support_dir, id);
+    let list = {
+        let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        List::read(&app.support_dir, id)
+    };
     move |app| {
         let result = list.and_then(|mut list| {
+            let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if list.programs.is_empty() {
                 return Ok(());
             }
@@ -256,7 +264,7 @@ pub(crate) fn map_guest_files(
             for comp in rel.components() {
                 let Component::Normal(seg) = comp else { return None };
                 let s = seg.to_str()?;
-                if s.is_empty() || s.contains('"') || s.chars().any(char::is_control) {
+                if s.is_empty() || s.contains(['"', '\\']) || s.chars().any(char::is_control) {
                     return None;
                 }
                 parts.push(s.to_owned());
@@ -348,6 +356,7 @@ pub(crate) fn sync_icons_now(
     targets: &HashMap<String, String>,
     register: bool,
 ) -> io::Result<usize> {
+    let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = List::read(support, machine)?;
     let mut updated = 0usize;
     for (key, receipt) in &mut list.programs {

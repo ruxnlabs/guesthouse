@@ -56,7 +56,7 @@ fn app_windows_launch_budget_includes_queued_and_unanswered_requests() {
         session.launch(req.clone(), false).unwrap();
     }
     assert!(session.launch(req.clone(), false).is_err());
-    for request in std::mem::take(&mut session.pending) {
+    for (request, _) in std::mem::take(&mut session.pending) {
         session.ask(request).unwrap();
     }
     assert!(session.launch(req.clone(), false).is_err());
@@ -137,15 +137,16 @@ fn app_windows_saved_menu_launch_needs_a_current_catalog_id_and_ignores_target()
     let (socket, peer) = UnixStream::pair().unwrap();
     let mut reader = BufReader::new(peer);
     let mut session = Session::new(socket, program("menu:Tools/Editor").unwrap());
-    session.start_program(session.pending[0].clone()).unwrap();
+    let (req, args) = session.pending[0].clone();
+    session.start_program(req, args).unwrap();
     let line = control::record(&mut reader, 1024).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&line).unwrap(),
         json!({"t":"apps","n":1,"icons":false})
     );
-    let id = session.catalog.remove(&1).unwrap();
+    let (id, args) = session.catalog.remove(&1).unwrap();
     let answer = |apps| cells::Answer { re: 1, ok: true, error: String::new(), apps: Some(apps), icon: None };
-    assert!(session.launch_from_catalog(&id, answer(vec![])).unwrap().unwrap().contains("no longer"));
+    assert!(session.launch_from_catalog(&id, args.clone(), answer(vec![])).unwrap().unwrap().contains("no longer"));
     assert!(session.launches.is_empty());
     let app = cells::App {
         id: id.clone(),
@@ -154,7 +155,7 @@ fn app_windows_saved_menu_launch_needs_a_current_catalog_id_and_ignores_target()
         icon: String::new(),
         minor: false,
     };
-    assert!(session.launch_from_catalog(&id, answer(vec![app])).unwrap().is_none());
+    assert!(session.launch_from_catalog(&id, args, answer(vec![app])).unwrap().is_none());
     let line = control::record(&mut reader, 1024).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&line).unwrap(),
@@ -370,16 +371,17 @@ fn packaged_entry_launched_only_after_fresh_catalog_match() {
     let mut reader = BufReader::new(peer);
     let aumid = "aumid:Contoso.Editor_8wekyb3d8bbwe!App";
     let mut session = Session::new(socket, program(&format!("menu:{aumid}")).unwrap());
-    session.start_program(session.pending[0].clone()).unwrap();
+    let (req, args) = session.pending[0].clone();
+    session.start_program(req, args).unwrap();
     let line = control::record(&mut reader, 1024).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&line).unwrap(),
         json!({"t":"apps","n":1,"icons":false})
     );
-    let id = session.catalog.remove(&1).unwrap();
+    let (id, args) = session.catalog.remove(&1).unwrap();
     let answer = |apps| cells::Answer { re: 1, ok: true, error: String::new(), apps: Some(apps), icon: None };
     // Missing from fresh catalog: refused.
-    assert!(session.launch_from_catalog(&id, answer(vec![])).unwrap().unwrap().contains("no longer"));
+    assert!(session.launch_from_catalog(&id, args.clone(), answer(vec![])).unwrap().unwrap().contains("no longer"));
     // Exact fresh catalog match: launched by opaque app id, never by target.
     let app = cells::App {
         id: aumid.into(),
@@ -388,7 +390,7 @@ fn packaged_entry_launched_only_after_fresh_catalog_match() {
         icon: String::new(),
         minor: false,
     };
-    assert!(session.launch_from_catalog(&id, answer(vec![app])).unwrap().is_none());
+    assert!(session.launch_from_catalog(&id, args, answer(vec![app])).unwrap().is_none());
     let line = control::record(&mut reader, 1024).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&line).unwrap(),
@@ -821,14 +823,16 @@ fn app_windows_open_command_passes_document_args_for_builtins_and_verified_start
     let (socket, peer) = UnixStream::pair().unwrap();
     let mut reader = BufReader::new(peer);
     let cmd = "open:menu:Tools/Editor\n\"Z:\\Docs\\note.txt\"";
-    let mut session = Session::new(socket, program(cmd).unwrap());
-    session.queue_menu_args(cmd);
-    session.start_program(session.pending[0].clone()).unwrap();
+    let (req, args) = program_command(cmd).unwrap();
+    let mut session = Session::new_with_args(socket, req, args);
+    let (first_req, first_args) = session.pending.remove(0);
+    session.start_program(first_req, first_args).unwrap();
     let ask_apps = control::record(&mut reader, 1024).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&ask_apps).unwrap(),
         json!({"t":"apps","n":1,"icons":false})
     );
+    let (id, args) = session.catalog.remove(&1).unwrap();
     let answer = cells::Answer {
         re: 1,
         ok: true,
@@ -842,11 +846,31 @@ fn app_windows_open_command_passes_document_args_for_builtins_and_verified_start
         }]),
         icon: None,
     };
-    assert_eq!(session.launch_from_catalog("Tools/Editor", answer).unwrap(), None);
+    assert_eq!(session.launch_from_catalog(&id, args, answer.clone()).unwrap(), None);
     let launched = control::record(&mut reader, 1024).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&launched).unwrap(),
         json!({"t":"launch","n":2,"path":r"C:\Tools\editor.exe","args":"\"Z:\\Docs\\note.txt\""})
+    );
+
+    // A failed catalog lookup for a document launch must never leak args into a subsequent plain launch.
+    let (fail_req, fail_args) = program_command(cmd).unwrap();
+    session.start_program(fail_req, fail_args).unwrap();
+    let _ = control::record(&mut reader, 1024).unwrap();
+    let (fail_id, fail_args) = session.catalog.remove(&3).unwrap();
+    let failed = cells::Answer { re: 3, ok: false, error: "err".into(), apps: None, icon: None };
+    assert!(session.launch_from_catalog(&fail_id, fail_args, failed).unwrap().is_some());
+
+    let (plain_req, plain_args) = program_command("menu:Tools/Editor").unwrap();
+    session.start_program(plain_req, plain_args).unwrap();
+    let _ = control::record(&mut reader, 1024).unwrap();
+    let (plain_id, plain_args) = session.catalog.remove(&4).unwrap();
+    assert!(plain_args.is_empty());
+    assert_eq!(session.launch_from_catalog(&plain_id, plain_args, answer).unwrap(), None);
+    let plain_launched = control::record(&mut reader, 1024).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&plain_launched).unwrap(),
+        json!({"t":"launch","n":5,"app":"Tools/Editor"})
     );
 }
 
