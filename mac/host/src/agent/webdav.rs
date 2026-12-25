@@ -25,6 +25,7 @@ const READY: Duration = Duration::from_secs(5);
 pub(super) struct Server {
     dir: PathBuf,
     current: Arc<Mutex<Option<Pid>>>,
+    _bridge: super::webdav_bridge::BridgeGuard,
 }
 
 fn clean(dir: &Path) {
@@ -121,7 +122,8 @@ pub(super) fn start(launch: &Launch) -> Result<Option<Server>, String> {
         format!("Cannot start the shared folder server: {e}. See {LOG}.")
     })?;
     let current = Arc::new(Mutex::new(Some(pid)));
-    let server = Server { dir: dir.clone(), current: Arc::clone(&current) };
+    let bridge = super::webdav_bridge::start(&dir, dir.join(WEBDAV_SOCKET));
+    let server = Server { dir: dir.clone(), current: Arc::clone(&current), _bridge: bridge };
     thread::spawn(move || {
         let mut restarts = Vec::new();
         while let Ok(status) = child.wait() {

@@ -387,7 +387,9 @@ public static class GhVioPort {
                     string path = remote.ToString();
                     if (path.StartsWith(@"\\10.0.2.4\", StringComparison.OrdinalIgnoreCase) ||
                         path.StartsWith(@"\\10.0.2.4@80\", StringComparison.OrdinalIgnoreCase) ||
-                        path.StartsWith("http://10.0.2.4/", StringComparison.OrdinalIgnoreCase)) return "ready";
+                        path.StartsWith("http://10.0.2.4/", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith(@"\\127.0.0.1@41980\", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith("http://127.0.0.1:41980/", StringComparison.OrdinalIgnoreCase)) return "ready";
                 }
             }
         } finally { CloseHandle(token); }
@@ -413,6 +415,10 @@ public static class GhVioPort {
 Add-Type -Language CSharp -TypeDefinition @'
 "#,
     include_str!("win_mem_trim.cs"),
+    r#"'@
+Add-Type -Language CSharp -TypeDefinition @'
+"#,
+    include_str!("win_share_bridge.cs"),
     r#"'@
 $logPath = 'C:\ProgramData\Guesthouse\agent.log'
 function Write-AgentLog([string]$msg) {
@@ -685,6 +691,7 @@ if ($GpuBusy) {
 }
 
 New-Item -ItemType Directory -Force -Path $dropRoot | Out-Null
+try { [GhShareBridge]::StartBackground() } catch { Write-AgentLog 'share bridge start failed' }
 Write-AgentLog 'agent starting'
 while ($true) {
     $stream = $null
@@ -848,6 +855,9 @@ mod tests {
         assert!(WIN_AGENT_SCRIPT.contains("SeIncreaseQuotaPrivilege"));
         assert!(WIN_AGENT_SCRIPT.contains("MemoryPurgeStandbyList"));
         assert!(WIN_AGENT_SCRIPT.contains("MemoryEmptyWorkingSets"));
+        assert!(WIN_AGENT_SCRIPT.contains("[GhShareBridge]::StartBackground()"));
+        assert!(WIN_AGENT_SCRIPT.contains(r"\\.\KosmShare"));
+        assert!(WIN_AGENT_SCRIPT.contains("IPAddress.Loopback"));
     }
 
     #[test]

@@ -72,8 +72,9 @@ impl Agent {
                 if machine.shared_folder_virtiofs {
                     return Err("VirtIO-FS requires a Linux guest.".into());
                 }
-                if launch.network.mode != crate::network::NetworkMode::Nat {
-                    return Err("Windows shared folders require NAT networking.".into());
+                let has_kosm_stream = launch.kosm_bus && launch.kosm_bus_services.stream;
+                if launch.network.mode != crate::network::NetworkMode::Nat && !has_kosm_stream {
+                    return Err("Windows shared folders require NAT networking or Kosm-Bus stream.".into());
                 }
                 let program = match share_program.filter(|path| !path.is_empty()) {
                     Some(path) => PathBuf::from(path),
@@ -389,5 +390,36 @@ mod tests {
             lin_fs_launch.shared_folder,
             Some(SharedFolder { way: ShareWay::VirtioFs { iothread: true, .. }, .. })
         ));
+
+        // 4. Windows shared folders work in Bridged and Offline modes over Kosm-Bus stream
+        //    (without emitting NAT-only --net-guestfwd), and fail cleanly when Kosm-Bus stream is off.
+        for mode in [crate::network::NetworkMode::Bridged, crate::network::NetworkMode::None] {
+            let mut non_nat = win.launch.clone().unwrap();
+            non_nat.network.mode = mode;
+            if mode == crate::network::NetworkMode::Bridged {
+                non_nat.network.bridge_interface = Some("en0".into());
+            }
+            non_nat.kosm_bus = true;
+            non_nat.kosm_bus_services.stream = true;
+            agent
+                .resolve_shared_folder_native_with_home(&win, &fake_vmm, None, None, Some(&home), &mut non_nat)
+                .unwrap();
+            assert!(matches!(non_nat.shared_folder, Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })));
+            let non_nat_args = crate::vmm::native::NativeLaunch::new(
+                &non_nat,
+                &non_nat.run_dir,
+                None,
+                non_nat.kosm_bus_services,
+            )
+            .command_args();
+            assert!(!non_nat_args.iter().any(|a| a == "--net-guestfwd"), "{non_nat_args:?}");
+        }
+        let mut no_stream = win.launch.clone().unwrap();
+        no_stream.network.mode = crate::network::NetworkMode::None;
+        no_stream.kosm_bus = false;
+        let err = agent
+            .resolve_shared_folder_native_with_home(&win, &fake_vmm, None, None, Some(&home), &mut no_stream)
+            .unwrap_err();
+        assert!(err.contains("Kosm-Bus stream"), "{err}");
     }
 }

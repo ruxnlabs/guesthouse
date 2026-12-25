@@ -12,7 +12,8 @@ use std::time::Duration;
 use guesthouse_hvf_sys::{Vm, VmConfig};
 use guesthouse_kosm_bus_proto::{
     KOSM_DROP_SPACE_WAKE_FILE, KOSM_INPUT_SHM_FILE, KOSM_INPUT_WAKE_FILE, KOSM_STREAM_AGENT_SOCK,
-    KOSM_STREAM_APPS_SOCK, KOSM_STREAM_CLIP_SOCK, KOSM_STREAM_SHM_FILE, KOSM_STREAM_VDEC_SOCK,
+    KOSM_STREAM_APPS_SOCK, KOSM_STREAM_CLIP_SOCK, KOSM_STREAM_SHARE_SOCK, KOSM_STREAM_SHM_FILE,
+    KOSM_STREAM_VDEC_SOCK,
     KOSM_STREAM_WAKE_FILE,
 };
 use kosm_bus_host::{
@@ -848,6 +849,7 @@ fn collect_strict_unlink_paths(
             paths.push(cfg.run_dir.join(KOSM_STREAM_AGENT_SOCK));
             paths.push(cfg.run_dir.join(KOSM_STREAM_CLIP_SOCK));
             paths.push(cfg.run_dir.join(KOSM_STREAM_APPS_SOCK));
+            paths.push(cfg.run_dir.join(KOSM_STREAM_SHARE_SOCK));
             paths.push(cfg.run_dir.join(KOSM_STREAM_VDEC_SOCK));
         }
     }

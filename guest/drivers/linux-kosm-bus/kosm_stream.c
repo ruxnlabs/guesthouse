@@ -118,6 +118,18 @@ static const struct kosm_stream_spec kosm_stream_specs[KOSM_STREAM_CH_COUNT] = {
 		.tx_db_queue  = KOSM_STREAM_CH_APPS * 2u,
 		.rx_db_queue  = KOSM_STREAM_CH_APPS * 2u + 1u,
 	},
+	[KOSM_STREAM_CH_SHARE] = {
+		.name         = "share",
+		.ch_id        = KOSM_STREAM_CH_SHARE,
+		.bar4_base    = KOSM_BUS_BAR4_STREAM_OFFSET,
+		.tx_rel_off   = KOSM_STREAM_SHARE_TX_OFFSET,
+		.tx_data_size = KOSM_STREAM_SHARE_TX_DATA_SIZE,
+		.rx_rel_off   = KOSM_STREAM_SHARE_RX_OFFSET,
+		.rx_data_size = KOSM_STREAM_SHARE_RX_DATA_SIZE,
+		.msix_vec     = KOSM_BUS_MSIX_STREAM_SHARE,
+		.tx_db_queue  = KOSM_STREAM_CH_SHARE * 2u,
+		.rx_db_queue  = KOSM_STREAM_CH_SHARE * 2u + 1u,
+	},
 };
 
 struct kosm_stream_dev;
