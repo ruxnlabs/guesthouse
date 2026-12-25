@@ -25,7 +25,8 @@ pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// refuses `power` while a program holds shutdowns back. A driver package brings only a newer one.
 pub const HELPER_VERSION: u64 = 7;
 /// Windows helper 5 writes dropped files to the signed-in user's Desktop under that user's token
-/// with CREATE_NEW (4 reported tools health, renewed per-port access and checked the Lean directory).
+/// with CREATE_NEW and adds memory-pressure cache/working-set trimming (`trim_caches`) (4 reported
+/// tools health, renewed per-port access and checked the Lean directory).
 pub const WINDOWS_HELPER_VERSION: u64 = 5;
 /// The first Linux helper that takes `power`.
 pub const LINUX_POWER_HELPER: u64 = 5;
@@ -33,8 +34,11 @@ pub const LINUX_POWER_HELPER: u64 = 5;
 pub const WINDOWS_POWER_HELPER: u64 = 6;
 /// The first Linux helper that takes `trim_caches`.
 pub const LINUX_TRIM_CACHES_HELPER: u64 = 6;
+/// The first Windows helper that takes `trim_caches`.
+pub const WINDOWS_TRIM_CACHES_HELPER: u64 = 5;
 // Until a Windows helper takes `power`, one that said so would be asked and never do it.
 const _: () = assert!(WINDOWS_POWER_HELPER > WINDOWS_HELPER_VERSION);
+const _: () = assert!(WINDOWS_TRIM_CACHES_HELPER <= WINDOWS_HELPER_VERSION);
 const _: () = assert!(LINUX_POWER_HELPER <= HELPER_VERSION && LINUX_TRIM_CACHES_HELPER <= HELPER_VERSION);
 /// One deadline covers detection, scheduling and confirmation after resume.
 pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -322,7 +326,7 @@ pub enum TrimAsk {
 pub fn takes_trim_caches(guest: &str, version: u64) -> bool {
     match guest {
         "linux" => version >= LINUX_TRIM_CACHES_HELPER,
-        "windows" => false,
+        "windows" => version >= WINDOWS_TRIM_CACHES_HELPER,
         _ => true,
     }
 }
@@ -903,7 +907,10 @@ mod tests {
             takes_trim_caches("linux", LINUX_TRIM_CACHES_HELPER)
                 && !takes_trim_caches("linux", LINUX_TRIM_CACHES_HELPER - 1)
         );
-        assert!(!takes_trim_caches("windows", 99));
+        assert!(
+            takes_trim_caches("windows", WINDOWS_TRIM_CACHES_HELPER)
+                && !takes_trim_caches("windows", WINDOWS_TRIM_CACHES_HELPER - 1)
+        );
         assert!(LINUX_AGENT_SCRIPT.contains(&format!("HELPER_VERSION = {HELPER_VERSION}")));
         assert!(LINUX_AGENT_SCRIPT.contains("if op == \"power\":"));
         assert!(LINUX_AGENT_SCRIPT.contains("if op == \"trim_caches\":"));

@@ -5,15 +5,35 @@
 //! `DispatchSource.makeMemoryPressureSource` and periodic 30 s sustained-pressure polls into
 //! `guesthouse_agent_memory_pressure`. The callback returns immediately; background threads send
 //! bounded (`<= 2 s`) non-blocking `trim_caches` requests (never synchronous `compact_memory`)
-//! to running Linux VMs with `memory_give_back: true`, enforcing per-VM cooldowns and skipping
-//! older helpers gracefully without error.
+//! to eligible running Linux (`memory_give_back: true`) and Windows (default on, opt-out via
+//! `memory_reclaim: false` or `GUESTHOUSE_WINDOWS_MEMORY_RECLAIM=0`) VMs, enforcing per-VM
+//! cooldowns and skipping older helpers gracefully without error.
 
 use super::{Agent, Slot, Status, lock};
 use crate::guest_channel::{self, TrimAsk, TrimLevel, TrimReport};
 use crate::{launch, store};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Global opt-out for Windows guest memory-pressure trimming (`0`/`false`/`off` disables).
+const WINDOWS_MEMORY_RECLAIM_ENV: &str = "GUESTHOUSE_WINDOWS_MEMORY_RECLAIM";
+
+fn windows_reclaim_enabled(machine_folder: &Path) -> bool {
+    if std::env::var(WINDOWS_MEMORY_RECLAIM_ENV).ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    }) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(machine_folder.join(store::MACHINE_FILE)) else {
+        return true;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    json.get("memory_reclaim").and_then(serde_json::Value::as_bool).unwrap_or(true)
+}
 
 /// FFI pressure level matching `GUESTHOUSE_MEMORY_PRESSURE_WARNING`.
 pub const PRESSURE_WARNING: u32 = 1;
@@ -169,8 +189,8 @@ impl Agent {
             return Err("expected warn or critical".into());
         };
         let machine = store::find(&self.shared.config.machines, id)?;
-        if machine.kind != launch::LINUX {
-            return Err("trim_caches is only supported for Linux machines.".into());
+        if !matches!(machine.kind.as_str(), launch::LINUX | launch::WINDOWS) {
+            return Err("trim_caches is only supported for Linux and Windows machines.".into());
         }
         let status = lock(&self.shared.slots).get(id).map(Slot::status).unwrap_or(Status::Stopped);
         if status != Status::Running {
@@ -208,8 +228,12 @@ impl Agent {
         };
         let mut handles = Vec::new();
         for (id, run) in candidates {
-            let eligible = store::find(&self.shared.config.machines, &id)
-                .is_ok_and(|m| m.kind == launch::LINUX && m.memory_give_back);
+            let eligible = store::find(&self.shared.config.machines, &id).is_ok_and(|m| match m.kind.as_str()
+            {
+                launch::LINUX => m.memory_give_back,
+                launch::WINDOWS => windows_reclaim_enabled(Path::new(&m.folder)),
+                _ => false,
+            });
             if !eligible {
                 continue;
             }
@@ -365,15 +389,30 @@ mod tests {
     }
 
     #[test]
-    fn dispatcher_targets_only_running_linux_vms_with_memory_give_back() {
+    fn dispatcher_targets_eligible_running_linux_and_windows_vms() {
         let (_dir, agent) = world(Some("1"));
-        let eligible = add_vm(&agent, "lin-on", "linux", Status::Running, true);
+        let eligible_lin = add_vm(&agent, "lin-on", "linux", Status::Running, true);
         let no_balloon = add_vm(&agent, "lin-off", "linux", Status::Running, false);
         let paused = add_vm(&agent, "lin-paused", "linux", Status::Paused, true);
-        let windows = add_vm(&agent, "win", "windows", Status::Running, true);
+        let eligible_win = add_vm(&agent, "win-on", "windows", Status::Running, false);
+        let opt_out_win = add_vm(&agent, "win-off", "windows", Status::Running, false);
+        let opt_out_path = agent.shared.config.machines.join("win-off").join(store::MACHINE_FILE);
+        std::fs::write(
+            &opt_out_path,
+            json!({
+                "name": "win-off",
+                "kind": "windows",
+                "disk": "disk.img",
+                "cores": 2,
+                "memory_mb": 4096,
+                "memory_reclaim": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
 
-        let guest = thread::spawn(move || {
-            let (mut stream, _) = eligible.accept().unwrap();
+        let guest_lin = thread::spawn(move || {
+            let (mut stream, _) = eligible_lin.accept().unwrap();
             let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
             let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             assert_eq!(hello["op"], "hello");
@@ -386,14 +425,29 @@ mod tests {
             )
             .unwrap();
         });
+        let guest_win = thread::spawn(move || {
+            let (mut stream, _) = eligible_win.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(hello["op"], "hello");
+            writeln!(stream, r#"{{"ok":true,"guest":"windows","version":5}}"#).unwrap();
+            let trim: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(trim, json!({ "op": "trim_caches", "level": "warn" }));
+            writeln!(
+                stream,
+                r#"{{"ok":true,"level":"warn","throttled":false,"compacted":false,"freed_kib":262144,"mem_available_kib":2097152,"cached_kib":131072}}"#
+            )
+            .unwrap();
+        });
 
         let reply: Response =
             serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"debug_pressure","level":"warn"}"#))
                 .unwrap();
         assert!(reply.ok, "{reply:?}");
-        guest.join().unwrap();
+        guest_lin.join().unwrap();
+        guest_win.join().unwrap();
 
-        for listener in [no_balloon, paused, windows] {
+        for listener in [no_balloon, paused, opt_out_win] {
             untouched(&listener);
         }
     }
@@ -490,7 +544,8 @@ mod tests {
 
         let (_dir, agent) = world(Some("1"));
         let _stopped = add_vm(&agent, "off", "linux", Status::Stopped, true);
-        let _win = add_vm(&agent, "win", "windows", Status::Running, false);
+        let win_v4 = add_vm(&agent, "win", "windows", Status::Running, false);
+        let _other = add_vm(&agent, "bsd", "freebsd", Status::Running, false);
         assert!(
             agent
                 .handle(r#"{"v":1,"id":2,"op":"trim_caches","machine":"off","level":"warn"}"#)
@@ -498,9 +553,21 @@ mod tests {
         );
         assert!(
             agent
-                .handle(r#"{"v":1,"id":3,"op":"trim_caches","machine":"win","level":"warn"}"#)
-                .contains("Linux")
+                .handle(r#"{"v":1,"id":3,"op":"trim_caches","machine":"bsd","level":"warn"}"#)
+                .contains("Linux and Windows")
         );
+        let g = thread::spawn(move || {
+            let (mut stream, _) = win_v4.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let _ = lines.next();
+            writeln!(stream, r#"{{"ok":true,"guest":"windows","version":4}}"#).unwrap();
+        });
+        assert!(
+            agent
+                .handle(r#"{"v":1,"id":5,"op":"trim_caches","machine":"win","level":"warn"}"#)
+                .contains("does not support trim_caches")
+        );
+        g.join().unwrap();
         assert!(
             agent
                 .handle(r#"{"v":1,"id":4,"op":"trim_caches","machine":"off","level":"normal"}"#)
