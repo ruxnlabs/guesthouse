@@ -304,8 +304,11 @@ fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool) {
     let mut dirs = Vec::new();
     let mut redirected = false;
     let mut add_dir = |dir: PathBuf| {
-        if std::fs::create_dir_all(&dir).is_ok() && !dirs.contains(&dir) {
-            dirs.push(dir);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
+            if !dirs.contains(&resolved) {
+                dirs.push(resolved);
+            }
         }
     };
 

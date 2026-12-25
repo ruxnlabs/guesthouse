@@ -16,11 +16,13 @@
 
 #[path = "aml_power.rs"]
 mod aml_power;
+#[path = "aml_tpm.rs"]
+mod aml_tpm;
 
 use crate::acpi::{AcpiConfig, Arm64HypervAcpiConfig};
 use crate::layout::{
     ACPI_GED_BASE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011, IpaLayout, PCIE_MMIO32_BASE,
-    PCIE_MMIO32_SIZE, PL011_BASE, PL011_SIZE, TPM_CRB_BASE, TPM_CRB_SIZE,
+    PCIE_MMIO32_SIZE, PL011_BASE, PL011_SIZE,
 };
 
 // AML opcode constants (ACPI 6.4 Section 20.2 / 20.3).
@@ -748,21 +750,6 @@ fn build_ged_device() -> Vec<u8> {
     )
 }
 
-fn build_tpm_device() -> Vec<u8> {
-    let crs = aml_resource_template(&[aml_memory32_fixed(true, TPM_CRB_BASE as u32, TPM_CRB_SIZE as u32)]);
-    aml_device(
-        "TPM0",
-        &[
-            aml_name_decl("_HID", &aml_string("MSFT0101")),
-            aml_name_decl("_CID", &aml_string("MSFT0101")),
-            aml_name_decl("_STR", &aml_unicode("TPM 2.0 Device")),
-            aml_name_decl("_UID", &encode_int(1)),
-            aml_name_decl("_STA", &encode_int(0x0F)),
-            aml_name_decl("_CRS", &crs),
-        ],
-    )
-}
-
 fn build_vmbus_device(hv: Arm64HypervAcpiConfig) -> Vec<u8> {
     assert!((16..=1019).contains(&hv.vmbus_gsi), "VMBus requires a GIC PPI or SPI");
     let last = hv
@@ -911,7 +898,7 @@ pub fn build_dsdt_aml(cfg: &AcpiConfig) -> Vec<u8> {
     sb_children.push(aml_power::build_ac_adapter_device());
     sb_children.push(aml_power::build_battery_device());
     if cfg.tpm_enabled {
-        sb_children.push(build_tpm_device());
+        sb_children.push(aml_tpm::build_tpm_device());
     }
     sb_children.extend(build_pci_link_devices());
     sb_children.push(build_pci_root_device(cfg.ipa_layout));

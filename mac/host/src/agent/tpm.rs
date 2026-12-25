@@ -28,6 +28,19 @@ struct SwtpmCommand {
     args: Vec<OsString>,
 }
 
+/// Resolves symlinks in `path`'s parent directory while keeping its file name so
+/// `swtpm` argv paths match canonicalized Seatbelt rules even when the support folder is symlinked.
+fn canonicalize_parent(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::canonicalize(parent).map_or_else(|_| path.to_path_buf(), |canon| canon.join(name))
+}
+
 /// Plans the `swtpm` command line: wraps `swtpm` inside `guesthouse-bus-helper swtpm-jail`
 /// whenever `bus_helper_bin` is available, fails closed in signed builds if missing, and falls
 /// back to raw `swtpm` only in unsigned dev/test environments without `guesthouse-bus-helper`.
@@ -40,7 +53,10 @@ fn plan_swtpm_launch(
     signed: bool,
 ) -> Result<SwtpmCommand, String> {
     let swtpm = swtpm_bin.ok_or_else(|| MISSING_SWTPM_ERR.to_owned())?;
-    let swtpm_args = security::swtpm_args(state_dir, socket, log_path);
+    let canon_state = fs::canonicalize(state_dir).unwrap_or_else(|_| canonicalize_parent(state_dir));
+    let canon_socket = canonicalize_parent(socket);
+    let canon_log = canonicalize_parent(log_path);
+    let swtpm_args = security::swtpm_args(&canon_state, &canon_socket, &canon_log);
     match bus_helper_bin {
         Some(helper) => {
             let mut args = Vec::with_capacity(10 + swtpm_args.len());
@@ -48,11 +64,11 @@ fn plan_swtpm_launch(
             args.push(OsString::from("--bin"));
             args.push(swtpm.into_os_string());
             args.push(OsString::from("--state-dir"));
-            args.push(state_dir.as_os_str().to_owned());
+            args.push(canon_state.into_os_string());
             args.push(OsString::from("--sock"));
-            args.push(socket.as_os_str().to_owned());
+            args.push(canon_socket.into_os_string());
             args.push(OsString::from("--log"));
-            args.push(log_path.as_os_str().to_owned());
+            args.push(canon_log.into_os_string());
             args.push(OsString::from("--"));
             args.extend(swtpm_args.into_iter().map(OsString::from));
             Ok(SwtpmCommand { program: helper, args })
@@ -215,6 +231,40 @@ mod tests {
         let no_swtpm = plan_swtpm_launch(None, Some(helper), state, sock, log, true)
             .expect_err("missing swtpm must error");
         assert!(no_swtpm.contains("swtpm was not found"), "{no_swtpm}");
+    }
+
+    #[test]
+    fn plan_swtpm_launch_canonicalizes_symlinked_support_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real");
+        let link_root = dir.path().join("link");
+        let real_state = real_root.join("Machines/vm1/tpm");
+        let real_run = real_root.join("Run/vm1");
+        fs::create_dir_all(&real_state).unwrap();
+        fs::create_dir_all(&real_run).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let swtpm = PathBuf::from("/opt/homebrew/bin/swtpm");
+        let helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-bus-helper");
+        let sym_state = link_root.join("Machines/vm1/tpm");
+        let sym_sock = link_root.join("Run/vm1/tpm.sock");
+        let sym_log = link_root.join("Run/vm1/swtpm.log");
+
+        let cmd = plan_swtpm_launch(Some(swtpm), Some(helper), &sym_state, &sym_sock, &sym_log, true)
+            .expect("plan swtpm through symlink");
+        let args: Vec<String> = cmd.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let canon_state = fs::canonicalize(&real_state).unwrap();
+        let canon_run = fs::canonicalize(&real_run).unwrap();
+        let canon_sock = canon_run.join("tpm.sock");
+        let canon_log = canon_run.join("swtpm.log");
+        assert!(args.iter().all(|a| !a.contains("/link/")), "symlink path leaked into argv: {args:?}");
+        assert!(args.contains(&canon_state.display().to_string()), "{args:?}");
+        assert!(args.contains(&canon_sock.display().to_string()), "{args:?}");
+        assert!(args.contains(&canon_log.display().to_string()), "{args:?}");
+        assert!(
+            args.iter().any(|a| a.contains(&format!("file={}", canon_log.display()))),
+            "swtpm --log arg must use canonical path: {args:?}"
+        );
     }
 
     #[test]

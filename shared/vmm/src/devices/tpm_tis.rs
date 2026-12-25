@@ -559,6 +559,10 @@ impl TpmDevice for TpmTis {
     fn shutdown(&self) -> bool {
         shut_down(self.backend.as_ref())
     }
+
+    fn start_up(&self) {
+        super::tpm_crb::start_up_backend(self.backend.as_ref());
+    }
 }
 
 #[cfg(test)]

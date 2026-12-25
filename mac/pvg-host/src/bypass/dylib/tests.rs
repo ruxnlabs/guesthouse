@@ -230,3 +230,26 @@ fn per_vm_pipeline_archive_isolation_traversal_fallback_and_dev_override() {
     assert_eq!(dir_off, None);
     assert_eq!(arc_off.unwrap().to_str().unwrap(), "");
 }
+
+#[test]
+fn canonicalize_best_effort_resolves_symlinked_support_dir_even_before_subdirs_exist() {
+    let base = std::env::temp_dir().join(format!("gh-pvg-sym-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_support = base.join("real-volume/Guesthouse");
+    let link_support = base.join("Application Support/Guesthouse");
+    std::fs::create_dir_all(&real_support).unwrap();
+    std::fs::create_dir_all(link_support.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real_support, &link_support).unwrap();
+
+    let canon_support = canonicalize_best_effort(link_support.clone());
+    let expected_support = std::fs::canonicalize(&real_support).unwrap();
+    assert_eq!(canon_support, expected_support);
+
+    let nested = link_support.join("kosm/machines/vm1/apple10-m4-26b123-d948e7ba/kosm-pipelines.mtl4archive");
+    let canon_nested = canonicalize_best_effort(nested);
+    assert_eq!(
+        canon_nested,
+        expected_support.join("kosm/machines/vm1/apple10-m4-26b123-d948e7ba/kosm-pipelines.mtl4archive")
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

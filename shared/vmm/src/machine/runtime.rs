@@ -738,7 +738,11 @@ impl Machine {
         eprintln!("{}", report.startup_log_line(unlink_rules));
         let _ = sandbox_report.set(report);
 
-        // 14. Release vCPUs and block until guest powers off, resets, or host requests quit/signal.
+        // 14. Start the TPM (ARM64 UEFI does not initialize CRB/TIS) before releasing vCPUs, then
+        //     block until guest powers off, resets, or host requests quit/signal.
+        if let Some(ref tpm) = tpm {
+            tpm.start_up();
+        }
         start_guard.release();
         let exit_reason = vcpus.wait();
 

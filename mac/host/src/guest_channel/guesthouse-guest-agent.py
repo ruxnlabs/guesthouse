@@ -5,9 +5,9 @@ import base64, glob, hashlib, json, mmap, os, pwd, secrets, select, shutil, sign
 # machine. 4: persistent file drops. 5: power, the Mac's Shut Down and Restart. 6: trim_caches
 # (host-driven memory-pressure cache trim), binary streaming file drops (drop_bin: 1), and
 # Guesthouse-Bus BAR 4 shared-memory file drops (drop_shm: 1). 7: finds its own bus port
-# and refuses power while a program holds shutdowns back.
+# and refuses power while a program holds shutdowns back. 8: adds exec and listening_ports.
 # The driver package's install.sh reads the next line.
-HELPER_VERSION = 7
+HELPER_VERSION = 8
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.agent"
 # A guest may lack the udev rule that gives the bus port the virtio-serial name above.
 BUS_PORT = "/dev/guesthouse/agent"

@@ -69,11 +69,14 @@ fn unified_ram_budget_scales_auto_hostmem_on_16gb_macs_and_flags_overcommit() {
     assert_eq!(large.log_line("fed"), None);
 
     let win = budget_for_launch_with_override(WINDOWS, true, 8192, 0, None, COMPACT_HOST_RAM_MB, None);
-    assert_eq!(win.hostmem_bar2_mb, 1024);
-    assert!(win.hostmem_scaled);
+    assert_eq!(win.hostmem_bar2_mb, 0);
+    assert!(!win.hostmem_scaled);
     let win_large = budget_for_launch_with_override(WINDOWS, true, 8192, 0, None, 32 * 1024, None);
-    assert_eq!(win_large.hostmem_bar2_mb, DEFAULT_HOSTMEM_MB);
+    assert_eq!(win_large.hostmem_bar2_mb, 0);
     assert!(!win_large.hostmem_scaled);
+    let win_opt_in = budget_for_launch_with_override(WINDOWS, true, 8192, 0, None, 32 * 1024, Some("1024"));
+    assert_eq!(win_opt_in.hostmem_bar2_mb, 1024);
+    assert!(!win_opt_in.hostmem_scaled);
     let mac_kind = budget_for_launch_with_override("macos", true, 8192, 0, None, 32 * 1024, None);
     assert_eq!(mac_kind.hostmem_bar2_mb, 0);
     assert!(!mac_kind.hostmem_scaled);

@@ -172,16 +172,9 @@ static int gh_fs_atomic_open(struct inode *dir, struct dentry *dentry,
 	}
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-static int gh_fs_create(struct mnt_idmap *idmap, struct inode *dir,
-			  struct dentry *dentry, umode_t mode)
-{
-	bool excl = false;
-#else
 static int gh_fs_create(struct mnt_idmap *idmap, struct inode *dir,
 			  struct dentry *dentry, umode_t mode, bool excl)
 {
-#endif
 	struct gh_fs_dev *fs = gh_fs_sb(dir->i_sb);
 	struct fuse_entry_out entry_out;
 	struct fuse_open_out open_out;

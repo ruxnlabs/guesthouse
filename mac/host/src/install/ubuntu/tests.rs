@@ -419,6 +419,29 @@ fn the_firmware_selects_the_share_and_virtiofs_never_falls_back_to_9p() {
     fs::write(&fwcfg, "guesthouse-share\0").unwrap();
     let options = "trans=virtio,version=9p2000.L,msize=1048576,cache=loose,nosuid,nodev";
     assert_eq!(run("", "0"), (0, format!("-t 9p -o {options} guesthouse-share ./mnt/Guesthouse\n")));
+
+    // Guesthouse-Bus FS (`guesthousefs`) takes precedence over PCI virtiofs and never falls back to 9p.
+    let aux_fs = root.join("sys/bus/auxiliary/devices/guesthouse_bus.fs.0");
+    fs::create_dir_all(&aux_fs).unwrap();
+    fs::write(&fwcfg, "guesthouse-fs\0").unwrap();
+    let gh_mount = "-t guesthousefs -o ro,nosuid,nodev guesthouse-fs ./mnt/Guesthouse\n";
+    assert_eq!(run("", "0"), (0, gh_mount.to_string()));
+    assert_eq!(run("", "32"), (32, gh_mount.to_string()));
+    let gh_active = "guesthouse-fs ./mnt/Guesthouse guesthousefs ro,nodev,nosuid,relatime 0 0\n";
+    assert_eq!(run(gh_active, "0"), (0, String::new()));
+    assert_eq!(run(&gh_active.replace("ro,", "rw,"), "0"), (1, String::new()));
+    fs::write(&fwcfg, "guesthouse-fs-rw\0").unwrap();
+    assert_eq!(run("", "0"), (0, gh_mount.replace("ro,", "rw,")));
+
+    // Legacy `kosm_bus.fs.*` auxiliary devices mount `kosmfs` when `guesthouse_bus.fs.*` is absent.
+    fs::remove_dir(&aux_fs).unwrap();
+    let legacy_aux_fs = root.join("sys/bus/auxiliary/devices/kosm_bus.fs.0");
+    fs::create_dir_all(&legacy_aux_fs).unwrap();
+    fs::write(&fwcfg, "guesthouse-fs\0").unwrap();
+    assert_eq!(
+        run("", "0"),
+        (0, "-t kosmfs -o ro,nosuid,nodev guesthouse-fs ./mnt/Guesthouse\n".to_string())
+    );
 }
 
 /// Ubuntu's list for 26.04 on cdimage.ubuntu.com and its signature, as fetched on 2026-12-15.
