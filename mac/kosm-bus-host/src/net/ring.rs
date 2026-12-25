@@ -378,6 +378,26 @@ impl NetTxRings {
     where
         F: FnMut(&[u8], TxFrameMeta) -> TxDrainAction,
     {
+        self.drain_tx_into(|meta, len, read_into| {
+            // The guest can still write to its arena. Keep the scratch space initialized between
+            // frames, and only pass on what this descriptor covered.
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            let frame = &mut scratch[..len];
+            read_into(frame);
+            on_frame(frame, meta)
+        })
+    }
+
+    /// Snapshots each validated frame directly into a caller-provided slice via `read_into`
+    /// (avoiding aliasing guest-mutable SHM and eliminating intermediate scratch copies),
+    /// then invokes `on_frame(meta, len, &mut read_into)`. A short MSS passes `len == 0` so
+    /// the GSO check can reject it and count the drop without copying payload bytes.
+    pub(crate) fn drain_tx_into<F>(&mut self, mut on_frame: F) -> (usize, bool)
+    where
+        F: FnMut(TxFrameMeta, usize, &mut dyn FnMut(&mut [u8])) -> TxDrainAction,
+    {
         let nq = self.tx.len();
         if nq == 0 {
             return (0, false);
@@ -389,7 +409,7 @@ impl NetTxRings {
 
         for offset in 0..nq {
             let q = (start_q + offset) % nq;
-            let (drained, stopped) = self.drain_tx_queue(q, TX_BATCH_LIMIT, scratch, &mut on_frame);
+            let (drained, stopped) = self.drain_tx_queue_into(q, TX_BATCH_LIMIT, &mut on_frame);
             total_consumed += drained;
             if stopped {
                 hit_stop = true;
@@ -399,15 +419,9 @@ impl NetTxRings {
         (total_consumed, hit_stop)
     }
 
-    fn drain_tx_queue<F>(
-        &mut self,
-        q: usize,
-        limit: usize,
-        scratch: &mut Vec<u8>,
-        on_frame: &mut F,
-    ) -> (usize, bool)
+    fn drain_tx_queue_into<F>(&mut self, q: usize, limit: usize, on_frame: &mut F) -> (usize, bool)
     where
-        F: FnMut(&[u8], TxFrameMeta) -> TxDrainAction,
+        F: FnMut(TxFrameMeta, usize, &mut dyn FnMut(&mut [u8])) -> TxDrainAction,
     {
         let qs = self.tx[q];
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
@@ -466,16 +480,13 @@ impl NetTxRings {
 
             let meta = TxFrameMeta { flags: desc.flags, gso_size: desc.gso_size };
             let len = if meta.small_mss() { 0 } else { data_len };
-            // The guest can still write to its arena. Keep the scratch space initialized between
-            // frames, and only pass on what this descriptor covered.
-            if scratch.len() < len {
-                scratch.resize(len, 0);
-            }
-            let frame = &mut scratch[..len];
-            // SAFETY: `ptr_at` checked the whole frame in the mapped arena.
-            unsafe { shm_read_bytes(src_ptr, frame) };
+            let mut read_into = |dst: &mut [u8]| {
+                debug_assert_eq!(dst.len(), len);
+                // SAFETY: `ptr_at` checked the whole frame in the mapped arena.
+                unsafe { shm_read_bytes(src_ptr, &mut dst[..len]) };
+            };
 
-            match on_frame(frame, meta) {
+            match on_frame(meta, len, &mut read_into) {
                 TxDrainAction::Consumed => {
                     tail = tail.wrapping_add(1);
                     consumed += 1;

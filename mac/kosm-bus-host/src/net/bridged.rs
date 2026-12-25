@@ -23,6 +23,7 @@ use guesthouse_kosm_bus_proto::{
 };
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,17 +42,171 @@ const IPV6_NEXT_DEST_OPTS: u8 = 60;
 
 pub(super) const MIN_RX_BUF_LEN: usize = 2048;
 
+/// Maximum number of Ethernet frames buffered per TX `write_packets_batch` flush.
+const TX_WRITE_BATCH_LIMIT: usize = 64;
+
 /// Nonblocking layer-2 packet source and sink for a bridged network helper.
 pub trait BridgedBackend: Send + 'static {
     fn wake_fd(&self) -> RawFd;
     fn drain_wake(&self);
     fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>>;
     fn write_packet(&mut self, frame: &[u8]) -> io::Result<()>;
+
+    /// Reads up to `lengths.len()` packets into contiguous `slot_len`-byte slots in `buf`,
+    /// recording each received frame's byte length in `lengths[i]` and returning the number of
+    /// packets received (`0` when no packets are ready).
+    ///
+    /// Returning fewer than `lengths.len()` packets indicates that no further packets are
+    /// immediately available without blocking.
+    fn read_packets_batch(
+        &mut self,
+        buf: &mut [u8],
+        slot_len: usize,
+        lengths: &mut [usize],
+    ) -> io::Result<usize> {
+        if slot_len == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "batch slot_len must be non-zero"));
+        }
+        let mut read = 0usize;
+        for len_out in lengths.iter_mut() {
+            let start = read * slot_len;
+            let Some(slot) = buf.get_mut(start..start + slot_len) else {
+                break;
+            };
+            match self.read_packet(slot) {
+                Ok(Some(n)) => {
+                    *len_out = n;
+                    read += 1;
+                }
+                Ok(None) => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    if read > 0 {
+                        break;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(read)
+    }
+
+    /// Writes a batch of Ethernet frames, returning the number of leading frames accepted
+    /// (`<= frames.len()`). Backends may return a partial count on short writes or transient
+    /// buffer exhaustion.
+    fn write_packets_batch(&mut self, frames: &[&[u8]]) -> io::Result<usize> {
+        let mut written = 0usize;
+        for frame in frames {
+            match self.write_packet(frame) {
+                Ok(()) => written += 1,
+                Err(_) if written > 0 => return Ok(written),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(written)
+    }
+
     fn max_packet_size(&self) -> usize;
     fn mtu(&self) -> u32;
     /// Whether nothing will come from it any more, which ends the engine.
     fn gone(&self) -> bool {
         false
+    }
+}
+
+/// Contiguous reusable TX batch buffer holding frames packed for a single
+/// [`BridgedBackend::write_packets_batch`] call, allowing in-place L3/L4 checksum completion
+/// with zero extra frame copies.
+struct TxBatchBuf {
+    data: Vec<u8>,
+    used: usize,
+    ranges: Vec<Range<usize>>,
+}
+
+impl TxBatchBuf {
+    fn with_capacity(frame_hint: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(frame_hint.saturating_mul(TX_WRITE_BATCH_LIMIT)),
+            used: 0,
+            ranges: Vec::with_capacity(TX_WRITE_BATCH_LIMIT),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.used = 0;
+        self.ranges.clear();
+    }
+
+    #[inline]
+    fn alloc_frame(&mut self, len: usize) -> &mut [u8] {
+        let start = self.used;
+        let end = start + len;
+        if self.data.len() < end {
+            self.data.resize(end, 0);
+        }
+        self.used = end;
+        self.ranges.push(start..end);
+        &mut self.data[start..end]
+    }
+
+    #[inline]
+    fn push_copy(&mut self, frame: &[u8]) -> &mut [u8] {
+        let dst = self.alloc_frame(frame.len());
+        dst.copy_from_slice(frame);
+        dst
+    }
+
+    fn flush(&mut self, backend: &mut dyn BridgedBackend) {
+        let count = self.ranges.len();
+        if count == 0 {
+            return;
+        }
+        debug_assert!(count <= TX_WRITE_BATCH_LIMIT);
+        let mut slices: [&[u8]; TX_WRITE_BATCH_LIMIT] = [&[]; TX_WRITE_BATCH_LIMIT];
+        for (slot, range) in slices.iter_mut().zip(self.ranges.iter()) {
+            *slot = &self.data[range.clone()];
+        }
+        let mut offset = 0usize;
+        while offset < count {
+            let batch = &slices[offset..count];
+            match backend.write_packets_batch(batch) {
+                Ok(0) => break,
+                Ok(written) => {
+                    offset = offset.saturating_add(written).min(count);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    // `vmnet_write` uses all-or-nothing validation: a single bad frame anywhere
+                    // in the batch rejects the whole batch with 0 sent. Isolate offending frames
+                    // by sending this batch frame-by-frame so valid frames before and after it
+                    // are still delivered.
+                    if batch.len() == 1 {
+                        offset += 1;
+                    } else {
+                        for frame in batch {
+                            match backend.write_packet(frame) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(_) => {}
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        self.clear();
     }
 }
 
@@ -248,8 +403,10 @@ pub(crate) struct BridgedNetEngine {
     max_frame_len: usize,
     tx_scratch: Vec<u8>,
     seg_scratch: Vec<u8>,
-    csum_scratch: Vec<u8>,
-    rx_scratch: Vec<u8>,
+    tx_batch: TxBatchBuf,
+    rx_slot_len: usize,
+    rx_batch_buf: Vec<u8>,
+    rx_batch_lens: [usize; RX_BATCH_LIMIT],
 }
 
 impl BridgedNetEngine {
@@ -287,7 +444,7 @@ impl BridgedNetEngine {
         let max_frame_len = backend.max_packet_size().min(mtu_frame_cap).min(MAX_ACCEPT_FRAME_LEN);
         // Reserve one guard byte beyond the backend's packet ceiling (and at least
         // `MIN_RX_BUF_LEN`) so backends that fill it signal oversize instead of clipping.
-        let rx_buf_len = backend.max_packet_size().max(MIN_RX_BUF_LEN).saturating_add(1);
+        let rx_slot_len = backend.max_packet_size().max(MIN_RX_BUF_LEN).saturating_add(1);
         Ok(Self {
             kq,
             stop_pipe,
@@ -301,8 +458,10 @@ impl BridgedNetEngine {
             max_frame_len,
             tx_scratch: Vec::with_capacity(MIN_RX_BUF_LEN),
             seg_scratch: Vec::with_capacity(MIN_RX_BUF_LEN),
-            csum_scratch: Vec::with_capacity(MIN_RX_BUF_LEN),
-            rx_scratch: vec![0u8; rx_buf_len],
+            tx_batch: TxBatchBuf::with_capacity(MIN_RX_BUF_LEN),
+            rx_slot_len,
+            rx_batch_buf: vec![0u8; rx_slot_len.saturating_mul(RX_BATCH_LIMIT)],
+            rx_batch_lens: [0usize; RX_BATCH_LIMIT],
         })
     }
 
@@ -388,12 +547,51 @@ impl BridgedNetEngine {
     fn drain_guest_tx_batch(&mut self) -> (usize, bool) {
         let mut tx_scratch = std::mem::take(&mut self.tx_scratch);
         let mut seg_scratch = std::mem::take(&mut self.seg_scratch);
-        let mut csum_scratch = std::mem::take(&mut self.csum_scratch);
+        let mut tx_batch = std::mem::replace(
+            &mut self.tx_batch,
+            TxBatchBuf { data: Vec::new(), used: 0, ranges: Vec::new() },
+        );
+        tx_batch.clear();
         let stats = Arc::clone(&self.stats);
-        let backend = &mut self.backend;
+        let backend = self.backend.as_mut();
+        let max_frame_len = self.max_frame_len;
         let mut batch_segments = 0usize;
 
-        let (drained, hit_stop) = self.tx_rings.drain_tx(&mut tx_scratch, |frame, meta| {
+        let (drained, hit_stop) = self.tx_rings.drain_tx_into(|meta, len, read_into| {
+            let is_gso = (meta.flags & (KOSM_NET_DESC_F_GSO_TCPV4 | KOSM_NET_DESC_F_GSO_TCPV6)) != 0;
+            let needs_csum = (meta.flags & KOSM_NET_DESC_F_NEEDS_CSUM) != 0 || is_gso;
+
+            if !is_gso {
+                if len < KOSM_NET_MIN_FRAME_LEN as usize || len > max_frame_len {
+                    return TxDrainAction::DropInvalid;
+                }
+                if batch_segments > 0 && batch_segments.saturating_add(1) > MAX_BATCH_SEGMENTS {
+                    return TxDrainAction::StopBatch;
+                }
+                if tx_batch.len() >= TX_WRITE_BATCH_LIMIT {
+                    tx_batch.flush(backend);
+                }
+                // Snapshot directly from guest SHM into the TX batch slab and complete L3/L4
+                // checksums in place with zero extra frame copy.
+                let dst = tx_batch.alloc_frame(len);
+                read_into(dst);
+                if needs_csum {
+                    complete_l3_l4_checksums(dst);
+                }
+                batch_segments += 1;
+                return TxDrainAction::Consumed;
+            }
+
+            if len == 0 {
+                stats.gso_drops.fetch_add(1, Ordering::Relaxed);
+                return TxDrainAction::DropInvalid;
+            }
+            if tx_scratch.len() < len {
+                tx_scratch.resize(len, 0);
+            }
+            read_into(&mut tx_scratch[..len]);
+            let frame = &tx_scratch[..len];
+
             let needed = match validate_gso_segment_count(frame, meta) {
                 Ok(n) => n,
                 Err(_) => {
@@ -404,19 +602,17 @@ impl BridgedNetEngine {
             if batch_segments > 0 && batch_segments.saturating_add(needed) > MAX_BATCH_SEGMENTS {
                 return TxDrainAction::StopBatch;
             }
-            let is_gso = (meta.flags & (KOSM_NET_DESC_F_GSO_TCPV4 | KOSM_NET_DESC_F_GSO_TCPV6)) != 0;
-            let needs_csum = (meta.flags & KOSM_NET_DESC_F_NEEDS_CSUM) != 0 || is_gso;
 
             let res = segment_gso_frame(frame, meta, &mut seg_scratch, |seg| {
-                batch_segments += 1;
-                if needs_csum {
-                    csum_scratch.clear();
-                    csum_scratch.extend_from_slice(seg);
-                    complete_l3_l4_checksums(&mut csum_scratch);
-                    let _ = backend.write_packet(&csum_scratch);
-                } else {
-                    let _ = backend.write_packet(seg);
+                if seg.len() < KOSM_NET_MIN_FRAME_LEN as usize || seg.len() > max_frame_len {
+                    return;
                 }
+                if tx_batch.len() >= TX_WRITE_BATCH_LIMIT {
+                    tx_batch.flush(backend);
+                }
+                let dst = tx_batch.push_copy(seg);
+                complete_l3_l4_checksums(dst);
+                batch_segments += 1;
             });
             if res.is_err() {
                 stats.gso_drops.fetch_add(1, Ordering::Relaxed);
@@ -425,28 +621,45 @@ impl BridgedNetEngine {
             TxDrainAction::Consumed
         });
 
+        if !tx_batch.is_empty() {
+            tx_batch.flush(backend);
+        }
+
         self.tx_scratch = tx_scratch;
         self.seg_scratch = seg_scratch;
-        self.csum_scratch = csum_scratch;
+        self.tx_batch = tx_batch;
         (drained, hit_stop)
     }
 
     fn drain_host_rx_batch(&mut self) -> bool {
         let mut count = 0usize;
         while count < RX_BATCH_LIMIT {
-            count += 1;
-            match self.backend.read_packet(&mut self.rx_scratch) {
-                Ok(Some(len)) => {
-                    if len < KOSM_NET_MIN_FRAME_LEN as usize || len > self.max_frame_len {
-                        continue;
-                    }
-                    let frame = &self.rx_scratch[..len];
-                    let q = self.rx_rings.select_rx_queue(frame);
-                    let _ = self.rx_rings.push_rx(q, frame);
-                }
-                Ok(None) => return false,
+            let want = RX_BATCH_LIMIT - count;
+            let buf_bytes = want * self.rx_slot_len;
+            let n = match self.backend.read_packets_batch(
+                &mut self.rx_batch_buf[..buf_bytes],
+                self.rx_slot_len,
+                &mut self.rx_batch_lens[..want],
+            ) {
+                Ok(0) => return false,
+                Ok(n) => n.min(want),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
                 Err(_) => return false,
+            };
+            for i in 0..n {
+                let len = self.rx_batch_lens[i];
+                if len < KOSM_NET_MIN_FRAME_LEN as usize || len > self.max_frame_len || len > self.rx_slot_len
+                {
+                    continue;
+                }
+                let start = i * self.rx_slot_len;
+                let frame = &self.rx_batch_buf[start..start + len];
+                let q = self.rx_rings.select_rx_queue(frame);
+                let _ = self.rx_rings.push_rx(q, frame);
+            }
+            count += n;
+            if n < want {
+                return false;
             }
         }
         true
@@ -454,393 +667,4 @@ impl BridgedNetEngine {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::NetConfig;
-    use crate::net::bridge::NetHelperFrameBridge;
-    use crate::net::helper::{BoundNetHelper, NetHelperConfig};
-    use crate::net::helper_test_support::{TempDir, wait_until};
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::thread;
-    use std::time::Duration;
-
-    struct MockShared {
-        rx_from_lan: Mutex<VecDeque<Vec<u8>>>,
-        tx_to_lan: Mutex<VecDeque<Vec<u8>>>,
-        wake_wr: PipePair,
-    }
-
-    struct MockBridgedBackend {
-        shared: Arc<MockShared>,
-        max_pkt: usize,
-        mtu: u32,
-    }
-
-    impl MockBridgedBackend {
-        fn new_pair() -> (Arc<MockShared>, Box<dyn BridgedBackend>) {
-            let wake_wr = PipePair::new().expect("mock wake pipe");
-            let shared = Arc::new(MockShared {
-                rx_from_lan: Mutex::new(VecDeque::new()),
-                tx_to_lan: Mutex::new(VecDeque::new()),
-                wake_wr,
-            });
-            let backend = Box::new(Self { shared: Arc::clone(&shared), max_pkt: 1514, mtu: 1500 });
-            (shared, backend)
-        }
-    }
-
-    impl BridgedBackend for MockBridgedBackend {
-        fn wake_fd(&self) -> RawFd {
-            self.shared.wake_wr.read_fd()
-        }
-
-        fn drain_wake(&self) {
-            self.shared.wake_wr.drain();
-        }
-
-        fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-            let Some(pkt) = self.shared.rx_from_lan.lock().unwrap().pop_front() else {
-                return Ok(None);
-            };
-            let n = pkt.len().min(buf.len());
-            buf[..n].copy_from_slice(&pkt[..n]);
-            Ok(Some(n))
-        }
-
-        fn write_packet(&mut self, frame: &[u8]) -> io::Result<()> {
-            self.shared.tx_to_lan.lock().unwrap().push_back(frame.to_vec());
-            Ok(())
-        }
-
-        fn max_packet_size(&self) -> usize {
-            self.max_pkt
-        }
-
-        fn mtu(&self) -> u32 {
-            self.mtu
-        }
-    }
-
-    fn build_ipv4_frame(proto: u8, payload: &[u8]) -> Vec<u8> {
-        let total_len = (20 + payload.len()) as u16;
-        let mut frame = vec![0u8; ETH_HLEN + 20 + payload.len()];
-        frame[12..14].copy_from_slice(&ETH_P_IP.to_be_bytes());
-        frame[ETH_HLEN] = 0x45;
-        frame[ETH_HLEN + 2..ETH_HLEN + 4].copy_from_slice(&total_len.to_be_bytes());
-        frame[ETH_HLEN + 8] = 64;
-        frame[ETH_HLEN + 9] = proto;
-        frame[ETH_HLEN + 12..ETH_HLEN + 16].copy_from_slice(&[192, 168, 1, 10]);
-        frame[ETH_HLEN + 16..ETH_HLEN + 20].copy_from_slice(&[192, 168, 1, 1]);
-        frame[ETH_HLEN + 20..].copy_from_slice(payload);
-        frame
-    }
-
-    fn build_ipv6_frame(next_hdr: u8, payload: &[u8]) -> Vec<u8> {
-        let plen = payload.len() as u16;
-        let mut frame = vec![0u8; ETH_HLEN + 40 + payload.len()];
-        frame[12..14].copy_from_slice(&ETH_P_IPV6.to_be_bytes());
-        frame[ETH_HLEN] = 0x60;
-        frame[ETH_HLEN + 4..ETH_HLEN + 6].copy_from_slice(&plen.to_be_bytes());
-        frame[ETH_HLEN + 6] = next_hdr;
-        frame[ETH_HLEN + 7] = 64;
-        frame[ETH_HLEN + 8..ETH_HLEN + 24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
-        frame[ETH_HLEN + 24..ETH_HLEN + 40].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
-        frame[ETH_HLEN + 40..].copy_from_slice(payload);
-        frame
-    }
-
-    #[test]
-    fn checksum_completion_produces_valid_v4_and_v6_tcp_udp_checksums() {
-        let mut tcp_hdr = vec![0u8; 24];
-        tcp_hdr[0..2].copy_from_slice(&12345u16.to_be_bytes());
-        tcp_hdr[2..4].copy_from_slice(&80u16.to_be_bytes());
-        tcp_hdr[12] = 0x50;
-        tcp_hdr[20..24].copy_from_slice(b"test");
-
-        let mut v4_tcp = build_ipv4_frame(IPPROTO_TCP, &tcp_hdr);
-        complete_l3_l4_checksums(&mut v4_tcp);
-        assert_eq!(internet_checksum(&v4_tcp[ETH_HLEN..ETH_HLEN + 20]), 0);
-        let src4 = Ipv4Addr::new(192, 168, 1, 10);
-        let dst4 = Ipv4Addr::new(192, 168, 1, 1);
-        assert_eq!(tcp_v4_checksum(src4, dst4, &v4_tcp[ETH_HLEN + 20..]), 0);
-
-        let mut udp_hdr = vec![0u8; 12];
-        udp_hdr[0..2].copy_from_slice(&5000u16.to_be_bytes());
-        udp_hdr[2..4].copy_from_slice(&53u16.to_be_bytes());
-        udp_hdr[4..6].copy_from_slice(&12u16.to_be_bytes());
-        udp_hdr[8..12].copy_from_slice(b"ping");
-
-        let mut v4_udp = build_ipv4_frame(IPPROTO_UDP, &udp_hdr);
-        complete_l3_l4_checksums(&mut v4_udp);
-        assert_eq!(internet_checksum(&v4_udp[ETH_HLEN..ETH_HLEN + 20]), 0);
-        let udp_csum = u16::from_be_bytes([v4_udp[ETH_HLEN + 26], v4_udp[ETH_HLEN + 27]]);
-        assert_ne!(udp_csum, 0);
-        let mut verify = 0u32;
-        verify = checksum_add(verify, &src4.octets());
-        verify = checksum_add(verify, &dst4.octets());
-        verify = verify.wrapping_add(u32::from(IPPROTO_UDP));
-        verify = verify.wrapping_add(udp_hdr.len() as u32);
-        verify = checksum_add(verify, &v4_udp[ETH_HLEN + 20..]);
-        assert_eq!(checksum_finish(verify), 0);
-
-        let mut v6_tcp = build_ipv6_frame(IPPROTO_TCP, &tcp_hdr);
-        complete_l3_l4_checksums(&mut v6_tcp);
-        assert_eq!(
-            ipv6_pseudo_checksum(
-                Ipv6Addr::LOCALHOST,
-                Ipv6Addr::LOCALHOST,
-                IPPROTO_TCP,
-                &v6_tcp[ETH_HLEN + 40..]
-            ),
-            0
-        );
-
-        let mut v6_udp = build_ipv6_frame(IPPROTO_UDP, &udp_hdr);
-        complete_l3_l4_checksums(&mut v6_udp);
-        assert_eq!(
-            ipv6_pseudo_checksum(
-                Ipv6Addr::LOCALHOST,
-                Ipv6Addr::LOCALHOST,
-                IPPROTO_UDP,
-                &v6_udp[ETH_HLEN + 40..]
-            ),
-            0xffff
-        );
-    }
-
-    fn insert_vlan_tags(frame: &[u8], tags: &[(u16, u16)]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(frame.len() + tags.len() * 4);
-        out.extend_from_slice(&frame[..12]);
-        for &(tpid, tci) in tags {
-            out.extend_from_slice(&tpid.to_be_bytes());
-            out.extend_from_slice(&tci.to_be_bytes());
-        }
-        out.extend_from_slice(&frame[12..]);
-        out
-    }
-
-    #[test]
-    fn checksum_completion_handles_vlan_qinq_and_ipv6_extension_headers_and_icmpv6() {
-        let mut tcp_hdr = vec![0u8; 24];
-        tcp_hdr[0..2].copy_from_slice(&12345u16.to_be_bytes());
-        tcp_hdr[2..4].copy_from_slice(&443u16.to_be_bytes());
-        tcp_hdr[12] = 0x50;
-        tcp_hdr[20..24].copy_from_slice(b"vlan");
-
-        // 1. Single 802.1Q VLAN tag over IPv4 TCP.
-        let mut v4_vlan = insert_vlan_tags(&build_ipv4_frame(IPPROTO_TCP, &tcp_hdr), &[(ETH_P_8021Q, 100)]);
-        complete_l3_l4_checksums(&mut v4_vlan);
-        let ip4_off = ETH_HLEN + 4;
-        assert_eq!(internet_checksum(&v4_vlan[ip4_off..ip4_off + 20]), 0);
-        let src4 = Ipv4Addr::new(192, 168, 1, 10);
-        let dst4 = Ipv4Addr::new(192, 168, 1, 1);
-        assert_eq!(tcp_v4_checksum(src4, dst4, &v4_vlan[ip4_off + 20..]), 0);
-
-        // 2. Double QinQ (802.1ad + 802.1Q) over IPv6 with Hop-by-Hop -> Routing -> atomic Fragment
-        //    -> Destination Options -> TCP.
-        let mut v6_chain = Vec::new();
-        // Hop-by-Hop (8 B, next=Routing)
-        v6_chain.extend_from_slice(&[IPV6_NEXT_ROUTING, 0, 0, 0, 0, 0, 0, 0]);
-        // Routing (16 B, hdr_ext_len=1, next=Fragment)
-        let mut routing = [0u8; 16];
-        routing[0] = IPV6_NEXT_FRAGMENT;
-        routing[1] = 1;
-        v6_chain.extend_from_slice(&routing);
-        // Atomic Fragment (8 B, offset=0, M=0, next=DestOpts)
-        v6_chain.extend_from_slice(&[IPV6_NEXT_DEST_OPTS, 0, 0, 0, 0, 0, 0, 1]);
-        // Destination Options (8 B, next=TCP)
-        v6_chain.extend_from_slice(&[IPPROTO_TCP, 0, 0, 0, 0, 0, 0, 0]);
-        let ext_bytes = v6_chain.len();
-        v6_chain.extend_from_slice(&tcp_hdr);
-
-        let mut v6_qinq = insert_vlan_tags(
-            &build_ipv6_frame(IPV6_NEXT_HOP_BY_HOP, &v6_chain),
-            &[(ETH_P_8021AD, 200), (ETH_P_8021Q, 300)],
-        );
-        complete_l3_l4_checksums(&mut v6_qinq);
-        let l4_off = ETH_HLEN + 8 + 40 + ext_bytes;
-        assert_eq!(
-            ipv6_pseudo_checksum(Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST, IPPROTO_TCP, &v6_qinq[l4_off..]),
-            0
-        );
-
-        // 3. ICMPv6 echo request after 802.1Q VLAN + Destination Options extension header.
-        let mut icmp6_chain = vec![IPPROTO_ICMPV6, 0, 0, 0, 0, 0, 0, 0];
-        icmp6_chain.extend_from_slice(&[128, 0, 0xde, 0xad, 0x00, 0x01, 0x00, 0x02, b'o', b'k']);
-        let mut v6_icmp =
-            insert_vlan_tags(&build_ipv6_frame(IPV6_NEXT_DEST_OPTS, &icmp6_chain), &[(ETH_P_8021Q, 42)]);
-        complete_l3_l4_checksums(&mut v6_icmp);
-        let icmp_off = ETH_HLEN + 4 + 40 + 8;
-        assert_eq!(
-            ipv6_pseudo_checksum(
-                Ipv6Addr::LOCALHOST,
-                Ipv6Addr::LOCALHOST,
-                IPPROTO_ICMPV6,
-                &v6_icmp[icmp_off..]
-            ),
-            0
-        );
-
-        // 4. Non-atomic IPv6 fragment (M=1) must not overwrite the transport checksum slot.
-        let mut frag_payload = vec![IPPROTO_TCP, 0, 0x00, 0x01, 0, 0, 0, 7];
-        let mut seeded_tcp = tcp_hdr.clone();
-        seeded_tcp[16..18].copy_from_slice(&[0xbe, 0xef]);
-        frag_payload.extend_from_slice(&seeded_tcp);
-        let mut v6_frag = build_ipv6_frame(IPV6_NEXT_FRAGMENT, &frag_payload);
-        complete_l3_l4_checksums(&mut v6_frag);
-        assert_eq!(&v6_frag[ETH_HLEN + 40 + 8 + 16..ETH_HLEN + 40 + 8 + 18], &[0xbe, 0xef]);
-
-        // 5. Truncated VLAN and extension headers return safely without panicking.
-        let mut short_vlan = vec![0u8; ETH_HLEN + 2];
-        short_vlan[12..14].copy_from_slice(&ETH_P_8021Q.to_be_bytes());
-        complete_l3_l4_checksums(&mut short_vlan);
-        let mut short_ext = build_ipv6_frame(IPV6_NEXT_HOP_BY_HOP, &[IPPROTO_TCP, 4, 0, 0, 0, 0, 0, 0]);
-        complete_l3_l4_checksums(&mut short_ext);
-    }
-
-    #[test]
-    fn bridged_helper_relays_tx_rx_and_reset_end_to_end() {
-        let dir = TempDir::new("bridged_e2e");
-        let sock_path = dir.path().join("net-sup.sock");
-        let (shared, backend) = MockBridgedBackend::new_pair();
-
-        let bound = BoundNetHelper::bind_with_bridged(
-            NetHelperConfig {
-                socket_path: sock_path.clone(),
-                net: NetConfig { num_queues: 1, ..NetConfig::default() },
-                bridge_interface: Some("mock0".to_owned()),
-            },
-            backend,
-        )
-        .expect("bind bridged helper");
-        assert!(bound.is_bridged());
-        let stop = bound.stop_handle();
-        let worker = thread::spawn(move || bound.run());
-
-        let rx_wakes = Arc::new(AtomicBool::new(false));
-        let rx_wakes_cb = Arc::clone(&rx_wakes);
-        let bridge = NetHelperFrameBridge::connect(
-            dir.path(),
-            &sock_path,
-            [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc],
-            1500,
-            false,
-            Arc::new(move || rx_wakes_cb.store(true, Ordering::Release)),
-        )
-        .expect("connect frame bridge to bridged helper");
-
-        // TX guest -> LAN
-        let tx_frame = vec![0xaa; 64];
-        assert!(bridge.send_frame(&tx_frame));
-        wait_until("tx frame reaches mock backend", Duration::from_secs(2), || {
-            shared.tx_to_lan.lock().unwrap().front().is_some()
-        });
-        assert_eq!(shared.tx_to_lan.lock().unwrap().pop_front().unwrap(), tx_frame);
-
-        // RX LAN -> guest
-        let rx_frame = vec![0xbb; 64];
-        shared.rx_from_lan.lock().unwrap().push_back(rx_frame.clone());
-        shared.wake_wr.kick();
-        wait_until("rx frame reaches guest bridge", Duration::from_secs(2), || bridge.has_rx_frames());
-        let mut got = Vec::new();
-        assert!(bridge.recv_frame(&mut got));
-        assert_eq!(got, rx_frame);
-
-        // Reset bumps epochs cleanly and helper stays operational.
-        bridge.reset();
-        let tx_after = vec![0xcc; 64];
-        assert!(bridge.send_frame(&tx_after));
-        wait_until("post-reset tx frame reaches mock backend", Duration::from_secs(2), || {
-            shared.tx_to_lan.lock().unwrap().front().is_some()
-        });
-        assert_eq!(shared.tx_to_lan.lock().unwrap().pop_front().unwrap(), tx_after);
-
-        drop(bridge);
-        stop.stop();
-        assert!(worker.join().expect("join helper").is_ok());
-    }
-
-    struct FloodBridgedBackend {
-        wake: PipePair,
-        rx_count: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl BridgedBackend for FloodBridgedBackend {
-        fn wake_fd(&self) -> RawFd {
-            self.wake.read_fd()
-        }
-
-        fn drain_wake(&self) {
-            self.wake.drain();
-        }
-
-        fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-            let n = 64.min(buf.len());
-            buf[..n].fill(0x42);
-            self.rx_count.fetch_add(1, Ordering::Release);
-            Ok(Some(n))
-        }
-
-        fn write_packet(&mut self, _frame: &[u8]) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn max_packet_size(&self) -> usize {
-            1514
-        }
-
-        fn mtu(&self) -> u32 {
-            1500
-        }
-    }
-
-    #[test]
-    fn bridged_engine_stops_promptly_under_continuous_rx_flood() {
-        use std::sync::atomic::AtomicUsize;
-        use std::time::Instant;
-
-        let dir = TempDir::new("bridged_rx_flood_stop");
-        let sock_path = dir.path().join("net-sup.sock");
-        let rx_count = Arc::new(AtomicUsize::new(0));
-        let wake = PipePair::new().expect("flood wake pipe");
-        wake.kick();
-        let backend = Box::new(FloodBridgedBackend { wake, rx_count: Arc::clone(&rx_count) });
-
-        let bound = BoundNetHelper::bind_with_bridged(
-            NetHelperConfig {
-                socket_path: sock_path.clone(),
-                net: NetConfig { num_queues: 1, ..NetConfig::default() },
-                bridge_interface: Some("mock0".to_owned()),
-            },
-            backend,
-        )
-        .expect("bind bridged helper");
-        let stop = bound.stop_handle();
-        let worker = thread::spawn(move || bound.run());
-
-        let bridge = NetHelperFrameBridge::connect(
-            dir.path(),
-            &sock_path,
-            [0x52, 0x54, 0x00, 0x11, 0x22, 0x33],
-            1500,
-            false,
-            Arc::new(|| {}),
-        )
-        .expect("connect frame bridge");
-
-        wait_until("continuous RX flood active", Duration::from_secs(2), || {
-            rx_count.load(Ordering::Acquire) >= RX_BATCH_LIMIT * 4
-        });
-
-        let start = Instant::now();
-        stop.stop();
-        assert!(worker.join().expect("join helper").is_ok());
-        assert!(
-            start.elapsed() < Duration::from_millis(100),
-            "bridged helper took {:?} to stop under RX flood",
-            start.elapsed()
-        );
-        drop(bridge);
-    }
-}
+mod tests;
