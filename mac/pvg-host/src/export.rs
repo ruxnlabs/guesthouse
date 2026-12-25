@@ -32,11 +32,13 @@
 
 mod counts;
 pub mod early;
+mod fence;
 mod plan;
 mod publisher;
 
 pub use counts::Counts;
 use counts::{note_copied, note_zero_copy};
+use fence::{ActiveDirect, DirectFenceQueue, MIN_DIRECT_SURFACES};
 use plan::{Outcome, Plan};
 pub use publisher::Publisher;
 use publisher::{DirectCheck, pvg_export_defer, pvg_export_fill_slot, pvg_export_readers};
@@ -83,19 +85,19 @@ pub struct Show {
     pub wait: Option<(own::WaitEvent, u64)>,
 }
 
-/// Whether readers get the guest's own scanout buffer instead of a copy of it
-/// (`GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT=1`, off without it).
+/// Whether readers get the guest's own scanout buffer instead of a copy of it.
 ///
-/// It saves a copy on the GPU per frame, and it can tear: a reader that holds such a slot keeps this
-/// process from handing it out again, but not the guest from drawing. The guest has the buffer back
-/// once its next frame is answered, which waits for no reader, and draws the next picture into the
-/// one still being read.
+/// Enabled by default (`GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT=0` opts out). Safe against tearing
+/// because [`DirectFenceQueue`] gates flip acknowledgements on explicit `rmframes` reader-release
+/// callbacks for the previous direct scanout slot, requires at least two distinct registered
+/// surfaces (preventing single-buffered overwrites), and backs off to the GPU-blit pool if a
+/// reader stalls past the fence timeout.
 pub(crate) fn zero_copy_scanout_enabled() -> bool {
     zero_copy_scanout_from_env(std::env::var("GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT").ok().as_deref())
 }
 
 fn zero_copy_scanout_from_env(val: Option<&str>) -> bool {
-    matches!(val, Some("1"))
+    !matches!(val.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "false" | "off"))
 }
 
 /// A picture copied out of a slot: width, height, and four bytes a pixel, blue first (BGRA), or
@@ -110,6 +112,10 @@ pub enum Shown {
     Copy(Sender<Copied>),
     /// An async export command buffer finished on the GPU.
     Completed,
+    /// A reader (or generation change) released an `rmframes` slot to zero holders.
+    SlotReleased,
+    /// A fenced producer GPU wait finished for `seq`.
+    GpuDone { seq: u64, completed: bool },
     /// The guest set a new cursor bitmap.
     CursorGlyph(Glyph),
     /// Kosmodrom's display: where the cursor's hot spot is and whether the cursor shows.
@@ -122,9 +128,27 @@ pub enum Shown {
     Stop,
 }
 
+struct ReleaseWake(*mut Sender<Shown>);
+
+// SAFETY: `ReleaseWake` owns a heap-allocated `Sender<Shown>` freed strictly after
+// `Publisher::clear_release_callback` synchronizes with rmframes' serial queue.
+unsafe impl Send for ReleaseWake {}
+
+extern "C" fn on_rmf_slot_released(ctx: *mut c_void, _generation: u32, _slot: i32) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` stays alive until `clear_release_callback()` completes in `Export::drop`.
+    let wake = unsafe { &*(ctx as *const Sender<Shown>) };
+    let _ = wake.send(Shown::SlotReleased);
+}
+
 /// The export's thread: the publisher, the display's picture and the counts.
 struct Export {
     publisher: Arc<Publisher>,
+    release_wake: ReleaseWake,
+    fences: DirectFenceQueue,
+    next_fence_deadline: Option<Instant>,
     /// The queue for copies of surfaces Kosmodrom's library keeps, made when the first comes.
     own: Option<own::Queue>,
     /// The library's texture over the surface on show, if it is one the library keeps.
@@ -166,6 +190,13 @@ struct Export {
 
 impl Drop for Export {
     fn drop(&mut self) {
+        self.publisher.clear_release_callback();
+        if !self.release_wake.0.is_null() {
+            // SAFETY: callback was synchronously cleared on rmframes' queue above.
+            unsafe { drop(Box::from_raw(self.release_wake.0)) };
+            self.release_wake.0 = std::ptr::null_mut();
+        }
+        self.fences.drain_shutdown();
         // The thread ends: no texture stays over a guest's surface.
         self.texture = None;
         self.iosurface = None;
@@ -174,6 +205,24 @@ impl Drop for Export {
 }
 
 impl Export {
+    fn poll_fences(&mut self) {
+        let pub_ref = &self.publisher;
+        let out = self.fences.poll(Instant::now(), |g, slot| pub_ref.slot_in_use_gen(g, slot));
+        if out.answered_ok > 0 {
+            self.counts.shown.fetch_add(out.answered_ok, Ordering::Relaxed);
+        }
+        if out.fence_timeouts > 0 {
+            self.counts.zero_copy_fence_timeouts.fetch_add(out.fence_timeouts, Ordering::Relaxed);
+        }
+        self.next_fence_deadline = out.next_deadline;
+    }
+
+    fn next_timeout(&self) -> Duration {
+        let Some(deadline) = self.next_fence_deadline else {
+            return LOOK_EVERY;
+        };
+        deadline.saturating_duration_since(Instant::now()).min(LOOK_EVERY)
+    }
     /// Keep a still-running callback from writing into the next picture's record.
     fn clear_copy(&mut self) {
         if self.idle_export && Arc::get_mut(&mut self.copied).is_none() {
@@ -233,8 +282,11 @@ impl Export {
             return Outcome::NoSlot;
         }
         // Try zero-copy direct publish first when the shown surface is already backed by a
-        // compatible, uncontended helper-owned IOSurface.
+        // compatible, uncontended helper-owned IOSurface, at least two distinct scanout surfaces
+        // are registered (so single-buffered guests never tear), and no reader is stalled.
+        let direct_stalled = self.fences.is_stalled(|g, s| self.publisher.slot_in_use_gen(g, s));
         if self.zero_copy_enabled
+            && !direct_stalled
             && let (Some(surface), Some(iosurface)) = (self.surface, self.iosurface.clone())
         {
             let format = self.surface_format;
@@ -249,9 +301,12 @@ impl Export {
                     }
                     DirectCheck::Incompatible => None,
                 };
-            if let Some(index) = direct_slot
+            let multi_buffered = self.publisher.direct_count() >= MIN_DIRECT_SURFACES;
+            if multi_buffered
+                && let Some(index) = direct_slot
                 && let Some(generation) = self.publisher.acquire_direct(index)
             {
+                let next_active = ActiveDirect { generation, slot: index, mapping: surface.mapping };
                 self.gpu_sync = event.is_some();
                 if self.idle_export {
                     self.clear_copy();
@@ -261,6 +316,8 @@ impl Export {
                 if event.is_none() && self.wait.is_none() {
                     self.publisher.publish_slot(index, generation);
                     note_zero_copy(&self.counts, &self.copied, index, surface);
+                    self.fences.on_committed(Some(next_active), self.untold.take(), true, Instant::now());
+                    self.poll_fences();
                     return Outcome::Published;
                 }
                 if self.own.is_none() {
@@ -270,11 +327,8 @@ impl Export {
                     let in_flight = Arc::clone(&self.in_flight);
                     in_flight.fetch_add(1, Ordering::AcqRel);
                     let copied = Arc::clone(&self.copied);
-                    let deferred_told = if self.wait.is_some() {
-                        Arc::new(Mutex::new(self.untold.take()))
-                    } else {
-                        Arc::new(Mutex::new(None))
-                    };
+                    let wait_gated = self.wait.is_some();
+                    let fence_seq = wait_gated.then(|| self.untold.as_ref().map(|(seq, _)| *seq)).flatten();
                     let wait = self.wait.as_ref().map(|(ev, val)| (ev, *val));
                     let drawn = if let Some((event, signal_value)) = event {
                         let host_time = Publisher::now();
@@ -290,7 +344,6 @@ impl Export {
                         let done_flight = Arc::clone(&self.in_flight);
                         let done_wake = self.wake.clone();
                         let done_seq = Arc::clone(&seq_cell);
-                        let done_told = Arc::clone(&deferred_told);
                         let done = Box::new(move |completed: bool, _gpu_ns: u64| {
                             let seq = done_seq.load(Ordering::Acquire);
                             done_publisher.complete_gpu(index, generation, host_time, seq, completed);
@@ -299,13 +352,8 @@ impl Export {
                             } else {
                                 note_zero_copy(&done_counts, &copied, index, surface);
                             }
-                            if let Some((show_seq, told)) =
-                                done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
-                            {
-                                if completed {
-                                    done_counts.shown.fetch_add(1, Ordering::Relaxed);
-                                }
-                                told(show_seq, completed);
+                            if let Some(show_seq) = fence_seq {
+                                let _ = done_wake.send(Shown::GpuDone { seq: show_seq, completed });
                             }
                             done_flight.fetch_sub(1, Ordering::Release);
                             let _ = done_wake.send(Shown::Completed);
@@ -316,7 +364,6 @@ impl Export {
                         let publisher = Arc::clone(&self.publisher);
                         let counts = Arc::clone(&self.counts);
                         let wake = self.wake.clone();
-                        let done_told = Arc::clone(&deferred_told);
                         let done = Box::new(move |completed: bool, _gpu_ns: u64| {
                             if completed {
                                 publisher.publish_slot(index, generation);
@@ -325,13 +372,8 @@ impl Export {
                                 publisher.cancel_slot(index, generation);
                                 counts.failed.fetch_add(1, Ordering::Relaxed);
                             }
-                            if let Some((show_seq, told)) =
-                                done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
-                            {
-                                if completed {
-                                    counts.shown.fetch_add(1, Ordering::Relaxed);
-                                }
-                                told(show_seq, completed);
+                            if let Some(show_seq) = fence_seq {
+                                let _ = wake.send(Shown::GpuDone { seq: show_seq, completed });
                             }
                             in_flight.fetch_sub(1, Ordering::Release);
                             let _ = wake.send(Shown::Completed);
@@ -341,18 +383,23 @@ impl Export {
                     };
                     if drawn == Showing::Committed {
                         self.wait = None;
+                        self.fences.on_committed(
+                            Some(next_active),
+                            self.untold.take(),
+                            !wait_gated,
+                            Instant::now(),
+                        );
+                        self.poll_fences();
                         return Outcome::Published;
-                    }
-                    if self.untold.is_none() {
-                        self.untold =
-                            deferred_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
                     }
                     self.in_flight.fetch_sub(1, Ordering::Release);
                 }
                 self.publisher.cancel_slot(index, generation);
             }
-            // Direct slot contended or incompatible: fall back seamlessly to GPU-blit slot pool.
-            self.counts.zero_copy_fallbacks.fetch_add(1, Ordering::Relaxed);
+            // Direct slot contended, single-buffered warm-up, or incompatible: fall back to blit.
+            if multi_buffered {
+                self.counts.zero_copy_fallbacks.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let Some(slot) = self.publisher.acquire() else {
             return Outcome::NoSlot;
@@ -368,10 +415,15 @@ impl Export {
             self.clear_copy();
         }
         let copied = Arc::clone(&self.copied);
-        // When GPU-fence pipelining waits on the producer commit, defer `told(seq, completed)`
-        // until Metal finishes the wait+blit so DRM PAGE_FLIP_COMPLETE, VRR pacing, and buffer
-        // reuse never run ahead of the producer's rendering.
-        let deferred_told = if self.wait.is_some() {
+        let wait_gated = self.wait.is_some();
+        let use_fence = self.fences.needs_fence();
+        let fence_seq =
+            (use_fence && wait_gated).then(|| self.untold.as_ref().map(|(seq, _)| *seq)).flatten();
+        // When GPU-fence pipelining waits on the producer commit without an active direct fence,
+        // defer `told(seq, completed)` directly in Metal's completion handler. When a direct fence
+        // is active, route via `DirectFenceQueue` so the previous direct slot stays guarded and FIFO
+        // order is preserved across direct -> blit transitions.
+        let deferred_told = if wait_gated && !use_fence {
             Arc::new(Mutex::new(self.untold.take()))
         } else {
             Arc::new(Mutex::new(None))
@@ -399,7 +451,9 @@ impl Export {
                 } else if let Some(surface) = surface {
                     note_copied(&done_counts, &copied, index, surface, format, gpu_ns);
                 }
-                if let Some((show_seq, told)) =
+                if let Some(show_seq) = fence_seq {
+                    let _ = done_wake.send(Shown::GpuDone { seq: show_seq, completed });
+                } else if let Some((show_seq, told)) =
                     done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
                 {
                     if completed {
@@ -428,7 +482,9 @@ impl Export {
                     publisher.cancel_slot(index, generation);
                     counts.failed.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some((show_seq, told)) =
+                if let Some(show_seq) = fence_seq {
+                    let _ = wake.send(Shown::GpuDone { seq: show_seq, completed });
+                } else if let Some((show_seq, told)) =
                     done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
                 {
                     if completed {
@@ -446,6 +502,10 @@ impl Export {
 
         if drawn == Showing::Committed {
             self.wait = None;
+            if use_fence {
+                self.fences.on_committed(None, self.untold.take(), !wait_gated, Instant::now());
+                self.poll_fences();
+            }
             return Outcome::Published;
         }
         if self.untold.is_none() {
@@ -539,6 +599,8 @@ impl Export {
         eprintln!("pvg-host: {made} slots of {width} by {height} (format {format:#x}) for the frame export");
         self.size = (made > 0).then_some((width, height, format));
         self.counts.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
+        self.fences.on_resize();
+        self.poll_fences();
     }
 
     /// The guest gives up a surface: nothing more is read from it, and the texture kept over it
@@ -597,10 +659,20 @@ impl Export {
             if !self.idle_export || self.in_flight.load(Ordering::Acquire) == 0 {
                 self.early_frame();
             }
-            match shown.recv_timeout(LOOK_EVERY) {
+            match shown.recv_timeout(self.next_timeout()) {
                 Ok(Shown::Copy(to)) => self.request(to),
                 Ok(Shown::Forget(mapping)) => self.forget(mapping),
                 Ok(Shown::Early(picture)) => self.early(picture),
+                Ok(Shown::GpuDone { seq, completed }) => {
+                    self.fences.on_gpu_done(seq, completed);
+                    self.poll_fences();
+                }
+                Ok(Shown::SlotReleased) => {
+                    self.poll_fences();
+                    if self.plan.try_again() {
+                        self.try_now(false);
+                    }
+                }
                 other => return other,
             }
             // A snapshot forces the pending draw. Repeated control or retirement messages
@@ -618,6 +690,11 @@ impl Export {
                 Ok(Shown::Copy(to)) => self.request(to),
                 Ok(Shown::Forget(mapping)) => self.forget(mapping),
                 Ok(Shown::Early(picture)) => self.early(picture),
+                Ok(Shown::GpuDone { seq, completed }) => {
+                    self.fences.on_gpu_done(seq, completed);
+                    self.poll_fences();
+                }
+                Ok(Shown::SlotReleased) => self.poll_fences(),
                 other => return other.ok(),
             }
         }
@@ -641,20 +718,25 @@ impl Export {
             _ => 0,
         };
         self.plan.tried(&outcome);
-        match reply_action(&outcome, self.wait.is_some()) {
+        match reply_action(&outcome, self.wait.is_some() || self.fences.has_active_direct()) {
             ReplyAction::Refused => {
                 // The guest hears of it.
                 self.display_takes_over(false);
             }
             ReplyAction::HoldForSlot => {
-                // A wait-pipelined frame waits for a free slot so `told` stays ordered after GPU work.
+                // A wait-pipelined or direct-fenced frame waits for a free slot so `told` stays
+                // ordered after GPU work and previous direct slot release.
             }
             ReplyAction::AnswerNow => {
                 if let Some((seq, told)) = self.untold.take() {
-                    // Committed or still owed (including unwatched idle deferral). The flip waits
-                    // for neither the GPU nor a reader.
-                    self.counts.shown.fetch_add(1, Ordering::Relaxed);
-                    told(seq, true);
+                    if self.fences.has_pending() {
+                        self.fences.on_committed(None, Some((seq, told)), true, Instant::now());
+                        self.poll_fences();
+                    } else {
+                        // Committed or still owed (including unwatched idle deferral).
+                        self.counts.shown.fetch_add(1, Ordering::Relaxed);
+                        told(seq, true);
+                    }
                 }
             }
         }
@@ -719,12 +801,19 @@ impl Export {
     fn run(mut self, shown: &Receiver<Shown>) {
         loop {
             match self.next(shown) {
-                Ok(Shown::Copy(_) | Shown::Forget(_) | Shown::Early(_)) => {}
+                Ok(
+                    Shown::Copy(_)
+                    | Shown::Forget(_)
+                    | Shown::Early(_)
+                    | Shown::SlotReleased
+                    | Shown::GpuDone { .. },
+                ) => {}
                 Ok(Shown::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     self.drain_in_flight(shown);
                     return;
                 }
                 Ok(Shown::Completed) | Err(RecvTimeoutError::Timeout) => {
+                    self.poll_fences();
                     if self.plan.try_again() {
                         self.try_now(false);
                     }
@@ -785,8 +874,16 @@ pub fn start(
     if zero_copy_enabled {
         eprintln!("pvg-host: zero-copy helper-owned IOSurface scanout enabled");
     }
+    let publisher = Arc::new(publisher);
+    let wake_ptr = Box::into_raw(Box::new(wake.clone()));
+    // SAFETY: `wake_ptr` lives in `Export::release_wake` and is freed strictly after
+    // `publisher.clear_release_callback()` synchronizes with rmframes' queue in `Export::drop`.
+    unsafe { publisher.set_release_callback(on_rmf_slot_released, wake_ptr.cast()) };
     let export = Export {
-        publisher: Arc::new(publisher),
+        publisher,
+        release_wake: ReleaseWake(wake_ptr),
+        fences: DirectFenceQueue::default(),
+        next_fence_deadline: None,
         own,
         texture: None,
         iosurface: None,

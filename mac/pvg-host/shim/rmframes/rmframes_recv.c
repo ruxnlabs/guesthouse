@@ -189,8 +189,12 @@ static void take_message(rmf_pub *pub, received *buf,
             if (index >= 0 &&
                 rmf_slot_is_current(pub, buf->release.generation,
                                     (int)buf->release.slot)) {
-                atomic_fetch_and(&pub->holders[buf->release.slot],
-                                 ~rmf_reader_bit(index));
+                uint32_t bit = rmf_reader_bit(index);
+                uint32_t prev = atomic_fetch_and(&pub->holders[buf->release.slot], ~bit);
+                if ((prev & bit) && (prev & ~bit) == 0) {
+                    rmf_notify_slot_released(pub, buf->release.generation,
+                                             (int)buf->release.slot);
+                }
                 return;
             }
         }

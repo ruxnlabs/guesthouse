@@ -119,10 +119,19 @@ static void disarm_dead_name(rmf_pub *pub, rmf_reader *r)
      * dead name stays, which costs a name and nothing else. */
 }
 
+void rmf_notify_slot_released(rmf_pub *pub, uint32_t generation, int slot)
+{
+    if (pub->release_fn) {
+        pub->release_fn(pub->release_ctx, generation, slot);
+    }
+}
+
 /* On queue. The reader is gone: everything it held is free. */
 void rmf_drop_reader(rmf_pub *pub, int index)
 {
     rmf_reader *r = &pub->readers[index];
+    uint32_t bit = rmf_reader_bit(index);
+    uint32_t gen = atomic_load(&pub->generation);
 
     if (r->port == MACH_PORT_NULL) {
         return;
@@ -131,7 +140,10 @@ void rmf_drop_reader(rmf_pub *pub, int index)
     mach_port_deallocate(mach_task_self(), r->port);
     memset(r, 0, sizeof(*r));
     for (int slot = 0; slot < RMF_MAX_SLOTS; slot++) {
-        atomic_fetch_and(&pub->holders[slot], ~rmf_reader_bit(index));
+        uint32_t prev = atomic_fetch_and(&pub->holders[slot], ~bit);
+        if ((prev & bit) && (prev & ~bit) == 0) {
+            rmf_notify_slot_released(pub, gen, slot);
+        }
     }
     atomic_fetch_sub(&pub->reader_count, 1);
 }
@@ -233,7 +245,11 @@ static void send_frame(rmf_pub *pub, int index, uint32_t generation, int slot,
         return;
     }
     atomic_fetch_add(&pub->dropped, 1);
-    atomic_fetch_and(&pub->holders[slot], ~rmf_reader_bit(index));
+    uint32_t bit = rmf_reader_bit(index);
+    uint32_t prev = atomic_fetch_and(&pub->holders[slot], ~bit);
+    if ((prev & bit) && (prev & ~bit) == 0) {
+        rmf_notify_slot_released(pub, generation, slot);
+    }
     if (kr == MACH_SEND_INVALID_DEST) {
         rmf_drop_reader(pub, index);
     }
@@ -355,6 +371,7 @@ static void do_set_slots(void *opaque)
     for (int i = 0; i < RMF_MAX_READERS; i++) {
         rmf_send_slots(pub, i);
     }
+    rmf_notify_slot_released(pub, job->generation, -1);
     free(job);
 }
 
@@ -367,7 +384,10 @@ static void do_publish(void *opaque)
     if (job->generation != pub->queued_generation || slot < 0 ||
         (uint32_t)slot >= pub->count) {
         if (rmf_slot_is_current(pub, job->generation, slot)) {
-            atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+            uint32_t prev = atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+            if ((prev & RMF_DRAWING) && (prev & ~RMF_DRAWING) == 0) {
+                rmf_notify_slot_released(pub, job->generation, slot);
+            }
         }
         free(job);
         return;
@@ -388,7 +408,10 @@ static void do_publish(void *opaque)
     pub->newest_drawn = atomic_load(&pub->drawn[slot]);
     pub->newest_sequence = job->sequence;
     pub->newest_time = job->host_time;
-    atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+    uint32_t prev = atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+    if ((prev & RMF_DRAWING) && (prev & ~RMF_DRAWING) == 0) {
+        rmf_notify_slot_released(pub, job->generation, slot);
+    }
     free(job);
 }
 
@@ -424,7 +447,10 @@ static void do_complete_gpu(void *opaque)
     if (job->generation != pub->queued_generation || slot < 0 ||
         (uint32_t)slot >= pub->count) {
         if (rmf_slot_is_current(pub, job->generation, slot)) {
-            atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+            uint32_t prev = atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+            if ((prev & RMF_DRAWING) && (prev & ~RMF_DRAWING) == 0) {
+                rmf_notify_slot_released(pub, job->generation, slot);
+            }
         }
         free(job);
         return;
@@ -446,7 +472,10 @@ static void do_complete_gpu(void *opaque)
         pub->newest_sequence = job->sequence;
         pub->newest_time = job->host_time;
     }
-    atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+    uint32_t prev = atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+    if ((prev & RMF_DRAWING) && (prev & ~RMF_DRAWING) == 0) {
+        rmf_notify_slot_released(pub, job->generation, slot);
+    }
     free(job);
 }
 
@@ -635,6 +664,40 @@ bool rmf_pub_slot_in_use(rmf_pub *pub, int slot)
         return false;
     }
     return atomic_load(&pub->holders[slot]) != 0;
+}
+
+bool rmf_pub_slot_in_use_gen(rmf_pub *pub, uint32_t generation, int slot)
+{
+    uint32_t count = atomic_load(&pub->slot_count);
+    if (slot < 0 || (uint32_t)slot >= count) {
+        return false;
+    }
+    if (atomic_load(&pub->generation) != generation) {
+        return false;
+    }
+    return atomic_load(&pub->holders[slot]) != 0;
+}
+
+typedef struct release_cb_job {
+    rmf_pub *pub;
+    rmf_pub_release_fn fn;
+    void *ctx;
+} release_cb_job;
+
+static void do_set_release_callback(void *opaque)
+{
+    release_cb_job *job = opaque;
+    job->pub->release_fn = job->fn;
+    job->pub->release_ctx = job->ctx;
+}
+
+void rmf_pub_set_release_callback(rmf_pub *pub, rmf_pub_release_fn fn, void *ctx)
+{
+    if (!pub) {
+        return;
+    }
+    release_cb_job job = { .pub = pub, .fn = fn, .ctx = ctx };
+    dispatch_sync_f(pub->queue, &job, do_set_release_callback);
 }
 
 void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,
