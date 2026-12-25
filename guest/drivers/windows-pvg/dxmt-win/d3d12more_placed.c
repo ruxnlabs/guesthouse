@@ -229,7 +229,97 @@ static int neighbours(struct ctx *c, ID3D12Heap *heap, UINT64 next)
 	ID3D12Resource_Unmap(rb, 0, NULL);
 	printf("placedtex neighbours (%llu bytes apart): %u and %u of %u texels not their own colour\n",
 	       (unsigned long long)info.SizeInBytes, wrong[0], wrong[1], SIDE * SIDE);
+	for (n = 0; n < 2; n++)
+		ID3D12Resource_Release(tex[n]);
+	ID3D12Resource_Release(up);
+	ID3D12Resource_Release(rb);
+	ID3D12GraphicsCommandList_Release(cl);
+	ID3D12CommandAllocator_Release(alloc);
 	return wrong[0] || wrong[1];
+}
+
+// 4: two identical textures placed at the same offset in the default heap must
+// alias the same backing memory (writing tex[0] is visible through tex[1]).
+static int aliasing(struct ctx *c, ID3D12Heap *heap, UINT64 next)
+{
+	static const UINT colour = 0xff33aa55u;
+	D3D12_RESOURCE_DESC rd;
+	D3D12_RESOURCE_ALLOCATION_INFO info;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT print;
+	ID3D12Resource *tex[2], *up, *rb;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *cl;
+	D3D12_RESOURCE_BARRIER ab;
+	UINT64 at, row_bytes, total;
+	UINT rows, n, x, y, wrong = 0;
+	BYTE *p;
+
+	memset(&rd, 0, sizeof(rd));
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rd.Width = SIDE;
+	rd.Height = SIDE;
+	rd.DepthOrArraySize = 1;
+	rd.MipLevels = 1;
+	rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rd.SampleDesc.Count = 1;
+	info = ID3D12Device_GetResourceAllocationInfo(c->dev, 0, 1, &rd);
+	ID3D12Device_GetCopyableFootprints(c->dev, &rd, 0, 1, 0, &print, &rows, &row_bytes, &total);
+	at = align_up(next, info.Alignment);
+	for (n = 0; n < 2; n++)
+		CHECK("alias", ID3D12Device_CreatePlacedResource(c->dev, heap, at, &rd,
+								  D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+								  &IID_ID3D12Resource, (void **)&tex[n]));
+	if (util_buffer(c, &util_upload_heap, total, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+			&up) ||
+	    util_buffer(c, &util_readback_heap, total, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+			&rb) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
+		return 1;
+	CHECK("map", ID3D12Resource_Map(up, 0, NULL, (void **)&p));
+	for (y = 0; y < SIDE; y++)
+		for (x = 0; x < SIDE; x++)
+			memcpy(p + y * print.Footprint.RowPitch + x * 4, &colour, 4);
+	ID3D12Resource_Unmap(up, 0, NULL);
+	{
+		D3D12_TEXTURE_COPY_LOCATION t = { tex[0], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION b = { up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, { 0 } };
+
+		b.PlacedFootprint = print;
+		ID3D12GraphicsCommandList_CopyTextureRegion(cl, &t, 0, 0, 0, &b, NULL);
+	}
+	memset(&ab, 0, sizeof(ab));
+	ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+	ab.Aliasing.pResourceBefore = tex[0];
+	ab.Aliasing.pResourceAfter = tex[1];
+	ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &ab);
+	util_transition(cl, tex[1], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	{
+		D3D12_TEXTURE_COPY_LOCATION t = { tex[1], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION b = { rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, { 0 } };
+
+		b.PlacedFootprint = print;
+		ID3D12GraphicsCommandList_CopyTextureRegion(cl, &b, 0, 0, 0, &t, NULL);
+	}
+	if (util_run(c, cl))
+		return 1;
+	CHECK("map", ID3D12Resource_Map(rb, 0, NULL, (void **)&p));
+	for (y = 0; y < SIDE; y++)
+		for (x = 0; x < SIDE; x++) {
+			UINT v;
+
+			memcpy(&v, p + y * print.Footprint.RowPitch + x * 4, 4);
+			wrong += v != colour;
+		}
+	ID3D12Resource_Unmap(rb, 0, NULL);
+	printf("placedtex aliasing (same offset %llu): %u of %u texels mismatched\n",
+	       (unsigned long long)at, wrong, SIDE * SIDE);
+	for (n = 0; n < 2; n++)
+		ID3D12Resource_Release(tex[n]);
+	ID3D12Resource_Release(up);
+	ID3D12Resource_Release(rb);
+	ID3D12GraphicsCommandList_Release(cl);
+	ID3D12CommandAllocator_Release(alloc);
+	return wrong != 0;
 }
 
 int test_placed_textures(struct ctx *c)
@@ -243,6 +333,7 @@ int test_placed_textures(struct ctx *c)
 		return 1;
 	failed += place_cases(c, heap, &next);
 	failed += neighbours(c, heap, next);
+	failed += aliasing(c, heap, next + (2ull << 20));
 	ID3D12Heap_Release(heap);
 	failed += place_pool(c);
 	return failed != 0;
