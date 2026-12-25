@@ -14,7 +14,7 @@ pub mod cache_key;
 use std::ffi::{CStr, CString, c_void};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -184,6 +184,41 @@ pub fn archive_dir_for_vm(support_dir: &Path, vm_id: &str) -> PathBuf {
     support_dir.join("kosm").join("machines").join(safe)
 }
 
+/// Returns the per-VM Metal shader and `gpuarchiver` cache directory for `MTLSetShaderCachePath`.
+///
+/// Keeps `metal-cache` inside `archive_root` on the root/internal filesystem (requiring zero rules
+/// under `<DARWIN_USER_CACHE_DIR>`), and places it under
+/// `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host/machines/<vm_id>/metal-cache` when
+/// `archive_root` resides on an external volume (`/Volumes/*` or a different device than
+/// `<DARWIN_USER_CACHE_DIR>`), where `MTLCompilerService`'s `gpuarchiver` cannot stage `.metallib`
+/// files during `MTL4PipelineDataSetSerializer` flushes.
+pub fn metal_shader_cache_dir(archive_root: &Path, vm_id: &str) -> PathBuf {
+    let canon_archive = std::fs::canonicalize(archive_root).unwrap_or_else(|_| archive_root.to_path_buf());
+    let darwin_cache = darwin_user_cache_dir().map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir));
+    let same_volume = match (
+        std::fs::metadata(&canon_archive).ok(),
+        darwin_cache.as_deref().and_then(|dir| std::fs::metadata(dir).ok()),
+    ) {
+        (Some(archive_meta), Some(cache_meta)) => archive_meta.dev() == cache_meta.dev(),
+        _ => !canon_archive.starts_with("/Volumes/"),
+    };
+    resolve_metal_shader_cache_dir(&canon_archive, vm_id, darwin_cache.as_deref(), same_volume)
+}
+
+fn resolve_metal_shader_cache_dir(
+    archive_root: &Path,
+    vm_id: &str,
+    darwin_cache: Option<&Path>,
+    same_volume: bool,
+) -> PathBuf {
+    let on_external_volume = !same_volume || archive_root.starts_with("/Volumes/");
+    if on_external_volume && let Some(cache_root) = darwin_cache {
+        let safe = normalize_vm_id(vm_id);
+        return cache_root.join(BUNDLE_ID).join("machines").join(safe).join("metal-cache");
+    }
+    archive_root.join("metal-cache")
+}
+
 /// Optional development env var naming a writable folder for `control.sock`'s `frame PATH`.
 pub const ENV_FRAME_DIR: &str = "GUESTHOUSE_PVG_FRAME_DIR";
 /// Optional development env vars used by `libkosm_host.dylib` for debug trace/pipeline dumps.
@@ -314,12 +349,21 @@ fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool) {
 
     if let Some(archive_root) = bypass::prepare_archive_root(taker) {
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&archive_root);
+        let metal_cache_dir = metal_shader_cache_dir(&archive_root, &active_vm_id());
         // Redirect Metal's shader cache strictly BEFORE querying Metal device family for the
         // GPU/OS pipeline cache key so `MTLCreateSystemDefaultDevice()` binds to `metal-cache`.
-        redirected = redirect_metal_shader_cache(&archive_root.join("metal-cache"));
+        redirected = redirect_metal_shader_cache(&metal_cache_dir);
         let gpu_key = cache_key::current_cache_key();
         let _ = bypass::finalize_archive(taker, &gpu_key);
+        let archive_resolved = std::fs::canonicalize(&archive_root).unwrap_or_else(|_| archive_root.clone());
         add_dir(archive_root);
+        if redirected {
+            let metal_resolved =
+                std::fs::canonicalize(&metal_cache_dir).unwrap_or_else(|_| metal_cache_dir.clone());
+            if !metal_resolved.starts_with(&archive_resolved) {
+                add_dir(metal_resolved);
+            }
+        }
     }
     if let Some(frame_dir) = dev_dir_env(ENV_FRAME_DIR, false) {
         add_dir(frame_dir);
@@ -374,10 +418,8 @@ fn app_bundle_contents_dir(exe: &Path) -> Option<PathBuf> {
     contents.is_dir().then(|| contents.to_path_buf())
 }
 
-/// Returns `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host/com.apple.gpuarchiver`, the
-/// single literal directory for which `Metal.framework` issues an XPC sandbox extension to
-/// `com.apple.MTLCompilerService` during `MTL4PipelineDataSetSerializer` capture.
-fn darwin_gpuarchiver_cache_dir() -> Option<PathBuf> {
+/// Returns `<DARWIN_USER_CACHE_DIR>` from `confstr(_CS_DARWIN_USER_CACHE_DIR)`.
+fn darwin_user_cache_dir() -> Option<PathBuf> {
     let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: `buf` is a writable buffer of length `PATH_MAX` for `confstr`.
     let len = unsafe {
@@ -387,7 +429,14 @@ fn darwin_gpuarchiver_cache_dir() -> Option<PathBuf> {
         return None;
     }
     let base = CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
-    (!base.is_empty()).then(|| PathBuf::from(base).join(BUNDLE_ID).join(GPUARCHIVER_SUBDIR))
+    (!base.is_empty()).then(|| PathBuf::from(base))
+}
+
+/// Returns `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host/com.apple.gpuarchiver`, the
+/// single literal directory for which `Metal.framework` issues an XPC sandbox extension to
+/// `com.apple.MTLCompilerService` during `MTL4PipelineDataSetSerializer` capture.
+fn darwin_gpuarchiver_cache_dir() -> Option<PathBuf> {
+    darwin_user_cache_dir().map(|base| base.join(BUNDLE_ID).join(GPUARCHIVER_SUBDIR))
 }
 
 /// Reads an optional development path variable. When `parent_of_prefix` is true (e.g. a file
@@ -570,5 +619,57 @@ mod tests {
         let p_b = param_for(&profile_b.parameters, &dir_b).expect("vm-b param");
         assert!(profile_b.text.contains(&format!("(allow file-write* (subpath (param \"{p_b}\")))")));
         assert!(param_for(&profile_b.parameters, &dir_a).is_none(), "vm-b plan must not mention vm-a");
+    }
+
+    #[test]
+    fn metal_shader_cache_moves_off_external_volumes_with_per_vm_seatbelt_isolation() {
+        let darwin = Path::new("/private/var/folders/xx/C");
+        let internal = Path::new("/Users/x/Library/Application Support/Guesthouse/kosm/machines/vm-a");
+        let external = Path::new("/Volumes/X/Guesthouse/kosm/machines/vm-a");
+
+        assert_eq!(
+            resolve_metal_shader_cache_dir(internal, "vm-a", Some(darwin), true),
+            internal.join("metal-cache")
+        );
+
+        let ext_a = resolve_metal_shader_cache_dir(external, "vm-a", Some(darwin), false);
+        let ext_b = resolve_metal_shader_cache_dir(external, "vm-b", Some(darwin), false);
+        assert_eq!(ext_a, darwin.join(BUNDLE_ID).join("machines/vm-a/metal-cache"));
+        assert_eq!(ext_b, darwin.join(BUNDLE_ID).join("machines/vm-b/metal-cache"));
+        assert_eq!(resolve_metal_shader_cache_dir(external, "vm-a", Some(darwin), true), ext_a);
+
+        // Traversal/unusual VM IDs stay normalized to `vm-<16hex>` under `machines/`.
+        let ext_weird = resolve_metal_shader_cache_dir(external, "../escape", Some(darwin), false);
+        assert!(ext_weird.starts_with(darwin.join(BUNDLE_ID).join("machines")));
+        assert!(!ext_weird.to_string_lossy().contains(".."));
+
+        // Seatbelt grants write/extension ONLY to VM A's leaf `metal-cache`, never the bundle root,
+        // `com.apple.gpuarchiver`, `machines/`, or sibling VM B.
+        let writable = [external.to_path_buf(), ext_a.clone()];
+        let profile = guesthouse_helper_mac::jail::pvg_host_plan(&writable, &[]).profile();
+        let param_for = |target: &Path| -> Option<String> {
+            profile
+                .parameters
+                .iter()
+                .find(|(k, v)| k.starts_with("PATH") && v.as_slice() == target.as_os_str().as_bytes())
+                .map(|(k, _)| k.clone())
+        };
+        let p_mc = param_for(&ext_a).expect("vm-a metal-cache param");
+        assert!(profile.text.contains(&format!("(allow file-write* (subpath (param \"{p_mc}\")))")));
+        assert!(profile.text.contains(&format!("(allow file-issue-extension (subpath (param \"{p_mc}\")))")));
+        assert!(param_for(&ext_b).is_none(), "vm-a plan must not mention vm-b metal-cache");
+        for ancestor in [
+            darwin.join(BUNDLE_ID),
+            darwin.join(BUNDLE_ID).join("machines"),
+            darwin.join(BUNDLE_ID).join("machines/vm-a"),
+        ] {
+            if let Some(p_anc) = param_for(&ancestor) {
+                assert!(
+                    !profile.text.contains(&format!("(allow file-write* (subpath (param \"{p_anc}\")))")),
+                    "ancestor {} must never get write access",
+                    ancestor.display()
+                );
+            }
+        }
     }
 }
