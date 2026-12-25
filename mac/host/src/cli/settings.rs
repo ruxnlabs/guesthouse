@@ -126,6 +126,11 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     if let Some(df) = &machine.disk_folder {
         writeln!(out, "Disk folder:     {df}")?;
     }
+    let folder = Path::new(&machine.folder);
+    if let Some(chosen) = crate::recipes::read_chosen(folder) {
+        let outcome = crate::recipes::read_outcome(folder);
+        writeln!(out, "Recipe:          {}", crate::recipes::summary(&chosen, &outcome, machine.throwaway))?;
+    }
     writeln!(out, "Extra disks:     {}", machine.extra_disks.len())?;
     Ok(())
 }
@@ -472,6 +477,47 @@ pub fn disk(
     Ok(())
 }
 
+/// Lists all shipped and user recipes (`guesthouse-vm recipes`).
+pub fn list_recipes(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
+    let listing = crate::recipes::list_all(machines);
+    if listing.entries.is_empty() {
+        writeln!(out, "No recipes found.")?;
+    } else {
+        for entry in &listing.entries {
+            writeln!(
+                out,
+                "{:<24} {:<10} {:<16} {}",
+                entry.key,
+                entry.recipe.guest.name(),
+                entry.recipe.name,
+                entry.recipe.description
+            )?;
+        }
+    }
+    for problem in &listing.problems {
+        writeln!(out, "Skipped {problem}")?;
+    }
+    Ok(())
+}
+
+/// Runs a machine's chosen recipe on a running guest (`guesthouse-vm recipe MACHINE`).
+pub fn run_recipe(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+    let outcome = crate::recipes::run_for_machine(machines, machine).map_err(fail)?;
+    match outcome {
+        crate::recipes::Outcome::Done => {
+            writeln!(out, "Recipe finished for {}.", machine.name)?;
+            Ok(())
+        }
+        crate::recipes::Outcome::Pending => {
+            writeln!(out, "Recipe for {} is still pending.", machine.name)?;
+            Ok(())
+        }
+        crate::recipes::Outcome::Failed { step, why } => {
+            Err(fail(format!("Recipe failed at \"{step}\": {why}")))
+        }
+    }
+}
+
 /// Creates a machine from existing disk and UEFI firmware images (`guesthouse-vm new`).
 pub fn new_machine(
     machines: &Path,
@@ -501,10 +547,59 @@ pub fn new_machine(
         .ok_or_else(|| Problem::Usage("Missing --vars PATH (edk2-arm-vars.fd).".into()))?;
 
     let (host_cores, host_memory_mb) = host_cpu_and_memory_mb();
+    let kind = opts.kind.as_deref().unwrap_or("linux");
+    let recipe_entry = match opts.set_up_for.as_deref() {
+        Some(wanted) => {
+            let guest = crate::recipes::recipe_guest_for_kind(kind)
+                .ok_or_else(|| fail(format!("Recipes are not supported for kind `{kind}`.")))?;
+            let entry = crate::recipes::find_for_guest(machines, guest, wanted).map_err(fail)?;
+            if entry.source == crate::recipes::Source::Yours && !opts.yes {
+                writeln!(
+                    out,
+                    "{}",
+                    crate::recipes::what_it_will_run(&entry.recipe, entry.source, &entry.file.display().to_string())
+                )?;
+                return Err(Problem::Usage(
+                    "Pass --yes to confirm creating a machine with your own recipe.".into(),
+                ));
+            }
+            Some(entry)
+        }
+        None => None,
+    };
+
+    let (default_cores, default_mem_mb) = if let Some(entry) = &recipe_entry {
+        let is_win = kind == crate::launch::WINDOWS;
+        let max_ram = ((host_memory_mb / 1024).saturating_sub(2) as u32).max(2);
+        let fitted = crate::recipes::fit(
+            &entry.recipe.settings,
+            crate::recipes::Usual {
+                cores: host_cores.clamp(1, 4),
+                ram_gib: if is_win { 8 } else { 4 },
+                disk_gib: if is_win { 64 } else { 32 },
+            },
+            crate::recipes::Limits {
+                least_cores: if is_win { 2 } else { 1 },
+                most_cores: host_cores.max(2),
+                least_ram_gib: if is_win { 4 } else { 2 },
+                most_ram_gib: max_ram,
+                least_disk_gib: if is_win { 64 } else { 16 },
+                most_disk_gib: 1024,
+                most_vram_gib: 0,
+            },
+        );
+        for note in &fitted.notes {
+            writeln!(out, "{note}")?;
+        }
+        (fitted.cores, u64::from(fitted.ram_gib) * 1024)
+    } else {
+        (host_cores.clamp(1, 4), 4096)
+    };
+
     let req = create::NewMachine {
         name: name.to_owned(),
-        cores: opts.cores.unwrap_or_else(|| host_cores.clamp(1, 4)),
-        memory_mb: opts.memory_mb.unwrap_or(4096),
+        cores: opts.cores.unwrap_or(default_cores),
+        memory_mb: opts.memory_mb.unwrap_or(default_mem_mb),
         disk,
         firmware_code: code,
         firmware_vars: vars,
@@ -524,11 +619,21 @@ pub fn new_machine(
     if opts.remote_desktop.is_some() || opts.ssh.is_some() {
         let _ = guest_manage::set_remote_access(machines, &id, opts.remote_desktop, opts.ssh);
     }
-    if opts.lean == Some(true) {
-        let folder = machines.join(&id);
+    let folder = machines.join(&id);
+    let lean_on = opts.lean.unwrap_or_else(|| recipe_entry.as_ref().is_some_and(|e| e.recipe.lean));
+    if lean_on {
         let _ = crate::lean::write_lean(&folder, true);
     }
-    let _ = fs::metadata(machines.join(&id).join(MACHINE_FILE));
+    if let Some(entry) = &recipe_entry {
+        crate::recipes::record_entry(&folder, entry).map_err(fail)?;
+        if opts.skip_scanning == Some(true)
+            && kind == crate::launch::WINDOWS
+            && !entry.recipe.scan_exclusions.is_empty()
+        {
+            let _ = crate::scan_exclusions::write_exclusions(&folder, &entry.recipe.scan_exclusions);
+        }
+    }
+    let _ = fs::metadata(folder.join(MACHINE_FILE));
     writeln!(out, "Created machine `{name}` (id: {id}).")?;
     writeln!(out, "Start it with: guesthouse-vm start {name}")?;
     Ok(())

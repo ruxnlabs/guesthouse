@@ -7,7 +7,8 @@ use crate::guest_channel::{self, RPC_TIMEOUT};
 use crate::launch::WINDOWS;
 use crate::store;
 use guesthouse_basics::json_file::write_json;
-use guesthouse_guest_names_core::linux_host::scan_exclusions::{MOST, WHAT_IT_MEANS, list_problem};
+pub use guesthouse_guest_names_core::linux_host::scan_exclusions::{WHAT_IT_MEANS, what_it_does};
+use guesthouse_guest_names_core::linux_host::scan_exclusions::{MOST, list_problem};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
@@ -54,6 +55,16 @@ fn normalize_folders(raw: Vec<String>) -> Vec<String> {
         }
     }
     cleaned
+}
+
+/// Validates and persists `raw_folders` to `scan-exclusions.json` inside `folder`.
+pub fn write_exclusions(folder: &Path, raw_folders: &[String]) -> Result<(), String> {
+    let folders = normalize_folders(raw_folders.to_vec());
+    if let Some(problem) = list_problem(&folders) {
+        return Err(problem);
+    }
+    write_json(&folder.join(EXCLUSIONS_FILE), &StoredExclusions { folders })
+        .map_err(|e| format!("Cannot save {EXCLUSIONS_FILE}: {e}"))
 }
 
 /// Validates `folders`, persists them to `scan-exclusions.json`, and pushes them to Defender if

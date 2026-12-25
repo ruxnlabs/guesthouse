@@ -37,6 +37,8 @@ pub enum Command {
     Forward { machine: String, action: ForwardAction },
     Disk { machine: String, action: DiskAction },
     Idle { machine: String, minutes: Option<u64> },
+    Recipes,
+    RunRecipe(String),
     Lean(String),
     ScanAll(String),
     Usb(UsbAction),
@@ -57,6 +59,9 @@ pub struct NewOptions {
     pub remote_desktop: Option<bool>,
     pub ssh: Option<bool>,
     pub lean: Option<bool>,
+    pub set_up_for: Option<String>,
+    pub skip_scanning: Option<bool>,
+    pub yes: bool,
     pub code: Option<String>,
     pub vars: Option<String>,
 }
@@ -158,6 +163,8 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
         "exec" => parse_exec(rest),
         "app" => parse_app(rest),
         "snapshots" => one_arg(rest, "machine", Command::Snapshots),
+        "recipes" => exact_no_extra(rest, Command::Recipes),
+        "recipe" => one_arg(rest, "machine", Command::RunRecipe),
         "lean" => one_arg(rest, "machine", Command::Lean),
         "scan-all" => one_arg(rest, "machine", Command::ScanAll),
         "share" | "telemetry" => exact_no_extra(rest, Command::Telemetry),
@@ -699,6 +706,18 @@ fn parse_new(rest: &[String]) -> Result<Command, Problem> {
             "--lean" => {
                 opts.lean = Some(parse_bool_word(need(rest, i + 1, "on or off")?)?);
                 i += 2;
+            }
+            "--set-up-for" => {
+                opts.set_up_for = Some(need(rest, i + 1, "recipe name")?.to_owned());
+                i += 2;
+            }
+            "--skip-scanning" => {
+                opts.skip_scanning = Some(parse_bool_word(need(rest, i + 1, "on or off")?)?);
+                i += 2;
+            }
+            "--yes" | "-y" => {
+                opts.yes = true;
+                i += 1;
             }
             "--code" => {
                 opts.code = Some(need(rest, i + 1, "UEFI code fd")?.to_owned());

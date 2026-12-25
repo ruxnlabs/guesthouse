@@ -211,6 +211,12 @@ pub enum Op {
         /// Whether to build a Lean Windows install (debloat apps/policies during setup).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lean: Option<bool>,
+        /// Optional recipe chosen for this machine (written to `recipe.json` when created).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe: Option<crate::recipes::Chosen>,
+        /// Whether to add the recipe's Defender scan exclusions for Windows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_scanning: bool,
     },
     /// What the person chose at a failure: `try_again`, `choose_installer` (with `path`) or
     /// `open_without_driver`.

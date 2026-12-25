@@ -55,6 +55,10 @@ pub(super) struct Tools {
     pub disk_folder: Option<PathBuf>,
     /// Whether to install Lean Windows.
     pub lean: bool,
+    /// Optional recipe recorded for the new machine.
+    pub recipe: Option<crate::recipes::Chosen>,
+    /// Whether to skip Defender scanning on the recipe's scan exclusion folders.
+    pub skip_scanning: bool,
 }
 
 /// What Customise changed; each left out is the guest's default.
@@ -401,13 +405,22 @@ impl Agent {
             custom_account,
             &tools,
         );
+        let recipe_to_save = tools.recipe.clone();
+        let skip_scanning = tools.skip_scanning;
         {
             let mut slots = lock(&self.shared.slots);
             let slot = slots.entry(id.clone()).or_default();
             slot.install.tools = tools;
             slot.install.info = Some(info.clone());
         }
-        let _ = state::save(&machines.join(&id), &info);
+        let machine_dir = machines.join(&id);
+        let _ = state::save(&machine_dir, &info);
+        if let Some(chosen) = recipe_to_save {
+            let _ = crate::recipes::write_chosen(&machine_dir, &chosen);
+            if skip_scanning && guest == Guest::Windows && !chosen.recipe.scan_exclusions.is_empty() {
+                let _ = crate::scan_exclusions::write_exclusions(&machine_dir, &chosen.recipe.scan_exclusions);
+            }
+        }
         self.publish_install(&id, info);
         self.spawn_install(&id);
         Ok(id)

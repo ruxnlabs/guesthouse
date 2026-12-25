@@ -40,6 +40,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   command MACHINE            print the QEMU command line
   new NAME --disk-image IMG --code CODE --vars VARS [--cores N] [--ram GIB]
                              [--disk-folder PATH] [--kind windows|linux]
+                             [--set-up-for RECIPE] [--skip-scanning on|off] [--yes]
+  recipes                    list available shipped and user recipes
+  recipe MACHINE             run a machine's chosen recipe on a running guest
   remove MACHINE --yes       delete a stopped machine folder
   duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped]]
   export MACHINE FILE        export a stopped machine to .guesthouse archive
@@ -197,6 +200,8 @@ pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), 
         Command::Idle { machine, minutes } => {
             ops::idle_check(machines, &find_machine(machines, &machine)?, minutes, out)?;
         }
+        Command::Recipes => settings::list_recipes(machines, out)?,
+        Command::RunRecipe(name) => settings::run_recipe(machines, &find_machine(machines, &name)?, out)?,
         Command::Lean(name) => ops::lean_apply(machines, &find_machine(machines, &name)?, out)?,
         Command::ScanAll(name) => ops::scan_all(machines, &find_machine(machines, &name)?, out)?,
         Command::Usb(action) => ops::usb_cmd(machines, &action, out)?,

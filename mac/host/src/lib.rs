@@ -49,6 +49,7 @@ pub mod playback;
 pub mod probe;
 pub mod process;
 pub mod protocol;
+pub mod recipes;
 pub mod remote;
 pub mod report;
 pub mod report_ffi;

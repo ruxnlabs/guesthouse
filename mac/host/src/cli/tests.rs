@@ -530,3 +530,81 @@ fn nested_setting_round_trips_updates_show_and_command_and_rejects_windows() {
         ));
     }
 }
+
+#[test]
+fn cli_recipes_list_new_set_up_for_and_show_work() {
+    let dir = scratch();
+    let machines = dir.0.join("Machines");
+    let yours = crate::recipes::yours_folder(&machines);
+    fs::create_dir_all(&machines).unwrap();
+    fs::create_dir_all(&yours).unwrap();
+    fs::write(
+        yours.join("devbox.toml"),
+        r#"
+name = "Dev Box"
+description = "Compilers and shell tools"
+guest = "ubuntu"
+
+[settings]
+cores = 4
+ram_gib = 4
+
+[steps]
+packages = ["git"]
+"#,
+    )
+    .unwrap();
+    let disk = dir.0.join("base.img");
+    let code = dir.0.join("edk2-aarch64-code.fd");
+    let vars = dir.0.join("edk2-aarch64-vars.fd");
+    fs::write(&disk, b"disk").unwrap();
+    fs::write(&code, b"code").unwrap();
+    fs::write(&vars, b"vars").unwrap();
+
+    let listed = run_str(&machines, &["recipes"]).unwrap();
+    assert!(listed.contains("yours/devbox") && listed.contains("Dev Box"));
+
+    // User-owned recipe requires --yes in CLI.
+    let err = run_str(
+        &machines,
+        &[
+            "new",
+            "DevVM",
+            "--disk-image",
+            disk.to_str().unwrap(),
+            "--code",
+            code.to_str().unwrap(),
+            "--vars",
+            vars.to_str().unwrap(),
+            "--set-up-for",
+            "devbox",
+        ],
+    )
+    .unwrap_err();
+    assert!(matches!(err, Problem::Usage(msg) if msg.contains("--yes")));
+
+    let created = run_str(
+        &machines,
+        &[
+            "new",
+            "DevVM",
+            "--disk-image",
+            disk.to_str().unwrap(),
+            "--code",
+            code.to_str().unwrap(),
+            "--vars",
+            vars.to_str().unwrap(),
+            "--set-up-for",
+            "devbox",
+            "--yes",
+        ],
+    )
+    .unwrap();
+    assert!(created.contains("Created machine `DevVM`"));
+    let shown = run_str(&machines, &["show", "DevVM"]).unwrap();
+    assert!(shown.contains("Recipe:") && shown.contains("Dev Box"));
+    let listing = store::list(&machines).unwrap();
+    let machine = listing.machines.iter().find(|m| m.name == "DevVM").expect("machine created");
+    let chosen = crate::recipes::read_chosen(Path::new(&machine.folder)).expect("recipe.json persisted");
+    assert_eq!(chosen.recipe.name, "Dev Box");
+}
