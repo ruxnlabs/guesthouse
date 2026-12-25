@@ -26,7 +26,8 @@ if [ ! -d "$mesa/src/kosmickrisp/vulkan" ]; then
 	echo "error: missing Mesa tree at $mesa" >&2
 	exit 1
 fi
-if [ ! -f "$spv_cache/libkk.spv" ] || [ ! -x "$native_bin/kk_clc" ]; then
+if [ ! -f "$spv_cache/libkk.spv" ] || [ ! -f "$spv_cache/libpoly.spv" ] ||
+   [ ! -x "$native_bin/kk_clc" ] || [ ! -x "$native_bin/vtn_bindgen2" ]; then
 	echo "error: run vk-win/mesa-tools-build.sh $root first" >&2
 	exit 1
 fi
@@ -106,7 +107,7 @@ vtn_bindgen2 = '$native_bin/vtn_bindgen2'
 kk_clc = '$native_bin/kk_clc'
 EOF
 
-spv_rel=$("$venv/python3" -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$spv_cache" "$mesa")
+spv_rel=$("$venv/python3" -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$spv_cache" "$mesa")
 
 setup_arch() {
 	arch=$1
@@ -152,6 +153,15 @@ setup_arch() {
 			"$@"
 	fi
 	ninja -C "$bdir" src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll
+	# Generated weak entry points alone also link. Require the implementations
+	# in each input to the hybrid DLL and in the WoW64 driver.
+	"$llvm/llvm-nm" --defined-only "$bdir/src/kosmickrisp/vulkan/libkk.a" > "$out/gen/$arch-symbols.txt"
+	for symbol in CmdDrawMeshTasksEXT CreateAccelerationStructureKHR CmdBuildAccelerationStructuresKHR has_ray_query has_rt_v2; do
+		grep -Eq " T [#_]?kk_${symbol}(@[0-9]+)?$" "$out/gen/$arch-symbols.txt" || {
+			echo "error: $arch missing kk_$symbol" >&2
+			exit 1
+		}
+	done
 }
 
 setup_arch arm64 "$out/gen/cross-aarch64.txt"
@@ -292,6 +302,7 @@ cp "$vk_dll" "$out/stick/ruxnvk.dll"
 cp "$src/ruxnvk_icd.json" "$out/stick/ruxnvk_icd.json"
 cp "$out/obj/vkprobe-arm64.exe" "$out/obj/vkprobe-x64.exe" "$out/obj/vktri-arm64.exe" "$out/obj/vktri-x64.exe" "$out/stick/"
 if [ "$wow64" = 1 ]; then
+	cp "$src/check-parity.cmd" "$out/stick/"
 	cp "$vk32_dll" "$out/stick/ruxnvk32.dll"
 	cp "$src/ruxnvk32_icd.json" "$out/stick/ruxnvk32_icd.json"
 	cp "$out/obj/vkprobe-x86.exe" "$out/obj/vktri-x86.exe" "$out/stick/"
