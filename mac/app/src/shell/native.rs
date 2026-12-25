@@ -56,6 +56,7 @@ unsafe extern "C" {
     fn gh_mac_open_url(url: *const c_char);
     fn gh_mac_copy_text(text: *const c_char) -> bool;
     fn gh_mac_activate_app();
+    fn gh_mac_hide_app();
     fn gh_mac_activate_pid(pid: c_int) -> bool;
     fn gh_mac_request_redraw();
     fn gh_mac_set_window_blur(blur_radius: c_int);
@@ -330,6 +331,10 @@ impl Shell for NativeShell {
         unsafe { gh_mac_activate_app() };
     }
 
+    fn hide_app(&self) {
+        unsafe { gh_mac_hide_app() };
+    }
+
     fn activate_pid(&self, pid: u32) -> bool {
         unsafe { gh_mac_activate_pid(pid as c_int) }
     }
@@ -435,6 +440,8 @@ pub struct MockShell {
     pub login_item_error: Mutex<Option<String>>,
     pub terminal_commands: Mutex<Vec<std::path::PathBuf>>,
     pub menu_items: Mutex<Option<(bool, Vec<MenuBarItem>)>>,
+    pub activations: Mutex<usize>,
+    pub hides: Mutex<usize>,
 }
 
 impl MockShell {
@@ -534,7 +541,12 @@ impl Shell for MockShell {
         self.terminal_commands.lock().unwrap().push(command.to_path_buf());
         Ok(())
     }
-    fn activate_app(&self) {}
+    fn activate_app(&self) {
+        *self.activations.lock().unwrap() += 1;
+    }
+    fn hide_app(&self) {
+        *self.hides.lock().unwrap() += 1;
+    }
     fn request_redraw(&self) {}
     fn set_window_blur(&self, blur_radius: i32) {
         *self.window_blur.lock().unwrap() = Some(blur_radius);

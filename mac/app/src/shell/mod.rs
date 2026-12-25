@@ -93,6 +93,7 @@ pub trait Shell: Send + Sync {
     fn copy_to_clipboard(&self, text: &str) -> bool;
     fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()>;
     fn activate_app(&self);
+    fn hide_app(&self) {}
     fn activate_pid(&self, _pid: u32) -> bool {
         false
     }

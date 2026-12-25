@@ -42,6 +42,7 @@ bool gh_mac_move_to_trash(const char *path);
 void gh_mac_open_url(const char *url);
 bool gh_mac_copy_text(const char *text);
 void gh_mac_activate_app(void);
+void gh_mac_hide_app(void);
 void gh_mac_request_redraw(void);
 void gh_mac_set_window_blur(int blur_radius);
 void gh_mac_notify(const char *identifier, const char *title, const char *body);

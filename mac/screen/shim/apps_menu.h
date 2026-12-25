@@ -291,6 +291,10 @@ NSMenu *GHAppsBuildMainMenu(void) {
     winMenu.delegate = menuTarget;
     [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
     [winMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    NSMenuItem *fullScreen = [winMenu addItemWithTitle:@"Toggle Full Screen"
+                                                action:@selector(toggleFullScreen:)
+                                         keyEquivalent:@"f"];
+    fullScreen.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
     [winMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *bringAll = [winMenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
     bringAll.target = NSApp;

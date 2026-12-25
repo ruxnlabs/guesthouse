@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The Mac's opt-in list lives outside the machine (and its imports and snapshots).
-use super::{App, MachineEntry, bundle::Receipt, enabled, run, viewer};
+use super::{App, MachineEntry, bundle, bundle::Receipt, enabled, run, viewer};
 use crate::actions::work;
+use crate::args::OsmoseOpen;
 use guesthouse_core::app_windows::shortcut_id;
+use guesthouse_core::share::{
+    DriveReport, drive_report,
+    folders::{Mode, NAMES},
+};
 use guesthouse_ui::TabId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+static LIST_LOCK: Mutex<()> = Mutex::new(());
 
 const MAX_BYTES: u64 = 512 * 1024;
 const MAX_ENTRIES: usize = 128;
@@ -165,6 +173,7 @@ pub fn change(app: &mut App, entry: &MachineEntry, machine: String, key: String,
         work::Key::Machine(machine.clone()),
         work::Kind::MacShortcut,
         move || {
+            let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut list = List::read(&support, &machine)?;
             list.change(&support, &root?, key, program, &run, register)
         },
@@ -177,9 +186,13 @@ pub fn change(app: &mut App, entry: &MachineEntry, machine: String, key: String,
 
 // Read the receipt before the machine moves to the Trash. A failed move changes nothing.
 pub fn cleanup(app: &App, id: &str) -> impl FnOnce(&mut App) + use<> {
-    let list = List::read(&app.support_dir, id);
+    let list = {
+        let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        List::read(&app.support_dir, id)
+    };
     move |app| {
         let result = list.and_then(|mut list| {
+            let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if list.programs.is_empty() {
                 return Ok(());
             }
@@ -201,7 +214,89 @@ pub fn cleanup(app: &App, id: &str) -> impl FnOnce(&mut App) + use<> {
 }
 
 pub fn launch(app: &mut App, machine: String, program: String) {
-    let Some(entry) = app.machines.iter().find(|e| shortcut_id(&e.machine.id) == machine).cloned() else {
+    launch_open(app, OsmoseOpen { machine, program, files: Vec::new() });
+}
+
+/// Maps host Mac file paths into quoted Windows paths inside the machine's configured shared root(s).
+/// Refuses files or symlinks resolving outside the shared folder / enabled Mac Folders.
+pub(crate) fn map_guest_files(
+    entry: &MachineEntry,
+    machines_dir: &Path,
+    home: Option<&Path>,
+    files: &[String],
+) -> Result<String, String> {
+    let m = &entry.machine;
+    let drive = match drive_report(machines_dir, &m.id) {
+        Some(DriveReport::Connected(letter)) => letter,
+        _ => m.share_drive.unwrap_or('Z'),
+    };
+    let mut roots: Vec<(PathBuf, Option<&'static str>)> = Vec::new();
+    if let Some(folder) = m.shared_folder.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(canon) = fs::canonicalize(folder) {
+            roots.push((canon, None));
+        }
+    } else if m.mac_folders.enabled
+        && let Some(home) = home
+        && let Ok(canon_home) = fs::canonicalize(home)
+    {
+        for (name, mode) in NAMES.into_iter().zip(m.mac_folders.modes) {
+            if mode == Mode::Hidden {
+                continue;
+            }
+            if let Ok(canon) = fs::canonicalize(canon_home.join(name)) {
+                roots.push((canon, Some(name)));
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err(
+            "Turn on a shared folder or Mac Folders in Network & Sharing to open Mac files in Windows apps."
+                .into(),
+        );
+    }
+    let mut quoted = Vec::with_capacity(files.len());
+    for raw in files {
+        let canon = fs::canonicalize(raw).map_err(|_| {
+            "That file could not be opened. Check that it still exists on your Mac.".to_string()
+        })?;
+        let mapped = roots.iter().find_map(|(root, prefix)| {
+            let rel = canon.strip_prefix(root).ok()?;
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(name) = prefix {
+                parts.push((*name).to_string());
+            }
+            for comp in rel.components() {
+                let Component::Normal(seg) = comp else { return None };
+                let s = seg.to_str()?;
+                if s.is_empty() || s.contains(['"', '\\']) || s.chars().any(char::is_control) {
+                    return None;
+                }
+                parts.push(s.to_owned());
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            Some(format!(r#""{drive}:\{}""#, parts.join(r"\")))
+        });
+        let Some(win_path) = mapped else {
+            return Err(
+                "Move this file into the machine's shared folder or an enabled Mac Folder to open it in Windows."
+                    .into(),
+            );
+        };
+        quoted.push(win_path);
+    }
+    let joined = quoted.join(" ");
+    if !viewer::valid_launch_args(&joined) {
+        return Err("Too many or unsupported file paths to open at once.".into());
+    }
+    Ok(joined)
+}
+
+pub fn launch_open(app: &mut App, open: OsmoseOpen) {
+    let Some(entry) = app.machines.iter().find(|e| shortcut_id(&e.machine.id) == open.machine).cloned()
+    else {
+        app.shell.activate_app();
         app.set_toast(
             "This Windows machine is no longer in Guesthouse. Remove the shortcut from Applications.",
             true,
@@ -209,22 +304,101 @@ pub fn launch(app: &mut App, machine: String, program: String) {
         return;
     };
     let id = &entry.machine.id;
+    app.show_machine(id);
+    app.tab = TabId::Apps;
     if !enabled(&entry) {
+        app.shell.activate_app();
         app.set_toast("Osmose is turned off for this machine.", true);
         return;
     }
     let Some(key) = List::read(&app.support_dir, id)
         .ok()
-        .and_then(|list| list.programs.into_keys().find(|k| shortcut_id(k) == program))
+        .and_then(|list| list.programs.into_keys().find(|k| shortcut_id(k) == open.program))
     else {
+        app.shell.activate_app();
         app.set_toast("This Windows program is no longer in Mac Applications. Add it again in Osmose.", true);
         return;
     };
-    app.show_machine(id);
-    app.tab = TabId::Apps;
     if entry.is_busy() && !entry.is_running() && !matches!(entry.state.as_str(), "starting" | "paused") {
+        app.shell.activate_app();
         app.set_toast("Wait until Windows is running or resume the machine, then try again.", true);
         return;
     }
-    super::open(app, &entry, key);
+    if entry.state == "paused" && !run(app, id).join("apps.sock").exists() {
+        app.shell.activate_app();
+        app.set_toast("Restart this machine to enable Osmose.", true);
+        return;
+    }
+    let cmd = if open.files.is_empty() {
+        key
+    } else {
+        let home = std::env::home_dir();
+        match map_guest_files(&entry, &app.machines_dir(), home.as_deref(), &open.files) {
+            Ok(args) => match viewer::format_launch_command(&key, &args) {
+                Some(cmd) => cmd,
+                None => {
+                    app.shell.activate_app();
+                    app.set_toast("Could not prepare those file paths for Windows.", true);
+                    return;
+                }
+            },
+            Err(msg) => {
+                app.shell.activate_app();
+                app.set_toast(msg, true);
+                return;
+            }
+        }
+    };
+    super::open(app, &entry, cmd);
+}
+
+/// Refreshes installed shortcuts lacking a crisp Retina Windows icon once cached icons exist.
+pub(crate) fn sync_icons_now(
+    support: &Path,
+    root: &Path,
+    machine: &str,
+    run_dir: &Path,
+    targets: &HashMap<String, String>,
+    register: bool,
+) -> io::Result<usize> {
+    let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = List::read(support, machine)?;
+    let mut updated = 0usize;
+    for (key, receipt) in &mut list.programs {
+        if receipt.has_icon && receipt.icon_version >= bundle::ICON_VERSION {
+            continue;
+        }
+        let target = targets.get(key).map(String::as_str).unwrap_or(key.as_str());
+        let Some(icon) = viewer::recent_icon(run_dir, target, &receipt.name) else {
+            continue;
+        };
+        if receipt.refresh_icon(root, machine, key, &icon).unwrap_or(false) {
+            if register {
+                let _ = receipt.register(root, machine);
+            }
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        list.save(support)?;
+    }
+    Ok(updated)
+}
+
+pub fn sync_icons(app: &App, machine: &str) {
+    let Ok(root_dir) = root(app) else { return };
+    let support = app.support_dir.clone();
+    let run_dir = run(app, machine);
+    let register = !app.custom_support_dir;
+    let mut targets: HashMap<String, String> =
+        super::BUILTINS.iter().map(|(k, _)| ((*k).to_string(), (*k).to_string())).collect();
+    if let Some(page) = app.areas.apps.pages.get(machine) {
+        for p in &page.programs {
+            targets.insert(format!("menu:{}", p.id), p.target.clone());
+        }
+    }
+    let machine = machine.to_owned();
+    std::thread::spawn(move || {
+        let _ = sync_icons_now(&support, &root_dir, &machine, &run_dir, &targets, register);
+    });
 }

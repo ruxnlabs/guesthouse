@@ -32,6 +32,9 @@ impl SecondLaunchAsk {
             Self::ShutDown(id) => format!("shut_down:{id}"),
             Self::ForceOff(id) => format!("force_off:{id}"),
             Self::Osmose(machine, program) => format!("osmose:{machine}:{program}"),
+            Self::OsmoseOpen(open) => {
+                format!("osmose-open:{}", serde_json::to_string(open).unwrap_or_default())
+            }
             Self::Screen(id) => format!("screen:{id}"),
             Self::Import(path) => format!("import:{}", path.display()),
         }
@@ -55,6 +58,9 @@ impl SecondLaunchAsk {
         if let Some(rest) = trimmed.strip_prefix("osmose:") {
             let (machine, program) = crate::args::osmose_ids(rest)?;
             return Some(Self::Osmose(machine, program));
+        }
+        if let Some(rest) = trimmed.strip_prefix("osmose-open:") {
+            return crate::args::parse_osmose_open(rest).map(Self::OsmoseOpen);
         }
         if let Some(rest) = trimmed.strip_prefix("screen:") {
             return (!rest.is_empty()).then(|| Self::Screen(rest.to_string()));

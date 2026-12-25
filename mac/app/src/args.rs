@@ -3,7 +3,21 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::shell::prefs::{AppSurface, AppThemeMode};
+
+pub const MAX_OSMOSE_OPEN_FILES: usize = 16;
+pub const MAX_OSMOSE_OPEN_BYTES: usize = 32 * 1024;
+
+/// Payload forwarded when opening an Osmose shortcut (optionally with Mac document paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsmoseOpen {
+    pub machine: String,
+    pub program: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
 
 /// Agent transport requested on the command line or by `GUESTHOUSE_AGENT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +35,7 @@ pub struct LaunchOptions {
     pub force_off_machine: Option<String>,
     pub screen_machine: Option<String>,
     pub osmose: Option<(String, String)>,
+    pub osmose_open: Option<OsmoseOpen>,
     pub share_machine: Option<String>,
     pub pair_machine: Option<String>,
     pub accept_machine: Option<String>,
@@ -47,14 +62,33 @@ pub enum SecondLaunchAsk {
     ForceOff(String),
     Screen(String),
     Osmose(String, String),
+    OsmoseOpen(OsmoseOpen),
     Import(PathBuf),
+}
+
+fn valid_osmose_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub(crate) fn osmose_ids(text: &str) -> Option<(String, String)> {
     let (machine, program) = text.split_once(':')?;
-    let valid =
-        |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    (valid(machine) && valid(program)).then(|| (machine.into(), program.into()))
+    (valid_osmose_id(machine) && valid_osmose_id(program)).then(|| (machine.into(), program.into()))
+}
+
+pub(crate) fn parse_osmose_open(json: &str) -> Option<OsmoseOpen> {
+    if json.is_empty() || json.len() > MAX_OSMOSE_OPEN_BYTES {
+        return None;
+    }
+    let open: OsmoseOpen = serde_json::from_str(json).ok()?;
+    if !valid_osmose_id(&open.machine)
+        || !valid_osmose_id(&open.program)
+        || open.files.is_empty()
+        || open.files.len() > MAX_OSMOSE_OPEN_FILES
+        || open.files.iter().any(|p| p.is_empty() || p.len() > 4096 || p.chars().any(char::is_control))
+    {
+        return None;
+    }
+    Some(open)
 }
 
 impl LaunchOptions {
@@ -71,6 +105,11 @@ impl LaunchOptions {
                 "--force-off" => out.force_off_machine = Some(next_val(&mut it, arg)?.to_string()),
                 "--osmose" => {
                     out.osmose = Some(osmose_ids(next_val(&mut it, arg)?).ok_or("invalid Osmose shortcut")?);
+                }
+                "--osmose-open" => {
+                    out.osmose_open = Some(
+                        parse_osmose_open(next_val(&mut it, arg)?).ok_or("invalid Osmose open request")?,
+                    );
                 }
                 "--screen" => out.screen_machine = Some(next_val(&mut it, arg)?.to_string()),
                 "--share" => out.share_machine = Some(next_val(&mut it, arg)?.to_string()),
@@ -136,10 +175,25 @@ impl LaunchOptions {
          [--unregister-agent] [--print-states] [--quit-after SECS] [--at-login]"
     }
 
+    /// Returns any pending Osmose launch (with or without documents).
+    pub fn pending_osmose(&self) -> Option<OsmoseOpen> {
+        if let Some(open) = &self.osmose_open {
+            return Some(open.clone());
+        }
+        self.osmose.as_ref().map(|(machine, program)| OsmoseOpen {
+            machine: machine.clone(),
+            program: program.clone(),
+            files: vec![],
+        })
+    }
+
     /// Returns the forwardable ask if a second instance should hand off to the first.
     pub fn second_launch_ask(&self) -> SecondLaunchAsk {
         if let Some(path) = &self.import_path {
             return SecondLaunchAsk::Import(path.clone());
+        }
+        if let Some(open) = &self.osmose_open {
+            return SecondLaunchAsk::OsmoseOpen(open.clone());
         }
         if let Some((machine, program)) = &self.osmose {
             return SecondLaunchAsk::Osmose(machine.clone(), program.clone());

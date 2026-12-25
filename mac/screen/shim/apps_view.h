@@ -431,8 +431,23 @@ static BOOL buttonUp(NSEventType type) {
     [super viewDidEndLiveResize];
     [self sendSize];
 }
+- (void)windowDidEnterFullScreen:(NSNotification *)note {
+    (void)note;
+    self.window.opaque = YES;
+    self.window.hasShadow = NO;
+    _picture.opaque = YES;
+    [self sizePicture];
+    [self sendSize];
+}
+- (void)windowDidExitFullScreen:(NSNotification *)note {
+    (void)note;
+    self.window.hasShadow = YES;
+    [self sizePicture];
+    [self sendSize];
+}
 - (void)fitGuestSize {
     if (self.inLiveResize || _ratio < 1 || !_cell || _resizeTimer.valid) return;
+    if ((self.window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
     NSDictionary *crop = _cell[@"cell"];
     NSSize size = NSMakeSize([crop[@"w"] doubleValue] / _ratio, [crop[@"h"] doubleValue] / _ratio);
     if (size.width < 1 || size.height < 1 || size.width > 8192 || size.height > 8192) return;
@@ -547,7 +562,21 @@ static BOOL buttonUp(NSEventType type) {
     if (_pendingKeys.count) [self queueInput:event];
     else [self sendButton:event];
 }
-- (void)mouseDown:(NSEvent *)event { [self button:event]; }
+- (void)mouseDown:(NSEvent *)event {
+    // Command-dragging in the Windows caption strip repositions the borderless Mac window
+    // while ordinary clicks, tab drags and double-clicks pass straight through to Windows.
+    if ((event.modifierFlags & NSEventModifierFlagCommand) && _cell && ![_cell[@"popup"] boolValue] &&
+        (self.window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        double capPx = [_cell[@"caption"][@"h"] doubleValue];
+        CGFloat capH = capPx > 0 && _ratio >= 1 ? (capPx / _ratio) : 32.0;
+        if (p.y >= 0 && p.y <= MAX(24.0, capH)) {
+            [self.window performWindowDragWithEvent:event];
+            return;
+        }
+    }
+    [self button:event];
+}
 - (void)mouseUp:(NSEvent *)event { [self button:event]; }
 - (void)rightMouseDown:(NSEvent *)event { [self button:event]; }
 - (void)rightMouseUp:(NSEvent *)event { [self button:event]; }
