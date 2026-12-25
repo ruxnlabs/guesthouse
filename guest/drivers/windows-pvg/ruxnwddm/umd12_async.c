@@ -99,8 +99,8 @@
 
 #define ASYNC_MOST_MARKS	16	// as DXMT's 32 command buffers a queue, two a submit
 #define ASYNC_PENDING_WRITES	32
-#define ASYNC_TIMEOUT_MS	10000	// as umd12_queue_drain's wait
-#define ASYNC_STOP_MS		30000
+#define ASYNC_TIMEOUT_MS	8000	// sane production TDR bound (configurable via RUXNUMD_TIMEOUT_MS)
+#define ASYNC_STOP_MS		8000
 
 BOOL umd12_async_on;
 

@@ -317,6 +317,7 @@ NTSTATUS kosm_surface_commit_escape(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx,
 BOOLEAN kosm_quiesce_surface_regions(RUXNWDDM_KOSM *kosm);
 void kosm_ctx_hold(RUXNWDDM_KOSM_CTX *ctx);
 void kosm_ctx_drop(RUXNWDDM_KOSM_CTX *ctx);
+void kosm_ctx_close_now(RUXNWDDM_KOSM_CTX *ctx);
 void kosm_region_hold(RUXNWDDM_KOSM_REGION *region);
 void kosm_region_drop(RUXNWDDM_KOSM_REGION *region);
 NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT size);

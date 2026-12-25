@@ -147,6 +147,7 @@ bool wm_kosm_wait_queue(uint64_t commit_no, uint64_t timeout_ns);
 bool wm_kosm_wait_event(uint32_t slot, uint64_t value, uint64_t timeout_ms);
 bool wm_kosm_bind_event(uint32_t slot, uint64_t value, HANDLE win32_event);
 uint64_t wm_kosm_read_event(uint32_t slot);
+uint32_t wm_kosm_timeout_ms(void);
 bool wm_kosm_has_error(char *why, size_t size);
 
 // Guest region and slab allocation helpers.

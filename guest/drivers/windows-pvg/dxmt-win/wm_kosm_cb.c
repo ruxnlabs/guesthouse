@@ -822,7 +822,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 	LeaveCriticalSection(&lock);
 
 	if (need) {
-		wm_kosm_wait_queue(cno, 30000000000ULL);
+		wm_kosm_wait_queue(cno, (uint64_t)wm_kosm_timeout_ms() * 1000000ULL);
 		wm_gaps_lock(2);
 		wm_kosm_reap();
 		LeaveCriticalSection(&lock);

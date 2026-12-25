@@ -6,6 +6,7 @@
 #include "wm_internal.h"
 #include "wm_kosm.h"
 #include "wm_kosm_sync.h"
+#include "wm_kosm_timeout.h"
 #include "ruxnwddm_escape.h"
 #include "wm_kosm_open.h"
 
@@ -87,6 +88,21 @@ static uint32_t vs_table_id, fs_table_id, cs_table_id, os_table_id, ms_table_id;
 static uint32_t resolve_fence_id, kosm_version;
 static uint32_t kosm_ctx_index, kosm_open_serial;
 static struct wm_kosm_wait_ctx_queue pending_ctx_waits;
+static uint32_t kosm_timeout_cached_ms;
+
+uint32_t wm_kosm_timeout_ms(void)
+{
+	uint32_t ms = __atomic_load_n(&kosm_timeout_cached_ms, __ATOMIC_ACQUIRE);
+
+	if (ms)
+		return ms;
+	char buf[32];
+	DWORD n = GetEnvironmentVariableA("RUXN_KOSM_TIMEOUT_MS", buf, sizeof(buf));
+
+	ms = (n > 0 && n < sizeof(buf)) ? wm_kosm_parse_timeout_ms(buf) : WM_KOSM_TIMEOUT_DEFAULT_MS;
+	__atomic_store_n(&kosm_timeout_cached_ms, ms, __ATOMIC_RELEASE);
+	return ms;
+}
 
 static uint32_t next_event_slot;
 
@@ -268,7 +284,7 @@ void wm_kosm_publish(void)
 
 static bool ring_wait_room(uint64_t need)
 {
-	uint64_t target;
+	uint64_t target, start_ms, limit_ms;
 
 	if (need > ring_size)
 		return false;
@@ -280,19 +296,31 @@ static bool ring_wait_room(uint64_t need)
 		YieldProcessor();
 	}
 	wm_kosm_publish();
+	start_ms = GetTickCount64();
+	limit_ms = wm_kosm_timeout_ms();
 	for (;;) {
 		struct ruxnwddm_escape_kosm_wait w;
 		LONG st = 0;
+		uint64_t elapsed, rem_ms;
 
 		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
 			return false;
 		cached_tail = __atomic_load_n(&hdr->ring_tail, __ATOMIC_ACQUIRE);
 		if (ring_head - cached_tail <= ring_size - need)
 			return true;
+		elapsed = GetTickCount64() - start_ms;
+		if (elapsed >= limit_ms) {
+			pvg_log("FAILED: kosm ring_wait_room timed out after %llu ms",
+				(unsigned long long)elapsed);
+			return false;
+		}
+		rem_ms = limit_ms - elapsed;
+		if (rem_ms > 1000u)
+			rem_ms = 1000u;
 		memset(&w, 0, sizeof(w));
 		w.what = KOSM_WAIT_CONSUMED;
 		w.value = target;
-		w.timeout_ns = 1000000000LL;
+		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
 		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
 		    st != 0x00000102L /* STATUS_TIMEOUT */)
 			return false;
@@ -334,7 +362,7 @@ bool wm_kosm_ring_write(const void *rec, uint32_t bytes)
 bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_t *status_out)
 {
 	const struct kosm_value_slot *slot;
-	uint64_t seq;
+	uint64_t seq, start_ms, limit_ms;
 
 	if (!hdr || id >= values_count)
 		return false;
@@ -349,21 +377,33 @@ bool wm_kosm_wait_value(uint32_t id, uint32_t serial, uint64_t *val_out, uint32_
 			return false;
 		YieldProcessor();
 	}
+	start_ms = GetTickCount64();
+	limit_ms = wm_kosm_timeout_ms();
 	for (;;) {
 		struct ruxnwddm_escape_kosm_wait w;
 		LONG st = 0;
+		uint64_t elapsed, rem_ms;
 
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
 			goto done;
 		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
 			return false;
+		elapsed = GetTickCount64() - start_ms;
+		if (elapsed >= limit_ms) {
+			pvg_log("FAILED: kosm wait_value id=%u timed out after %llu ms",
+				id, (unsigned long long)elapsed);
+			return false;
+		}
+		rem_ms = limit_ms - elapsed;
+		if (rem_ms > 1000u)
+			rem_ms = 1000u;
 		seq = __atomic_load_n(&hdr->values_seq, __ATOMIC_ACQUIRE);
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
 			goto done;
 		memset(&w, 0, sizeof(w));
 		w.what = KOSM_WAIT_VALUE;
 		w.value = seq;
-		w.timeout_ns = 5000000000LL;
+		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
 		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
 		    st != 0x00000102L /* STATUS_TIMEOUT */)
 			return false;
@@ -426,7 +466,9 @@ bool wm_kosm_wait_event(uint32_t slot, uint64_t value, uint64_t timeout_ms)
 	w.what = KOSM_WAIT_EVENT;
 	w.index = slot;
 	w.value = value;
-	w.timeout_ns = timeout_ms == ~0ULL ? 30000000000LL : (LONGLONG)(timeout_ms * 1000000ULL);
+	w.timeout_ns = timeout_ms == ~0ULL
+		? (LONGLONG)((uint64_t)wm_kosm_timeout_ms() * 1000000ULL)
+		: (LONGLONG)(timeout_ms * 1000000ULL);
 	pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st);
 	return wm_kosm_read_event(slot) >= value;
 }
@@ -450,6 +492,7 @@ static bool wait_region_ready(uint32_t reg_id, uint32_t serial,
 			      const struct kosm_region_slot **slot_out)
 {
 	const struct kosm_region_slot *slot;
+	uint64_t start_ms, limit_ms;
 
 	if (!hdr || !reg_id || reg_id >= hdr->regions_count)
 		return false;
@@ -463,22 +506,33 @@ static bool wait_region_ready(uint32_t reg_id, uint32_t serial,
 			return false;
 		YieldProcessor();
 	}
+	start_ms = GetTickCount64();
+	limit_ms = wm_kosm_timeout_ms();
 	for (;;) {
 		struct ruxnwddm_escape_kosm_wait w;
 		LONG st = 0;
-		uint64_t seq;
+		uint64_t seq, elapsed, rem_ms;
 
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
 			goto done;
 		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
 			return false;
+		elapsed = GetTickCount64() - start_ms;
+		if (elapsed >= limit_ms) {
+			pvg_log("FAILED: kosm wait_region_ready reg=%u timed out after %llu ms",
+				reg_id, (unsigned long long)elapsed);
+			return false;
+		}
+		rem_ms = limit_ms - elapsed;
+		if (rem_ms > 1000u)
+			rem_ms = 1000u;
 		seq = __atomic_load_n(&hdr->values_seq, __ATOMIC_ACQUIRE);
 		if (__atomic_load_n(&slot->serial, __ATOMIC_ACQUIRE) == serial)
 			goto done;
 		memset(&w, 0, sizeof(w));
 		w.what = KOSM_WAIT_VALUE;
 		w.value = seq;
-		w.timeout_ns = 5000000000LL;
+		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
 		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
 		    st != 0x00000102L /* STATUS_TIMEOUT */)
 			return false;
@@ -578,8 +632,12 @@ void wm_kosm_destroy_id_now(uint32_t id)
 
 static bool wait_stage_consumed(uint64_t ring_pos)
 {
+	uint64_t start_ms = GetTickCount64();
+	uint64_t limit_ms = wm_kosm_timeout_ms();
+
 	for (;;) {
 		uint64_t c = __atomic_load_n(&hdr->consumed, __ATOMIC_ACQUIRE);
+		uint64_t elapsed, rem_ms;
 
 		if (c >= ring_pos)
 			return true;
@@ -589,11 +647,22 @@ static bool wait_stage_consumed(uint64_t ring_pos)
 
 		if (__atomic_load_n(&hdr->state, __ATOMIC_ACQUIRE) != KOSM_STATE_OK)
 			return false;
+		elapsed = GetTickCount64() - start_ms;
+		if (elapsed >= limit_ms) {
+			pvg_log("FAILED: kosm wait_stage_consumed timed out after %llu ms",
+				(unsigned long long)elapsed);
+			return false;
+		}
+		rem_ms = limit_ms - elapsed;
+		if (rem_ms > 1000u)
+			rem_ms = 1000u;
 		memset(&w, 0, sizeof(w));
 		w.what = KOSM_WAIT_CONSUMED;
 		w.value = ring_pos;
-		w.timeout_ns = 1000000000LL;
-		pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st);
+		w.timeout_ns = (LONGLONG)(rem_ms * 1000000ULL);
+		if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_WAIT, &w, sizeof(w), &st) &&
+		    st != 0x00000102L /* STATUS_TIMEOUT */)
+			return false;
 	}
 }
 

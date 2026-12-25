@@ -763,7 +763,7 @@ BOOLEAN kosm_quiesce_surface_regions(RUXNWDDM_KOSM *kosm)
 	return TRUE;
 }
 
-static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
+void kosm_ctx_close_now(RUXNWDDM_KOSM_CTX *ctx)
 {
 	RUXNWDDM_KOSM *kosm = ctx->kosm;
 	struct kosm_k_ctx_close rec;
@@ -771,12 +771,18 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 	ULONG i;
 	KIRQL irql;
 
+	ruxnwddm_lock(&ctx->lock);
+	if (ctx->closed) {
+		ruxnwddm_unlock(&ctx->lock);
+		return;
+	}
+	ctx->closed = TRUE;
+
 	KeAcquireSpinLock(&kosm->ctx_lock, &irql);
-	kosm->ctx[ctx->index] = NULL;
+	if (kosm->ctx[ctx->index] == ctx)
+		kosm->ctx[ctx->index] = NULL;
 	KeReleaseSpinLock(&kosm->ctx_lock, irql);
 
-	ruxnwddm_lock(&ctx->lock);
-	ctx->closed = TRUE;
 	kosm_ctx_wake(ctx, TRUE);
 	*(volatile ULONG *)&ctx->hdr->state = KOSM_STATE_CLOSED;
 	*(volatile ULONG *)&kosm->kb->ctx_wait[ctx->index] = KOSM_WAIT_CLOSE;
@@ -800,7 +806,6 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 		kosm_reap_add_ctx(kosm, ctx);
 	else
 		kosm_reap_add_pending_close(kosm, ctx);
-	kosm_ctx_drop(ctx);
 }
 
 void kosm_device_close(RUXNWDDM_DEVICE *dev)
@@ -813,8 +818,10 @@ void kosm_device_close(RUXNWDDM_DEVICE *dev)
 	ctx = dev->kosm_ctx;
 	dev->kosm_ctx = NULL;
 	ruxnwddm_unlock(&dev->kosm_ctx_lock);
-	if (ctx)
-		close_ctx(ctx);
+	if (ctx) {
+		kosm_ctx_close_now(ctx);
+		kosm_ctx_drop(ctx);
+	}
 }
 
 static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *info, UINT size)
@@ -957,7 +964,8 @@ NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT
 	if (hdr->command == RUXNWDDM_ESCAPE_KOSM_CLOSE) {
 		dev->kosm_ctx = NULL;
 		ruxnwddm_unlock(&dev->kosm_ctx_lock);
-		close_ctx(ctx);
+		kosm_ctx_close_now(ctx);
+		kosm_ctx_drop(ctx);
 		return STATUS_SUCCESS;
 	}
 

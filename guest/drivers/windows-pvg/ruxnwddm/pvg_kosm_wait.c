@@ -237,3 +237,49 @@ NTSTATUS kosm_event_bind_escape(RUXNWDDM_KOSM_CTX *ctx,
 		kosm_ctx_wake(ctx, FALSE);
 	return STATUS_SUCCESS;
 }
+
+// Sweep any open Kosmodrom contexts belonging to an exiting process so a
+// force-killed mid-frame guest always sends KOSM_OP_K_CTX_CLOSE to the host.
+void kosm_close_process_contexts(RUXNWDDM_ADAPTER *a, PEPROCESS process)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	ULONG i;
+
+	if (!kosm || !process)
+		return;
+	for (i = 0; i < KOSM_MAX_CONTEXTS; i++) {
+		RUXNWDDM_KOSM_CTX *ctx = NULL;
+		KIRQL irql;
+
+		KeAcquireSpinLock(&kosm->ctx_lock, &irql);
+		if (kosm->ctx[i] && kosm->ctx[i]->process == process) {
+			ctx = kosm->ctx[i];
+			kosm_ctx_hold(ctx);
+		}
+		KeReleaseSpinLock(&kosm->ctx_lock, irql);
+		if (ctx) {
+			kosm_ctx_close_now(ctx);
+			kosm_ctx_drop(ctx);
+		}
+	}
+}
+
+// On TDR recovery (ResetFromTimeout / ResetEngine), wake any blocked context
+// waiters, poke the host doorbell, and schedule the reaper.
+void kosm_wake_stuck_contexts(RUXNWDDM_ADAPTER *a)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	KIRQL irql;
+	ULONG i;
+
+	if (!kosm || kosm->stopping)
+		return;
+	KeAcquireSpinLock(&kosm->ctx_lock, &irql);
+	for (i = 0; i < KOSM_MAX_CONTEXTS; i++) {
+		if (kosm->ctx[i])
+			kosm_ctx_wake(kosm->ctx[i], FALSE);
+	}
+	KeReleaseSpinLock(&kosm->ctx_lock, irql);
+	kosm_ring_doorbell(kosm);
+	kosm_reap_schedule(kosm);
+}

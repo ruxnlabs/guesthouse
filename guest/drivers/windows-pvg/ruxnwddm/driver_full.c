@@ -80,9 +80,7 @@ static NTSTATUS create_process(PVOID adapter, DXGKARG_CREATEPROCESS *args)
 
 static NTSTATUS destroy_process(PVOID adapter, HANDLE process)
 {
-	UNREFERENCED_PARAMETER(adapter);
-	UNREFERENCED_PARAMETER(process);
-	return STATUS_SUCCESS;
+	return ruxnwddm_destroy_process(adapter, process);
 }
 
 // The page tables are bookkeeping (caps.c): a context's root is noted by
@@ -194,11 +192,11 @@ static NTSTATUS query_current_fence(const HANDLE adapter, DXGKARG_QUERYCURRENTFE
 	return ruxnwddm_query_current_fence(adapter, args);
 }
 
-// Nothing is ever stuck, so recovery has nothing to reset.
+// Wake any Kosmodrom waiters and schedule reap on TDR timeout recovery.
 static NTSTATUS reset_from_timeout(const HANDLE adapter)
 {
 	ruxnwddm_record_count(L"ResetFromTimeout");
-	UNREFERENCED_PARAMETER(adapter);
+	kosm_wake_stuck_contexts(adapter);
 	return STATUS_SUCCESS;
 }
 
