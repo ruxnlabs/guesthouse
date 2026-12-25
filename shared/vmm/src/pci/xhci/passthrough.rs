@@ -30,7 +30,7 @@ pub struct AttachedUsbInfo {
 }
 
 /// Whether the helper has events, and says when a device is unplugged.
-pub(super) const HELPER_TELLS: bool = cfg!(target_os = "linux");
+pub(super) const HELPER_TELLS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 /// It ends at once for anything the guest or the helper has.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 /// With helpers in turn, how long the events of the others wait.
@@ -321,12 +321,12 @@ impl PassthroughWorker {
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn open_transfers(&self) -> impl Iterator<Item = &Transfer> {
         self.open.iter().map(|open| &open.job.td)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn kept_reads(&self) -> usize {
         self.kept.len()
     }

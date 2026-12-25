@@ -252,6 +252,10 @@ fn is_owned_disk(machine: &store::Machine, disk: &Path) -> bool {
     })
 }
 
+pub(crate) fn push_extra_entry(machines: &Path, id: &str, entry: &ExtraDisk) -> Result<(), String> {
+    push_entry(machines, id, entry)
+}
+
 fn push_entry(machines: &Path, id: &str, entry: &ExtraDisk) -> Result<(), String> {
     let encoded = serde_json::to_value(entry).map_err(|e| e.to_string())?;
     store::update_settings_json(machines, id, |settings| {

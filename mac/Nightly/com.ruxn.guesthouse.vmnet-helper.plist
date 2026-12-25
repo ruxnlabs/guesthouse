@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ruxn.guesthouse.vmnet-helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/Guesthouse.app/Contents/Helpers/guesthouse-kosm-helper</string>
+        <string>vmnet-bridge</string>
+        <string>--sock</string>
+        <string>/var/run/guesthouse-vmnet.sock</string>
+        <string>--mode</string>
+        <string>0660</string>
+    </array>
+    <key>GroupName</key>
+    <string>staff</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/var/log/guesthouse-vmnet-helper.log</string>
+</dict>
+</plist>

@@ -40,6 +40,8 @@ mod switch_port;
 pub mod tap;
 #[cfg(target_os = "macos")]
 mod vmnet;
+#[cfg(target_os = "macos")]
+pub mod vmnet_fd;
 #[cfg(unix)]
 pub use bridged::BridgedBackend;
 #[cfg(target_os = "linux")]

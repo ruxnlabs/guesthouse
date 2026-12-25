@@ -77,6 +77,8 @@ mod pipewire;
 mod sound;
 #[cfg(windows)]
 mod sound_windows;
+#[cfg(target_os = "macos")]
+mod vmnet_bridge;
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -164,21 +166,21 @@ Subcommands:
         read_live_vmm_pid(pid_file) == Some(vmm_pid)
     }
 
-    struct SignalRelay {
+    pub(crate) struct SignalRelay {
         write_fd: OwnedFd,
         thread: Option<thread::JoinHandle<()>>,
     }
 
     impl SignalRelay {
         #[cfg(test)]
-        fn install<F>(initial_ppid: libc::pid_t, on_signal: F) -> Result<Self, String>
+        pub(crate) fn install<F>(initial_ppid: libc::pid_t, on_signal: F) -> Result<Self, String>
         where
             F: FnOnce() + Send + 'static,
         {
             Self::install_inner(initial_ppid, || false, None, on_signal)
         }
 
-        fn install_guarded<K, F>(
+        pub(crate) fn install_guarded<K, F>(
             initial_ppid: libc::pid_t,
             keep_alive: K,
             on_signal: F,
@@ -510,6 +512,7 @@ Subcommands:
             "audio-helper" => run_audio_helper(initial_ppid, &args[1..]),
             "net-helper" => run_net_helper(initial_ppid, &args[1..]),
             "usb-helper" => run_usb_helper(initial_ppid, &args[1..]),
+            "vmnet-bridge" => crate::vmnet_bridge::run(&args[1..]),
             "swtpm-jail" => run_swtpm_jail(&args[1..]),
             other => Err(format!("unknown subcommand '{other}'")),
         }
@@ -651,6 +654,7 @@ Subcommands:
         let mut socket_path = PathBuf::new();
         let mut net = NetConfig::default();
         let mut bridge_interface = None;
+        let mut vmnet_helper_sock: Option<PathBuf> = None;
 
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -676,6 +680,9 @@ Subcommands:
                     }
                     bridge_interface = Some(v.to_owned());
                 }
+                "--vmnet-helper-sock" => {
+                    vmnet_helper_sock = Some(PathBuf::from(next_val("--vmnet-helper-sock", &mut it)?));
+                }
                 "--hostfwd" => net.host_fwds.push(parse_hostfwd(next_val("--hostfwd", &mut it)?)?),
                 "--guestfwd" => net.guest_fwds.push(parse_guestfwd(next_val("--guestfwd", &mut it)?)?),
                 other => return Err(format!("net-helper: unknown flag '{other}'")),
@@ -690,13 +697,29 @@ Subcommands:
         }
 
         let guestfwd_paths: Vec<PathBuf> = net.guest_fwds.iter().map(|g| g.unix_path.clone()).collect();
-        // Pre-bind net-sup.sock and all TCP/UDP hostfwd listeners (or open vmnet-bridged)
-        // BEFORE entering Seatbelt.
-        let bound = BoundNetHelper::bind(NetHelperConfig { socket_path, net, bridge_interface })
+        // Pre-bind net-sup.sock and all TCP/UDP hostfwd listeners (or open vmnet-bridged /
+        // SCM_RIGHTS vmnet-bridge FD) BEFORE entering Seatbelt.
+        let (bound, sandboxable_bridge) = if let Some(ifname) = bridge_interface.as_deref() {
+            let (backend, sandboxable) = kosm_bus_host::net::vmnet_fd::FdBridgedBackend::open_with_fallback(
+                ifname,
+                vmnet_helper_sock.as_deref(),
+            )
+            .map_err(|e| format!("open bridged interface '{ifname}': {e}"))?;
+            let bound = BoundNetHelper::bind_with_bridged(
+                NetHelperConfig { socket_path, net, bridge_interface: Some(ifname.to_owned()) },
+                backend,
+            )
             .map_err(|e| format!("bind net-helper: {e}"))?;
-        // Bridged mode uses vmnet.framework XPC directly inside net-helper while guesthouse-vmm
-        // remains strictly Seatbelt-confined.
-        if jail_wanted() && !bound.is_bridged() {
+            (bound, sandboxable)
+        } else {
+            let bound = BoundNetHelper::bind(NetHelperConfig { socket_path, net, bridge_interface: None })
+                .map_err(|e| format!("bind net-helper: {e}"))?;
+            (bound, false)
+        };
+        // Direct vmnet.framework mode uses XPC inside net-helper while guesthouse-vmm stays
+        // Seatbelt-confined; SCM_RIGHTS fd-bridged mode only uses its pre-opened SOCK_DGRAM FD so
+        // net-helper enters Seatbelt too.
+        if jail_wanted() && (!bound.is_bridged() || sandboxable_bridge) {
             let unlink_refs = [bound.socket_path()];
             let guestfwd_refs: Vec<&Path> = guestfwd_paths.iter().map(PathBuf::as_path).collect();
             let udp_ports: Vec<u16> = bound

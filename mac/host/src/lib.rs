@@ -72,6 +72,8 @@ pub mod tools;
 pub mod updates;
 pub mod usb;
 mod usb_capture;
+pub mod usb_disk;
+pub mod usb_rules;
 pub mod vmm;
 mod watch;
 
