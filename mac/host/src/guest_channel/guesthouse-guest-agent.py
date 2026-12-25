@@ -17,6 +17,8 @@ DROP_SHM_CHUNK = 1024 * 1024
 DROP_SHM_READ_TIMEOUT = 30.0
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_REQUEST_BYTES = 512 * 1024
+MAX_EXEC_OUTPUT_BYTES = 192 * 1024
+MAX_EXEC_TIMEOUT_MS = 300_000
 MAX_BIN_CHUNK = 1024 * 1024
 MAX_ACTIVE_DROPS = 100
 DROP_IDLE_SECONDS = 120
@@ -455,7 +457,85 @@ def handle(req, drops):
             subprocess.run(["useradd", "-m", "-s", "/bin/bash", user], check=True)
         subprocess.run(["chpasswd"], input=f"{user}:{pw}\n".encode(), check=True)
         return {"ok": True}
+    if op == "exec":
+        return run_exec(req)
+    if op == "listening_ports":
+        return {"ok": True, "ports": list_listening_tcp_ports()}
     return {"ok": False, "error": f"Unknown operation: {op}"}
+
+
+def run_exec(req):
+    argv = req.get("argv")
+    command = req.get("command")
+    if isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv):
+        cmd = argv
+    elif isinstance(command, str) and command.strip():
+        cmd = ["/bin/sh", "-c", command]
+    else:
+        return {"ok": False, "error": "exec requires non-empty argv or command."}
+    cwd = req.get("cwd")
+    if cwd is not None and (not isinstance(cwd, str) or not cwd):
+        return {"ok": False, "error": "exec cwd must be a non-empty string."}
+    timeout_ms = req.get("timeout_ms", 30_000)
+    if not isinstance(timeout_ms, (int, float)) or timeout_ms <= 0:
+        timeout_ms = 30_000
+    timeout_sec = min(float(timeout_ms), float(MAX_EXEC_TIMEOUT_MS)) / 1000.0
+    try:
+        done = subprocess.run(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+        return {
+            "ok": True,
+            "exit_code": int(done.returncode),
+            "stdout": done.stdout[:MAX_EXEC_OUTPUT_BYTES].decode("utf-8", errors="replace"),
+            "stderr": done.stderr[:MAX_EXEC_OUTPUT_BYTES].decode("utf-8", errors="replace"),
+            "timed_out": False,
+        }
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, (bytes, bytearray)) else b""
+        err = exc.stderr if isinstance(exc.stderr, (bytes, bytearray)) else b""
+        return {
+            "ok": True,
+            "exit_code": 124,
+            "stdout": bytes(out[:MAX_EXEC_OUTPUT_BYTES]).decode("utf-8", errors="replace"),
+            "stderr": bytes(err[:MAX_EXEC_OUTPUT_BYTES]).decode("utf-8", errors="replace"),
+            "timed_out": True,
+        }
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def list_listening_tcp_ports():
+    ports = set()
+    for path, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            with open(path, encoding="ascii") as f:
+                lines = f.readlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4 or parts[3] != "0A":
+                continue
+            local = parts[1]
+            if ":" not in local:
+                continue
+            ip_hex, port_hex = local.split(":", 1)
+            if not is_v6 and ip_hex == "0100007F":
+                continue
+            if is_v6 and ip_hex == "00000000000000000000000001000000":
+                continue
+            try:
+                port = int(port_hex, 16)
+            except ValueError:
+                continue
+            if 1 <= port <= 65535:
+                ports.add(port)
+    return sorted(ports)
 
 def read_bin_stream(port, buf, drops, tid):
     """Reads length-prefixed raw binary chunks ([u32_le len][bytes]..., ending with 0).

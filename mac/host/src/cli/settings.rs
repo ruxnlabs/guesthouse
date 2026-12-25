@@ -5,7 +5,7 @@ use crate::cli::Problem;
 use crate::cli::args::{DiskAction, ForwardAction, NewOptions};
 use crate::clipboard::{self, Switch, ToGuest};
 use crate::launch::DiskFlush;
-use crate::network::{self, NetworkMode, NetworkSettings, PortForward};
+use crate::network::{self, NetworkMode, PortForward};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE, Machine};
 use crate::{auto_snapshot, create, extra_disks, guest_manage, security, sound, startup, throwaway};
@@ -341,31 +341,27 @@ pub fn set(
     Ok(())
 }
 
-/// Adds or removes a loopback port forward rule.
+/// Adds, removes, lists, or auto-syncs loopback port forward rules (live on running NAT VMs).
 pub fn forward(
     machines: &Path,
     machine: &Machine,
     action: &ForwardAction,
     out: &mut dyn Write,
 ) -> Result<(), Problem> {
-    let mut next: NetworkSettings = machine.network.clone();
+    let host_name = crate::local_dns::machine_hostname(&machine.name);
     match action {
         ForwardAction::Add { protocol, host, guest } => {
             let rule = PortForward { protocol: *protocol, host: *host, guest: *guest };
-            if next.forwards.contains(&rule) {
-                return Err(fail("That port forward rule already exists."));
-            }
-            next.forwards.push(rule);
-            network::set_network(machines, &machine.id, next).map_err(|errs| fail(errs.join("\n")))?;
-            writeln!(out, "Added {} port forward {host} -> {guest}.", protocol.name())?;
+            network::add_forward(machines, &machine.id, rule).map_err(|errs| fail(errs.join("\n")))?;
+            writeln!(
+                out,
+                "Added {} port forward 127.0.0.1:{host} ({host_name}:{host}) -> {guest}.",
+                protocol.name()
+            )?;
         }
         ForwardAction::Remove { protocol, host, guest } => {
-            let before = next.forwards.len();
-            next.forwards.retain(|r| !(r.protocol == *protocol && r.host == *host && r.guest == *guest));
-            if next.forwards.len() == before {
-                return Err(fail("No matching port forward rule was found."));
-            }
-            network::set_network(machines, &machine.id, next).map_err(|errs| fail(errs.join("\n")))?;
+            let rule = PortForward { protocol: *protocol, host: *host, guest: *guest };
+            network::remove_forward(machines, &machine.id, rule).map_err(|errs| fail(errs.join("\n")))?;
             writeln!(out, "Removed {} port forward {host} -> {guest}.", protocol.name())?;
         }
     }

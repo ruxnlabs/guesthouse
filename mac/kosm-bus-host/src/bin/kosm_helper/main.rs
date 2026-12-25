@@ -655,6 +655,7 @@ Subcommands:
 
     fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
         let mut socket_path = PathBuf::new();
+        let mut ctl_socket_path: Option<PathBuf> = None;
         let mut net = NetConfig::default();
         let mut bridge_interface = None;
         let mut vmnet_helper_sock: Option<PathBuf> = None;
@@ -669,6 +670,7 @@ Subcommands:
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--sock" => socket_path = PathBuf::from(next_val("--sock", &mut it)?),
+                "--ctl-sock" => ctl_socket_path = Some(PathBuf::from(next_val("--ctl-sock", &mut it)?)),
                 "--mac" => net.mac = parse_mac(next_val("--mac", &mut it)?)?,
                 "--queues" => {
                     let v = next_val("--queues", &mut it)?;
@@ -738,13 +740,14 @@ Subcommands:
             Reach::Anywhere
         };
         socket_path = canonicalize_parent(socket_path);
+        ctl_socket_path = ctl_socket_path.map(canonicalize_parent);
         for fwd in &mut net.guest_fwds {
             fwd.unix_path = canonicalize_parent(std::mem::take(&mut fwd.unix_path));
         }
 
         let guestfwd_paths: Vec<PathBuf> = net.guest_fwds.iter().map(|g| g.unix_path.clone()).collect();
-        // Pre-bind net-sup.sock and all TCP/UDP hostfwd listeners (or open vmnet-bridged /
-        // SCM_RIGHTS vmnet-bridge FD) BEFORE entering Seatbelt.
+        // Pre-bind net-sup.sock, optional net-ctl.sock, and all TCP/UDP hostfwd listeners (or
+        // open vmnet-bridged / SCM_RIGHTS vmnet-bridge FD) BEFORE entering Seatbelt.
         let (mut bound, sandboxable_bridge) = if let Some(ifname) = bridge_interface.as_deref() {
             let (backend, sandboxable) = kosm_bus_host::net::vmnet_fd::FdBridgedBackend::open_with_fallback(
                 ifname,
@@ -758,9 +761,10 @@ Subcommands:
             .map_err(|e| format!("bind net-helper: {e}"))?;
             (bound, sandboxable)
         } else {
-            let bound = BoundNetHelper::bind_with_reach(
+            let bound = BoundNetHelper::bind_with_reach_and_ctl(
                 NetHelperConfig { socket_path, net, bridge_interface: None },
                 reach,
+                ctl_socket_path,
             )
             .map_err(|e| format!("bind net-helper: {e}"))?;
             (bound, false)
@@ -779,7 +783,10 @@ Subcommands:
         // Seatbelt-confined; SCM_RIGHTS fd-bridged mode only uses its pre-opened SOCK_DGRAM FD so
         // net-helper enters Seatbelt too.
         if jail_wanted() && (!bound.is_bridged() || sandboxable_bridge) {
-            let unlink_refs = [bound.socket_path()];
+            let mut unlink_refs = vec![bound.socket_path()];
+            if let Some(ctl) = bound.ctl_socket_path() {
+                unlink_refs.push(ctl);
+            }
             let guestfwd_refs: Vec<&Path> = guestfwd_paths.iter().map(PathBuf::as_path).collect();
             let udp_ports: Vec<u16> = bound
                 .bound_hostfwd_ports()

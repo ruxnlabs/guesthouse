@@ -19,7 +19,9 @@ pub(super) const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const ICMP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct HostFwdUdpSocket {
+    pub(super) id: usize,
     pub(super) fd: OwnedFd,
+    pub(super) host_port: u16,
     pub(super) guest_port: u16,
     /// Maps ephemeral virtual gateway source port -> remote host SocketAddr + last activity.
     pub(super) sessions: HashMap<u16, (SocketAddr, ConnectionInstant)>,
@@ -162,18 +164,18 @@ impl NetEngine {
         }
     }
 
-    pub(super) fn read_hostfwd_udp(&mut self, idx: usize) {
-        let Some((fd, guest_port)) = self.hostfwd_udp.get(idx).map(|u| (u.fd.as_raw_fd(), u.guest_port))
-        else {
+    pub(super) fn read_hostfwd_udp(&mut self, id: usize) {
+        let Some(pos) = self.hostfwd_udp.iter().position(|u| u.id == id) else {
             return;
         };
+        let (fd, guest_port) = (self.hostfwd_udp[pos].fd.as_raw_fd(), self.hostfwd_udp[pos].guest_port);
 
         for _ in 0..32 {
             let Some((len, peer)) = recvfrom_addr(fd, &mut self.dgram_scratch) else {
                 break;
             };
             let gw_port = {
-                let u = &mut self.hostfwd_udp[idx];
+                let u = &mut self.hostfwd_udp[pos];
                 if let Some((&existing_port, _)) = u.sessions.iter().find(|(_, (sa, _))| *sa == peer) {
                     if let Some(entry) = u.sessions.get_mut(&existing_port) {
                         entry.1 = ConnectionInstant::now();

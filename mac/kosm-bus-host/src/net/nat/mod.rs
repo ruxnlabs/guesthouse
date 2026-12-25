@@ -44,7 +44,7 @@ use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
 #[cfg(unix)]
-use self::tags::TAG_DNS_WATCH;
+use self::tags::{TAG_DNS_WATCH, TAG_FWD_CTL};
 use self::tags::{
     TAG_DNS_UDP, TAG_DOORBELL, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP_PING, TAG_STOP, TAG_TCP_CONN,
     TAG_UDP_NAT, make_tag, split_tag,
@@ -67,6 +67,8 @@ use crate::net::egress::{
     DNS_PORT, EgressPolicy, HostIpSnapshot, NatBudget, current_nofile_limit, discover_upstream_dns,
     snapshot_host_ips,
 };
+#[cfg(unix)]
+use crate::net::fwd_ctl::NetEngineCmd;
 use crate::net::reach::Reach;
 use crate::net::ring::{NetRingSet, NetTxRings};
 use crate::os_poll::Poller;
@@ -133,15 +135,66 @@ impl PreboundHostFwds {
         for fwd in host_fwds {
             if fwd.udp {
                 let (fd, bound_port) = open_udp_bound(fwd.host_port)?;
+                let id = udp.len();
                 bound_ports.push((bound_port, true));
-                udp.push(HostFwdUdpSocket { fd, guest_port: fwd.guest_port, sessions: HashMap::new() });
+                udp.push(HostFwdUdpSocket {
+                    id,
+                    fd,
+                    host_port: bound_port,
+                    guest_port: fwd.guest_port,
+                    sessions: HashMap::new(),
+                });
             } else {
                 let (fd, bound_port) = open_tcp_listener(fwd.host_port)?;
+                let id = tcp.len();
                 bound_ports.push((bound_port, false));
-                tcp.push(HostFwdTcpListener { fd, guest_port: fwd.guest_port });
+                tcp.push(HostFwdTcpListener { id, fd, host_port: bound_port, guest_port: fwd.guest_port });
             }
         }
         Ok(Self { tcp, udp, bound_ports })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn add_dynamic(
+        &mut self,
+        fd: OwnedFd,
+        udp: bool,
+        host_port: u16,
+        guest_port: u16,
+    ) -> io::Result<u16> {
+        if udp {
+            if self.udp.iter().any(|u| u.host_port == host_port) {
+                return Err(io::Error::from_raw_os_error(libc::EADDRINUSE));
+            }
+            let id = self.udp.iter().map(|u| u.id).max().map_or(0, |m| m + 1);
+            self.udp.push(HostFwdUdpSocket { id, fd, host_port, guest_port, sessions: HashMap::new() });
+        } else {
+            if self.tcp.iter().any(|t| t.host_port == host_port) {
+                return Err(io::Error::from_raw_os_error(libc::EADDRINUSE));
+            }
+            let id = self.tcp.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
+            self.tcp.push(HostFwdTcpListener { id, fd, host_port, guest_port });
+        }
+        self.bound_ports.push((host_port, udp));
+        Ok(host_port)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_dynamic(&mut self, udp: bool, host_port: u16, guest_port: u16) -> io::Result<()> {
+        let removed = if udp {
+            let before = self.udp.len();
+            self.udp.retain(|u| !(u.host_port == host_port && u.guest_port == guest_port));
+            self.udp.len() < before
+        } else {
+            let before = self.tcp.len();
+            self.tcp.retain(|t| !(t.host_port == host_port && t.guest_port == guest_port));
+            self.tcp.len() < before
+        };
+        if !removed {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        self.bound_ports.retain(|&(p, u)| !(p == host_port && u == udp));
+        Ok(())
     }
 
     #[inline]
@@ -283,6 +336,12 @@ pub(crate) struct NetEngine {
 
     hostfwd_tcp: Vec<HostFwdTcpListener>,
     hostfwd_udp: Vec<HostFwdUdpSocket>,
+    #[cfg(unix)]
+    next_hostfwd_id: usize,
+    #[cfg(unix)]
+    fwd_ctl_rx: Option<std::sync::mpsc::Receiver<NetEngineCmd>>,
+    #[cfg(unix)]
+    fwd_ctl_pipe: Option<Arc<PipePair>>,
     #[cfg(windows)]
     carried: Option<carried::Carried>,
     /// The TCP forwards wait for a slot, see `pause_forwards`.
@@ -376,14 +435,14 @@ impl NetEngine {
             }
         }
 
-        for (idx, u) in prebound.udp.iter_mut().enumerate() {
+        for u in &mut prebound.udp {
             u.sessions.clear();
-            if let Err(err) = kq.add_read(u.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_UDP, idx)) {
+            if let Err(err) = kq.add_read(u.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_UDP, u.id)) {
                 return Err((prebound, err));
             }
         }
-        for (idx, t) in prebound.tcp.iter().enumerate() {
-            if let Err(err) = kq.add_read(t.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx)) {
+        for t in &prebound.tcp {
+            if let Err(err) = kq.add_read(t.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, t.id)) {
                 return Err((prebound, err));
             }
         }
@@ -404,6 +463,14 @@ impl NetEngine {
             return Err((prebound, err));
         }
 
+        #[cfg(unix)]
+        let next_hostfwd_id = prebound
+            .tcp
+            .iter()
+            .map(|t| t.id)
+            .chain(prebound.udp.iter().map(|u| u.id))
+            .max()
+            .map_or(0, |m| m + 1);
         let bound_hostfwd_ports = prebound.bound_ports.clone();
         let hostfwd_tcp = prebound.tcp;
         let hostfwd_udp = prebound.udp;
@@ -468,6 +535,12 @@ impl NetEngine {
             sockets: SocketSet::new(Vec::new()),
             hostfwd_tcp,
             hostfwd_udp,
+            #[cfg(unix)]
+            next_hostfwd_id,
+            #[cfg(unix)]
+            fwd_ctl_rx: None,
+            #[cfg(unix)]
+            fwd_ctl_pipe: None,
             #[cfg(windows)]
             carried: None,
             forwards_paused: false,
@@ -511,6 +584,87 @@ impl NetEngine {
             udp: self.hostfwd_udp,
             bound_ports: self.hostfwd_bound_ports,
         }
+    }
+
+    /// Attaches a dynamic port-forward command channel + wake pipe to this engine.
+    #[cfg(unix)]
+    pub(crate) fn attach_fwd_ctl(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<NetEngineCmd>,
+        pipe: Arc<PipePair>,
+    ) -> io::Result<()> {
+        self.kq.add_read(pipe.read_fd(), make_tag(TAG_FWD_CTL, 0))?;
+        self.fwd_ctl_rx = Some(rx);
+        self.fwd_ctl_pipe = Some(pipe);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn handle_fwd_ctl_cmds(&mut self) {
+        if let Some(ref pipe) = self.fwd_ctl_pipe {
+            pipe.drain();
+        }
+        let cmds: Vec<NetEngineCmd> = self.fwd_ctl_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for cmd in cmds {
+            match cmd {
+                NetEngineCmd::Add { fd, udp, host_port, guest_port, reply } => {
+                    let res = self.add_live_hostfwd(fd, udp, host_port, guest_port);
+                    let _ = reply.send(res);
+                }
+                NetEngineCmd::Remove { udp, host_port, guest_port, reply } => {
+                    let res = self.remove_live_hostfwd(udp, host_port, guest_port);
+                    let _ = reply.send(res);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn add_live_hostfwd(&mut self, fd: OwnedFd, udp: bool, host_port: u16, guest_port: u16) -> io::Result<u16> {
+        let id = self.next_hostfwd_id;
+        self.next_hostfwd_id = self.next_hostfwd_id.saturating_add(1);
+        if udp {
+            if self.hostfwd_udp.iter().any(|u| u.host_port == host_port) {
+                return Err(io::Error::from_raw_os_error(libc::EADDRINUSE));
+            }
+            self.kq.add_read(fd.as_raw_fd(), make_tag(TAG_HOSTFWD_UDP, id))?;
+            self.hostfwd_udp.push(HostFwdUdpSocket {
+                id,
+                fd,
+                host_port,
+                guest_port,
+                sessions: HashMap::new(),
+            });
+        } else {
+            if self.hostfwd_tcp.iter().any(|t| t.host_port == host_port) {
+                return Err(io::Error::from_raw_os_error(libc::EADDRINUSE));
+            }
+            if !self.forwards_paused {
+                self.kq.add_read(fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, id))?;
+            }
+            self.hostfwd_tcp.push(HostFwdTcpListener { id, fd, host_port, guest_port });
+        }
+        self.hostfwd_bound_ports.push((host_port, udp));
+        Ok(host_port)
+    }
+
+    #[cfg(unix)]
+    fn remove_live_hostfwd(&mut self, udp: bool, host_port: u16, guest_port: u16) -> io::Result<()> {
+        if udp {
+            let Some(pos) = self.hostfwd_udp.iter().position(|u| u.host_port == host_port && u.guest_port == guest_port) else {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            };
+            let entry = self.hostfwd_udp.remove(pos);
+            self.kq.delete_read(entry.fd.as_raw_fd());
+        } else {
+            let Some(pos) = self.hostfwd_tcp.iter().position(|t| t.host_port == host_port && t.guest_port == guest_port) else {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            };
+            let entry = self.hostfwd_tcp.remove(pos);
+            self.kq.delete_read(entry.fd.as_raw_fd());
+        }
+        self.hostfwd_bound_ports.retain(|&(p, u)| !(p == host_port && u == udp));
+        Ok(())
     }
 
     #[cfg(test)]
@@ -736,6 +890,10 @@ impl NetEngine {
                     #[cfg(unix)]
                     TAG_DNS_WATCH => {
                         self.poll_dns_watch();
+                    }
+                    #[cfg(unix)]
+                    TAG_FWD_CTL => {
+                        self.handle_fwd_ctl_cmds();
                     }
                     _ => {}
                 }

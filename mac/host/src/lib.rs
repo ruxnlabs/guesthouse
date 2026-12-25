@@ -38,6 +38,7 @@ pub mod lab;
 pub mod launch;
 pub mod lean;
 pub mod link;
+pub mod local_dns;
 pub mod machines_ffi;
 pub mod network;
 pub mod phase3_ffi;

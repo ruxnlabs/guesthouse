@@ -5,8 +5,11 @@
 //! owner-only Unix domain socket inside the machine's run folder. Each request is one JSON object
 //! line and returns one JSON object line. A helper can advertise a multi-request file transfer.
 
+pub mod exec;
 pub mod health;
 pub mod scripts;
+
+pub use exec::{DEFAULT_EXEC_TIMEOUT, ExecRequest, ExecResult, MAX_EXEC_TIMEOUT, exec, listening_ports};
 
 use crate::{driver_version, store};
 use guesthouse_basics::capped_line::read_capped_line;

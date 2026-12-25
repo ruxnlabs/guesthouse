@@ -15,11 +15,15 @@ mod datagrams;
 mod dhcp_dns;
 pub mod dns_watch;
 pub mod egress;
+#[cfg(unix)]
+pub mod fwd_ctl;
 mod gso;
 #[cfg(windows)]
 mod guard;
 #[cfg(unix)]
 pub mod helper;
+#[cfg(unix)]
+mod helper_server;
 #[cfg(windows)]
 #[path = "helper/windows.rs"]
 pub mod helper;
