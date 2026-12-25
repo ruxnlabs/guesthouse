@@ -13,14 +13,14 @@ pub fn host_swap_mb_override() -> Option<u64> {
 }
 
 /// The option ROM of Kosmodrom's device, built by `mac/kosmfb`: in the machine's folder, or
-/// else beside QEMU's firmware, where the app has it. With neither the machine starts with no
+/// else beside the bundled firmware, where the app has it. With neither the machine starts with no
 /// firmware picture, and the screen is dark until the guest's driver is up.
 pub const KOSM_ROM_FILE: &str = "kosmfb.rom";
 
 /// Kosmodrom's half on the Mac, beside `guesthouse-pvg-host` (`mac/build-kosm-host.sh`).
 pub const KOSM_DYLIB: &str = "libkosm_host.dylib";
 
-/// Default BAR 2 shared hostmem size in MiB for Kosmodrom guests when the VMM supports `hostmem-size=`.
+/// Default BAR 2 shared hostmem size in MiB for Kosmodrom guests when the VMM supports `hostmem-size`.
 pub const DEFAULT_HOSTMEM_MB: u64 = 2048;
 /// Environment variable overriding the BAR 2 hostmem size in MiB (`0` disables it).
 pub const HOSTMEM_ENV: &str = "GUESTHOUSE_HOSTMEM_MB";
@@ -38,29 +38,12 @@ fn dev_env(name: &str) -> Option<String> {
     crate::environment::development(name)?.into_string().ok()
 }
 
-/// Resolves the BAR 2 hostmem size in MiB for a machine of `kind` given whether the VMM supports
-/// `hostmem-size=`. Enabled for Linux and Windows Kosmodrom guests; `0` for other kinds.
-pub fn hostmem_mb_for(kind: &str, qemu_supports_hostmem: bool) -> u64 {
-    hostmem_mb_with_override(kind, qemu_supports_hostmem, dev_env(HOSTMEM_ENV).as_deref())
-}
-
 fn parse_hostmem_override(env_override: Option<&str>) -> Option<u64> {
     match env_override?.trim().parse::<u64>().ok()? {
         0 => Some(0),
         mb if mb.is_power_of_two() && (256..=16384).contains(&mb) => Some(mb),
         _ => None,
     }
-}
-
-pub(super) fn hostmem_mb_with_override(
-    kind: &str,
-    qemu_supports_hostmem: bool,
-    env_override: Option<&str>,
-) -> u64 {
-    if !matches!(kind, LINUX | WINDOWS) || !qemu_supports_hostmem {
-        return 0;
-    }
-    parse_hostmem_override(env_override).unwrap_or(DEFAULT_HOSTMEM_MB)
 }
 
 fn largest_bar2_power_of_two(limit_mb: u64) -> u64 {
@@ -125,7 +108,7 @@ impl MemoryBudget {
 /// non-zero `explicit_hostmem_mb` values are preserved and still checked for overcommitment.
 pub fn budget_for_launch_with_override(
     kind: &str,
-    qemu_supports_hostmem: bool,
+    supports_hostmem: bool,
     guest_ram_mb: u64,
     host_swap_mb: u64,
     explicit_hostmem_mb: Option<u64>,
@@ -134,7 +117,7 @@ pub fn budget_for_launch_with_override(
 ) -> MemoryBudget {
     let reserve_mb = HOST_MEMORY_RESERVE_MB.min(host_ram_mb / 2);
     let safe_budget_mb = host_ram_mb.saturating_sub(reserve_mb);
-    let (hostmem_bar2_mb, hostmem_scaled) = if !matches!(kind, LINUX | WINDOWS) || !qemu_supports_hostmem {
+    let (hostmem_bar2_mb, hostmem_scaled) = if !matches!(kind, LINUX | WINDOWS) || !supports_hostmem {
         (0, false)
     } else if let Some(explicit) = explicit_hostmem_mb.filter(|&mb| mb > 0) {
         (explicit, false)
@@ -166,17 +149,13 @@ pub fn budget_for_launch_with_override(
 }
 
 /// Resolves `MemoryBudget` for `launch` against this Mac's `hw.memsize` and `GUESTHOUSE_HOSTMEM_MB`.
-pub fn resolve_memory_budget(
-    launch: &Launch,
-    qemu_supports_hostmem: bool,
-    host_swap_mb: u64,
-) -> MemoryBudget {
+pub fn resolve_memory_budget(launch: &Launch, supports_hostmem: bool, host_swap_mb: u64) -> MemoryBudget {
     let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
     let env_override = dev_env(HOSTMEM_ENV);
     let explicit = (launch.hostmem_mb > 0).then_some(launch.hostmem_mb);
     budget_for_launch_with_override(
         &launch.kind,
-        qemu_supports_hostmem,
+        supports_hostmem,
         launch.memory_mb,
         host_swap_mb,
         explicit,
@@ -185,7 +164,7 @@ pub fn resolve_memory_budget(
     )
 }
 
-/// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its way to the GPU from. The Linux
+/// The firmware config file (`fw_cfg`) a Linux guest reads its way to the GPU from. The Linux
 /// driver package's `graphics-from-mac` writes it into `/etc/guesthouse/graphics.conf` before the
 /// desktop starts. It is always `GRAPHICS_KOSM`, so a guest with an older package, which offered
 /// a choice, takes Kosmodrom too.
@@ -193,11 +172,11 @@ pub const GRAPHICS_FILE: &str = "opt/com.ruxn.guesthouse/graphics";
 /// What a Linux guest is told in `GRAPHICS_FILE`.
 pub const GRAPHICS_KOSM: &str = "kosm";
 
-/// Why this start cannot make Kosmodrom's device, if it cannot: QEMU's `pvg-fwd` has to know
-/// `kosm-only`, and the graphics process needs its Kosmodrom, which is a dylib beside it.
-pub fn kosm_cannot_start(qemu_knows: bool, host: &Path) -> Option<String> {
-    if !qemu_knows {
-        return Some("this QEMU's pvg-fwd does not know kosm-only".into());
+/// Why this start cannot make Kosmodrom's device, if it cannot: the VMM has to support
+/// `kosm-only` graphics, and `guesthouse-pvg-host` needs `libkosm_host.dylib` beside it.
+pub fn kosm_cannot_start(vmm_knows: bool, host: &Path) -> Option<String> {
+    if !vmm_knows {
+        return Some("this VMM does not support kosm-only graphics".into());
     }
     let dylib = host.parent().map(|folder| folder.join(KOSM_DYLIB));
     if !dylib.is_some_and(|dylib| dylib.is_file()) {
@@ -206,73 +185,31 @@ pub fn kosm_cannot_start(qemu_knows: bool, host: &Path) -> Option<String> {
     None
 }
 
-/// Run-folder filename of the QMP input socket (`<run_dir>/input.sock`).
+/// Legacy run-folder filename of the input socket (`<run_dir>/input.sock`), retained for upgrade
+/// cleanup and input-ring caller compatibility.
 pub const INPUT_SOCKET_FILE: &str = "input.sock";
-/// Run-folder filename of the Kosm-Input shared-memory binary ring (`<run_dir>/input.ring`).
+/// Legacy run-folder filename of the binary input ring (`<run_dir>/input.ring`), retained for
+/// upgrade cleanup and compatibility.
 pub const INPUT_RING_FILE: &str = "input.ring";
-/// Run-folder filename of the Kosm-Input wake FIFO (`<run_dir>/input.wake`).
+/// Legacy run-folder filename of the binary input wake FIFO (`<run_dir>/input.wake`), retained for
+/// upgrade cleanup and compatibility.
 pub const INPUT_WAKE_FILE: &str = "input.wake";
-/// Opt-out environment variable for Linux VirtIO + binary shared-memory input (`0` disables).
-pub const KOSM_INPUT_ENV: &str = "GUESTHOUSE_KOSM_INPUT";
-/// VirtIO input devices attached to Linux guests when Kosm-Input is enabled (no 8 ms USB polling cap).
-pub const VIRTIO_KEYBOARD: &str = "virtio-keyboard-pci,id=kosm-kbd";
-pub const VIRTIO_MOUSE: &str = "virtio-mouse-pci,id=kosm-mouse";
-pub const VIRTIO_TABLET: &str = "virtio-tablet-pci,id=kosm-tablet";
 
-/// Resolves whether a machine of `kind` should use Kosm-Input (`virtio-input-pci` + binary shm
-/// ring) given QEMU support. Enabled by default for Linux when QEMU supports it; opt-out via
-/// `GUESTHOUSE_KOSM_INPUT=0`. Always `false` for non-Linux machines (including Windows).
-pub fn kosm_input_for(kind: &str, qemu_supports: bool) -> bool {
-    kosm_input_with_override(kind, qemu_supports, dev_env(KOSM_INPUT_ENV).as_deref())
-}
-
-pub(super) fn kosm_input_with_override(kind: &str, qemu_supports: bool, env_override: Option<&str>) -> bool {
-    if kind != LINUX || !qemu_supports {
-        return false;
-    }
-    !matches!(
-        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "false" | "off" | "no")
-    )
-}
-
-/// Opt-out environment variable for Kosm-Bus Profil B (`00:10.0` + `00:10.1`, `0` disables).
+/// Opt-out environment variable for Kosm-Bus (`0` disables).
 pub const KOSM_BUS_ENV: &str = "GUESTHOUSE_KOSM_BUS";
-/// Profil B multi-function PCI addresses: `pvg-fwd` on function 0, `kosm-bus-pci` on function 1.
-pub const KOSM_BUS_GPU_ADDR: &str = "0x10.0";
-pub const KOSM_BUS_HUB_ADDR: &str = "0x10.1";
-/// Default Kosm-Bus services enabled for Linux guests (`+`-delimited to avoid QemuOpts comma splits).
-pub const KOSM_BUS_DEFAULT_SERVICES: &str = "input+stream";
-
-/// Resolves whether a machine of `kind` should attach the Kosm-Bus Profil B PCIe hub
-/// (`00:10.0` `pvg-fwd` + `00:10.1` `kosm-bus-pci`). Enabled by default for Linux when QEMU
-/// supports `kosm-bus-pci`; opt-out via `GUESTHOUSE_KOSM_BUS=0`. Always `false` for non-Linux.
-pub fn kosm_bus_for(kind: &str, available: bool) -> bool {
-    kosm_bus_with_override(kind, available, dev_env(KOSM_BUS_ENV).as_deref())
-}
-
-pub(super) fn kosm_bus_with_override(kind: &str, available: bool, env_override: Option<&str>) -> bool {
-    if kind != LINUX || !available {
-        return false;
-    }
-    !matches!(
-        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "false" | "off" | "no")
-    )
-}
 
 /// Environment variable selecting active Kosm-Bus services (default: `input+stream`).
 pub const KOSM_BUS_SERVICES_ENV: &str = "GUESTHOUSE_KOSM_BUS_SERVICES";
-/// Default Kosm-Bus Net/Audio parameters passed to `kosm-bus-pci`.
+/// Default Kosm-Bus Net/Audio parameters passed to `guesthouse-vmm` and `guesthouse-kosm-helper`.
 pub const KOSM_BUS_DEFAULT_NET_MTU: u32 = 32_768;
 pub const KOSM_BUS_DEFAULT_NET_QUEUES: u16 = 2;
 pub const KOSM_BUS_DEFAULT_AUDIO_RATE: u32 = 48_000;
 pub const KOSM_BUS_DEFAULT_AUDIO_CHANNELS: u16 = 2;
 pub const KOSM_BUS_DEFAULT_AUDIO_VOLUME: u8 = 204;
 
-/// Active Kosm-Bus services for Profil B (`kosm-bus-pci`). Defaults to `input+stream` so
-/// existing Linux images without `kosm_{fs,net,audio}.ko` remain unaffected unless
-/// `GUESTHOUSE_KOSM_BUS_SERVICES` opts into additional services.
+/// Active Kosm-Bus services for `kosm-bus-pci`. Defaults to `input+stream` so existing Linux
+/// images without `kosm_{fs,net,audio}.ko` remain unaffected unless `GUESTHOUSE_KOSM_BUS_SERVICES`
+/// opts into additional services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KosmBusServices {
     pub input: bool,

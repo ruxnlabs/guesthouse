@@ -94,14 +94,14 @@ impl InstallSlot {
 }
 
 const FAKE_DISK_GB: u64 = 1;
-/// Homebrew's QEMU keeps its firmware here; the last fallback for unsigned builds.
+/// Unsigned builds can use the EDK2 firmware from Homebrew's QEMU package as a last resort.
 const HOMEBREW_FIRMWARE: &str = "/opt/homebrew/share/qemu";
 /// The system's tar, which reads ISO 9660 images and xz-packed archives.
 const TAR: &str = "/usr/bin/tar";
 
 /// Folders to search for ARM64 UEFI firmware (`edk2-aarch64-code.fd` + vars) during an install.
-/// Signed builds stay strictly inside their own app bundle; unsigned builds also check beside
-/// configured VMM/QEMU paths, `GUESTHOUSE_FIRMWARE_DIR`, the lab folder and Homebrew's folder.
+/// Signed builds search only their own app bundle. Unsigned builds also check beside the VMM
+/// and legacy binaries, then `GUESTHOUSE_FIRMWARE_DIR`, the lab folder and Homebrew's folder.
 fn install_firmware_dirs(
     config: &super::Config,
     tools: &Tools,
@@ -116,8 +116,8 @@ fn install_firmware_dirs(
         if let Some(exe) = exe {
             dirs.extend(tools::bundle_firmware_dirs(exe));
         }
-        if let Some(qemu) = config.qemu.as_deref() {
-            dirs.extend(tools::bundle_firmware_dirs(qemu));
+        if let Some(legacy_bin) = config.qemu.as_deref() {
+            dirs.extend(tools::bundle_firmware_dirs(legacy_bin));
         }
     } else {
         if let Some(vmm) = config.native_vmm.as_deref() {
@@ -126,14 +126,14 @@ fn install_firmware_dirs(
         if let Some(exe) = exe {
             dirs.extend(tools::bundle_firmware_dirs(exe));
         }
-        let mut qemus: Vec<PathBuf> = tools.qemu.iter().map(PathBuf::from).collect();
-        qemus.extend(config.qemu.clone());
-        qemus.extend(
+        let mut legacy_bins: Vec<PathBuf> = tools.qemu.iter().map(PathBuf::from).collect();
+        legacy_bins.extend(config.qemu.clone());
+        legacy_bins.extend(
             tools::locate(Tool::PvgQemu, &Places::on_this_mac(Tool::PvgQemu, None, None, false))
                 .ok()
                 .map(|found| found.path),
         );
-        dirs.extend(qemus.iter().flat_map(|q| firmware_dirs_of(q)));
+        dirs.extend(legacy_bins.iter().flat_map(|bin| firmware_dirs_of(bin)));
         dirs.extend(config.install.firmware_dir.clone());
         dirs.extend(home.and_then(crate::lab::firmware_dir));
         dirs.push(PathBuf::from(HOMEBREW_FIRMWARE));
@@ -246,14 +246,13 @@ impl MachineControl for AgentControl {
     }
 
     fn convert_disk(&mut self, image: &Path, out: &Path) -> Result<(), String> {
-        // Pure-Rust qcow2-to-raw conversion runs in-process without QEMU or a control socket.
+        // Convert qcow2 to raw in-process before the VMM starts.
         crate::install::convert::convert_qcow2_to_raw(image, out)
     }
 
     fn start(&mut self, id: &str) -> Result<(), String> {
-        // The last run's serial log goes first: QEMU starts it again only once it is running, and a
-        // step that reads it before then would take the last run's words for this one's (a
-        // machine made again under the same name read its old "nothing to boot" and failed at once).
+        // Remove the previous serial log before the VMM starts. Otherwise an install step
+        // can read an old "nothing to boot" message and fail before the guest boots.
         if matches!(self.machine_state(id).0.as_str(), "off" | "failed") {
             let _ = fs::remove_file(self.run_dir.join("serial.log"));
         }
@@ -671,7 +670,7 @@ fn disk_gb_for(info: &InstallInfo, tools: &Tools, fake: bool) -> u64 {
 const SERIAL_LOOK_BYTES: u64 = 4 << 20;
 
 /// What the guest has said: the end of `serial.log`, plus the status file on a Windows install
-/// stick when present (Windows ARM64 has no inbox driver for QEMU's PL011 serial port).
+/// stick when present (Windows ARM64 has no inbox driver for the PL011 serial port).
 fn guest_said(run_dir: &Path, machine_dir: &Path) -> String {
     let mut text = serial_end(&run_dir.join("serial.log"), SERIAL_LOOK_BYTES);
     if let Some(stick_text) =
@@ -828,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_disk_runs_pure_rust_without_qemu() {
+    fn convert_disk_converts_qcow2_to_raw_without_starting_a_vmm() {
         let dir = tempfile::tempdir().unwrap();
         let machines = dir.path().join("Machines");
         let vm = machines.join("fed");
@@ -880,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn install_firmware_dirs_finds_bundle_firmware_for_unsigned_native_agent_without_qemu() {
+    fn unsigned_agent_finds_bundle_firmware_without_a_legacy_binary() {
         let dir = tempfile::tempdir().unwrap();
         let contents = dir.path().join("Guesthouse.app/Contents");
         let vmm = contents.join("Helpers/guesthouse-vmm");

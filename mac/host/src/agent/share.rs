@@ -2,9 +2,9 @@
 //! Running `rmhost serve` for a machine, so another device can view its screen with
 //! remoteman's viewer.
 //!
-//! rmhost is a separate program, started and ended like QEMU is: in its own process group,
-//! named by its pid and start time in `rmhost.pid` in the machine's run folder, and found
-//! again by a new agent. It runs only while the machine runs and the person has allowed it.
+//! Like the VMM, rmhost runs in its own process group. A new agent can find it by the pid
+//! and start time in `rmhost.pid` in the machine's run folder. It runs only while the machine
+//! runs and the person has allowed it.
 //! What it prints goes to `rmhost.log`, which a thread reads back to learn the fingerprint,
 //! whether pairing is open and who is watching.
 //!

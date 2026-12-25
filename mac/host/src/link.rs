@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Input delivery to `guesthouse-vmm`: zero-JSON shared-memory binary ring (`guesthouse-input-ring`)
-//! attached via `<run_dir>/input.ring` (or `<run_dir>/kosm-input.shm`), with a persistent
-//! non-blocking `<run_dir>/vmm.sock` `send_input` fallback while the guest Kosm-Input driver is
-//! not yet armed (pre-OS UEFI, WinPE, OOBE, and pre-`0.4.0` Windows guests).
+//! Input delivery to `guesthouse-vmm`: zero-JSON shared-memory binary ring attached via
+//! `<run_dir>/kosm-input.shm` (with legacy `<run_dir>/input.ring` compatibility), plus a
+//! persistent non-blocking `<run_dir>/vmm.sock` `send_input` fallback while the guest Kosm-Input
+//! driver is not yet armed (pre-OS UEFI, WinPE, OOBE, and pre-`0.4.0` Windows guests).
 //!
 //! When attached and guest-ready, events are written directly into shared memory using a lock-free
 //! SPSC ring with Dekker wake suppression and zero per-event allocations. A background thread
@@ -685,15 +685,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn kosm_bus_unarmed_routes_to_vmm_sock_then_switches_to_shm_when_armed() {
+    fn assert_kosm_bus_unarmed_fallback_and_shm_handoff(open_socket_name: &str) {
         use crate::input_ring::test_support::FakeKosmInputServer;
         use crate::input_ring::{KOSM_BUS_INPUT_SHM_FILE, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED};
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
         let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("input.sock");
+        let sock_path = dir.path().join(open_socket_name);
         let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
         let vmm_path = dir.path().join(crate::vmm::NATIVE_CONTROL_SOCKET);
 
@@ -782,6 +781,46 @@ mod tests {
 
         drop(link);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn vmm_sock_unarmed_routes_to_vmm_sock_then_switches_to_shm_when_armed() {
+        assert_kosm_bus_unarmed_fallback_and_shm_handoff(crate::vmm::NATIVE_CONTROL_SOCKET);
+    }
+
+    #[test]
+    fn kosm_bus_unarmed_routes_to_vmm_sock_then_switches_to_shm_when_armed() {
+        assert_kosm_bus_unarmed_fallback_and_shm_handoff(crate::launch::INPUT_SOCKET_FILE);
+    }
+
+    #[test]
+    fn vmm_sock_attaches_armed_kosm_input_shm_directly() {
+        use crate::input_ring::KOSM_BUS_INPUT_SHM_FILE;
+        use crate::input_ring::test_support::FakeKosmInputServer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vmm_path = dir.path().join(crate::vmm::NATIVE_CONTROL_SOCKET);
+        let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+        let server = FakeKosmInputServer::create(
+            shm_path,
+            input_ring::KOSM_BUS_INPUT_DEFAULT_CAPACITY,
+            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+        )
+        .unwrap();
+
+        let link = Link::open(vmm_path);
+        assert!(link.using_ring());
+        assert!(link.has_mouse());
+
+        link.send_abs(1234, 5678);
+        link.send_key("a", 30, true);
+        drop(link);
+
+        let evs = server.drain();
+        let kinds: Vec<u8> = evs.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![KIND_ABS_XY, KIND_KEY]);
+        assert_eq!((evs[0].code, evs[0].value), (1234, 5678));
+        assert_eq!((evs[1].code, evs[1].value), (30, 1));
     }
 
     #[test]

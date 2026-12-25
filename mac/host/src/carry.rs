@@ -563,8 +563,9 @@ mod tests {
         let folder = machines.join(&id);
         assert_eq!(
             machine.qmp.as_deref(),
-            Some(machine.launch.as_ref().unwrap().input_socket.to_str().unwrap())
+            Some(machine.launch.as_ref().unwrap().control_socket.to_str().unwrap())
         );
+        assert!(machine.qmp.as_deref().is_some_and(|p| p.ends_with("/vmm.sock")));
         assert_eq!(machine.frames, Some(format!("guesthouse.{id}")));
         assert_eq!(machine.extra_disks[0].path, folder.join("extra-1.img").display().to_string());
         assert_eq!(fs::read(folder.join("extra-1.img")).unwrap(), b"second disk");

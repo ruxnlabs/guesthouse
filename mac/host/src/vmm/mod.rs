@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native `guesthouse-vmm` backend abstraction.
 //!
-//! Encodes backend preference and routing policy (`VmmPreference`, `VmmRoutingContext`,
-//! `resolve_vmm`, `resolve_vmm_decision`), backend lifecycle metadata and exit diagnosis
-//! (`VmmKind`, `VmmBackend`, `NativeBackend`), and runtime control (`VmmControl`, `NativeControl`).
+//! Encodes the stored preference and launch checks (`VmmPreference`, `VmmRoutingContext`,
+//! `resolve_vmm_decision`), backend lifecycle metadata and exit diagnosis (`VmmKind`, `VmmBackend`,
+//! `NativeBackend`), and runtime control (`VmmControl`, `NativeControl`).
 
 /// The control trait, which every host shares.
 pub mod control {
@@ -20,10 +20,7 @@ pub use discovery::{
     find_native_vmm_binary_in,
 };
 pub use native::{NativeBackend, NativeControl, NativeLaunch};
-pub use routing::{
-    VMM_ENV, VmmEligibility, VmmPreference, VmmRoutingContext, resolve_vmm, resolve_vmm_decision,
-    resolve_vmm_decision_with_env, resolve_vmm_with_env,
-};
+pub use routing::{VmmPreference, VmmRoutingContext, resolve_vmm_decision};
 
 use crate::state::Ending;
 use std::fs;
@@ -231,8 +228,8 @@ pub fn live_native_pid(run_dir: &Path) -> Option<crate::process::Pid> {
 }
 
 /// Returns the live VMM process [`Pid`](crate::process::Pid) for `run_dir`, checking the agent's
-/// `machine.pid` first (covers both QEMU and `guesthouse-vmm` started by the agent) and falling
-/// back to a live standalone `vmm.pid` + `vmm.sock`.
+/// `machine.pid` first (a `guesthouse-vmm` the agent started) and falling back to a live standalone
+/// `vmm.pid` + `vmm.sock`.
 pub fn live_pid(run_dir: &Path) -> Option<crate::process::Pid> {
     if let Some(pid) =
         crate::process::read_file(&run_dir.join(crate::agent::PID_FILE)).filter(crate::process::is_running)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Unit tests for `InputRingWriter` across legacy QEMU and Kosm-Bus BAR 4 shared-memory rings.
+//! Unit tests for `InputRingWriter` across Kosm-Bus BAR 4 and legacy shared-memory rings.
 
 use super::test_support::{FakeKosmInputServer, FakeRingServer};
 use super::*;
@@ -167,6 +167,10 @@ fn concurrent_producer_consumer_loses_zero_events_across_threads() {
 #[test]
 fn derives_ring_and_wake_paths() {
     assert_eq!(
+        ring_path_for_qmp(Path::new("/s/Run/vm/vmm.sock")),
+        Some(PathBuf::from("/s/Run/vm/kosm-input.shm"))
+    );
+    assert_eq!(
         ring_path_for_qmp(Path::new("/s/Run/vm/input.sock")),
         Some(PathBuf::from("/s/Run/vm/input.ring"))
     );
@@ -176,6 +180,32 @@ fn derives_ring_and_wake_paths() {
         wake_path_for_ring(Path::new("/s/Run/vm/kosm-input.shm")),
         PathBuf::from("/s/Run/vm/kosm-input.wake")
     );
+}
+
+#[test]
+fn open_for_qmp_attaches_kosm_input_shm_directly_from_vmm_sock() {
+    let dir = tempfile::tempdir().unwrap();
+    let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+    let vmm_path = dir.path().join(crate::vmm::NATIVE_CONTROL_SOCKET);
+
+    // Only kosm-input.shm exists (no legacy input.ring in run_dir).
+    let server = FakeKosmInputServer::create(
+        shm_path,
+        KOSM_BUS_INPUT_DEFAULT_CAPACITY,
+        KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+    )
+    .unwrap();
+
+    let mut writer = InputRingWriter::open_for_qmp(&vmm_path).unwrap();
+    assert!(writer.is_kosm_bus());
+    assert!(writer.has_mouse());
+    assert!(writer.is_alive());
+    assert!(writer.push(RingEvent::abs_xy(4096, 8192)).unwrap());
+
+    let drained = server.drain();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].kind, KIND_ABS_XY);
+    assert_eq!((drained[0].code, drained[0].value), (4096, 8192));
 }
 
 #[test]
@@ -278,4 +308,45 @@ fn hi_res_wheel_capability_and_event_round_trip() {
     assert_eq!(drained[1].kind, KIND_WHEEL_HI_RES);
     assert_eq!(drained[1].flags, KOSM_INPUT_FLAG_SYNC);
     assert_eq!((drained[1].code, drained[1].value), (KOSM_INPUT_WHEEL_HORIZONTAL, -12));
+}
+
+#[test]
+fn try_push_batch_if_ready_is_atomic_for_zero_and_one_free_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+    let server = FakeKosmInputServer::create(
+        shm_path.clone(),
+        64,
+        KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+    )
+    .unwrap();
+    let mut writer = InputRingWriter::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path)).unwrap();
+    let tap = [RingEvent::key(58, true, true), RingEvent::key(58, false, true)];
+
+    // Fill 63 of 64 slots so exactly 1 free slot remains.
+    for i in 0..63u32 {
+        assert_eq!(writer.try_push_batch_if_ready(&[RingEvent::abs_xy(i, i)]).unwrap(), Some(1));
+    }
+    let _ = server.read_wake_bytes();
+    server.header().irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+
+    // 1 free slot: 2-event key tap must NOT publish press without release.
+    assert_eq!(writer.try_push_batch_if_ready(&tap).unwrap(), Some(0));
+    assert_eq!(server.header().head.load(Ordering::Acquire), 63);
+    assert_eq!(server.read_wake_bytes(), 1, "full rejection must still wake parked consumer");
+
+    // Fill the last slot so 0 free slots remain.
+    assert_eq!(writer.try_push_batch_if_ready(&[RingEvent::abs_xy(63, 63)]).unwrap(), Some(1));
+    server.header().irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+    assert_eq!(writer.try_push_batch_if_ready(&tap).unwrap(), Some(0));
+    assert_eq!(server.header().head.load(Ordering::Acquire), 64);
+    assert_eq!(server.read_wake_bytes(), 1);
+
+    // Once the consumer drains, the 2-event tap lands atomically.
+    assert_eq!(server.drain().len(), 64);
+    assert_eq!(writer.try_push_batch_if_ready(&tap).unwrap(), Some(2));
+    let drained = server.drain();
+    assert_eq!(drained.len(), 2);
+    assert_eq!((drained[0].kind, drained[0].code, drained[0].value), (KIND_KEY, 58, 1));
+    assert_eq!((drained[1].kind, drained[1].code, drained[1].value), (KIND_KEY, 58, 0));
 }

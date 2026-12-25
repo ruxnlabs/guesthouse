@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The graphics process with stand-ins: `fake_pvg_host` for the graphics process and `fake_vmm`,
-//! which connects to its socket. Covers the start order, a graphics
-//! process that ends before its socket or while the machine runs, with a keeper and without, one
-//! that outstays its QEMU,
-//! a new agent finding both again, and a program that is refused before anything starts.
+//! Tests with `fake_pvg_host` and `fake_vmm`, which connects to the graphics process's socket.
+//! Covers startup order, early failures, recovery with and without a keeper, a graphics
+//! process that outlives its VMM, adoption by a new agent and rejection before startup.
 #![cfg(target_os = "macos")]
 
 mod support;
@@ -144,7 +142,7 @@ fn the_graphics_process_starts_first_and_both_end_when_the_machine_does() {
     wait_state(&agent, "win", "running");
 
     let run = support.run("win");
-    // QEMU connected to the process's socket, which is only possible if it was there first.
+    // The graphics socket must already be listening when the VMM connects.
     let host_args = fs::read_to_string(run.join("fake-pvg-host.args")).unwrap();
     assert!(host_args.contains(&format!("--socket\n{}", run.join("host.sock").display())));
     assert!(host_args.contains("--frames\nguesthouse.win\n--modes\n"));
@@ -153,8 +151,8 @@ fn the_graphics_process_starts_first_and_both_end_when_the_machine_does() {
     let expected_sock = format!("--pvg-socket\n{}\n", run.join("host.sock").display());
     assert!(vmm_args.contains(&expected_sock), "{vmm_args}");
     assert!(vmm_args.contains("--pvg-kosm-only\n1\n"), "{vmm_args}");
-    let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
-    assert!(host.started <= qemu.started || host.pid != qemu.pid);
+    let (host, vmm) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
+    assert!(host.started <= vmm.started || host.pid != vmm.pid);
 
     assert!(op(&agent, "shutdown", "win").ok);
     wait_state(&agent, "win", "off");
@@ -196,8 +194,8 @@ fn a_graphics_process_that_left_a_keeper_is_followed_by_another_and_the_machine_
     wait_for("the restart to be told", || {
         state_of(&agent, "hostkeep").graphics.is_some_and(|news| news.restarts == 1 && !news.lost)
     });
-    let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
-    assert!(!gone(&host) && !gone(&qemu));
+    let (host, vmm) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
+    assert!(!gone(&host) && !gone(&vmm));
     let started = fs::read_to_string(run.join("host.args")).unwrap();
     let program = support.graphics_process().display().to_string();
     assert!(started.starts_with(&program) && !started.contains("--resume"), "{started}");
@@ -217,7 +215,7 @@ fn a_graphics_process_that_left_a_keeper_is_followed_by_another_and_the_machine_
 }
 
 #[test]
-fn a_graphics_process_that_dies_while_the_machine_runs_fails_it_and_stops_qemu() {
+fn a_graphics_process_that_dies_while_the_machine_runs_fails_it_and_stops_the_vmm() {
     let support = Support::new();
     support.machine("hostdie");
     let agent = support.agent();
@@ -228,14 +226,13 @@ fn a_graphics_process_that_dies_while_the_machine_runs_fails_it_and_stops_qemu()
     assert!(reason.contains("The graphics process ended"), "{reason}");
     assert!(state.graphics.as_ref().is_some_and(|news| news.lost), "{state:?}");
     assert!(state.log.as_deref().is_some_and(|log| log.ends_with("host.out")), "{state:?}");
-    let qemu = process::read_file(&support.run("hostdie").join("machine.pid"));
-    if let Some(qemu) = qemu {
-        wait_for("QEMU to be stopped", || gone(&qemu));
+    if let Some(vmm) = process::read_file(&support.run("hostdie").join("machine.pid")) {
+        wait_for("VMM to be stopped", || gone(&vmm));
     }
 }
 
 #[test]
-fn a_graphics_process_that_outstays_its_qemu_is_ended() {
+fn a_graphics_process_that_outstays_its_vmm_is_ended() {
     let support = Support::new();
     support.machine("hoststuck");
     let agent = support.agent();
@@ -244,7 +241,7 @@ fn a_graphics_process_that_outstays_its_qemu_is_ended() {
     let host = pid_of(&support.run("hoststuck"), "host.pid");
     assert!(op(&agent, "force_off", "hoststuck").ok);
     wait_state(&agent, "hoststuck", "off");
-    // It stays when QEMU goes; after the moment it is given, it is asked and it leaves.
+    // The graphics process outlives the VMM and exits when signalled after the grace period.
     wait_for("the stuck graphics process to be ended", || gone(&host));
 }
 
@@ -256,29 +253,29 @@ fn a_new_agent_finds_both_again_and_force_off_ends_both() {
     assert!(op(&first, "start", "win").ok);
     wait_state(&first, "win", "running");
     let run = support.run("win");
-    let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
+    let (host, vmm) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
 
     let second = support.agent();
     assert_eq!(state_of(&second, "win").state, "running");
     assert!(op(&second, "force_off", "win").ok);
     wait_state(&second, "win", "off");
-    wait_for("QEMU and the graphics process to go", || gone(&qemu) && gone(&host));
+    wait_for("the VMM and graphics process to exit", || gone(&vmm) && gone(&host));
 }
 
 #[test]
-fn nothing_is_left_behind_when_qemu_is_ended_from_outside() {
+fn nothing_is_left_behind_when_the_vmm_is_ended_from_outside() {
     let support = Support::new();
     support.machine("win");
     let agent = support.agent();
     assert!(op(&agent, "start", "win").ok);
     wait_state(&agent, "win", "running");
     let run = support.run("win");
-    let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
+    let (host, vmm) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
     // VMM goes while no agent is looking: its pid file stays.
     let _ = fs::remove_file(run.join("fake-vmm.args"));
-    process::terminate(&qemu);
+    process::terminate(&vmm);
     // (the first agent also notices; what matters is that nothing is left behind)
-    wait_for("both gone", || gone(&qemu) && gone(&host));
+    wait_for("both gone", || gone(&vmm) && gone(&host));
     let fresh = support.agent();
     assert_eq!(state_of(&fresh, "win").state, "off");
 }

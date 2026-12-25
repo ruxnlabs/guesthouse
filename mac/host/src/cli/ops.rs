@@ -57,9 +57,6 @@ fn sibling_tool(name: &str) -> Option<PathBuf> {
 fn cli_agent_config(machines: &Path) -> Config {
     if let Some(mut cfg) = Config::from_env(false) {
         cfg.machines = machines.to_path_buf();
-        if cfg.qemu.is_none() {
-            cfg.qemu = sibling_tool("qemu-system-aarch64");
-        }
         if cfg.native_vmm.is_none() {
             cfg.native_vmm = sibling_tool(crate::vmm::NATIVE_VMM_BINARY);
         }
@@ -79,7 +76,7 @@ fn cli_agent_config(machines: &Path) -> Config {
     }
     Config {
         machines: machines.to_path_buf(),
-        qemu: sibling_tool("qemu-system-aarch64"),
+        qemu: None,
         native_vmm: sibling_tool(crate::vmm::NATIVE_VMM_BINARY),
         rmhost: sibling_tool("rmhost"),
         pvg_host: sibling_tool("guesthouse-pvg-host"),
@@ -162,7 +159,6 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
         "id": 1,
         "op": "start",
         "machine": id,
-        "qemu": sibling_tool("qemu-system-aarch64").and_then(|p| p.to_str().map(str::to_owned)),
         "pvg_host": sibling_tool("guesthouse-pvg-host").and_then(|p| p.to_str().map(str::to_owned)),
         "share_program": sibling_tool(guesthouse_share_core::SHARE_PROGRAM).and_then(|p| p.to_str().map(str::to_owned)),
     });

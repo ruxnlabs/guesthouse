@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Adopting and watching machines whose QEMU process outlived a previous agent.
+//! Adopting and watching machines whose VMM outlived a previous agent.
 
 use super::{Agent, PID_FILE, ending, id_of, kosm_helpers, lock, pause, webdav};
 use crate::process::{self, Pid};
@@ -10,8 +10,8 @@ use std::path::Path;
 use std::thread;
 
 impl Agent {
-    /// Finds machines whose VMM process (`QEMU` or `guesthouse-vmm`) outlived the last agent:
-    /// `machine.pid` and start time agree, or a standalone `vmm.pid` + responsive `vmm.sock` is live.
+    /// Finds a live VMM by matching the pid and start time in `machine.pid`, or by checking
+    /// a standalone VMM's `vmm.pid` and confirming that `vmm.sock` answers.
     pub(super) fn adopt_running(&self) {
         let Some(run_root) = self.shared.config.machines.parent().map(|dir| dir.join("Run")) else {
             return;
@@ -75,9 +75,8 @@ impl Agent {
         }
     }
 
-    /// Watches a QEMU that is not our child, by looking for it. The exit status of a process
-    /// that is not our child is not ours to know; how it ended is judged from what it left
-    /// (`ending::Found`), and said as not known when nothing tells.
+    /// An adopted VMM has no wait status for this agent. Watch its pid and use the files
+    /// it leaves behind to diagnose its exit (`ending::Found`).
     fn watch_found(
         &self,
         id: &str,

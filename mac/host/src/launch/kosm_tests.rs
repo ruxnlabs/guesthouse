@@ -12,7 +12,9 @@ fn a_start_needs_the_dylib_beside_the_graphics_process() {
     assert!(kosm_cannot_start(true, &host).unwrap().contains(KOSM_DYLIB));
     std::fs::write(folder.join(KOSM_DYLIB), b"").unwrap();
     assert_eq!(kosm_cannot_start(true, &host), None);
-    assert!(kosm_cannot_start(false, &host).unwrap().contains("kosm-only"));
+    let unsupported = kosm_cannot_start(false, &host).unwrap();
+    assert_eq!(unsupported, "this VMM does not support kosm-only graphics");
+    assert!(unsupported.contains("kosm-only"));
     let _ = std::fs::remove_dir_all(&folder);
 }
 

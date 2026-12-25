@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Manages the per-VM `guesthouse-vdec` VideoToolbox decode helper for Windows and Linux guests,
-//! a helper record (`helper`). It connects to QEMU's socket by itself and tries again while it
-//! waits, and forwards zero-copy decoded `IOSurface`s to `guesthouse-pvg-host` over the VM-scoped
+//! a helper record (`helper`). It retries the connection to the Kosm-Bus bridge's `vdec.sock`
+//! and forwards zero-copy decoded `IOSurface`s to `guesthouse-pvg-host` over the VM-scoped
 //! Mach service `guesthouse.<id>.vdec`. When it ends while its machine runs another takes its
 //! place, at most `RESTARTS_MOST` in `RESTART_WINDOW`. Past that video decode is off until the
 //! machine starts again; the machine runs on either way.
@@ -65,7 +65,7 @@ impl Agent {
             args,
             log: VDEC_LOG_FILE,
             pid_file: VDEC_PID_FILE,
-            // QEMU listens; the decoder connects.
+            // The decoder connects to the bridge's listener.
             socket: None,
             leaves: vec![run_dir.join(VDEC_SOCKET_FILE)],
             in_run_dir: true,
@@ -113,7 +113,7 @@ impl Agent {
         self.adopt_helper(&self.decoder(id, run_dir));
     }
 
-    /// Cleans up a `guesthouse-vdec` process left behind without its QEMU.
+    /// Cleans up a `guesthouse-vdec` process left behind without its VMM.
     pub(super) fn end_leftover_vdec(&self, id: &str, run_dir: &Path) {
         self.end_leftover_helper(&self.decoder(id, run_dir));
     }

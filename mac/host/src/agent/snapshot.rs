@@ -5,10 +5,10 @@
 //! - The guest's helper is asked to `sync` while the guest runs (not when it is paused: it could not
 //!   answer). An older helper says it does not know the request, a busy port says nothing within
 //!   `FLUSH_TIMEOUT`; either way the snapshot is taken without it and says so.
-//! - Then, with the turn of QMP `stop` and `cont` held (`Slot::run_state`, the pause path's), QEMU is
-//!   asked `query-status`: what QEMU says decides, not the listing, as a pause or continue asked a
-//!   moment ago may still wait for its turn. Even a paused guest needs a fresh `stop` to confirm
-//!   that its disks were flushed. Only a guest that was running is continued after the clones.
+//! - With `Slot::run_state` locked, the agent asks the VMM for its `status`. A pending pause or
+//!   continue may already appear in the listing before it reaches the VMM. Even a paused guest
+//!   needs a fresh `stop` to confirm that its disks were flushed. Only a guest that the VMM
+//!   reported as running is continued after the clones.
 //! - A `cont` that fails three times leaves the machine paused, and the listing says so, so Continue
 //!   is offered; the snapshot itself is whole and kept.
 //!
@@ -44,7 +44,7 @@ impl Agent {
                 }
                 if matches!(status, Status::Running | Status::Paused) {
                     // A disc change holds this lock through its settings update. A new
-                    // change rechecks snapshotting after taking the lock, before sending QMP.
+                    // change rechecks snapshotting after taking the lock, before contacting the VMM.
                     if slot.disc.try_lock().is_err() {
                         return Err("Wait for the disc change to finish before taking a snapshot.".into());
                     }
@@ -102,11 +102,11 @@ struct AgentHold<'a> {
     run: u64,
     /// The listing said running: its helper can answer.
     guest_runs: bool,
-    /// The turn of QMP `stop` and `cont`, from `stop` until `cont`, or until the snapshot is done
-    /// when the machine stood held: a continue asked meanwhile waits for it.
+    /// Serialize `stop` and `cont` with pause and continue requests. Hold the lock through
+    /// the snapshot and any resume so a concurrent Continue waits for the clones.
     run_state: &'a Mutex<()>,
     turn: Option<MutexGuard<'a, ()>>,
-    /// QEMU went on after the clones.
+    /// The VMM resumed the guest after the clones.
     continued: bool,
 }
 

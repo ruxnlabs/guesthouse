@@ -295,7 +295,7 @@ pub fn set(
         }
         "vmm" => {
             let pref = crate::vmm::VmmPreference::parse(value)
-                .ok_or_else(|| Problem::Usage("vmm expects auto, qemu, or guesthouse-vmm.".into()))?;
+                .ok_or_else(|| Problem::Usage("vmm expects auto or guesthouse-vmm.".into()))?;
             refuse_unless_stopped(machines, machine).map_err(fail)?;
             store::set_vmm(machines, id, pref).map_err(fail)?;
         }

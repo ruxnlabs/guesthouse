@@ -110,9 +110,8 @@ pub fn signal_name(signal: i32) -> Option<&'static str> {
     })
 }
 
-/// How a process ended, in words, `what` being its name ("QEMU"): "QEMU exited with status 3",
-/// "QEMU was ended by signal 9 (SIGKILL)", "QEMU crashed (signal 11, SIGSEGV)". A signal the
-/// process raises on itself when something is wrong in it counts as a crash.
+/// Describes how `what` ended, including the exit status or signal. Fault signals count
+/// as crashes, as in "guesthouse-vmm crashed (signal 11, SIGSEGV)".
 pub fn how_ended(what: &str, status: &std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
@@ -144,14 +143,15 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
         let signal = |signal: i32| std::process::ExitStatus::from_raw(signal);
-        assert_eq!(how_ended("QEMU", &exit(3)), "QEMU exited with status 3");
-        assert_eq!(how_ended("QEMU", &signal(libc::SIGKILL)), "QEMU was ended by signal 9 (SIGKILL)");
-        assert_eq!(how_ended("QEMU", &signal(libc::SIGTERM)), "QEMU was ended by signal 15 (SIGTERM)");
+        let vmm = crate::vmm::NATIVE_VMM_BINARY;
+        assert_eq!(how_ended(vmm, &exit(3)), "guesthouse-vmm exited with status 3");
+        assert_eq!(how_ended(vmm, &signal(libc::SIGKILL)), "guesthouse-vmm was ended by signal 9 (SIGKILL)");
+        assert_eq!(how_ended(vmm, &signal(libc::SIGTERM)), "guesthouse-vmm was ended by signal 15 (SIGTERM)");
         assert_eq!(
             how_ended("The screen", &signal(libc::SIGSEGV)),
             "The screen crashed (signal 11, SIGSEGV)"
         );
-        assert_eq!(how_ended("QEMU", &signal(libc::SIGABRT)), "QEMU crashed (signal 6, SIGABRT)");
+        assert_eq!(how_ended(vmm, &signal(libc::SIGABRT)), "guesthouse-vmm crashed (signal 6, SIGABRT)");
         assert_eq!(signal_name(1000), None);
     }
 

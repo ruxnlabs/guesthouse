@@ -3,8 +3,8 @@
 //! 1. **Kosm-Bus Direct BAR 4** (`<run_dir>/kosm-input.shm` + `<run_dir>/kosm-input.wake`, preferred):
 //!    512-byte `KosmRingHdr` (`"KRNG"`, `service_id = 2`, `desc_offset = 4096`, 64-bit `head`/`tail`,
 //!    3-state `irq_state` `ALWAYS`/`ARMED`/`FIRED`, and `svc_state` capabilities at offset 384).
-//! 2. **Legacy QEMU `guesthouse-input-ring`** (`<run_dir>/input.ring` + `<run_dir>/input.wake`):
-//!    Matches `include/ui/kosm-input-ring.h` (qemu/mac/patches/0031-kosm-input.patch) with `"KINP"`.
+//! 2. **Legacy input ring** (`<run_dir>/input.ring` + `<run_dir>/input.wake`):
+//!    `"KINP"` format retained for backward compatibility with older callers and tests.
 //!
 //! Both formats carry identical 16-byte `RingEvent` entries at offset 4096.
 
@@ -78,12 +78,19 @@ impl Drop for FlockGuard {
     }
 }
 
-/// Derives `<run_dir>/input.ring` from a standard `<run_dir>/input.sock` QMP path.
+/// Derives the shared-memory input ring path from a run-folder control or legacy input socket:
+/// - `<run_dir>/vmm.sock` -> `<run_dir>/kosm-input.shm`
+/// - `<run_dir>/input.sock` -> `<run_dir>/input.ring` (legacy compatibility; `InputRingWriter::open`
+///   still upgrades to `<run_dir>/kosm-input.shm` when present)
 pub fn ring_path_for_qmp(qmp_path: &Path) -> Option<PathBuf> {
-    if qmp_path.file_name().and_then(|n| n.to_str()) == Some(crate::launch::INPUT_SOCKET_FILE) {
-        Some(qmp_path.with_file_name(crate::launch::INPUT_RING_FILE))
-    } else {
-        None
+    match qmp_path.file_name().and_then(|n| n.to_str()) {
+        Some(name) if name == crate::vmm::NATIVE_CONTROL_SOCKET => {
+            Some(qmp_path.with_file_name(KOSM_BUS_INPUT_SHM_FILE))
+        }
+        Some(name) if name == crate::launch::INPUT_SOCKET_FILE => {
+            Some(qmp_path.with_file_name(crate::launch::INPUT_RING_FILE))
+        }
+        _ => None,
     }
 }
 
@@ -118,8 +125,8 @@ enum RingFormat {
     KosmBus,
 }
 
-/// Producer handle to either Kosm-Bus Direct BAR 4 (`kosm-input.shm`) or legacy QEMU
-/// `guesthouse-input-ring` (`input.ring`).
+/// Producer handle to either Kosm-Bus Direct BAR 4 (`kosm-input.shm`) or legacy (`input.ring`)
+/// shared-memory input rings.
 pub struct InputRingWriter {
     format: RingFormat,
     base: NonNull<u8>,
@@ -129,7 +136,7 @@ pub struct InputRingWriter {
     mask: u32,
     generation: u64,
     epoch: u32,
-    qemu_pid: u32,
+    peer_pid: u32,
     dev: u64,
     ino: u64,
     ring_path: PathBuf,
@@ -156,11 +163,12 @@ impl InputRingWriter {
         Self::open_with_wake(ring_path, &wake_path_for_ring(ring_path))
     }
 
-    /// Opens the preferred input ring in the same run folder as `qmp_path` (`kosm-input.shm` first,
-    /// then legacy `input.ring`).
+    /// Opens the preferred input ring in the same run folder as `qmp_path` (`kosm-input.shm` for
+    /// `vmm.sock`, or `kosm-input.shm` with legacy `input.ring` fallback for `input.sock`).
     pub fn open_for_qmp(qmp_path: &Path) -> io::Result<Self> {
-        let ring_path = ring_path_for_qmp(qmp_path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an input QMP socket path"))?;
+        let ring_path = ring_path_for_qmp(qmp_path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "not a VMM control or input socket path")
+        })?;
         Self::open(&ring_path)
     }
 
@@ -232,7 +240,7 @@ impl InputRingWriter {
         }
         let base = NonNull::new(mapped.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))?;
 
-        // Open wake FIFO non-blocking with F_SETNOSIGPIPE so a dead QEMU yields EPIPE instead of SIGPIPE.
+        // Open wake FIFO non-blocking with F_SETNOSIGPIPE so a dead VMM yields EPIPE instead of SIGPIPE.
         let c_wake = c_path(wake_path)?;
         let raw_wake = unsafe {
             libc::open(
@@ -250,8 +258,8 @@ impl InputRingWriter {
             libc::fcntl(wake_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1);
         }
 
-        // Re-validate after opening the wake FIFO (protects against racing QEMU shutdown/restart).
-        let (generation, epoch, qemu_pid) = match format {
+        // Re-validate after opening the wake FIFO (protects against racing VMM shutdown/restart).
+        let (generation, epoch, peer_pid) = match format {
             RingFormat::Legacy => {
                 // SAFETY: `base` is page-aligned and valid for `map_size` bytes.
                 let hdr = unsafe { &*(base.as_ptr() as *const RingHeader) };
@@ -286,7 +294,7 @@ impl InputRingWriter {
             mask: capacity - 1,
             generation,
             epoch,
-            qemu_pid,
+            peer_pid,
             dev: st.st_dev as u64,
             ino: st.st_ino,
             ring_path: ring_path.to_path_buf(),
@@ -306,7 +314,7 @@ impl InputRingWriter {
     /// For Kosm-Bus Direct BAR 4 (`kosm-input.shm`), the guest driver flips `irq_state` away
     /// from `KOSM_IRQ_ALWAYS` once it has probed; while it remains `KOSM_IRQ_ALWAYS`, writing
     /// to the ring would leave stale pre-OS events queued for replay after driver probe.
-    /// Legacy QEMU `input.ring` has no `irq_state` gate and returns `true`.
+    /// Legacy `input.ring` has no `irq_state` gate and returns `true`.
     #[inline]
     pub fn guest_ready(&self) -> bool {
         match self.format {
@@ -340,7 +348,7 @@ impl InputRingWriter {
         unsafe { self.base.as_ptr().add(self.desc_offset).cast::<RingEvent>().add(slot) }
     }
 
-    /// Live capability flags published by QEMU or the Kosm-Bus input service.
+    /// Live capability flags published by the VMM's Kosm-Bus or legacy input ring.
     pub fn capabilities(&self) -> u32 {
         match self.format {
             RingFormat::Legacy => self.header().flags.load(Ordering::Acquire),
@@ -348,7 +356,7 @@ impl InputRingWriter {
         }
     }
 
-    /// True if QEMU advertises a relative mouse device alongside the tablet.
+    /// True if the VMM advertises a relative mouse device alongside the tablet.
     pub fn has_mouse(&self) -> bool {
         (self.capabilities() & KOSM_INPUT_CAP_MOUSE) != 0
     }
@@ -390,7 +398,7 @@ impl InputRingWriter {
         }
     }
 
-    /// Checks whether the mapped ring still belongs to the same live QEMU instance.
+    /// Checks whether the mapped ring still belongs to the same live VMM instance.
     pub fn is_alive(&self) -> bool {
         match self.format {
             RingFormat::Legacy => {
@@ -400,8 +408,8 @@ impl InputRingWriter {
                 {
                     return false;
                 }
-                if self.qemu_pid > 0 {
-                    let rc = unsafe { libc::kill(self.qemu_pid as libc::pid_t, 0) };
+                if self.peer_pid > 0 {
+                    let rc = unsafe { libc::kill(self.peer_pid as libc::pid_t, 0) };
                     if rc != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
                         return false;
                     }
@@ -441,14 +449,16 @@ impl InputRingWriter {
         }
         let _flock = FlockGuard::lock_exclusive(self.ring_fd.as_raw_fd())?;
         match self.format {
-            RingFormat::Legacy => self.push_batch_legacy(events),
-            RingFormat::KosmBus => self.push_batch_kosm_bus(events),
+            RingFormat::Legacy => self.push_batch_legacy(events, false),
+            RingFormat::KosmBus => self.push_batch_kosm_bus(events, false),
         }
     }
 
     /// Like [`Self::push_batch`], but returns `Ok(None)` without acquiring `flock` or writing
-    /// when a Kosm-Bus ring is not yet guest-ready (`!self.guest_ready()`). Re-checks readiness
-    /// under `flock` to avoid racing with `InputService::reset()`.
+    /// when a Kosm-Bus ring is not yet guest-ready (`!self.guest_ready()`), and publishes the
+    /// batch atomically (all-or-nothing) so discrete pairs such as key tap press+release are never
+    /// split across a nearly-full ring. Re-checks readiness under `flock` to avoid racing with
+    /// `InputService::reset()`.
     pub fn try_push_batch_if_ready(&mut self, events: &[RingEvent]) -> io::Result<Option<usize>> {
         if events.is_empty() {
             return Ok(Some(0));
@@ -458,12 +468,12 @@ impl InputRingWriter {
         }
         let _flock = FlockGuard::lock_exclusive(self.ring_fd.as_raw_fd())?;
         match self.format {
-            RingFormat::Legacy => self.push_batch_legacy(events).map(Some),
+            RingFormat::Legacy => self.push_batch_legacy(events, true).map(Some),
             RingFormat::KosmBus => {
                 if !self.guest_ready() {
                     return Ok(None);
                 }
-                self.push_batch_kosm_bus(events).map(Some)
+                self.push_batch_kosm_bus(events, true).map(Some)
             }
         }
     }
@@ -474,10 +484,10 @@ impl InputRingWriter {
         self.push_batch(events)
     }
 
-    fn push_batch_legacy(&mut self, events: &[RingEvent]) -> io::Result<usize> {
+    fn push_batch_legacy(&mut self, events: &[RingEvent], atomic: bool) -> io::Result<usize> {
         let hdr = self.header();
         if hdr.magic.load(Ordering::Acquire) != KOSM_INPUT_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "input ring closed by QEMU"));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "input ring closed by VMM"));
         }
 
         let head = hdr.head.load(Ordering::Acquire);
@@ -487,7 +497,7 @@ impl InputRingWriter {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt input ring indices"));
         }
         let free = (self.capacity - used) as usize;
-        let to_write = events.len().min(free);
+        let to_write = if atomic && free < events.len() { 0 } else { events.len().min(free) };
         if to_write < events.len() {
             hdr.dropped_full.fetch_add((events.len() - to_write) as u64, Ordering::Relaxed);
         }
@@ -514,7 +524,7 @@ impl InputRingWriter {
         }
 
         // Publish written entries, then Dekker SeqCst fence before checking reader_sleeping.
-        // Atomically claim the 1 -> 0 sleep transition so burst events arriving before QEMU
+        // Atomically claim the 1 -> 0 sleep transition so burst events arriving before the VMM
         // wakes up do not issue redundant wake syscalls.
         hdr.head.store(head.wrapping_add(to_write as u32), Ordering::Release);
         fence(Ordering::SeqCst);
@@ -527,7 +537,7 @@ impl InputRingWriter {
         Ok(to_write)
     }
 
-    fn push_batch_kosm_bus(&mut self, events: &[RingEvent]) -> io::Result<usize> {
+    fn push_batch_kosm_bus(&mut self, events: &[RingEvent], atomic: bool) -> io::Result<usize> {
         let hdr = self.kosm_header();
         if hdr.magic.load(Ordering::Acquire) != KOSM_BUS_RING_MAGIC {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "kosm-bus input ring closed"));
@@ -540,7 +550,7 @@ impl InputRingWriter {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt kosm-bus input ring indices"));
         }
         let free = (u64::from(self.capacity) - used) as usize;
-        let to_write = events.len().min(free);
+        let to_write = if atomic && free < events.len() { 0 } else { events.len().min(free) };
         if to_write < events.len() {
             hdr.prod_full.fetch_add((events.len() - to_write) as u64, Ordering::Relaxed);
         }
@@ -605,7 +615,7 @@ impl InputRingWriter {
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
-            // EAGAIN means the FIFO already has unread wake bytes queued for QEMU.
+            // EAGAIN means the FIFO already has unread wake bytes queued for the VMM.
             Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(()),
             _ => Err(err),
         }

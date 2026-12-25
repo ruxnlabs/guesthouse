@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The graphics process: the graphics device runs in `guesthouse-pvg-host`, a process of its own,
-//! and QEMU forwards to it. The agent starts it first, waits for its socket, then starts QEMU;
-//! the two live and die together.
+//! The VMM forwards graphics requests to a separate process, `guesthouse-pvg-host`.
+//! The agent starts it first and waits for its socket before starting the VMM.
 //!
-//! - pvg-host leaves by itself when QEMU goes. The agent gives it `HOST_EXIT_WAIT` and then
-//!   ends it, so a graphics process is never left behind a machine that is off.
-//! - If pvg-host dies first and left a keeper (pvg-host's `keep` holds QEMU's connection in a
-//!   child of its own, at `host.keep`), another
-//!   pvg-host is started with `--resume` in its place and the machine runs on: QEMU notices
-//!   nothing, and the guest's kernel driver takes the new process up. At most `RESTARTS_MOST`
-//!   times in `RESTART_WINDOW`.
-//! - Otherwise, if pvg-host dies first, the machine is failed with its last output line and QEMU
-//!   is stopped, since a guest with no graphics device is of no use to anyone.
-//! - It is tracked by pid and start time in `host.pid` in the run folder, like QEMU and rmhost,
-//!   and found again by a new agent. Its output is `host.out`, as run.sh keeps it.
+//! - When the VMM exits, the agent gives pvg-host `HOST_EXIT_WAIT` to exit on its own.
+//! - If pvg-host exits first, its keeper child may still hold the VMM's connection at
+//!   `host.keep`. The agent starts a replacement with `--resume` so the guest can keep
+//!   running. It tries at most `RESTARTS_MOST` times in `RESTART_WINDOW`.
+//! - If the graphics process cannot restart, the agent reports its last output line as
+//!   the machine's failure reason and stops the VMM.
+//! - A new agent can find the graphics process by its pid and start time in `host.pid`
+//!   in the run folder. Its output goes to `host.out`.
 
 use super::{Agent, diagnostics, lock};
 use crate::launch::{self, Launch};
@@ -32,14 +28,14 @@ const HOST_LOG: &str = "host.out";
 /// What the graphics process was started with, a line each, the program first: for the start of
 /// another in its place, also by an agent that found the machine running.
 const HOST_ARGS_FILE: &str = "host.args";
-/// pvg-host's keeper has its socket beside the one QEMU connects to (pvg-host's `keep::EXTENSION`).
+/// The keeper's socket sits beside the one the VMM connects to (pvg-host's `keep::EXTENSION`).
 const KEEPER_EXTENSION: &str = "keep";
 /// A graphics process that keeps ending is not started for ever.
 const RESTARTS_MOST: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// How long the graphics process has to open its socket (run.sh waits five seconds).
 const SOCKET_WAIT: Duration = Duration::from_secs(5);
-/// How long it has to go after QEMU, and then how long after being asked to.
+/// How long to wait for the graphics process after the VMM exits and after SIGTERM.
 const HOST_EXIT_WAIT: Duration = Duration::from_secs(3);
 const HOST_TERM_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
@@ -157,22 +153,21 @@ impl Agent {
         }
     }
 
-    /// The graphics process ended. If QEMU is still there it ended first, which fails the
-    /// machine, with the process's last words, and stops QEMU. If QEMU is gone it was only
-    /// following it.
+    /// If the graphics process exits before the VMM, try to restart it. On failure,
+    /// report its last output line and stop the VMM.
     fn host_ended(&self, id: &str, run: u64, run_dir: &Path) {
-        let (qemu, host) = {
+        let (vmm, host) = {
             let mut slots = lock(&self.shared.slots);
             let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
                 return;
             };
-            // None: QEMU is not started yet, and the start in progress is the one to say so.
+            // Until the VMM starts, the startup path handles failures.
             (slot.pid.clone(), slot.host.take())
         };
         if let Some(host) = host {
             process::remove_file_of(&run_dir.join(HOST_PID_FILE), &host);
         }
-        let Some(qemu) = qemu.filter(process::is_running) else {
+        let Some(vmm) = vmm.filter(process::is_running) else {
             return;
         };
         if self.restart_host(id, run, run_dir) {
@@ -189,13 +184,12 @@ impl Agent {
         ending.log = Some(run_dir.join(HOST_LOG));
         let status = self.apply(id, Some(run), Event::Exited(ending));
         if matches!(status, Status::Failed { .. }) {
-            process::terminate(&qemu);
+            process::terminate(&vmm);
         }
     }
 
-    /// Starts a graphics process in the place of one that ended while its machine runs, if that
-    /// one left a keeper with QEMU's connection. `false` if there is none to start, or too many
-    /// have ended: the machine then fails as it always did.
+    /// Starts a replacement graphics process if a keeper holds the VMM's connection.
+    /// Returns `false` if the restart fails or the restart limit has been reached.
     fn restart_host(&self, id: &str, run: u64, run_dir: &Path) -> bool {
         let Ok(started) = fs::read_to_string(run_dir.join(HOST_ARGS_FILE)) else {
             return false;
@@ -274,8 +268,7 @@ impl Agent {
         true
     }
 
-    /// Ends the graphics process of a machine that has stopped: it leaves by itself when QEMU
-    /// does, so it is given a moment, then asked, then killed.
+    /// Give the graphics process time to exit with the VMM before sending SIGTERM, then SIGKILL.
     pub(super) fn stop_host(&self, id: &str) {
         let pid = lock(&self.shared.slots).get_mut(id).and_then(|slot| slot.host.take());
         let Some(pid) = pid else { return };
@@ -287,13 +280,13 @@ impl Agent {
         crate::store::run_folder(&self.shared.config.machines, id)
     }
 
-    /// A graphics process whose QEMU is gone, found at start-up.
+    /// End a graphics process found at startup after its VMM has exited.
     pub(super) fn end_leftover_host(&self, id: &str, run_dir: &Path) {
         let file = run_dir.join(HOST_PID_FILE);
         if let Some(pid) = process::read_file(&file)
             && process::is_running(&pid)
         {
-            eprintln!("guesthouse-agent: {id}: ending a graphics process left without its QEMU");
+            eprintln!("guesthouse-agent: {id}: ending a graphics process left without its VMM");
             end(&pid);
         }
         let _ = fs::remove_file(file);

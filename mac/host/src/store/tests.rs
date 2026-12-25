@@ -228,7 +228,7 @@ fn a_machine_with_firmware_files_can_be_started_and_gets_its_screen_and_input_na
     assert_eq!(machine.id, "win");
     let run = store.join("Run/win");
     assert_eq!(machine.frames.as_deref(), Some("guesthouse.win"));
-    assert_eq!(machine.qmp, Some(run.join("input.sock").display().to_string()));
+    assert_eq!(machine.qmp, Some(run.join("vmm.sock").display().to_string()));
     assert_eq!(machine.modes, ["1024x768@60"]);
     // The app gives a Windows machine the clipboard's port, as it does a Linux one.
     assert_eq!(machine.clipboard, Some(run.join("clip.sock").display().to_string()));
@@ -244,7 +244,7 @@ fn a_machine_with_firmware_files_can_be_started_and_gets_its_screen_and_input_na
     let launch = list(&machines).unwrap().machines.remove(0).launch.unwrap();
     assert_eq!(launch.kosm_rom, Some(machines.join("win").join(crate::launch::KOSM_ROM_FILE)));
     assert_eq!(launch.modes, ["1024x768@60"]);
-    assert_eq!(launch.control_socket, run.join("qmp.sock"));
+    assert_eq!(launch.control_socket, run.join("vmm.sock"));
     assert_eq!(launch.cores, 4);
 }
 
@@ -745,4 +745,127 @@ fn vmm_preference_defaults_to_auto_and_round_trips_in_machine_json() {
         r#"{"name": "bad", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "d", "vmm": "bogus"}"#,
     );
     assert!(find(&machines, "invalid").is_err());
+}
+
+#[test]
+fn legacy_machine_json_with_vmm_qemu_and_historical_keys_deserializes_cleanly() {
+    use crate::vmm::VmmPreference;
+
+    let store = scratch();
+    let machines = store.join("Machines");
+
+    // 1. Historical graphics/option_rom/`"vmm": "qemu"` keys plus unknown extra keys without `"qmp"`:
+    //    must load without error, map `"vmm": "qemu"` -> Auto, ignore obsolete/unknown keys,
+    //    and resolve both `launch.control_socket` and `machine.qmp` to `<run_dir>/vmm.sock`.
+    let legacy_default = serde_json::json!({
+        "name": "Legacy Default",
+        "kind": "linux",
+        "cores": 4,
+        "memory_mb": 4096,
+        "disk": "disk.img",
+        "firmware_code": "code.fd",
+        "firmware_vars": "vars.fd",
+        "vmm": "qemu",
+        "graphics": "pvg",
+        "graphics_device": "pvg-fwd",
+        "default_graphics_device": "pvg",
+        "guest_graphics": "pvg",
+        "option_rom": "pvgfb.rom",
+        "qemu": "/opt/homebrew/bin/qemu-system-aarch64",
+        "unknown_share_way": "Virtio9p",
+        "unknown_historical_flag": true,
+    });
+    add_machine(&machines, "legacy-default", &legacy_default.to_string());
+
+    // 2. Startable machine with a stale historical `"qmp"` path outside its run folder:
+    //    must normalize `machine.qmp` and `launch.control_socket` to `<run_dir>/vmm.sock` so the
+    //    viewer never loses input (non-startable manual machines still keep `settings.qmp`, tested
+    //    in `reads_screen_and_input`).
+    let legacy_override = serde_json::json!({
+        "name": "Legacy Override",
+        "kind": "windows",
+        "cores": 4,
+        "memory_mb": 6144,
+        "disk": "disk.img",
+        "firmware_code": "code.fd",
+        "firmware_vars": "vars.fd",
+        "vmm": "qemu",
+        "graphics": "pvg",
+        "graphics_device": "pvg-fwd",
+        "default_graphics_device": "pvg",
+        "guest_graphics": "pvg",
+        "option_rom": "pvgfb.rom",
+        "qemu": "/opt/homebrew/bin/qemu-system-aarch64",
+        "qmp": "/run/legacy/input.sock",
+        "unknown_historical_flag": true,
+    });
+    add_machine(&machines, "legacy-override", &legacy_override.to_string());
+
+    let listing = list(&machines).unwrap();
+    assert!(listing.skipped.is_empty(), "historical configs must not be skipped: {:?}", listing.skipped);
+    assert_eq!(listing.machines.len(), 2);
+
+    let def = find(&machines, "legacy-default").unwrap();
+    let def_run = run_folder(&machines, "legacy-default");
+    assert_eq!(def.vmm, VmmPreference::Auto);
+    assert_eq!(def.qmp, Some(def_run.join("vmm.sock").display().to_string()));
+    let def_launch = def.launch.as_ref().unwrap();
+    assert_eq!(def_launch.vmm, VmmPreference::Auto);
+    assert_eq!(def_launch.control_socket, def_run.join("vmm.sock"));
+    assert_eq!(def_launch.kosm_rom, None);
+
+    let ovr = find(&machines, "legacy-override").unwrap();
+    let ovr_run = run_folder(&machines, "legacy-override");
+    assert_eq!(ovr.vmm, VmmPreference::Auto);
+    assert_eq!(ovr.qmp, Some(ovr_run.join("vmm.sock").display().to_string()));
+    let ovr_launch = ovr.launch.as_ref().unwrap();
+    assert_eq!(ovr_launch.vmm, VmmPreference::Auto);
+    assert_eq!(ovr_launch.control_socket, ovr_run.join("vmm.sock"));
+    assert_eq!(ovr_launch.kosm_rom, None);
+}
+
+#[test]
+fn legacy_linux_9p_shared_folder_loads_and_resolves_for_virtiofs_promotion() {
+    let store = scratch();
+    let machines = store.join("Machines");
+    let shared = store.join("Shared");
+    fs::create_dir_all(&shared).unwrap();
+    let shared_str = shared.display().to_string();
+    let canonical_shared = fs::canonicalize(&shared).unwrap();
+
+    // Explicit `"shared_folder_virtiofs": false` with read-only true, read-only false, and both omitted.
+    let cases = [
+        ("explicit-ro", Some(false), Some(true), true),
+        ("explicit-rw", Some(false), Some(false), false),
+        ("omitted-defaults", None, None, false),
+    ];
+    for (id, virtiofs_flag, ro_flag, expected_ro) in cases {
+        let mut settings = serde_json::json!({
+            "name": id,
+            "kind": "linux",
+            "cores": 2,
+            "memory_mb": 2048,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd",
+            "vmm": "qemu",
+            "shared_folder": shared_str,
+        });
+        if let Some(vf) = virtiofs_flag {
+            settings["shared_folder_virtiofs"] = vf.into();
+        }
+        if let Some(ro) = ro_flag {
+            settings["shared_folder_read_only"] = ro.into();
+        }
+        add_machine(&machines, id, &settings.to_string());
+
+        let machine = find(&machines, id).unwrap();
+        assert_eq!(machine.shared_folder.as_deref(), Some(shared_str.as_str()), "{id}");
+        assert!(!machine.shared_folder_virtiofs, "{id}");
+        assert_eq!(machine.shared_folder_read_only, expected_ro, "{id}");
+        assert_eq!(machine.virtiofs_path_or_resolve(&shared_str).unwrap(), canonical_shared, "{id}");
+        let run = run_folder(&machines, id);
+        assert_eq!(machine.qmp, Some(run.join("vmm.sock").display().to_string()), "{id}");
+        assert_eq!(machine.launch.as_ref().unwrap().control_socket, run.join("vmm.sock"), "{id}");
+    }
 }

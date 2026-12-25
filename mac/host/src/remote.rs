@@ -94,17 +94,6 @@ fn port_is_free(port: u16) -> bool {
 /// its own port and state folder, and the name viewers are shown. Never `-p`: pairing is opened
 /// by a line on its standard input, for a time.
 pub fn serve_args(launch: &Launch, machine_folder: &Path, name: &str, port: u16) -> Vec<String> {
-    serve_args_for_kind(launch, machine_folder, name, port, VmmKind::GuesthouseVmm)
-}
-
-/// Builds `rmhost serve` arguments for `kind`.
-pub fn serve_args_for_kind(
-    launch: &Launch,
-    machine_folder: &Path,
-    name: &str,
-    port: u16,
-    _kind: VmmKind,
-) -> Vec<String> {
     let socket = launch.run_dir.join(vmm::NATIVE_CONTROL_SOCKET);
     vec![
         "serve".to_string(),
@@ -119,6 +108,17 @@ pub fn serve_args_for_kind(
         "-N".into(),
         name.to_string(),
     ]
+}
+
+/// Builds `rmhost serve` arguments for `kind` (forwards to [`serve_args`]).
+pub fn serve_args_for_kind(
+    launch: &Launch,
+    machine_folder: &Path,
+    name: &str,
+    port: u16,
+    _kind: VmmKind,
+) -> Vec<String> {
+    serve_args(launch, machine_folder, name, port)
 }
 
 /// What rmhost says about itself, one line at a time.
@@ -270,7 +270,6 @@ mod native_vmm_tests {
             memory_give_back: false,
             nested: false,
             host_swap_mb: 0,
-            kosm_input: false,
             kosm_bus: true,
             kosm_bus_services: Default::default(),
             kosm_fs_bin: None,
@@ -292,9 +291,7 @@ mod native_vmm_tests {
             installer_boot: None,
             modes: vec![],
             frame_name: "guesthouse.f".into(),
-            control_socket: run_dir.join("qmp.sock"),
-            input_socket: run_dir.join("input.sock"),
-            remote_socket: run_dir.join("remote.sock"),
+            control_socket: run_dir.join(vmm::NATIVE_CONTROL_SOCKET),
             clipboard_socket: run_dir.join("clip.sock"),
             app_windows_socket: None,
             guest_agent_socket: run_dir.join("agent.sock"),
@@ -319,8 +316,22 @@ mod native_vmm_tests {
 
         let native_args =
             serve_args_for_kind(&launch, Path::new("/m/f"), "Fedora", 7791, VmmKind::GuesthouseVmm);
-        assert_eq!(native_args[0..3], ["serve", "-v", &run_dir.join("vmm.sock").display().to_string()]);
-        assert!(!native_args.iter().any(|a| a.contains("remote.sock")));
+        assert_eq!(
+            native_args,
+            [
+                "serve",
+                "-v",
+                &run_dir.join(vmm::NATIVE_CONTROL_SOCKET).display().to_string(),
+                "-n",
+                "guesthouse.f",
+                "-l",
+                "0.0.0.0:7791",
+                "-s",
+                "/m/f/remote-view",
+                "-N",
+                "Fedora",
+            ]
+        );
         assert!(!native_args.contains(&"-p".to_string()));
 
         // Even with a legacy qemu backend marker, rmhost uses `-v <run_dir>/vmm.sock`.

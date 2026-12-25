@@ -95,7 +95,7 @@ impl Scratch {
         store::find(&self.machines, "win").unwrap()
     }
 
-    /// Marks the machine running as the agent does, with this test's own process as its QEMU.
+    /// Marks the machine running as the agent does, with this test's own process as its VMM.
     fn mark_running(&self) {
         let run = store::run_folder(&self.machines, "win");
         fs::create_dir_all(&run).unwrap();
@@ -218,7 +218,7 @@ fn a_running_machine_or_an_unfinished_install_is_refused_and_nothing_changes() {
     assert_eq!(scratch.take("Running", 2), Err("Shut Windows 11 down first.".into()));
     assert_eq!(go_back(&scratch.machines, "win", id), Err("Shut Windows 11 down first.".into()));
     assert!(scratch.disk_holds(0x22) && scratch.names() == ["Clean"]);
-    // A pid file the machine's QEMU left when it ended doesn't count.
+    // A pid file left behind by a VMM that exited doesn't count.
     let run = store::run_folder(&scratch.machines, "win");
     process::write_file(
         &run.join(PID_FILE),
@@ -393,7 +393,7 @@ impl Hold for FakeHold {
     fn stop(&mut self) -> Result<bool, String> {
         self.said.push("stop");
         if self.refuse_stop {
-            return Err("QEMU said no".into());
+            return Err("VMM said no".into());
         }
         if let Some(act) = self.while_held.as_mut() {
             act();
@@ -499,7 +499,7 @@ fn a_clone_that_fails_while_held_still_lets_the_machine_go_on_and_leaves_nothing
 fn a_machine_that_cannot_be_held_is_not_cloned_and_not_let_go() {
     let scratch = Scratch::new();
     let mut hold = FakeHold { refuse_stop: true, ..FakeHold::new(&scratch) };
-    assert_eq!(scratch.take_running("Unheld", &mut hold), Err("QEMU said no".into()));
+    assert_eq!(scratch.take_running("Unheld", &mut hold), Err("VMM said no".into()));
     assert_eq!(hold.said, ["flush", "stop"]);
     assert!(scratch.names().is_empty());
 }
@@ -522,7 +522,7 @@ fn a_running_snapshot_is_refused_during_an_install_and_while_a_going_back_is_mar
         scratch.take_running("Installing", &mut hold),
         Err("Windows 11 has not finished installing.".into())
     );
-    assert!(hold.said.is_empty(), "nothing asked of the guest or QEMU");
+    assert!(hold.said.is_empty(), "nothing asked of the guest or VMM");
 
     let scratch = Scratch::new();
     let id = scratch.take("Clean", 1).unwrap();

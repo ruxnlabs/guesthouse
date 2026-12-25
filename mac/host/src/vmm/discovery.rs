@@ -18,24 +18,24 @@ const FSD_BINARY: &str = "guesthouse-fsd";
 ///
 /// Search order:
 /// 1. Explicit `env_bin` (`GUESTHOUSE_VMM_BIN`).
-/// 2. Sibling `guesthouse-vmm` next to `qemu` (and its canonical path).
+/// 2. `guesthouse-vmm` next to the program `sibling_hint` names (and next to its canonical path).
 /// 3. `Contents/Helpers/guesthouse-vmm` in the app bundle `current_exe` belongs to.
 /// 4. `/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vmm` when `allow_app_bundle` is set.
 pub fn find_native_vmm_binary_in(
     env_bin: Option<&Path>,
-    qemu: Option<&Path>,
+    sibling_hint: Option<&Path>,
     current_exe: Option<&Path>,
     allow_app_bundle: bool,
 ) -> Option<PathBuf> {
     if let Some(path) = env_bin.filter(|p| !p.as_os_str().is_empty() && is_executable_file(p)) {
         return Some(path.to_path_buf());
     }
-    if let Some(q) = qemu {
-        let direct = q.with_file_name(NATIVE_VMM_BINARY);
+    if let Some(hint) = sibling_hint {
+        let direct = hint.with_file_name(NATIVE_VMM_BINARY);
         if is_executable_file(&direct) {
             return Some(direct);
         }
-        if let Ok(canon) = q.canonicalize() {
+        if let Ok(canon) = hint.canonicalize() {
             let sibling = canon.with_file_name(NATIVE_VMM_BINARY);
             if is_executable_file(&sibling) {
                 return Some(sibling);
@@ -58,36 +58,32 @@ pub fn find_native_vmm_binary_in(
 }
 
 /// Locates the native `guesthouse-vmm` binary on this Mac:
-/// checks `GUESTHOUSE_VMM_BIN` first, then sibling `guesthouse-vmm` next to `GUESTHOUSE_QEMU`
-/// (`qemu-system-aarch64`), then the app bundle's `Contents/Helpers/guesthouse-vmm`.
+/// checks `GUESTHOUSE_VMM_BIN` first, then the app bundle's `Contents/Helpers/guesthouse-vmm`.
 pub fn find_native_vmm_binary() -> Option<PathBuf> {
-    let qemu = crate::environment::development("GUESTHOUSE_QEMU")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    find_native_vmm_binary_for(qemu.as_deref(), false)
+    find_native_vmm_binary_for(None, false)
 }
 
-/// Locates `guesthouse-vmm` for a launch given an optional sibling path and code-signing status.
+/// Locates `guesthouse-vmm` for a launch given an optional program beside it and code-signing status.
 ///
 /// Signed builds ignore `GUESTHOUSE_VMM_BIN` and only accept a sibling inside their own bundle.
-pub fn find_native_vmm_binary_for(qemu: Option<&Path>, signed: bool) -> Option<PathBuf> {
+pub fn find_native_vmm_binary_for(sibling_hint: Option<&Path>, signed: bool) -> Option<PathBuf> {
     let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
     if signed {
-        return find_native_vmm_binary_in(None, qemu, exe.as_deref(), false);
+        return find_native_vmm_binary_in(None, sibling_hint, exe.as_deref(), false);
     }
     let env_bin = crate::environment::development(VMM_BIN_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
     // Only fall back to /Applications/Guesthouse.app when no explicit bundle path was given.
-    let allow_app_bundle = qemu.is_none() && !crate::environment::isolated();
-    find_native_vmm_binary_in(env_bin.as_deref(), qemu, exe.as_deref(), allow_app_bundle)
+    let allow_app_bundle = sibling_hint.is_none() && !crate::environment::isolated();
+    find_native_vmm_binary_in(env_bin.as_deref(), sibling_hint, exe.as_deref(), allow_app_bundle)
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
 
-/// Finds a sibling executable `guesthouse-fsd` beside `vmm_bin` (or fallback `qemu`).
-pub fn find_fsd_binary(vmm_bin: &Path, qemu: Option<&Path>) -> Option<PathBuf> {
-    for base in std::iter::once(vmm_bin).chain(qemu) {
+/// Finds a sibling executable `guesthouse-fsd` beside `vmm_bin`, or else beside `sibling_hint`.
+pub fn find_fsd_binary(vmm_bin: &Path, sibling_hint: Option<&Path>) -> Option<PathBuf> {
+    for base in std::iter::once(vmm_bin).chain(sibling_hint) {
         let direct = base.with_file_name(FSD_BINARY);
         if is_executable_file(&direct) {
             return Some(direct);

@@ -145,16 +145,16 @@ pub unsafe extern "C" fn guesthouse_string_free(text: *mut c_char) {
     }
 }
 
-/// A machine's input: what the guest has been told is held, and the binary ring / QMP socket it
-/// goes to. Opaque to C. Each call sends at most one command and never waits on QEMU.
+/// A machine's input: what the guest has been told is held, and the binary ring / VMM control
+/// socket it goes to. Opaque to C. Each call sends at most one batch and never waits on the VMM.
 pub struct GuesthouseInput {
     input: Input,
     link: Link,
 }
 
-/// Starts sending input to the QMP socket at `path` (or sibling `input.ring` when available).
-/// Returns null when `path` is null or not UTF-8. The socket need not exist yet: it is tried every
-/// second.
+/// Starts sending input to the VMM control socket at `path` (preferring sibling `kosm-input.shm`
+/// when armed). Returns null when `path` is null or not UTF-8. The socket need not exist yet: it
+/// is retried in the background.
 ///
 /// # Safety
 /// `path` is null or points to a nul-terminated string.

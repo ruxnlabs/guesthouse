@@ -14,7 +14,6 @@ fn launch() -> Launch {
         memory_give_back: false,
         nested: false,
         host_swap_mb: 0,
-        kosm_input: false,
         kosm_bus: false,
         kosm_bus_services: Default::default(),
         kosm_fs_bin: None,
@@ -37,9 +36,7 @@ fn launch() -> Launch {
         modes: vec![],
         frame_name: "guesthouse.w".into(),
         run_dir: "/s/Run/w".into(),
-        control_socket: "/s/Run/w/qmp.sock".into(),
-        input_socket: "/s/Run/w/input.sock".into(),
-        remote_socket: "/s/Run/w/remote.sock".into(),
+        control_socket: "/s/Run/w/vmm.sock".into(),
         clipboard_socket: "/s/Run/w/clip.sock".into(),
         app_windows_socket: None,
         guest_agent_socket: "/s/Run/w/agent.sock".into(),
@@ -74,8 +71,6 @@ fn serve_gets_its_own_socket_port_and_state_and_pairs_only_when_asked() {
             "Windows 11"
         ]
     );
-    // Never the app's own input socket.
-    assert!(!closed.iter().any(|arg| arg.contains("input.sock")));
     // Pairing is never on the command line: it is opened by a line on rmhost's input.
     assert!(!closed.contains(&"-p".to_string()));
     assert_eq!(pair_open_line(120), "pair open 120\n");
@@ -95,7 +90,7 @@ fn reads_the_lines_serve_prints() {
         Some(LogEvent::Viewer("Pat's iPad".into()))
     );
     assert_eq!(parse_line("rmhost: viewer left"), Some(LogEvent::ViewerLeft));
-    assert_eq!(parse_line("rmhost: input goes to /s/remote.sock"), None);
+    assert_eq!(parse_line("rmhost: input goes to /s/vmm.sock"), None);
     assert_eq!(parse_line("rmhost: refused: this host sends HEVC only"), None);
     assert_eq!(parse_line(""), None);
 }

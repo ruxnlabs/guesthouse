@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 impl Agent {
     /// Populates `launch.shared_folder` for a native `guesthouse-vmm` run (VirtIO-FS via Kosm-Bus
     /// for Linux, or WebDAV via `share.sock` + `--net-guestfwd` for Windows).
+    /// The legacy `qemu` path provides a fallback location for `guesthouse-fsd`.
     pub(super) fn resolve_shared_folder_native(
         &self,
         machine: &Machine,
@@ -34,7 +35,7 @@ impl Agent {
         &self,
         machine: &Machine,
         vmm_bin: &Path,
-        qemu: Option<&Path>,
+        legacy_bin: Option<&Path>,
         share_program: Option<&str>,
         home: Option<&Path>,
         launch: &mut Launch,
@@ -127,17 +128,22 @@ impl Agent {
             launch::LINUX => {
                 // Auto-promote legacy VirtIO-9p configurations to native VirtIO-FS.
                 let path = machine.virtiofs_path_or_resolve(folder)?;
-                let fsd = crate::vmm::find_fsd_binary(vmm_bin, qemu).ok_or_else(|| {
+                let fsd = crate::vmm::find_fsd_binary(vmm_bin, legacy_bin).ok_or_else(|| {
                     "VirtIO-FS needs guesthouse-fsd beside guesthouse-vmm to share a Linux folder natively."
                         .to_owned()
                 })?;
+                let cache_ms = if machine.shared_folder_virtiofs {
+                    machine.shared_folder_virtiofs_cache_ms
+                } else {
+                    crate::store::DEFAULT_VIRTIOFS_CACHE_MS
+                };
                 launch.shared_folder = Some(SharedFolder {
                     path,
                     read_only: machine.shared_folder_read_only,
                     quarantine: machine.share_quarantine,
                     way: ShareWay::VirtioFs {
                         project_files: machine.shared_folder_project_files,
-                        cache_ms: machine.shared_folder_virtiofs_cache_ms,
+                        cache_ms,
                         iothread: true,
                     },
                 });
@@ -353,7 +359,10 @@ mod tests {
         assert_eq!(resolved_fsd, Some(fake_fsd.clone()));
         assert!(matches!(
             lin_launch.shared_folder,
-            Some(SharedFolder { way: ShareWay::VirtioFs { iothread: true, .. }, .. })
+            Some(SharedFolder {
+                way: ShareWay::VirtioFs { cache_ms: store::DEFAULT_VIRTIOFS_CACHE_MS, iothread: true, .. },
+                ..
+            })
         ));
 
         let no_fsd_dir = scratch.0.join("NoFsd");

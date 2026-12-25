@@ -128,7 +128,7 @@ fn args_of(support: &Support, id: &str) -> Vec<String> {
 }
 
 #[test]
-fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
+fn webdav_serves_parallel_connections_restarts_and_stops_with_the_vmm() {
     use guesthouse_core::{process, store};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
@@ -206,7 +206,7 @@ fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
     assert!(!socket.exists() && !pid.exists());
     let deadline = Instant::now() + WAIT;
     while process::is_running(&second) {
-        assert!(Instant::now() < deadline, "server outlived QEMU");
+        assert!(Instant::now() < deadline, "server outlived VMM");
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -407,22 +407,22 @@ fn a_machine_that_exits_by_itself_is_stopped_and_a_crash_is_failed() {
     assert_eq!(boom.failure.as_deref(), Some("run"));
 }
 
-/// Sends `signal` to the QEMU of machine `id`.
-fn signal_qemu(support: &Support, id: &str, signal: i32) {
+/// Sends `signal` to the VMM of machine `id`.
+fn signal_vmm(support: &Support, id: &str, signal: i32) {
     let pid = guesthouse_core::process::read_file(&support.run_folder(id).join("machine.pid")).unwrap();
     // SAFETY: kill has no memory effects; the pid is the stand-in's, read just above.
     assert_eq!(unsafe { libc::kill(pid.pid, signal) }, 0);
 }
 
 #[test]
-fn a_qemu_killed_in_the_middle_of_a_run_is_failed_as_unexpected_with_the_signal_and_its_log() {
+fn a_vmm_killed_mid_run_reports_the_signal_and_its_log() {
     let support = Support::new();
     support.machine("win", "plain");
     let agent = support.agent();
     let (events, _keep) = listen(&agent);
     assert!(op(&agent, "start", "win").ok);
     expect(&events, "win", "running");
-    signal_qemu(&support, "win", libc::SIGKILL);
+    signal_vmm(&support, "win", libc::SIGKILL);
     assert_eq!(expect(&events, "win", "failed"), ["failed"]);
     let state = state_of(&agent, "win");
     assert_eq!(state.failure.as_deref(), Some("run"));
@@ -440,7 +440,7 @@ fn a_qemu_killed_in_the_middle_of_a_run_is_failed_as_unexpected_with_the_signal_
 }
 
 #[test]
-fn a_found_qemu_that_is_killed_is_failed_not_stopped() {
+fn killing_an_adopted_vmm_fails_the_machine() {
     let support = Support::new();
     support.machine("win", "plain");
     let first = support.agent();
@@ -452,7 +452,7 @@ fn a_found_qemu_that_is_killed_is_failed_not_stopped() {
     // Another agent over the same folders, as after the first one died, finds it.
     let second = support.agent();
     let (found, _keep_found) = listen(&second);
-    signal_qemu(&support, "win", libc::SIGKILL);
+    signal_vmm(&support, "win", libc::SIGKILL);
     expect(&found, "win", "failed");
     let state = state_of(&second, "win");
     assert_eq!(state.failure.as_deref(), Some("run"));
@@ -460,7 +460,7 @@ fn a_found_qemu_that_is_killed_is_failed_not_stopped() {
 }
 
 #[test]
-fn a_found_qemu_whose_guest_powers_off_by_itself_is_stopped() {
+fn an_adopted_vmm_stops_when_its_guest_powers_off() {
     let support = Support::new();
     support.machine("win", "plain");
     let first = support.agent();
@@ -614,7 +614,7 @@ fn a_restart_presses_the_power_button_and_starts_the_machine_again_once_it_is_of
 
     assert!(op(&agent, "restart", "win").ok);
     assert_eq!(expect(&events, "win", "running"), ["stopping", "off", "starting", "running"]);
-    // The guest was asked (ACPI), not reset, and a new QEMU runs.
+    // The guest was asked to shut down over ACPI and a new VMM runs.
     assert_eq!(presses(&support, "win"), 1);
     assert_eq!(resets(&support, "win"), 0);
     let second = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
@@ -880,7 +880,7 @@ fn a_found_machine_whose_guest_restarts_is_started_again() {
 }
 
 #[test]
-fn live_disc_changes_only_after_qemu_accepts_it() {
+fn live_disc_changes_only_after_the_vmm_accepts_it() {
     let support = Support::new();
     support.machine("win", "plain");
     let agent = support.agent();

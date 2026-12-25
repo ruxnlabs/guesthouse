@@ -162,7 +162,7 @@ fn a_windows_result_ends_the_request_only_once_the_machine_is_off() {
     let said = "guesthouse: start task 1\nguesthouse: graphics-driver ok 0.3.107\n";
     let while_running = request::settle(&world.folder, Guest::Windows, &pending, said, true);
     assert!(matches!(while_running, Stage::Ended(Last { installed: true, .. })));
-    assert_eq!(world.machine_file()["stick"], STICK_IMAGE, "QEMU still holds the stick");
+    assert_eq!(world.machine_file()["stick"], STICK_IMAGE, "VMM still holds the stick");
     let off = request::settle(&world.folder, Guest::Windows, &pending, said, false);
     assert!(matches!(off, Stage::Ended(_)));
     assert!(world.machine_file().get("stick").is_none());
