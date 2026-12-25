@@ -97,10 +97,7 @@ pub(crate) fn zero_copy_scanout_enabled() -> bool {
 }
 
 fn zero_copy_scanout_from_env(val: Option<&str>) -> bool {
-    !matches!(
-        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "false" | "off")
-    )
+    !matches!(val.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "false" | "off"))
 }
 
 /// A picture copied out of a slot: width, height, and four bytes a pixel, blue first (BGRA), or
@@ -420,7 +417,8 @@ impl Export {
         let copied = Arc::clone(&self.copied);
         let wait_gated = self.wait.is_some();
         let use_fence = self.fences.needs_fence();
-        let fence_seq = (use_fence && wait_gated).then(|| self.untold.as_ref().map(|(seq, _)| *seq)).flatten();
+        let fence_seq =
+            (use_fence && wait_gated).then(|| self.untold.as_ref().map(|(seq, _)| *seq)).flatten();
         // When GPU-fence pipelining waits on the producer commit without an active direct fence,
         // defer `told(seq, completed)` directly in Metal's completion handler. When a direct fence
         // is active, route via `DirectFenceQueue` so the previous direct slot stays guarded and FIFO
