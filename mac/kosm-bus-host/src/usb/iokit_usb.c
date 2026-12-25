@@ -316,8 +316,15 @@ static void gh_attach_intf_src_on_rl(void *arg) {
     }
 }
 
-static int gh_claim_all_intfs(GhUsbHandle *h) {
-    gh_release_intfs(h);
+typedef struct {
+    GhUsbHandle *h;
+    int rc;
+} GhClaimIntfsArg;
+
+static void gh_claim_all_intfs_on_rl(void *arg) {
+    GhClaimIntfsArg *a = (GhClaimIntfsArg *)arg;
+    GhUsbHandle *h = a->h;
+    gh_release_intfs_on_rl(h);
     IOUSBFindInterfaceRequest req;
     req.bInterfaceClass = kIOUSBFindInterfaceDontCare;
     req.bInterfaceSubClass = kIOUSBFindInterfaceDontCare;
@@ -326,7 +333,8 @@ static int gh_claim_all_intfs(GhUsbHandle *h) {
 
     io_iterator_t iter = IO_OBJECT_NULL;
     if ((*h->dev)->CreateInterfaceIterator(h->dev, &req, &iter) != kIOReturnSuccess) {
-        return GH_USB_ERR;
+        a->rc = GH_USB_ERR;
+        return;
     }
     io_service_t svc;
     while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL && h->num_intfs < GH_MAX_INTFS) {
@@ -360,8 +368,43 @@ static int gh_claim_all_intfs(GhUsbHandle *h) {
         IOObjectRelease(svc);
     }
     IOObjectRelease(iter);
-    gh_rl_sync_run(h->rt, gh_attach_intf_src_on_rl, h);
-    return GH_USB_OK;
+    gh_attach_intf_src_on_rl(h);
+    a->rc = GH_USB_OK;
+}
+
+static int gh_claim_all_intfs(GhUsbHandle *h) {
+    GhClaimIntfsArg a = { .h = h, .rc = GH_USB_ERR };
+    gh_rl_sync_run(h->rt, gh_claim_all_intfs_on_rl, &a);
+    return a.rc;
+}
+
+typedef struct {
+    GhUsbHandle *h;
+    uint8_t intf_num;
+    uint8_t alt;
+    bool handled;
+    int rc;
+} GhSetAltArg;
+
+static void gh_set_alt_on_rl(void *arg) {
+    GhSetAltArg *a = (GhSetAltArg *)arg;
+    GhUsbHandle *h = a->h;
+    for (size_t i = 0; i < h->num_intfs; i++) {
+        if (h->intfs[i].intf_num == a->intf_num && h->intfs[i].intf != NULL) {
+            a->handled = true;
+            IOReturn kr = (*h->intfs[i].intf)->SetAlternateInterface(h->intfs[i].intf, a->alt);
+            if (kr != kIOReturnSuccess) {
+                a->rc = gh_map_kr(kr);
+                return;
+            }
+            h->num_pipes = 0;
+            for (size_t j = 0; j < h->num_intfs; j++) {
+                gh_refresh_pipes_for_intf(h, (uint8_t)j);
+            }
+            a->rc = GH_USB_OK;
+            return;
+        }
+    }
 }
 
 static void gh_usb_interest_cb(void *refcon, io_service_t service, natural_t msg_type, void *msg_arg) {
@@ -398,6 +441,7 @@ static void gh_attach_dev_on_rl(void *arg) {
         io_object_t notif = IO_OBJECT_NULL;
         if (IOServiceAddInterestNotification(h->rt->notify_port, a->svc, kIOGeneralInterest,
                                              gh_usb_interest_cb, h, &notif) == kIOReturnSuccess) {
+            gh_usb_handle_ref(h);
             h->interest_notif = notif;
         }
     }
@@ -506,6 +550,7 @@ static void gh_close_on_rl(void *arg) {
     if (h->interest_notif != IO_OBJECT_NULL) {
         IOObjectRelease(h->interest_notif);
         h->interest_notif = IO_OBJECT_NULL;
+        gh_usb_handle_unref(h);
     }
     for (size_t i = 0; i < h->num_intfs; i++) {
         IOUSBInterfaceInterface300 **intf = h->intfs[i].intf;
@@ -637,22 +682,18 @@ int gh_usb_control_async(void *handle, const uint8_t setup[8], const uint8_t *da
         }
         return GH_USB_OK;
     }
-    // Intercept SET_INTERFACE to keep pipe map synchronized with alternate setting.
+    // Intercept SET_INTERFACE on the runloop to keep pipe map synchronized with async callbacks.
     if (bm == 0x01 && breq == 0x0b) {
-        uint8_t intf_num = (uint8_t)(widx & 0xff);
-        uint8_t alt = (uint8_t)(wval & 0xff);
-        for (size_t i = 0; i < h->num_intfs; i++) {
-            if (h->intfs[i].intf_num == intf_num && h->intfs[i].intf != NULL) {
-                IOReturn kr = (*h->intfs[i].intf)->SetAlternateInterface(h->intfs[i].intf, alt);
-                if (kr != kIOReturnSuccess) {
-                    return gh_map_kr(kr);
-                }
-                h->num_pipes = 0;
-                for (size_t j = 0; j < h->num_intfs; j++) {
-                    gh_refresh_pipes_for_intf(h, (uint8_t)j);
-                }
-                return GH_USB_OK;
-            }
+        GhSetAltArg alt = {
+            .h = h,
+            .intf_num = (uint8_t)(widx & 0xff),
+            .alt = (uint8_t)(wval & 0xff),
+            .handled = false,
+            .rc = GH_USB_OK,
+        };
+        gh_rl_sync_run(h->rt, gh_set_alt_on_rl, &alt);
+        if (alt.handled) {
+            return alt.rc;
         }
     }
 

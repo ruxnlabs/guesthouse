@@ -568,6 +568,7 @@ fn serve_loop(
     poller.add_read(stop_pipe.read_fd(), TAG_STOP)?;
     poller.add_read(listener.as_raw_fd(), TAG_PEER)?;
     let active = Arc::new(AtomicUsize::new(0));
+    let policy = Arc::new(policy);
     let mut sessions: Vec<JoinHandle<()>> = Vec::new();
     let mut events = [Event::default(); 8];
 
@@ -579,15 +580,28 @@ fn serve_loop(
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(h) = handle_client(
-                        stream,
-                        &policy,
-                        &factory,
-                        &active,
-                        Arc::clone(&stop_pipe),
-                        Arc::clone(&stopping),
-                    ) {
-                        sessions.push(h);
+                    if active.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_SESSIONS {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        let _ = send_frame_with_opt_fd(
+                            stream.as_raw_fd(),
+                            &encode_reply(STATUS_BUSY, 0, 0),
+                            None,
+                        );
+                        continue;
+                    }
+                    let pol_c = Arc::clone(&policy);
+                    let fac_c = Arc::clone(&factory);
+                    let act_c = Arc::clone(&active);
+                    let sp_c = Arc::clone(&stop_pipe);
+                    let st_c = Arc::clone(&stopping);
+                    match thread::Builder::new().name("vmnet-client".into()).spawn(move || {
+                        run_client_session(stream, &pol_c, &fac_c, sp_c, st_c);
+                        act_c.fetch_sub(1, Ordering::AcqRel);
+                    }) {
+                        Ok(h) => sessions.push(h),
+                        Err(_) => {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
                     sessions.retain(|h| !h.is_finished());
                 }
@@ -604,14 +618,13 @@ fn serve_loop(
     Ok(())
 }
 
-fn handle_client(
+fn run_client_session(
     stream: UnixStream,
     policy: &VmnetBridgePolicy,
     factory: &BackendFactory,
-    active: &Arc<AtomicUsize>,
     stop_pipe: Arc<PipePair>,
     stopping: Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
+) {
     let _ = set_sock_nosigpipe(stream.as_raw_fd());
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -620,68 +633,74 @@ fn handle_client(
         Ok(u) => u,
         Err(_) => {
             let _ = send_frame_with_opt_fd(stream.as_raw_fd(), &encode_reply(STATUS_DENIED, 0, 0), None);
-            return None;
+            return;
         }
     };
     if !policy.allowed_uids.is_empty() && uid != 0 && !policy.allowed_uids.contains(&uid) {
         let _ = send_frame_with_opt_fd(stream.as_raw_fd(), &encode_reply(STATUS_DENIED, 0, 0), None);
-        return None;
+        return;
     }
 
     let (req, _) = match recv_frame_with_opt_fd(stream.as_raw_fd()) {
         Ok(r) => r,
-        Err(_) => return None,
+        Err(_) => return,
     };
     let ifname = match decode_req(&req) {
         Ok(name) => name,
         Err(st) => {
             let _ = send_frame_with_opt_fd(stream.as_raw_fd(), &encode_reply(st, 0, 0), None);
-            return None;
+            return;
         }
     };
     if !policy.allowed_ifaces.is_empty() && !policy.allowed_ifaces.iter().any(|a| a == &ifname) {
         let _ = send_frame_with_opt_fd(stream.as_raw_fd(), &encode_reply(STATUS_DENIED, 0, 0), None);
-        return None;
-    }
-    if active.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_SESSIONS {
-        active.fetch_sub(1, Ordering::AcqRel);
-        let _ = send_frame_with_opt_fd(stream.as_raw_fd(), &encode_reply(STATUS_BUSY, 0, 0), None);
-        return None;
+        return;
     }
 
     let backend = match factory(&ifname) {
         Ok(b) => b,
         Err(_) => {
-            active.fetch_sub(1, Ordering::AcqRel);
             let _ = send_frame_with_opt_fd(stream.as_raw_fd(), &encode_reply(STATUS_FAILED, 0, 0), None);
-            return None;
+            return;
         }
     };
     let (srv_fd, cli_fd) = match dgram_socketpair() {
         Ok(pair) => pair,
         Err(_) => {
-            active.fetch_sub(1, Ordering::AcqRel);
             let _ = send_frame_with_opt_fd(stream.as_raw_fd(), &encode_reply(STATUS_FAILED, 0, 0), None);
-            return None;
+            return;
         }
     };
 
     let reply = encode_reply(STATUS_OK, backend.mtu(), backend.max_packet_size() as u32);
     if send_frame_with_opt_fd(stream.as_raw_fd(), &reply, Some(cli_fd.as_raw_fd())).is_err() {
-        active.fetch_sub(1, Ordering::AcqRel);
-        return None;
+        return;
     }
     drop(cli_fd);
     drop(stream);
 
-    let active_c = Arc::clone(active);
-    thread::Builder::new()
-        .name(format!("vmnet-pump-{ifname}"))
-        .spawn(move || {
-            pump_session(backend, srv_fd, stop_pipe, stopping);
-            active_c.fetch_sub(1, Ordering::AcqRel);
-        })
-        .ok()
+    pump_session(backend, srv_fd, stop_pipe, stopping);
+}
+
+fn send_dgram_with_retry(peer: RawFd, data: &[u8]) -> Result<(), bool> {
+    for attempt in 0..8 {
+        // SAFETY: `peer` is a live non-blocking SOCK_DGRAM fd and `data` is readable.
+        let rc = unsafe { libc::send(peer, data.as_ptr().cast(), data.len(), 0) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => return Err(true),
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN | libc::ENOBUFS) if attempt < 7 => {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            _ => return Err(false),
+        }
+    }
+    Err(false)
 }
 
 fn pump_session(
@@ -707,16 +726,12 @@ fn pump_session(
         if events[..n].iter().any(|e| e.tag == TAG_STOP) {
             break;
         }
+        let peer_eof = events[..n].iter().any(|e| e.tag == TAG_PEER && e.eof);
         // Drain host -> guest frames.
         backend.drain_wake();
         while let Ok(Some(len)) = backend.read_packet(&mut rx_buf) {
-            // SAFETY: `peer` is a live non-blocking SOCK_DGRAM fd and `rx_buf[..len]` is readable.
-            let rc = unsafe { libc::send(peer.as_raw_fd(), rx_buf.as_ptr().cast(), len, 0) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)) {
-                    return;
-                }
+            if send_dgram_with_retry(peer.as_raw_fd(), &rx_buf[..len]) == Err(true) {
+                return;
             }
         }
         // Drain guest -> host frames.
@@ -735,6 +750,9 @@ fn pump_session(
                 Some(libc::EAGAIN) | Some(libc::EINTR) => break,
                 _ => return,
             }
+        }
+        if peer_eof {
+            return;
         }
     }
 }

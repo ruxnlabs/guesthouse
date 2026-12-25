@@ -281,6 +281,11 @@ impl UsbHostBackend for IokitUsbBackend {
         let id = st.next_id;
         st.next_id = st.next_id.wrapping_add(1).max(1);
 
+        {
+            let mut q = self.sink.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.open_handles.insert(id);
+        }
+
         let mut speed_raw: u8 = 0;
         let mut raw_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `rt` is a live runtime and output pointers are valid stack locals.
@@ -288,13 +293,13 @@ impl UsbHostBackend for IokitUsbBackend {
             gh_usb_open_async(rt, id, vendor_id, product_id, loc, &raw mut speed_raw, &raw mut raw_ptr)
         };
         if rc != GH_USB_OK || raw_ptr.is_null() {
+            let mut q = self.sink.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.open_handles.remove(&id);
+            q.unplugged.remove(&id);
+            q.events.retain(|ev| !matches!(ev, UsbEvent::Unplugged { handle } if *handle == id));
             return Err(format!(
                 "Could not open host USB device {vendor_id:04x}:{product_id:04x} (it may be busy or detached)."
             ));
-        }
-        {
-            let mut q = self.sink.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.open_handles.insert(id);
         }
         st.handles.insert(id, HandlePtr(raw_ptr));
         Ok((id, UsbDeviceSpeed::from_iokit(speed_raw)))
