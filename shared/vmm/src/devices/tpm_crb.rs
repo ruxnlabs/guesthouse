@@ -149,6 +149,18 @@ pub trait TpmBackend: Send + Sync {
 pub trait TpmDevice: MmioDevice {
     /// Shuts down the TPM behind the registers, and says whether everything the guest changed is saved.
     fn shutdown(&self) -> bool;
+    /// Sends `TPM2_Startup(TPM_SU_CLEAR)` when firmware does not initialize the TPM.
+    fn start_up(&self);
+}
+
+/// Sends `TPM2_Startup(TPM_SU_CLEAR)` directly to `backend`, logging on failure.
+pub(super) fn start_up_backend(backend: &dyn TpmBackend) {
+    let answer = backend.execute(&STARTUP_CLEAR);
+    // Only the code, as an answer can be long.
+    let code = answer.get(6..10);
+    if code != Some(&proto::TPM_RC_SUCCESS.to_be_bytes()[..]) {
+        eprintln!("guesthouse-vmm: {} didn't start: its answer is {code:02x?}", backend.backend_name());
+    }
 }
 
 pub(super) fn shut_down(backend: &dyn TpmBackend) -> bool {
@@ -356,15 +368,7 @@ impl TpmCrb {
     /// Starts the TPM as firmware does, for a machine that has none, and returns when it has. The guest must not run
     /// yet. If this fails, the guest can still try it by itself.
     pub fn start_up(&self) {
-        let answer = self.backend.execute(&STARTUP_CLEAR);
-        // Only the code, as an answer can be long.
-        let code = answer.get(6..10);
-        if code != Some(&proto::TPM_RC_SUCCESS.to_be_bytes()[..]) {
-            eprintln!(
-                "guesthouse-vmm: {} didn't start: its answer is {code:02x?}",
-                self.backend.backend_name()
-            );
-        }
+        start_up_backend(self.backend.as_ref());
     }
 
     /// Short name of the active TPM backend (`"swtpm"`, `"builtin-tpm2"` or `"TPM"`).
@@ -551,6 +555,10 @@ impl MmioDevice for TpmCrb {
 impl TpmDevice for TpmCrb {
     fn shutdown(&self) -> bool {
         shut_down(self.backend.as_ref())
+    }
+
+    fn start_up(&self) {
+        TpmCrb::start_up(self);
     }
 }
 

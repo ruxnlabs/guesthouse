@@ -67,6 +67,8 @@ fn main() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod swtpm;
 
+#[cfg(target_os = "macos")]
+mod dns_register;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", windows))]
@@ -99,7 +101,7 @@ mod macos {
     };
 
     const USAGE: &str = "\
-Usage: guesthouse-bus-helper <fs-supervisor|audio-helper|net-helper|usb-helper|swtpm-jail> [OPTIONS]
+Usage: guesthouse-bus-helper <fs-supervisor|audio-helper|net-helper|usb-helper|dns-register|swtpm-jail> [OPTIONS]
 
 Subcommands:
   fs-supervisor  --sock <path> --share-path <path> [--fsd-bin <path>] [--tag <str>]
@@ -113,6 +115,7 @@ Subcommands:
                  [--dns-watch-sock <path> | --dns-watch-fd <fd>]
                  [--hostfwd <tcp|udp:host:guest>]... [--guestfwd <ip:port:sock>]...
   usb-helper     --sock <path>
+  dns-register   --name <hostname> (--vmm-pid <pid> | --vmm-pid-file <path>) [--ready-file <path>]
   swtpm-jail     --bin <swtpm> --state-dir <dir> --sock <sock> --log <log>
                  [--lib-dir <dir>]... -- <swtpm-args...>";
 
@@ -599,6 +602,7 @@ Subcommands:
             "audio-helper" => run_audio_helper(initial_ppid, &args[1..]),
             "net-helper" => run_net_helper(initial_ppid, &args[1..]),
             "usb-helper" => run_usb_helper(initial_ppid, &args[1..]),
+            "dns-register" => crate::dns_register::run(initial_ppid, &args[1..]),
             "vmnet-bridge" => crate::vmnet_bridge::run(&args[1..]),
             "swtpm-jail" => run_swtpm_jail(&args[1..]),
             other => Err(format!("unknown subcommand '{other}'")),

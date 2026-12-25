@@ -590,9 +590,42 @@ fn bundled() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Resolves symlinks in the deepest existing ancestor of `path`, preserving any trailing
+/// components that have not been created yet so runtime paths match canonicalized Seatbelt rules.
+fn canonicalize_best_effort(path: PathBuf) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(&path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path.as_path();
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path;
+        };
+        if parent.as_os_str().is_empty() {
+            return path;
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in missing.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path
+}
+
+fn canonicalize_env_archive(raw: Option<OsString>) -> Option<OsString> {
+    raw.map(|value| {
+        if value.is_empty() { value } else { canonicalize_best_effort(PathBuf::from(value)).into_os_string() }
+    })
+}
+
 /// Resolves the per-VM pipeline archive root directory strictly before Metal device initialization.
 pub fn prepare_archive_root(_path: &std::ffi::OsStr) -> Option<PathBuf> {
-    let env_archive = guesthouse_helper_mac::environment::development(ENV_ARCHIVE);
+    let env_archive = canonicalize_env_archive(guesthouse_helper_mac::environment::development(ENV_ARCHIVE));
     let support = default_support_dir();
     let vm_id = crate::sandbox::active_vm_id();
     resolve_archive_root_with(env_archive.as_deref(), support.as_deref(), &vm_id)
@@ -602,7 +635,7 @@ pub fn prepare_archive_root(_path: &std::ffi::OsStr) -> Option<PathBuf> {
 /// keys inside the VM's folder, seeds from the shared cache if cold, and caches the path for
 /// `libkosm_host` so `start` never probes outside the sandbox.
 pub fn finalize_archive(_path: &std::ffi::OsStr, gpu_key: &str) -> Option<PathBuf> {
-    let env_archive = guesthouse_helper_mac::environment::development(ENV_ARCHIVE);
+    let env_archive = canonicalize_env_archive(guesthouse_helper_mac::environment::development(ENV_ARCHIVE));
     let support = default_support_dir();
     let vm_id = crate::sandbox::active_vm_id();
     let (archive_path, dir) =
@@ -635,8 +668,15 @@ pub fn finalize_archive(_path: &std::ffi::OsStr, gpu_key: &str) -> Option<PathBu
     {
         eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", folder.display());
     }
-    let _ = ARCHIVE_CACHED.set(archive_path);
-    dir
+    let canon_archive = archive_path.map(|cpath| {
+        if cpath.as_bytes().is_empty() {
+            return cpath;
+        }
+        let resolved = canonicalize_best_effort(PathBuf::from(std::ffi::OsStr::from_bytes(cpath.as_bytes())));
+        CString::new(resolved.as_os_str().as_bytes()).unwrap_or(cpath)
+    });
+    let _ = ARCHIVE_CACHED.set(canon_archive);
+    dir.map(canonicalize_best_effort)
 }
 
 static ARCHIVE_CACHED: OnceLock<Option<CString>> = OnceLock::new();
@@ -649,6 +689,7 @@ fn default_support_dir() -> Option<PathBuf> {
             std::env::var_os("HOME")
                 .map(|home| PathBuf::from(home).join("Library/Application Support/Guesthouse"))
         })
+        .map(canonicalize_best_effort)
 }
 
 fn resolve_archive(_path: &std::ffi::OsStr) -> (Option<CString>, Option<PathBuf>) {

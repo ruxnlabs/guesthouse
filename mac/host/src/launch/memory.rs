@@ -104,8 +104,10 @@ impl MemoryBudget {
 
 /// Evaluates total host commitment (`guest_ram_mb + hostmem_bar2_mb + host_swap_mb`) against
 /// `host_ram_mb` and scales automatic Linux BAR 2 `hostmem-size` conservatively on tight hosts
-/// (including `<= 16 GiB` unified-RAM Macs). Explicit `GUESTHOUSE_HOSTMEM_MB` overrides or
-/// non-zero `explicit_hostmem_mb` values are preserved and still checked for overcommitment.
+/// (including `<= 16 GiB` unified-RAM Macs). Windows defaults to `0` so ARM64 UEFI places BAR 4
+/// and loads `kosmfb.rom` reliably; explicit `GUESTHOUSE_HOSTMEM_MB` overrides or non-zero
+/// `explicit_hostmem_mb` values are preserved for both Linux and Windows and checked for
+/// overcommitment.
 pub fn budget_for_launch_with_override(
     kind: &str,
     supports_hostmem: bool,
@@ -123,6 +125,8 @@ pub fn budget_for_launch_with_override(
         (explicit, false)
     } else if let Some(overridden) = parse_hostmem_override(env_override) {
         (overridden, false)
+    } else if kind != LINUX {
+        (0, false)
     } else if host_ram_mb == 0 {
         (DEFAULT_HOSTMEM_MB, false)
     } else {

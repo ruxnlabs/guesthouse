@@ -46,6 +46,13 @@ impl ArmTpm {
     pub(super) fn register(&self, router: &mut MmioRouterBuilder) {
         router.register(self.base, self.size, self.device.clone());
     }
+
+    /// Sends `TPM2_Startup(TPM_SU_CLEAR)` before vCPUs execute so ARM64 UEFI guests whose
+    /// firmware does not initialize `MSFT0101` / `tcg,tpm-tis-mmio` observe an initialized TPM.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn start_up(&self) {
+        self.device.start_up();
+    }
 }
 
 #[cfg(test)]

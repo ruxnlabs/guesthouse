@@ -300,10 +300,18 @@ fn command_args_emits_full_windows_11_arm64_contract() {
         &args,
         "--guest=windows --acpi=1 --smbios=1 --disk=/vm/win11/disk.img --disk-controller=nvme \
          --disk-serial=win0 --disk-queues=4 --pvg-slot=0x06 --pvg-socket=/s/Run/win11/host.sock \
-         --pvg-rom=/fw/kosmfb.rom --pvg-hostmem-mb=2048 --pvg-kosm-only=1 \
+         --pvg-rom=/fw/kosmfb.rom --pvg-hostmem-mb=0 --pvg-kosm-only=1 \
          --tpm-socket=/s/Run/win11/tpm.sock --guesthouse-bus=input+stream --hostfwd=tcp:3389:3389 \
          --tso=0 --balloon=0",
     );
+    let win_hm_args = command_args_with_env(
+        &win,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv { host_ram_mb: 32 * 1024, hostmem_env: Some("1024"), ..Default::default() },
+    );
+    assert_flags(&win_hm_args, "--pvg-hostmem-mb=1024");
     assert_eq!(
         flag_values(&args, "--disk-spec"),
         [r#"{"path":"/vm/win11/games.img","read_only":false,"controller":"nvme","serial":"extra1"}"#]
@@ -414,7 +422,7 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_guesthouse_b
     assert_eq!(flag_values(&acpi_args, "--guest"), ["linux"]);
     assert_eq!(flag_values(&acpi_args, "--acpi"), ["1"]);
 
-    // Enabling vTPM 2.0 on a Linux guest automatically enables ACPI so `tpm_crb` binds (`MSFT0101`).
+    // Enabling vTPM 2.0 on a Linux guest keeps `--acpi 0` so DTB TPM TIS (`tcg,tpm-tis-mmio`) binds.
     let lin_tpm = Launch { tpm_socket: Some("/s/Run/fed/tpm.sock".into()), ..lin.clone() };
     let lin_tpm_args = command_args_with_env(
         &lin_tpm,
@@ -423,7 +431,7 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_guesthouse_b
         svc,
         NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
     );
-    assert_eq!(flag_values(&lin_tpm_args, "--acpi"), ["1"]);
+    assert_eq!(flag_values(&lin_tpm_args, "--acpi"), ["0"]);
     assert_eq!(flag_values(&lin_tpm_args, "--tpm-socket"), ["/s/Run/fed/tpm.sock"]);
 
     let lin_builtin_tpm_args = command_args_with_env(
@@ -438,7 +446,7 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_guesthouse_b
             ..Default::default()
         },
     );
-    assert_eq!(flag_values(&lin_builtin_tpm_args, "--acpi"), ["1"]);
+    assert_eq!(flag_values(&lin_builtin_tpm_args, "--acpi"), ["0"]);
     assert_eq!(flag_values(&lin_builtin_tpm_args, "--tpm-builtin"), ["1"]);
 
     // Manual Linux install omits NoCloud SMBIOS OEM string and uses --serial-sock instead of --console-log.

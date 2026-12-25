@@ -298,7 +298,14 @@ impl Agent {
         let mut bus_helpers =
             bus_helpers::BusHelperGuard::start(vmm.binary, launch, run_dir, self.shared.config.signed)?;
         if launch.network.mode == crate::network::NetworkMode::Nat {
-            bus_helpers.register_local_dns(machine_name);
+            let vmm_pid_file = run_dir.join(PID_FILE);
+            bus_helpers.register_local_dns(
+                vmm.binary,
+                run_dir,
+                machine_name,
+                &vmm_pid_file,
+                self.shared.config.signed,
+            );
         }
         let mut command = crate::environment::Child::Vmm.command(vmm.binary);
         command.args(

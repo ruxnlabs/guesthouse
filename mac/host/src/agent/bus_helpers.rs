@@ -24,15 +24,25 @@ pub(super) const NET_CTL_SOCK: &str = crate::network::NET_CTL_SOCK;
 pub(super) const USB_SUP_SOCK: &str = "usb-sup.sock";
 pub(super) const MIC_SOCK: &str = "mic.sock";
 const DNS_WATCH_SOCK: &str = "dns-watch.sock";
+const LOCAL_DNS_READY: &str = "local-dns.ready";
 
 const FS_SUP_PID: &str = "fs-supervisor.pid";
 const AUDIO_SUP_PID: &str = "audio-helper.pid";
 const NET_SUP_PID: &str = "net-helper.pid";
 const USB_SUP_PID: &str = "usb-helper.pid";
+const LOCAL_DNS_PID: &str = "local-dns.pid";
 
-const ALL_PID_FILES: [&str; 4] = [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID];
-const ALL_SOCK_FILES: [&str; 7] =
-    [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, NET_CTL_SOCK, USB_SUP_SOCK, MIC_SOCK, DNS_WATCH_SOCK];
+const ALL_PID_FILES: [&str; 5] = [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID, LOCAL_DNS_PID];
+const ALL_SOCK_FILES: [&str; 8] = [
+    FSD_SUP_SOCK,
+    AUDIO_SUP_SOCK,
+    NET_SUP_SOCK,
+    NET_CTL_SOCK,
+    USB_SUP_SOCK,
+    MIC_SOCK,
+    DNS_WATCH_SOCK,
+    LOCAL_DNS_READY,
+];
 
 /// Debug opt-out forcing in-process Guesthouse-Bus helpers inside `guesthouse-vmm` (`1` disables split).
 const INPROCESS_HELPERS_ENV: &str = "GUESTHOUSE_VMM_INPROCESS_HELPERS";
@@ -183,10 +193,47 @@ impl BusHelperGuard {
         }
     }
 
-    pub(super) fn register_local_dns(&mut self, machine_name_or_id: &str) {
+    /// Registers `<machine>.gh.local` for the exact lifetime of the VMM via an out-of-process
+    /// `guesthouse-bus-helper dns-register` process (started before the VMM so startup readiness
+    /// polling is never delayed, handing off to `vmm_pid_file` when a short-lived CLI exits).
+    /// Falls back to an in-process registration only when `guesthouse-bus-helper` is unavailable
+    /// or does not support `dns-register`.
+    pub(super) fn register_local_dns(
+        &mut self,
+        vmm_bin: &Path,
+        run_dir: &Path,
+        machine_name_or_id: &str,
+        vmm_pid_file: &Path,
+        signed: bool,
+    ) {
+        let hostname = crate::local_dns::machine_hostname(machine_name_or_id);
+        if let Some(helper_bin) = crate::tools::find_bus_helper(Some(vmm_bin), signed) {
+            let ready = run_dir.join(LOCAL_DNS_READY);
+            let pid_file = run_dir.join(LOCAL_DNS_PID);
+            let args = vec![
+                "dns-register".to_owned(),
+                "--name".to_owned(),
+                hostname.clone(),
+                "--vmm-pid-file".to_owned(),
+                vmm_pid_file.display().to_string(),
+                "--ready-file".to_owned(),
+                ready.display().to_string(),
+            ];
+            if let Ok(child) =
+                spawn_file_ready(&helper_bin, &args, run_dir, &ready, &pid_file, "local-dns.log")
+            {
+                self.children.push(ManagedHelper {
+                    name: "dns-register",
+                    child,
+                    sockets: vec![ready],
+                    pid_file,
+                });
+                return;
+            }
+        }
         match crate::local_dns::LocalDnsRegistration::register_machine(machine_name_or_id) {
             Ok(reg) => self.local_dns = Some(reg),
-            Err(err) => eprintln!("guesthouse-agent: local DNS ({machine_name_or_id}) unavailable: {err}"),
+            Err(err) => eprintln!("guesthouse-agent: local DNS ({hostname}) unavailable: {err}"),
         }
     }
 
@@ -492,6 +539,55 @@ fn socket_ready(socket: &Path) -> bool {
     // All four macOS helpers treat an immediate unauthenticated EOF before HELLO as a no-op probe
     // without exiting single-session mode or rejecting the subsequent VMM session.
     socket.exists() && UnixStream::connect(socket).is_ok()
+}
+
+fn spawn_file_ready(
+    helper_bin: &Path,
+    args: &[String],
+    run_dir: &Path,
+    ready_file: &Path,
+    pid_file: &Path,
+    log_name: &str,
+) -> Result<Child, String> {
+    let name = args.first().expect("helper arguments start with the subcommand");
+    let _ = fs::remove_file(ready_file);
+    let _ = fs::remove_file(pid_file);
+    let log = crate::agent_log::output(&run_dir.join(log_name), false)
+        .map_err(|e| format!("cannot write {log_name}: {e}"))?;
+    let mut cmd = crate::environment::Child::Tool.command(helper_bin);
+    cmd.args(args)
+        .current_dir(run_dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log)
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start guesthouse-bus-helper {name}: {e}"))?;
+    let pid = crate::process::identify(child.id() as i32)
+        .unwrap_or(crate::process::Pid { pid: child.id() as i32, started: "0.000000".into() });
+    let _ = crate::process::write_file(pid_file, &pid);
+    let deadline = Instant::now() + HELPER_READY_TIMEOUT;
+    while Instant::now() < deadline {
+        if ready_file.is_file() {
+            return Ok(child);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = fs::remove_file(pid_file);
+                return Err(format!("guesthouse-bus-helper {name} exited early ({status})"));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(pid_file);
+                return Err(format!("wait guesthouse-bus-helper {name}: {e}"));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(pid_file);
+    Err(format!("guesthouse-bus-helper {name} did not signal {}", ready_file.display()))
 }
 
 fn spawn_one(

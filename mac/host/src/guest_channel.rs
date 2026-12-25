@@ -25,16 +25,17 @@ pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Linux helper 6 adds memory-pressure cache trimming (`trim_caches`) and binary streaming file
 /// drops (`drop_bin: 1`) on top of helper 5's `power`. 7 finds its port on Guesthouse-Bus by itself and
-/// refuses `power` while a program holds shutdowns back. A driver package brings only a newer one.
-pub const HELPER_VERSION: u64 = 7;
+/// refuses `power` while a program holds shutdowns back. 8 adds `exec` and `listening_ports`.
+/// A driver package brings only a newer one.
+pub const HELPER_VERSION: u64 = 8;
 /// Windows helper 5 writes dropped files to the signed-in user's Desktop under that user's token
-/// with CREATE_NEW and adds memory-pressure cache/working-set trimming (`trim_caches`) (4 reported
-/// tools health, renewed per-port access and checked the Lean directory).
-pub const WINDOWS_HELPER_VERSION: u64 = 5;
+/// with CREATE_NEW and adds memory-pressure cache/working-set trimming (`trim_caches`). 6 adds
+/// `exec` and `listening_ports`.
+pub const WINDOWS_HELPER_VERSION: u64 = 6;
 /// The first Linux helper that takes `power`.
 pub const LINUX_POWER_HELPER: u64 = 5;
 /// The first Windows helper that will take `power`.
-pub const WINDOWS_POWER_HELPER: u64 = 6;
+pub const WINDOWS_POWER_HELPER: u64 = 7;
 /// The first Linux helper that takes `trim_caches`.
 pub const LINUX_TRIM_CACHES_HELPER: u64 = 6;
 /// The first Windows helper that takes `trim_caches`.
