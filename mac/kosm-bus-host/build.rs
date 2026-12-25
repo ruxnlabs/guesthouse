@@ -47,6 +47,14 @@ fn main() {
             "gh_vmnet_bridged",
             &["-fblocks"],
         );
+        compile_c_shim(
+            &out_dir,
+            mac_arch.as_deref(),
+            "src/net/dns_watch_macos.c",
+            "dns_watch_macos.o",
+            "gh_dns_watch_macos",
+            &["-fblocks"],
+        );
     }
 }
 

@@ -255,6 +255,20 @@ if [ -e "$helpers/swtpm" ]; then
             ;;
     esac
     check "swtpm prints its version" sh -c '"$1" --version | grep -qi "TPM emulator"' sh "$helpers/swtpm"
+    check "swtpm bundled dylibs resolve inside Contents/Frameworks" sh -c '
+        app_fw="$2"
+        missing=0
+        for ref in $(otool -L "$1" | tail -n +2 | awk "{print \$1}"); do
+            case "$ref" in
+                @rpath/*)
+                    lib="${ref#@rpath/}"
+                    [ -f "$app_fw/$lib" ] || { echo "missing $app_fw/$lib" >&2; missing=1; }
+                    ;;
+            esac
+        done
+        exit "$missing"
+    ' sh "$helpers/swtpm" "$app/Contents/Frameworks"
+    check "guesthouse-kosm-helper exposes swtpm-jail" sh -c '"$1" --help 2>&1 | grep -q "swtpm-jail"' sh "$helpers/guesthouse-kosm-helper"
 fi
 if [ -e "$helpers/ruxn-mcp" ]; then
     if [ -z "$(entitlements_of "$helpers/ruxn-mcp" | grep -o '<key>[^<]*</key>' || true)" ]; then

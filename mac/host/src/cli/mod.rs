@@ -732,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_on_sleep_is_opt_in_and_keeps_other_settings() {
+    fn pause_on_sleep_defaults_on_and_keeps_other_settings() {
         let dir = scratch();
         let machines = dir.0.join("Machines");
         let folder = machines.join("vm");
@@ -745,14 +745,15 @@ mod tests {
         .unwrap();
         let set = |value| run_str(&machines, &["set", "vm", "pause-on-sleep", value]);
         let show = || run_str(&machines, &["show", "vm"]).unwrap();
-        assert!(show().contains("Pause on sleep:  off"));
-        set("on").unwrap();
-        assert!(set("sometimes").is_err());
         assert!(show().contains("Pause on sleep:  on"));
         set("off").unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert!(set("sometimes").is_err());
+        assert!(show().contains("Pause on sleep:  off"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved["future"], 17);
         assert_eq!(saved["pause_on_sleep"], false);
+        set("on").unwrap();
+        assert!(show().contains("Pause on sleep:  on"));
     }
 
     #[test]

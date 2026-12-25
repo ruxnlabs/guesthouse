@@ -180,11 +180,19 @@ struct Settings {
     /// Whether the machine starts when Guesthouse opens at login.
     #[serde(default)]
     start_with_pc: bool,
-    /// Hold a running guest while the Mac sleeps. Off unless explicitly requested.
-    #[serde(default)]
+    /// Hold a running guest while the Mac sleeps. On by default on macOS.
+    #[serde(default = "default_on")]
     pause_on_sleep: bool,
     #[serde(default)]
     on_close: OnClose,
+    #[serde(default)]
+    idle_action: IdleAction,
+    #[serde(default = "power_settings::default_idle_minutes")]
+    idle_minutes: u32,
+    #[serde(default)]
+    travel_mode: bool,
+    #[serde(default = "power_settings::default_travel_idle_minutes")]
+    travel_idle_minutes: u32,
     #[serde(default)]
     remote_port: Option<u16>,
     /// A Linux or Windows machine's processors in x86's memory ordering (`--tso 1`). Linux also
@@ -329,6 +337,10 @@ pub struct Machine {
     pub system_disk_virtio: bool,
     pub pause_on_sleep: bool,
     pub on_close: OnClose,
+    pub idle_action: IdleAction,
+    pub idle_minutes: u32,
+    pub travel_mode: bool,
+    pub travel_idle_minutes: u32,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     /// Host folder shared with this machine, if set.
@@ -548,6 +560,10 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         system_disk_virtio,
         pause_on_sleep: settings.pause_on_sleep,
         on_close: settings.on_close,
+        idle_action: settings.idle_action,
+        idle_minutes: clamp_idle_minutes(settings.idle_minutes),
+        travel_mode: settings.travel_mode,
+        travel_idle_minutes: clamp_idle_minutes(settings.travel_idle_minutes),
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only,
@@ -663,6 +679,13 @@ pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> 
         Ok(())
     })
 }
+
+mod power_settings;
+pub use power_settings::{
+    DEFAULT_IDLE_MINUTES, DEFAULT_TRAVEL_IDLE_MINUTES, IdleAction, MAX_IDLE_MINUTES, MIN_IDLE_MINUTES,
+    TRAVEL_REFRESH_HZ, clamp_idle_minutes, set_idle_action, set_idle_minutes, set_travel_idle_minutes,
+    set_travel_mode,
+};
 
 mod share_settings;
 pub(crate) use share_settings::{

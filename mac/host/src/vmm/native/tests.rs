@@ -78,6 +78,7 @@ fn linux_desktop_launch() -> Launch {
                 PortForward { protocol: Protocol::Udp, host: 5353, guest: 5353 },
             ],
             bridge_interface: None,
+            ..Default::default()
         },
         tpm_state: None,
         tpm_socket: None,
@@ -285,6 +286,7 @@ fn command_args_emits_full_windows_11_arm64_contract() {
             mac: Some("52:54:00:11:22:33".into()),
             forwards: vec![PortForward { protocol: Protocol::Tcp, host: 3389, guest: 3389 }],
             bridge_interface: None,
+            ..Default::default()
         },
         tpm_state: Some("/vm/win11/tpm".into()),
         tpm_socket: Some("/s/Run/win11/tpm.sock".into()),
@@ -415,6 +417,28 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_pol
     assert_eq!(flag_values(&acpi_args, "--guest"), ["linux"]);
     assert_eq!(flag_values(&acpi_args, "--acpi"), ["1"]);
 
+    // Enabling vTPM 2.0 on a Linux guest automatically enables ACPI so `tpm_crb` binds (`MSFT0101`).
+    let lin_tpm = Launch { tpm_socket: Some("/s/Run/fed/tpm.sock".into()), ..lin.clone() };
+    let lin_tpm_args = command_args_with_env(
+        &lin_tpm,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+    );
+    assert_eq!(flag_values(&lin_tpm_args, "--acpi"), ["1"]);
+    assert_eq!(flag_values(&lin_tpm_args, "--tpm-socket"), ["/s/Run/fed/tpm.sock"]);
+
+    let lin_builtin_tpm_args = command_args_with_env(
+        &lin,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv { host_ram_mb: 32 * 1024, tpm_builtin_env: Some("1"), ..Default::default() },
+    );
+    assert_eq!(flag_values(&lin_builtin_tpm_args, "--acpi"), ["1"]);
+    assert_eq!(flag_values(&lin_builtin_tpm_args, "--tpm-builtin"), ["1"]);
+
     // Manual Linux install omits NoCloud SMBIOS OEM string and uses --serial-sock instead of --console-log.
     let manual = Launch { manual_linux: true, ..lin };
     let manual_args = command_args_with_env(
@@ -451,6 +475,7 @@ fn command_args_emits_no_net_for_offline_network_mode_and_omits_all_net_flags() 
             mac: Some("52:54:00:aa:bb:cc".into()),
             forwards: vec![PortForward { protocol: Protocol::Tcp, host: 2222, guest: 22 }],
             bridge_interface: None,
+            ..Default::default()
         };
 
         let args = command_args_with_env(

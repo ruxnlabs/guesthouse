@@ -43,6 +43,8 @@ use self::fragments::Fragments;
 use self::ping::IcmpPingEntry;
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
+#[cfg(unix)]
+use self::tags::TAG_DNS_WATCH;
 use self::tags::{
     TAG_DNS_UDP, TAG_DOORBELL, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP_PING, TAG_STOP, TAG_TCP_CONN,
     TAG_UDP_NAT, make_tag, split_tag,
@@ -56,8 +58,11 @@ use crate::fd::OwnedFd;
 use crate::net::address_watch::AddressWatch;
 use crate::net::dhcp_dns::{
     ETH_HLEN, GUEST_IPV4, GW_IPV4, GW_IPV6_LL, GW_MAC, build_arp_reply, build_ipv6_icmp_frame,
-    snapshot_helper_dns,
+    snapshot_helper_dns_full,
 };
+#[cfg(unix)]
+use crate::net::dns_watch::DnsWatchReceiver;
+use crate::net::dns_watch::{DnsSnapshot, SplitDnsRule};
 use crate::net::egress::{
     DNS_PORT, EgressPolicy, HostIpSnapshot, NatBudget, current_nofile_limit, discover_upstream_dns,
     snapshot_host_ips,
@@ -74,6 +79,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -88,10 +95,12 @@ const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a guest that always has more to send can keep the host waiting between batches.
 const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// What a socket held to an interface gets once that has gone. Windows holds none to one.
-#[cfg(unix)]
-const INTERFACE_GONE: i32 = libc::ENODEV;
+#[cfg(target_os = "macos")]
+const INTERFACE_GONE_ERRNOS: &[i32] = &[libc::ENODEV, libc::ENXIO];
+#[cfg(all(unix, not(target_os = "macos")))]
+const INTERFACE_GONE_ERRNOS: &[i32] = &[libc::ENODEV];
 #[cfg(windows)]
-const INTERFACE_GONE: i32 = windows_sys::Win32::Foundation::ERROR_DEV_NOT_EXIST as i32;
+const INTERFACE_GONE_ERRNOS: &[i32] = &[windows_sys::Win32::Foundation::ERROR_DEV_NOT_EXIST as i32];
 
 /// Shared diagnostic counters observable by tests and monitoring.
 #[derive(Default)]
@@ -153,36 +162,46 @@ impl PreboundHostFwds {
 pub(super) struct NetEnvironment {
     host_ips: HostIpSnapshot,
     upstream_dns: Vec<SocketAddr>,
+    split_dns: Vec<SplitDnsRule>,
     nofile: usize,
     refresh: bool,
     reach: Reach,
     #[cfg(any(target_os = "linux", windows))]
     watch: Option<Arc<AddressWatch>>,
+    #[cfg(unix)]
+    dns_watch: Option<Arc<Mutex<Option<DnsWatchReceiver>>>>,
 }
 
 impl NetEnvironment {
-    fn capture(upstream_dns: Vec<SocketAddr>, refresh: bool) -> Self {
+    fn capture(dns: DnsSnapshot, refresh: bool) -> Self {
         Self {
             host_ips: snapshot_host_ips(),
-            upstream_dns,
+            upstream_dns: dns.global,
+            split_dns: dns.split,
             nofile: current_nofile_limit(),
             refresh,
             reach: Reach::Anywhere,
             #[cfg(any(target_os = "linux", windows))]
             watch: None,
+            #[cfg(unix)]
+            dns_watch: None,
         }
     }
 
     pub(super) fn for_helper(reach: Reach, bridged: bool) -> io::Result<Self> {
         let environment = match &reach {
-            // Seatbelt permits periodic discovery. The Linux helper has the watch below for the
-            // addresses, and may no longer be able to read the resolver configuration. The one on
-            // Windows has the watch too, and asks for the name servers again.
-            Reach::Anywhere => Self::capture(snapshot_helper_dns(), cfg!(any(target_os = "macos", windows))),
+            // Seatbelt permits periodic discovery, and on macOS an unsandboxed watcher can also
+            // push live SCDynamicStore updates over a pipe.
+            Reach::Anywhere => {
+                Self::capture(snapshot_helper_dns_full(), cfg!(any(target_os = "macos", windows)))
+            }
             // The host's own name servers are never asked for these, so they aren't looked up, and
             // no refresh may bring them in later.
-            Reach::HostOnly => Self::capture(Vec::new(), false),
-            Reach::OnlyThrough(only) => Self::capture(vec![SocketAddr::new(only.dns, DNS_PORT)], false),
+            Reach::HostOnly => Self::capture(DnsSnapshot::default(), false),
+            Reach::OnlyThrough(only) => Self::capture(
+                DnsSnapshot { global: vec![SocketAddr::new(only.dns, DNS_PORT)], split: Vec::new() },
+                false,
+            ),
         };
         // A guest that could reach an address the host only got later would have every service there
         // that listens on all of them. A bridge hands each frame on, whomever it is for.
@@ -200,8 +219,16 @@ impl NetEnvironment {
     }
 
     #[cfg(unix)]
+    pub(super) fn attach_dns_watch(&mut self, rx: DnsWatchReceiver) {
+        if self.reach == Reach::Anywhere {
+            self.dns_watch = Some(Arc::new(Mutex::new(Some(rx))));
+        }
+    }
+
+    #[cfg(unix)]
     pub(super) fn uses_loopback_dns(&self) -> bool {
         self.upstream_dns.iter().any(|sa| sa.ip().is_loopback())
+            || self.split_dns.iter().any(|r| r.servers.iter().any(|sa| sa.ip().is_loopback()))
     }
 }
 
@@ -240,9 +267,14 @@ pub(crate) struct NetEngine {
     last_neighbor_refresh: Option<Instant>,
     last_dns_refresh: Option<Instant>,
     upstream_dns: Vec<SocketAddr>,
+    split_dns: Vec<SplitDnsRule>,
     /// What the resolver file said last. The servers above may come from the system itself.
     dns_in_file: Vec<SocketAddr>,
     dns_silent: HashMap<SocketAddr, Silence>,
+    #[cfg(unix)]
+    dns_watch: Option<DnsWatchReceiver>,
+    #[cfg(unix)]
+    dns_watch_slot: Option<Arc<Mutex<Option<DnsWatchReceiver>>>>,
 
     tx_rings: Option<NetTxRings>,
     dev: SmolShmDevice,
@@ -306,7 +338,7 @@ impl NetEngine {
             reset_flag,
             stats,
             prebound,
-            NetEnvironment::capture(discover_upstream_dns(), true),
+            NetEnvironment::capture(DnsSnapshot { global: discover_upstream_dns(), split: Vec::new() }, true),
             false,
         )
         .map_err(|(_, err)| err)
@@ -354,6 +386,22 @@ impl NetEngine {
             if let Err(err) = kq.add_read(t.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx)) {
                 return Err((prebound, err));
             }
+        }
+
+        #[cfg(unix)]
+        let dns_watch_slot = environment.dns_watch;
+        #[cfg(unix)]
+        let mut dns_watch = dns_watch_slot.as_ref().and_then(|slot| slot.lock().ok()?.take());
+        #[cfg(unix)]
+        if let Some(ref rx) = dns_watch
+            && let Err(err) = kq.add_read(rx.as_raw_fd(), make_tag(TAG_DNS_WATCH, 0))
+        {
+            if let Some(ref slot) = dns_watch_slot
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = dns_watch.take();
+            }
+            return Err((prebound, err));
         }
 
         let bound_hostfwd_ports = prebound.bound_ports.clone();
@@ -408,7 +456,12 @@ impl NetEngine {
                 Vec::new()
             },
             upstream_dns: environment.upstream_dns,
+            split_dns: environment.split_dns,
             dns_silent: HashMap::new(),
+            #[cfg(unix)]
+            dns_watch,
+            #[cfg(unix)]
+            dns_watch_slot,
             tx_rings: Some(tx_rings),
             dev,
             iface,
@@ -443,6 +496,8 @@ impl NetEngine {
         };
 
         engine.refresh_guest_neighbor(true);
+        #[cfg(unix)]
+        engine.poll_dns_watch();
 
         Ok(PreparedNetEngine { engine, bound_hostfwd_ports })
     }
@@ -476,7 +531,7 @@ impl NetEngine {
     /// Says once in the log that the interface the guest is held to has gone. The kernel refuses its
     /// sockets by itself, and without this nothing would say why the guest is offline.
     pub(super) fn note_if_cut(&mut self, err: &io::Error) {
-        if self.told_cut || err.raw_os_error() != Some(INTERFACE_GONE) {
+        if self.told_cut || !err.raw_os_error().is_some_and(|e| INTERFACE_GONE_ERRNOS.contains(&e)) {
             return;
         }
         if let Some(interface) = self.reach.interface() {
@@ -678,6 +733,10 @@ impl NetEngine {
                     TAG_ICMP_PING => {
                         self.read_icmp_ping(id);
                     }
+                    #[cfg(unix)]
+                    TAG_DNS_WATCH => {
+                        self.poll_dns_watch();
+                    }
                     _ => {}
                 }
             }
@@ -805,6 +864,15 @@ impl NetEngine {
 
         for u in &mut self.hostfwd_udp {
             u.sessions.clear();
+        }
+        #[cfg(unix)]
+        if let Some(rx) = self.dns_watch.take() {
+            self.kq.delete_read(rx.as_raw_fd());
+            if let Some(ref slot) = self.dns_watch_slot
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = Some(rx);
+            }
         }
         #[cfg(windows)]
         if let Some(carried) = &mut self.carried {

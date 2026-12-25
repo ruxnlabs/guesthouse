@@ -5,6 +5,7 @@
 //! before launching `guesthouse-vmm` so the hypervisor can run inside strict `(deny default)`
 //! Seatbelt confinement even on full online Linux desktops with shared folders and audio.
 
+use super::dns_watch::DnsWatch;
 use crate::launch::{self, Launch, ShareWay, SharedFolder};
 use crate::process::{self, Pid};
 use crate::vmm::native::NativeHelperSockets;
@@ -20,6 +21,7 @@ pub(super) const AUDIO_SUP_SOCK: &str = "audio-sup.sock";
 pub(super) const NET_SUP_SOCK: &str = "net-sup.sock";
 pub(super) const USB_SUP_SOCK: &str = "usb-sup.sock";
 pub(super) const MIC_SOCK: &str = "mic.sock";
+const DNS_WATCH_SOCK: &str = "dns-watch.sock";
 
 const FS_SUP_PID: &str = "fs-supervisor.pid";
 const AUDIO_SUP_PID: &str = "audio-helper.pid";
@@ -27,7 +29,8 @@ const NET_SUP_PID: &str = "net-helper.pid";
 const USB_SUP_PID: &str = "usb-helper.pid";
 
 const ALL_PID_FILES: [&str; 4] = [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID];
-const ALL_SOCK_FILES: [&str; 5] = [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, USB_SUP_SOCK, MIC_SOCK];
+const ALL_SOCK_FILES: [&str; 6] =
+    [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, USB_SUP_SOCK, MIC_SOCK, DNS_WATCH_SOCK];
 
 /// Debug opt-out forcing in-process Kosm-Bus helpers inside `guesthouse-vmm` (`1` disables split).
 const INPROCESS_HELPERS_ENV: &str = "GUESTHOUSE_VMM_INPROCESS_HELPERS";
@@ -135,6 +138,7 @@ pub(super) fn stop_leftovers(run_dir: &Path) {
 /// and tears them down cleanly when dropped after `guesthouse-vmm` exits.
 pub(super) struct KosmHelperGuard {
     children: Vec<ManagedHelper>,
+    dns_watch: Option<DnsWatch>,
     fs_sock: Option<PathBuf>,
     audio_sock: Option<PathBuf>,
     net_sock: Option<PathBuf>,
@@ -143,7 +147,14 @@ pub(super) struct KosmHelperGuard {
 
 impl KosmHelperGuard {
     pub(super) fn empty() -> Self {
-        Self { children: Vec::new(), fs_sock: None, audio_sock: None, net_sock: None, usb_sock: None }
+        Self {
+            children: Vec::new(),
+            dns_watch: None,
+            fs_sock: None,
+            audio_sock: None,
+            net_sock: None,
+            usb_sock: None,
+        }
     }
 
     pub(super) fn sockets(&self) -> NativeHelperSockets<'_> {
@@ -293,6 +304,34 @@ impl KosmHelperGuard {
                     args.push("--bridge-interface".to_owned());
                     args.push(iface.to_owned());
                 } else {
+                    if let Some(iface) =
+                        launch.network.only_through.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let dns = launch
+                            .network
+                            .only_through_dns
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| format!("VPN pinning through {iface} needs a DNS server IP."))?;
+                        args.push("--only-through".to_owned());
+                        args.push(iface.to_owned());
+                        args.push("--dns".to_owned());
+                        args.push(dns.to_owned());
+                        args.push("--ipv6".to_owned());
+                        args.push(bool01(launch.network.only_through_ipv6));
+                    } else {
+                        match DnsWatch::bind(run_dir.join(DNS_WATCH_SOCK)) {
+                            Ok(watch) => {
+                                args.push("--dns-watch-sock".to_owned());
+                                args.push(watch.socket_path().display().to_string());
+                                guard.dns_watch = Some(watch);
+                            }
+                            Err(err) => {
+                                eprintln!("guesthouse-agent: live DNS watcher unavailable: {err}");
+                            }
+                        }
+                    }
                     for fwd in &launch.network.forwards {
                         args.push("--hostfwd".to_owned());
                         args.push(format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
@@ -356,6 +395,7 @@ impl KosmHelperGuard {
 
 impl Drop for KosmHelperGuard {
     fn drop(&mut self) {
+        self.dns_watch.take();
         for helper in &self.children {
             // SAFETY: positive child PID owned by this process; sending SIGTERM triggers clean exit.
             unsafe {
@@ -499,9 +539,7 @@ mod tests {
             extra_disks: Vec::new(),
             network: crate::network::NetworkSettings {
                 mode: crate::network::NetworkMode::None,
-                mac: None,
-                forwards: Vec::new(),
-                bridge_interface: None,
+                ..Default::default()
             },
             tpm_state: None,
             tpm_socket: None,

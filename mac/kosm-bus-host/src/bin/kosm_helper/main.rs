@@ -83,7 +83,7 @@ mod vmnet_bridge;
 #[cfg(target_os = "macos")]
 mod macos {
 
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -91,6 +91,7 @@ mod macos {
 
     use super::swtpm::run_swtpm_jail;
 
+    use kosm_bus_host::net::{OnlyThrough, OutboundInterface, Reach};
     use kosm_bus_host::{
         AudioHelperConfig, AudioHelperServer, BoundNetHelper, BoundUsbHelper, FsConfig, FsdSupervisor,
         FsdSupervisorConfig, IokitUsbBackend, NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd,
@@ -108,6 +109,8 @@ Subcommands:
                  [--volume <0..255>] [--muted <0|1>] [--capture <0|1>]
   net-helper     --sock <path> [--mac <xx:xx:xx:xx:xx:xx>] [--queues <1..4>]
                  [--mtu <bytes>] [--host-loopback <0|1>] [--bridge-interface <ifname>]
+                 [--restrict <0|1>] [--only-through <ifname> --dns <ip> [--ipv6 <0|1>]]
+                 [--dns-watch-sock <path> | --dns-watch-fd <fd>]
                  [--hostfwd <tcp|udp:host:guest>]... [--guestfwd <ip:port:sock>]...
   usb-helper     --sock <path>
   swtpm-jail     --bin <swtpm> --state-dir <dir> --sock <sock> --log <log>
@@ -655,6 +658,12 @@ Subcommands:
         let mut net = NetConfig::default();
         let mut bridge_interface = None;
         let mut vmnet_helper_sock: Option<PathBuf> = None;
+        let mut restrict = false;
+        let mut only_through: Option<String> = None;
+        let mut only_dns: Option<IpAddr> = None;
+        let mut only_ipv6 = false;
+        let mut dns_watch_fd: Option<libc::c_int> = None;
+        let mut dns_watch_sock: Option<PathBuf> = None;
 
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -683,6 +692,30 @@ Subcommands:
                 "--vmnet-helper-sock" => {
                     vmnet_helper_sock = Some(PathBuf::from(next_val("--vmnet-helper-sock", &mut it)?));
                 }
+                "--restrict" => restrict = parse_bool("--restrict", next_val("--restrict", &mut it)?)?,
+                "--only-through" => {
+                    let v = next_val("--only-through", &mut it)?.trim();
+                    if v.is_empty() {
+                        return Err("net-helper: --only-through must not be empty".to_owned());
+                    }
+                    only_through = Some(v.to_owned());
+                }
+                "--dns" => {
+                    let v = next_val("--dns", &mut it)?.trim();
+                    only_dns = Some(v.parse().map_err(|_| format!("invalid --dns '{v}'"))?);
+                }
+                "--ipv6" => only_ipv6 = parse_bool("--ipv6", next_val("--ipv6", &mut it)?)?,
+                "--dns-watch-sock" => {
+                    dns_watch_sock = Some(PathBuf::from(next_val("--dns-watch-sock", &mut it)?));
+                }
+                "--dns-watch-fd" => {
+                    let v = next_val("--dns-watch-fd", &mut it)?;
+                    let fd: libc::c_int = v.parse().map_err(|_| format!("invalid --dns-watch-fd '{v}'"))?;
+                    if fd <= 2 {
+                        return Err(format!("invalid --dns-watch-fd '{v}' (must be > 2)"));
+                    }
+                    dns_watch_fd = Some(fd);
+                }
                 "--hostfwd" => net.host_fwds.push(parse_hostfwd(next_val("--hostfwd", &mut it)?)?),
                 "--guestfwd" => net.guest_fwds.push(parse_guestfwd(next_val("--guestfwd", &mut it)?)?),
                 other => return Err(format!("net-helper: unknown flag '{other}'")),
@@ -691,6 +724,19 @@ Subcommands:
         if socket_path.as_os_str().is_empty() {
             return Err("net-helper requires --sock <path>".to_owned());
         }
+        if restrict && only_through.is_some() {
+            return Err("net-helper: --restrict and --only-through cannot both be set".to_owned());
+        }
+        let reach = if restrict {
+            Reach::HostOnly
+        } else if let Some(ifname) = only_through {
+            let dns = only_dns.ok_or_else(|| "net-helper: --only-through requires --dns <ip>".to_owned())?;
+            let interface = OutboundInterface::find(&ifname)
+                .map_err(|e| format!("bind --only-through '{ifname}': {e}"))?;
+            Reach::OnlyThrough(OnlyThrough { interface, ipv6: only_ipv6, dns })
+        } else {
+            Reach::Anywhere
+        };
         socket_path = canonicalize_parent(socket_path);
         for fwd in &mut net.guest_fwds {
             fwd.unix_path = canonicalize_parent(std::mem::take(&mut fwd.unix_path));
@@ -699,7 +745,7 @@ Subcommands:
         let guestfwd_paths: Vec<PathBuf> = net.guest_fwds.iter().map(|g| g.unix_path.clone()).collect();
         // Pre-bind net-sup.sock and all TCP/UDP hostfwd listeners (or open vmnet-bridged /
         // SCM_RIGHTS vmnet-bridge FD) BEFORE entering Seatbelt.
-        let (bound, sandboxable_bridge) = if let Some(ifname) = bridge_interface.as_deref() {
+        let (mut bound, sandboxable_bridge) = if let Some(ifname) = bridge_interface.as_deref() {
             let (backend, sandboxable) = kosm_bus_host::net::vmnet_fd::FdBridgedBackend::open_with_fallback(
                 ifname,
                 vmnet_helper_sock.as_deref(),
@@ -712,10 +758,23 @@ Subcommands:
             .map_err(|e| format!("bind net-helper: {e}"))?;
             (bound, sandboxable)
         } else {
-            let bound = BoundNetHelper::bind(NetHelperConfig { socket_path, net, bridge_interface: None })
-                .map_err(|e| format!("bind net-helper: {e}"))?;
+            let bound = BoundNetHelper::bind_with_reach(
+                NetHelperConfig { socket_path, net, bridge_interface: None },
+                reach,
+            )
+            .map_err(|e| format!("bind net-helper: {e}"))?;
             (bound, false)
         };
+        if let Some(sock) = dns_watch_sock {
+            let sock = canonicalize_parent(sock);
+            bound = bound
+                .with_dns_watch_sock(&sock)
+                .map_err(|e| format!("connect --dns-watch-sock {}: {e}", sock.display()))?;
+        } else if let Some(raw_fd) = dns_watch_fd {
+            // SAFETY: launcher passed this inherited pipe descriptor exclusively for the DNS watcher.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            bound = bound.with_dns_watch(owned).map_err(|e| format!("attach --dns-watch-fd: {e}"))?;
+        }
         // Direct vmnet.framework mode uses XPC inside net-helper while guesthouse-vmm stays
         // Seatbelt-confined; SCM_RIGHTS fd-bridged mode only uses its pre-opened SOCK_DGRAM FD so
         // net-helper enters Seatbelt too.
@@ -772,172 +831,5 @@ Subcommands:
     }
 
     #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        const CHILD_ENV: &str = "GH_KOSM_HELPER_PPID_WATCH_TEST";
-
-        #[test]
-        fn signal_relay_fires_immediately_when_initial_ppid_is_pid1() {
-            let (tx, rx) = mpsc::channel();
-            let _relay = SignalRelay::install(1, move || {
-                let _ = tx.send(());
-            })
-            .expect("install SignalRelay with ppid=1");
-            assert!(
-                rx.recv_timeout(Duration::from_millis(200)).is_ok(),
-                "SignalRelay must trigger immediately when orphaned to PID 1"
-            );
-        }
-
-        #[test]
-        fn signal_relay_triggers_on_parent_sigkill() {
-            // Spawn a short-lived Python middleman that launches this test binary's helper
-            // test, reports both PIDs, and blocks until we SIGKILL the middleman.
-            let exe = std::env::current_exe().expect("current_exe");
-            let py = concat!(
-                "import os, subprocess, sys\n",
-                "p = subprocess.Popen([sys.argv[1], '--exact', 'macos::tests::signal_relay_child_helper', '--nocapture'], ",
-                "env={**os.environ, 'GH_KOSM_HELPER_PPID_WATCH_TEST': '1'}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n",
-                "found = ''\n",
-                "for raw in p.stdout:\n",
-                "    s = raw.decode(errors='replace').strip()\n",
-                "    if 'WATCHING' in s:\n",
-                "        found = s\n",
-                "        break\n",
-                "print(f'CHILD={p.pid} {found}', flush=True)\n",
-                "sys.stdin.read()\n",
-            );
-            let mut mid = Command::new("/usr/bin/python3")
-                .arg("-c")
-                .arg(py)
-                .arg(&exe)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("spawn middleman");
-
-            let mut out = mid.stdout.take().expect("mid stdout");
-            let mut buf = [0u8; 256];
-            let n = out.read(&mut buf).expect("read middleman ready line");
-            let line = String::from_utf8_lossy(&buf[..n]);
-            assert!(line.contains("WATCHING"), "child did not reach WATCHING: {line}");
-            let child_pid: libc::pid_t = line
-                .split_whitespace()
-                .find_map(|tok| tok.strip_prefix("CHILD="))
-                .expect("CHILD= pid")
-                .parse()
-                .expect("parse child pid");
-
-            // SIGKILL the middleman parent directly!
-            let _ = mid.kill();
-            let _ = mid.wait();
-
-            // Grandchild watching its parent via SignalRelay must exit cleanly within 2 s!
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let mut exited = false;
-            while std::time::Instant::now() < deadline {
-                // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
-                let rc = unsafe { libc::kill(child_pid, 0) };
-                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    exited = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            if !exited {
-                // SAFETY: best-effort cleanup if test fails.
-                unsafe {
-                    libc::kill(child_pid, libc::SIGKILL);
-                }
-            }
-            assert!(exited, "child process {child_pid} stayed alive after parent SIGKILL");
-        }
-
-        #[test]
-        fn signal_relay_child_helper() {
-            if std::env::var_os(CHILD_ENV).is_none() {
-                return;
-            }
-            // SAFETY: `getppid` is always safe to call.
-            let ppid = unsafe { libc::getppid() };
-            let (tx, rx) = mpsc::channel();
-            let _relay = SignalRelay::install(ppid, move || {
-                let _ = tx.send(());
-            })
-            .expect("install SignalRelay");
-            println!("WATCHING");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            rx.recv_timeout(Duration::from_secs(5)).expect("parent death did not trigger SignalRelay");
-        }
-
-        #[test]
-        fn signal_relay_guarded_stays_alive_while_connected_and_exits_when_disconnected() {
-            let (tx, rx) = mpsc::channel();
-            let _relay = SignalRelay::install_guarded(
-                1,
-                || true,
-                move || {
-                    let _ = tx.send(());
-                },
-            )
-            .expect("install guarded SignalRelay");
-            assert!(
-                rx.recv_timeout(Duration::from_millis(150)).is_err(),
-                "guarded SignalRelay must stay alive when keep_alive() is true"
-            );
-            drop(_relay);
-
-            let (tx2, rx2) = mpsc::channel();
-            let _relay2 = SignalRelay::install_guarded(
-                1,
-                || false,
-                move || {
-                    let _ = tx2.send(());
-                },
-            )
-            .expect("install guarded SignalRelay disconnected");
-            assert!(
-                rx2.recv_timeout(Duration::from_millis(200)).is_ok(),
-                "guarded SignalRelay must stop immediately when keep_alive() is false"
-            );
-        }
-
-        #[test]
-        fn signal_relay_vmm_pid_file_tracks_live_vmm_and_fires_on_vmm_exit() {
-            let dir = std::env::temp_dir().join(format!("gh-sig-vmm-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("mkdir");
-            let pid_file = dir.join("vmm.pid");
-
-            // Missing pid file fires immediately when parent is dead (ppid=1).
-            let (tx0, rx0) = mpsc::channel();
-            let _r0 = SignalRelay::install_with_vmm_pid_file(1, Some(pid_file.clone()), move || {
-                let _ = tx0.send(());
-            })
-            .expect("install missing pid file");
-            assert!(rx0.recv_timeout(Duration::from_millis(200)).is_ok());
-
-            // Live VMM process keeps relay alive until that process exits.
-            let mut fake_vmm = Command::new("/bin/sleep").arg("10").spawn().expect("spawn sleep");
-            std::fs::write(&pid_file, format!("{}\n", fake_vmm.id())).expect("write vmm.pid");
-            let (tx1, rx1) = mpsc::channel();
-            let _r1 = SignalRelay::install_with_vmm_pid_file(1, Some(pid_file.clone()), move || {
-                let _ = tx1.send(());
-            })
-            .expect("install live vmm pid file");
-            assert!(
-                rx1.recv_timeout(Duration::from_millis(150)).is_err(),
-                "relay must stay alive while VMM PID is running"
-            );
-            let _ = fake_vmm.kill();
-            let _ = fake_vmm.wait();
-            assert!(rx1.recv_timeout(Duration::from_secs(2)).is_ok(), "relay must fire once VMM PID exits");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
+    mod tests;
 }

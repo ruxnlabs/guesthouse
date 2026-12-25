@@ -9,7 +9,8 @@ use crate::layout::{
     GICM_SIZE, GICR_BASE, GICR_SIZE, INTID_GED, INTID_GIC_MAINT, INTID_PCIE_INTA, INTID_PL011, INTID_PL031,
     INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, IpaLayout, MSI_INTID_BASE,
     MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
-    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, intid_to_dt_ppi, intid_to_dt_spi,
+    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
+    intid_to_dt_ppi, intid_to_dt_spi,
 };
 
 /// Standard FDT magic number (`0xd00dfeed`).
@@ -59,6 +60,8 @@ pub struct DtbConfig {
     pub gic_maint_intid: Option<u32>,
     /// Optional host-reported Non-Secure EL2 physical timer PPI INTID (defaults to [`INTID_TIMER_NS_EL2`]).
     pub el2_timer_intid: Option<u32>,
+    /// Whether a TPM 2.0 CRB MMIO device is mapped at `TPM_CRB_BASE`.
+    pub tpm_enabled: bool,
 }
 
 /// Low-level FDT v17 binary encoder.
@@ -415,6 +418,13 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_reg_pairs(&[(PFLASH0_BASE, PFLASH0_SIZE), (PFLASH1_BASE, PFLASH1_SIZE)]);
     fdt.end_node();
 
+    if cfg.tpm_enabled {
+        fdt.begin_node(&format!("tpm@{TPM_CRB_BASE:x}"));
+        fdt.prop_string("compatible", "tcg,tpm-crb");
+        fdt.prop_reg_pairs(&[(TPM_CRB_BASE, TPM_CRB_SIZE)]);
+        fdt.end_node();
+    }
+
     let ecam_base = cfg.ipa_layout.pcie_ecam_base;
     let ecam_size = cfg.ipa_layout.pcie_ecam_size;
     let mmio64_base = cfg.ipa_layout.pcie_mmio64_base;
@@ -599,6 +609,7 @@ mod tests {
             el2: false,
             gic_maint_intid: None,
             el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
 
@@ -679,6 +690,7 @@ mod tests {
             el2: false,
             gic_maint_intid: None,
             el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
         let fdt = ParsedFdt::parse(&blob);
@@ -698,6 +710,7 @@ mod tests {
             el2: false,
             gic_maint_intid: None,
             el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
         let el1_fdt = ParsedFdt::parse(&el1_blob);
@@ -713,6 +726,7 @@ mod tests {
             el2: true,
             gic_maint_intid: None,
             el2_timer_intid: None,
+            tpm_enabled: false,
         })
         .unwrap();
         let el2_fdt = ParsedFdt::parse(&el2_blob);
@@ -729,6 +743,7 @@ mod tests {
             el2: true,
             gic_maint_intid: Some(24),
             el2_timer_intid: Some(28),
+            tpm_enabled: false,
         })
         .unwrap();
         let custom_fdt = ParsedFdt::parse(&custom_blob);
@@ -747,6 +762,7 @@ mod tests {
             el2: true,
             gic_maint_intid: Some(5),
             el2_timer_intid: Some(99),
+            tpm_enabled: false,
         })
         .unwrap();
         let fallback_fdt = ParsedFdt::parse(&fallback_blob);
@@ -755,5 +771,42 @@ mod tests {
             fallback_fdt.prop_cells("/timer", "interrupts"),
             vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]
         );
+    }
+
+    #[test]
+    fn guest_dtb_emits_tpm_crb_node_only_when_enabled() {
+        let without = ParsedFdt::parse(
+            &build_guest_dtb(&DtbConfig {
+                num_vcpus: 2,
+                ram_size: 2 * 1024 * 1024 * 1024,
+                bootargs: None,
+                kaslr_seed: None,
+                ipa_layout: IpaLayout::IPA40,
+                el2: false,
+                gic_maint_intid: None,
+                el2_timer_intid: None,
+                tpm_enabled: false,
+            })
+            .unwrap(),
+        );
+        let tpm_path = format!("/tpm@{TPM_CRB_BASE:x}");
+        assert!(!without.nodes.contains_key(&tpm_path));
+
+        let with = ParsedFdt::parse(
+            &build_guest_dtb(&DtbConfig {
+                num_vcpus: 2,
+                ram_size: 2 * 1024 * 1024 * 1024,
+                bootargs: None,
+                kaslr_seed: None,
+                ipa_layout: IpaLayout::IPA40,
+                el2: false,
+                gic_maint_intid: None,
+                el2_timer_intid: None,
+                tpm_enabled: true,
+            })
+            .unwrap(),
+        );
+        assert_eq!(with.prop_str(&tpm_path, "compatible"), "tcg,tpm-crb");
+        assert_eq!(with.prop_cells(&tpm_path, "reg"), vec![0, TPM_CRB_BASE as u32, 0, TPM_CRB_SIZE as u32]);
     }
 }

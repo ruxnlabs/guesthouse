@@ -28,10 +28,12 @@ mod clear_up;
 mod clock;
 mod diagnostics;
 mod disc;
+mod dns_watch;
 pub(crate) mod ending;
 mod guard;
 mod handle;
 mod helper;
+mod idle_watch;
 mod install;
 mod kali;
 mod kosm_helpers;
@@ -224,6 +226,10 @@ struct Slot {
     for_apps: bool,
     /// Per-machine automatic rest state machine.
     rest: crate::rest::Tracker,
+    /// Per-machine idle auto-pause/shutdown tracker.
+    idle_watch: idle_watch::IdleWatchSlot,
+    /// Pre-cap display modes saved when Battery / Travel Mode clamps refresh to 60 Hz.
+    travel_saved_modes: Option<Vec<String>>,
     /// When the screen size an ended Osmose viewer left was last given back, or tried (`room`).
     size_back: Option<Instant>,
 }
@@ -250,11 +256,13 @@ struct Shared {
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
     sleep: Mutex<Option<power::Sleep>>,
+    host_power: Mutex<power::HostPowerStatus>,
     pressure: Mutex<memory_pressure::Controller>,
     debug_power: bool,
     debug_pressure: bool,
     rest_wait: Duration,
     rest_cpu_window: Duration,
+    idle_watch_interval: Duration,
     /// This agent goes as soon as one machine runs (`guesthouse-vm start`): it leaves the others alone.
     for_one_start: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
@@ -300,7 +308,12 @@ impl Agent {
 
     #[cfg(test)]
     fn with_rest_options(config: Config, rest_wait: Duration, rest_cpu_window: Duration) -> Agent {
-        Self::with_all(config, None, None, false, rest_wait, rest_cpu_window)
+        Self::with_all(config, None, None, false, rest_wait, rest_cpu_window, idle_watch::WATCH_INTERVAL)
+    }
+
+    #[cfg(test)]
+    fn with_idle_watch_options(config: Config, idle_watch_interval: Duration, cpu_window: Duration) -> Agent {
+        Self::with_all(config, None, None, false, crate::rest::EMPTY_FOR, cpu_window, idle_watch_interval)
     }
 
     /// The agent of a `guesthouse-vm start`, which is gone once that machine runs. The app's agent may
@@ -326,6 +339,7 @@ impl Agent {
             for_one_start,
             crate::rest::wait_from_env(),
             crate::idle::REST_SAMPLE_WINDOW,
+            idle_watch::WATCH_INTERVAL,
         )
     }
 
@@ -336,6 +350,7 @@ impl Agent {
         for_one_start: bool,
         rest_wait: Duration,
         rest_cpu_window: Duration,
+        idle_watch_interval: Duration,
     ) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
@@ -343,11 +358,13 @@ impl Agent {
                 debug_pressure: !config.signed && debug_pressure == Some("1"),
                 rest_wait,
                 rest_cpu_window,
+                idle_watch_interval,
                 for_one_start,
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
                 sleep: Mutex::new(None),
+                host_power: Mutex::new(power::HostPowerStatus::default()),
                 pressure: Mutex::new(memory_pressure::Controller::new()),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
@@ -455,7 +472,14 @@ impl Agent {
                 )
                 .into());
             }
-            launch.modes = launch::modes_at_refresh(&launch.modes, hz);
+            let effective_hz = if machine.travel_mode && self.is_travel_power_active() {
+                hz.min(store::TRAVEL_REFRESH_HZ)
+            } else {
+                hz
+            };
+            launch.modes = launch::modes_at_refresh(&launch.modes, effective_hz);
+        } else if machine.travel_mode && self.is_travel_power_active() {
+            launch.modes = power::cap_modes_to_travel_hz(&launch.modes);
         }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());

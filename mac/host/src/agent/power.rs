@@ -148,6 +148,58 @@ impl PowerNotice for SystemNotice {
     }
 }
 
+/// Current Mac host power source and Low Power Mode status delivered by `SystemPower.swift`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostPowerStatus {
+    pub on_battery: bool,
+    pub low_power_mode: bool,
+    pub battery_percent: i32,
+    pub charging: bool,
+}
+
+impl Default for HostPowerStatus {
+    fn default() -> Self {
+        Self { on_battery: false, low_power_mode: false, battery_percent: 100, charging: false }
+    }
+}
+
+impl HostPowerStatus {
+    pub(super) fn travel_active(self) -> bool {
+        self.on_battery || self.low_power_mode
+    }
+}
+
+/// Rewrites any advertised `WxH@R` mode whose refresh exceeds `TRAVEL_REFRESH_HZ` down to 60 Hz.
+pub(super) fn cap_modes_to_travel_hz(modes: &[String]) -> Vec<String> {
+    modes
+        .iter()
+        .map(|mode| {
+            let Some((wh, hz_str)) = mode.rsplit_once('@') else {
+                return mode.clone();
+            };
+            match hz_str.parse::<u16>() {
+                Ok(hz) if hz > store::TRAVEL_REFRESH_HZ => format!("{wh}@{}", store::TRAVEL_REFRESH_HZ),
+                _ => mode.clone(),
+            }
+        })
+        .collect()
+}
+
+/// # Safety
+/// A non-null agent lives for the lifetime of the host power registration.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_agent_power_source(
+    agent: *const Agent,
+    on_battery: bool,
+    low_power_mode: bool,
+    battery_percent: i32,
+    charging: bool,
+) {
+    // SAFETY: the agent shell keeps the agent alive for the lifetime of the registration.
+    let Some(agent) = (unsafe { agent.as_ref() }) else { return };
+    agent.set_host_power_source(on_battery, low_power_mode, battery_percent, charging);
+}
+
 /// # Safety
 /// A non-null agent and the root connection live for the process. The message and token are
 /// the arguments of that connection's IOServiceInterestCallback.
@@ -183,16 +235,136 @@ impl PowerNotice for Simulated {
 }
 
 impl Agent {
+    pub(super) fn is_travel_power_active(&self) -> bool {
+        lock(&self.shared.host_power).travel_active()
+    }
+
+    pub(super) fn set_host_power_source(
+        &self,
+        on_battery: bool,
+        low_power_mode: bool,
+        battery_percent: i32,
+        charging: bool,
+    ) {
+        let next = HostPowerStatus {
+            on_battery,
+            low_power_mode,
+            battery_percent: battery_percent.clamp(0, 100),
+            charging,
+        };
+        let prev_active = {
+            let mut guard = lock(&self.shared.host_power);
+            let prev = guard.travel_active();
+            *guard = next;
+            prev
+        };
+        let now_active = next.travel_active();
+        if now_active != prev_active {
+            self.apply_travel_refresh_to_running(now_active);
+        }
+    }
+
+    fn apply_travel_refresh_to_running(&self, travel_active: bool) {
+        let running: Vec<String> = {
+            let slots = lock(&self.shared.slots);
+            slots
+                .iter()
+                .filter(|(_, slot)| slot.status() == Status::Running && !slot.install.is_running())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in running {
+            let agent = self.clone();
+            let _ = thread::Builder::new().spawn(move || {
+                agent.update_one_travel_refresh(&id, travel_active);
+            });
+        }
+    }
+
+    fn update_one_travel_refresh(&self, id: &str, travel_active: bool) {
+        let Ok(machine) = store::find(&self.shared.config.machines, id) else {
+            return;
+        };
+        if !machine.travel_mode {
+            return;
+        }
+        let Some(launch) = machine.launch.as_ref() else {
+            return;
+        };
+        if travel_active {
+            let current = {
+                let mut slots = lock(&self.shared.slots);
+                let Some(slot) = slots.get_mut(id).filter(|s| s.status() == Status::Running) else {
+                    return;
+                };
+                if slot.travel_saved_modes.is_some() {
+                    return;
+                }
+                let base = match slot.started.refresh_hz {
+                    Some(hz) => crate::launch::modes_at_refresh(&launch.modes, hz),
+                    None => launch.modes.clone(),
+                };
+                if cap_modes_to_travel_hz(&base) == base {
+                    return;
+                }
+                slot.travel_saved_modes = Some(base.clone());
+                base
+            };
+            let capped = cap_modes_to_travel_hz(&current);
+            let applied = matches!(
+                crate::screen_size::send(id, &launch.host_control, &capped),
+                Ok(crate::screen_size::Told::Applied(_))
+            );
+            if !applied
+                && let Some(slot) = lock(&self.shared.slots).get_mut(id)
+                && self.is_travel_power_active()
+            {
+                slot.travel_saved_modes = None;
+            }
+        } else {
+            let saved = {
+                let mut slots = lock(&self.shared.slots);
+                slots
+                    .get_mut(id)
+                    .filter(|s| s.status() == Status::Running)
+                    .and_then(|s| s.travel_saved_modes.take())
+            };
+            if let Some(modes) = saved {
+                let _ = crate::screen_size::send(id, &launch.host_control, &modes);
+            }
+        }
+    }
+
     pub(super) fn debug_power(&self, event: &str) -> Result<(), String> {
         if !self.shared.debug_power {
             return Err("debug_power is disabled".into());
         }
-        let message = match event {
-            "will_sleep" => WILL_SLEEP,
-            "did_wake" => DID_WAKE,
-            _ => return Err("expected will_sleep or did_wake".into()),
-        };
-        self.power(Simulated(message), BUDGET);
+        match event {
+            "will_sleep" => self.power(Simulated(WILL_SLEEP), BUDGET),
+            "did_wake" => self.power(Simulated(DID_WAKE), BUDGET),
+            "battery_on" => {
+                let cur = *lock(&self.shared.host_power);
+                self.set_host_power_source(true, cur.low_power_mode, cur.battery_percent, false);
+            }
+            "battery_off" => {
+                let cur = *lock(&self.shared.host_power);
+                self.set_host_power_source(false, cur.low_power_mode, 100, false);
+            }
+            "low_power_on" => {
+                let cur = *lock(&self.shared.host_power);
+                self.set_host_power_source(cur.on_battery, true, cur.battery_percent, cur.charging);
+            }
+            "low_power_off" => {
+                let cur = *lock(&self.shared.host_power);
+                self.set_host_power_source(cur.on_battery, false, cur.battery_percent, cur.charging);
+            }
+            _ => {
+                return Err(
+                    "expected will_sleep, did_wake, battery_on, battery_off, low_power_on, or low_power_off"
+                        .into(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -308,5 +480,65 @@ mod sleep_inhibit_tests {
         let guard = SleepInhibit::acquire("Guesthouse unit test");
         assert!(guard.0.is_some());
         drop(guard);
+    }
+
+    #[test]
+    fn travel_mode_caps_and_restores_display_refresh_rate() {
+        assert_eq!(
+            cap_modes_to_travel_hz(&["2560x1600@120".into(), "1920x1080@60".into(), "1280x800@30".into()]),
+            vec!["2560x1600@60".to_owned(), "1920x1080@60".to_owned(), "1280x800@30".to_owned()]
+        );
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let folder = machines.join("win");
+        let run = store::run_folder(&machines, "win");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            folder.join(store::MACHINE_FILE),
+            serde_json::json!({
+                "name": "Win",
+                "kind": "windows",
+                "cores": 4,
+                "memory_mb": 4096,
+                "disk": "disk.img",
+                "firmware_code": "code.fd",
+                "firmware_vars": "vars.fd",
+                "modes": ["2560x1600@120", "1920x1080@120"],
+                "travel_mode": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sock = run.join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                let _ = writeln!(stream, "ok");
+                let _ = tx.send(line.trim().to_owned());
+            }
+        });
+
+        let agent = Agent::new(crate::agent::pause::tests::config(machines));
+        {
+            let mut slots = lock(&agent.shared.slots);
+            let slot = slots.entry("win".into()).or_default();
+            slot.status = Some(Status::Running);
+        }
+
+        agent.set_host_power_source(true, false, 70, false);
+        let capped_cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(capped_cmd, "modes 2560x1600@60,1920x1080@60");
+
+        agent.set_host_power_source(false, false, 100, false);
+        let restored_cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(restored_cmd, "modes 2560x1600@120,1920x1080@120");
     }
 }

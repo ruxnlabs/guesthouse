@@ -337,6 +337,15 @@ GuesthouseAgent *guesthouse_agent_new(bool signed_build);
 /* Delivers an IOKit system power message. The core acknowledges sleep on root with token. */
 void guesthouse_agent_power(const GuesthouseAgent *agent, uint32_t message, uint32_t root, intptr_t token);
 
+/* Delivers host battery and macOS Low Power Mode updates for Battery / Travel Mode. */
+void guesthouse_agent_power_source(
+    const GuesthouseAgent *agent,
+    bool on_battery,
+    bool low_power_mode,
+    int32_t battery_percent,
+    bool charging
+);
+
 /* macOS memory-pressure levels delivered to guesthouse_agent_memory_pressure. */
 #define GUESTHOUSE_MEMORY_PRESSURE_WARNING  1u
 #define GUESTHOUSE_MEMORY_PRESSURE_CRITICAL 2u

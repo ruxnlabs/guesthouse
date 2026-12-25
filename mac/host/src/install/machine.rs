@@ -63,6 +63,12 @@ pub fn create_machine(
     create_machine_in(machines, name, guest, cores, memory_mb, None)
 }
 
+/// New Windows 11 machines default persistent vTPM 2.0 ON whenever `swtpm` is available,
+/// while keeping Secure Boot OFF so Windows' test-signed drivers (`testsigning`) keep loading.
+pub fn default_tpm_for_guest(guest: Guest, swtpm_available: bool) -> bool {
+    guest == Guest::Windows && swtpm_available
+}
+
 /// Makes the machine's folder and file, optionally placing its main disk inside `disk_folder`.
 pub fn create_machine_in(
     machines: &Path,
@@ -71,6 +77,21 @@ pub fn create_machine_in(
     cores: u32,
     memory_mb: u64,
     disk_folder: Option<&Path>,
+) -> Result<String, String> {
+    let tpm = default_tpm_for_guest(guest, crate::security::swtpm_available(false));
+    create_machine_with_tpm(machines, name, guest, cores, memory_mb, disk_folder, tpm)
+}
+
+/// Makes the machine's folder and file with an explicit initial `tpm` setting (leaving Secure
+/// Boot OFF and Windows `testsigning` untouched).
+pub fn create_machine_with_tpm(
+    machines: &Path,
+    name: &str,
+    guest: Guest,
+    cores: u32,
+    memory_mb: u64,
+    disk_folder: Option<&Path>,
+    tpm: bool,
 ) -> Result<String, String> {
     if let Some(problem) = create::name_problem(machines, None, name) {
         return Err(problem);
@@ -104,6 +125,10 @@ pub fn create_machine_in(
         "clipboard": true,
     });
     apply_guest_defaults(&mut settings, guest);
+    if tpm {
+        settings["tpm"] = true.into();
+        settings["secure_boot"] = false.into();
+    }
     if let Some(dir) = clean_dir {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         settings["disk_folder"] = real_dir.display().to_string().into();
@@ -176,5 +201,25 @@ mod tests {
         assert_eq!(default_cores(32), 8);
         assert_eq!(default_cores(8), 4);
         assert_eq!(default_sizes(Guest::Ubuntu, 2), (2, 4096, 32));
+    }
+
+    #[test]
+    fn windows_11_defaults_persistent_tpm_on_with_secure_boot_off_when_swtpm_available() {
+        assert!(default_tpm_for_guest(Guest::Windows, true));
+        assert!(!default_tpm_for_guest(Guest::Windows, false));
+        assert!(!default_tpm_for_guest(Guest::Ubuntu, true));
+        assert!(!default_tpm_for_guest(Guest::Fedora, true));
+
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = root.path().join("Machines");
+        fs::create_dir_all(&machines).unwrap();
+
+        let id =
+            create_machine_with_tpm(&machines, "Windows 11", Guest::Windows, 4, 8192, None, true).unwrap();
+        let machine = store::find(&machines, &id).unwrap();
+        assert!(machine.tpm, "new Windows 11 VM must enable persistent vTPM 2.0");
+        assert!(!machine.secure_boot, "Secure Boot must stay OFF to preserve Windows testsigning");
+        assert!(machine.launch.as_ref().unwrap().tpm_state.is_some());
+        assert!(machine.launch.as_ref().unwrap().tpm_socket.is_some());
     }
 }

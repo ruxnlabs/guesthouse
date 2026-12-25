@@ -82,6 +82,15 @@ pub struct NetworkSettings {
     pub forwards: Vec<PortForward>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_interface: Option<String>,
+    /// Optional host VPN/outbound interface to pin all guest egress to via `IP_BOUND_IF` (NAT only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_through: Option<String>,
+    /// DNS server reached exclusively through `only_through` (required when `only_through` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_through_dns: Option<String>,
+    /// Whether IPv6 egress is also enabled over `only_through`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_through_ipv6: bool,
 }
 
 /// Normalizes user-entered MAC formatting and trims optional strings.
@@ -94,6 +103,13 @@ pub fn normalize(mut settings: NetworkSettings) -> NetworkSettings {
         .map(|raw| read_mac(raw).unwrap_or_else(|| raw.to_lowercase()));
     settings.bridge_interface =
         settings.bridge_interface.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    settings.only_through =
+        settings.only_through.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    settings.only_through_dns =
+        settings.only_through_dns.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    if settings.only_through.is_none() {
+        settings.only_through_ipv6 = false;
+    }
     settings
 }
 
@@ -120,6 +136,23 @@ pub fn validate(
     }
     if settings.mode != NetworkMode::Nat && !settings.forwards.is_empty() {
         problems.push("Port forwarding only applies when NAT networking is selected.".into());
+    }
+    if let Some(iface) = settings.only_through.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(problem) = interface_name_problem(iface) {
+            problems.push(problem);
+        }
+        if settings.mode != NetworkMode::Nat {
+            problems.push("VPN interface pinning only applies when NAT networking is selected.".into());
+        }
+        match settings.only_through_dns.as_deref() {
+            Some(raw) if raw.parse::<std::net::IpAddr>().is_ok() => {}
+            Some(raw) => problems.push(format!("`{raw}` is not a valid IP address for VPN DNS.")),
+            None => problems.push(format!("Choose a DNS server IP reachable through {iface}.")),
+        }
+    } else if let Some(raw) = settings.only_through_dns.as_deref()
+        && raw.parse::<std::net::IpAddr>().is_err()
+    {
+        problems.push(format!("`{raw}` is not a valid IP address for VPN DNS."));
     }
     if settings.forwards.len() > MAX_FORWARDS {
         problems.push(format!("Choose at most {MAX_FORWARDS} port forwards per machine."));
@@ -294,6 +327,47 @@ pub fn list_host_interfaces() -> Vec<String> {
     filter_bridgable_interfaces(names, vmnet_allowed.as_ref())
 }
 
+/// Lists active macOS tunnel/VPN interface names (`utun*`, `ipsec*`, `ppp*`) with an assigned IP
+/// address so callers can offer VPN interface pinning (`IP_BOUND_IF`).
+pub fn list_vpn_interfaces() -> Vec<String> {
+    struct Guard(*mut libc::ifaddrs);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: pointer returned by `libc::getifaddrs`.
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: valid out-pointer passed to `getifaddrs`.
+    if unsafe { libc::getifaddrs(&raw mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let _guard = Guard(head);
+    let mut names = BTreeSet::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` walks the linked list allocated by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let up = (flags & libc::IFF_UP) != 0 && (flags & libc::IFF_LOOPBACK) == 0;
+        let has_ip = !ifa.ifa_addr.is_null()
+            && matches!(i32::from(unsafe { (*ifa.ifa_addr).sa_family }), libc::AF_INET | libc::AF_INET6);
+        if up && has_ip && !ifa.ifa_name.is_null() {
+            // SAFETY: `ifa_name` is a valid C string for the interface.
+            if let Ok(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str()
+                && (name.starts_with("utun") || name.starts_with("ipsec") || name.starts_with("ppp"))
+            {
+                names.insert(name.to_owned());
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    names.into_iter().collect()
+}
+
 /// Saves validated network settings for stopped machine `id`.
 pub fn set_network(machines: &Path, id: &str, settings: NetworkSettings) -> Result<(), Vec<String>> {
     let machine = store::find(machines, id).map_err(|e| vec![e])?;
@@ -437,6 +511,9 @@ mod tests {
             mac: Some("52:54:00:ab:cd:ef".into()),
             forwards: vec![PortForward { protocol: Protocol::Udp, host: 5000, guest: 5000 }],
             bridge_interface: None,
+            only_through: None,
+            only_through_dns: None,
+            only_through_ipv6: false,
         };
         set_network(&machines, "win", net.clone()).unwrap();
         let loaded = store::find(&machines, "win").unwrap();
@@ -477,6 +554,51 @@ mod tests {
             for iface in &host_ifaces {
                 assert!(vmnet.contains(iface), "{iface} not in vmnet shared list {vmnet:?}");
             }
+        }
+    }
+
+    #[test]
+    fn validates_vpn_only_through_settings() {
+        let missing_dns = NetworkSettings {
+            mode: NetworkMode::Nat,
+            only_through: Some("utun4".into()),
+            ..Default::default()
+        };
+        assert!(validate(&missing_dns, &[], None).iter().any(|p| p.contains("DNS")));
+
+        let bad_dns = NetworkSettings {
+            mode: NetworkMode::Nat,
+            only_through: Some("utun4".into()),
+            only_through_dns: Some("not-an-ip".into()),
+            ..Default::default()
+        };
+        assert!(validate(&bad_dns, &[], None).iter().any(|p| p.contains("valid IP")));
+
+        let bridged_vpn = NetworkSettings {
+            mode: NetworkMode::Bridged,
+            bridge_interface: Some("en0".into()),
+            only_through: Some("utun4".into()),
+            only_through_dns: Some("100.100.100.100".into()),
+            ..Default::default()
+        };
+        assert!(validate(&bridged_vpn, &[], None).iter().any(|p| p.contains("NAT")));
+
+        let good_vpn = normalize(NetworkSettings {
+            mode: NetworkMode::Nat,
+            only_through: Some(" utun4 ".into()),
+            only_through_dns: Some(" 100.100.100.100 ".into()),
+            only_through_ipv6: true,
+            ..Default::default()
+        });
+        assert_eq!(good_vpn.only_through.as_deref(), Some("utun4"));
+        assert_eq!(good_vpn.only_through_dns.as_deref(), Some("100.100.100.100"));
+        assert!(validate(&good_vpn, &[], None).is_empty());
+
+        for vpn in list_vpn_interfaces() {
+            assert!(
+                vpn.starts_with("utun") || vpn.starts_with("ipsec") || vpn.starts_with("ppp"),
+                "unexpected vpn iface: {vpn}"
+            );
         }
     }
 }

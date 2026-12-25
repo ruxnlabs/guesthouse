@@ -170,6 +170,7 @@ impl Machine {
         );
 
         // 5. Build Flattened Device Tree (FDT v17) and place at RAM_BASE (0x4000_0000).
+        let tpm_enabled = cfg.tpm_enabled();
         let mut kaslr_bytes = [0u8; 8];
         crate::os::get_random_bytes(&mut kaslr_bytes)
             .map_err(|e| format!("get_random_bytes failed for KASLR seed: {e}"))?;
@@ -182,6 +183,7 @@ impl Machine {
             el2: cfg.nested,
             gic_maint_intid: gic_params.intid_maintenance,
             el2_timer_intid: gic_params.intid_el2_physical_timer,
+            tpm_enabled,
         })?;
         mem.write_bytes(DTB_GPA, &dtb).ok_or_else(|| "failed to write DTB into guest RAM".to_string())?;
 
@@ -211,7 +213,6 @@ impl Machine {
                 .set_direct_boot(kernel, cfg.initrd.as_deref(), cfg.append.as_deref())
                 .map_err(|e| format!("configure direct boot --kernel {}: {e}", kernel.display()))?;
         }
-        let tpm_enabled = cfg.tpm_enabled();
         if cfg.acpi {
             let acpi_blobs = acpi::build_acpi_tables(&AcpiConfig {
                 num_cpus: cfg.cpus,

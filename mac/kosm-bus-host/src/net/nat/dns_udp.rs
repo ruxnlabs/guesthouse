@@ -9,6 +9,9 @@ use crate::fd::{AsRawFd, OwnedFd};
 use crate::net::dhcp_dns::{
     DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, GW_MAC, build_ipv4_udp_frame, build_ipv6_udp_frame,
 };
+#[cfg(unix)]
+use crate::net::dns_watch::WatchRead;
+use crate::net::dns_watch::{DnsSnapshot, servers_for_query};
 use crate::net::egress::{discover_upstream_dns, dns_failure, validate_dns_query, validate_dns_response};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -118,6 +121,45 @@ fn next_server(
 }
 
 impl NetEngine {
+    /// Applies a live DNS snapshot pushed from the unsandboxed macOS `SCDynamicStore` watcher.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn apply_live_dns_snapshot(&mut self, snap: DnsSnapshot) {
+        if self.last_dns_refresh.is_none() {
+            return;
+        }
+        if !snap.global.is_empty() {
+            self.upstream_dns = snap.global;
+        }
+        self.split_dns = snap.split;
+        let active_global = &self.upstream_dns;
+        let active_split = &self.split_dns;
+        self.dns_silent.retain(|server, _| {
+            active_global.contains(server) || active_split.iter().any(|r| r.servers.contains(server))
+        });
+    }
+
+    #[cfg(unix)]
+    pub(super) fn poll_dns_watch(&mut self) {
+        let Some(rx) = self.dns_watch.as_mut() else {
+            return;
+        };
+        match rx.drain_latest() {
+            WatchRead::Updated(snap) => {
+                self.apply_live_dns_snapshot(snap);
+            }
+            WatchRead::Pending => {}
+            WatchRead::Closed => {
+                if let Some(rx) = self.dns_watch.take() {
+                    self.kq.delete_read(rx.as_raw_fd());
+                }
+            }
+        }
+    }
+
+    pub(super) fn servers_for_dns_query(&self, query: &[u8]) -> &[SocketAddr] {
+        servers_for_query(query, &self.split_dns, &self.upstream_dns)
+    }
+
     fn all_servers_silent(&self) -> bool {
         !self.upstream_dns.is_empty()
             && self.upstream_dns.iter().all(|s| self.dns_silent.get(s).is_some_and(Silence::is_known))
@@ -145,6 +187,12 @@ impl NetEngine {
     }
 
     fn refresh_upstream_dns(&mut self) {
+        // When a live SCDynamicStore watcher pipe is attached, DNS updates arrive via kqueue
+        // immediately rather than polling `/etc/resolv.conf` every 2 seconds.
+        #[cfg(unix)]
+        if self.dns_watch.is_some() {
+            return;
+        }
         if self.last_dns_refresh.is_some_and(|last| last.elapsed() >= DNS_REFRESH_INTERVAL) {
             self.refresh_upstream_dns_now();
         }
@@ -206,12 +254,15 @@ impl NetEngine {
     /// Sends a question to the next server that can be reached. The guest is told when there is none and no
     /// other server has the question.
     fn ask_dns(&mut self, mut question: Question) {
-        if !question.refreshed_on_err && (self.upstream_dns.is_empty() || self.all_servers_silent()) {
+        if !question.refreshed_on_err
+            && (self.servers_for_dns_query(&question.query).is_empty() || self.all_servers_silent())
+        {
             question.refreshed_on_err = true;
             question.refreshed_changed |= self.refresh_upstream_dns_now();
         }
         while question.asked.len() < MOST_SERVERS + usize::from(question.refreshed_changed)
-            && let Some(upstream) = next_server(&self.upstream_dns, &self.dns_silent, &question.asked)
+            && let Some(upstream) =
+                next_server(self.servers_for_dns_query(&question.query), &self.dns_silent, &question.asked)
         {
             question.asked.push(upstream);
             if !self.has_dns_slot(question.id) {
@@ -444,5 +495,50 @@ mod wake_tests {
         let mut buf = [0u8; 64];
         let (n, _) = extra.recv_from(&mut buf).expect("fourth server should be retried after refresh");
         assert_eq!(&buf[..n], &query[..]);
+    }
+
+    #[test]
+    fn live_dns_snapshot_routes_split_domains_and_respects_isolation() {
+        let global_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let split_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        global_sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        split_sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let global_addr = global_sock.local_addr().unwrap();
+        let split_addr = split_sock.local_addr().unwrap();
+
+        let mut nat = Nat::new(false);
+        nat.engine.last_dns_refresh = Some(Instant::now());
+        nat.engine.apply_live_dns_snapshot(DnsSnapshot {
+            global: vec![global_addr],
+            split: vec![crate::net::dns_watch::SplitDnsRule {
+                domain: "ts.net".into(),
+                servers: vec![split_addr],
+            }],
+        });
+
+        let ts_query = vec![
+            0x22, 0x33, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 3, b'b', b'o', b'x', 2, b't', b's', 3,
+            b'n', b'e', b't', 0, 0, 1, 0, 1,
+        ];
+        let pub_query = vec![
+            0x44, 0x55, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+            b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+
+        nat.engine.handle_dns_udp_query("10.0.2.15".parse().unwrap(), 51000, &ts_query);
+        nat.engine.handle_dns_udp_query("10.0.2.15".parse().unwrap(), 51001, &pub_query);
+
+        let mut buf = [0u8; 64];
+        let (n_split, _) = split_sock.recv_from(&mut buf).expect("split domain routed to split server");
+        assert_eq!(&buf[..n_split], &ts_query[..]);
+        let (n_glob, _) = global_sock.recv_from(&mut buf).expect("public domain routed to global server");
+        assert_eq!(&buf[..n_glob], &pub_query[..]);
+
+        // Isolated (OnlyThrough / HostOnly) engines have last_dns_refresh = None and ignore live pushes.
+        let pinned: SocketAddr = "10.64.0.1:53".parse().unwrap();
+        nat.engine.apply_test_overrides(Vec::new(), Some(vec![pinned]));
+        nat.engine.split_dns.clear();
+        nat.engine.apply_live_dns_snapshot(DnsSnapshot { global: vec![global_addr], split: Vec::new() });
+        assert_eq!(nat.engine.upstream_dns, vec![pinned]);
     }
 }

@@ -157,6 +157,9 @@ impl Agent {
         }
         slot.ticket += 1;
         slot.resume_pending = event == Event::Continue;
+        if matches!(event, Event::Pause | Event::Continue) {
+            slot.idle_watch.record_held(std::time::Instant::now());
+        }
         self.set(id, slot, new);
         Ok(Some(slot.ticket))
     }
