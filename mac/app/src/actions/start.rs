@@ -21,6 +21,7 @@ use crate::app::App;
 /// The checks, in the core's order (`rules::START_CHECK_ORDER`). Start Anyway passes one by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartCheck {
+    Nested,
     Memory,
     Disk,
     Driver,
@@ -66,6 +67,8 @@ pub enum Answer {
     StartAnyway,
     /// Not enough memory with others running: the machine's Hardware tab, to give it less.
     ChangeMemory,
+    /// Nested virtualization is enabled on a Mac without EL2: open Hardware to turn it off.
+    OpenHardware,
     /// The Mac is nearly full: the machine's disk in Finder, on the volume that is full.
     ShowInFinder,
 }
@@ -143,6 +146,28 @@ pub fn first_problem(
 ) -> Option<(StartCheck, Problem)> {
     let entry = app.entry(id)?;
     let m = &entry.machine;
+    if !passed.contains(&StartCheck::Nested)
+        && m.kind == guesthouse_core::launch::LINUX
+        && m.nested
+        && !super::devices::host_el2_supported(app)
+    {
+        return Some((
+            StartCheck::Nested,
+            Problem {
+                key: "nested_unsupported".into(),
+                kind: "nested_unsupported".into(),
+                machine: m.name.clone(),
+                title: "Nested virtualization is not supported on this Mac".into(),
+                message: format!(
+                    "{} has Nested Virtualization turned on, which requires Apple M3 or later with \
+                     macOS 15 or newer. Turn it off on the Hardware tab to start {}.",
+                    m.name, m.name
+                ),
+                running: None,
+                start_anyway: false,
+            },
+        ));
+    }
     let wanted_mb = i64::try_from(m.memory_mb).unwrap_or(i64::MAX);
     // The machines that hold memory: those the agent has up, still shutting down, or installing.
     let running: Vec<Running> = app
@@ -243,6 +268,8 @@ fn decide(app: &mut App, id: &str, passed: Vec<StartCheck>, for_apps: bool, fact
     app.push_log(format!("Start of '{id}' held: {}", problem.title));
     let (answer, confirm) = if problem.start_anyway {
         (Answer::StartAnyway, "Start Anyway")
+    } else if which == StartCheck::Nested {
+        (Answer::OpenHardware, "Open Hardware")
     } else if which == StartCheck::Memory {
         (Answer::ChangeMemory, "Change Memory")
     } else {
@@ -278,7 +305,7 @@ pub fn answered(app: &mut App, yes: bool) {
     }
     match asked.answer {
         Answer::StartAnyway => app.start_machine_with(&asked.machine, asked.passed, asked.for_apps),
-        Answer::ChangeMemory => {
+        Answer::ChangeMemory | Answer::OpenHardware => {
             if app.entry(&asked.machine).is_some() {
                 app.show_machine(&asked.machine);
                 app.tab = TabId::Hardware;

@@ -374,3 +374,46 @@ impl VmmBackend for NativeBackend {
         crate::agent::ending::diagnose_found_exit(found, run_dir)
     }
 }
+
+/// Returns whether this Mac's Hypervisor.framework supports ARM64 EL2 nested virtualization
+/// (Apple M3 or later on macOS 15+).
+///
+/// Resolved dynamically from `Hypervisor.framework` so `guesthouse-core` and the UI binary need
+/// no extra framework link flags and degrade cleanly to `false` on older macOS releases.
+pub fn el2_supported() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(probe_el2_supported)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn probe_el2_supported() -> bool {
+    type FnGetEl2Supported = unsafe extern "C" fn(*mut bool) -> i32;
+    let path = c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor";
+    // SAFETY: `path` is a static NUL-terminated path to the system Hypervisor framework.
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        return false;
+    }
+    let sym_name = c"hv_vm_config_get_el2_supported";
+    // SAFETY: `handle` is a valid non-null dlopen handle and `sym_name` is NUL-terminated.
+    let ptr = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
+    let supported = if ptr.is_null() {
+        false
+    } else {
+        // SAFETY: `hv_vm_config_get_el2_supported` has C signature `hv_return_t (bool *)`.
+        let f: FnGetEl2Supported = unsafe { std::mem::transmute(ptr) };
+        let mut out = false;
+        // SAFETY: `out` is a valid writable `bool` local.
+        unsafe { f(&mut out) == 0 && out }
+    };
+    // SAFETY: `handle` came from `dlopen` above and is closed once here.
+    unsafe {
+        libc::dlclose(handle);
+    }
+    supported
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn probe_el2_supported() -> bool {
+    false
+}

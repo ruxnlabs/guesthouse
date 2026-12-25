@@ -50,6 +50,16 @@ pub fn area(m: &MachineVm, running: bool) -> DevicesArea {
                 ),
                 (false, true),
             ),
+            switch(
+                DevicesSwitch::Nested,
+                "Nested Virtualization",
+                (
+                    "Lets Linux run KVM virtual machines of its own. Takes effect at the next start.",
+                    "Boots the guest's processors at EL2 so Linux can enable KVM for nested virtual \
+                     machines. Requires Apple M3 or later on macOS 15 or newer.",
+                ),
+                (false, true),
+            ),
         ]);
     }
     let usb = |id: &str, name: &str, attached: bool| {
