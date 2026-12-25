@@ -98,6 +98,24 @@ impl<'a> NativeLaunch<'a> {
         command_args(self.launch, self.run_dir, self.fsd_bin, self.kosm_services)
     }
 
+    /// Produces the CLI arguments for `guesthouse-vmm` with out-of-process helper sockets and an
+    /// explicit `tpm_enabled` intent (independent of whether `launch.tpm_socket` was cleared to
+    /// suppress `swtpm` when using the built-in TPM backend).
+    pub(crate) fn build_args_with_helpers(
+        &self,
+        helpers: NativeHelperSockets<'_>,
+        tpm_enabled: bool,
+    ) -> Vec<String> {
+        command_args_with_helpers_and_tpm(
+            self.launch,
+            self.run_dir,
+            self.fsd_bin,
+            self.kosm_services,
+            helpers,
+            Some(tpm_enabled),
+        )
+    }
+
     /// Alias for [`Self::build_args`].
     pub fn command_args(&self) -> Vec<String> {
         self.build_args()
@@ -123,6 +141,8 @@ pub(crate) struct NativeArgsEnv<'a> {
     pub tpm_builtin_env: Option<&'a str>,
     pub nested_env: Option<&'a str>,
     pub tso_env: Option<&'a str>,
+    /// Explicit VM TPM-enabled intent, overriding `launch.tpm_socket.is_some() || launch.tpm_state.is_some()`.
+    pub tpm_enabled: Option<bool>,
     pub jail_env: Option<&'a str>,
     pub helpers: NativeHelperSockets<'a>,
 }
@@ -146,6 +166,17 @@ pub fn command_args_with_helpers(
     kosm_services: KosmBusServices,
     helpers: NativeHelperSockets<'_>,
 ) -> Vec<String> {
+    command_args_with_helpers_and_tpm(launch, run_dir, fsd_bin, kosm_services, helpers, None)
+}
+
+fn command_args_with_helpers_and_tpm(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+    helpers: NativeHelperSockets<'_>,
+    tpm_enabled: Option<bool>,
+) -> Vec<String> {
     let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
     let hostmem_env = dev_env(launch::HOSTMEM_ENV);
     let acpi_env = dev_env(VMM_ACPI_ENV);
@@ -165,6 +196,7 @@ pub fn command_args_with_helpers(
             tpm_builtin_env: tpm_builtin_env.as_deref(),
             nested_env: nested_env.as_deref(),
             tso_env: tso_env.as_deref(),
+            tpm_enabled,
             jail_env: jail_env.as_deref(),
             helpers,
         },
@@ -192,6 +224,7 @@ pub(crate) fn command_args_with_host_ram(
             tpm_builtin_env: None,
             nested_env: None,
             tso_env: None,
+            tpm_enabled: None,
             jail_env: None,
             helpers: NativeHelperSockets::default(),
         },
@@ -231,7 +264,8 @@ pub(crate) fn command_args_with_env(
     push("--guest", if windows { "windows" } else { "linux" }.to_owned());
     // Linux's upstream `tpm_crb` driver binds via ACPI (`MSFT0101` + `TPM2` table), not DTB,
     // so enable ACPI automatically whenever a Linux guest has vTPM 2.0 enabled.
-    let tpm_active = env_flag_enabled(env.tpm_builtin_env) || launch.tpm_socket.is_some();
+    let tpm_enabled = env.tpm_enabled.unwrap_or(launch.tpm_socket.is_some() || launch.tpm_state.is_some());
+    let tpm_active = tpm_enabled && (env_flag_enabled(env.tpm_builtin_env) || launch.tpm_socket.is_some());
     let acpi = windows || tpm_active || env_flag_enabled(env.acpi_env);
     push("--acpi", bool01(acpi));
     push("--smbios", "1".to_owned());
@@ -403,9 +437,9 @@ pub(crate) fn command_args_with_env(
     push("--vmm-sock", run_dir.join(NATIVE_CONTROL_SOCKET).display().to_string());
     push("--pid-file", run_dir.join(NATIVE_PID_FILE).display().to_string());
 
-    if env_flag_enabled(env.tpm_builtin_env) {
+    if tpm_enabled && env_flag_enabled(env.tpm_builtin_env) {
         push("--tpm-builtin", "1".to_owned());
-    } else if let Some(tpm_socket) = &launch.tpm_socket {
+    } else if tpm_enabled && let Some(tpm_socket) = &launch.tpm_socket {
         let sock = if tpm_socket.parent() == Some(launch.run_dir.as_path()) {
             run_dir.join(tpm_socket.file_name().unwrap_or_else(|| OsStr::new(crate::security::TPM_SOCKET)))
         } else {

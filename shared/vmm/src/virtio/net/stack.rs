@@ -12,15 +12,15 @@ use std::time::{Duration, Instant};
 use kosm_bus_host::net::egress::{EgressPolicy, NatBudget, random_u64};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::ChecksumCapabilities;
-use smoltcp::socket::tcp::{Socket as TcpSocket, State as TcpState};
+use smoltcp::socket::tcp::Socket as TcpSocket;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, DhcpMessageType, DhcpOption, DhcpPacket, DhcpRepr, EthernetAddress,
     EthernetFrame, EthernetProtocol, EthernetRepr, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress,
-    IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpPacket, UdpPacket, UdpRepr,
+    IpCidr, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
 };
 
-use super::proxy::TCP_HALF_OPEN_TIMEOUT;
+use super::proxy::PendingSyn;
 use super::sys::{
     HostStream, KqueueFd, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP6_FLOW, TAG_TCP_PROXY, TAG_UDP_FLOW,
     TAG_WAKE, VirtioPhy, make_tag, open_udp_bound, resolve_host_dns_server, split_tag,
@@ -30,13 +30,14 @@ use super::{
 };
 
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
+const DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) struct TcpProxy {
     pub(super) handle: SocketHandle,
     pub(super) host: HostStream,
     pub(super) host_fd: RawFd,
     pub(super) buf_bytes: usize,
-    pub(super) connecting: bool,
+    pub(super) pending_syn: Option<PendingSyn>,
     pub(super) host_eof: bool,
     pub(super) guest_eof: bool,
     pub(super) read_interest: bool,
@@ -96,7 +97,7 @@ pub struct NetStack {
     pub(super) egress: EgressPolicy,
     pub(super) budget: NatBudget,
     pub(super) guest_mac: EthernetAddress,
-    pub(super) guest_ipv6: Option<Ipv6Addr>,
+    pub(super) guest_ipv6: VecDeque<Ipv6Addr>,
     start: Instant,
     last_reap: Instant,
     pub(super) phy: VirtioPhy,
@@ -111,7 +112,8 @@ pub struct NetStack {
     pub(super) udp_by_key: HashMap<UdpFlowKey, usize>,
     pub(super) icmp6_flows: HashMap<usize, Icmp6Flow>,
     pub(super) icmp6_by_key: HashMap<(Ipv6Addr, Ipv6Addr, u16), usize>,
-    pub(super) dns_server: SocketAddrV4,
+    dns_server: SocketAddrV4,
+    last_dns_refresh: Instant,
     pub(super) dgram_scratch: Vec<u8>,
     pub(super) tcp_scratch: Vec<u8>,
     next_id: usize,
@@ -180,7 +182,7 @@ impl NetStack {
             egress,
             budget,
             guest_mac,
-            guest_ipv6: None,
+            guest_ipv6: VecDeque::new(),
             start,
             last_reap: start,
             phy,
@@ -196,6 +198,7 @@ impl NetStack {
             icmp6_flows: HashMap::new(),
             icmp6_by_key: HashMap::new(),
             dns_server: resolve_host_dns_server(),
+            last_dns_refresh: start,
             dgram_scratch: vec![0u8; dgram_cap],
             tcp_scratch: vec![0u8; 16_384],
             next_id: 1,
@@ -210,6 +213,8 @@ impl NetStack {
         // Pre-warm smoltcp's ARP neighbor cache with (GUEST_IP -> configured guest MAC)
         // so inbound `hostfwd` SYNs can be sent immediately without waiting for an ARP roundtrip.
         stack.seed_guest_neighbor(guest_mac);
+        // Only startup can discard traffic generated while priming the interface.
+        stack.phy.tx_to_guest.clear();
         Ok(stack)
     }
 
@@ -250,7 +255,7 @@ impl NetStack {
         self.phy.tx_to_guest.is_empty()
     }
 
-    /// Count of host->guest frames dropped because `tx_to_guest` hit its frame or byte cap.
+    /// Count of host->guest frames dropped because of queue limits, the MTU or a short RX chain.
     pub fn tx_dropped_count(&self) -> u64 {
         self.phy.tx_to_guest.dropped()
     }
@@ -295,9 +300,19 @@ impl NetStack {
         &mut self.egress
     }
 
+    /// Refresh on demand so changing networks needs no idle timer or per-packet file read.
+    pub(super) fn upstream_dns(&mut self) -> SocketAddrV4 {
+        if self.last_dns_refresh.elapsed() >= DNS_REFRESH_INTERVAL {
+            self.dns_server = resolve_host_dns_server();
+            self.last_dns_refresh = Instant::now();
+        }
+        self.dns_server
+    }
+
     #[cfg(test)]
     pub(super) fn set_dns_server(&mut self, addr: SocketAddrV4) {
         self.dns_server = addr;
+        self.last_dns_refresh = Instant::now();
     }
 
     #[cfg(test)]
@@ -355,10 +370,18 @@ impl NetStack {
         eth.set_ethertype(EthernetProtocol::Arp);
         let mut pkt = ArpPacket::new_unchecked(eth.payload_mut());
         arp.emit(&mut pkt);
-        let _ = self.phy.rx_from_guest.push(frame);
+        self.drain_ingress();
+        if self.phy.rx_from_guest.push(frame) {
+            self.drain_ingress();
+        }
+    }
+
+    /// Consume every queued frame in order, without running socket egress.
+    pub(super) fn drain_ingress(&mut self) {
         let now = self.now_smol();
-        self.iface.poll(now, &mut self.phy, &mut self.sockets);
-        self.phy.tx_to_guest.clear();
+        for _ in 0..self.phy.rx_from_guest.len() {
+            let _ = self.iface.poll_ingress_single(now, &mut self.phy, &mut self.sockets);
+        }
     }
 
     /// Enqueue an Ethernet frame transmitted by the guest for immediate processing.
@@ -471,10 +494,8 @@ impl NetStack {
         let now_std = Instant::now();
         for proxy in self.tcp_proxies.values() {
             let state = self.sockets.get::<TcpSocket>(proxy.handle).state();
-            if proxy.connecting
-                || matches!(state, TcpState::Listen | TcpState::SynSent | TcpState::SynReceived)
-            {
-                let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(now_std.duration_since(proxy.last_activity));
+            if let Some(limit) = proxy.idle_limit(state) {
+                let rem = limit.saturating_sub(now_std.duration_since(proxy.last_activity));
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             }
         }
@@ -587,7 +608,7 @@ impl NetStack {
                     return;
                 }
                 // 3. Inbound UDP `hostfwd` reply (guest -> 10.0.2.2:ephemeral_port).
-                if dst_ip == GATEWAY_IP && self.try_send_hostfwd_udp_reply(dport, payload) {
+                if dst_ip == GATEWAY_IP && self.try_send_hostfwd_udp_reply(sport, dport, payload) {
                     return;
                 }
                 // 4. Outbound UDP NAT gated by shared EgressPolicy.
@@ -615,52 +636,7 @@ impl NetStack {
                     self.emit_icmp_echo_reply(eth.src_addr(), src_ip, dst_ip, ident, seq_no, data);
                 }
             }
-            IpProtocol::Tcp => {
-                let Ok(tcp_pkt) = TcpPacket::new_checked(ip_pkt.payload()) else {
-                    return;
-                };
-                let sport = tcp_pkt.src_port();
-                let dport = tcp_pkt.dst_port();
-                let is_syn = tcp_pkt.syn() && !tcp_pkt.ack();
-
-                // Existing TCP connection (including inbound hostfwd & active guestfwd) passes directly.
-                let already = self.tcp_proxies.values().any(|p| {
-                    let s = self.sockets.get::<TcpSocket>(p.handle);
-                    s.local_endpoint() == Some(IpEndpoint::new(IpAddress::Ipv4(dst_ip), dport))
-                        && s.remote_endpoint() == Some(IpEndpoint::new(IpAddress::Ipv4(src_ip), sport))
-                });
-                if !already {
-                    let dst_bits = u32::from(dst_std);
-                    if let Some(unix_path) = self
-                        .cfg
-                        .guest_fwds
-                        .iter()
-                        .find(|g| g.guest_ipv4 == dst_bits && g.guest_port == dport)
-                        .map(|g| g.unix_path.clone())
-                    {
-                        if is_syn {
-                            self.open_guestfwd_tcp(dst_ip, dport, &unix_path);
-                        }
-                    } else {
-                        // Enforce shared EgressPolicy on all new outbound TCP destinations.
-                        if self.egress.is_blocked_v4(dst_std) {
-                            self.egress_blocked = self.egress_blocked.saturating_add(1);
-                            return;
-                        }
-                        if is_syn {
-                            self.open_outbound_tcp(dst_ip, dport);
-                        }
-                    }
-                }
-
-                let _ = self.phy.rx_from_guest.push_slice(frame);
-                if is_syn {
-                    // Process the SYN immediately so the new listening socket binds its 4-tuple
-                    // before any subsequent SYN in the same TX batch is inspected.
-                    let now = self.now_smol();
-                    let _ = self.iface.poll_ingress_single(now, &mut self.phy, &mut self.sockets);
-                }
-            }
+            IpProtocol::Tcp => self.handle_tcp(frame, src_ip.into(), dst_ip.into(), ip_pkt.payload()),
             _ => {}
         }
     }
@@ -780,6 +756,10 @@ impl NetStack {
         };
         let eth_repr =
             EthernetRepr { src_addr: GATEWAY_MAC, dst_addr: dst_mac, ethertype: EthernetProtocol::Ipv4 };
+        if ip_repr.buffer_len() + udp_len > usize::from(self.cfg.mtu) {
+            self.phy.tx_to_guest.record_drop();
+            return;
+        }
         let total = eth_repr.buffer_len() + ip_repr.buffer_len() + udp_len;
         let mut buf = self.phy.tx_to_guest.take_buf(total);
         let mut eth = EthernetFrame::new_unchecked(&mut buf);
@@ -798,5 +778,23 @@ impl NetStack {
             &ChecksumCapabilities::default(),
         );
         let _ = self.phy.tx_to_guest.push(buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::net::VirtioNetConfig;
+
+    #[test]
+    fn cached_dns_is_refreshed_on_demand_with_no_idle_wakeups() {
+        let mut stack = NetStack::new(VirtioNetConfig::default()).unwrap();
+        let stale = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        stack.set_dns_server(stale);
+        assert_eq!(stack.upstream_dns(), stale);
+        stack.last_dns_refresh -= DNS_REFRESH_INTERVAL;
+        assert!(stack.poll_timeout().is_none());
+        assert_eq!(stack.upstream_dns().port(), 53);
+        assert!(stack.last_dns_refresh.elapsed() < DNS_REFRESH_INTERVAL);
     }
 }

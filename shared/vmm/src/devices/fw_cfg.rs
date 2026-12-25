@@ -60,6 +60,9 @@ const FW_CFG_DMA_CTL_READ: u32 = 0x02;
 const FW_CFG_DMA_CTL_SKIP: u32 = 0x04;
 const FW_CFG_DMA_CTL_SELECT: u32 = 0x08;
 const FW_CFG_DMA_CTL_WRITE: u32 = 0x10;
+/// What a guest may ask for. The upper half is the selector.
+const FW_CFG_DMA_CTL_KNOWN: u32 =
+    0xffff_0000 | FW_CFG_DMA_CTL_READ | FW_CFG_DMA_CTL_SKIP | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE;
 
 // Register offsets inside the 24-byte MMIO window.
 const REG_DATA: u64 = 0x00;
@@ -71,6 +74,9 @@ const REG_DMA_LO: u64 = 0x14;
 const FW_CFG_MAX_FILE_PATH: usize = 56;
 /// Bounded chunk size for streaming DMA reads without whole-transfer host allocations.
 const FW_CFG_DMA_CHUNK_SIZE: usize = 64 * 1024;
+/// How far past the end of an entry one DMA read may go. That part is only zeros, and with a guest's RAM to fill
+/// it would hold the device, and the vCPU, for seconds.
+const FW_CFG_MAX_DMA_PADDING: usize = 32 * 1024 * 1024;
 static FW_CFG_ZERO_CHUNK: [u8; FW_CFG_DMA_CHUNK_SIZE] = [0u8; FW_CFG_DMA_CHUNK_SIZE];
 
 /// Callback invoked after a guest completes a DMA write to a writable `fw_cfg` file.
@@ -279,6 +285,13 @@ impl FwCfgInner {
         }
     }
 
+    /// Whether there is no such entry at all. QEMU's own numbers below the files always count as there, if
+    /// only empty: firmware asks for the size of a kernel on each start, whether it was given one or not, and
+    /// EDK2 waits for ever for a DMA that ends in an error.
+    fn is_missing(&self, selector: u16) -> bool {
+        selector >= FW_CFG_FILE_FIRST && !self.entries.contains_key(&selector)
+    }
+
     fn read_bytes(&mut self, dst: &mut [u8]) {
         let Some(entry) = self.entries.get(&self.cur_selector) else {
             return;
@@ -313,20 +326,23 @@ impl FwCfgInner {
         let address =
             u64::from_be_bytes([req[8], req[9], req[10], req[11], req[12], req[13], req[14], req[15]]);
 
-        if (control & FW_CFG_DMA_CTL_SELECT) != 0 {
-            self.select((control >> 16) as u16);
-        }
-
         let is_read = (control & FW_CFG_DMA_CTL_READ) != 0;
         let is_skip = (control & FW_CFG_DMA_CTL_SKIP) != 0;
         let is_write = (control & FW_CFG_DMA_CTL_WRITE) != 0;
 
-        let mut error = false;
+        // One thing at a time, and nothing this device doesn't know. Such a request changes nothing.
+        let valid = control & !FW_CFG_DMA_CTL_KNOWN == 0
+            && u8::from(is_read) + u8::from(is_skip) + u8::from(is_write) <= 1;
+        if valid && (control & FW_CFG_DMA_CTL_SELECT) != 0 {
+            self.select((control >> 16) as u16);
+        }
+
+        let mut error = !valid || self.is_missing(self.cur_selector);
         let mut queued = false;
-        if is_write {
-            if is_read || is_skip {
-                error = true;
-            } else if let Some(FwCfgEntry::Named(name)) = self.entries.get(&self.cur_selector)
+        if error {
+            // Only said, below.
+        } else if is_write {
+            if let Some(FwCfgEntry::Named(name)) = self.entries.get(&self.cur_selector)
                 && let Some(FwCfgFileEntry { data, on_write: Some(on_write), .. }) = self.files.get_mut(name)
             {
                 match self.cur_offset.checked_add(length) {
@@ -358,10 +374,16 @@ impl FwCfgInner {
             }
         } else if is_read {
             if length > 0 {
+                let left = self
+                    .entries
+                    .get(&self.cur_selector)
+                    .map_or(0, |entry| entry.source(&self.files).len().saturating_sub(self.cur_offset));
                 // Validate full `[address, address + length)` bounds before writing any bytes,
                 // then stream entry bytes and trailing zeros in bounded <= 64 KiB chunks so
                 // large `-kernel`/`-initrd` transfers succeed with O(64 KiB) host memory.
-                if mem.checked_offset(address, length).is_none() {
+                if length.saturating_sub(left) > FW_CFG_MAX_DMA_PADDING
+                    || mem.checked_offset(address, length).is_none()
+                {
                     error = true;
                 } else {
                     let mut written = 0usize;
@@ -757,6 +779,10 @@ impl MmioDevice for FwCfg {
         if queued {
             self.dispatch_callbacks();
         }
+    }
+
+    fn reset(&self) {
+        FwCfg::reset(self);
     }
 
     fn name(&self) -> &'static str {

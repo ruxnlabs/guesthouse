@@ -2,15 +2,16 @@
 //! Live macOS ARM64 Hypervisor.framework vCPU thread pool, creation/reset, and execution loop.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use guesthouse_hvf_sys::{Vcpu, VcpuConfig, VcpuExit, Vm, sys};
 
-use super::exit::{StepOutcome, handle_vcpu_exception};
+use super::exit::{OSLSR_EL1_RESET, StepOutcome, handle_vcpu_exception};
 use crate::mmio::MmioRouter;
 use crate::psci::{ExitReason, MPIDR_AFFINITY_MASK, PsciCoordinator, mpidr_for_vcpu};
+use crate::storage::last_saves::LastSaves;
 use crate::traits::{AccelStats, VcpuExitCounts, VmStatus};
 use crate::vcpu::{
     GuestPhysMap, RESET_CPSR_EL1H, RESET_CPSR_EL2H, RESET_SCTLR_EL1, StartGate, VcpuRunConfig, VmSyncState,
@@ -29,6 +30,8 @@ pub(super) struct VcpuLocalShadow {
     pub(super) has_tlbi: bool,
     pub(super) has_sme: bool,
     pub(super) exits: VcpuExitCounts,
+    /// How many `ISV=0` accesses the guest got an abort for.
+    pub(super) isv0_failures: u64,
     pub(super) last_sampled_gen: u64,
 }
 
@@ -55,12 +58,29 @@ impl Drop for VcpuStartGuard {
     }
 }
 
+/// What is to be saved at the end, once it is known.
+type SavesSlot = Arc<OnceLock<Arc<LastSaves>>>;
+
+/// What a shutdown does to the vCPUs, whoever asks for it: the guest, the host or a vCPU that failed. The time
+/// limit for the last saves starts here and not when the vCPUs have ended, as one may be waiting for a disk
+/// that never answers.
+fn on_shutdown(sync: Arc<VmSyncState>, saves: SavesSlot) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        if let Some(saves) = saves.get() {
+            saves.end_is_asked();
+        }
+        sync.wake_for_shutdown();
+        sync.kick_all_vcpus();
+    })
+}
+
 /// Manages all OS vCPU threads for a running Hypervisor.framework VM.
 pub struct VcpuManager {
     sync: Arc<VmSyncState>,
     psci: Arc<PsciCoordinator>,
     gate: Arc<StartGate>,
     handles: Mutex<Vec<(u32, JoinHandle<()>)>>,
+    last_saves: SavesSlot,
 }
 
 impl VcpuManager {
@@ -110,14 +130,9 @@ impl VcpuManager {
             ));
         }
 
-        let sync_kick = Arc::clone(&sync);
-        let psci = Arc::new(PsciCoordinator::new(
-            cfg.num_vcpus,
-            Arc::new(move || {
-                sync_kick.wake_for_shutdown();
-                sync_kick.kick_all_vcpus();
-            }),
-        ));
+        let last_saves = SavesSlot::default();
+        let on_shutdown = on_shutdown(Arc::clone(&sync), Arc::clone(&last_saves));
+        let psci = Arc::new(PsciCoordinator::new(cfg.num_vcpus, on_shutdown));
 
         let gate = Arc::new(StartGate::new());
 
@@ -160,7 +175,7 @@ impl VcpuManager {
         }
 
         let guard = VcpuStartGuard { gate: Arc::clone(&gate), released: false };
-        Ok((Self { sync, psci, gate, handles: Mutex::new(handles) }, guard))
+        Ok((Self { sync, psci, gate, handles: Mutex::new(handles), last_saves }, guard))
     }
 
     /// Synchronously pause all vCPUs and freeze guest virtual time.
@@ -171,6 +186,20 @@ impl VcpuManager {
     /// Resume all paused vCPUs and advance `vtimer_offset` by the paused interval.
     pub fn cont(&self) -> Result<(), String> {
         self.sync.cont()
+    }
+
+    /// Like [`Self::cont`], with `before_release` called once the offset is the new one and before any vCPU
+    /// runs, for those who share it with the guest.
+    pub fn cont_with(&self, before_release: impl FnOnce()) -> Result<(), String> {
+        self.sync.cont_with(before_release)
+    }
+
+    /// From the end on, whoever asks for it, `saves` has its time limit.
+    pub(crate) fn limit_the_end(&self, saves: Arc<LastSaves>) {
+        let _ = self.last_saves.set(Arc::clone(&saves));
+        if self.psci.is_shutting_down() {
+            saves.end_is_asked();
+        }
     }
 
     /// Trigger a VM-wide exit (used by `quit`, `reset`, or host signal handlers).
@@ -226,6 +255,26 @@ impl Drop for VcpuManager {
     }
 }
 
+/// A vCPU's handle, where others find it to kick that vCPU. Declared after the vCPU itself, so that on every
+/// way out of its thread nobody finds the handle any more when the vCPU is destroyed.
+struct RegisteredVcpu<'a> {
+    vcpu_idx: u32,
+    sync: &'a VmSyncState,
+}
+
+impl<'a> RegisteredVcpu<'a> {
+    fn new(sync: &'a VmSyncState, vcpu_idx: u32, hv_id: u64) -> Self {
+        sync.register_vcpu_id(vcpu_idx, hv_id);
+        Self { vcpu_idx, sync }
+    }
+}
+
+impl Drop for RegisteredVcpu<'_> {
+    fn drop(&mut self) {
+        self.sync.unregister_vcpu_id(self.vcpu_idx);
+    }
+}
+
 struct VcpuExitGuard<'a> {
     vcpu_idx: u32,
     sync: &'a VmSyncState,
@@ -234,7 +283,6 @@ struct VcpuExitGuard<'a> {
 
 impl Drop for VcpuExitGuard<'_> {
     fn drop(&mut self) {
-        self.sync.unregister_vcpu_id(self.vcpu_idx);
         self.sync.mark_exited(self.vcpu_idx);
         if thread::panicking() {
             self.psci.request_shutdown(ExitReason::Fatal(format!("vCPU {} thread panicked", self.vcpu_idx)));
@@ -260,27 +308,24 @@ fn vcpu_thread_main(
         return;
     }
 
-    let vcpu_res = init_hvf_vcpu(vcpu_idx, &vm, &cfg, &sync);
-    let (mut vcpu, mut shadow) = match vcpu_res {
-        Ok(pair) => {
-            sync.register_vcpu_id(vcpu_idx, pair.0.id());
-            if let Some(tel) = sync.telemetry(vcpu_idx) {
-                tel.tso_enabled.store(pair.1.tso_enabled, Ordering::Relaxed);
-            }
-            // Secondary vCPUs start `Off` (parked) so an immediate `stop()` never deadlocks.
-            if vcpu_idx != 0 {
-                sync.set_parked(vcpu_idx, true);
-            }
-            if !gate.finish_ok_and_wait_go() {
-                return;
-            }
-            pair
-        }
+    let (mut vcpu, mut shadow) = match init_hvf_vcpu(vcpu_idx, &vm, &cfg, &sync) {
+        Ok(pair) => pair,
         Err(err) => {
             gate.finish_err(err);
             return;
         }
     };
+    let registered = RegisteredVcpu::new(&sync, vcpu_idx, vcpu.id());
+    if let Some(tel) = sync.telemetry(vcpu_idx) {
+        tel.tso_enabled.store(shadow.tso_enabled, Ordering::Relaxed);
+    }
+    // Secondary vCPUs start `Off` (parked) so an immediate `stop()` never deadlocks.
+    if vcpu_idx != 0 {
+        sync.set_parked(vcpu_idx, true);
+    }
+    if !gate.finish_ok_and_wait_go() {
+        return;
+    }
 
     // Main vCPU lifecycle loop: handles boot, CPU_OFF -> CPU_ON hotplug, pause/resume, and exits.
     let mut after_cpu_off = vcpu_idx != 0;
@@ -394,6 +439,8 @@ fn vcpu_thread_main(
     }
 
     refresh_vcpu_telemetry(vcpu_idx, &vcpu, &mut shadow, &sync, sync.telemetry_sample_gen());
+    // In this order: from here on nobody kicks a handle that is about to go.
+    drop(registered);
     drop(vcpu);
 }
 
@@ -476,7 +523,7 @@ fn init_hvf_vcpu(
     sys::pre_resolve_optional_symbols();
 
     let mut shadow = VcpuLocalShadow {
-        oslsr_el1: 0,
+        oslsr_el1: OSLSR_EL1_RESET,
         tso_enabled: false,
         el2: cfg.el2,
         mpidr: effective_mpidr,
@@ -484,6 +531,7 @@ fn init_hvf_vcpu(
         has_tlbi: sys::has_invalidate_tlb_symbol(),
         has_sme: sys::has_sme_symbols(),
         exits: VcpuExitCounts::default(),
+        isv0_failures: 0,
         last_sampled_gen: 0,
     };
 
@@ -604,7 +652,7 @@ fn reset_vcpu_for_entry(
         shadow.tso_enabled = false;
     }
 
-    shadow.oslsr_el1 = 0;
+    shadow.oslsr_el1 = OSLSR_EL1_RESET;
     Ok(())
 }
 
@@ -634,6 +682,7 @@ mod tests {
             psci: Arc::new(PsciCoordinator::new(num_vcpus, Arc::new(|| {}))),
             gate: Arc::clone(&gate),
             handles: Mutex::new(handles),
+            last_saves: SavesSlot::default(),
         };
         (manager, VcpuStartGuard { gate, released: false })
     }
@@ -665,6 +714,46 @@ mod tests {
             };
             assert!(start(Err("bind".to_string())).is_err());
         });
+    }
+
+    #[test]
+    fn whoever_ends_the_machine_starts_the_time_limit_for_the_last_saves() {
+        use crate::psci::PSCI_0_2_FN_SYSTEM_OFF;
+
+        type End = fn(&PsciCoordinator);
+        let by_the_guest: End = |psci| drop(psci.handle_call(0, u64::from(PSCI_0_2_FN_SYSTEM_OFF), 0, 0, 0));
+        let by_the_host: End = |psci| psci.request_shutdown(ExitReason::Quit);
+        for end in [by_the_guest, by_the_host] {
+            let (sync, slot) = (Arc::new(VmSyncState::new(1, 0)), SavesSlot::default());
+            let psci = PsciCoordinator::new(1, on_shutdown(sync, Arc::clone(&slot)));
+            let saves = LastSaves::nothing();
+            assert!(slot.set(Arc::clone(&saves)).is_ok());
+            assert!(!saves.is_asked());
+            end(&psci);
+            assert!(saves.is_asked());
+        }
+        // Also if the end was asked for before anybody knew what there is to save.
+        let (vcpus, start_guard) = parked(1);
+        vcpus.request_shutdown(ExitReason::Quit);
+        let saves = LastSaves::nothing();
+        vcpus.limit_the_end(Arc::clone(&saves));
+        assert!(saves.is_asked());
+        drop(start_guard);
+    }
+
+    #[test]
+    fn nobody_finds_the_handle_of_a_vcpu_that_is_being_destroyed() {
+        struct Destroyed<'a>(&'a VmSyncState);
+        impl Drop for Destroyed<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.active_vcpu_ids().is_empty());
+            }
+        }
+        let sync = VmSyncState::new(1, 0);
+        // As in `vcpu_thread_main`, also when it returns early.
+        let _vcpu = Destroyed(&sync);
+        let _registered = RegisteredVcpu::new(&sync, 0, 7);
+        assert_eq!(sync.active_vcpu_ids(), [7]);
     }
 
     #[test]

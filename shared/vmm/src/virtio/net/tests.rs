@@ -2,7 +2,7 @@
 //! Unit tests for `virtio-net` and `NetStack`.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
 use std::thread;
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ fn build_guest_udp(
     buf
 }
 
-fn build_guest_tcp(
+pub(super) fn build_guest_tcp(
     src_mac: EthernetAddress,
     dst_mac: EthernetAddress,
     src_ip: Ipv4Address,
@@ -132,9 +132,12 @@ fn net_stack_dhcpv4_offer_ack_arp_reply_and_host_loopback_blocking() {
             67,
             &dhcp_bytes,
         );
+        let queued = build_guest_udp(GATEWAY_MAC, guest_mac, GATEWAY_IP, 8888, GUEST_IP, 9999, b"queued");
+        assert!(stack.phy.tx_to_guest.push_slice(&queued));
         stack.ingest_guest_frame(&frame);
         stack.poll();
 
+        assert_eq!(stack.pop_tx_to_guest().unwrap(), queued, "DHCP must preserve earlier frames");
         let reply_frame = stack.pop_tx_to_guest().expect("DHCP reply frame");
         let eth = EthernetFrame::new_checked(&reply_frame).unwrap();
         let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
@@ -317,6 +320,14 @@ fn net_stack_hostfwd_tcp_handshake_and_bidirectional_data() {
     }
     assert_eq!(guest_received, b"SSH-2.0-client\n");
 
+    // Idle application traffic is normal on SSH sessions whose peers answer keep-alives.
+    let (&id, proxy) = stack.tcp_proxies.iter_mut().next().unwrap();
+    let handle = proxy.handle;
+    proxy.last_activity -= Duration::from_secs(301);
+    stack.pump_guest_dirty_tcp_proxies();
+    stack.pump_one_tcp_proxy(id, false);
+    assert!(stack.tcp_proxies.contains_key(&id));
+
     // Guest sends reply banner "SSH-2.0-guest\n" back to host client!
     let guest_reply = build_guest_tcp(
         guest_mac,
@@ -344,9 +355,15 @@ fn net_stack_hostfwd_tcp_handshake_and_bidirectional_data() {
     let mut host_buf = [0u8; 64];
     let n = client.read(&mut host_buf).unwrap();
     assert_eq!(&host_buf[..n], b"SSH-2.0-guest\n");
+
+    // A closing connection is still subject to the 300-second timeout.
+    stack.sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle).close();
+    stack.tcp_proxies.get_mut(&id).unwrap().last_activity -= Duration::from_secs(301);
+    stack.pump_guest_dirty_tcp_proxies();
+    assert!(stack.tcp_proxies.is_empty());
 }
 
-fn build_arp_request(src_mac: EthernetAddress, spa: Ipv4Address, tpa: Ipv4Address) -> Vec<u8> {
+pub(super) fn build_arp_request(src_mac: EthernetAddress, spa: Ipv4Address, tpa: Ipv4Address) -> Vec<u8> {
     let arp = ArpRepr::EthernetIpv4 {
         operation: ArpOperation::Request,
         source_hardware_addr: src_mac,
@@ -377,6 +394,97 @@ fn build_dns_query(tx_id: u16, labels: &[&[u8]]) -> Vec<u8> {
     pkt.extend_from_slice(&1u16.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
     pkt
+}
+
+#[test]
+fn dns_switches_peers_on_a_reused_flow_and_limits_replies_to_the_mtu() {
+    let old = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let new = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut stack = NetStack::new(VirtioNetConfig { mtu: 1280, ..Default::default() }).unwrap();
+    let query = |stack: &mut NetStack, server: &UdpSocket, id: u16| {
+        let std::net::SocketAddr::V4(addr) = server.local_addr().unwrap() else { unreachable!() };
+        server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        stack.set_dns_server(addr);
+        let bytes = build_dns_query(id, &[b"example", b"org"]);
+        stack.ingest_guest_frame(&build_guest_udp(
+            EthernetAddress(DEFAULT_GUEST_MAC),
+            GATEWAY_MAC,
+            GUEST_IP,
+            50001,
+            DNS_IP,
+            53,
+            &bytes,
+        ));
+        let (n, from) = server.recv_from(&mut [0; 128]).unwrap();
+        assert_eq!(n, bytes.len());
+        from
+    };
+    let local = query(&mut stack, &old, 1);
+    assert_eq!(query(&mut stack, &new, 2), local);
+    let flow = stack.udp_flows.values().next().unwrap();
+    assert_eq!(flow.pending_dns_ids, [2]);
+    let receive = |stack: &mut NetStack| {
+        let mut events = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        }];
+        assert_eq!(stack.kq.wait(&mut events, Some(Duration::from_secs(1))), 1);
+        stack.dispatch_kevents(&events);
+    };
+    let mut response = build_dns_query(2, &[b"example", b"org"]);
+    response[2] |= 0x80;
+    response.resize(1280 - 20 - 8 + 1, 0);
+    new.send_to(&response, local).unwrap();
+    receive(&mut stack);
+    assert!(stack.tx_to_guest_is_empty());
+    assert_eq!(stack.tx_dropped_count(), 1);
+
+    assert_eq!(query(&mut stack, &new, 3), local);
+    response[1] = 3;
+    response.pop();
+    new.send_to(&response, local).unwrap();
+    receive(&mut stack);
+    let frame = stack.pop_tx_to_guest().unwrap();
+    assert_eq!(frame.len(), 14 + 1280);
+    assert_eq!(&frame[14 + 20 + 8..], response);
+}
+
+#[test]
+fn rx_requires_the_entire_header_and_frame_in_writable_guest_memory() {
+    use crate::layout::RAM_BASE;
+
+    let mem = GuestMemory::new(256 * 1024).unwrap();
+    let frame = [0x55; 32];
+    let mut chain = [
+        Descriptor { addr: RAM_BASE, len: 5, write: true },
+        Descriptor { addr: RAM_BASE + 5, len: 64, write: false },
+        Descriptor { addr: RAM_BASE + 128, len: 11, write: true },
+        Descriptor { addr: RAM_BASE + 256, len: 27, write: true },
+    ];
+    let canary = [0xa5; 300];
+    mem.write_bytes(RAM_BASE, &canary).unwrap();
+    assert_eq!(write_rx_chain(&mem, &chain[..2], &frame), 0);
+    assert_eq!(write_rx_chain(&mem, &chain, &frame), 0);
+    chain[3].len = 28;
+    chain[3].addr = u64::MAX - 2;
+    assert_eq!(write_rx_chain(&mem, &chain, &frame), 0);
+    let mut readback = [0u8; 300];
+    mem.read_bytes(RAM_BASE, &mut readback).unwrap();
+    assert_eq!(readback, canary);
+
+    chain[3].addr = RAM_BASE + 256;
+    assert_eq!(write_rx_chain(&mem, &chain, &frame), 44);
+    mem.read_bytes(RAM_BASE, &mut readback).unwrap();
+    let mut expected = canary;
+    expected[..5].fill(0);
+    expected[128..135].fill(0);
+    expected[135..139].copy_from_slice(&frame[..4]);
+    expected[256..284].copy_from_slice(&frame[4..]);
+    assert_eq!(readback, expected);
 }
 
 /// `T-NET-1`: oversized TX descriptor (`u32::MAX` or sum > `MAX_FRAME_LEN`) is dropped with
@@ -459,7 +567,7 @@ fn t_net_1_tx_oversized_dropped_and_arp_flood_bounded() {
 /// third-party UDP spoof dropping in `NetStack`.
 #[test]
 fn t_egress_1_virtio_net_egress_dns_and_udp_peer_pinning() {
-    use std::net::{IpAddr, UdpSocket};
+    use std::net::IpAddr;
 
     let guest_mac = EthernetAddress(DEFAULT_GUEST_MAC);
     let mock_dns = UdpSocket::bind("127.0.0.1:0").unwrap();

@@ -224,8 +224,8 @@ impl NetEngine {
                 if dst_ip == GW_IPV4 && self.is_carried_answer(src_port, dst_port, payload) {
                     return;
                 }
-                // Check hostfwd UDP reply (guest -> 10.0.2.2:ephemeral_port).
-                if dst_ip == GW_IPV4 && self.try_send_hostfwd_udp_reply(dst_port, payload) {
+                // Check hostfwd UDP reply (guest:guest_port -> 10.0.2.2:ephemeral_port).
+                if dst_ip == GW_IPV4 && self.try_send_hostfwd_udp_reply(src_port, dst_port, payload) {
                     return;
                 }
 

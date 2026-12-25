@@ -118,12 +118,10 @@ pub(super) fn process_buffered_lines<S>(
             break;
         };
 
-        let attached_fd = client.pending_fd.take();
-
         let line = match String::from_utf8(line_bytes) {
             Ok(s) => s,
             Err(err) => {
-                drop(attached_fd);
+                client.pending_fd = None;
                 let _ = client.queue_json(&json!({"ok": false, "error": format!("invalid utf-8: {err}")}));
                 client.close_after_write = true;
                 break;
@@ -131,10 +129,10 @@ pub(super) fn process_buffered_lines<S>(
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            drop(attached_fd);
             continue;
         }
 
+        let attached_fd = client.pending_fd.take();
         let req = match serde_json::from_str::<Value>(trimmed) {
             Ok(v) => v,
             Err(err) => {

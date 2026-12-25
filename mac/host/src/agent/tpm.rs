@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SOCKET_WAIT: Duration = Duration::from_secs(5);
+const SWTPM_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const MISSING_SWTPM_ERR: &str =
     "This machine has vTPM 2.0 enabled, but swtpm was not found (install with: brew install swtpm).";
 const MISSING_HELPER_SIGNED_ERR: &str = "This machine has vTPM 2.0 enabled, but guesthouse-kosm-helper was not found; refusing to run swtpm unconfined in a signed build.";
@@ -100,7 +101,8 @@ impl Agent {
             // launchd ends what is left in the agent's group when the agent ends, and the machine
             // would run on without its TPM.
             own_group: true,
-            grace: Grace::TERM,
+            // Escalate to SIGKILL after timeout so a wedged swtpm process is never left orphaned.
+            grace: Grace { kill_after: Some(SWTPM_STOP_TIMEOUT), ..Grace::TERM },
             ends: Ends::Collected,
             slot: None,
         }
@@ -213,5 +215,39 @@ mod tests {
         let no_swtpm = plan_swtpm_launch(None, Some(helper), state, sock, log, true)
             .expect_err("missing swtpm must error");
         assert!(no_swtpm.contains("swtpm was not found"), "{no_swtpm}");
+    }
+
+    #[test]
+    fn stop_tpm_escalates_to_sigkill_when_swtpm_ignores_sigterm() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let agent = Agent::new(crate::agent::pause::tests::config(dir.path().join("Machines")));
+        let run_dir = dir.path().join("Run/m");
+        fs::create_dir_all(&run_dir).unwrap();
+        let ready = run_dir.join("trapped");
+        fs::write(run_dir.join(security::TPM_SOCKET), b"").unwrap();
+
+        let swtpm = Helper {
+            program: Arc::new(|| Some("/bin/sh".into())),
+            args: vec!["-c".into(), format!("trap '' TERM; : > '{}'; exec sleep 30", ready.display()).into()],
+            ..agent.swtpm(&run_dir)
+        };
+        assert_eq!(swtpm.grace.kill_after, Some(SWTPM_STOP_TIMEOUT));
+        let pid = agent.start_helper(&swtpm).unwrap();
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < ready_deadline, "swtpm stub never installed SIGTERM trap");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Exercise stop_tpm directly with its configured SIGKILL escalation.
+        agent.stop_tpm(&run_dir);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while crate::process::is_running(&pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!crate::process::is_running(&pid), "swtpm ignoring SIGTERM must be killed via SIGKILL");
+        assert!(!run_dir.join(security::TPM_PID_FILE).exists());
+        assert!(!run_dir.join(security::TPM_SOCKET).exists());
     }
 }

@@ -238,6 +238,26 @@ impl CrbState {
         self.ctrl_start = 0;
     }
 
+    /// What the bytes of a register keep that a narrow write leaves out. Only what holds a value keeps any. The
+    /// others are commands, or bits that a 1 clears, and there the rest of the register must do nothing.
+    fn kept_by_narrow_write(&self, aligned_offset: u64) -> u32 {
+        match aligned_offset {
+            REG_CTRL_EXT_LO => self.ctrl_ext as u32,
+            REG_CTRL_EXT_HI => (self.ctrl_ext >> 32) as u32,
+            REG_CTRL_CANCEL => self.ctrl_cancel,
+            REG_CTRL_INT_ENABLE => self.ctrl_int_enable,
+            _ => 0,
+        }
+    }
+
+    fn write_data(&mut self, start: usize, bytes: &[u8]) {
+        if self.ctrl_start & CRB_CTRL_START_INVOKE != 0 {
+            self.next = Next::BeingWritten;
+        }
+        let n = TPM_CRB_DATA_BUFFER_SIZE.saturating_sub(start).min(bytes.len());
+        self.data_buffer[start..start + n].copy_from_slice(&bytes[..n]);
+    }
+
     fn read_reg32(&self, aligned_offset: u64, data_buffer_ipa: u64) -> u32 {
         match aligned_offset {
             REG_LOC_STATE => self.loc_state_reg(),
@@ -458,34 +478,34 @@ impl MmioDevice for TpmCrb {
             return;
         }
 
+        let bytes = value.to_le_bytes();
+        let bytes = &bytes[..n];
+
         // Fast path for data buffer (`0x080..0x1000`).
         if offset >= REG_DATA_BUFFER {
-            let mut st = self.state.lock().unwrap();
-            if st.ctrl_start & CRB_CTRL_START_INVOKE != 0 {
-                st.next = Next::BeingWritten;
-            }
-            let start = (offset - REG_DATA_BUFFER) as usize;
-            let avail = TPM_CRB_DATA_BUFFER_SIZE.saturating_sub(start).min(n);
-            for i in 0..avail {
-                st.data_buffer[start + i] = ((value >> (i * 8)) & 0xFF) as u8;
-            }
+            self.state.lock().unwrap().write_data((offset - REG_DATA_BUFFER) as usize, bytes);
             return;
         }
 
-        // Control register writes (`0x000..0x080`): handle 1/2/4-byte and split 8-byte writes.
+        // Control register writes (`0x000..0x080`) of any width, register by register. What reaches beyond
+        // them is the start of the data buffer.
         let mut actions = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
-            if n == 8 && offset.is_multiple_of(4) {
-                actions.push(self.apply_reg32_write(&mut st, offset, value as u32));
-                if offset + 4 < REG_DATA_BUFFER {
-                    actions.push(self.apply_reg32_write(&mut st, offset + 4, (value >> 32) as u32));
+            let end = offset + n as u64;
+            let mut reg = offset & !3;
+            while reg < end.min(REG_DATA_BUFFER) {
+                let mut new = st.kept_by_narrow_write(reg).to_le_bytes();
+                for (at, byte) in (reg..).zip(&mut new) {
+                    if (offset..end).contains(&at) {
+                        *byte = bytes[(at - offset) as usize];
+                    }
                 }
-            } else {
-                let shift = ((offset & 3) * 8) as u32;
-                let mask = if n >= 4 { u32::MAX } else { (1u32 << (n * 8)) - 1 };
-                let val32 = ((value as u32) & mask).wrapping_shl(shift);
-                actions.push(self.apply_reg32_write(&mut st, offset & !3, val32));
+                actions.push(self.apply_reg32_write(&mut st, reg, u32::from_le_bytes(new)));
+                reg += 4;
+            }
+            if end > REG_DATA_BUFFER {
+                st.write_data(0, &bytes[(REG_DATA_BUFFER - offset) as usize..]);
             }
         }
         for action in actions {

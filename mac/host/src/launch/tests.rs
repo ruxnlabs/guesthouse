@@ -115,5 +115,64 @@ fn share_env_sets_access_and_quarantine_flags() {
     assert!(env.contains(&("SHARE_ACCESS", "read-only-quarantine".into())));
 }
 
+#[test]
+fn long_native_helper_and_vmm_sockets_in_run_dir_are_validated_against_max_socket_path() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let disk = dir.path().join("disk.img");
+    let code = dir.path().join("code.fd");
+    let vars = dir.path().join("vars.fd");
+    std::fs::write(&disk, b"").unwrap();
+    std::fs::write(&code, b"").unwrap();
+    std::fs::write(&vars, b"").unwrap();
+
+    // Build a run_dir where legacy sockets (`control.sock` = 12 B, `clip.sock` = 9 B) fit within
+    // MAX_SOCKET_PATH (103), while `audio-sup.sock` (14 B) overflows by 1 byte (89 + 1 + 14 = 104).
+    let run_89 = PathBuf::from(format!("/{}", "a".repeat(88)));
+    assert_eq!(run_89.as_os_str().len(), 89);
+    let make_for_run_dir = |run_dir: &Path| Launch {
+        disk: disk.clone(),
+        firmware_code: code.clone(),
+        firmware_vars: vars.clone(),
+        run_dir: run_dir.to_path_buf(),
+        control_socket: run_dir.join("qmp.sock"),
+        input_socket: run_dir.join("input.sock"),
+        remote_socket: run_dir.join("remote.sock"),
+        clipboard_socket: run_dir.join("clip.sock"),
+        guest_agent_socket: run_dir.join("agent.sock"),
+        host_socket: run_dir.join("host.sock"),
+        host_control: run_dir.join("control.sock"),
+        ..launch()
+    };
+
+    let problem = make_for_run_dir(&run_89).problem().expect("audio-sup.sock (104 B) must fail validation");
+    assert!(problem.contains("audio-sup.sock"), "{problem}");
+    assert!(problem.contains("too long"), "{problem}");
+
+    // 88 + 1 + 14 = 103 == MAX_SOCKET_PATH fits cleanly for every native socket name.
+    let run_88 = PathBuf::from(format!("/{}", "a".repeat(87)));
+    assert_eq!(run_88.as_os_str().len(), 88);
+    assert_eq!(make_for_run_dir(&run_88).problem(), None);
+
+    // Every required native socket name is present in the validated list.
+    for required in [
+        "audio-sup.sock",
+        "dns-watch.sock",
+        "fsd-sup.sock",
+        "net-sup.sock",
+        "net-ctl.sock",
+        "usb-sup.sock",
+        "camera.sock",
+        "vmm.sock",
+        "mic.sock",
+        "vdec.sock",
+        "share.sock",
+    ] {
+        assert!(
+            validate::NATIVE_RUN_SOCKETS.contains(&required),
+            "missing {required} from NATIVE_RUN_SOCKETS"
+        );
+    }
+}
+
 #[path = "kosm_tests.rs"]
 mod kosm_tests;

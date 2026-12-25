@@ -1,9 +1,24 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Pre-launch validation and host file inventory for `Launch`.
 
-use super::{LINUX, Launch, MAX_SOCKET_PATH, ShareWay, WINDOWS, has_clipboard_port};
+use super::{LINUX, Launch, MAX_SOCKET_PATH, ShareWay, WEBDAV_SOCKET, WINDOWS, has_clipboard_port};
 use crate::extra_disks::DiskController;
 use std::path::{Path, PathBuf};
+
+/// Native VMM and helper sockets created under `run_dir` that must fit within `MAX_SOCKET_PATH`.
+pub(super) const NATIVE_RUN_SOCKETS: [&str; 11] = [
+    "audio-sup.sock",
+    "dns-watch.sock",
+    "fsd-sup.sock",
+    "net-sup.sock",
+    "net-ctl.sock",
+    "usb-sup.sock",
+    "camera.sock",
+    crate::vmm::NATIVE_CONTROL_SOCKET,
+    "mic.sock",
+    "vdec.sock",
+    WEBDAV_SOCKET,
+];
 
 /// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
 pub fn socket_problem(sockets: &[&Path]) -> Option<String> {
@@ -57,6 +72,9 @@ impl Launch {
         if let Some(tpm_socket) = &self.tpm_socket {
             sockets.push(tpm_socket);
         }
+        let native_sockets: Vec<PathBuf> =
+            NATIVE_RUN_SOCKETS.iter().map(|name| self.run_dir.join(name)).collect();
+        sockets.extend(native_sockets.iter());
         let sockets: Vec<&Path> = sockets.into_iter().map(PathBuf::as_path).collect();
         if let Some(problem) = socket_problem(&sockets) {
             return Some(problem);

@@ -6,9 +6,9 @@ mod cow;
 pub(crate) mod held_disk;
 #[cfg(target_os = "linux")]
 mod host_drive;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod last_saves;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lock;
 pub(crate) mod look;
 #[cfg(any(target_os = "linux", windows))]
@@ -37,10 +37,12 @@ use std::sync::Arc;
 
 #[cfg(unix)]
 use crate::os::open_nofollow;
-// For a file that only one VM may write. Windows keeps the others out, elsewhere nobody does yet.
+// For a file that only one VM may write. Windows keeps the others out by itself, elsewhere it takes a lock.
 #[cfg(not(windows))]
 pub(crate) use crate::os::open_nofollow as open_own;
 use crate::os::{FileExt, IoVec};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use lock::claim_alone;
 #[cfg(windows)]
 pub(crate) use share::open_claimed as open_own;
 
@@ -94,8 +96,7 @@ pub(super) fn check_raw_file(file: &File, size: u64) -> io::Result<()> {
 }
 
 /// The raw image at `path`, checked on the descriptor that then serves the guest, so the file can't be
-/// another one by then. On Linux and Windows it is claimed for as long as it is open, so nobody else writes
-/// to it.
+/// another one by then. It is claimed for as long as it is open, so nobody else writes to it.
 fn open_image(path: &Path, read_only: bool) -> io::Result<File> {
     if has_qcow2_extension(path) {
         return Err(unsupported_qcow2());
@@ -111,7 +112,7 @@ fn open_image(path: &Path, read_only: bool) -> io::Result<File> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "disk image must be a regular file"));
     }
     check_raw_file(&file, meta.len())?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     lock::claim(&file, read_only)?;
     Ok(file)
 }

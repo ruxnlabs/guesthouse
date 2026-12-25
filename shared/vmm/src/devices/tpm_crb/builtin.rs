@@ -34,8 +34,7 @@ pub(super) struct BuiltinTpm2State {
     pub(super) context_counter: u64,
     pub(super) loaded_objects: BTreeMap<u32, LoadedObject>,
     pub(super) sessions: BTreeMap<u32, AuthSession>,
-    /// Those whose contexts the guest keeps, and the number of the one that is good. Only counted with a file,
-    /// see `keeper`.
+    /// Those whose contexts the guest keeps, and the number of the one that is good.
     pub(super) saved_sessions: BTreeMap<u32, u64>,
     /// What outlives the VMM, if there is a file for it.
     pub(super) keeper: Option<Keeper>,
@@ -153,9 +152,14 @@ impl BuiltinTpm2State {
         let ht = if session_type == TPM_SE_HMAC { TPM_HT_HMAC_SESSION } else { TPM_HT_POLICY_SESSION };
         let base = ht << 24;
         for slot in 0..(TPM_MAX_ACTIVE_SESSIONS as u32) {
-            let h = base | slot;
-            if !self.sessions.contains_key(&h) && !self.saved_sessions.contains_key(&h) {
-                return Ok(h);
+            let hmac_h = (TPM_HT_HMAC_SESSION << 24) | slot;
+            let policy_h = (TPM_HT_POLICY_SESSION << 24) | slot;
+            if !self.sessions.contains_key(&hmac_h)
+                && !self.saved_sessions.contains_key(&hmac_h)
+                && !self.sessions.contains_key(&policy_h)
+                && !self.saved_sessions.contains_key(&policy_h)
+            {
+                return Ok(base | slot);
             }
         }
         Err(TPM_RC_SESSION_MEMORY)
@@ -180,6 +184,7 @@ impl BuiltinTpm2State {
                 self.reset_count = self.reset_count.wrapping_add(1);
                 self.loaded_objects.clear();
                 self.sessions.clear();
+                self.saved_sessions.clear();
                 self.null_seed.copy_from_slice(&fresh[0..32]);
                 self.boot_context_key.copy_from_slice(&fresh[32..64]);
                 Ok((None, Vec::new()))
@@ -194,6 +199,8 @@ impl BuiltinTpm2State {
                 self.restart_count = self.restart_count.wrapping_add(1);
                 self.loaded_objects.clear();
                 self.sessions.clear();
+                // Their contexts are under the old seed, so they can't come back.
+                self.saved_sessions.clear();
                 self.null_seed = fresh_null;
                 Ok((None, Vec::new()))
             }
@@ -353,18 +360,27 @@ impl BuiltinTpm2State {
                     TPM_HT_NV_INDEX => self.nv_handles().into_iter().filter(|&h| h >= prop).collect(),
                     TPM_HT_TRANSIENT => self.loaded_objects.keys().copied().filter(|&h| h >= prop).collect(),
                     // As the specification has it, these two mean the loaded and the saved ones. A guest that
-                    // has lost a context finds the session here and can flush it.
-                    TPM_HT_HMAC_SESSION if self.keeper.is_some() => {
-                        self.sessions.keys().copied().filter(|h| h & 0xFF_FFFF >= prop & 0xFF_FFFF).collect()
+                    // has lost a context finds the session here and can flush it. Order by the low 24-bit
+                    // slot index so mixed HMAC and policy sessions paginate without gaps or repeats.
+                    TPM_HT_HMAC_SESSION => {
+                        let mut hs: Vec<u32> = self
+                            .sessions
+                            .keys()
+                            .copied()
+                            .filter(|h| h & 0xFF_FFFF >= prop & 0xFF_FFFF)
+                            .collect();
+                        hs.sort_by_key(|h| h & 0xFF_FFFF);
+                        hs
                     }
-                    TPM_HT_POLICY_SESSION if self.keeper.is_some() => self
-                        .saved_sessions
-                        .keys()
-                        .copied()
-                        .filter(|h| h & 0xFF_FFFF >= prop & 0xFF_FFFF)
-                        .collect(),
-                    TPM_HT_HMAC_SESSION | TPM_HT_POLICY_SESSION => {
-                        self.sessions.keys().copied().filter(|&h| (h >> 24) == ht && h >= prop).collect()
+                    TPM_HT_POLICY_SESSION => {
+                        let mut hs: Vec<u32> = self
+                            .saved_sessions
+                            .keys()
+                            .copied()
+                            .filter(|h| h & 0xFF_FFFF >= prop & 0xFF_FFFF)
+                            .collect();
+                        hs.sort_by_key(|h| h & 0xFF_FFFF);
+                        hs
                     }
                     _ => Vec::new(),
                 };

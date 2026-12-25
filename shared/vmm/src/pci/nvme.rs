@@ -893,6 +893,7 @@ impl PciDevice for NvmePci {
         if trigger_flr {
             let _life = self.core.lifecycle();
             self.core.end_queues(true);
+            self.core.msix.reset();
         }
     }
 

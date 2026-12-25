@@ -73,6 +73,11 @@ impl Agent {
         };
         for file in [
             PID_FILE,
+            "camera.sock",
+            crate::vmm::NATIVE_CONTROL_SOCKET,
+            crate::vmm::NATIVE_PID_FILE,
+            crate::vmm::BACKEND_MARKER_FILE,
+            "serial.sock",
             launch::INPUT_RING_FILE,
             launch::INPUT_WAKE_FILE,
             input_ring::KOSM_BUS_INPUT_SHM_FILE,
@@ -105,5 +110,43 @@ impl Agent {
             self.end_vdec(id, run_dir);
             self.stop_host(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::pause;
+
+    #[test]
+    fn clear_up_removes_native_vmm_sockets_markers_and_serial_sock_while_keeping_log() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let folder = machines.join("m");
+        let run_dir = store::run_folder(&machines, "m");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let removed = [
+            PID_FILE,
+            "camera.sock",
+            crate::vmm::NATIVE_CONTROL_SOCKET,
+            crate::vmm::NATIVE_PID_FILE,
+            crate::vmm::BACKEND_MARKER_FILE,
+            "serial.sock",
+        ];
+        for name in removed {
+            fs::write(run_dir.join(name), b"leftover").unwrap();
+        }
+        let log = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
+        fs::write(&log, b"guesthouse-vmm: exited\n").unwrap();
+
+        let agent = Agent::new(pause::tests::config(machines));
+        agent.clear_up("m", 1, &run_dir, false, || {});
+
+        for name in removed {
+            assert!(!run_dir.join(name).exists(), "{name} should be removed by clear_up");
+        }
+        assert!(log.is_file(), "vmm.log must be preserved for post-mortem diagnostics");
     }
 }

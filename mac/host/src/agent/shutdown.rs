@@ -13,6 +13,14 @@ use crate::{guest_channel, vmm};
 /// boots in between, which takes far longer than this allows for.
 const GUEST_RESTARTS_MOST: usize = 5;
 const GUEST_RESTARTS_WINDOW: Duration = Duration::from_secs(60);
+/// How long after `SIGKILL` to wait for the exit watcher to collect the VMM before marking stalled.
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Sends `SIGKILL` to `pid`, but only if its PID and start time still identify the same process.
+fn kill_verified(pid: &process::Pid) -> bool {
+    // SAFETY: `kill` has no memory effects; `is_running` verified both PID and start time.
+    process::is_running(pid) && unsafe { libc::kill(pid.pid, libc::SIGKILL) } == 0
+}
 
 /// Who a guest is asked to power off by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,20 +194,44 @@ impl Agent {
         }
     }
 
-    /// Force off: VMM `quit`, then SIGTERM if the process is still there.
+    /// Force off: VMM `quit`, then SIGTERM, then PID-verified SIGKILL if the process is still there.
     fn quit(&self, id: &str, ticket: u64) {
+        self.quit_with_waits(id, ticket, QUIT_WAIT, TERM_WAIT, KILL_WAIT);
+    }
+
+    fn quit_with_waits(
+        &self,
+        id: &str,
+        ticket: u64,
+        quit_wait: Duration,
+        term_wait: Duration,
+        kill_wait: Duration,
+    ) {
         if let Err(error) = vmm::control_for_socket(&self.control_socket(id)).quit() {
             eprintln!("guesthouse-agent: {id}: quit: {error}");
         }
-        if self.wait_while(id, ticket, QUIT_WAIT) {
+        if self.wait_while(id, ticket, quit_wait) {
             return;
         }
-        let pid = lock(&self.shared.slots).get(id).and_then(|slot| slot.pid.clone());
-        if let Some(pid) = pid {
+        let current_pid = || {
+            lock(&self.shared.slots)
+                .get(id)
+                .filter(|slot| slot.ticket == ticket && matches!(slot.status(), Status::ShuttingDown { .. }))
+                .and_then(|slot| slot.pid.clone())
+        };
+        if let Some(pid) = current_pid() {
             eprintln!("guesthouse-agent: {id}: still there after quit, sending SIGTERM to {}", pid.pid);
             process::terminate(&pid);
         }
-        if !self.wait_while(id, ticket, TERM_WAIT) {
+        if self.wait_while(id, ticket, term_wait) {
+            return;
+        }
+        if let Some(pid) = current_pid()
+            && kill_verified(&pid)
+        {
+            eprintln!("guesthouse-agent: {id}: still there after SIGTERM, sending SIGKILL to {}", pid.pid);
+        }
+        if !self.wait_while(id, ticket, kill_wait) {
             self.stall(id, ticket);
         }
     }
@@ -304,5 +336,83 @@ mod tests {
         assert!(there);
         assert!(after_failed_restart(false, None, false).1.reason().is_some());
         assert_eq!(after_failed_restart(false, Some("Snapshots/lock"), true).1, Status::Stopped);
+    }
+
+    #[test]
+    fn term_wait_exceeds_vmm_last_saves_limit() {
+        let vmm_last_saves =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../shared/vmm/src/storage/last_saves.rs");
+        let source = fs::read_to_string(vmm_last_saves).unwrap();
+        let limit_secs: u64 = source
+            .lines()
+            .find_map(|line| {
+                let rest = line.trim().strip_prefix("pub const LIMIT: Duration = Duration::from_secs(")?;
+                rest.strip_suffix(");")?.parse().ok()
+            })
+            .expect("parse LastSaves::LIMIT from shared/vmm/src/storage/last_saves.rs");
+        let limit = Duration::from_secs(limit_secs);
+        assert!(
+            TERM_WAIT >= limit + Duration::from_secs(2),
+            "TERM_WAIT ({TERM_WAIT:?}) must exceed LastSaves::LIMIT ({limit:?}) by at least 2 s"
+        );
+        assert!(
+            QUIT_WAIT + TERM_WAIT >= limit + Duration::from_secs(5),
+            "total force-off wait ({:?}) must exceed LastSaves::LIMIT ({limit:?}) by at least 5 s",
+            QUIT_WAIT + TERM_WAIT
+        );
+    }
+
+    #[test]
+    fn force_off_escalates_to_verified_sigkill_after_term_wait() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let ready = dir.path().join("trapped");
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &format!("trap '' TERM; : > '{}'; exec sleep 30", ready.display())])
+            .spawn()
+            .unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(Instant::now() < ready_deadline, "child never installed SIGTERM trap");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid = process::identify(child.id() as i32).unwrap();
+
+        // Wrong start time must never be killed.
+        let stale = process::Pid { pid: pid.pid, started: "1.000000".into() };
+        assert!(!kill_verified(&stale));
+        assert!(process::is_running(&pid));
+
+        let agent = Agent::new(pause::tests::config(dir.path().join("Machines")));
+        let (run, ticket) = {
+            let mut slots = lock(&agent.shared.slots);
+            let slot = slots.entry("m".into()).or_default();
+            slot.run = 1;
+            slot.ticket = 7;
+            slot.status = Some(Status::ShuttingDown { stalled: false });
+            slot.pid = Some(pid.clone());
+            (slot.run, slot.ticket)
+        };
+
+        let watcher_agent = agent.clone();
+        let watcher = thread::spawn(move || {
+            let status = child.wait().unwrap();
+            watcher_agent.apply("m", Some(run), Event::Exited(Ending::new(false, "killed")));
+            status
+        });
+
+        agent.quit_with_waits(
+            "m",
+            ticket,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        );
+
+        let exit_status = watcher.join().unwrap();
+        assert_eq!(exit_status.signal(), Some(libc::SIGKILL));
+        assert_eq!(lock(&agent.shared.slots)["m"].status(), Status::Stopped);
     }
 }

@@ -22,8 +22,80 @@ use guesthouse_kosm_bus_proto::{
     dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire, net_rx_queue, net_rx_ring_offset,
     net_tx_queue, net_tx_ring_offset,
 };
+use std::mem::{align_of, offset_of, size_of};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const _: () = {
+    assert!(size_of::<KosmNetDesc>() == 32);
+    assert!(align_of::<KosmNetDesc>() == align_of::<AtomicU64>());
+    assert!(offset_of!(KosmNetDesc, data_off) == 0);
+    assert!(offset_of!(KosmNetDesc, data_len) == 4);
+    assert!(offset_of!(KosmNetDesc, arena_next) == 8);
+    assert!(offset_of!(KosmNetDesc, flags) == 12);
+    assert!(offset_of!(KosmNetDesc, hdr_len) == 14);
+    assert!(offset_of!(KosmNetDesc, csum_start) == 16);
+    assert!(offset_of!(KosmNetDesc, csum_offset) == 18);
+    assert!(offset_of!(KosmNetDesc, gso_size) == 20);
+    assert!(offset_of!(KosmNetDesc, _pad) == 22);
+    assert!(offset_of!(KosmNetDesc, _reserved) == 24);
+};
+
+/// Atomically snapshots a 32-byte, 8-byte-aligned `KosmNetDesc` from guest-writable SHM
+/// without non-atomic data-race UB.
+///
+/// # Safety
+/// `ptr` must be 8-byte aligned and point to 32 readable bytes inside a live mapped SHM region.
+#[inline]
+unsafe fn atomic_read_net_desc(ptr: *const u8) -> KosmNetDesc {
+    debug_assert!((ptr as usize).is_multiple_of(align_of::<AtomicU64>()));
+    let mut raw = [0u8; 32];
+    let words = ptr.cast::<u64>().cast_mut();
+    for i in 0..4 {
+        // SAFETY: Caller guarantees `ptr` is 8-byte aligned and valid for 32 SHM bytes.
+        let word = unsafe { AtomicU64::from_ptr(words.add(i)).load(Ordering::Relaxed) };
+        raw[i * 8..(i + 1) * 8].copy_from_slice(&word.to_ne_bytes());
+    }
+    KosmNetDesc {
+        data_off: u32::from_ne_bytes(raw[0..4].try_into().unwrap()),
+        data_len: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+        arena_next: u32::from_ne_bytes(raw[8..12].try_into().unwrap()),
+        flags: u16::from_ne_bytes(raw[12..14].try_into().unwrap()),
+        hdr_len: u16::from_ne_bytes(raw[14..16].try_into().unwrap()),
+        csum_start: u16::from_ne_bytes(raw[16..18].try_into().unwrap()),
+        csum_offset: u16::from_ne_bytes(raw[18..20].try_into().unwrap()),
+        gso_size: u16::from_ne_bytes(raw[20..22].try_into().unwrap()),
+        _pad: u16::from_ne_bytes(raw[22..24].try_into().unwrap()),
+        _reserved: u64::from_ne_bytes(raw[24..32].try_into().unwrap()),
+    }
+}
+
+/// Atomically writes a 32-byte, 8-byte-aligned `KosmNetDesc` into guest-writable SHM
+/// without non-atomic data-race UB.
+///
+/// # Safety
+/// `ptr` must be 8-byte aligned and point to 32 writable bytes inside a live mapped SHM region.
+#[inline]
+unsafe fn atomic_write_net_desc(ptr: *mut u8, desc: KosmNetDesc) {
+    debug_assert!((ptr as usize).is_multiple_of(align_of::<AtomicU64>()));
+    let mut raw = [0u8; 32];
+    raw[0..4].copy_from_slice(&desc.data_off.to_ne_bytes());
+    raw[4..8].copy_from_slice(&desc.data_len.to_ne_bytes());
+    raw[8..12].copy_from_slice(&desc.arena_next.to_ne_bytes());
+    raw[12..14].copy_from_slice(&desc.flags.to_ne_bytes());
+    raw[14..16].copy_from_slice(&desc.hdr_len.to_ne_bytes());
+    raw[16..18].copy_from_slice(&desc.csum_start.to_ne_bytes());
+    raw[18..20].copy_from_slice(&desc.csum_offset.to_ne_bytes());
+    raw[20..22].copy_from_slice(&desc.gso_size.to_ne_bytes());
+    raw[22..24].copy_from_slice(&desc._pad.to_ne_bytes());
+    raw[24..32].copy_from_slice(&desc._reserved.to_ne_bytes());
+    let words = ptr.cast::<u64>();
+    for i in 0..4 {
+        let word = u64::from_ne_bytes(raw[i * 8..(i + 1) * 8].try_into().unwrap());
+        // SAFETY: Caller guarantees `ptr` is 8-byte aligned and valid for 32 SHM bytes.
+        unsafe { AtomicU64::from_ptr(words.add(i)).store(word, Ordering::Relaxed) };
+    }
+}
 
 /// Zero-copy SHM backing view shared by `NetTxRings` and `NetRxRings` for both in-process
 /// (`ShmRegion`) and out-of-process helper (`MappedNetShm`) modes.
@@ -162,7 +234,13 @@ struct TxQueueState {
     arena_off: usize,
     arena_size: u32,
     msix_vector: u32,
+    // Host-private authoritative cursors and epoch (never reloaded from guest-writable BAR 4).
+    tx_tail: u64,
+    epoch: u32,
     last_arena_tail: u32,
+    /// Set when guest `head` violates monotonic ring capacity (`avail > cap`, including backward
+    /// cursor rewinds). Cleared only on explicit `reset_all()`.
+    desynced: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +252,9 @@ struct RxQueueState {
     arena_off: usize,
     arena_size: u32,
     msix_vector: u32,
+    // Host-private authoritative cursors and epoch (never reloaded from guest-writable BAR 4).
+    rx_head: u64,
+    epoch: u32,
     arena_head: u32,
     pending_irqs: usize,
     stalled: bool,
@@ -251,7 +332,10 @@ impl NetRingSet {
                 arena_off: tx_arena as usize,
                 arena_size,
                 msix_vector: u32::from(KOSM_BUS_MSIX_NET_TX_BASE) + q,
+                tx_tail: 0,
+                epoch: 1,
                 last_arena_tail: 0,
+                desynced: false,
             });
 
             rx.push(RxQueueState {
@@ -262,6 +346,8 @@ impl NetRingSet {
                 arena_off: rx_arena as usize,
                 arena_size,
                 msix_vector: u32::from(KOSM_BUS_MSIX_NET_RX_BASE) + q,
+                rx_head: 0,
+                epoch: 1,
                 arena_head: 0,
                 pending_irqs: 0,
                 stalled: false,
@@ -302,15 +388,15 @@ impl NetTxRings {
         self.shm.ring_hdr_at(self.tx[q].ring_off)
     }
 
-    /// Reads one `KosmNetDesc` by value from shared memory (eliminating TOCTOU).
+    /// Reads one `KosmNetDesc` atomically by value from shared memory (eliminating TOCTOU and data-race UB).
     #[inline]
     fn read_desc(&self, desc_base_off: usize, index: u64) -> KosmNetDesc {
         let slot = (index & self.mask) as usize;
         let off = desc_base_off + slot * size_of::<KosmNetDesc>();
         let ptr = self.shm.ptr_at(off, size_of::<KosmNetDesc>()).expect("net desc slot within SHM bounds");
-        // SAFETY: `desc_base_off` is 64-byte aligned, `KosmNetDesc` is 32 B / 8 B aligned
-        // plain-old-data, and volatile read snapshots the guest descriptor without aliasing.
-        unsafe { std::ptr::read_volatile(ptr.cast::<KosmNetDesc>()) }
+        // SAFETY: `desc_base_off` is 64-byte aligned, `KosmNetDesc` is 32 B / 8 B aligned,
+        // and `ptr_at` verified the 32-byte range lies within mapped SHM.
+        unsafe { atomic_read_net_desc(ptr) }
     }
 
     /// Whether the guest is held, which then neither sends nor answers. Only Windows' VMM says so. On the other
@@ -334,10 +420,12 @@ impl NetTxRings {
             dekker_mark_sleeping(&hdr.cons_sleeping);
         }
         for q in 0..self.tx.len() {
+            if self.tx[q].desynced {
+                continue;
+            }
             let hdr = self.tx_hdr(q);
             let head = hdr.head.load(Ordering::Acquire);
-            let tail = hdr.tail.load(Ordering::Relaxed);
-            if head != tail {
+            if head != self.tx[q].tx_tail {
                 self.clear_tx_sleeping();
                 return true;
             }
@@ -351,7 +439,11 @@ impl NetTxRings {
             let tx_ring = self.tx[q].ring_off as u32;
             let q_u32 = self.tx[q].q;
             let tx_q = net_tx_queue(q_u32).expect("valid tx queue");
-            let prev_tx_epoch = self.tx_hdr(q).epoch.load(Ordering::Relaxed);
+            let next_tx_epoch = self.tx[q].epoch.wrapping_add(1).max(1);
+            self.tx[q].epoch = next_tx_epoch;
+            self.tx[q].tx_tail = 0;
+            self.tx[q].last_arena_tail = 0;
+            self.tx[q].desynced = false;
 
             init_net_ring_shm(
                 &self.shm,
@@ -360,8 +452,7 @@ impl NetTxRings {
                 (KOSM_BUS_MSIX_NET_TX_BASE as u32 + q_u32) as u16,
                 true,
             );
-            self.tx_hdr(q).epoch.store(prev_tx_epoch.wrapping_add(1).max(1), Ordering::Release);
-            self.tx[q].last_arena_tail = 0;
+            self.tx_hdr(q).epoch.store(next_tx_epoch, Ordering::Release);
         }
     }
 
@@ -424,10 +515,13 @@ impl NetTxRings {
         F: FnMut(TxFrameMeta, usize, &mut dyn FnMut(&mut [u8])) -> TxDrainAction,
     {
         let qs = self.tx[q];
+        if qs.desynced {
+            return (0, false);
+        }
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
         let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
 
-        let mut tail = hdr.tail.load(Ordering::Relaxed);
+        let mut tail = qs.tx_tail;
         let head = hdr.head.load(Ordering::Acquire);
         let avail = head.wrapping_sub(tail);
         if avail == 0 {
@@ -435,9 +529,11 @@ impl NetTxRings {
         }
 
         if avail > self.cap {
-            // Untrusted guest ring desync: skip safely to `head` and count drop.
+            // Untrusted guest cursor desync (backward rewind or forward overrun): keep private
+            // `tx_tail` intact, drop, publish authoritative `tail`, and wait for `reset_all()`.
+            self.tx[q].desynced = true;
             ctrl.drops.fetch_add(1, Ordering::Relaxed);
-            hdr.tail.store(head, Ordering::Release);
+            hdr.tail.store(tail, Ordering::Release);
             return (0, false);
         }
 
@@ -511,9 +607,10 @@ impl NetTxRings {
             return (0, stopped);
         }
 
+        self.tx[q].tx_tail = tail;
         self.tx[q].last_arena_tail = new_arena_tail;
 
-        // Publish arena cursor and descriptor tail once per drained batch.
+        // Publish arena cursor and descriptor tail once per drained batch (output stores only).
         ctrl.arena_tail.store(new_arena_tail, Ordering::Release);
         if good_packets > 0 {
             ctrl.packets.fetch_add(good_packets, Ordering::Relaxed);
@@ -546,15 +643,15 @@ impl NetRxRings {
         self.shm.ring_hdr_at(self.rx[q].ring_off)
     }
 
-    /// Writes one `KosmNetDesc` into a host-owned RX ring slot before publishing `head`.
+    /// Writes one `KosmNetDesc` atomically into a host-owned RX ring slot before publishing `head`.
     #[inline]
     fn write_desc(&self, desc_base_off: usize, index: u64, desc: KosmNetDesc) {
         let slot = (index & self.mask) as usize;
         let off = desc_base_off + slot * size_of::<KosmNetDesc>();
         let ptr = self.shm.ptr_at(off, size_of::<KosmNetDesc>()).expect("net desc slot within SHM bounds");
-        // SAFETY: `off` is within mapped SHM and 8-byte aligned; host is sole writer before
-        // `rx_hdr.head` release store.
-        unsafe { std::ptr::write_volatile(ptr.cast::<KosmNetDesc>(), desc) };
+        // SAFETY: `off` is within mapped SHM and 8-byte aligned; atomic stores avoid data-race UB
+        // even if a hostile guest concurrently touches the slot before `rx_hdr.head` is published.
+        unsafe { atomic_write_net_desc(ptr, desc) };
     }
 
     /// Clears `prod_sleeping` on RX queue `q` when an RX replenish doorbell arrives.
@@ -571,7 +668,12 @@ impl NetRxRings {
             let rx_ring = self.rx[q].ring_off as u32;
             let q_u32 = self.rx[q].q;
             let rx_q = net_rx_queue(q_u32).expect("valid rx queue");
-            let prev_rx_epoch = self.rx_hdr(q).epoch.load(Ordering::Relaxed);
+            let next_rx_epoch = self.rx[q].epoch.wrapping_add(1).max(1);
+            self.rx[q].epoch = next_rx_epoch;
+            self.rx[q].rx_head = 0;
+            self.rx[q].arena_head = 0;
+            self.rx[q].pending_irqs = 0;
+            self.rx[q].stalled = false;
 
             init_net_ring_shm(
                 &self.shm,
@@ -580,11 +682,7 @@ impl NetRxRings {
                 (KOSM_BUS_MSIX_NET_RX_BASE as u32 + q_u32) as u16,
                 false,
             );
-            self.rx_hdr(q).epoch.store(prev_rx_epoch.wrapping_add(1).max(1), Ordering::Release);
-
-            self.rx[q].arena_head = 0;
-            self.rx[q].pending_irqs = 0;
-            self.rx[q].stalled = false;
+            self.rx_hdr(q).epoch.store(next_rx_epoch, Ordering::Release);
         }
     }
 
@@ -601,9 +699,8 @@ impl NetRxRings {
             return false;
         };
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
-        let head = hdr.head.load(Ordering::Relaxed);
         let tail = hdr.tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= self.cap {
+        if qs.rx_head.wrapping_sub(tail) >= self.cap {
             return false;
         }
         let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
@@ -640,11 +737,11 @@ impl NetRxRings {
         let aligned = align_arena_len(frame_len).ok_or(())?;
 
         let qs = self.rx[q];
+        let head = qs.rx_head;
 
-        let (head, data_off, arena_next, wrapped) = loop {
+        let (data_off, arena_next, wrapped) = loop {
             let hdr = self.shm.ring_hdr_at(qs.ring_off);
             let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
-            let head = hdr.head.load(Ordering::Relaxed);
             let tail = hdr.tail.load(Ordering::Acquire);
             let used = head.wrapping_sub(tail);
             if used < self.cap {
@@ -652,7 +749,7 @@ impl NetRxRings {
                 if let Some((data_off, arena_next, wrapped)) =
                     alloc_arena_slot(qs.arena_head, arena_tail, qs.arena_size, aligned)
                 {
-                    break (head, data_off, arena_next, wrapped);
+                    break (data_off, arena_next, wrapped);
                 }
             }
 
@@ -704,11 +801,13 @@ impl NetRxRings {
         };
         self.write_desc(qs.desc_base_off, head, desc);
 
+        let next_head = head.wrapping_add(1);
+        self.rx[q].rx_head = next_head;
         self.rx[q].arena_head = arena_next;
         self.rx[q].pending_irqs += 1;
         self.rx[q].stalled = false;
 
-        hdr.head.store(head.wrapping_add(1), Ordering::Release);
+        hdr.head.store(next_head, Ordering::Release);
         ctrl.packets.fetch_add(1, Ordering::Relaxed);
         ctrl.bytes.fetch_add(frame_len as u64, Ordering::Relaxed);
 
@@ -834,3 +933,6 @@ pub(crate) fn alloc_arena_slot(
         if end < arena_tail { Some((arena_head, end, false)) } else { None }
     }
 }
+
+#[cfg(test)]
+mod tests;

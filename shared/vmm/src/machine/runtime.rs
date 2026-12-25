@@ -2,10 +2,11 @@
 //! Live Apple Silicon Hypervisor.framework virtual machine assembly, control target,
 //! signal handling, and clean teardown.
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ use crate::layout::{
     IPA_BITS, IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
     PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
 };
-use crate::machine::control_target::{MachineControlTarget, SignalWatcher};
+use crate::machine::control_target::{MachineControlTarget, SignalWatcher, end_for_signal, signal_line};
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{
     BootOrder, DiskController, GuestOs, MachineConfig, PciSlotPlan, validate_or_create_run_dir,
@@ -44,6 +45,7 @@ use crate::machine::{
 use crate::mem::GuestMemory;
 use crate::mmio::MmioRouter;
 use crate::pci::irq::PciIrqs;
+use crate::pci::xhci::StickImage;
 use crate::pci::{
     AhciConfig, AhciPci, CameraSocketServer, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf,
     PciBus, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig, XhciPci,
@@ -52,11 +54,13 @@ use crate::pci::{
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, SandboxReport, SandboxStatus};
 use crate::smbios::{self, SmbiosConfig};
+use crate::storage::last_saves::{LastSaves, Save};
+use crate::storage::open_raw_backend;
 use crate::traits::{IrqSink, Stage2Mapper, VmControlTarget};
 use crate::vcpu::{GuestPhysMap, VcpuRunConfig, VmSyncState, host_counter_ticks};
 use crate::virtio::{
-    FileBlockBackend, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioNetConfig, VirtioNetDevice,
-    VirtioPciDevice, VirtioRngDevice,
+    RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioNetConfig, VirtioNetDevice, VirtioPciDevice,
+    VirtioRngDevice,
 };
 
 /// Assembled and runnable native ARM64 virtual machine.
@@ -124,8 +128,9 @@ impl Machine {
         let vm = Arc::new(Vm::create(Some(&vm_cfg)).map_err(|e| format!("hv_vm_create: {e}"))?);
 
         // 2. Create in-kernel GICv3 controller.
-        let gic_ctrl =
-            Arc::new(GicController::create(&vm).map_err(|e| format!("GicController::create: {e}"))?);
+        let gic_ctrl = Arc::new(
+            GicController::create(&vm, cfg.cpus).map_err(|e| format!("GicController::create: {e}"))?,
+        );
         let gic_params = gic_ctrl.params();
         let gic: Arc<dyn IrqSink> = gic_ctrl;
         let stage2: Arc<dyn Stage2Mapper> =
@@ -191,6 +196,9 @@ impl Machine {
         // 6. Instantiate platform devices: PL011, PL031, fw_cfg (+ ACPI/SMBIOS),
         //    GED/PL061, optional ACPI GED (`ACPI0013`), and optional TPM 2.0 CRB (`MSFT0101`).
         let console_path = cfg.resolved_console_log();
+        if let Some(ref path) = console_path {
+            ensure_console_log_not_storage(path, &cfg)?;
+        }
         let pl011 = Arc::new(
             Pl011::new(Arc::clone(&gic), console_path.as_deref())
                 .map_err(|e| format!("open console log: {e}"))?,
@@ -240,6 +248,13 @@ impl Machine {
         }
         for (name, data) in &cfg.fw_cfg {
             fw_cfg.add_file(name, data.clone());
+        }
+        for (name, value) in &cfg.fw_cfg_strings {
+            fw_cfg.add_string(name, value);
+        }
+        // Now, as nothing can be opened any more once the sandbox is entered.
+        for (name, path) in &cfg.fw_cfg_files {
+            fw_cfg.add_file(name, read_fw_cfg_file(name, path)?);
         }
         let ged = Arc::new(Ged::new(Arc::clone(&gic)));
         let acpi_ged = if cfg.acpi { Some(Arc::new(AcpiGed::new(Arc::clone(&gic)))) } else { None };
@@ -320,16 +335,15 @@ impl Machine {
                     disk.serial.clone().unwrap_or_else(|| format!("extra{idx}")),
                 )
             };
-            let backend = Arc::new(
-                FileBlockBackend::open(
-                    &disk.path,
-                    serial.clone(),
-                    cfg.disk_flush,
-                    cfg.disk_nocache,
-                    disk.read_only,
-                )
-                .map_err(|e| format!("open --disk {}: {e}", disk.path.display()))?,
-            );
+            // Claims the image as well, so that no other VM writes to it.
+            let (backend, _) = open_raw_backend(
+                &disk.path,
+                serial.clone(),
+                cfg.disk_flush,
+                cfg.disk_nocache,
+                disk.read_only,
+            )
+            .map_err(|e| format!("open --disk {}: {e}", disk.path.display()))?;
             match controller {
                 DiskController::Nvme => {
                     let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
@@ -663,35 +677,54 @@ impl Machine {
 
         // 12. Start quiescent `<run_dir>/vmm.sock` control server.
         let sandbox_report = Arc::new(OnceLock::new());
-        let control_target: Arc<dyn VmControlTarget> = Arc::new(MachineControlTarget {
-            vcpus: Arc::clone(&vcpus),
-            ram: Arc::clone(&mem),
-            ged: Arc::clone(&ged),
-            acpi_ged: acpi_ged.clone(),
-            pflash1: Arc::clone(&pflash1),
-            nvme_primary: nvme_primary.clone(),
-            nvme_extras: nvme_extras.clone(),
-            blk_devices: blk_devices.clone(),
-            ahci: ahci.clone(),
-            xhci: xhci.clone(),
-            usb_helper: usb_helper.clone(),
-            pvg_fwd: pvg_fwd.clone(),
-            kosm_bus: kosm_bus.clone(),
-            input: MachineInputRouter::with_xhci(kosm_bus.clone(), xhci.clone(), Arc::clone(&pl011)),
-            mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
-            sandbox_report: Arc::clone(&sandbox_report),
-        });
         let vmm_sock_path = cfg.resolved_vmm_sock().map(canonicalize_parent_for_unlink);
         let mut control = match vmm_sock_path.clone() {
-            Some(sock) => Some(
-                ControlServer::start(sock, control_target)
-                    .map_err(|e| format!("start ControlServer: {e}"))?,
-            ),
+            Some(sock) => {
+                let control_target: Arc<dyn VmControlTarget> = Arc::new(MachineControlTarget {
+                    vcpus: Arc::clone(&vcpus),
+                    ram: Arc::clone(&mem),
+                    ged: Arc::clone(&ged),
+                    acpi_ged: acpi_ged.clone(),
+                    pflash1: Arc::clone(&pflash1),
+                    nvme_primary: nvme_primary.clone(),
+                    nvme_extras: nvme_extras.clone(),
+                    blk_devices: blk_devices.clone(),
+                    ahci: ahci.clone(),
+                    xhci: xhci.clone(),
+                    usb_helper: usb_helper.clone(),
+                    pvg_fwd: pvg_fwd.clone(),
+                    kosm_bus: kosm_bus.clone(),
+                    input: MachineInputRouter::with_xhci(kosm_bus.clone(), xhci.clone(), Arc::clone(&pl011)),
+                    mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
+                    sandbox_report: Arc::clone(&sandbox_report),
+                });
+                Some(
+                    ControlServer::start(sock, control_target)
+                        .map_err(|e| format!("start ControlServer: {e}"))?,
+                )
+            }
             None => None,
         };
 
+        // 12b. What is to be saved at the end, with its time limit from whenever that is asked for.
+        let nvram = Arc::clone(&pflash1);
+        let last_saves = last_saves(
+            nvme_primary.iter().chain(&nvme_extras),
+            &blk_devices,
+            xhci.as_ref().and_then(|x| x.stick.as_ref()),
+            move || nvram.sync(),
+            tpm_crb.as_ref(),
+        )?;
+        vcpus.limit_the_end(Arc::clone(&last_saves));
+
         // 13. Install async-signal-safe SIGTERM/SIGINT handler via self-pipe (0 idle wakeups/s).
-        let sig_guard = SignalWatcher::install(Arc::clone(&vcpus));
+        let signalled = Arc::clone(&vcpus);
+        let termination_signal = Arc::new(AtomicU8::new(0));
+        let recorded_signal = Arc::clone(&termination_signal);
+        let sig_guard = SignalWatcher::install(move |sig| end_for_signal(&signalled, &recorded_signal, sig));
+        if sig_guard.is_none() {
+            eprintln!("guesthouse-vmm: a SIGTERM will end the VM without its last saves");
+        }
 
         // 13b. Enter strict `(deny default)` Seatbelt confinement if all active subsystems are
         //      sandbox-eligible, strictly BEFORE releasing vCPU 0 to execute guest code.
@@ -717,8 +750,9 @@ impl Machine {
         start_guard.release();
         let exit_reason = vcpus.wait();
 
-        // 15. Clean deterministic teardown order.
-        drop(sig_guard);
+        // 15. Clean deterministic teardown order. Nothing here may wait for a disk that `last_saves` still
+        //     waits for.
+        last_saves.vcpus_have_ended();
         if let Some(ref mut cam) = camera_server {
             cam.shutdown();
         }
@@ -732,22 +766,11 @@ impl Machine {
         if let Some(ref pvg) = pvg_fwd {
             pvg.begin_shutdown();
         }
+        // Ends the process if something can't be saved, and leaves the PID file as a sign of it.
+        last_saves.wait();
+        // Not before, as a second SIGTERM would end the process with a flush under way.
+        drop(sig_guard);
         pci_bus.reset_all();
-        if let Some(ref nvme) = nvme_primary {
-            nvme.shutdown();
-        }
-        for nvme in &nvme_extras {
-            nvme.shutdown();
-        }
-        for blk in &blk_devices {
-            blk.shutdown();
-        }
-        if let Some(ref tpm) = tpm_crb {
-            tpm.shutdown();
-        }
-        if let Err(e) = pflash1.sync() {
-            eprintln!("guesthouse-vmm: the last flush of the NVRAM failed: {e}");
-        }
         pl011.flush();
 
         // Keep `host.sock` open across slow Stage-2 unmap / `hv_vm_destroy()` so
@@ -760,6 +783,7 @@ impl Machine {
         drop(usb_helper);
         drop(nvme_extras);
         drop(nvme_primary);
+        drop(blk_devices);
         drop(pvg_fwd);
         drop(kosm_bus);
         drop(pci_bus);
@@ -770,76 +794,103 @@ impl Machine {
         let _ = pflash0.unmap_from_vm(&vm);
         let _ = mem.unmap_from_vm(&vm);
 
-        drop(pid_file);
+        if let Some(file) = pid_file {
+            file.end(&exit_reason);
+        }
+
+        // Emit the signal termination marker strictly AFTER all teardown diagnostics (e.g. NVMe stats)
+        // so it remains the final stderr line when exiting with status 0 on SIGTERM/SIGINT.
+        let sig = termination_signal.load(Ordering::Acquire);
+        if sig != 0 && matches!(exit_reason, ExitReason::Quit) {
+            eprintln!("{}", signal_line(sig));
+        }
 
         std::mem::forget(pvg_exit_hold);
         Ok(exit_reason)
     }
 }
 
-/// The file with this process's ID, which goes when the VM ends or fails to start.
-struct PidFile {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-}
-
-impl PidFile {
-    fn create(path: PathBuf) -> Result<Self, String> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|e| format!("mkdir pid_file parent: {e}"))?;
-        }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|e| format!("open pid_file {}: {e}", path.display()))?;
-        let made = f.metadata().map_err(|e| format!("stat pid_file {}: {e}", path.display()))?;
-        let file = Self { path, dev: made.dev(), ino: made.ino() };
-        writeln!(f, "{}", std::process::id())
-            .map_err(|e| format!("write pid_file {}: {e}", file.path.display()))?;
-        Ok(file)
-    }
-}
-
-impl Drop for PidFile {
-    /// Leaves what another VM has put in its place meanwhile. As with the control socket, the strict
-    /// sandbox lets the name be removed and not be looked at, and then it is removed as it is.
-    fn drop(&mut self) {
-        let is_ours = match fs::symlink_metadata(&self.path) {
-            Ok(found) => (found.dev(), found.ino()) == (self.dev, self.ino),
-            Err(why) => why.kind() == std::io::ErrorKind::PermissionDenied,
-        };
-        if is_ours {
-            let _ = fs::remove_file(&self.path);
+/// Refuses a `--console-log` path that resolves to the same file as firmware or any attached disk/stick.
+fn ensure_console_log_not_storage(console_path: &Path, cfg: &MachineConfig) -> Result<(), String> {
+    let console_id = fs::metadata(console_path).ok().map(|m| (m.dev(), m.ino()));
+    let console_canon = canonicalize_parent_for_unlink(console_path.to_path_buf());
+    let mut storage_paths: Vec<(&str, &Path)> =
+        vec![("--code", cfg.code_path.as_path()), ("--vars", cfg.vars_path.as_path())];
+    for disk in &cfg.disks {
+        if !disk.path.as_os_str().is_empty() {
+            storage_paths.push(("--disk", disk.path.as_path()));
         }
     }
+    if let Some(ref stick) = cfg.usb_stick {
+        storage_paths.push(("--usb-stick", stick.as_path()));
+    }
+    for (flag, other) in storage_paths {
+        if other.as_os_str().is_empty() {
+            continue;
+        }
+        let same_inode =
+            console_id.is_some() && fs::metadata(other).ok().map(|m| (m.dev(), m.ino())) == console_id;
+        let same_path = canonicalize_parent_for_unlink(other.to_path_buf()) == console_canon;
+        if same_inode || same_path {
+            return Err(format!(
+                "open console log: {} aliases {flag} {}",
+                console_path.display(),
+                other.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
-fn canonicalize_parent_for_unlink(path: PathBuf) -> PathBuf {
-    let Some(name) = path.file_name() else {
-        return path;
-    };
-    let Some(parent) = path.parent() else {
-        return path;
-    };
-    if parent.as_os_str().is_empty() {
-        return path;
-    }
-    match fs::canonicalize(parent) {
-        Ok(real_parent) => real_parent.join(name),
-        Err(_) => path,
-    }
+/// What this machine saves when it ends, all at once and within one time limit: its disks, its firmware's
+/// variables, and its TPM.
+fn last_saves<'a>(
+    nvme: impl Iterator<Item = &'a Arc<NvmePci>>,
+    virtio: &[Arc<VirtioBlkDevice>],
+    stick: Option<&Arc<StickImage>>,
+    nvram: impl FnOnce() -> io::Result<()> + Send + 'static,
+    tpm: Option<&Arc<TpmCrb>>,
+) -> Result<Arc<LastSaves>, String> {
+    LastSaves::new(what_to_save(nvme, virtio, stick, nvram, tpm))
+        .map_err(|e| format!("start the watch over the last flushes: {e}"))
 }
+
+fn what_to_save<'a>(
+    nvme: impl Iterator<Item = &'a Arc<NvmePci>>,
+    virtio: &[Arc<VirtioBlkDevice>],
+    stick: Option<&Arc<StickImage>>,
+    nvram: impl FnOnce() -> io::Result<()> + Send + 'static,
+    tpm: Option<&Arc<TpmCrb>>,
+) -> Vec<Save> {
+    // One that fails says why at once. That it is missing is said at the end.
+    let flushed = |what: &'static str, flush: io::Result<()>| {
+        flush
+            .inspect_err(|err| eprintln!("guesthouse-vmm: the last flush of the {what} failed: {err}"))
+            .is_ok()
+    };
+    let mut saves: Vec<Save> = Vec::new();
+    for (index, disk) in nvme.enumerate() {
+        let disk = Arc::clone(disk);
+        saves.push((format!("NVMe disk {index}"), Box::new(move || disk.shutdown())));
+    }
+    for (index, disk) in virtio.iter().enumerate() {
+        let disk = Arc::clone(disk);
+        saves.push((format!("virtio disk {index}"), Box::new(move || disk.shutdown())));
+    }
+    if let Some(stick) = stick.cloned() {
+        saves.push(("USB stick".into(), Box::new(move || stick.save())));
+    }
+    saves.push(("NVRAM".into(), Box::new(move || flushed("NVRAM", nvram()))));
+    if let Some(tpm) = tpm.cloned() {
+        saves.push(("TPM".into(), Box::new(move || tpm.shutdown())));
+    }
+    saves
+}
+
+mod files;
+#[cfg(test)]
+use files::MAX_FW_CFG_FILE_BYTES;
+use files::{PidFile, canonicalize_parent_for_unlink, read_fw_cfg_file};
 
 fn collect_strict_unlink_paths(
     cfg: &MachineConfig,
@@ -881,47 +932,4 @@ fn collect_strict_unlink_paths(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_pid_file_goes_when_a_start_fails_and_not_before() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("run/vmm.pid");
-        let start = |fails: bool| -> Result<(), String> {
-            let file = PidFile::create(path.clone())?;
-            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
-            if fails {
-                return Err("control server".to_string());
-            }
-            drop(file);
-            Ok(())
-        };
-        for fails in [true, false] {
-            assert_eq!(start(fails).is_err(), fails);
-            assert!(!path.exists());
-        }
-    }
-
-    #[test]
-    fn a_pid_file_that_another_vm_put_in_its_place_is_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, other) = (dir.path().join("vmm.pid"), dir.path().join("other.pid"));
-        let file = PidFile::create(path.clone()).unwrap();
-        fs::write(&other, "1234").unwrap();
-        fs::rename(&other, &path).unwrap();
-        drop(file);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "1234");
-    }
-
-    #[test]
-    fn a_pid_file_that_could_not_be_opened_is_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let (target, link) = (dir.path().join("target"), dir.path().join("vmm.pid"));
-        fs::write(&target, "mine").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(PidFile::create(link.clone()).is_err());
-        assert!(link.is_symlink());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
-    }
-}
+mod tests;

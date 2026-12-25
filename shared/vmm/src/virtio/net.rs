@@ -743,6 +743,9 @@ fn net_worker_main(
                 break;
             };
             let written = write_rx_chain(&mem, &chain.descs, &frame);
+            if written == 0 {
+                stack.phy.tx_to_guest.record_drop();
+            }
             stack.recycle_tx_frame(frame);
             rx_q.push_used_no_notify(&mem, chain.head, written);
             rx_count += 1;
@@ -776,9 +779,26 @@ fn net_worker_main(
 #[cfg(target_os = "macos")]
 fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 {
     let hdr = [0u8; VIRTIO_NET_HDR_LEN];
+    // Without MRG_RXBUF a single chain must hold the full header and frame.
+    // Validate the spans we will use before modifying any guest buffer.
+    let total = hdr.len() + frame.len();
+    let mut remaining = total;
+    for d in descs.iter().filter(|d| d.write && d.len != 0) {
+        let n = remaining.min(d.len as usize);
+        if mem.checked_offset(d.addr, n).is_none() {
+            return 0;
+        }
+        remaining -= n;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if remaining != 0 {
+        return 0;
+    }
+
     let mut hdr_off = 0usize;
     let mut frame_off = 0usize;
-    let mut total_written = 0usize;
 
     for d in descs {
         if !d.write || d.len == 0 {
@@ -790,30 +810,28 @@ fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 
         if hdr_off < hdr.len() {
             let n = (hdr.len() - hdr_off).min(cap);
             if mem.write_bytes(d.addr, &hdr[hdr_off..hdr_off + n]).is_none() {
-                break;
+                return 0;
             }
             hdr_off += n;
             desc_off += n;
-            total_written += n;
         }
 
         if desc_off < cap && frame_off < frame.len() {
             let n = (frame.len() - frame_off).min(cap - desc_off);
             let Some(dst_addr) = d.addr.checked_add(desc_off as u64) else {
-                break;
+                return 0;
             };
             if mem.write_bytes(dst_addr, &frame[frame_off..frame_off + n]).is_none() {
-                break;
+                return 0;
             }
             frame_off += n;
-            total_written += n;
         }
 
         if frame_off >= frame.len() && hdr_off >= hdr.len() {
-            break;
+            return total as u32;
         }
     }
-    total_written as u32
+    0
 }
 
 #[cfg(all(test, target_os = "macos"))]

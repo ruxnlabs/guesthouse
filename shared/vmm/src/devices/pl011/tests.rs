@@ -99,13 +99,21 @@ fn pl011_writes_to_console_log_file() {
 fn a_console_log_keeps_what_the_guest_said_before_it_restarted_within_the_cap() {
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("console.log");
-    for line in ["before\n", "after\n", "too much\n"] {
-        let uart = Pl011::new_with_cap(Arc::new(FakeIrqSink::new()), Some(&log_path), 16).unwrap();
+    let said = |line: &str| {
+        let uart = Pl011::new_with_cap(Arc::new(FakeIrqSink::new()), Some(&log_path), 512).unwrap();
         for b in line.bytes() {
             uart.write(UARTDR, 1, u64::from(b));
         }
-    }
-    assert_eq!(fs::read_to_string(&log_path).unwrap(), "before\nafter\ntoo");
+        drop(uart);
+        fs::read_to_string(&log_path).unwrap()
+    };
+    assert_eq!(said("before\n"), "before\n");
+    assert_eq!(said("after\n"), "before\nafter\n");
+    // The size counts for all of them together, and then the start stays and the newest.
+    said(&"many words\n".repeat(40));
+    let kept = said(&format!("{}the newest\n", "and more\n".repeat(10)));
+    assert!(kept.len() <= 512, "{}", kept.len());
+    assert!(kept.starts_with("before\nafter\nmany words\n") && kept.ends_with("and more\nthe newest\n"));
 }
 
 #[test]
@@ -131,7 +139,7 @@ fn t_console_1_pl011_caps_console_log_size_enforces_0600_and_rejects_symlink() {
     }
     let len = fs::metadata(&log_path).unwrap().len();
     assert!(len <= cap, "console.log size {len} exceeded cap {cap}");
-    assert_eq!(len, cap);
+    assert!(len > cap / 2, "console.log lost its start: {len}");
 
     // Symlink target must be rejected via O_NOFOLLOW.
     let real_file = dir.path().join("target.txt");
@@ -141,6 +149,91 @@ fn t_console_1_pl011_caps_console_log_size_enforces_0600_and_rejects_symlink() {
         assert!(Pl011::new(irq, Some(&link_path)).is_err(), "symlink console.log must be rejected");
     }
     assert_eq!(fs::read(&real_file).unwrap(), b"untouched");
+}
+
+#[test]
+fn a_log_that_fails_is_not_written_to_again() {
+    struct Full(Arc<Mutex<usize>>);
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            *self.0.lock().unwrap() += 1;
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let tries = Arc::new(Mutex::new(0));
+    let uart = Pl011::with_writer(Arc::new(FakeIrqSink::new()), Some(Box::new(Full(tries.clone()))));
+    for _ in 0..3 {
+        uart.write(UARTDR, 1, u64::from(b'\n'));
+    }
+    uart.flush();
+    assert_eq!(*tries.lock().unwrap(), 1);
+}
+
+#[test]
+fn a_guest_that_clears_the_receive_interrupt_is_told_of_what_it_has_not_read() {
+    let irq = Arc::new(FakeIrqSink::new());
+    let uart = Pl011::with_writer(irq.clone(), None);
+    uart.inject_rx(b"ab");
+    // As a driver does when it starts: clear everything, then ask for interrupts.
+    uart.write(UARTICR, 4, u64::from(INT_MASK_ALL));
+    assert_eq!(uart.read(UARTRIS, 4), u64::from(INT_RX));
+    uart.write(UARTIMSC, 4, u64::from(INT_RX));
+    let raised = |level| [IrqEvent::Spi { intid: INTID_PL011, level }];
+    assert_eq!(irq.take_events(), raised(true));
+    uart.read(UARTDR, 4);
+    uart.write(UARTICR, 4, u64::from(INT_RX));
+    assert!(irq.take_events().is_empty(), "one is left");
+    uart.read(UARTDR, 4);
+    assert_eq!(irq.take_events(), raised(false));
+    assert_eq!(uart.read(UARTRIS, 4), 0);
+}
+
+#[test]
+fn in_loopback_the_guest_reads_what_it_sends_and_nothing_else() {
+    let irq = Arc::new(FakeIrqSink::new());
+    let uart = Pl011::with_writer(irq.clone(), None);
+    uart.write(UARTIMSC, 4, u64::from(INT_RX));
+    uart.write(UARTCR, 4, u64::from(0x0301 | CR_LBE));
+    uart.inject_rx(b"from outside");
+    assert_eq!(uart.rx_pending(), 0);
+    uart.write(UARTDR, 4, 0x5a);
+    assert_eq!(irq.take_events(), [IrqEvent::Spi { intid: INTID_PL011, level: true }]);
+    assert_eq!(uart.read(UARTDR, 4), 0x5a);
+    for _ in 0..2 * RX_FIFO_CAP {
+        uart.write(UARTDR, 4, 1);
+    }
+    assert_eq!(uart.rx_pending(), RX_FIFO_CAP);
+    uart.write(UARTCR, 4, 0x0301);
+    while uart.rx_pending() != 0 {
+        uart.read(UARTDR, 4);
+    }
+    uart.write(UARTDR, 4, 0x5a);
+    assert_eq!(uart.rx_pending(), 0);
+    uart.inject_rx(b"x");
+    assert_eq!(uart.rx_pending(), 1);
+}
+
+#[test]
+fn a_reset_empties_the_uart_and_lets_go_of_its_interrupt() {
+    let irq = Arc::new(FakeIrqSink::new());
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let uart = Pl011::with_writer(irq.clone(), Some(Box::new(SharedBuf(captured.clone()))));
+    for (reg, value) in [(UARTIBRD, 13), (UARTLCR_H, 0x70), (UARTCR, 0x381), (UARTIMSC, 0x70)] {
+        uart.write(reg, 4, value);
+    }
+    uart.write(UARTDR, 4, u64::from(b'a'));
+    irq.take_events();
+    uart.reset();
+    assert_eq!(irq.take_events(), [IrqEvent::Spi { intid: INTID_PL011, level: false }]);
+    let read = |reg| uart.read(reg, 4);
+    assert_eq!([UARTIBRD, UARTLCR_H, UARTCR, UARTIFLS, UARTIMSC].map(read), [0, 0, 0x300, 0x12, 0]);
+    assert_eq!((read(UARTRIS), uart.rx_pending()), (u64::from(INT_TX), 0));
+    // The log goes on where it was.
+    uart.write(UARTDR, 4, u64::from(b'\n'));
+    assert_eq!(*captured.lock().unwrap(), b"a\n");
 }
 
 #[test]

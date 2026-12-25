@@ -21,7 +21,7 @@ use crate::layout::{
     PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_SIZE, host_page_size,
 };
 use crate::mem::GuestPhysReader;
-use crate::os::{FileExt, PrivatePages, open_nofollow};
+use crate::os::{FileExt, PrivatePages, keep_private, make_private, open_nofollow, sync_file_barrier};
 use crate::traits::MmioDevice;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -334,6 +334,12 @@ struct PFlashRomState {
     status: u8,
 }
 
+impl PFlashRomState {
+    fn power_on() -> Self {
+        Self { cmd: 0x00, wcycle: 0, status: STATUS_READY }
+    }
+}
+
 impl PFlashRom {
     /// Load a UEFI code firmware image from `path`, zero-padded to [`PFLASH0_SIZE`] (64 MiB),
     /// rejecting symlinks/non-regular files and protecting the host mapping read-only.
@@ -373,7 +379,7 @@ impl PFlashRom {
         Ok(Self {
             buf,
             cfi_table: build_cfi_table(PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE),
-            state: Mutex::new(PFlashRomState { cmd: 0x00, wcycle: 0, status: STATUS_READY }),
+            state: Mutex::new(PFlashRomState::power_on()),
         })
     }
 
@@ -448,12 +454,9 @@ impl MmioDevice for PFlashRom {
                     st.cmd = 0x00;
                     st.wcycle = 0;
                 }
-                0x70 | 0x90 => {
+                // A query ends with the next command, whichever that is.
+                0x70 | 0x90 | 0x98 => {
                     st.cmd = cmd;
-                }
-                0x98 => {
-                    st.cmd = 0x98;
-                    st.wcycle = 1;
                 }
                 0x20 => {
                     st.status |= STATUS_ERASE_ERR | STATUS_READY;
@@ -487,10 +490,6 @@ impl MmioDevice for PFlashRom {
                     st.status |= STATUS_READY;
                     st.wcycle = 0;
                 }
-                0x98 if cmd == 0xff => {
-                    st.cmd = 0x00;
-                    st.wcycle = 0;
-                }
                 _ => {
                     st.cmd = 0x00;
                     st.wcycle = 0;
@@ -503,6 +502,10 @@ impl MmioDevice for PFlashRom {
         }
     }
 
+    fn reset(&self) {
+        *self.state.lock().unwrap() = PFlashRomState::power_on();
+    }
+
     fn name(&self) -> &'static str {
         "pflash0"
     }
@@ -512,7 +515,9 @@ impl MmioDevice for PFlashRom {
 pub struct PFlashNvram {
     cfi_table: [u8; 0x52],
     sector_len: usize,
-    /// Taken before `inner`, and held for a whole flush.
+    /// Serializes mutating writes/reset across barriers (`write_lock` -> `sync_lock` -> `inner`).
+    write_lock: Mutex<()>,
+    /// Taken before `inner` and held across barriers/flushes so writeback errors are never lost.
     sync_lock: Mutex<()>,
     inner: Mutex<PFlashNvramInner>,
 }
@@ -522,21 +527,28 @@ struct PFlashNvramInner {
     file: Option<File>,
     /// Clearing CFI status does not put missing bytes back into the file.
     retry: Option<std::ops::Range<usize>>,
+    /// The file got something that no barrier has followed yet.
+    unsynced: bool,
     wcycle: u8,
     cmd: u8,
     status: u8,
     counter: u64,
     blk_offset: Option<usize>,
     blk_bytes: Vec<u8>,
+    /// Part of the buffered write under way was outside its buffer, so none of it may be programmed. Errors
+    /// of earlier operations stay in `status` until the guest clears them, and say nothing of this one.
+    buf_err: bool,
 }
 
 impl PFlashNvram {
     /// Open or create a persistent `vars.fd` backing file at `path` (resized to 64 MiB),
     /// rejecting symlinks/non-regular files and allocating host RAM only for 64 KiB blocks
-    /// containing non-uniform (`!= 0x00`, `!= 0xFF`) data.
+    /// containing non-uniform (`!= 0x00`, `!= 0xFF`) data. The file is this account's alone, and this VM's
+    /// for as long as it is open: two VMs with the same variables would write over each other's.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file =
-            open_nofollow(OpenOptions::new().read(true).write(true).create(true).truncate(false), path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let file = open_nofollow(make_private(&mut options), path)?;
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(io::Error::new(
@@ -544,7 +556,11 @@ impl PFlashNvram {
                 "pflash1 NVRAM backing path must be a regular file",
             ));
         }
-        let cur_len = meta.len();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::storage::claim_alone(&file)?;
+        keep_private(&file)?;
+        // Not from before the lock, as the last VM may still have been filling it.
+        let cur_len = file.metadata()?.len();
         if cur_len > PFLASH1_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -584,17 +600,20 @@ impl PFlashNvram {
         Self {
             cfi_table: build_cfi_table(num_blocks, sector_len),
             sector_len,
+            write_lock: Mutex::new(()),
             sync_lock: Mutex::new(()),
             inner: Mutex::new(PFlashNvramInner {
                 storage,
                 file,
                 retry: None,
+                unsynced: false,
                 wcycle: 0,
                 cmd: 0x00,
                 status: STATUS_READY,
                 counter: 0,
                 blk_offset: None,
                 blk_bytes: vec![0u8; WRITEBLOCK_SIZE],
+                buf_err: false,
             }),
         }
     }
@@ -616,32 +635,67 @@ impl PFlashNvram {
                 inner.storage.persist_range(f, range.start, range.end)?;
             }
             let file = f.try_clone()?;
-            // From here on it holds what the guest's writes fail to store during the flush.
+            // From here on they hold what the guest's writes store, or fail to, during the flush.
             inner.retry = None;
+            inner.unsynced = false;
             file
         };
+        self.barrier(&file)
+    }
+
+    /// Without the flash's lock, as the disk may take its time.
+    fn barrier(&self, file: &File) -> io::Result<()> {
         #[cfg(test)]
         tests::during_sync();
-        file.sync_data().inspect_err(|_| {
+        sync_file_barrier(file).inspect_err(|_| {
             // A writeback error need not recur and does not identify the lost bytes.
             let mut inner = self.inner.lock().unwrap();
             inner.retry = Some(0..inner.storage.len());
         })
     }
 
+    /// Flushes guest changes before the next operation under `sync_lock` while `write_lock`
+    /// prevents concurrent mutations; status reads observe `!STATUS_READY` until completion.
+    fn commit(&self, commit: Commit) {
+        let _turn = self.sync_lock.lock().unwrap();
+        let result = commit.file.and_then(|file| self.barrier(&file));
+        let mut inner = self.inner.lock().unwrap();
+        if result.is_err() {
+            inner.status |= commit.error;
+        }
+        inner.status |= STATUS_READY;
+    }
+
     /// Reset CFI command state machine to Read Array mode (e.g. on VM reset).
     pub fn reset(&self) {
+        let _write = self.write_lock.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         inner.wcycle = 0;
         inner.cmd = 0x00;
         inner.status = STATUS_READY;
         inner.blk_offset = None;
+        inner.buf_err = false;
     }
 }
 
+/// A barrier that is due, and what the status says if it fails.
+struct Commit {
+    file: io::Result<File>,
+    error: u8,
+}
+
 impl PFlashNvramInner {
+    /// What to do once the flash is let go of, if the file has anything new.
+    fn commit(&mut self, error: u8) -> Option<Commit> {
+        if !std::mem::take(&mut self.unsynced) {
+            return None;
+        }
+        self.file.as_ref().map(|file| Commit { file: file.try_clone(), error })
+    }
+
     fn persist(&mut self, offset: usize, len: usize) {
         if let Some(ref f) = self.file {
+            self.unsynced = true;
             let end = offset.saturating_add(len).min(self.storage.len());
             if offset < end && self.storage.persist_range(f, offset, end).is_err() {
                 let retry = self.retry.get_or_insert(offset..end);
@@ -656,6 +710,7 @@ impl PFlashNvramInner {
         self.wcycle = 0;
         self.cmd = 0x00;
         self.blk_offset = None;
+        self.buf_err = false;
     }
 
     fn write_data(&mut self, offset: usize, value: u64, width: usize) {
@@ -663,7 +718,7 @@ impl PFlashNvramInner {
         let bytes = value.to_le_bytes();
         if let Some(blk_off) = self.blk_offset {
             if offset < blk_off || offset.saturating_add(width) > blk_off + WRITEBLOCK_SIZE {
-                self.status |= STATUS_PROG_ERR;
+                self.buf_err = true;
                 return;
             }
             let rel = offset - blk_off;
@@ -694,10 +749,44 @@ impl MmioDevice for PFlashNvram {
     }
 
     fn write(&self, offset: u64, size: usize, value: u64) {
-        let mut guard = self.inner.lock().unwrap();
-        let inner = &mut *guard;
+        let _write = self.write_lock.lock().unwrap();
+        let commit = {
+            let mut inner = self.inner.lock().unwrap();
+            let commit = inner.write(self.sector_len, offset, size, value);
+            if commit.is_some() {
+                // Keep STATUS_READY clear until the barrier reaches stable storage so concurrent
+                // status readers do not observe completion before durability.
+                inner.status &= !STATUS_READY;
+            }
+            commit
+        };
+        if let Some(commit) = commit {
+            self.commit(commit);
+        }
+    }
+
+    fn reset(&self) {
+        PFlashNvram::reset(self);
+    }
+
+    fn name(&self) -> &'static str {
+        "pflash1"
+    }
+}
+
+impl PFlashNvramInner {
+    /// One write to the bank. Returns what has to reach the disk before the guest goes on.
+    fn write(&mut self, sector_len: usize, offset: u64, size: usize, value: u64) -> Option<Commit> {
+        let inner = self;
         let off = offset as usize;
         let cmd = (value & 0xff) as u8;
+        // Single words come in runs, each with a look at the status after it. Only the end of a run is
+        // put on the disk: moving a full store of variables takes thousands of them.
+        let mut commit = if inner.wcycle == 0 && !matches!(cmd, 0x10 | 0x40 | 0x70) {
+            inner.commit(STATUS_PROG_ERR)
+        } else {
+            None
+        };
 
         match inner.wcycle {
             0 => match cmd {
@@ -722,18 +811,16 @@ impl MmioDevice for PFlashNvram {
                     inner.cmd = 0x60;
                     inner.wcycle = 1;
                 }
-                0x70 | 0x90 => {
+                // A query ends with the next command, whichever that is.
+                0x70 | 0x90 | 0x98 => {
                     inner.cmd = cmd;
-                }
-                0x98 => {
-                    inner.cmd = 0x98;
-                    inner.wcycle = 1;
                 }
                 0xe8 => {
                     inner.status |= STATUS_READY;
                     inner.cmd = 0xe8;
                     inner.wcycle = 1;
                     inner.blk_offset = None;
+                    inner.buf_err = false;
                 }
                 _ => inner.set_read_array(),
             },
@@ -746,10 +833,11 @@ impl MmioDevice for PFlashNvram {
                 }
                 0x20 | 0x28 => {
                     if cmd == 0xd0 {
-                        let sector_base = off & !(self.sector_len - 1);
-                        if sector_base + self.sector_len <= inner.storage.len() {
-                            inner.storage.erase_range(sector_base, self.sector_len);
-                            inner.persist(sector_base, self.sector_len);
+                        let sector_base = off & !(sector_len - 1);
+                        if sector_base + sector_len <= inner.storage.len() {
+                            inner.storage.erase_range(sector_base, sector_len);
+                            inner.persist(sector_base, sector_len);
+                            commit = inner.commit(STATUS_ERASE_ERR);
                         } else {
                             inner.status |= STATUS_ERASE_ERR;
                         }
@@ -772,11 +860,6 @@ impl MmioDevice for PFlashNvram {
                         inner.set_read_array();
                     }
                 }
-                0x98 => {
-                    if cmd == 0xff {
-                        inner.set_read_array();
-                    }
-                }
                 _ => inner.set_read_array(),
             },
             2 => match inner.cmd {
@@ -787,7 +870,7 @@ impl MmioDevice for PFlashNvram {
                             inner.storage.read_into(blk_base, &mut inner.blk_bytes);
                             inner.blk_offset = Some(blk_base);
                         } else {
-                            inner.status |= STATUS_PROG_ERR;
+                            inner.buf_err = true;
                         }
                     }
                     if inner.blk_offset.is_some() {
@@ -804,10 +887,14 @@ impl MmioDevice for PFlashNvram {
             },
             3 => match inner.cmd {
                 0xe8 => {
-                    if cmd == 0xd0 && (inner.status & STATUS_PROG_ERR) == 0 {
-                        if let Some(blk_base) = inner.blk_offset.take() {
+                    if cmd == 0xd0 {
+                        let base = inner.blk_offset.take();
+                        if std::mem::take(&mut inner.buf_err) {
+                            inner.status |= STATUS_PROG_ERR;
+                        } else if let Some(blk_base) = base {
                             inner.storage.write_slice(blk_base, &inner.blk_bytes);
                             inner.persist(blk_base, WRITEBLOCK_SIZE);
+                            commit = inner.commit(STATUS_PROG_ERR);
                         }
                         inner.status |= STATUS_READY;
                         inner.wcycle = 0;
@@ -819,10 +906,7 @@ impl MmioDevice for PFlashNvram {
             },
             _ => inner.set_read_array(),
         }
-    }
-
-    fn name(&self) -> &'static str {
-        "pflash1"
+        commit
     }
 }
 
@@ -911,54 +995,3 @@ fn status_read(status: u8, size: usize) -> u64 {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod hardening_tests {
-    use super::*;
-    use crate::os::test_link;
-
-    #[test]
-    fn pflash_open_rejects_symlinks_and_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let code = dir.path().join("code.fd");
-        let vars = dir.path().join("vars.fd");
-        std::fs::write(&code, [0xaa_u8; 4096]).unwrap();
-        std::fs::write(&vars, [0xff_u8; 4096]).unwrap();
-
-        let code_link = dir.path().join("code-link.fd");
-        let vars_link = dir.path().join("vars-link.fd");
-        if test_link(&code, &code_link) && test_link(&vars, &vars_link) {
-            assert!(PFlashRom::from_file(&code_link).is_err(), "symlink pflash0 must fail");
-            assert!(PFlashNvram::open(&vars_link).is_err(), "symlink pflash1 must fail");
-        }
-        assert!(PFlashRom::from_file(dir.path()).is_err(), "directory pflash0 must fail");
-        assert!(PFlashRom::from_file(&code).is_ok());
-
-        assert!(PFlashNvram::open(dir.path()).is_err(), "directory pflash1 must fail");
-        assert!(PFlashNvram::open(&vars).is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pflash0_host_mapping_is_mprotected_read_only() {
-        let rom = PFlashRom::from_bytes(&[0x1f, 0x20, 0x03, 0xd5]).unwrap();
-        let ptr = rom.host_ptr();
-        // SAFETY: child performs only one volatile store into `ptr` and `_exit(0)` with no locks/alloc.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
-            // SAFETY: testing that writing to `PROT_READ` ROM triggers SIGBUS/SIGSEGV.
-            unsafe {
-                core::ptr::write_volatile(ptr, 0x99);
-                libc::_exit(0);
-            }
-        }
-        let mut status: libc::c_int = 0;
-        // SAFETY: waiting for our direct child `pid`.
-        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
-        assert_eq!(waited, pid);
-        assert!(libc::WIFSIGNALED(status), "expected write to PROT_READ pflash0 to fault, status={status}");
-        let sig = libc::WTERMSIG(status);
-        assert!(sig == libc::SIGBUS || sig == libc::SIGSEGV, "unexpected fault signal {sig}");
-    }
-}

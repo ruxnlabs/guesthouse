@@ -265,10 +265,10 @@ impl MsixState {
         };
         let field_off = (offset % 16) as usize;
         match (field_off, size) {
-            (0, 4) => entry.msg_addr_lo.store(value as u32, Ordering::Release),
+            (0, 4) => entry.msg_addr_lo.store(value as u32 & !0x3, Ordering::Release),
             (4, 4) => entry.msg_addr_hi.store(value as u32, Ordering::Release),
             (0, 8) => {
-                entry.msg_addr_lo.store(value as u32, Ordering::Release);
+                entry.msg_addr_lo.store(value as u32 & !0x3, Ordering::Release);
                 entry.msg_addr_hi.store((value >> 32) as u32, Ordering::Release);
             }
             (8, 4) => entry.msg_data.store(value as u32, Ordering::Release),
@@ -295,7 +295,9 @@ impl MsixState {
                 raw[8..12].copy_from_slice(&entry.msg_data.load(Ordering::Acquire).to_le_bytes());
                 raw[12..16].copy_from_slice(&entry.vector_ctrl.load(Ordering::Acquire).to_le_bytes());
                 crate::pci::write_le_bytes(&mut raw, field_off, size, value);
-                entry.msg_addr_lo.store(u32::from_le_bytes(raw[0..4].try_into().unwrap()), Ordering::Release);
+                entry
+                    .msg_addr_lo
+                    .store(u32::from_le_bytes(raw[0..4].try_into().unwrap()) & !0x3, Ordering::Release);
                 entry.msg_addr_hi.store(u32::from_le_bytes(raw[4..8].try_into().unwrap()), Ordering::Release);
                 entry.msg_data.store(u32::from_le_bytes(raw[8..12].try_into().unwrap()), Ordering::Release);
                 let vctrl = u32::from_le_bytes(raw[12..16].try_into().unwrap()) & MSIX_VEC_CTRL_MASKED;
@@ -319,6 +321,22 @@ mod tests {
     use super::*;
     use crate::gic::{FakeIrqSink, IrqEvent};
     use crate::layout::{GICM_DOORBELL_IPA, MSI_INTID_BASE};
+
+    #[test]
+    fn msix_address_is_dword_aligned_for_all_write_sizes() {
+        let irq = FakeIrqSink::new();
+        let msix = MsixState::new(1, 0, 0, 0, 0x2000);
+        msix.table_write(8, 8, u64::from(MSI_INTID_BASE), &irq);
+        msix.cap_write(2, 2, 1 << 15, &irq);
+        for size in [1, 2, 4, 8] {
+            msix.table_write(0, 8, 0, &irq);
+            msix.table_write(0, size, u64::MAX, &irq);
+            let address = (u64::MAX >> (64 - size * 8)) & !0x3;
+            assert_eq!(msix.table_read(0, 8), address);
+            assert!(msix.raise(0, &irq));
+            assert_eq!(irq.take_events(), [IrqEvent::Msi { address, intid: MSI_INTID_BASE }]);
+        }
+    }
 
     #[test]
     fn msix_masking_pba_and_lock_free_delivery() {

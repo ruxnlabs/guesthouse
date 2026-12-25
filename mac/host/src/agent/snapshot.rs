@@ -73,6 +73,7 @@ impl Agent {
                     run_state: &run_state,
                     agent: self,
                     id,
+                    run,
                     guest_runs: status == Status::Running,
                     turn: None,
                     continued: false,
@@ -97,6 +98,8 @@ impl Agent {
 struct AgentHold<'a> {
     agent: &'a Agent,
     id: &'a str,
+    /// The VM run generation this snapshot hold belongs to.
+    run: u64,
     /// The listing said running: its helper can answer.
     guest_runs: bool,
     /// The turn of QMP `stop` and `cont`, from `stop` until `cont`, or until the snapshot is done
@@ -132,6 +135,12 @@ impl Hold for AgentHold<'_> {
 
     fn stop(&mut self) -> Result<bool, String> {
         let turn = lock(self.run_state);
+        let still_valid = lock(&self.agent.shared.slots).get(self.id).is_some_and(|slot| {
+            slot.run == self.run && matches!(slot.status(), Status::Running | Status::Paused)
+        });
+        if !still_valid {
+            return Err("The machine stopped or restarted before it could be held for a snapshot.".into());
+        }
         let socket = self.agent.control_socket(self.id);
         let vmm_name = vmm::kind_for_socket(&socket).display_name();
         let ctrl = vmm::control_for_socket(&socket);
@@ -161,7 +170,7 @@ impl Hold for AgentHold<'_> {
             Ok(()) => self.continued = true,
             Err(error) => {
                 eprintln!("guesthouse-agent: {}: cont after the snapshot: {error}; it stays paused", self.id);
-                self.agent.apply(self.id, None, Event::Pause);
+                self.agent.apply(self.id, Some(self.run), Event::Pause);
             }
         }
         self.turn = None;

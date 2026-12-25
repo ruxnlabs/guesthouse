@@ -2,6 +2,11 @@
 //! Dedicated event loop (`kosm-fs-io`) bridging BAR 4 rings and `guesthouse-fsd --shm`
 //! (either directly in local mode or via an out-of-process `FsdSupervisor` over `fsd-sup.sock`).
 
+mod desc;
+
+use self::desc::{
+    read_req_desc_atomic, write_fuse_out_header_atomic, write_notify_desc_atomic, write_rep_desc_atomic,
+};
 use super::backend::{ActivePipes, FsBackend};
 use super::child::FsdChild;
 use super::limiter::RestartDecision;
@@ -26,10 +31,10 @@ use guesthouse_kosm_bus_proto::{
 };
 use std::collections::VecDeque;
 use std::io;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 // Readiness event tags
@@ -279,7 +284,7 @@ impl FsWorker {
                 }
 
                 // SAFETY: `tail` is within ring capacity and `head` was loaded with Acquire.
-                let desc = unsafe { std::ptr::read_volatile(self.shm.req_desc_at(tail)) };
+                let desc = unsafe { read_req_desc_atomic(self.shm.req_desc_at(tail)) };
                 tail = tail.wrapping_add(1);
                 consumed += 1;
 
@@ -316,10 +321,13 @@ impl FsWorker {
                 };
                 // `req_hdr.head.load(Ordering::Acquire)` already establishes Acquire ordering
                 // for all descriptors and slot headers published in this batch.
-                // SAFETY: `slot_base` has `KOSM_FS_SLOT_BYTES >= 8` readable bytes (16 KiB aligned).
-                let wire_len = unsafe { std::ptr::read_volatile(slot_base.cast::<u32>()) };
+                debug_assert!((slot_base as usize).is_multiple_of(align_of::<AtomicU32>()));
+                // SAFETY: `slot_base` is 16 KiB aligned with `KOSM_FS_SLOT_BYTES >= 8` readable bytes.
+                let wire_len =
+                    unsafe { AtomicU32::from_ptr(slot_base.cast::<u32>()).load(Ordering::Relaxed) };
                 // SAFETY: offset +4 is 4-byte aligned within `slot_base`.
-                let wire_opcode = unsafe { std::ptr::read_volatile(slot_base.add(4).cast::<u32>()) };
+                let wire_opcode =
+                    unsafe { AtomicU32::from_ptr(slot_base.add(4).cast::<u32>()).load(Ordering::Relaxed) };
                 if wire_len != desc.len {
                     self.push_error_reply(desc.token, desc.slot, LINUX_EINVAL);
                     pushed_err_rep = true;
@@ -682,7 +690,7 @@ impl FsWorker {
             _reserved: 0,
         };
         // SAFETY: `head` is host-private producer-owned and unoccupied (`used < capacity`).
-        unsafe { std::ptr::write_volatile(self.shm.notify_desc_at(head), desc) };
+        unsafe { write_notify_desc_atomic(self.shm.notify_desc_at(head), desc) };
         let new_head = head.wrapping_add(1);
         self.notify_head = new_head;
         notify_hdr.head.store(new_head, Ordering::Release);
@@ -734,7 +742,7 @@ impl FsWorker {
             return;
         }
         // SAFETY: `head` points to an unoccupied producer-owned slot inside `rep_ring`.
-        unsafe { std::ptr::write_volatile(self.shm.rep_desc_at(head), desc) };
+        unsafe { write_rep_desc_atomic(self.shm.rep_desc_at(head), desc) };
         let new_head = head.wrapping_add(1);
         self.rep_head = new_head;
         rep_hdr.head.store(new_head, Ordering::Release);
@@ -745,9 +753,7 @@ impl FsWorker {
         if let Some(slot_ptr) = self.shm.slot_ptr(slot) {
             let hdr = FuseOutHeader { len: FUSE_OUT_HEADER_LEN, error: err, unique: token };
             // SAFETY: `slot_ptr` has `KOSM_FS_SLOT_BYTES >= 16` writable bytes.
-            unsafe {
-                std::ptr::write_unaligned(slot_ptr.cast::<FuseOutHeader>(), hdr);
-            }
+            unsafe { write_fuse_out_header_atomic(slot_ptr, hdr) };
             fence(Ordering::Release);
         }
         self.push_rep_desc(KosmFsRepDesc {

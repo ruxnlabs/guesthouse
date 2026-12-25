@@ -2,29 +2,31 @@
 //! Modern VirtIO 1.0 Entropy device (`virtio-rng-pci`, `1af4:1044`) backed by the host CSPRNG.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 
 use crate::mem::GuestMemory;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
-use crate::virtio::pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt};
+use crate::virtio::pci::{VirtioActivateContext, VirtioDevice};
 use crate::virtio::queue::Virtqueue;
 
 const VIRTIO_ID_RNG: u16 = 4;
 const PCI_CLASS_MISC: u32 = 0x00_ff_00;
 const RNG_QUEUE_SIZE: u16 = 64;
 const GETENTROPY_MAX_CHUNK: usize = 256;
-/// Upper bound on entropy bytes filled per VirtIO RNG request (keeps synchronous vCPU exit < 1 ms).
+/// One worker batch returns at most 16 chains and 64 KiB of entropy.
+const MAX_RNG_CHAINS_PER_BATCH: u32 = 16;
 const MAX_RNG_BYTES_PER_REQ: usize = 4096;
 
 struct RngActive {
-    queue: Virtqueue,
-    mem: Arc<GuestMemory>,
-    interrupt: Arc<VirtioInterrupt>,
+    kick: mpsc::SyncSender<()>,
+    stop: Arc<AtomicBool>,
+    worker: JoinHandle<()>,
 }
 
 /// VirtIO 1.0 RNG device filling guest buffers from the host CSPRNG.
 pub struct VirtioRngDevice {
-    stopping: AtomicBool,
+    failed: AtomicBool,
     active: Mutex<Option<RngActive>>,
 }
 
@@ -36,7 +38,7 @@ impl Default for VirtioRngDevice {
 
 impl VirtioRngDevice {
     pub fn new() -> Self {
-        Self { stopping: AtomicBool::new(false), active: Mutex::new(None) }
+        Self { failed: AtomicBool::new(false), active: Mutex::new(None) }
     }
 }
 
@@ -66,72 +68,110 @@ impl VirtioDevice for VirtioRngDevice {
     }
 
     fn activate(&self, ctx: VirtioActivateContext) {
-        self.stopping.store(false, Ordering::Release);
-        if let Some(queue) = ctx.queues.into_iter().next() {
-            *self.active.lock().unwrap() = Some(RngActive { queue, mem: ctx.mem, interrupt: ctx.interrupt });
+        self.reset();
+        let Some(mut queue) = ctx.queues.into_iter().next() else {
+            return;
+        };
+        let (kick, kicks) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let worker = thread::Builder::new().name("virtio-rng".into()).spawn(move || {
+            while !stopping.load(Ordering::Acquire) {
+                // A driver using EVENT_IDX can add work without another kick
+                // until we rearm. Check the ring again before going to sleep.
+                queue.arm_notification(&ctx.mem);
+                if !queue.has_avail(&ctx.mem) {
+                    if kicks.recv().is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let old_used = queue.next_used;
+                fill_batch(&mut queue, &ctx.mem, &stopping);
+                if queue.next_used != old_used && queue.should_notify_since(&ctx.mem, old_used) {
+                    ctx.interrupt.notify_queue(0);
+                }
+            }
+        });
+        match worker {
+            Ok(worker) => {
+                *self.active.lock().unwrap() = Some(RngActive { kick, stop, worker });
+                // Cover a kick that raced with publishing the sender on a different vCPU.
+                self.notify_queue(0);
+            }
+            Err(err) => {
+                eprintln!("guesthouse-vmm: virtio-rng failed to spawn worker: {err}");
+                self.failed.store(true, Ordering::Release);
+            }
         }
     }
 
     fn notify_queue(&self, queue_idx: u16) {
-        if queue_idx != 0 || self.stopping.load(Ordering::Acquire) {
-            return;
-        }
-        let mut guard = self.active.lock().unwrap();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        let max_batch = st.queue.max_batch_size();
-        let mut chunk = [0u8; GETENTROPY_MAX_CHUNK];
-
-        // The guest tells us of the next request only once it was asked to. One that came before that is seen here.
-        while st.queue.has_avail(&st.mem) && !self.stopping.load(Ordering::Acquire) {
-            let old_used = st.queue.next_used;
-            let processed = st.queue.drain_avail_bounded(
-                &st.mem,
-                max_batch,
-                || self.stopping.load(Ordering::Acquire),
-                |q, chain| {
-                    let mut total_written = 0usize;
-                    'descs: for d in &chain.descs {
-                        if total_written >= MAX_RNG_BYTES_PER_REQ {
-                            break;
-                        }
-                        if !d.write || d.len == 0 {
-                            continue;
-                        }
-                        let rem = MAX_RNG_BYTES_PER_REQ - total_written;
-                        let target = (d.len as usize).min(rem);
-                        let mut offset = 0usize;
-                        while offset < target {
-                            let n = (target - offset).min(GETENTROPY_MAX_CHUNK);
-                            let Some(gpa) = d.addr.checked_add(offset as u64) else {
-                                break;
-                            };
-                            if crate::os::get_random_bytes(&mut chunk[..n]).is_err() {
-                                break 'descs;
-                            }
-                            if st.mem.write_bytes(gpa, &chunk[..n]).is_none() {
-                                break;
-                            }
-                            offset += n;
-                            total_written += n;
-                        }
-                    }
-                    q.push_used_no_notify(&st.mem, chain.head, total_written as u32);
-                },
-            );
-
-            if processed > 0 && st.queue.should_notify_since(&st.mem, old_used) {
-                st.interrupt.notify_queue(0);
-            }
-            st.queue.arm_notification(&st.mem);
+        // Coalesce kicks. The vCPU never walks chains or waits for entropy.
+        if queue_idx == 0
+            && let Some(active) = self.active.lock().unwrap().as_ref()
+        {
+            let _ = active.kick.try_send(());
         }
     }
 
     fn reset(&self) {
-        self.stopping.store(true, Ordering::Release);
-        *self.active.lock().unwrap() = None;
+        let active = self.active.lock().unwrap().take();
+        if let Some(active) = active {
+            active.stop.store(true, Ordering::Release);
+            drop(active.kick);
+            let _ = active.worker.join();
+        }
+        self.failed.store(false, Ordering::Release);
     }
+
+    fn needs_reset(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for VirtioRngDevice {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+fn fill_batch(queue: &mut Virtqueue, mem: &GuestMemory, stop: &AtomicBool) {
+    let mut chunk = [0u8; GETENTROPY_MAX_CHUNK];
+    queue.drain_avail_bounded(
+        mem,
+        queue.max_batch_size().min(MAX_RNG_CHAINS_PER_BATCH),
+        || stop.load(Ordering::Acquire),
+        |q, chain| {
+            let mut total_written = 0usize;
+            'descs: for d in &chain.descs {
+                if total_written >= MAX_RNG_BYTES_PER_REQ {
+                    break;
+                }
+                if !d.write || d.len == 0 {
+                    continue;
+                }
+                let rem = MAX_RNG_BYTES_PER_REQ - total_written;
+                let target = (d.len as usize).min(rem);
+                let mut offset = 0usize;
+                while offset < target {
+                    let n = (target - offset).min(GETENTROPY_MAX_CHUNK);
+                    let Some(gpa) = d.addr.checked_add(offset as u64) else {
+                        break;
+                    };
+                    if crate::os::get_random_bytes(&mut chunk[..n]).is_err() {
+                        break 'descs;
+                    }
+                    if mem.write_bytes(gpa, &chunk[..n]).is_none() {
+                        break;
+                    }
+                    offset += n;
+                    total_written += n;
+                }
+            }
+            q.push_used_no_notify(mem, chain.head, total_written as u32);
+        },
+    );
 }
 
 #[cfg(test)]
@@ -148,9 +188,16 @@ mod tests {
     use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, read_u16_le, write_u16_le};
     use std::hint::spin_loop;
     use std::sync::atomic::fence;
-    use std::sync::mpsc;
-    use std::thread;
     use std::time::{Duration, Instant};
+
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for RNG worker");
+            thread::yield_now();
+        }
+        fence(Ordering::Acquire);
+    }
 
     #[test]
     fn virtio_rng_fills_large_guest_buffer_in_256_byte_chunks() {
@@ -195,6 +242,7 @@ mod tests {
 
         mmio64.write(rel + 0x1000, 2, 0);
 
+        wait_until(|| read_u16_le(&mem, used + 2) == Some(1));
         assert_eq!(mem.read_u32_le(used + 8), Some(600));
         let mut entropy = vec![0u8; 600];
         mem.read_bytes(out, &mut entropy).unwrap();
@@ -202,7 +250,7 @@ mod tests {
     }
 
     /// The device as a driver with MSI-X sets it up, with a queue of 16 whose descriptors are at the start of the
-    /// memory. What comes back with its interrupts tells it of new requests, and returns once it has done its work.
+    /// memory. The returned closure kicks the device.
     fn started(mem: &Arc<GuestMemory>, avail: u64, used: u64) -> (Arc<FakeIrqSink>, impl Fn()) {
         let bdf = PciBdf::new(0, 5, 0);
         let irq = Arc::new(FakeIrqSink::new());
@@ -249,7 +297,34 @@ mod tests {
         mem.write_bytes(RAM_BASE + 16 * u64::from(index), &raw).unwrap();
     }
 
-    /// The guest's processor stands still while the device works, so how much it does for one request has an end.
+    #[test]
+    fn one_worker_batch_limits_chains_and_bytes_and_leaves_the_rest_available() {
+        let mem = GuestMemory::new_shm(RAM_BASE, 6 * host_page_size()).unwrap();
+        let mut q = Virtqueue::new(RNG_QUEUE_SIZE);
+        q.ready = true;
+        q.desc_table = RAM_BASE;
+        q.avail_ring = RAM_BASE + 0x1000;
+        q.used_ring = RAM_BASE + 0x2000;
+        let batch = MAX_RNG_CHAINS_PER_BATCH as u16;
+        for i in 0..=batch {
+            buffer(&mem, i, RAM_BASE + 0x3000, u32::MAX, false);
+            write_u16_le(&mem, q.avail_ring + 4 + 2 * u64::from(i), i).unwrap();
+        }
+        write_u16_le(&mem, q.avail_ring + 2, batch + 1).unwrap();
+        let stop = AtomicBool::new(false);
+        fill_batch(&mut q, &mem, &stop);
+        assert_eq!((q.next_used, q.avail_count(&mem)), (batch, 1));
+        for i in 0..batch {
+            assert_eq!(mem.read_u32_le(q.used_ring + 8 + 8 * u64::from(i)), Some(4096));
+        }
+        stop.store(true, Ordering::Release);
+        fill_batch(&mut q, &mem, &stop);
+        assert_eq!(q.next_used, batch);
+        stop.store(false, Ordering::Release);
+        fill_batch(&mut q, &mem, &stop);
+        assert_eq!((q.next_used, q.avail_count(&mem)), (batch + 1, 0));
+    }
+
     #[test]
     fn a_request_gets_4096_bytes_however_much_it_asks_for() {
         const AVAIL: u64 = RAM_BASE + 0x1000;
@@ -269,7 +344,7 @@ mod tests {
         write_u16_le(&mem, AVAIL + 2, 1).unwrap();
         notify();
 
-        assert_eq!(read_u16_le(&mem, USED + 2), Some(1));
+        wait_until(|| read_u16_le(&mem, USED + 2) == Some(1));
         assert_eq!(mem.read_u32_le(USED + 8), Some(4096));
         for at in beyond {
             let mut now = [0u8; 64];
@@ -294,8 +369,13 @@ mod tests {
         write_u16_le(&mem, AVAIL + 2, 16).unwrap();
         notify();
 
+        let mut interrupts = 0;
+        wait_until(|| {
+            interrupts += irq.take_events().len();
+            interrupts >= 2
+        });
         assert_eq!(read_u16_le(&mem, USED + 2), Some(32), "requests done");
-        assert_eq!(irq.take_events().len(), 2, "interrupts");
+        assert_eq!(interrupts, 2, "interrupts");
     }
 
     /// A driver with `VIRTIO_RING_F_EVENT_IDX`, as Linux' is, notifies the device only when that has asked for it.

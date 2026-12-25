@@ -434,7 +434,12 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_pol
         run_dir,
         None,
         svc,
-        NativeArgsEnv { host_ram_mb: 32 * 1024, tpm_builtin_env: Some("1"), ..Default::default() },
+        NativeArgsEnv {
+            host_ram_mb: 32 * 1024,
+            tpm_builtin_env: Some("1"),
+            tpm_enabled: Some(true),
+            ..Default::default()
+        },
     );
     assert_eq!(flag_values(&lin_builtin_tpm_args, "--acpi"), ["1"]);
     assert_eq!(flag_values(&lin_builtin_tpm_args, "--tpm-builtin"), ["1"]);
@@ -850,4 +855,77 @@ fn an_extra_nvme_disk_needs_two_queues_even_with_a_single_core_and_virtio_system
     assert_eq!(flag_values(&args, "--disk-controller"), ["virtio"]);
     assert!(flag_values(&args, "--disk-spec").iter().any(|spec| spec.contains("nvme")));
     assert_eq!(flag_values(&args, "--disk-queues"), ["2"]);
+}
+
+#[test]
+fn tpm_builtin_env_never_activates_tpm_when_vm_has_tpm_disabled_and_honors_explicit_tpm_intent() {
+    let run_dir = Path::new("/s/Run/tpm-gate");
+    let svc = KosmBusServices::default();
+
+    // 1. VM with tpm: false (`tpm_socket: None, tpm_state: None`) + GUESTHOUSE_VMM_TPM_BUILTIN=1:
+    //    must emit NEITHER --tpm-builtin NOR --tpm-socket.
+    let no_tpm = Launch { tpm_state: None, tpm_socket: None, ..linux_desktop_launch() };
+    let args_disabled = command_args_with_env(
+        &no_tpm,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv { host_ram_mb: 32 * 1024, tpm_builtin_env: Some("1"), ..Default::default() },
+    );
+    assert_absent(&args_disabled, &["--tpm-builtin", "--tpm-socket"]);
+
+    // 2. Explicit `tpm_enabled: Some(false)` suppresses TPM flags even if env is set.
+    let args_explicit_off = command_args_with_env(
+        &no_tpm,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv {
+            host_ram_mb: 32 * 1024,
+            tpm_builtin_env: Some("1"),
+            tpm_enabled: Some(false),
+            ..Default::default()
+        },
+    );
+    assert_absent(&args_explicit_off, &["--tpm-builtin", "--tpm-socket"]);
+
+    // 3. VM with tpm: true whose `tpm_state`/`tpm_socket` were cleared by `spawn.rs` to suppress
+    //    `swtpm`: explicit `tpm_enabled: Some(true)` + GUESTHOUSE_VMM_TPM_BUILTIN=1 MUST emit
+    //    `--tpm-builtin 1` and NO `--tpm-socket`.
+    let args_spawn_builtin = command_args_with_env(
+        &no_tpm,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv {
+            host_ram_mb: 32 * 1024,
+            tpm_builtin_env: Some("1"),
+            tpm_enabled: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(flag_values(&args_spawn_builtin, "--tpm-builtin"), ["1"]);
+    assert_absent(&args_spawn_builtin, &["--tpm-socket"]);
+
+    // 4. VM with tpm: true and GUESTHOUSE_VMM_TPM_BUILTIN unset: emits --tpm-socket, not --tpm-builtin.
+    let with_tpm = Launch {
+        tpm_state: Some("/vm/tpm".into()),
+        tpm_socket: Some(run_dir.join("tpm.sock")),
+        run_dir: run_dir.to_path_buf(),
+        ..linux_desktop_launch()
+    };
+    let args_swtpm = command_args_with_env(
+        &with_tpm,
+        run_dir,
+        None,
+        svc,
+        NativeArgsEnv {
+            host_ram_mb: 32 * 1024,
+            tpm_builtin_env: None,
+            tpm_enabled: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(flag_values(&args_swtpm, "--tpm-socket"), ["/s/Run/tpm-gate/tpm.sock"]);
+    assert_absent(&args_swtpm, &["--tpm-builtin"]);
 }

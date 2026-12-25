@@ -188,7 +188,7 @@ fn preresolve_hvf_symbols() {
 fn preresolve_hvf_symbols() {}
 
 /// Enters the strict `guesthouse-vmm` Seatbelt profile (`Plan::nothing()` plus exact
-/// `file-write-unlink` rules for `unlink_paths`).
+/// metadata and `file-write-unlink` rules for `unlink_paths`).
 ///
 /// Fails closed: any path resolution or `sandbox_init_with_parameters` error returns `Err(...)`.
 /// Only debug builds may opt out via `GUESTHOUSE_JAIL=off`.
@@ -209,10 +209,11 @@ pub fn enter_strict(unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
     let abs_refs: Vec<&Path> = abs_paths.iter().map(PathBuf::as_path).collect();
     let plan = guesthouse_jail::macos::plans::vmm_strict(&abs_refs)
         .map_err(|err| format!("build strict VMM Seatbelt plan: {err}"))?;
-    let applied = guesthouse_jail::macos::apply(&plan)
-        .map_err(|err| format!("apply strict VMM Seatbelt plan: {err}"))?;
+    let unlink_rules =
+        plan.rules.iter().filter(|rule| rule.access == guesthouse_jail::macos::Access::Unlink).count();
+    guesthouse_jail::macos::apply(&plan).map_err(|err| format!("apply strict VMM Seatbelt plan: {err}"))?;
 
-    Ok(SandboxStatus::Applied { unlink_rules: applied.rules })
+    Ok(SandboxStatus::Applied { unlink_rules })
 }
 
 #[cfg(target_os = "linux")]

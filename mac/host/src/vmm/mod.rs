@@ -37,6 +37,14 @@ pub const NATIVE_CONTROL_SOCKET: &str = "vmm.sock";
 pub const NATIVE_PID_FILE: &str = "vmm.pid";
 /// Native `guesthouse-vmm` output log inside a machine's run folder.
 pub const NATIVE_LOG_FILE: &str = "vmm.log";
+/// How `guesthouse-vmm` exits when its last disk, NVRAM, or TPM saves could not finish
+/// (`EXIT_NOT_SAVED` in `shared/vmm/src/storage/last_saves.rs`).
+pub const NATIVE_NOT_SAVED_STATUS: i32 = 74;
+/// Surrounding text of the diagnostic printed when `LastSaves` gives up before exiting with 74.
+pub const NATIVE_GAVE_UP: [&str; 2] = [
+    "guesthouse-vmm: gave up on ",
+    " s after the end was asked for. What the guest wrote there last may be missing",
+];
 /// How `guesthouse-vmm` exits when its guest restarts (`EXIT_RESTART` in its `main.rs`).
 pub const NATIVE_RESTART_STATUS: i32 = 75;
 /// What it says last then, for an agent that is not its parent and gets no exit status.

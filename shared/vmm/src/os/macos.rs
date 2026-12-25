@@ -336,10 +336,29 @@ pub(super) unsafe fn advise_anon_reuse(ptr: *mut u8, len: usize) {
 }
 
 pub(super) fn configure_disk_nocache(fd: RawFd, nocache: bool) {
-    if nocache {
-        // SAFETY: valid file descriptor; `F_NOCACHE` takes an integer flag (1 = enabled).
-        // Best-effort: some virtual filesystems reject `F_NOCACHE`, so ignore non-fatal errors.
-        let _ = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1 as libc::c_int) };
+    // Said either way, as a descriptor that was handed over may have it set already.
+    // SAFETY: valid file descriptor; `F_NOCACHE` takes an integer flag (1 = enabled).
+    // Best-effort: some virtual filesystems reject `F_NOCACHE`, so ignore non-fatal errors.
+    let _ = unsafe { libc::fcntl(fd, libc::F_NOCACHE, libc::c_int::from(nocache)) };
+}
+
+/// Whether a volume (or a device) has no such flush, unlike one whose flush failed.
+fn has_no_such_sync(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY | libc::ENODEV))
+}
+
+/// The most that a volume without `F_FULLFSYNC` can do. `File::sync_all` and `File::sync_data` are both
+/// `F_FULLFSYNC` on macOS, so they would only fail in the same way again.
+fn plain_fsync(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: valid open file descriptor.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
 }
 
@@ -354,11 +373,8 @@ pub(super) fn sync_file_barrier(file: &File) -> io::Result<()> {
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        // Fallback to `sync_data` if a non-APFS volume rejects `F_BARRIERFSYNC`.
-        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-            return file.sync_data();
-        }
-        return Err(err);
+        // A non-APFS volume can reject `F_BARRIERFSYNC` and still know the full flush.
+        return if has_no_such_sync(&err) { sync_file_full(file) } else { Err(err) };
     }
 }
 
@@ -373,7 +389,7 @@ pub(super) fn sync_file_full(file: &File) -> io::Result<()> {
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        return Err(err);
+        return if has_no_such_sync(&err) { plain_fsync(file) } else { Err(err) };
     }
 }
 
@@ -601,5 +617,41 @@ mod tests {
     fn apply_vcpu_thread_qos_succeeds_on_spawned_thread() {
         let ok = std::thread::spawn(apply_vcpu_thread_qos).join().expect("vcpu qos test thread panicked");
         assert!(ok, "apply_vcpu_thread_qos should succeed on macOS");
+    }
+
+    #[test]
+    fn a_file_without_a_full_flush_gets_a_plain_one_and_a_failed_flush_stays_an_error() {
+        // `/dev/null` refuses both of macOS's own flushes and takes `fsync`.
+        let null = File::options().read(true).write(true).open("/dev/null").unwrap();
+        assert!(null.sync_all().is_err(), "or the fallback could go through the standard library");
+        sync_file_full(&null).unwrap();
+        sync_file_barrier(&null).unwrap();
+        // A pipe takes none.
+        let (_read, write) = io::pipe().unwrap();
+        let pipe = File::from(OwnedFd::from(write));
+        assert!(sync_file_full(&pipe).is_err());
+        assert!(sync_file_barrier(&pipe).is_err());
+        for (code, falls_back) in [
+            (libc::ENOTSUP, true),
+            (libc::EINVAL, true),
+            (libc::ENOTTY, true),
+            (libc::EIO, false),
+            (libc::ENOSPC, false),
+        ] {
+            assert_eq!(has_no_such_sync(&io::Error::from_raw_os_error(code)), falls_back, "{code}");
+        }
+    }
+
+    #[test]
+    fn the_cache_can_be_turned_off_and_on_again() {
+        /// How XNU marks an open file whose cache is off (`FNOCACHE`), which `F_GETFL` shows.
+        const FNOCACHE: libc::c_int = 0x4_0000;
+        let file = tempfile::tempfile().unwrap();
+        for nocache in [true, false, true] {
+            configure_disk_nocache(file.as_raw_fd(), nocache);
+            // SAFETY: a live descriptor, and a command without an argument.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(flags & FNOCACHE != 0, nocache, "{flags:#x}");
+        }
     }
 }

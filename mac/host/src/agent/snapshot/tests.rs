@@ -418,3 +418,76 @@ fn live_apfs_snapshot_roundtrip_over_native_vmm_sock_clones_disk_and_vars() {
     assert_eq!(std::fs::read(snap_dir.join("disk.img")).unwrap(), disk_payload);
     assert_eq!(std::fs::read(snap_dir.join("vars.fd")).unwrap(), b"uefi-vars-native");
 }
+
+#[test]
+fn stale_snapshot_hold_is_rejected_on_stop_and_cont_cannot_pause_a_newer_run() {
+    let world = World::new(Status::Running, Fakes { refuse: "cont", ..UP });
+    {
+        let mut slots = lock(&world.agent.shared.slots);
+        slots.get_mut("m").unwrap().run = 5;
+    }
+    let run_state = world.agent.run_state("m");
+
+    // 1. Stale generation in `AgentHold::stop()` must reject without touching vmm.sock.
+    let mut stale_run_hold = AgentHold {
+        agent: &world.agent,
+        id: "m",
+        run: 4,
+        guest_runs: true,
+        run_state: &run_state,
+        turn: None,
+        continued: false,
+    };
+    let err = stale_run_hold.stop().unwrap_err();
+    assert!(err.contains("stopped or restarted"), "{err}");
+    assert!(world.said().is_empty(), "stale hold must not send QMP/VMM commands");
+
+    // 2. Same generation but slot left Running/Paused (e.g., ShuttingDown) must also reject.
+    {
+        let mut slots = lock(&world.agent.shared.slots);
+        slots.get_mut("m").unwrap().status = Some(Status::ShuttingDown { stalled: false });
+    }
+    let mut stopping_hold = AgentHold {
+        agent: &world.agent,
+        id: "m",
+        run: 5,
+        guest_runs: true,
+        run_state: &run_state,
+        turn: None,
+        continued: false,
+    };
+    assert!(stopping_hold.stop().is_err());
+    assert!(world.said().is_empty());
+
+    // 3. Failed `AgentHold::cont()` scoped to an old run must NOT pause a newer run.
+    {
+        let mut slots = lock(&world.agent.shared.slots);
+        let slot = slots.get_mut("m").unwrap();
+        slot.run = 6;
+        slot.status = Some(Status::Running);
+    }
+    let mut old_cont_hold = AgentHold {
+        agent: &world.agent,
+        id: "m",
+        run: 5,
+        guest_runs: true,
+        run_state: &run_state,
+        turn: None,
+        continued: false,
+    };
+    old_cont_hold.cont();
+    assert_eq!(world.state(), "running", "stale cont failure must not pause run 6");
+
+    // Same-run `cont()` failure still transitions the active run to Paused.
+    let mut cur_cont_hold = AgentHold {
+        agent: &world.agent,
+        id: "m",
+        run: 6,
+        guest_runs: true,
+        run_state: &run_state,
+        turn: None,
+        continued: false,
+    };
+    cur_cont_hold.cont();
+    assert_eq!(world.state(), "paused");
+}

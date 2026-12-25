@@ -3,8 +3,8 @@ use super::*;
 use crate::fs::shm::{GHFS_DB_FLAG_FULL_INVAL, GHFS_DB_INVAL, init_fs_rings};
 use crate::fs::supervisor_client::SupervisorClient;
 use crate::fs::supervisor_proto::{SendMsgOutcome, SupRepMsg, send_msg_with_fds};
-use crate::shm::set_nonblock;
-use guesthouse_kosm_bus_proto::KOSM_BUS_BAR4_FS_SIZE;
+use crate::shm::{set_nonblock, shm_read_bytes, shm_write_bytes};
+use guesthouse_kosm_bus_proto::{KOSM_BUS_BAR4_FS_SIZE, KosmFsReqDesc};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 
@@ -265,4 +265,123 @@ fn prioritized_flush_preserves_framing_across_partial_req_doorbell() {
     assert_eq!((got[0].kind, got[0].token, got[0].slot), (GHFS_DB_REQ, 42, 1));
     assert_eq!((got[1].kind, got[1].token, got[1].slot), (GHFS_DB_INVAL, 777, 5));
     assert_eq!((got[2].kind, got[2].token, got[2].slot), (GHFS_DB_REQ, 43, 2));
+}
+
+#[test]
+fn atomic_shm_descriptors_and_error_headers_roundtrip() {
+    let (mut worker, _sup_peer, req_rx, _rep_tx) = make_supervised_worker();
+    let req_hdr = worker.shm.ring_hdr_at(KOSM_FS_REQ_RING_OFF);
+
+    // 1. Valid request descriptor + FUSE in-header is forwarded to fsd.
+    let slot3 = worker.shm.slot_ptr(3).unwrap();
+    let mut fuse_in = [0u8; 8];
+    fuse_in[0..4].copy_from_slice(&48u32.to_ne_bytes());
+    fuse_in[4..8].copy_from_slice(&26u32.to_ne_bytes()); // FUSE_INIT
+    // SAFETY: slot 3 has KOSM_FS_SLOT_BYTES >= 8 writable bytes.
+    unsafe { shm_write_bytes(slot3, &fuse_in) };
+
+    let valid_req = KosmFsReqDesc {
+        token: 0x1122_3344_5566_7788,
+        len: 48,
+        aux: 9,
+        slot: 3,
+        flags: 0,
+        _pad: 0,
+        _reserved: 0,
+    };
+    let mut req_raw = [0u8; 32];
+    req_raw[0..8].copy_from_slice(&valid_req.token.to_ne_bytes());
+    req_raw[8..12].copy_from_slice(&valid_req.len.to_ne_bytes());
+    req_raw[12..16].copy_from_slice(&valid_req.aux.to_ne_bytes());
+    req_raw[16..18].copy_from_slice(&valid_req.slot.to_ne_bytes());
+    req_raw[18..20].copy_from_slice(&valid_req.flags.to_ne_bytes());
+    // SAFETY: req ring slot 0 is mapped writable SHM.
+    unsafe { shm_write_bytes(worker.shm.req_desc_at(0).cast_mut().cast::<u8>(), &req_raw) };
+
+    // 2. Invalid FORGET descriptor (non-FORGET wire opcode) gets atomic FuseOutHeader + KosmFsRepDesc error.
+    let slot4 = worker.shm.slot_ptr(4).unwrap();
+    let mut bad_in = [0u8; 8];
+    bad_in[0..4].copy_from_slice(&48u32.to_ne_bytes());
+    bad_in[4..8].copy_from_slice(&1u32.to_ne_bytes()); // FUSE_LOOKUP, invalid with FORGET flag
+    // SAFETY: slot 4 has KOSM_FS_SLOT_BYTES >= 8 writable bytes.
+    unsafe { shm_write_bytes(slot4, &bad_in) };
+
+    let bad_req = KosmFsReqDesc {
+        token: 0xABCD_EF01,
+        len: 48,
+        aux: 0,
+        slot: 4,
+        flags: KOSM_FS_REQ_F_FORGET,
+        _pad: 0,
+        _reserved: 0,
+    };
+    req_raw.fill(0);
+    req_raw[0..8].copy_from_slice(&bad_req.token.to_ne_bytes());
+    req_raw[8..12].copy_from_slice(&bad_req.len.to_ne_bytes());
+    req_raw[16..18].copy_from_slice(&bad_req.slot.to_ne_bytes());
+    req_raw[18..20].copy_from_slice(&bad_req.flags.to_ne_bytes());
+    // SAFETY: req ring slot 1 is mapped writable SHM.
+    unsafe { shm_write_bytes(worker.shm.req_desc_at(1).cast_mut().cast::<u8>(), &req_raw) };
+
+    req_hdr.head.store(2, Ordering::Release);
+    worker.drain_req_ring();
+
+    let mut got = Vec::new();
+    let mut leftover = Vec::new();
+    read_doorbells(req_rx.as_raw_fd(), &mut got, &mut leftover);
+    assert!(leftover.is_empty());
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].kind, got[0].token, got[0].len, got[0].slot, got[0].aux),
+        (GHFS_DB_REQ, 0x1122_3344_5566_7788, 48, 3, 9)
+    );
+
+    // Verify atomic FuseOutHeader in slot 4 and KosmFsRepDesc in rep slot 0.
+    let mut out_raw = [0u8; 16];
+    // SAFETY: slot 4 has KOSM_FS_SLOT_BYTES >= 16 readable bytes.
+    unsafe { shm_read_bytes(slot4, &mut out_raw) };
+    assert_eq!(u32::from_ne_bytes(out_raw[0..4].try_into().unwrap()), FUSE_OUT_HEADER_LEN);
+    assert_eq!(i32::from_ne_bytes(out_raw[4..8].try_into().unwrap()), LINUX_EINVAL);
+    assert_eq!(u64::from_ne_bytes(out_raw[8..16].try_into().unwrap()), 0xABCD_EF01);
+
+    let mut rep_raw = [0u8; 32];
+    // SAFETY: rep ring slot 0 is mapped readable SHM.
+    unsafe { shm_read_bytes(worker.shm.rep_desc_at(0).cast::<u8>(), &mut rep_raw) };
+    assert_eq!(u64::from_ne_bytes(rep_raw[0..8].try_into().unwrap()), 0xABCD_EF01);
+    assert_eq!(u32::from_ne_bytes(rep_raw[8..12].try_into().unwrap()), FUSE_OUT_HEADER_LEN);
+    assert_eq!(i32::from_ne_bytes(rep_raw[12..16].try_into().unwrap()), LINUX_EINVAL);
+    assert_eq!(u16::from_ne_bytes(rep_raw[16..18].try_into().unwrap()), 4);
+
+    // 3. Normal FSD reply writes KosmFsRepDesc at rep slot 1.
+    assert!(worker.handle_fsd_rep(GhfsDoorbell {
+        token: 0x1122_3344_5566_7788,
+        len: 64,
+        error: 0,
+        slot: 3,
+        kind: GHFS_DB_REP,
+        flags: 0,
+        aux: 0,
+    }));
+    // SAFETY: rep ring slot 1 is mapped readable SHM.
+    unsafe { shm_read_bytes(worker.shm.rep_desc_at(1).cast::<u8>(), &mut rep_raw) };
+    assert_eq!(u64::from_ne_bytes(rep_raw[0..8].try_into().unwrap()), 0x1122_3344_5566_7788);
+    assert_eq!(u32::from_ne_bytes(rep_raw[8..12].try_into().unwrap()), 64);
+    assert_eq!(i32::from_ne_bytes(rep_raw[12..16].try_into().unwrap()), 0);
+    assert_eq!(u16::from_ne_bytes(rep_raw[16..18].try_into().unwrap()), 3);
+
+    // 4. FSD notify writes KosmFsNotifyDesc at notify slot 0.
+    let mut pushed_notify = false;
+    assert!(worker.handle_fsd_notify(
+        GhfsDoorbell { token: 77, len: 32, error: 3, slot: 2, kind: GHFS_DB_NOTIFY, flags: 1, aux: 0 },
+        &mut pushed_notify,
+    ));
+    assert!(pushed_notify);
+    let mut notify_raw = [0u8; 32];
+    // SAFETY: notify ring slot 0 is mapped readable SHM.
+    unsafe { shm_read_bytes(worker.shm.notify_desc_at(0).cast::<u8>(), &mut notify_raw) };
+    assert_eq!(u64::from_ne_bytes(notify_raw[0..8].try_into().unwrap()), 77);
+    assert_eq!(u32::from_ne_bytes(notify_raw[8..12].try_into().unwrap()), 32);
+    assert_eq!(i32::from_ne_bytes(notify_raw[12..16].try_into().unwrap()), 3);
+    assert_eq!(u16::from_ne_bytes(notify_raw[16..18].try_into().unwrap()), 2);
+    assert_eq!(u16::from_ne_bytes(notify_raw[18..20].try_into().unwrap()), 1);
 }

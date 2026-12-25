@@ -261,3 +261,16 @@ fn serial_socket_security_rejects_symlink_replaces_stale_and_prevents_double_att
     drop(server);
     assert!(!stale_sock.exists());
 }
+
+#[test]
+fn a_socket_that_another_vm_put_in_its_place_is_left_alone() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("serial.sock");
+    let attach =
+        || Arc::new(Pl011::new(Arc::new(FakeIrqSink::new()), None).unwrap()).attach_socket(&path).unwrap();
+    let (first, second) = (attach(), attach());
+    drop(first);
+    assert!(UnixStream::connect(&path).is_ok(), "the second's is still there");
+    drop(second);
+    assert!(!path.exists());
+}
