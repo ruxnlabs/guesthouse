@@ -23,9 +23,9 @@ DefaultDestDir = 13
 kosmstream.sys = 1
 
 [Manufacturer]
-%ruxn% = ruxn, NTarm64
+%ruxn% = ruxn, NTarm64.10.0...16299
 
-[ruxn.NTarm64]
+[ruxn.NTarm64.10.0...16299]
 %KosmStreamDesc% = KosmStream_Install, KOSMBUS\STREAM
 
 [KosmStream_Install.NT]

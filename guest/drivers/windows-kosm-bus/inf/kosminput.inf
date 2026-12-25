@@ -22,9 +22,9 @@ DefaultDestDir = 13
 kosminput.sys = 1
 
 [Manufacturer]
-%ruxn% = ruxn, NTarm64
+%ruxn% = ruxn, NTarm64.10.0...16299
 
-[ruxn.NTarm64]
+[ruxn.NTarm64.10.0...16299]
 %KosmInputDesc% = KosmInput_Install, KOSMBUS\INPUT
 
 [KosmInput_Install.NT]

@@ -53,7 +53,9 @@ run_syntax_check() {
 	"$tmp_abi"
 	rm -f "$tmp_abi"
 	trap - EXIT INT TERM
-	echo "syntax-check: ALL 5 drivers and C11 ABI test PASSED"
+	echo "inf-check: test/check_inf_universal.py"
+	python3 "$src/test/check_inf_universal.py" "$src"/inf/*.inf
+	echo "syntax-check: ALL 5 drivers, INF checks, and C11 ABI test PASSED"
 }
 
 if [ "${1:-}" = "--syntax-check" ]; then
