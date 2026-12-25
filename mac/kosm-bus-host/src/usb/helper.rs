@@ -225,13 +225,20 @@ fn wait_for_event(
         }
         // Only while it waits: a finished transfer would keep the reads of requests from sleeping.
         let watched = backend.watched();
-        let added = watched.iter().try_for_each(|fd| poller.add_write(*fd, TAG_DEVICE));
+        let watched_read = backend.watched_read();
+        let added = watched
+            .iter()
+            .try_for_each(|fd| poller.add_write(*fd, TAG_DEVICE))
+            .and_then(|()| watched_read.iter().try_for_each(|fd| poller.add_read(*fd, TAG_DEVICE)));
         let mut events = [Event::default(); 4];
         let left = deadline.saturating_duration_since(Instant::now());
         let again = backend.ask_again().filter(|again| *again < left);
         let ready = added.and_then(|()| poller.wait(&mut events, Some(again.unwrap_or(left))));
         for fd in watched {
             poller.delete_write(fd);
+        }
+        for fd in watched_read {
+            poller.delete_read(fd);
         }
         let events = &events[..ready?];
         if events.iter().any(|e| e.tag == TAG_STOP) {

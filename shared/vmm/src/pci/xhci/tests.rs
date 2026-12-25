@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 #[cfg(windows)]
 mod camera_link;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod usb_devices;
 
 pub(super) const CMD_RING: u64 = RAM_BASE + 0x10000;

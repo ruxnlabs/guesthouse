@@ -58,9 +58,9 @@ pub(super) const PORT_USB_STICK: usize = 9; // USB 3.0 (removable RW stick)
 /// USB 2.0, after the others, so that none of them changes its number.
 pub(super) const PORT_HID_MOUSE: usize = 10;
 
-/// Whether the controller has the USB 2.0 ports after the relative mouse's, for devices of the PC. The Mac's
-/// guests keep the ports they know.
-pub(super) const MORE_USB2_PORTS: bool = cfg!(target_os = "linux");
+/// Whether the controller has the extra USB 2.0 ports (11..=16) after the relative mouse's, for
+/// host USB passthrough devices without shifting ports 1..=10.
+pub(super) const MORE_USB2_PORTS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 /// The ports a device of the PC can be on, and whether each is USB 3.0. With all of them and everything the
 /// VMM has of its own, each of the [`MAX_SLOTS`] is used.
 pub(super) const PASSTHROUGH_PORTS: [(usize, bool); 9] = [

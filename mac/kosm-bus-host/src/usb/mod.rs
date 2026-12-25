@@ -125,6 +125,11 @@ pub trait UsbHostBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Descriptors that become readable when there may be a next event.
+    fn watched_read(&self) -> Vec<RawFd> {
+        Vec::new()
+    }
+
     /// When to ask for the next event though none of [`Self::watched`] has said a word, because something
     /// waits that they don't tell of.
     fn ask_again(&self) -> Option<Duration> {
