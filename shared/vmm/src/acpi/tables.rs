@@ -214,7 +214,11 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
     //   and `HV_GIC_INT_PERFORMANCE_MONITOR`.
     // - `VGIC Maintenance IRQ` = `INTID_GIC_MAINT` (25) when EL2 nested virtualization is enabled,
     //   else `0`.
-    let vgic_maint_irq = if cfg.el2 { INTID_GIC_MAINT } else { 0 };
+    let vgic_maint_irq = if cfg.el2 {
+        cfg.gic_maint_intid.filter(|&id| (16..32).contains(&id)).unwrap_or(INTID_GIC_MAINT)
+    } else {
+        0
+    };
     for cpu in 0..cfg.num_cpus {
         let gicc_start = blob.len();
         blob.push(MADT_TYPE_GICC);
@@ -435,7 +439,7 @@ fn append_pptt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
     start
 }
 
-fn append_gtdt(blob: &mut Vec<u8>, linker: &mut BiosLinker) -> u32 {
+fn append_gtdt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) -> u32 {
     let start = begin_table(blob, b"GTDT", 3);
 
     // CntControlBase Physical Address (not provided).
@@ -454,7 +458,9 @@ fn append_gtdt(blob: &mut Vec<u8>, linker: &mut BiosLinker) -> u32 {
     blob.extend_from_slice(&INTID_TIMER_VIRT.to_le_bytes());
     blob.extend_from_slice(&GTDT_FLAG_LEVEL_ACTIVE_HIGH.to_le_bytes());
 
-    blob.extend_from_slice(&INTID_TIMER_NS_EL2.to_le_bytes());
+    let el2_timer_intid =
+        cfg.el2_timer_intid.filter(|&id| (16..32).contains(&id)).unwrap_or(INTID_TIMER_NS_EL2);
+    blob.extend_from_slice(&el2_timer_intid.to_le_bytes());
     blob.extend_from_slice(&GTDT_FLAG_LEVEL_ACTIVE_HIGH.to_le_bytes());
 
     // CntReadBase Physical Address (not provided).
@@ -617,7 +623,7 @@ pub(crate) fn build_all(cfg: &AcpiConfig) -> AcpiBlobs {
     xsdt_entries.push(append_fadt(&mut tables, &mut linker, dsdt_off, cfg));
     xsdt_entries.push(append_madt(&mut tables, &mut linker, cfg));
     xsdt_entries.push(append_pptt(&mut tables, &mut linker, cfg));
-    xsdt_entries.push(append_gtdt(&mut tables, &mut linker));
+    xsdt_entries.push(append_gtdt(&mut tables, &mut linker, cfg));
     xsdt_entries.push(append_mcfg(&mut tables, &mut linker, cfg));
     if let AcpiGicMsiMode::Its { its_id, .. } = cfg.gic_msi {
         xsdt_entries.push(append_iort(&mut tables, &mut linker, its_id, cfg.ipa_layout.ipa_bits as u8));

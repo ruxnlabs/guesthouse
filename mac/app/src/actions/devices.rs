@@ -25,6 +25,20 @@ pub struct DevicesState {
     pub rename: Option<(String, String)>,
     /// Why the name typed for a machine was not taken, by that machine.
     pub rename_error: Option<(String, String)>,
+    /// Tests: override host EL2 capability instead of probing Hypervisor.framework.
+    #[cfg(test)]
+    pub(crate) el2_supported_override: Option<bool>,
+}
+
+/// Whether this Mac supports ARM64 EL2 nested virtualization.
+pub(crate) fn host_el2_supported(app: &App) -> bool {
+    #[cfg(test)]
+    if let Some(supported) = app.areas.devices.el2_supported_override {
+        return supported;
+    }
+    #[cfg(not(test))]
+    let _ = app;
+    guesthouse_core::vmm::native::el2_supported()
 }
 
 /// Keeps what is typed in a field of the area's cards.
@@ -169,6 +183,16 @@ pub fn act(app: &mut App, action: DevicesAction) {
                     store::set_memory_give_back(&dir, &id, !entry.machine.memory_give_back)
                 };
                 match set {
+                    Ok(()) => app.reload_machines(),
+                    Err(e) => app.set_toast(e, true),
+                }
+            }
+            DevicesSwitch::Nested if !entry.is_installing() => {
+                let next = !entry.machine.nested;
+                if next && !host_el2_supported(app) {
+                    return;
+                }
+                match store::set_nested(&dir, &id, Some(next)) {
                     Ok(()) => app.reload_machines(),
                     Err(e) => app.set_toast(e, true),
                 }

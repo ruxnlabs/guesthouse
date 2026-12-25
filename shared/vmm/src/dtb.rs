@@ -55,6 +55,10 @@ pub struct DtbConfig {
     pub ipa_layout: IpaLayout,
     /// Whether guest vCPUs boot at EL2 (nested virtualization): uses SMC PSCI and advertises GIC maintenance PPI.
     pub el2: bool,
+    /// Optional host-reported GICv3 maintenance PPI INTID (defaults to [`INTID_GIC_MAINT`]).
+    pub gic_maint_intid: Option<u32>,
+    /// Optional host-reported Non-Secure EL2 physical timer PPI INTID (defaults to [`INTID_TIMER_NS_EL2`]).
+    pub el2_timer_intid: Option<u32>,
 }
 
 /// Low-level FDT v17 binary encoder.
@@ -302,9 +306,10 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_empty("interrupt-controller");
     fdt.prop_reg_pairs(&[(GICD_BASE, GICD_SIZE), (GICR_BASE, GICR_SIZE)]);
     if cfg.el2 {
+        let maint_intid = cfg.gic_maint_intid.filter(|&id| (16..32).contains(&id)).unwrap_or(INTID_GIC_MAINT);
         fdt.prop_cells(
             "interrupts",
-            &[GIC_FDT_IRQ_TYPE_PPI, intid_to_dt_ppi(INTID_GIC_MAINT), GIC_FDT_IRQ_FLAGS_LEVEL_HI],
+            &[GIC_FDT_IRQ_TYPE_PPI, intid_to_dt_ppi(maint_intid), GIC_FDT_IRQ_FLAGS_LEVEL_HI],
         );
     }
     fdt.prop_u32("phandle", PHANDLE_GIC);
@@ -324,6 +329,8 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.begin_node("timer");
     fdt.prop_string("compatible", "arm,armv8-timer");
     fdt.prop_empty("always-on");
+    let el2_timer_intid =
+        cfg.el2_timer_intid.filter(|&id| (16..32).contains(&id)).unwrap_or(INTID_TIMER_NS_EL2);
     fdt.prop_cells(
         "interrupts",
         &[
@@ -337,7 +344,7 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
             intid_to_dt_ppi(INTID_TIMER_VIRT),
             GIC_FDT_IRQ_FLAGS_LEVEL_HI,
             GIC_FDT_IRQ_TYPE_PPI,
-            intid_to_dt_ppi(INTID_TIMER_NS_EL2),
+            intid_to_dt_ppi(el2_timer_intid),
             GIC_FDT_IRQ_FLAGS_LEVEL_HI,
         ],
     );
@@ -590,6 +597,8 @@ mod tests {
             kaslr_seed: Some(0x0123_4567_89ab_cdef),
             ipa_layout: IpaLayout::IPA40,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
         })
         .unwrap();
 
@@ -668,6 +677,8 @@ mod tests {
             kaslr_seed: None,
             ipa_layout: IpaLayout::IPA36,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
         })
         .unwrap();
         let fdt = ParsedFdt::parse(&blob);
@@ -685,6 +696,8 @@ mod tests {
             kaslr_seed: None,
             ipa_layout: IpaLayout::IPA40,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
         })
         .unwrap();
         let el1_fdt = ParsedFdt::parse(&el1_blob);
@@ -698,11 +711,49 @@ mod tests {
             kaslr_seed: None,
             ipa_layout: IpaLayout::IPA40,
             el2: true,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
         })
         .unwrap();
         let el2_fdt = ParsedFdt::parse(&el2_blob);
         assert_eq!(el2_fdt.prop_str("/psci", "method"), "smc");
         assert_eq!(el2_fdt.prop_cells("/intc@8000000", "interrupts"), vec![1, 9, 4]);
         assert_eq!(el2_fdt.prop_cells("/timer", "interrupts"), vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
+
+        let custom_blob = build_guest_dtb(&DtbConfig {
+            num_vcpus: 2,
+            ram_size: 2 * 1024 * 1024 * 1024,
+            bootargs: None,
+            kaslr_seed: None,
+            ipa_layout: IpaLayout::IPA40,
+            el2: true,
+            gic_maint_intid: Some(24),
+            el2_timer_intid: Some(28),
+        })
+        .unwrap();
+        let custom_fdt = ParsedFdt::parse(&custom_blob);
+        assert_eq!(custom_fdt.prop_cells("/intc@8000000", "interrupts"), vec![1, 8, 4]);
+        assert_eq!(
+            custom_fdt.prop_cells("/timer", "interrupts"),
+            vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 12, 4]
+        );
+
+        let fallback_blob = build_guest_dtb(&DtbConfig {
+            num_vcpus: 2,
+            ram_size: 2 * 1024 * 1024 * 1024,
+            bootargs: None,
+            kaslr_seed: None,
+            ipa_layout: IpaLayout::IPA40,
+            el2: true,
+            gic_maint_intid: Some(5),
+            el2_timer_intid: Some(99),
+        })
+        .unwrap();
+        let fallback_fdt = ParsedFdt::parse(&fallback_blob);
+        assert_eq!(fallback_fdt.prop_cells("/intc@8000000", "interrupts"), vec![1, 9, 4]);
+        assert_eq!(
+            fallback_fdt.prop_cells("/timer", "interrupts"),
+            vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]
+        );
     }
 }

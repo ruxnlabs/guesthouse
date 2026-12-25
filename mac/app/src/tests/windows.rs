@@ -72,3 +72,51 @@ fn tso_and_memory_give_back_are_set_from_the_processor_card_of_a_linux_machine()
     toggle(&mut app, DevicesSwitch::MemoryGiveBack);
     assert_eq!(file_of(&app, "lin")["memory_give_back"], true, "nothing written while installing");
 }
+
+#[test]
+fn nested_virtualization_switch_tracks_host_el2_support_and_start_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "lin", "Ubuntu", "linux");
+    write_test_machine(tmp.path(), "win", "Windows", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.selected = Some("lin".into());
+    app.areas.devices.el2_supported_override = Some(true);
+
+    let row = processor_switch(&app, "lin", DevicesSwitch::Nested).expect("Linux machine has Nested");
+    assert!(!row.on && row.can_edit);
+    assert!(!row.subtitle.contains("next start"));
+    assert!(processor_switch(&app, "win", DevicesSwitch::Nested).is_none());
+
+    toggle(&mut app, DevicesSwitch::Nested);
+    assert_eq!(file_of(&app, "lin")["nested"], true);
+    assert!(app.current().unwrap().machine.nested);
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().nested);
+    assert!(processor_switch(&app, "lin", DevicesSwitch::Nested).unwrap().on);
+
+    // Running: editable with "next start" note.
+    app.machines.iter_mut().find(|m| m.machine.id == "lin").unwrap().state = "running".into();
+    let row = processor_switch(&app, "lin", DevicesSwitch::Nested).unwrap();
+    assert!(row.can_edit && row.subtitle.contains("next start"), "{}", row.subtitle);
+
+    // Unsupported host: pre-start check blocks starting while nested is on, and the switch stays
+    // editable so the user can turn it off.
+    app.machines.iter_mut().find(|m| m.machine.id == "lin").unwrap().state = "off".into();
+    app.areas.devices.el2_supported_override = Some(false);
+    let facts = crate::actions::start::HostFacts::default();
+    let (which, problem) =
+        crate::actions::start::first_problem(&app, "lin", &[], &facts).expect("start blocked");
+    assert_eq!(which, crate::actions::start::StartCheck::Nested);
+    assert!(!problem.start_anyway);
+    let row = processor_switch(&app, "lin", DevicesSwitch::Nested).unwrap();
+    assert!(row.on && row.can_edit && row.subtitle.contains("Turn off"));
+
+    toggle(&mut app, DevicesSwitch::Nested);
+    assert_eq!(file_of(&app, "lin")["nested"], false);
+    assert!(crate::actions::start::first_problem(&app, "lin", &[], &facts).is_none());
+
+    // Once off on an unsupported host, the switch is disabled and ignores toggles.
+    let row = processor_switch(&app, "lin", DevicesSwitch::Nested).unwrap();
+    assert!(!row.on && !row.can_edit && row.subtitle.contains("Apple M3"));
+    toggle(&mut app, DevicesSwitch::Nested);
+    assert_eq!(file_of(&app, "lin")["nested"], false);
+}

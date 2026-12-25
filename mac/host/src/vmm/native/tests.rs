@@ -747,6 +747,11 @@ fn command_args_emits_nested_only_when_opted_in_or_enabled_via_env() {
 }
 
 #[test]
+fn host_el2_probe_is_consistent() {
+    assert_eq!(super::el2_supported(), super::el2_supported());
+}
+
+#[test]
 fn bridged_command_args_emit_mtu_1500_and_helper_without_hostfwd() {
     let mut launch = linux_desktop_launch();
     launch.network.mode = crate::network::NetworkMode::Bridged;

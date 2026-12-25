@@ -80,6 +80,10 @@ pub struct AcpiConfig {
     pub hyperv: Option<Arm64HypervAcpiConfig>,
     /// Whether guest vCPUs boot at EL2 (nested virtualization): uses SMC PSCI and advertises VGIC maintenance IRQ.
     pub el2: bool,
+    /// Optional host-reported GICv3 maintenance PPI INTID (defaults to `INTID_GIC_MAINT`).
+    pub gic_maint_intid: Option<u32>,
+    /// Optional host-reported Non-Secure EL2 physical timer PPI INTID (defaults to `INTID_TIMER_NS_EL2`).
+    pub el2_timer_intid: Option<u32>,
     /// CPU cache hierarchy geometry emitted in `PPTT`.
     pub cache: AcpiCacheGeometry,
 }
@@ -94,6 +98,8 @@ impl Default for AcpiConfig {
             ipa_layout: crate::layout::IpaLayout::IPA40,
             hyperv: None,
             el2: false,
+            gic_maint_intid: None,
+            el2_timer_intid: None,
             cache: AcpiCacheGeometry::default(),
         }
     }

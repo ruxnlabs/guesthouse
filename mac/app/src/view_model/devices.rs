@@ -51,7 +51,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
         ],
     };
     if m.kind == guesthouse_core::launch::LINUX {
-        processor.rows.extend(linux_start_switches(entry));
+        processor.rows.extend(linux_start_switches(app, entry));
     }
     area.processor = Some(processor);
 
@@ -282,15 +282,23 @@ pub fn remove_dialog(m: &Machine) -> DialogVm {
     }
 }
 
-/// A Linux machine's two switches that its VMM is started with (`machine.json`'s `tso` and
-/// `memory_give_back`). The file can be written while the machine runs, as the agent reads it only
-/// when it starts one, so the rows say the change waits for the next start; not while the agent
-/// installs, as its steps write the same file.
-fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
+/// A Linux machine's switches that its VMM is started with (`machine.json`'s `tso`,
+/// `memory_give_back`, and `nested`). The file can be written while the machine runs, as the agent
+/// reads it only when it starts one, so the rows say the change waits for the next start; not
+/// while the agent installs, as its steps write the same file.
+fn linux_start_switches(app: &App, entry: &MachineEntry) -> [DevicesRow; 3] {
     let m = &entry.machine;
     let can_edit = !entry.is_installing();
+    let el2 = crate::actions::devices::host_el2_supported(app);
     let when = |text: &str| {
         if entry.is_busy() { format!("{text}. Takes effect at the next start.") } else { text.to_string() }
+    };
+    let nested_subtitle = if el2 {
+        when("Lets Linux run KVM virtual machines of its own")
+    } else if m.nested {
+        "Not supported on this Mac. Turn off to start this machine.".to_string()
+    } else {
+        "Requires Apple M3 or later with macOS 15 or newer".to_string()
     };
     [
         switch_row(
@@ -313,6 +321,16 @@ fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
              size. When the guest needs memory again it takes it back first, up to its size.",
             m.memory_give_back,
             can_edit,
+        ),
+        switch_row(
+            DevicesSwitch::Nested,
+            "Nested Virtualization",
+            &nested_subtitle,
+            "Boots this Linux machine's processors at EL2 with Hypervisor.framework nested \
+             virtualization so the guest can expose /dev/kvm and run its own virtual machines. \
+             Requires Apple M3 or later with macOS 15 or newer.",
+            m.nested,
+            can_edit && (el2 || m.nested),
         ),
     ]
 }
