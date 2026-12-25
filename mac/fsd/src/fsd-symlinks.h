@@ -369,15 +369,19 @@ static int validate_symlink_target(const char *start_rel,
         return -2;
     }
 
-    if (out_target) {
+    if (out_target || out_len) {
         if (raw_target[0] == '/') {
+            char tmp_target[PATH_MAX];
+            char *dst = out_target ? out_target : tmp_target;
             if (!build_relative_target(start_rel,
                                        (const char (*)[MAX_NAME_BYTES + 1])stack_comps,
-                                       sp, out_target, out_len)) {
+                                       sp, dst, out_len)) {
                 return -36;
             }
         } else {
-            memcpy(out_target, raw_target, raw_len + 1);
+            if (out_target) {
+                memcpy(out_target, raw_target, raw_len + 1);
+            }
             if (out_len) {
                 *out_len = raw_len;
             }

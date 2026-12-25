@@ -4,9 +4,9 @@
 //! inside a running guest over `guest_channel::exec`.
 
 pub use guesthouse_recipes_core::{
-    CHOSEN_FILE, Chosen, Entry, Fitted, Guest, Limits, Listing, OUTCOME_FILE, Outcome, Recipe, Source,
-    Usual, find, fit, lean, origin_and_outcome, origin_text, read_chosen, read_outcome, summary,
-    what_it_will_run, write_chosen, write_outcome,
+    CHOSEN_FILE, Chosen, Entry, Fitted, Guest, Limits, Listing, OUTCOME_FILE, Outcome, Recipe, Source, Usual,
+    find, fit, lean, origin_and_outcome, origin_text, read_chosen, read_outcome, summary, what_it_will_run,
+    write_chosen, write_outcome,
 };
 
 use crate::guest_channel::{self, ExecRequest};
@@ -81,11 +81,7 @@ pub fn recipe_guest_for_kind(kind: &str) -> Option<Guest> {
 
 /// Converts a shelf `Entry` into the persisted `Chosen` record written to `recipe.json`.
 pub fn chosen_from_entry(entry: &Entry) -> Chosen {
-    Chosen {
-        source: entry.source,
-        file: entry.file.display().to_string(),
-        recipe: entry.recipe.clone(),
-    }
+    Chosen { source: entry.source, file: entry.file.display().to_string(), recipe: entry.recipe.clone() }
 }
 
 /// Records `entry` as the chosen recipe for the machine in `machine_folder`.
@@ -97,8 +93,8 @@ pub fn record_entry(machine_folder: &Path, entry: &Entry) -> Result<(), String> 
 /// the resulting [`Outcome`] to `recipe-result.json`.
 pub fn run_for_machine(machines: &Path, machine: &Machine) -> Result<Outcome, String> {
     let folder = Path::new(&machine.folder);
-    let chosen = read_chosen(folder)
-        .ok_or_else(|| format!("{} does not have a recipe configured.", machine.name))?;
+    let chosen =
+        read_chosen(folder).ok_or_else(|| format!("{} does not have a recipe configured.", machine.name))?;
     if chosen.recipe.steps.is_empty() {
         write_outcome(folder, &Outcome::Done).map_err(|e| e.to_string())?;
         return Ok(Outcome::Done);
@@ -110,36 +106,44 @@ pub fn run_for_machine(machines: &Path, machine: &Machine) -> Result<Outcome, St
     let socket = guest_channel::socket_path(machines, &machine.id);
 
     if !chosen.recipe.steps.packages.is_empty() {
-        let step = format!("Install {}", chosen.recipe.steps.packages.join(", "));
-        let cmd = match chosen.recipe.guest {
+        match chosen.recipe.guest {
             Guest::Ubuntu => {
-                let pkgs: Vec<String> =
-                    chosen.recipe.steps.packages.iter().map(|p| shell_quote(p)).collect();
-                format!(
+                let step = format!("Install {}", chosen.recipe.steps.packages.join(", "));
+                let pkgs: Vec<String> = chosen.recipe.steps.packages.iter().map(|p| shell_quote(p)).collect();
+                let cmd = format!(
                     "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y {}",
                     pkgs.join(" ")
-                )
+                );
+                if let Err(why) = run_step(&socket, cmd) {
+                    let outcome = Outcome::Failed { step, why };
+                    let _ = write_outcome(folder, &outcome);
+                    return Ok(outcome);
+                }
             }
             Guest::Windows => {
-                let installs: Vec<String> = chosen
-                    .recipe
-                    .steps
-                    .packages
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "winget install --id {} --accept-package-agreements --accept-source-agreements --silent",
-                            p
-                        )
-                    })
-                    .collect();
-                installs.join(" && ")
+                for pkg in &chosen.recipe.steps.packages {
+                    let step = format!("Install {pkg}");
+                    let req = ExecRequest {
+                        argv: vec![
+                            "winget".into(),
+                            "install".into(),
+                            "--id".into(),
+                            pkg.clone(),
+                            "--accept-package-agreements".into(),
+                            "--accept-source-agreements".into(),
+                            "--silent".into(),
+                        ],
+                        command: None,
+                        cwd: None,
+                        timeout: RECIPE_STEP_TIMEOUT,
+                    };
+                    if let Err(why) = run_step_req(&socket, &req) {
+                        let outcome = Outcome::Failed { step, why };
+                        let _ = write_outcome(folder, &outcome);
+                        return Ok(outcome);
+                    }
+                }
             }
-        };
-        if let Err(why) = run_step(&socket, cmd) {
-            let outcome = Outcome::Failed { step, why };
-            let _ = write_outcome(folder, &outcome);
-            return Ok(outcome);
         }
     }
 
@@ -157,10 +161,13 @@ pub fn run_for_machine(machines: &Path, machine: &Machine) -> Result<Outcome, St
 }
 
 fn run_step(socket: &Path, command: String) -> Result<(), String> {
-    let res = guest_channel::exec(
-        socket,
-        &ExecRequest { argv: Vec::new(), command: Some(command), cwd: None, timeout: RECIPE_STEP_TIMEOUT },
-    )?;
+    let req =
+        ExecRequest { argv: Vec::new(), command: Some(command), cwd: None, timeout: RECIPE_STEP_TIMEOUT };
+    run_step_req(socket, &req)
+}
+
+fn run_step_req(socket: &Path, req: &ExecRequest) -> Result<(), String> {
+    let res = guest_channel::exec(socket, req)?;
     if res.timed_out {
         return Err("Step timed out.".into());
     }
@@ -247,7 +254,8 @@ script = "echo ready"
                 let v: serde_json::Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(v["op"], "exec");
                 cmds.push(v["command"].as_str().unwrap().to_owned());
-                writeln!(s, r#"{{"ok":true,"exit_code":0,"stdout":"","stderr":"","timed_out":false}}"#).unwrap();
+                writeln!(s, r#"{{"ok":true,"exit_code":0,"stdout":"","stderr":"","timed_out":false}}"#)
+                    .unwrap();
             }
             cmds
         });
@@ -260,5 +268,69 @@ script = "echo ready"
         assert_eq!(ran.len(), 2);
         assert!(ran[0].contains("apt-get install -y git ripgrep"));
         assert_eq!(ran[1], "echo ready");
+    }
+
+    #[test]
+    fn windows_multi_package_recipe_runs_each_winget_package_separately_without_and_and() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let yours = yours_folder(&machines);
+        fs::create_dir_all(&machines).unwrap();
+        fs::create_dir_all(&yours).unwrap();
+        fs::write(
+            yours.join("win-dev.toml"),
+            r#"
+name = "Win Dev"
+description = "Git and 7zip"
+guest = "windows"
+
+[steps]
+packages = ["Git.Git", "7zip.7zip"]
+"#,
+        )
+        .unwrap();
+
+        let entry = find_for_guest(&machines, Guest::Windows, "win-dev").unwrap();
+        let vm_dir = machines.join("win");
+        let run_dir = store::run_folder(&machines, "win");
+        fs::create_dir_all(&vm_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            vm_dir.join(store::MACHINE_FILE),
+            r#"{"name":"Win","kind":"windows","cores":4,"memory_mb":4096,"disk":"disk.img"}"#,
+        )
+        .unwrap();
+        record_entry(&vm_dir, &entry).unwrap();
+
+        let me = crate::process::identify(std::process::id() as i32).unwrap();
+        crate::process::write_file(&run_dir.join(crate::agent::PID_FILE), &me).unwrap();
+        let sock = guest_channel::socket_path(&machines, "win");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for stream in listener.incoming().take(2) {
+                let mut s = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["op"], "exec");
+                assert!(v.get("command").is_none() || v["command"].is_null());
+                let argv: Vec<String> =
+                    v["argv"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_owned()).collect();
+                assert!(!argv.iter().any(|a| a.contains("&&")));
+                reqs.push(argv);
+                writeln!(s, r#"{{"ok":true,"exit_code":0,"stdout":"","stderr":"","timed_out":false}}"#)
+                    .unwrap();
+            }
+            reqs
+        });
+
+        let machine = store::find(&machines, "win").unwrap();
+        let outcome = run_for_machine(&machines, &machine).unwrap();
+        assert_eq!(outcome, Outcome::Done);
+        let ran = srv.join().unwrap();
+        assert_eq!(ran.len(), 2);
+        assert_eq!(ran[0][0..4], ["winget", "install", "--id", "Git.Git"]);
+        assert_eq!(ran[1][0..4], ["winget", "install", "--id", "7zip.7zip"]);
     }
 }

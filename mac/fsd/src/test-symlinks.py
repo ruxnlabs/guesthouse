@@ -43,9 +43,12 @@ def list_with_types(fs, ino):
     return out
 
 
-def check_mode_symlink(reply):
+def check_mode_symlink(reply, expected_len=None):
+    size, = unpack_from("=Q", reply[-88:], 8)
     mode, = unpack_from("=I", reply[-88:], 60)
     assert stat.S_ISLNK(mode), oct(mode)
+    if expected_len is not None:
+        assert size == expected_len, (size, expected_len)
 
 
 def test_confined_and_escapes(helper, option):
@@ -127,17 +130,23 @@ def test_confined_and_escapes(helper, option):
                         fs("UNLINK", SVC.ROOT, bad + b"\0", error=None)
                         fs("RENAME", SVC.ROOT, pack("=Q", SVC.ROOT) + bad + b"\0renamed\0", error=None)
 
-                # Verify LOOKUP + GETATTR + READLINK + OPEN refusal on confined symlinks
-                rel_ino = SVC.node(fs("LOOKUP", SVC.ROOT, b"rel_file\0"))
-                check_mode_symlink(fs("GETATTR", rel_ino, bytes(16)))
-                assert fs("READLINK", rel_ino) == b"hello.txt"
+                # Verify LOOKUP + GETATTR + READLINK + st_size + OPEN refusal on confined symlinks
+                rel_lookup = fs("LOOKUP", SVC.ROOT, b"rel_file\0")
+                rel_ino = SVC.node(rel_lookup)
+                rel_target = fs("READLINK", rel_ino)
+                assert rel_target == b"hello.txt"
+                check_mode_symlink(rel_lookup, len(rel_target))
+                check_mode_symlink(fs("GETATTR", rel_ino, bytes(16)), len(rel_target))
                 fs("OPEN", rel_ino, pack("=II", SVC.RDONLY, 0), error=None)
 
                 # Host-absolute symlink inside root must rewrite to relative target (never leak host path)
-                abs_ino = SVC.node(fs("LOOKUP", SVC.ROOT, b"abs_in\0"))
+                abs_lookup = fs("LOOKUP", SVC.ROOT, b"abs_in\0")
+                abs_ino = SVC.node(abs_lookup)
                 target = fs("READLINK", abs_ino)
                 assert target == b"hello.txt", target
                 assert str(root).encode() not in target
+                check_mode_symlink(abs_lookup, len(target))
+                check_mode_symlink(fs("GETATTR", abs_ino, bytes(16)), len(target))
 
                 sub_ino = SVC.node(fs("LOOKUP", SVC.ROOT, b"sub\0"))
                 sub_entries = list_with_types(fs, sub_ino)
@@ -146,8 +155,12 @@ def test_confined_and_escapes(helper, option):
                 assert b"esc_nested" not in sub_entries
                 fs("LOOKUP", sub_ino, b"esc_nested\0", error=None)
 
-                abs_up_ino = SVC.node(fs("LOOKUP", sub_ino, b"abs_up\0"))
-                assert fs("READLINK", abs_up_ino) == b"../hello.txt"
+                abs_up_lookup = fs("LOOKUP", sub_ino, b"abs_up\0")
+                abs_up_ino = SVC.node(abs_up_lookup)
+                abs_up_target = fs("READLINK", abs_up_ino)
+                assert abs_up_target == b"../hello.txt"
+                check_mode_symlink(abs_up_lookup, len(abs_up_target))
+                check_mode_symlink(fs("GETATTR", abs_up_ino, bytes(16)), len(abs_up_target))
 
                 # Chained confined symlink works
                 c1_ino = SVC.node(fs("LOOKUP", SVC.ROOT, b"chain1\0"))
@@ -177,8 +190,10 @@ def test_confined_and_escapes(helper, option):
                     # Relative in-root creation succeeds, can rename and unlink
                     created = fs("SYMLINK", SVC.ROOT, b"guest_link\0sub/nested.txt\0")
                     g_ino = SVC.node(created)
-                    check_mode_symlink(created)
-                    assert fs("READLINK", g_ino) == b"sub/nested.txt"
+                    g_target = fs("READLINK", g_ino)
+                    assert g_target == b"sub/nested.txt"
+                    check_mode_symlink(created, len(g_target))
+                    check_mode_symlink(fs("GETATTR", g_ino, bytes(16)), len(g_target))
                     fs("RENAME", SVC.ROOT, pack("=Q", SVC.ROOT) + b"guest_link\0guest_moved\0")
                     assert fs("READLINK", g_ino) == b"sub/nested.txt"
                     fs("UNLINK", SVC.ROOT, b"guest_moved\0")
