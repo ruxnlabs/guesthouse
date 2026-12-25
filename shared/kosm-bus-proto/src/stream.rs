@@ -28,6 +28,11 @@ pub const KOSM_INPUT_CAP_MOUSE: u32 = 1 << 0;
 pub const KOSM_INPUT_CAP_TABLET: u32 = 1 << 1;
 pub const KOSM_INPUT_CAP_KBD: u32 = 1 << 2;
 pub const KOSM_INPUT_CAP_VIRTIO: u32 = 1 << 3;
+pub const KOSM_INPUT_CAP_HI_RES_WHEEL: u32 = 1 << 4;
+
+/// High-resolution wheel event kind (`code` = vertical/horizontal axis, `value` = signed
+/// 1/120th-notch delta where `+120` is 1 notch up/right and `-120` is 1 notch down/left).
+pub const KOSM_INPUT_KIND_WHEEL_HI_RES: u8 = 10;
 
 /// Fixed 16-byte binary input event stored in the Input BAR 4 slice, matching
 /// `mac/host/src/input_ring.rs::RingEvent` and `struct kosm_input_event` byte-for-byte.

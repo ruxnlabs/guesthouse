@@ -32,6 +32,7 @@ pub const KOSM_INPUT_CAP_MOUSE: u32 = 1 << 0;
 pub const KOSM_INPUT_CAP_TABLET: u32 = 1 << 1;
 pub const KOSM_INPUT_CAP_KBD: u32 = 1 << 2;
 pub const KOSM_INPUT_CAP_VIRTIO: u32 = 1 << 3;
+pub const KOSM_INPUT_CAP_HI_RES_WHEEL: u32 = 1 << 4;
 
 // Event flags (RingEvent.flags)
 pub const KOSM_INPUT_FLAG_SYNC: u8 = 1 << 0;
@@ -58,6 +59,7 @@ pub const KIND_POINTER_TARGET: u8 = 6;
 pub const KIND_SYNC: u8 = 7;
 pub const KIND_REL_XY: u8 = 8;
 pub const KIND_ABS_XY: u8 = 9;
+pub const KIND_WHEEL_HI_RES: u8 = 10;
 
 // Button codes (match QEMU InputButton)
 pub const BTN_LEFT: u32 = 0;
@@ -235,6 +237,17 @@ impl RingEvent {
             pad: 0,
             code: axis,
             value: notches,
+            seq_or_ts: 0,
+        }
+    }
+
+    pub const fn wheel_hi_res(axis: u32, delta_120: i32) -> Self {
+        Self {
+            kind: KIND_WHEEL_HI_RES,
+            flags: KOSM_INPUT_FLAG_SYNC,
+            pad: 0,
+            code: axis,
+            value: delta_120,
             seq_or_ts: 0,
         }
     }

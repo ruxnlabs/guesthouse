@@ -30,6 +30,8 @@
 
 #define KOSM_INPUT_MAX_WHEEL_STEP  64
 #define KOSM_INPUT_HI_RES_PER_STEP 120
+#define KOSM_INPUT_MAX_WHEEL_HI_RES \
+	(KOSM_INPUT_MAX_WHEEL_STEP * KOSM_INPUT_HI_RES_PER_STEP)
 #define KOSM_INPUT_MAX_IRQ_PASSES  16u
 #define KOSM_INPUT_MAX_IRQ_EVENTS  4096u
 
@@ -44,6 +46,8 @@ struct kosm_input_dev {
 	u64 tail;
 
 	int irq;
+	s32 wheel_rem_v;
+	s32 wheel_rem_h;
 	bool active_mouse;
 	bool dirty_kbd;
 	bool dirty_mouse;
@@ -89,15 +93,42 @@ static void kosm_input_report_wheel(struct kosm_input_dev *ki,
 	notches = clamp_t(s32, notches, -KOSM_INPUT_MAX_WHEEL_STEP,
 			  KOSM_INPUT_MAX_WHEEL_STEP);
 	if (horiz) {
+		ki->wheel_rem_h = 0;
 		input_report_rel(ptr, REL_HWHEEL, notches);
-		if (ptr == ki->mouse)
-			input_report_rel(ptr, REL_HWHEEL_HI_RES,
-					 notches * KOSM_INPUT_HI_RES_PER_STEP);
+		input_report_rel(ptr, REL_HWHEEL_HI_RES,
+				 notches * KOSM_INPUT_HI_RES_PER_STEP);
 	} else {
+		ki->wheel_rem_v = 0;
 		input_report_rel(ptr, REL_WHEEL, notches);
-		if (ptr == ki->mouse)
-			input_report_rel(ptr, REL_WHEEL_HI_RES,
-					 notches * KOSM_INPUT_HI_RES_PER_STEP);
+		input_report_rel(ptr, REL_WHEEL_HI_RES,
+				 notches * KOSM_INPUT_HI_RES_PER_STEP);
+	}
+}
+
+static void kosm_input_report_wheel_hi_res(struct kosm_input_dev *ki,
+					   struct input_dev *ptr,
+					   bool horiz, s32 delta)
+{
+	s32 *rem = horiz ? &ki->wheel_rem_h : &ki->wheel_rem_v;
+	s32 steps;
+
+	if (!delta)
+		return;
+
+	delta = clamp_t(s32, delta, -KOSM_INPUT_MAX_WHEEL_HI_RES,
+			KOSM_INPUT_MAX_WHEEL_HI_RES);
+
+	if ((*rem > 0 && delta < 0) || (*rem < 0 && delta > 0))
+		*rem = 0;
+
+	input_report_rel(ptr, horiz ? REL_HWHEEL_HI_RES : REL_WHEEL_HI_RES,
+			 delta);
+
+	*rem += delta;
+	steps = *rem / KOSM_INPUT_HI_RES_PER_STEP;
+	if (steps) {
+		*rem -= steps * KOSM_INPUT_HI_RES_PER_STEP;
+		input_report_rel(ptr, horiz ? REL_HWHEEL : REL_WHEEL, steps);
 	}
 }
 
@@ -229,6 +260,24 @@ static void kosm_input_dispatch_event(struct kosm_input_dev *ki,
 		}
 		return;
 
+	case KOSM_INPUT_KIND_WHEEL_HI_RES:
+		if (ev->code != KOSM_INPUT_WHEEL_VERTICAL &&
+		    ev->code != KOSM_INPUT_WHEEL_HORIZONTAL)
+			return;
+		if (!ev->value)
+			return;
+		ptr = ki->active_mouse ? ki->mouse : ki->tablet;
+		dirty_ptr = ki->active_mouse ? &ki->dirty_mouse : &ki->dirty_tablet;
+		kosm_input_report_wheel_hi_res(ki, ptr,
+					       ev->code == KOSM_INPUT_WHEEL_HORIZONTAL,
+					       ev->value);
+		*dirty_ptr = true;
+		if (ev->flags & KOSM_INPUT_FLAG_SYNC) {
+			input_sync(ptr);
+			*dirty_ptr = false;
+		}
+		return;
+
 	case KOSM_INPUT_KIND_POINTER_TARGET:
 		if (ki->dirty_mouse) {
 			input_sync(ki->mouse);
@@ -241,6 +290,8 @@ static void kosm_input_dispatch_event(struct kosm_input_dev *ki,
 		if (ev->code == KOSM_INPUT_POINTER_TABLET ||
 		    ev->code == KOSM_INPUT_POINTER_MOUSE) {
 			ki->active_mouse = (ev->code == KOSM_INPUT_POINTER_MOUSE);
+			ki->wheel_rem_v = 0;
+			ki->wheel_rem_h = 0;
 			smp_store_release(kosm_input_svc_u32(ki->hdr,
 							     KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF),
 					  ev->code);
@@ -311,6 +362,8 @@ static void kosm_input_drain(struct kosm_input_dev *ki)
 					     "ring desync (head=%llu tail=%llu cap=%u); resyncing\n",
 					     head, ki->tail, ki->capacity);
 			ki->tail = head;
+			ki->wheel_rem_v = 0;
+			ki->wheel_rem_h = 0;
 			smp_store_release(&hdr->tail, ki->tail);
 			avail = 0;
 		}
@@ -384,6 +437,8 @@ static void kosm_input_on_epoch(void *ctx, u32 new_epoch)
 		hdr_tail = READ_ONCE(ki->hdr->tail);
 		if (head - ki->tail > (u64)ki->capacity || hdr_tail != ki->tail)
 			ki->tail = (head - hdr_tail <= (u64)ki->capacity) ? hdr_tail : head;
+		ki->wheel_rem_v = 0;
+		ki->wheel_rem_h = 0;
 		WRITE_ONCE(ki->hdr->epoch, new_epoch);
 	}
 	spin_unlock_irqrestore(&ki->drain_lock, flags);
@@ -485,6 +540,8 @@ static int kosm_input_register_devices(struct kosm_input_dev *ki)
 	__set_bit(EV_REL, tablet->evbit);
 	__set_bit(REL_WHEEL, tablet->relbit);
 	__set_bit(REL_HWHEEL, tablet->relbit);
+	__set_bit(REL_WHEEL_HI_RES, tablet->relbit);
+	__set_bit(REL_HWHEEL_HI_RES, tablet->relbit);
 
 	__set_bit(INPUT_PROP_DIRECT, tablet->propbit);
 
@@ -555,6 +612,8 @@ static int kosm_input_probe(struct auxiliary_device *auxdev,
 	ki->capacity = cap;
 	ki->mask = cap - 1u;
 	ki->irq = irq;
+	ki->wheel_rem_v = 0;
+	ki->wheel_rem_h = 0;
 	spin_lock_init(&ki->drain_lock);
 	INIT_WORK(&ki->drain_work, kosm_input_drain_work);
 	auxiliary_set_drvdata(auxdev, ki);
@@ -591,7 +650,7 @@ static int kosm_input_probe(struct auxiliary_device *auxdev,
 	/* Advertise active keyboard/mouse/tablet capabilities in svc_state */
 	smp_store_release(kosm_input_svc_u32(hdr, KOSM_INPUT_SVC_STATE_CAPS_OFF),
 			  KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET |
-			  KOSM_INPUT_CAP_KBD);
+			  KOSM_INPUT_CAP_KBD | KOSM_INPUT_CAP_HI_RES_WHEEL);
 	smp_store_release(kosm_input_svc_u32(hdr, KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF),
 			  KOSM_INPUT_POINTER_TABLET);
 

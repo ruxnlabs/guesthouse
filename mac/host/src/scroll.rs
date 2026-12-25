@@ -14,6 +14,10 @@
 /// trackpad movement moves a page in a Mac app.
 pub const POINTS_PER_NOTCH: f64 = 30.0;
 
+/// High-resolution wheel units per standard wheel notch (matches Linux `REL_WHEEL_HI_RES` and
+/// Windows `WHEEL_DELTA`).
+pub const HI_RES_PER_NOTCH: i32 = 120;
+
 /// A mouse wheel reports lines, and one line is one notch.
 const LINES_PER_NOTCH: f64 = 1.0;
 
@@ -45,6 +49,42 @@ impl Gesture {
 pub struct Notches {
     pub up: i32,
     pub left: i32,
+}
+
+/// High-resolution (1/120th-notch) scroll deltas: positive `up` is wheel-up, positive `left` is
+/// wheel-left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HiResNotches {
+    pub up: i32,
+    pub left: i32,
+}
+
+/// Sub-unit high-resolution trackpad scroll accumulator on each axis.
+#[derive(Default)]
+pub struct HiResScrollAccumulator {
+    x: f64,
+    y: f64,
+}
+
+impl HiResScrollAccumulator {
+    /// Converts precise trackpad movement (`dx`, `dy`, in points) into signed 1/120th-notch
+    /// deltas (`4.0` units per point, matching Osmose `FineWheel`).
+    pub fn add(&mut self, dx: f64, dy: f64, gesture: Gesture) -> HiResNotches {
+        if gesture == Gesture::Start {
+            self.clear();
+        }
+        let notches = HiResNotches { up: take_hi_res(&mut self.y, dy), left: take_hi_res(&mut self.x, dx) };
+        if gesture == Gesture::End {
+            self.clear();
+        }
+        notches
+    }
+
+    /// Drops what is left over on both axes.
+    pub fn clear(&mut self) {
+        self.x = 0.0;
+        self.y = 0.0;
+    }
 }
 
 /// The scroll gathered so far on each axis, short of a notch.
@@ -100,6 +140,23 @@ fn take_notches(remainder: &mut f64, delta: f64, per_notch: f64) -> i32 {
     let whole = (*remainder / per_notch).trunc();
     *remainder -= whole * per_notch;
     whole as i32
+}
+
+fn take_hi_res(remainder: &mut f64, points: f64) -> i32 {
+    if !points.is_finite() || points == 0.0 {
+        return 0;
+    }
+    let scaled = points * (f64::from(HI_RES_PER_NOTCH) / POINTS_PER_NOTCH);
+    if !scaled.is_finite() {
+        return 0;
+    }
+    if *remainder != 0.0 && remainder.signum() != scaled.signum() {
+        *remainder = 0.0;
+    }
+    *remainder += scaled;
+    let whole = remainder.trunc();
+    *remainder -= whole;
+    whole.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
 #[cfg(test)]
@@ -191,5 +248,48 @@ mod tests {
         let mut scroll = ScrollAccumulator::default();
         assert_eq!(scroll.add(0.0, 0.0, true, Gesture::During), Notches::default());
         assert_eq!(scroll.add(f64::NAN, f64::INFINITY, true, Gesture::During), Notches::default());
+    }
+
+    #[test]
+    fn hi_res_converts_points_at_four_units_per_point() {
+        let mut acc = HiResScrollAccumulator::default();
+        assert_eq!(acc.add(0.0, 0.5, Gesture::During), HiResNotches { up: 2, left: 0 });
+        assert_eq!(acc.add(-1.5, -0.5, Gesture::During), HiResNotches { up: -2, left: -6 });
+        assert_eq!(
+            acc.add(POINTS_PER_NOTCH, POINTS_PER_NOTCH, Gesture::During),
+            HiResNotches { up: HI_RES_PER_NOTCH, left: HI_RES_PER_NOTCH }
+        );
+    }
+
+    #[test]
+    fn hi_res_accumulates_fractional_deltas_and_drops_on_reversal() {
+        let mut acc = HiResScrollAccumulator::default();
+        let mut total = 0;
+        for _ in 0..300 {
+            total += acc.add(0.0, 0.1, Gesture::During).up;
+        }
+        assert!((total - HI_RES_PER_NOTCH).abs() <= 1, "total={total}");
+
+        acc.clear();
+        // 0.2 pt -> 0.8 units (remainder 0.8)
+        assert_eq!(acc.add(0.0, 0.2, Gesture::During), HiResNotches::default());
+        // Reversing drops the +0.8 remainder so -0.2 pt yields -0.8 (0 whole), not 0.0.
+        assert_eq!(acc.add(0.0, -0.2, Gesture::During), HiResNotches::default());
+        assert_eq!(acc.add(0.0, -0.1, Gesture::During), HiResNotches { up: -1, left: 0 });
+    }
+
+    #[test]
+    fn hi_res_respects_gesture_boundaries_and_ignores_invalid_deltas() {
+        let mut acc = HiResScrollAccumulator::default();
+        assert_eq!(acc.add(0.2, 0.2, Gesture::During), HiResNotches::default());
+        // Start drops prior remainder before accumulating.
+        assert_eq!(acc.add(0.1, 0.1, Gesture::Start), HiResNotches::default());
+        // End counts its own movement (0.4 + 0.8 = 1.2 -> 1) then clears remainder.
+        assert_eq!(acc.add(0.2, 0.2, Gesture::End), HiResNotches { up: 1, left: 1 });
+        assert_eq!(acc.add(0.2, 0.2, Gesture::During), HiResNotches::default());
+        // Zero and non-finite deltas are ignored without disturbing remainder.
+        assert_eq!(acc.add(0.0, 0.0, Gesture::During), HiResNotches::default());
+        assert_eq!(acc.add(f64::NAN, f64::INFINITY, Gesture::During), HiResNotches::default());
+        assert_eq!(acc.add(f64::NEG_INFINITY, 0.1, Gesture::During), HiResNotches { up: 1, left: 0 });
     }
 }
