@@ -117,89 +117,144 @@ bool wm_kosm_cb_build_as(obj_handle_t cmdbuf, obj_handle_t as_h,
 			 uint32_t shape, uint32_t count, uint32_t opaque,
 			 uint64_t input_gpu, uint64_t scratch_gpu, uint32_t scratch_bytes)
 {
-	struct object *c = get(cmdbuf, K_COMMAND_BUFFER);
-	struct object *ao = get(as_h, K_ACCEL_STRUCT);
-	struct wm_kosm_cb *cb = c ? c->u.kosm_cb : NULL;
+	struct wm_kosm_cb *cb = NULL;
 	struct kosm_s_build_geometry rec, *dst;
-	uint8_t want_kind;
+	uint32_t as_id = 0;
+	uint8_t want_kind = (shape == KOSM_AS_INSTANCES) ? WM_AS_KIND_TLAS : WM_AS_KIND_BLAS;
+	uint8_t cur_kind = WM_AS_KIND_UNBUILT;
+	bool ok = false;
 
-	if (!wm_kosm_has_ray_query() || !cb || cb->committed || cb->failed || cb->open_encoder)
+	if (!wm_kosm_has_ray_query() || !wm_kosm_pin_cb(cmdbuf, &cb))
 		return false;
-	if (!ao || ao->u.kosm.subkind != WK_ACCEL_STRUCT)
-		return false;
-	want_kind = (shape == KOSM_AS_INSTANCES) ? WM_AS_KIND_TLAS : WM_AS_KIND_BLAS;
-	if (ao->u.kosm.as_kind != WM_AS_KIND_UNBUILT && ao->u.kosm.as_kind != want_kind)
-		return false;
-	if (!wm_kosm_as_build_encode(&rec, ao->u.kosm.id, shape, count, opaque,
+	EnterCriticalSection(&cb->cb_lock);
+	if (cb->committed || cb->failed || cb->open_encoder)
+		goto out;
+	wm_obj_read_lock();
+	{
+		struct object *ao = get(as_h, K_ACCEL_STRUCT);
+
+		if (ao && ao->u.kosm.subkind == WK_ACCEL_STRUCT) {
+			as_id = ao->u.kosm.id;
+			cur_kind = __atomic_load_n(&ao->u.kosm.as_kind, __ATOMIC_ACQUIRE);
+		}
+	}
+	wm_obj_read_unlock();
+	if (!as_id || (cur_kind != WM_AS_KIND_UNBUILT && cur_kind != want_kind))
+		goto out;
+	if (!wm_kosm_as_build_encode(&rec, as_id, shape, count, opaque,
 				     input_gpu, scratch_gpu, scratch_bytes))
-		return false;
+		goto out;
 	dst = wm_kosm_stream_emit(cb, sizeof(*dst));
 	if (!dst)
-		return false;
+		goto out;
 	*dst = rec;
-	ao->u.kosm.as_kind = want_kind;
+	wm_obj_read_lock();
+	{
+		struct object *ao = get(as_h, K_ACCEL_STRUCT);
+
+		if (ao && ao->u.kosm.subkind == WK_ACCEL_STRUCT && ao->u.kosm.id == as_id)
+			__atomic_store_n(&ao->u.kosm.as_kind, want_kind, __ATOMIC_RELEASE);
+	}
+	wm_obj_read_unlock();
 	cb->pending_for_render |= KOSM_MTL_STAGE_ALL;
 	cb->pending_for_compute |= KOSM_MTL_STAGE_ALL;
 	cb->has_non_empty_encoder = true;
-	return true;
+	ok = true;
+out:
+	LeaveCriticalSection(&cb->cb_lock);
+	NSObject_release(cmdbuf);
+	return ok;
 }
 
 bool wm_kosm_enc_bind_as(obj_handle_t enc_h, uint32_t slot, obj_handle_t as_h)
 {
-	struct object *eo = get(enc_h, K_ENCODER);
-	struct wm_kosm_enc *e = eo ? eo->u.kosm_enc : NULL;
-	struct object *ao = get(as_h, K_ACCEL_STRUCT);
+	obj_handle_t cb_h = 0;
+	struct wm_kosm_enc *e = NULL;
 	struct kosm_s_bind_as rec, *dst;
+	uint32_t as_id = 0;
+	uint8_t cur_kind = WM_AS_KIND_UNBUILT;
+	bool ok = false;
 
-	if (!wm_kosm_has_ray_query() || !e || e->ended || e->kind != 2 || !wm_kosm_cs_table())
+	if (!wm_kosm_has_ray_query() || !wm_kosm_cs_table() ||
+	    !wm_kosm_pin_enc(enc_h, &cb_h, &e))
 		return false;
-	if (!ao || ao->u.kosm.subkind != WK_ACCEL_STRUCT || ao->u.kosm.as_kind != WM_AS_KIND_TLAS)
-		return false;
+	EnterCriticalSection(&e->cb->cb_lock);
+	if (e->ended || e->kind != 2)
+		goto out;
+	wm_obj_read_lock();
+	{
+		struct object *ao = get(as_h, K_ACCEL_STRUCT);
+
+		if (ao && ao->u.kosm.subkind == WK_ACCEL_STRUCT) {
+			as_id = ao->u.kosm.id;
+			cur_kind = __atomic_load_n(&ao->u.kosm.as_kind, __ATOMIC_ACQUIRE);
+		}
+	}
+	wm_obj_read_unlock();
+	if (!as_id || cur_kind != WM_AS_KIND_TLAS)
+		goto out;
 	if (!wm_kosm_as_bind_encode(&rec, slot, KOSM_ARG_MAX_BUFFERS,
-				    wm_kosm_cs_table(), ao->u.kosm.id))
-		return false;
+				    wm_kosm_cs_table(), as_id))
+		goto out;
 	dst = wm_kosm_stream_emit_fixed(e->cb, sizeof(*dst));
 	if (!dst)
-		return false;
+		goto out;
 	*dst = rec;
 	e->cs_dirty = true;
-	return true;
+	ok = true;
+out:
+	LeaveCriticalSection(&e->cb->cb_lock);
+	NSObject_release(cb_h);
+	NSObject_release(enc_h);
+	return ok;
 }
 
 bool wm_kosm_cb_mesh_range_begin(obj_handle_t cmdbuf, uint64_t count_gpu_addr)
 {
-	struct object *c = get(cmdbuf, K_COMMAND_BUFFER);
-	struct wm_kosm_cb *cb = c ? c->u.kosm_cb : NULL;
+	struct wm_kosm_cb *cb = NULL;
 	struct kosm_s_mesh_range rec, *dst;
+	bool ok = false;
 
-	if (!wm_kosm_has_mesh_range() || !cb || cb->committed || cb->failed ||
-	    cb->open_encoder || cb->in_mesh_range)
+	if (!wm_kosm_has_mesh_range() || !wm_kosm_pin_cb(cmdbuf, &cb))
 		return false;
+	EnterCriticalSection(&cb->cb_lock);
+	if (cb->committed || cb->failed || cb->open_encoder || cb->in_mesh_range)
+		goto out;
 	if (!wm_kosm_mesh_range_encode(&rec, count_gpu_addr))
-		return false;
+		goto out;
 	dst = wm_kosm_stream_emit(cb, sizeof(*dst));
 	if (!dst)
-		return false;
+		goto out;
 	*dst = rec;
 	cb->in_mesh_range = true;
-	return true;
+	ok = true;
+out:
+	LeaveCriticalSection(&cb->cb_lock);
+	NSObject_release(cmdbuf);
+	return ok;
 }
 
 bool wm_kosm_cb_mesh_range_next(obj_handle_t cmdbuf)
 {
-	struct object *c = get(cmdbuf, K_COMMAND_BUFFER);
-	struct wm_kosm_cb *cb = c ? c->u.kosm_cb : NULL;
+	struct wm_kosm_cb *cb = NULL;
 	uint32_t *w;
+	bool ok = false;
 
-	if (!wm_kosm_has_mesh_range() || !cb || cb->committed || cb->failed ||
-	    cb->open_encoder || !cb->in_mesh_range)
+	if (!wm_kosm_has_mesh_range() || !wm_kosm_pin_cb(cmdbuf, &cb))
 		return false;
+	EnterCriticalSection(&cb->cb_lock);
+	if (cb->committed || cb->failed || cb->open_encoder || !cb->in_mesh_range)
+		goto out;
 	w = wm_kosm_stream_emit_fixed(cb, 4u);
 	if (!w)
-		return false;
+		goto out;
 	*w = wm_kosm_mesh_next_hdr();
 	cb->in_mesh_range = false;
-	return true;
+	ok = true;
+out:
+	LeaveCriticalSection(&cb->cb_lock);
+	NSObject_release(cmdbuf);
+	return ok;
 }
 
 // Plain C linkage exports for ruxnumd.dll / DXMT callers (ARM64, ARM64EC, x86).
@@ -247,41 +302,21 @@ WINEMETAL_API bool RuxnKosmBuildAs(obj_handle_t cmdbuf, obj_handle_t as_h,
 				   uint64_t input_gpu, uint64_t scratch_gpu,
 				   uint32_t scratch_bytes)
 {
-	bool ok;
-
-	EnterCriticalSection(&lock);
-	ok = wm_kosm_cb_build_as(cmdbuf, as_h, shape, count, opaque,
-				 input_gpu, scratch_gpu, scratch_bytes);
-	LeaveCriticalSection(&lock);
-	return ok;
+	return wm_kosm_cb_build_as(cmdbuf, as_h, shape, count, opaque,
+				   input_gpu, scratch_gpu, scratch_bytes);
 }
 
 WINEMETAL_API bool RuxnKosmBindAs(obj_handle_t enc_h, uint32_t slot, obj_handle_t as_h)
 {
-	bool ok;
-
-	EnterCriticalSection(&lock);
-	ok = wm_kosm_enc_bind_as(enc_h, slot, as_h);
-	LeaveCriticalSection(&lock);
-	return ok;
+	return wm_kosm_enc_bind_as(enc_h, slot, as_h);
 }
 
 WINEMETAL_API bool RuxnKosmMeshRangeBegin(obj_handle_t cmdbuf, uint64_t count_gpu_addr)
 {
-	bool ok;
-
-	EnterCriticalSection(&lock);
-	ok = wm_kosm_cb_mesh_range_begin(cmdbuf, count_gpu_addr);
-	LeaveCriticalSection(&lock);
-	return ok;
+	return wm_kosm_cb_mesh_range_begin(cmdbuf, count_gpu_addr);
 }
 
 WINEMETAL_API bool RuxnKosmMeshRangeNext(obj_handle_t cmdbuf)
 {
-	bool ok;
-
-	EnterCriticalSection(&lock);
-	ok = wm_kosm_cb_mesh_range_next(cmdbuf);
-	LeaveCriticalSection(&lock);
-	return ok;
+	return wm_kosm_cb_mesh_range_next(cmdbuf);
 }

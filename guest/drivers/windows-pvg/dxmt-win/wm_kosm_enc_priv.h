@@ -33,6 +33,8 @@ struct kosm_sync_rec {
 };
 
 struct wm_kosm_cb {
+	CRITICAL_SECTION cb_lock;	// Level 1: per-command-buffer & active encoder state
+
 	struct kosm_stream_chunk *chunks;
 	unsigned chunk_count;
 	unsigned chunk_cap;
@@ -132,7 +134,16 @@ void wm_kosm_stream_emit_hdr(struct wm_kosm_cb *cb, uint32_t op, uint32_t arg);
 void wm_kosm_stream_emit_obj(struct wm_kosm_cb *cb, uint32_t op, uint32_t id);
 void wm_kosm_emit_barrier(struct wm_kosm_cb *cb, uint32_t arg, uint32_t after, uint32_t before);
 bool wm_kosm_buf_info(obj_handle_t buf_h, uint64_t offset, struct kosm_ref *ref_out,
-		      uint64_t *gpu_out, uint64_t *avail_out, struct wm_kosm_obj **obj_out);
+		      uint64_t *gpu_out, uint64_t *avail_out, bool *was_fresh_out);
+bool wm_kosm_pin_cb(obj_handle_t cb_h, struct wm_kosm_cb **cb_out);
+bool wm_kosm_pin_enc(obj_handle_t enc_h, obj_handle_t *cb_h_out, struct wm_kosm_enc **enc_out);
+bool wm_kosm_lookup_tex_meta(obj_handle_t tex_h, uint32_t *id_out, uint32_t *levels_out,
+			     struct WMTTextureInfo *info_out);
+bool wm_kosm_lookup_id_size(obj_handle_t h, enum kind kind, enum wm_kosm_subkind subkind,
+			    uint32_t *id_out, uint64_t *size_out);
+bool wm_kosm_lookup_render_pso(obj_handle_t pso_h, uint32_t *id_out, bool *blending_out,
+			       bool *multi_draw_out);
+bool wm_kosm_lookup_compute_pso(obj_handle_t pso_h, uint32_t *id_out, bool *persistent_out);
 bool wm_kosm_alloc_inline_bytes(struct wm_kosm_cb *cb, const void *bytes, uint64_t length,
 				uint64_t *gpu_out);
 bool wm_kosm_alloc_temp_ref(struct wm_kosm_cb *cb, uint32_t length, struct kosm_ref *ref_out);

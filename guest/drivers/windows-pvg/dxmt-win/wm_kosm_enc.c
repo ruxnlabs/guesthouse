@@ -282,22 +282,24 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	}
 	case WMTRenderCommandSetPSO: {
 		const struct wmtcmd_render_setpso *c = (const void *)cmd;
-		struct object *p = get(c->pso, K_RENDER_PIPELINE);
+		uint32_t pid = 0;
+		bool blending = false, multi_draw = false;
 		// One that was not made: its draws are left out, not drawn with
 		// the pipeline before it.
-		if (!p || p->u.kosm.subkind != WK_RENDER_PIPELINE) {
+		if (!wm_kosm_lookup_render_pso(c->pso, &pid, &blending, &multi_draw)) {
 			e->has_pipeline = false;
 			break;
 		}
-		wm_kosm_stream_emit_obj(cb, KOSM_OP_S_RENDER_PIPELINE, p->u.kosm.id);
+		wm_kosm_stream_emit_obj(cb, KOSM_OP_S_RENDER_PIPELINE, pid);
 		e->has_pipeline = true;
-		e->blending = p->u.kosm.blending;
-		e->multi_draw = p->u.kosm.multi_draw;
+		e->blending = blending;
+		e->multi_draw = multi_draw;
 		break;
 	}
 	case WMTRenderCommandSetDSSO:
 	case WMTRenderCommandSetDepthStencilState: {
 		obj_handle_t h;
+		uint32_t ds_id = 0;
 		if (cmd->type == WMTRenderCommandSetDSSO) {
 			const struct wmtcmd_render_setdsso *c = (const void *)cmd;
 			h = c->dsso;
@@ -305,9 +307,8 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 			const struct wmtcmd_render_setdepthstencilstate *c = (const void *)cmd;
 			h = c->depth_stencil_state;
 		}
-		struct object *d = get(h, K_DEPTH_STENCIL);
-		if (d && d->u.kosm.subkind == WK_DEPTH_STENCIL)
-			wm_kosm_stream_emit_obj(cb, KOSM_OP_S_DEPTH_STENCIL, d->u.kosm.id);
+		if (wm_kosm_lookup_id_size(h, K_DEPTH_STENCIL, WK_DEPTH_STENCIL, &ds_id, NULL))
+			wm_kosm_stream_emit_obj(cb, KOSM_OP_S_DEPTH_STENCIL, ds_id);
 		break;
 	}
 	case WMTRenderCommandSetBlendFactorAndStencilRef:
@@ -463,8 +464,8 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	case WMTRenderCommandUpdateFence:
 	case WMTRenderCommandWaitForFence: {
 		const struct wmtcmd_render_fence_op *c = (const void *)cmd;
-		struct object *f = get(c->fence, K_FENCE);
-		if (!f || f->u.kosm.subkind != WK_FENCE)
+		uint32_t fid = 0;
+		if (!wm_kosm_lookup_id_size(c->fence, K_FENCE, WK_FENCE, &fid, NULL))
 			break;
 		struct kosm_s_fence *r = wm_kosm_stream_emit(cb, sizeof(*r));
 		if (!r)
@@ -472,7 +473,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		r->hdr = KOSM_HDR(cmd->type == WMTRenderCommandUpdateFence ?
 				  KOSM_OP_S_FENCE_UPDATE : KOSM_OP_S_FENCE_WAIT,
 				  KOSM_WORDS(*r), 0);
-		r->fence = f->u.kosm.id;
+		r->fence = fid;
 		r->stages = wmt_render_stages_to_mtl(c->stages);
 		break;
 	}
@@ -563,8 +564,10 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 	}
 	case WMTRenderCommandWriteTimestamp: {
 		const struct wmtcmd_render_writetimestamp *c = (const void *)cmd;
-		struct object *ch = get(c->heap, K_COUNTER_HEAP);
-		if (!ch || ch->u.kosm.subkind != WK_COUNTER_HEAP || c->index >= ch->u.kosm.size)
+		uint32_t ch_id = 0;
+		uint64_t ch_size = 0;
+		if (!wm_kosm_lookup_id_size(c->heap, K_COUNTER_HEAP, WK_COUNTER_HEAP, &ch_id, &ch_size) ||
+		    c->index >= ch_size)
 			break;
 		struct kosm_s_timestamp *ts = wm_kosm_stream_emit(cb, sizeof(*ts));
 		if (!ts)
@@ -572,7 +575,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		uint32_t st = KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT |
 			      KOSM_MTL_STAGE_OBJECT | KOSM_MTL_STAGE_MESH;
 		ts->hdr = KOSM_HDR(KOSM_OP_S_RENDER_TIMESTAMP, KOSM_WORDS(*ts), (1u << 8) | st);
-		ts->heap = ch->u.kosm.id;
+		ts->heap = ch_id;
 		ts->index = c->index;
 		e->sub_ops++;
 		break;
@@ -594,14 +597,18 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 
 void wm_kosm_encode_render(obj_handle_t encoder, const struct wmtcmd_base *cmd_head)
 {
-	EnterCriticalSection(&lock);
-	struct object *eo = get(encoder, K_ENCODER);
-	struct wm_kosm_enc *e = eo ? eo->u.kosm_enc : NULL;
+	obj_handle_t cb_h = 0;
+	struct wm_kosm_enc *e = NULL;
 
-	if (e && !e->ended && e->kind == 0) {
+	if (!wm_kosm_pin_enc(encoder, &cb_h, &e))
+		return;
+	EnterCriticalSection(&e->cb->cb_lock);
+	if (!e->ended && e->kind == 0) {
 		for (; cmd_head && !e->cb->failed; cmd_head = (const struct wmtcmd_base *)cmd_head->next.ptr)
 			handle_render_cmd(e, cmd_head);
 	}
-	LeaveCriticalSection(&lock);
+	LeaveCriticalSection(&e->cb->cb_lock);
+	NSObject_release(cb_h);
+	NSObject_release(encoder);
 }
 
