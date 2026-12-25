@@ -73,6 +73,10 @@ struct rmf_pub {
     int32_t cursor_x, cursor_y;
     bool cursor_shown;
 
+    /* Optional slot-release fence callback, read and mutated only on `queue`. */
+    rmf_pub_release_fn release_fn;
+    void *release_ctx;
+
     /* Any thread. */
     _Atomic uint32_t generation;
     _Atomic uint32_t slot_count;
@@ -97,6 +101,7 @@ void rmf_drop_reader(rmf_pub *pub, int index);
 void rmf_send_slots(rmf_pub *pub, int index);
 void rmf_send_newest(rmf_pub *pub, int index);
 void rmf_send_cursor_cached(rmf_pub *pub, int index);
+void rmf_notify_slot_released(rmf_pub *pub, uint32_t generation, int slot);
 
 /* In rmframes_recv.c: the source's event handler, on queue. */
 void rmf_pub_receive(void *opaque);

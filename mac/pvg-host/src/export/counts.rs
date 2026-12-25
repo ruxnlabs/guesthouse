@@ -36,6 +36,8 @@ pub struct Counts {
     pub blit_frames: AtomicU64,
     /// Zero-copy-backed frames that fell back to GPU blit (contended or format mismatch).
     pub zero_copy_fallbacks: AtomicU64,
+    /// Reader-release fences that hit the timeout and temporarily backed off to GPU blits.
+    pub zero_copy_fence_timeouts: AtomicU64,
     /// Accumulated GPU execution time (ns) spent in Copy 1 blits.
     pub blit_gpu_ns: AtomicU64,
     /// Whether the picture is now such a surface's, not the firmware's.
@@ -50,7 +52,7 @@ impl Counts {
     /// The counts as the `status` line shows them.
     pub fn line(&self) -> String {
         format!(
-            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {} owned_copies {} mapped_copies {} owned_fp16_copies {} owned_pq_copies {} zero_copy_frames {} blit_frames {} zero_copy_fallbacks {}",
+            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {} owned_copies {} mapped_copies {} owned_fp16_copies {} owned_pq_copies {} zero_copy_frames {} blit_frames {} zero_copy_fallbacks {} zero_copy_fence_timeouts {}",
             self.readers.load(Ordering::Relaxed),
             self.published.load(Ordering::Relaxed),
             self.skipped.load(Ordering::Relaxed),
@@ -67,6 +69,7 @@ impl Counts {
             self.zero_copy_frames.load(Ordering::Relaxed),
             self.blit_frames.load(Ordering::Relaxed),
             self.zero_copy_fallbacks.load(Ordering::Relaxed),
+            self.zero_copy_fence_timeouts.load(Ordering::Relaxed),
         )
     }
 
@@ -74,10 +77,11 @@ impl Counts {
     pub fn copy_stats_line(&self) -> String {
         let blits = self.blit_frames.load(Ordering::Relaxed);
         format!(
-            "ok blits {blits} blit_ns {} zero_copy_frames {} blit_frames {blits} zero_copy_fallbacks {}",
+            "ok blits {blits} blit_ns {} zero_copy_frames {} blit_frames {blits} zero_copy_fallbacks {} zero_copy_fence_timeouts {}",
             self.blit_gpu_ns.load(Ordering::Relaxed),
             self.zero_copy_frames.load(Ordering::Relaxed),
             self.zero_copy_fallbacks.load(Ordering::Relaxed),
+            self.zero_copy_fence_timeouts.load(Ordering::Relaxed),
         )
     }
 }

@@ -29,6 +29,13 @@ unsafe extern "C" {
     fn pvg_export_register_direct(export: *mut c_void, surface: *mut c_void, mapping_id: u32) -> i32;
     fn pvg_export_forget_direct(export: *mut c_void, mapping_id: u32);
     fn pvg_export_acquire_direct(export: *mut c_void, slot: i32, generation: *mut u32) -> bool;
+    fn pvg_export_direct_count(export: *mut c_void) -> u32;
+    fn pvg_export_slot_in_use_gen(export: *mut c_void, generation: u32, slot: i32) -> bool;
+    fn pvg_export_set_release_callback(
+        export: *mut c_void,
+        cb: Option<extern "C" fn(*mut c_void, u32, i32)>,
+        ctx: *mut c_void,
+    );
     fn pvg_export_publish(export: *mut c_void, slot: i32, generation: u32);
     fn pvg_export_shared_event(export: *mut c_void, signal_value: *mut u64) -> *mut c_void;
     fn pvg_export_publish_gpu(
@@ -175,6 +182,36 @@ impl Publisher {
         let mut generation = 0u32;
         // SAFETY: publisher is live and `generation` is writable.
         unsafe { pvg_export_acquire_direct(self.0, slot, &raw mut generation) }.then_some(generation)
+    }
+
+    pub(super) fn direct_count(&self) -> u32 {
+        // SAFETY: publisher is live.
+        unsafe { pvg_export_direct_count(self.0) }
+    }
+
+    pub(super) fn slot_in_use_gen(&self, generation: u32, slot: i32) -> bool {
+        // SAFETY: publisher is live.
+        unsafe { pvg_export_slot_in_use_gen(self.0, generation, slot) }
+    }
+
+    /// Registers a slot-release callback invoked on rmframes' queue whenever a slot transitions to
+    /// zero holders (or `slot = -1` on generation change).
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must stay valid until [`Self::clear_release_callback`] returns.
+    pub(super) unsafe fn set_release_callback(
+        &self,
+        cb: extern "C" fn(*mut c_void, u32, i32),
+        ctx: *mut c_void,
+    ) {
+        // SAFETY: publisher is live; caller keeps `ctx` valid until cleared.
+        unsafe { pvg_export_set_release_callback(self.0, Some(cb), ctx) };
+    }
+
+    pub(super) fn clear_release_callback(&self) {
+        // SAFETY: publisher is live; `dispatch_sync` drains any in-flight callback on rmframes' queue.
+        unsafe { pvg_export_set_release_callback(self.0, None, std::ptr::null_mut()) };
     }
 
     pub(super) fn publish_slot(&self, index: i32, generation: u32) {

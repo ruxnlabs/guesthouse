@@ -60,6 +60,17 @@ int rmf_pub_acquire_slot(rmf_pub *pub, int slot, uint32_t *generation);
 /* True when `slot` is currently held by any reader or RMF_DRAWING. */
 bool rmf_pub_slot_in_use(rmf_pub *pub, int slot);
 
+/* True when `generation` is still current and `slot` is held by any reader or
+ * RMF_DRAWING. False once every reader has released it or generation moved on. */
+bool rmf_pub_slot_in_use_gen(rmf_pub *pub, uint32_t generation, int slot);
+
+/* Called on the publisher's internal queue whenever a slot transitions to zero
+ * holders (no readers and not RMF_DRAWING), or with `slot = -1` on a new slot
+ * generation. Synchronizes with the queue so clearing before freeing `ctx` is
+ * race-free. */
+typedef void (*rmf_pub_release_fn)(void *ctx, uint32_t generation, int slot);
+void rmf_pub_set_release_callback(rmf_pub *pub, rmf_pub_release_fn fn, void *ctx);
+
 /* The frame in `slot` is drawn: send it to every reader. host_time is
  * mach_absolute_time() at drawing. */
 void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,
