@@ -81,6 +81,7 @@ pub trait Shell: Send + Sync {
     fn open_url(&self, url: &str);
     fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()>;
     fn activate_app(&self);
+    fn hide_app(&self) {}
     fn activate_pid(&self, _pid: u32) -> bool {
         false
     }

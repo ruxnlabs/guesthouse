@@ -111,8 +111,10 @@ int main(void) {
             return 1;
         }
         NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
-        // A fresh process hands the request to the existing single-instance socket, if any.
+        // Start Guesthouse silently in the background so only the Windows app window comes to front.
         config.createsNewApplicationInstance = YES;
+        config.activates = NO;
+        config.hides = YES;
         config.arguments = @[@"--osmose", ids];
         [workspace openApplicationAtURL:url configuration:config
                      completionHandler:^(NSRunningApplication *app, NSError *error) {

@@ -77,7 +77,9 @@ impl App {
     }
 
     pub(super) fn handle_second_launch(&mut self, ask: SecondLaunchAsk) {
-        self.shell.activate_app();
+        if !matches!(ask, SecondLaunchAsk::Osmose(..)) {
+            self.shell.activate_app();
+        }
         match ask {
             SecondLaunchAsk::Focus => {}
             SecondLaunchAsk::Start(name) => {

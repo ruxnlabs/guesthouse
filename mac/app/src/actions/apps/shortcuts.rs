@@ -202,6 +202,7 @@ pub fn cleanup(app: &App, id: &str) -> impl FnOnce(&mut App) + use<> {
 
 pub fn launch(app: &mut App, machine: String, program: String) {
     let Some(entry) = app.machines.iter().find(|e| shortcut_id(&e.machine.id) == machine).cloned() else {
+        app.shell.activate_app();
         app.set_toast(
             "This Windows machine is no longer in Guesthouse. Remove the shortcut from Applications.",
             true,
@@ -209,7 +210,10 @@ pub fn launch(app: &mut App, machine: String, program: String) {
         return;
     };
     let id = &entry.machine.id;
+    app.show_machine(id);
+    app.tab = TabId::Apps;
     if !enabled(&entry) {
+        app.shell.activate_app();
         app.set_toast("Osmose is turned off for this machine.", true);
         return;
     }
@@ -217,13 +221,18 @@ pub fn launch(app: &mut App, machine: String, program: String) {
         .ok()
         .and_then(|list| list.programs.into_keys().find(|k| shortcut_id(k) == program))
     else {
+        app.shell.activate_app();
         app.set_toast("This Windows program is no longer in Mac Applications. Add it again in Osmose.", true);
         return;
     };
-    app.show_machine(id);
-    app.tab = TabId::Apps;
     if entry.is_busy() && !entry.is_running() && !matches!(entry.state.as_str(), "starting" | "paused") {
+        app.shell.activate_app();
         app.set_toast("Wait until Windows is running or resume the machine, then try again.", true);
+        return;
+    }
+    if entry.state == "paused" && !run(app, id).join("apps.sock").exists() {
+        app.shell.activate_app();
+        app.set_toast("Restart this machine to enable Osmose.", true);
         return;
     }
     super::open(app, &entry, key);

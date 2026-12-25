@@ -2,6 +2,7 @@
 //! Unit tests covering CLI flags, single-instance handoff, `ScreenPrefs`, and the Mac UI tabs and dialogs.
 
 mod issues;
+mod osmose;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;

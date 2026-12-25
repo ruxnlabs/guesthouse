@@ -238,6 +238,12 @@ void gh_mac_activate_app(void) {
     });
 }
 
+void gh_mac_hide_app(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp hide:nil];
+    });
+}
+
 bool gh_mac_activate_pid(int pid) {
     if (pid <= 1) return false;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
