@@ -149,14 +149,14 @@ uint64_t wm_kosm_next_commit_no(void)
 	return __atomic_add_fetch(&next_commit_no, 1ull, __ATOMIC_ACQ_REL);
 }
 
-uint64_t wm_kosm_destroy_commit_no(void)
-{
-	return wm_kosm_last_commit() + (wm_kosm_has_uncommitted_work() ? 1u : 0u);
-}
-
 bool wm_kosm_has_uncommitted_work(void)
 {
 	return __atomic_load_n(&uncommitted_work_cbs, __ATOMIC_ACQUIRE) != 0;
+}
+
+uint64_t wm_kosm_destroy_commit_no(void)
+{
+	return wm_kosm_last_commit() + (wm_kosm_has_uncommitted_work() ? 1u : 0u);
 }
 
 void wm_kosm_uncommitted_inc(void)

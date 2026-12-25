@@ -63,7 +63,7 @@ sed -n '/^enum wm_kosm_subkind {/,/^};/p; /^struct wm_kosm_slab;$/p; /^struct wm
 	sed -n '/^obj_handle_t wm_kosm_new_heap(/,/^}/p
 		/^obj_handle_t wm_kosm_heap_new_buffer(/,/^}/p' "$wm/wm_kosm_heaps.inc"
 	sed -n '/^obj_handle_t wm_kosm_destroy_object(/,/^}/p' "$wm/wm_kosm_state.c"
-	sed -n '/^bool wm_kosm_buf_info(/,/^}/p' "$wm/wm_kosm_cb.c"
+	sed -n '/^bool wm_kosm_buf_info(/,/^}/p' "$wm/wm_objects.c"
 } > "$work/pool.inc"
 cc -std=c17 -Wall -Wextra -Werror -I "$work" "$root/tests/windows-pvg/shared-heaps.c" -o "$work/shared-heaps"
 "$work/shared-heaps"
