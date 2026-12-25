@@ -26,6 +26,7 @@ use input::{X11Input, decode_xi_raw_motion};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt, CreateWindowAux, EventMask, NotifyMode, PropMode, Window, WindowClass,
@@ -37,13 +38,15 @@ use window::UiClick;
 
 pub struct X11Screen {
     pub(super) session: ScreenSession,
+    /// Above `conn`, as fields are dropped in order: its swapchain and surface use the connection
+    /// until they are gone.
+    vulkan: VulkanPresenter,
     pub(super) conn: XCBConnection,
     pub(super) root: Window,
     pub(super) window: Window,
     pub(super) atoms: X11Atoms,
     pub(super) input: X11Input,
     clip: X11ClipboardDnd,
-    vulkan: VulkanPresenter,
     painter: Painter,
     loop_handle: LoopHandle<'static, Self>,
     socket_fd_token: Option<RegistrationToken>,
@@ -66,6 +69,8 @@ pub struct X11Screen {
     bar_button_down: bool,
     last_slot: Option<SlotFrame>,
     wants_tiles: bool,
+    /// Why the connection to the X server ended, once it has.
+    closed: Option<String>,
 }
 
 impl X11Screen {
@@ -287,6 +292,7 @@ impl X11Screen {
             bar_button_down: false,
             last_slot: None,
             wants_tiles,
+            closed: None,
         };
 
         if start_max {
@@ -309,6 +315,11 @@ impl X11Screen {
             };
             event_loop.dispatch(timeout, &mut state).map_err(|e| e.to_string())?;
             state.drain_x11_events();
+            // Without the X server there is nothing to draw on, and its dead socket would wake this
+            // loop on every turn.
+            if state.closed.is_some() {
+                break;
+            }
             state.session.flush_pending_abs_if_due();
             state.session.flush_pending_rel_if_due();
             if !state.session.bar.has_picture {
@@ -338,12 +349,42 @@ impl X11Screen {
             );
         }
         state.session.shutdown();
-        Ok(())
+        state.check_connection();
+        let Some(why) = state.closed.take() else { return Ok(()) };
+        let on_purpose = !state.session.running;
+        // Not taken down, see `check_connection`. The process ends soon, which frees both.
+        std::mem::forget((state.vulkan, state.conn));
+        // An error, as on Wayland, so that the machine's on-close action doesn't run. A screen that was
+        // closed in the same turn did end on purpose.
+        if on_purpose { Ok(()) } else { Err(why) }
     }
 
     fn drain_x11_events(&mut self) {
-        while let Ok(Some(ev)) = self.conn.poll_for_event() {
-            self.handle_x11_event(ev);
+        while self.closed.is_none() {
+            match self.conn.poll_for_event() {
+                Ok(Some(ev)) => self.handle_x11_event(ev),
+                Ok(None) => return,
+                Err(err) => self.closed = Some(format!("the connection to the X server ended: {err}")),
+            }
+        }
+    }
+
+    /// Asks the X server for an answer, before a swapchain is taken down. That waits for the frame
+    /// being sent, and without the X server Mesa's software driver can be stuck in sending it.
+    fn check_connection(&mut self) {
+        if self.closed.is_some() {
+            return;
+        }
+        let answer = self.conn.get_input_focus().map_err(ReplyError::from).and_then(|asked| asked.reply());
+        if let Err(err) = answer {
+            self.closed = Some(format!("the connection to the X server ended: {err}"));
+        }
+    }
+
+    fn recreate_swapchain(&mut self) {
+        self.check_connection();
+        if self.closed.is_none() {
+            let _ = self.vulkan.recreate_swapchain(self.width as u32, self.height as u32);
         }
     }
 
@@ -360,7 +401,7 @@ impl X11Screen {
                         self.normal_height = h;
                     }
                     self.placement = fit_picture(self.width, self.height, 1.0, self.session.frame_size);
-                    let _ = self.vulkan.recreate_swapchain(self.width as u32, self.height as u32);
+                    self.recreate_swapchain();
                     if let Some(ws) = self.session.window_size.as_mut() {
                         let frame =
                             self.session.frame_size.map(|(fw, fh)| (fw.max(1) as u32, fh.max(1) as u32));
@@ -638,7 +679,7 @@ impl X11Screen {
                 }
             }
             Err(PresentError::OutOfDate) => {
-                let _ = self.vulkan.recreate_swapchain(self.width as u32, self.height as u32);
+                self.recreate_swapchain();
             }
             Err(PresentError::DeviceLost) => {
                 let note = gpu_reset::Restart {
