@@ -120,10 +120,14 @@ pub struct VmSyncState {
     pause_requested: AtomicBool,
     sample_gen: AtomicU64,
     sample_waiters: AtomicU32,
+    /// Held over a whole pause or resume, so that neither sees the other half done. Taken before `pause`.
+    transition: Mutex<()>,
     pause: Mutex<PauseState>,
     parked_cvar: Condvar,
     resume_cvar: Condvar,
     sample_cvar: Condvar,
+    /// The live handles. Held while they are kicked, as a handle must not end between being looked up and that:
+    /// its number may be another vCPU's by then. Taken before `pause`.
     vcpu_ids: Mutex<Vec<Option<u64>>>,
     telemetry: Vec<VcpuTelemetry>,
 }
@@ -141,6 +145,7 @@ impl VmSyncState {
             pause_requested: AtomicBool::new(false),
             sample_gen: AtomicU64::new(0),
             sample_waiters: AtomicU32::new(0),
+            transition: Mutex::new(()),
             pause: Mutex::new(PauseState {
                 paused: false,
                 paused_at_ticks: 0,
@@ -174,7 +179,7 @@ impl VmSyncState {
         }
     }
 
-    /// Clear `hv_vcpu_t` handle on thread exit.
+    /// Clear `hv_vcpu_t` handle on thread exit, strictly before it is destroyed. Waits for a kick under way.
     pub fn unregister_vcpu_id(&self, vcpu_idx: u32) {
         if let Some(slot) = self.vcpu_ids.lock().unwrap().get_mut(vcpu_idx as usize) {
             *slot = None;
@@ -190,8 +195,9 @@ impl VmSyncState {
     pub fn kick_all_vcpus(&self) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let ids = self.active_vcpu_ids();
-            crate::hypervisor::hvf::exit_vcpus(&ids);
+            let ids = self.vcpu_ids.lock().unwrap();
+            let live: Vec<u64> = ids.iter().copied().flatten().collect();
+            crate::hypervisor::hvf::exit_vcpus(&live);
         }
     }
 
@@ -257,6 +263,7 @@ impl VmSyncState {
     /// If any vCPU fails to park before `timeout` elapses, rolls back the pause request,
     /// resumes any already-parked vCPUs, and returns `Err(...)` instead of wedging callers.
     pub fn stop_with_timeout(&self, psci: &PsciCoordinator, timeout: Duration) -> Result<(), String> {
+        let _transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut st = self.pause.lock().unwrap();
             if st.paused {
@@ -311,11 +318,24 @@ impl VmSyncState {
 
     /// Resume all paused vCPUs, adjusting `vtimer_offset` so guest monotonic time did not jump.
     pub fn cont(&self) -> Result<(), String> {
-        let mut st = self.pause.lock().unwrap();
-        if !st.paused {
-            return Ok(());
+        self.cont_with(|| {})
+    }
+
+    /// Like [`Self::cont`], and calls `before_release` in between: `vtimer_offset` is the new one already, and
+    /// no vCPU runs yet. Whoever else keeps the guest's time is told there, or the guest could compare its clock
+    /// with one that is still behind by the pause. Not called if the VM isn't paused.
+    pub fn cont_with(&self, before_release: impl FnOnce()) -> Result<(), String> {
+        let _transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.pause.lock().unwrap();
+            if !st.paused {
+                return Ok(());
+            }
+            let _ = self.resume_clock(st.paused_at_ticks);
         }
-        let _ = self.resume_clock(st.paused_at_ticks);
+        // Without the lock, as this may take a moment and a shutdown must get through.
+        before_release();
+        let mut st = self.pause.lock().unwrap();
         st.paused = false;
         self.pause_requested.store(false, Ordering::Release);
         self.resume_cvar.notify_all();
@@ -398,12 +418,12 @@ impl VmSyncState {
         // `AcqRel` orders `sample_waiters += 1` before any vCPU can observe `target_gen`.
         let target_gen = self.sample_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
-        let ids_snapshot = self.vcpu_ids.lock().unwrap().clone();
+        let ids = self.vcpu_ids.lock().unwrap();
         let mut active_indices = Vec::with_capacity(self.num_vcpus as usize);
         let mut kick_ids = Vec::with_capacity(self.num_vcpus as usize);
         {
             let st = self.pause.lock().unwrap();
-            for (i, id_opt) in ids_snapshot.iter().enumerate() {
+            for (i, id_opt) in ids.iter().enumerate() {
                 if let Some(hv_id) = *id_opt
                     && !st.parked[i]
                     && !st.exited[i]
@@ -416,6 +436,9 @@ impl VmSyncState {
 
         if !kick_ids.is_empty() {
             kick(&kick_ids);
+        }
+        drop(ids);
+        if !kick_ids.is_empty() {
             let deadline = Instant::now() + timeout;
             let mut st = self.pause.lock().unwrap();
             while !psci.is_shutting_down() {

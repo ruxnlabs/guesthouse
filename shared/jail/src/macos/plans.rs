@@ -7,19 +7,18 @@ use std::path::{Path, PathBuf};
 
 /// Strict Seatbelt plan for `guesthouse-vmm`: starts from [`Plan::nothing`] (`(deny default)` —
 /// no network, no process execution/forking, no Mach service lookups, and no general filesystem
-/// reads or writes) and grants only exact `file-write-unlink` rules for each path in
-/// `unlink_paths` (such as `<run_dir>/vmm.sock` and `<run_dir>/vmm.pid`).
+/// reads or writes) and grants only `file-read-metadata` and `file-write-unlink` on each distinct
+/// path in `unlink_paths` (such as `<run_dir>/vmm.sock` and `<run_dir>/vmm.pid`). This lets the
+/// VMM verify a socket's inode before removing it without granting access to file contents.
 ///
 /// Each path is resolved via [`super::resolve`] so parent directory symlinks (such as `/tmp` ->
 /// `/private/tmp`) are canonicalized even if the leaf file does not exist yet or is a Unix socket.
 pub fn vmm_strict(unlink_paths: &[&Path]) -> io::Result<Plan> {
-    let mut rules = Vec::with_capacity(unlink_paths.len());
+    let mut rules = Vec::with_capacity(2 * unlink_paths.len());
     for path in unlink_paths {
         let resolved = super::resolve(path)?;
-        let rule = Rule::allow(Access::Unlink, Place::Exactly(resolved));
-        if !rules.contains(&rule) {
-            rules.push(rule);
-        }
+        push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(resolved.clone())));
+        push_unique(&mut rules, Rule::allow(Access::Unlink, Place::Exactly(resolved)));
     }
     Ok(Plan { rules, ..Plan::nothing() })
 }
@@ -436,13 +435,15 @@ mod tests {
         assert!(!plan.metal);
         assert!(!plan.video_decode);
         assert_eq!(plan.services, Services::None);
-        assert_eq!(plan.rules.len(), 2);
+        assert_eq!(plan.rules.len(), 4);
 
         let profile = plan.profile();
         assert_eq!(
             profile.text,
             "(version 1)\n(deny default)\n\
+             (allow file-read-metadata (literal (param \"PATH0\")))\n\
              (allow file-write-unlink (literal (param \"PATH0\")))\n\
+             (allow file-read-metadata (literal (param \"PATH1\")))\n\
              (allow file-write-unlink (literal (param \"PATH1\")))\n"
         );
         assert_eq!(

@@ -7,10 +7,8 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use smoltcp::socket::tcp::Socket as TcpSocket;
 use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpEndpoint, IpProtocol, Ipv6Address,
-    Ipv6Packet, TcpPacket, UdpPacket,
+    EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv6Address, Ipv6Packet, UdpPacket,
 };
 
 use super::stack::{Icmp6Flow, NetStack};
@@ -21,6 +19,8 @@ use super::{DNS_IPV6, GATEWAY_IPV6, GATEWAY_IPV6_LL, GATEWAY_MAC, GUEST_IPV6_PRE
 
 pub(super) const ICMP6_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
+// Bound address learning even if the guest rotates its source on every packet.
+const MAX_GUEST_IPV6_ADDRS: usize = 16;
 const ETH_HLEN: usize = 14;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMPV6: u8 = 58;
@@ -92,7 +92,7 @@ fn build_ipv6_icmp_buf(
 
 impl NetStack {
     pub(super) fn is_ipv6_egress_blocked(&mut self, dst: Ipv6Addr) -> bool {
-        if self.guest_ipv6 == Some(dst) {
+        if self.guest_ipv6.contains(&dst) {
             return true;
         }
         self.egress.is_blocked_v6(dst)
@@ -126,6 +126,10 @@ impl NetStack {
         let Some(udp_len) = 8usize.checked_add(payload.len()) else {
             return;
         };
+        if 40 + udp_len > usize::from(self.cfg.mtu) {
+            self.phy.tx_to_guest.record_drop();
+            return;
+        }
         let Ok(udp_len_u16) = u16::try_from(udp_len) else {
             return;
         };
@@ -172,9 +176,9 @@ impl NetStack {
         let mut frame = self.phy.rx_from_guest.take_buf(ETH_HLEN + 40 + na.len());
         if build_ipv6_icmp_buf(&mut frame, self.guest_mac, GATEWAY_MAC, guest_ip6, GATEWAY_IPV6_LL, 255, &na)
         {
+            self.drain_ingress();
             if self.phy.rx_from_guest.push(frame) {
-                let now = self.now_smol();
-                let _ = self.iface.poll_ingress_single(now, &mut self.phy, &mut self.sockets);
+                self.drain_ingress();
             }
         } else {
             self.phy.rx_from_guest.recycle(frame);
@@ -190,14 +194,8 @@ impl NetStack {
         let next_hdr = ip6.next_header();
         let payload = ip6.payload();
 
-        // 1. ICMPv6 Neighbor Discovery (RS=133, NS=135) — allowed with unspecified source `::`.
-        if next_hdr == IpProtocol::Icmpv6 && self.handle_ipv6_ndisc(eth.src_addr(), src_ip, payload) {
-            return;
-        }
-
-        // Reject spoofed/invalid guest source IPv6 addresses on all non-NDISC packets.
-        if src_ip.is_unspecified()
-            || src_ip.is_multicast()
+        // DAD and router solicitation may originate at ::, which is never a guest address.
+        if src_ip.is_multicast()
             || src_ip.is_loopback()
             || src_ip == GATEWAY_IPV6_LL
             || src_ip == GATEWAY_IPV6
@@ -205,10 +203,22 @@ impl NetStack {
         {
             return;
         }
-
-        if self.guest_ipv6 != Some(src_ip) {
-            self.guest_ipv6 = Some(src_ip);
+        if !src_ip.is_unspecified() && self.guest_ipv6.back() != Some(&src_ip) {
+            if let Some(pos) = self.guest_ipv6.iter().position(|&addr| addr == src_ip) {
+                self.guest_ipv6.remove(pos);
+            } else if self.guest_ipv6.len() == MAX_GUEST_IPV6_ADDRS {
+                self.guest_ipv6.pop_front();
+            }
+            // Refresh smoltcp's 8-entry neighbor cache whenever the active source address changes,
+            // even if `src_ip` is still tracked in our 16-address list after an earlier eviction.
             self.seed_guest_ipv6_neighbor(src_ip);
+            self.guest_ipv6.push_back(src_ip);
+        }
+        if next_hdr == IpProtocol::Icmpv6 && self.handle_ipv6_ndisc(eth.src_addr(), src_ip, payload) {
+            return;
+        }
+        if src_ip.is_unspecified() {
+            return;
         }
 
         match next_hdr {
@@ -239,35 +249,7 @@ impl NetStack {
                 }
                 self.handle_udp_outbound(IpAddr::V6(src_ip), sport, IpAddr::V6(dst_ip), dport, udata, false);
             }
-            IpProtocol::Tcp => {
-                let Ok(tcp_pkt) = TcpPacket::new_checked(payload) else {
-                    return;
-                };
-                let sport = tcp_pkt.src_port();
-                let dport = tcp_pkt.dst_port();
-                let is_syn = tcp_pkt.syn() && !tcp_pkt.ack();
-
-                let already = self.tcp_proxies.values().any(|p| {
-                    let s = self.sockets.get::<TcpSocket>(p.handle);
-                    s.local_endpoint() == Some(IpEndpoint::new(IpAddress::Ipv6(dst_ip), dport))
-                        && s.remote_endpoint() == Some(IpEndpoint::new(IpAddress::Ipv6(src_ip), sport))
-                });
-                if !already {
-                    if self.is_ipv6_egress_blocked(dst_ip) {
-                        self.egress_blocked = self.egress_blocked.saturating_add(1);
-                        return;
-                    }
-                    if is_syn {
-                        self.open_outbound_tcp_v6(dst_ip, dport);
-                    }
-                }
-
-                let _ = self.phy.rx_from_guest.push_slice(frame);
-                if is_syn {
-                    let now = self.now_smol();
-                    let _ = self.iface.poll_ingress_single(now, &mut self.phy, &mut self.sockets);
-                }
-            }
+            IpProtocol::Tcp => self.handle_tcp(frame, src_ip.into(), dst_ip.into(), payload),
             IpProtocol::Icmpv6 => {
                 if payload.len() < 8 {
                     return;

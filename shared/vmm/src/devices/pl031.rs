@@ -129,6 +129,13 @@ impl MmioDevice for Pl031 {
         }
     }
 
+    /// The clock itself goes on, as one with a battery does: a guest that restarts keeps the time it set.
+    fn reset(&self) {
+        let mut st = self.state.lock().unwrap();
+        (st.mr, st.lr, st.cr, st.imsc, st.ris) = (0, 0, 1, 0, 0);
+        st.update_irq(self.irq_sink.as_ref());
+    }
+
     fn name(&self) -> &'static str {
         "pl031"
     }
@@ -173,6 +180,24 @@ mod tests {
             rtc.write(RTCLR, 4, 1_700_000_000);
             assert!((rtc.read(RTCDR, 4) as i64 - 1_700_000_000).abs() <= 2);
         }
+    }
+
+    #[test]
+    fn a_reset_takes_back_the_alarm_and_leaves_the_time() {
+        use crate::gic::IrqEvent;
+
+        let irq = Arc::new(FakeIrqSink::new());
+        let rtc = Pl031::new(irq.clone(), 0);
+        rtc.write(RTCLR, 4, 1_700_000_000);
+        rtc.write(RTCMR, 4, 5);
+        rtc.write(RTCCR, 4, 0);
+        rtc.state.lock().unwrap().ris = 1;
+        rtc.write(RTCIMSC, 4, 1);
+        assert_eq!(irq.take_events(), [IrqEvent::Spi { intid: INTID_PL031, level: true }]);
+        rtc.reset();
+        assert_eq!(irq.take_events(), [IrqEvent::Spi { intid: INTID_PL031, level: false }]);
+        assert_eq!([RTCMR, RTCLR, RTCCR, RTCIMSC, RTCRIS].map(|reg| rtc.read(reg, 4)), [0, 0, 1, 0, 0]);
+        assert!((rtc.read(RTCDR, 4) as i64 - 1_700_000_000).abs() <= 2);
     }
 
     #[test]

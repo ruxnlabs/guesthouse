@@ -75,7 +75,7 @@ fn recv_msg_with_fd(stream: &mut UnixStream) -> io::Result<(PvgFwdMessage, Optio
 
 #[test]
 fn pvg_fwd_kosm_only_full_wire_protocol_hostmem_clock_early_fb_msi_and_rom() {
-    let ram_size = (128 * 1024).max(8 * host_page_size());
+    let ram_size = 1280 * 800 * 4;
     let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, ram_size).unwrap());
     // Write a canary pattern in Guest RAM to verify SCM_RIGHTS shared FD parity!
     mem.write_u64_le(RAM_BASE + 0x100, 0x1122_3344_5566_7788).unwrap();
@@ -232,9 +232,22 @@ fn pvg_fwd_kosm_only_full_wire_protocol_hostmem_clock_early_fb_msi_and_rom() {
     bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_SELECT, 4, 0);
     let mode_word = bar4_read(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_SIZE, 4) as u32;
     assert_eq!(mode_word, (800 << 16) | 1280);
+    bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_DEPTH, 4, 32);
+    // Both the pixels and the whole advertised length must fit. The valid
+    // framebuffer below ends exactly at the end of RAM.
+    for (gpa, len) in [
+        (RAM_BASE - PVG_FWD_KOSM_PAGE, ram_size as u64),
+        (RAM_BASE + PVG_FWD_KOSM_PAGE, ram_size as u64),
+        (RAM_BASE, ram_size as u64 + 1),
+    ] {
+        bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_PAGE, 4, gpa >> 14);
+        bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_LENGTH, 4, len);
+        bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_MODE, 4, u64::from(mode_word));
+        assert!(!dev.regs.lock().unwrap().fb_shown);
+    }
+    assert_no_ipc(&mut host_sock);
     bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_PAGE, 4, RAM_BASE >> 14);
     bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_LENGTH, 4, 1280 * 800 * 4);
-    bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_DEPTH, 4, 32);
     bar4_write(PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_FB_MODE, 4, u64::from(mode_word));
 
     let (fb_msg, _) = recv_msg_with_fd(&mut host_sock).unwrap();
@@ -709,7 +722,8 @@ fn hostmem_device(stage2: &Arc<BrokenStage2>) -> (PvgFwdPci, UnixStream) {
 }
 
 fn hostmem_device_with_clock(stage2: &Arc<BrokenStage2>, clock: ClockOffsetFn) -> (PvgFwdPci, UnixStream) {
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
+    let ram_size = (4 * PVG_FWD_KOSM_PAGE as usize).max(4 * host_page_size());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, ram_size).unwrap());
     let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
     let helper = thread::spawn(move || {
         for kind in [PVG_FWD_HELLO, PVG_FWD_RANGE] {
@@ -846,8 +860,54 @@ fn hostmem_on_a_bus_keeps_its_place_or_gets_another_try_when_stage2_fails() {
     assert_eq!((at(), stage2.at()), (Some(HOSTMEM_B), vec![HOSTMEM_B]));
 }
 
-fn set_up_kosm(dev: &PvgFwdPci) {
+fn assert_no_ipc(helper: &mut UnixStream) {
+    helper.set_nonblocking(true).unwrap();
+    assert_eq!(helper.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    helper.set_nonblocking(false).unwrap();
+}
+
+fn write_setup(dev: &PvgFwdPci, kblock: u64, len: u64, devpage: u64) {
+    for (reg, value) in
+        [(PVG_FWD_KOSM_KBLOCK, kblock), (PVG_FWD_KOSM_KBLOCK_SIZE, len), (PVG_FWD_KOSM_DEVPAGE, devpage)]
+    {
+        dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + reg, 8, value);
+    }
     dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_SETUP, 4, 1);
+}
+
+fn set_up_kosm(dev: &PvgFwdPci) {
+    write_setup(dev, RAM_BASE, PVG_FWD_KOSM_PAGE, RAM_BASE + PVG_FWD_KOSM_PAGE);
+}
+
+#[test]
+fn invalid_kosm_setup_neither_sends_ipc_nor_publishes_a_device_page() {
+    let (dev, mut helper) = hostmem_device(&Arc::new(BrokenStage2::default()));
+    let end = RAM_BASE + dev.shared.mem.size() as u64;
+    let page = end - PVG_FWD_KOSM_PAGE;
+    for (gpa, len, devpage) in [
+        (RAM_BASE, 0, page),
+        (RAM_BASE - 1, 1, page),
+        (end - 1, 2, page),
+        (RAM_BASE, u64::MAX, page),
+        (u64::MAX - 1, 4, page),
+        (RAM_BASE, 1, RAM_BASE - 1),
+        (RAM_BASE, 1, page + 1),
+        (RAM_BASE, 1, u64::MAX),
+    ] {
+        write_setup(&dev, gpa, len, devpage);
+        assert!(!dev.shared.kosm_set.load(Ordering::Acquire));
+        assert_eq!(dev.shared.devpage_gpa.load(Ordering::Acquire), 0);
+        assert_eq!(dev.regs.lock().unwrap().kosm_status & PVG_FWD_KOSM_STATUS_SET, 0);
+        assert_no_ipc(&mut helper);
+    }
+    write_setup(&dev, RAM_BASE, page - RAM_BASE, page);
+    for kind in [PVG_FWD_CLOCK, PVG_FWD_HOSTMEM_GPA, PVG_FWD_SETUP_KOSM] {
+        assert_eq!(recv_msg_with_fd(&mut helper).unwrap().0.kind, kind);
+    }
+    assert!(dev.shared.kosm_set.load(Ordering::Acquire));
+    write_setup(&dev, RAM_BASE, 1, page + 1);
+    assert_eq!(dev.shared.devpage_gpa.load(Ordering::Acquire), page);
+    assert_no_ipc(&mut helper);
 }
 
 #[test]

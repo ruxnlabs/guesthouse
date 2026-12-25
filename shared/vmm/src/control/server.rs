@@ -197,14 +197,11 @@ impl Drop for ControlServer {
     }
 }
 
-/// Leaves what somebody else has put in its place meanwhile. The Mac's sandbox lets the name be removed and
-/// not be looked at, and then it is removed as it is.
+/// Leave the path alone unless we can verify it still names the socket we bound.
 pub(super) fn remove_owned_socket(path: &Path, inode: u64) {
-    let is_ours = match fs::symlink_metadata(path) {
-        Ok(found) => found.file_type().is_socket() && found.ino() == inode,
-        Err(why) => why.kind() == io::ErrorKind::PermissionDenied,
-    };
-    if !path.as_os_str().is_empty() && is_ours {
+    if !path.as_os_str().is_empty()
+        && fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket() && found.ino() == inode)
+    {
         let _ = fs::remove_file(path);
     }
 }

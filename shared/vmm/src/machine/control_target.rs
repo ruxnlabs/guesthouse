@@ -4,7 +4,7 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,10 +26,14 @@ use crate::virtio::VirtioBlkDevice;
 
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+/// Sent through the pipe in place of a signal's number when the watcher is no longer needed. No signal has it.
+const NO_SIGNAL: u8 = 0;
+
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
     let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
-        let byte: u8 = 1;
+        // Those this is installed for are far below 256.
+        let byte = sig as u8;
         // SAFETY: `write(2)` is async-signal-safe and `fd` is non-blocking.
         unsafe {
             libc::write(fd, (&raw const byte).cast(), 1);
@@ -115,16 +119,16 @@ impl VmControlTarget for MachineControlTarget {
     }
 
     fn cont(&self) -> Result<(), String> {
-        // 1. Resume all vCPUs and advance `vtimer_offset` for the paused interval.
-        self.vcpus.cont()?;
-        // 2. Strictly AFTER `vtimer_offset` is updated, resync pvg-fwd and Kosm-Bus clocks.
-        if let Some(ref pvg) = self.pvg_fwd {
-            pvg.vm_state_change(true);
-        }
-        if let Some(ref kb) = self.kosm_bus {
-            kb.vm_state_change(true);
-        }
-        Ok(())
+        // Resync pvg-fwd and Kosm-Bus clocks strictly AFTER `vtimer_offset` is advanced for the paused
+        // interval, and strictly BEFORE any vCPU runs and can compare them with its own.
+        self.vcpus.cont_with(|| {
+            if let Some(ref pvg) = self.pvg_fwd {
+                pvg.vm_state_change(true);
+            }
+            if let Some(ref kb) = self.kosm_bus {
+                kb.vm_state_change(true);
+            }
+        })
     }
 
     fn powerdown(&self) -> Result<(), String> {
@@ -273,13 +277,30 @@ impl VmControlTarget for MachineControlTarget {
     }
 }
 
+/// Ends the machine for a signal from outside and records the signal in `recorded` so teardown
+/// can emit the signal marker as the final stderr line (even if stats or device shutdown logs run
+/// after the signal arrives). A signal that arrives once shutdown is already under way changes
+/// nothing about why the machine ended.
+pub(super) fn end_for_signal(vcpus: &VcpuManager, recorded: &AtomicU8, sig: u8) {
+    if !vcpus.psci().is_shutting_down() {
+        let _ = recorded.compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+    }
+    vcpus.request_shutdown(ExitReason::Quit);
+}
+
+pub(super) fn signal_line(sig: u8) -> String {
+    format!("guesthouse-vmm: terminating on signal {sig}")
+}
+
+/// Waits for the first SIGTERM or SIGINT. Later ones do nothing as long as this is there.
 pub(super) struct SignalWatcher {
     write_fd: OwnedFd,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl SignalWatcher {
-    pub(super) fn install(vcpus: Arc<VcpuManager>) -> Option<Self> {
+    /// `on_signal` gets the signal's number, on a thread of its own.
+    pub(super) fn install(on_signal: impl FnOnce(u8) + Send + 'static) -> Option<Self> {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: valid 2-int array.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -307,12 +328,9 @@ impl SignalWatcher {
                         }
                         break;
                     }
-                    if n == 0 || byte[0] == 2 {
-                        // Normal shutdown sentinel.
-                        break;
+                    if n > 0 && byte[0] != NO_SIGNAL {
+                        on_signal(byte[0]);
                     }
-                    // Byte 1 = SIGTERM/SIGINT received -> clean VM quit.
-                    vcpus.request_shutdown(ExitReason::Quit);
                     break;
                 }
             })
@@ -338,8 +356,8 @@ impl Drop for SignalWatcher {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::signal(libc::SIGINT, libc::SIG_DFL);
         }
-        let sentinel = [2u8; 1];
-        // SAFETY: non-blocking write to wake the watcher thread with sentinel 2.
+        let sentinel = [NO_SIGNAL];
+        // SAFETY: non-blocking write to wake the watcher thread.
         let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), sentinel.as_ptr().cast(), 1) };
         if let Some(h) = self.thread.take() {
             let _ = h.join();
@@ -364,6 +382,27 @@ mod tests {
             ["flush NVMe 0 failed", "flush virtio-blk 0 failed", "flush NVRAM failed: no space left"]
         );
         assert!(flush_for_pause(PAUSE_PATIENCE, |_| Vec::new(), || Ok(())).is_empty());
+    }
+
+    #[test]
+    fn a_signal_is_told_by_its_number_and_the_end_of_the_watch_is_none() {
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watcher = SignalWatcher::install(move |sig| tell.send(sig).unwrap()).unwrap();
+            // SAFETY: the handler for it has just been installed.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+            assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(sig as u8));
+            // A second one doesn't end the process while the disks are still being saved.
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+            drop(watcher);
+        }
+        // SIGINT is 2, which is not to be taken for the end of the watch, nor that for a signal.
+        let mut watcher = SignalWatcher::install(|sig| panic!("there was no signal, not {sig}")).unwrap();
+        let thread = watcher.thread.take().unwrap();
+        drop(watcher);
+        thread.join().unwrap();
+        assert_eq!(signal_line(15), "guesthouse-vmm: terminating on signal 15");
     }
 
     #[test]

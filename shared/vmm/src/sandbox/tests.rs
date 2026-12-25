@@ -348,8 +348,9 @@ fn enter_strict_subprocess_helper() {
     let other_rm = fs::remove_file(&other_file);
     assert!(matches!(other_rm, Err(ref e) if e.kind() == ErrorKind::PermissionDenied), "{other_rm:?}");
 
-    // Not even own_file may be looked at, which is why the control socket's end takes a refusal for its own.
-    let looked = fs::symlink_metadata(&own_file);
+    // Socket cleanup can verify the inode of the permitted path only.
+    assert!(fs::symlink_metadata(&own_file).unwrap().is_file());
+    let looked = fs::symlink_metadata(&other_file);
     assert!(matches!(looked, Err(ref e) if e.kind() == ErrorKind::PermissionDenied), "{looked:?}");
 
     // Positive probe: unlinking permitted own_file (by its resolved spelling) succeeds.

@@ -40,6 +40,7 @@ const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(3);
 // vmnet can spend up to five seconds opening the bridge before the helper binds.
 const BRIDGED_NET_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const HELPER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const HELPER_KILL_WAIT: Duration = Duration::from_secs(1);
 const VIRTIO_NET_DEFAULT_QUEUES: u16 = 1;
 const VIRTIO_NET_DEFAULT_MTU: u32 = 1500;
 const MISSING_HELPER_ERROR: &str = "guesthouse-kosm-helper was not found beside guesthouse-vmm; refusing to run host services unsandboxed inside the VMM.";
@@ -124,13 +125,32 @@ pub(super) fn named(run_dir: &Path) -> Vec<Pid> {
 }
 
 /// Terminates any surviving `guesthouse-kosm-helper` processes recorded in `run_dir`
-/// and removes their PID and socket files. Safe to call when no helpers are left.
+/// (escalating to PID-verified `SIGKILL` after timeout) and removes their PID and
+/// socket files. Safe to call when no helpers are left.
 pub(super) fn stop_leftovers(run_dir: &Path) {
+    stop_leftovers_with_timeout(run_dir, HELPER_STOP_TIMEOUT);
+}
+
+fn stop_leftovers_with_timeout(run_dir: &Path, timeout: Duration) {
     let mut left = named(run_dir);
     left.retain(process::terminate);
     // Each removes its socket as it goes: not the one of a start that follows at once.
-    let deadline = Instant::now() + HELPER_STOP_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     while left.iter().any(process::is_running) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    let mut killed = Vec::new();
+    for pid in &left {
+        if process::is_running(pid) {
+            eprintln!("guesthouse-agent: leftover helper pid {} ignored SIGTERM, sending SIGKILL", pid.pid);
+            // SAFETY: `kill` has no memory effects; `is_running` verified PID and start time just above.
+            if unsafe { libc::kill(pid.pid, libc::SIGKILL) } == 0 {
+                killed.push(pid.clone());
+            }
+        }
+    }
+    let kill_deadline = Instant::now() + HELPER_KILL_WAIT;
+    while killed.iter().any(process::is_running) && Instant::now() < kill_deadline {
         thread::sleep(Duration::from_millis(15));
     }
     for name in ALL_PID_FILES.iter().chain(&ALL_SOCK_FILES) {
@@ -770,5 +790,33 @@ mod tests {
             assert!(!dir.join(name).exists(), "{name} should be removed");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_leftovers_escalates_to_sigkill_when_helper_ignores_sigterm() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let ready = dir.path().join("trapped");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("trap '' TERM; : > '{}'; exec sleep 30", ready.display())])
+            .spawn()
+            .unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(Instant::now() < ready_deadline, "helper never installed SIGTERM trap");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let pid = crate::process::identify(child.id() as i32).unwrap();
+        crate::process::write_file(&dir.path().join(NET_SUP_PID), &pid).unwrap();
+        fs::write(dir.path().join(NET_SUP_SOCK), b"").unwrap();
+
+        stop_leftovers_with_timeout(dir.path(), Duration::from_millis(200));
+
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(!dir.path().join(NET_SUP_PID).exists());
+        assert!(!dir.path().join(NET_SUP_SOCK).exists());
     }
 }

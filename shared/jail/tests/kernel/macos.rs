@@ -567,7 +567,7 @@ fn pvg_host_boundaries() {
     fs::remove_file(&final_path).unwrap();
 }
 
-/// The strict VMM plan: starts from `Plan::nothing()` and allows only unlinking explicitly
+/// The strict VMM plan starts from `Plan::nothing()` and allows only stat and unlink on explicitly
 /// listed files (such as `vmm.sock` / `vmm.pid`). Reading `/etc/passwd`, creating or unlinking
 /// other files in `/tmp`, TCP connect, `posix_spawn("/usr/bin/true")`, and foreign Mach service
 /// lookup must all fail with `EPERM`.
@@ -582,7 +582,7 @@ fn vmm_strict_boundaries() {
     let plan = plans::vmm_strict(&[own_file.as_path()]).unwrap();
     let applied = macos::apply(&plan).unwrap();
     assert_eq!(applied.otherwise, Otherwise::Refused);
-    assert_eq!(applied.rules, 1);
+    assert_eq!(applied.rules, 2);
     assert_eq!(applied.paths, std::slice::from_ref(&own_file));
     assert!(!applied.network && !applied.programs && applied.services == 0);
 
@@ -590,13 +590,15 @@ fn vmm_strict_boundaries() {
     // posix_spawn("/usr/bin/true"), fork, and foreign Mach service lookup.
     assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
     assert!(refused(fs::write(folder.join("created-inside-tmp"), "x")), "creating another file in /tmp");
+    assert!(refused(fs::read(&own_file)), "reading the permitted file's contents");
+    assert!(refused(fs::symlink_metadata(&other_file)), "stat of a sibling");
     assert!(refused(fs::remove_file(&other_file)), "unlinking another file in /tmp");
     outside.refused();
 
     // Direct posix_spawn("/usr/bin/true") check in addition to Command::new.
     assert_posix_spawn_eperm();
 
-    // Positive probe: unlinking own permitted file succeeds.
+    assert!(fs::symlink_metadata(&own_file).unwrap().is_file());
     fs::remove_file(&own_file).unwrap();
 }
 

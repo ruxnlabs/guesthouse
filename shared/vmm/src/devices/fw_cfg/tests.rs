@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 
+mod dma;
+
 use std::fs::{self, File};
 use std::io::Write;
 
@@ -898,4 +900,16 @@ fn writable_file_dma_write_callback_readback_persistence_and_pio_helpers() {
         ),
         FW_CFG_DMA_CTL_ERROR
     );
+}
+
+#[test]
+fn a_platform_reset_forgets_the_guests_place() {
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
+    let fw = FwCfg::new(1, mem);
+    fw.write(REG_SELECTOR, 2, u64::from(FW_CFG_ID.swap_bytes()));
+    fw.write(REG_DMA_HI, 4, 0xffff_ffff);
+    let device: &dyn MmioDevice = &fw;
+    device.reset();
+    assert_eq!(&(fw.read(REG_DATA, 4) as u32).to_le_bytes(), b"QEMU", "the signature is selected");
+    assert_eq!(fw.inner.lock().unwrap().dma_addr_hi, 0);
 }

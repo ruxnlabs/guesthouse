@@ -165,6 +165,17 @@ impl NetEngine {
         }
     }
 
+    fn alloc_hostfwd_udp_gw_port(&mut self) -> Option<u16> {
+        for _ in 0..16_384 {
+            let port = self.next_ephemeral_port;
+            self.next_ephemeral_port = if port >= 65_534 { 49_152 } else { port + 1 };
+            if !self.hostfwd_udp.iter().any(|rule| rule.sessions.contains_key(&port)) {
+                return Some(port);
+            }
+        }
+        None
+    }
+
     pub(super) fn read_hostfwd_udp(&mut self, id: usize) {
         let Some(pos) = self.hostfwd_udp.iter().position(|u| u.id == id) else {
             return;
@@ -175,36 +186,31 @@ impl NetEngine {
             let Some((len, peer)) = recvfrom_addr(fd, &mut self.dgram_scratch) else {
                 break;
             };
-            let gw_port = {
-                let u = &mut self.hostfwd_udp[pos];
-                if let Some((&existing_port, _)) = u.sessions.iter().find(|(_, (sa, _))| *sa == peer) {
-                    if let Some(entry) = u.sessions.get_mut(&existing_port) {
-                        entry.1 = ConnectionInstant::now();
-                    }
-                    existing_port
-                } else {
+            let existing = self.hostfwd_udp[pos].sessions.iter_mut().find(|(_, (sa, _))| *sa == peer).map(
+                |(&port, (_, last))| {
+                    *last = ConnectionInstant::now();
+                    port
+                },
+            );
+            let gw_port = if let Some(port) = existing {
+                port
+            } else {
+                {
+                    let u = &mut self.hostfwd_udp[pos];
                     if u.sessions.len() >= MAX_HOSTFWD_UDP_SESSIONS
                         && let Some(oldest_port) =
                             u.sessions.iter().min_by_key(|(_, (_, ts))| *ts).map(|(&p, _)| p)
                     {
                         u.sessions.remove(&oldest_port);
                     }
-                    // Find an unused ephemeral port so wrap-around cannot clobber an active session.
-                    let mut chosen = None;
-                    for _ in 0..16_384 {
-                        let port = self.next_ephemeral_port;
-                        self.next_ephemeral_port = if port >= 65_534 { 49_152 } else { port + 1 };
-                        if !u.sessions.contains_key(&port) {
-                            chosen = Some(port);
-                            break;
-                        }
-                    }
-                    let Some(port) = chosen else {
-                        continue;
-                    };
-                    u.sessions.insert(port, (peer, ConnectionInstant::now()));
-                    port
                 }
+                // Allocate a gateway port unique across all `hostfwd_udp` rules so wrap-around
+                // or multiple rules can never collide on the same virtual gateway port.
+                let Some(port) = self.alloc_hostfwd_udp_gw_port() else {
+                    continue;
+                };
+                self.hostfwd_udp[pos].sessions.insert(port, (peer, ConnectionInstant::now()));
+                port
             };
             let payload = &self.dgram_scratch[..len];
             self.ip_id = self.ip_id.wrapping_add(1);
@@ -223,9 +229,16 @@ impl NetEngine {
         }
     }
 
-    pub(super) fn try_send_hostfwd_udp_reply(&mut self, dst_port: u16, payload: &[u8]) -> bool {
+    pub(super) fn try_send_hostfwd_udp_reply(
+        &mut self,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> bool {
         for u in &mut self.hostfwd_udp {
-            if let Some((peer, last)) = u.sessions.get_mut(&dst_port) {
+            if u.guest_port == src_port
+                && let Some((peer, last)) = u.sessions.get_mut(&dst_port)
+            {
                 *last = ConnectionInstant::now();
                 let _ = sendto_addr(u.fd.as_raw_fd(), payload, *peer);
                 return true;
@@ -305,5 +318,88 @@ impl NetEngine {
         for u in &mut self.hostfwd_udp {
             u.sessions.retain(|_, (_, last)| now.duration_since(*last) < UDP_IDLE_TIMEOUT);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NetHostFwd;
+    use crate::net::nat::PreboundHostFwds;
+    use crate::net::tests::{TempDir, prepare_test_engine};
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::time::Instant;
+
+    #[test]
+    fn hostfwd_udp_allocates_unique_gw_ports_across_rules_and_enforces_src_port() {
+        let dir = TempDir::new("hostfwd_udp_multi");
+        let (_shm, stats, mut engine, _) = prepare_test_engine(&dir, 1);
+        let forwards = PreboundHostFwds::bind(&[
+            NetHostFwd { host_port: 0, guest_port: 9001, udp: true },
+            NetHostFwd { host_port: 0, guest_port: 9002, udp: true },
+        ])
+        .unwrap();
+        let host_port_0 = forwards.bound_ports()[0].0;
+        let host_port_1 = forwards.bound_ports()[1].0;
+        engine.hostfwd_udp = forwards.udp;
+
+        let client0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client0.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        client1.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+
+        // Force both rules to start from the exact same `next_ephemeral_port` so rule 1
+        // must skip the gateway port already held by rule 0.
+        engine.next_ephemeral_port = 55_000;
+        client0.send_to(b"hello-0", (Ipv4Addr::LOCALHOST, host_port_0)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.hostfwd_udp[0].sessions.is_empty() {
+            assert!(Instant::now() < deadline, "rule 0 never received datagram");
+            engine.read_hostfwd_udp(0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let gw_port_0 = *engine.hostfwd_udp[0].sessions.keys().next().unwrap();
+        assert_eq!(gw_port_0, 55_000);
+
+        engine.next_ephemeral_port = gw_port_0;
+        client1.send_to(b"hello-1", (Ipv4Addr::LOCALHOST, host_port_1)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.hostfwd_udp[1].sessions.is_empty() {
+            assert!(Instant::now() < deadline, "rule 1 never received datagram");
+            engine.read_hostfwd_udp(1);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let gw_port_1 = *engine.hostfwd_udp[1].sessions.keys().next().unwrap();
+        assert_ne!(gw_port_1, gw_port_0, "two UDP hostfwd rules must never collide on gw_port");
+        assert_eq!(gw_port_1, 55_001);
+
+        let guest_mac = engine.guest_mac;
+        let send_guest_udp = |engine: &mut NetEngine, src_port: u16, dst_port: u16, payload: &[u8]| {
+            let frame =
+                build_ipv4_udp_frame(guest_mac, GW_MAC, GUEST_IPV4, GW_IPV4, src_port, dst_port, 1, payload)
+                    .unwrap();
+            engine.process_guest_frame(&frame);
+        };
+
+        // Replies from the wrong guest source port must NOT match either hostfwd rule.
+        let blocked_before = stats.blocked_loopback.load(Ordering::Relaxed);
+        send_guest_udp(&mut engine, 9002, gw_port_0, b"wrong-port-for-0");
+        send_guest_udp(&mut engine, 12345, gw_port_0, b"random-port-for-0");
+        send_guest_udp(&mut engine, 9001, gw_port_1, b"wrong-port-for-1");
+        assert_eq!(stats.blocked_loopback.load(Ordering::Relaxed), blocked_before + 3);
+        let mut buf = [0u8; 64];
+        assert!(client0.recv_from(&mut buf).is_err(), "mismatched src_port must not reach client0");
+        assert!(client1.recv_from(&mut buf).is_err(), "mismatched src_port must not reach client1");
+
+        // Replies from each rule's matching `guest_port` must reach only the right host client.
+        send_guest_udp(&mut engine, 9001, gw_port_0, b"reply-0");
+        send_guest_udp(&mut engine, 9002, gw_port_1, b"reply-1");
+
+        client0.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (n0, _) = client0.recv_from(&mut buf).expect("valid reply for rule 0");
+        assert_eq!(&buf[..n0], b"reply-0");
+        let (n1, _) = client1.recv_from(&mut buf).expect("valid reply for rule 1");
+        assert_eq!(&buf[..n1], b"reply-1");
     }
 }

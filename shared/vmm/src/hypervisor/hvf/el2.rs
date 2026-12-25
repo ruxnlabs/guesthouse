@@ -139,8 +139,13 @@ pub(super) const fn routes_abort_to_el2(el2: bool, current_el: u64, hcr_el2: u64
         || (hcr_el2 & HCR_EL2_EA) != 0)
 }
 
-/// Inject a Synchronous External Data Abort (`DFSC = 0x10`, `FnV = 1`) into guest EL2.
-pub(super) fn inject_data_abort_el2(vcpu: &mut Vcpu, fault_va: u64, is_write: bool) -> Result<(), HvError> {
+/// Inject a Synchronous External Data Abort (`DFSC = 0x10`) into guest EL2.
+pub(super) fn inject_data_abort_el2(
+    vcpu: &mut Vcpu,
+    fault_va: u64,
+    far_valid: bool,
+    is_write: bool,
+) -> Result<(), HvError> {
     let pc = vcpu.reg(sys::HV_REG_PC)?;
     let cpsr = vcpu.reg(sys::HV_REG_CPSR)?;
     let vbar = vcpu.sys_reg(sys::HV_SYS_REG_VBAR_EL2)?;
@@ -156,8 +161,7 @@ pub(super) fn inject_data_abort_el2(vcpu: &mut Vcpu, fault_va: u64, is_write: bo
         0x000u64
     };
 
-    let ec = if same_el { 0x25u64 } else { 0x24u64 };
-    let esr = (ec << 26) | (1u64 << 25) | (1u64 << 10) | (u64::from(is_write) << 6) | 0x10;
+    let esr = super::exit::data_abort_esr(same_el, far_valid, is_write);
 
     vcpu.set_sys_reg(sys::HV_SYS_REG_ELR_EL2, pc)?;
     vcpu.set_sys_reg(sys::HV_SYS_REG_SPSR_EL2, cpsr)?;

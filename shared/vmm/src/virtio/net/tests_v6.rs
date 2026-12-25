@@ -556,6 +556,43 @@ fn net_stack_ipv6_slaac_ndp_icmpv6_dns_and_egress_blocking() {
 }
 
 #[test]
+fn remembers_multiple_ipv6_sources_and_blocks_egress_to_each() {
+    let mac = EthernetAddress(DEFAULT_GUEST_MAC);
+    let mut stack = NetStack::new(VirtioNetConfig { host_loopback: true, ..Default::default() }).unwrap();
+    let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x15);
+    let global = Ipv6Addr::new(0x2606, 0x4700, 0xabcd, 0, 0, 0, 0, 0x15);
+    let echo = [128, 0, 0, 0, 0, 1, 0, 1];
+    for src in [link_local, GUEST_V6, global, link_local] {
+        stack.ingest_guest_frame(&build_v6_icmp(mac, GATEWAY_MAC, src, GATEWAY_IPV6, 64, &echo));
+        let frame = stack.pop_tx_to_guest().unwrap();
+        assert_eq!(Ipv6Packet::new_checked(&frame[14..]).unwrap().dst_addr(), src);
+    }
+    assert_eq!(stack.guest_ipv6.len(), 3);
+    for addr in [link_local, GUEST_V6, global] {
+        assert!(stack.is_ipv6_egress_blocked(addr));
+    }
+    for suffix in 100..140 {
+        let src = Ipv6Addr::new(0xfd00, 0x10, 0, 2, 0, 0, 0, suffix);
+        stack.ingest_guest_frame(&build_v6_icmp(mac, GATEWAY_MAC, src, GATEWAY_IPV6, 64, &echo));
+    }
+    assert_eq!(stack.guest_ipv6.len(), 16);
+}
+
+#[test]
+fn ipv6_udp_mtu_includes_both_network_and_transport_headers() {
+    let mac = EthernetAddress(DEFAULT_GUEST_MAC);
+    let mut stack = NetStack::new(VirtioNetConfig { mtu: 1280, ..Default::default() }).unwrap();
+    stack.emit_ipv6_udp_frame(mac, DNS_IPV6, 53, GUEST_V6, 53000, &[1; 1280 - 40 - 8 + 1]);
+    assert!(stack.tx_to_guest_is_empty());
+    assert_eq!(stack.tx_dropped_count(), 1);
+    stack.emit_ipv6_udp_frame(mac, DNS_IPV6, 53, GUEST_V6, 53000, &[1; 1280 - 40 - 8]);
+    let frame = stack.pop_tx_to_guest().unwrap();
+    assert_eq!(frame.len(), 14 + 1280);
+    let ip = Ipv6Packet::new_checked(&frame[14..]).unwrap();
+    assert_eq!(UdpPacket::new_checked(ip.payload()).unwrap().payload(), &[1; 1280 - 40 - 8]);
+}
+
+#[test]
 fn net_stack_ipv6_tcp_and_udp_nat_roundtrip() {
     let guest_mac = EthernetAddress(DEFAULT_GUEST_MAC);
     let mut stack = NetStack::new(VirtioNetConfig {
@@ -765,4 +802,74 @@ fn net_stack_guestfwd_missing_socket_and_icmpv6_egress_blocking() {
     stack.poll();
     assert_eq!(stack.egress_blocked_count(), 1);
     assert!(stack.icmp6_flows.is_empty());
+}
+
+#[test]
+fn ipv6_tcp_re_seeds_neighbor_cache_for_9_to_16_guest_addresses() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    let dst_port = listener.local_addr().unwrap().port();
+    let guest_mac = EthernetAddress(DEFAULT_GUEST_MAC);
+    let mut stack = NetStack::new(VirtioNetConfig { host_loopback: true, ..Default::default() }).unwrap();
+
+    // Teach 12 distinct guest IPv6 addresses (exceeds smoltcp's 8-entry neighbor cache while
+    // staying inside MAX_GUEST_IPV6_ADDRS = 16, so address #0 is evicted from smoltcp's cache).
+    let addrs: Vec<Ipv6Address> =
+        (1u16..=12).map(|i| Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0x100 + i)).collect();
+    let echo = [128u8, 0, 0, 0, 0x00, 0x01, 0x00, 0x01];
+    for &addr in &addrs {
+        stack.ingest_guest_frame(&build_v6_icmp(guest_mac, GATEWAY_MAC, addr, GATEWAY_IPV6, 64, &echo));
+    }
+    stack.poll();
+    let _ = stack.drain_tx_to_guest();
+
+    // Send a TCP SYN from address #0 to [::1]:dst_port. Re-seeding on source address change must
+    // let smoltcp immediately emit SYN-ACK instead of dropping it on neighbor resolution.
+    let syn = build_v6_tcp(
+        guest_mac,
+        GATEWAY_MAC,
+        addrs[0],
+        Ipv6Address::LOCALHOST,
+        TcpRepr {
+            src_port: 54321,
+            dst_port,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(9001),
+            ack_number: None,
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: Some(1440),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    );
+    stack.ingest_guest_frame(&syn);
+    let mut got_syn_ack = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && !got_syn_ack {
+        stack.poll();
+        for frame in stack.drain_tx_to_guest() {
+            let Ok(eth) = EthernetFrame::new_checked(&frame) else { continue };
+            if eth.ethertype() != EthernetProtocol::Ipv6 {
+                continue;
+            }
+            let Ok(ip6) = Ipv6Packet::new_checked(eth.payload()) else { continue };
+            if ip6.next_header() != IpProtocol::Tcp || ip6.dst_addr() != addrs[0] {
+                continue;
+            }
+            let Ok(tcp) = TcpPacket::new_checked(ip6.payload()) else { continue };
+            if tcp.src_port() == dst_port && tcp.dst_port() == 54321 && tcp.syn() && tcp.ack() {
+                got_syn_ack = true;
+                break;
+            }
+        }
+        if !got_syn_ack {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(got_syn_ack, "expected SYN-ACK for evicted guest IPv6 address #0 after 12 addresses");
+    drop(listener);
 }

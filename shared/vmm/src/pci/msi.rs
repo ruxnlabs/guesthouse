@@ -82,8 +82,9 @@ impl MsiState {
     }
 
     #[inline]
-    fn deliver(&self, vector: u32, irq_sink: &dyn IrqSink) {
-        let data = u32::from(self.msg_data()).wrapping_add(vector);
+    fn deliver(&self, vector: u32, enabled_count: u32, irq_sink: &dyn IrqSink) {
+        // PCIe 7.7.1.5: MME selects how many low bits the function replaces.
+        let data = (u32::from(self.msg_data()) & !(enabled_count - 1)) | vector;
         let _ = irq_sink.send_msi_message(MsiMessage::new(self.devid, self.msg_addr(), data));
     }
 
@@ -102,7 +103,11 @@ impl MsiState {
     /// Number of vectors currently allocated via Message Control `MME` (`1..=max_vectors`).
     #[inline]
     pub fn enabled_vectors(&self) -> u32 {
-        let ctrl = self.msg_ctrl.load(Ordering::Acquire);
+        self.vector_count(self.msg_ctrl.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn vector_count(&self, ctrl: u16) -> u32 {
         let mme = ((ctrl & MSI_CTRL_MME_MASK) >> MSI_CTRL_MME_SHIFT).min(self.mmc);
         1u32 << mme
     }
@@ -143,16 +148,14 @@ impl MsiState {
     /// Returns `true` when MSI is enabled:
     /// - vectors `>= 2^MME` are suppressed per PCI MSI semantics;
     /// - masked vectors latch their bit in `pending_bits` and fire upon unmask;
-    /// - unmasked vectors deliver `msg_data + vector` via [`IrqSink::send_msi_message`], matching
-    ///   Linux `irq-gic-v2m` multi-vector SPI allocation.
+    /// - unmasked vectors replace the low MME bits of the programmed message data.
     #[inline]
     pub fn raise(&self, vector: u32, irq_sink: &dyn IrqSink) -> bool {
         let ctrl = self.msg_ctrl.load(Ordering::Acquire);
         if (ctrl & MSI_CTRL_ENABLE) == 0 {
             return false;
         }
-        let mme = ((ctrl & MSI_CTRL_MME_MASK) >> MSI_CTRL_MME_SHIFT).min(self.mmc);
-        let enabled_count = 1u32 << mme;
+        let enabled_count = self.vector_count(ctrl);
         if vector >= enabled_count {
             return true;
         }
@@ -160,36 +163,38 @@ impl MsiState {
         if (self.mask_bits.load(Ordering::Acquire) & bit) != 0 {
             self.pending_bits.fetch_or(bit, Ordering::AcqRel);
             fence(Ordering::SeqCst);
-            // Re-check in case a concurrent unmask raced with setting the pending bit.
-            if (self.mask_bits.load(Ordering::Acquire) & bit) == 0
-                && (self.pending_bits.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
-            {
-                self.deliver(vector, irq_sink);
-            }
+            self.try_deliver_pending(vector, irq_sink);
             return true;
         }
-        self.deliver(vector, irq_sink);
+        self.deliver(vector, enabled_count, irq_sink);
         true
+    }
+
+    // An unmask may have raced with disabling MSI or reducing MME. Leave the bit
+    // pending until this vector is enabled, and use that same MME for delivery.
+    fn try_deliver_pending(&self, vector: u32, irq_sink: &dyn IrqSink) {
+        let bit = 1u32 << vector;
+        if self.mask_bits.load(Ordering::Acquire) & bit != 0 {
+            return;
+        }
+        let ctrl = self.msg_ctrl.load(Ordering::Acquire);
+        let enabled_count = self.vector_count(ctrl);
+        if ctrl & MSI_CTRL_ENABLE != 0
+            && vector < enabled_count
+            && self.pending_bits.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        {
+            self.deliver(vector, enabled_count, irq_sink);
+        }
     }
 
     /// Deliver all pending vectors that are enabled and currently unmasked.
     fn flush_pending(&self, irq_sink: &dyn IrqSink) {
         fence(Ordering::SeqCst);
-        let ctrl = self.msg_ctrl.load(Ordering::Acquire);
-        if (ctrl & MSI_CTRL_ENABLE) == 0 {
-            return;
-        }
-        let mme = ((ctrl & MSI_CTRL_MME_MASK) >> MSI_CTRL_MME_SHIFT).min(self.mmc);
-        let enabled_mask = vector_bitmask(1u32 << mme);
-        let mask = self.mask_bits.load(Ordering::Acquire);
-        let mut ready = self.pending_bits.load(Ordering::Acquire) & !mask & enabled_mask;
+        let mut ready = self.pending_bits.load(Ordering::Acquire);
         while ready != 0 {
             let vector = ready.trailing_zeros();
-            let bit = 1u32 << vector;
-            ready &= !bit;
-            if (self.pending_bits.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
-                self.deliver(vector, irq_sink);
-            }
+            ready &= ready - 1;
+            self.try_deliver_pending(vector, irq_sink);
         }
     }
 
@@ -276,25 +281,25 @@ mod tests {
     use crate::gic::{FakeIrqSink, IrqEvent};
     use crate::layout::{GICM_DOORBELL_IPA, MSI_INTID_BASE};
 
-    #[test]
-    fn msi_and_msix_preserve_requester_and_address_on_direct_and_pending_delivery() {
-        use crate::error::VmmError;
-        use crate::pci::{MsixState, PciBdf};
-        use std::sync::Mutex;
+    use crate::error::VmmError;
+    use crate::pci::{MsixState, PciBdf};
+    use std::sync::Mutex;
 
-        #[derive(Default)]
-        struct Recorder(Mutex<Vec<MsiMessage>>);
-        impl IrqSink for Recorder {
-            fn set_irq_line(&self, _: u32, _: bool) -> Result<(), VmmError> {
-                panic!("unexpected legacy IRQ")
-            }
-
-            fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
-                self.0.lock().unwrap().push(msg);
-                Ok(())
-            }
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<MsiMessage>>);
+    impl IrqSink for Recorder {
+        fn set_irq_line(&self, _: u32, _: bool) -> Result<(), VmmError> {
+            panic!("unexpected legacy IRQ")
         }
 
+        fn send_msi_message(&self, msg: MsiMessage) -> Result<(), VmmError> {
+            self.0.lock().unwrap().push(msg);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn msi_and_msix_preserve_requester_and_address_on_direct_and_pending_delivery() {
         let irq = Recorder::default();
         let devid = PciBdf::new(1, 2, 3).requester_id();
         let address = 0x1234_5678_fee0_0000u64;
@@ -348,7 +353,7 @@ mod tests {
         assert!(msi.is_enabled());
         assert_eq!(msi.enabled_vectors(), 4);
 
-        // Raise vectors 0, 2, 3 -> msg_data + vector delivered lock-free!
+        // The aligned message base leaves the two low bits free for the vector.
         assert!(msi.raise(0, &irq));
         assert!(msi.raise(2, &irq));
         assert!(msi.raise(3, &irq));
@@ -362,6 +367,45 @@ mod tests {
                 IrqEvent::Msi { address: (1u64 << 32) | GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 2 },
                 IrqEvent::Msi { address: (1u64 << 32) | GICM_DOORBELL_IPA, intid: MSI_INTID_BASE + 3 },
             ]
+        );
+    }
+
+    #[test]
+    fn msi_replaces_only_the_enabled_low_bits_even_across_a_pending_recheck() {
+        let irq = Recorder::default();
+        let msi = MsiState::new(32);
+        msi.cap_write(4, 4, GICM_DOORBELL_IPA, &irq);
+        msi.cap_write(12, 2, 0xffff, &irq);
+        for mme in 0..=5 {
+            msi.cap_write(2, 2, 1 | (mme << MSI_CTRL_MME_SHIFT), &irq);
+            let count = 1u32 << mme;
+            assert!(msi.raise(0, &irq));
+            assert!(msi.raise(count - 1, &irq));
+            assert_eq!(
+                std::mem::take(&mut *irq.0.lock().unwrap()),
+                [
+                    MsiMessage::new(0, GICM_DOORBELL_IPA, 0x1_0000 - count),
+                    MsiMessage::new(0, GICM_DOORBELL_IPA, 0xffff),
+                ]
+            );
+        }
+
+        // Model the interval between latching a masked interrupt and the recheck:
+        // the guest first disables MSI, unmasks, then enables too few vectors.
+        msi.cap_write(16, 4, 1 << 5, &irq);
+        assert!(msi.raise(5, &irq));
+        msi.cap_write(2, 2, 5 << MSI_CTRL_MME_SHIFT, &irq);
+        msi.cap_write(16, 4, 0, &irq);
+        msi.try_deliver_pending(5, &irq);
+        msi.cap_write(2, 2, 1 | (2 << MSI_CTRL_MME_SHIFT), &irq);
+        msi.try_deliver_pending(5, &irq);
+        assert_eq!(msi.pending_bits(), 1 << 5);
+        assert!(irq.0.lock().unwrap().is_empty());
+        msi.cap_write(2, 2, 1 | (3 << MSI_CTRL_MME_SHIFT), &irq);
+        assert_eq!(msi.pending_bits(), 0);
+        assert_eq!(
+            std::mem::take(&mut *irq.0.lock().unwrap()),
+            [MsiMessage::new(0, GICM_DOORBELL_IPA, 0xfffd)]
         );
     }
 

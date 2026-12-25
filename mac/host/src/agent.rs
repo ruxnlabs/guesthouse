@@ -68,9 +68,11 @@ const POLL: Duration = Duration::from_millis(200);
 pub(crate) const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
 /// How long after the power button Windows is asked whether it passes over it.
 pub(crate) const LOOK_AFTER: Duration = Duration::from_millis(700);
-/// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
+/// How long after `quit` the VMM has to go before it is sent SIGTERM, and how long after SIGTERM
+/// before PID-verified SIGKILL. `TERM_WAIT` exceeds `guesthouse-vmm`'s `LastSaves::LIMIT` (15 s)
+/// with teardown margin (20 s total from `quit`, 17 s even if only SIGTERM initiates shutdown).
 const QUIT_WAIT: Duration = Duration::from_secs(3);
-const TERM_WAIT: Duration = Duration::from_secs(5);
+const TERM_WAIT: Duration = Duration::from_secs(17);
 /// A reason is one line; longer ones are cut.
 const REASON_LIMIT: usize = 200;
 

@@ -655,17 +655,34 @@ fn a_context_shows_nothing_of_the_key_in_it() {
     }
 }
 
-/// What came with the file must not reach a TPM without one, on Linux and macOS above all.
+/// A TPM without a file guards what the guest keeps for it just as well.
 #[test]
-fn without_a_file_sessions_and_contexts_are_as_they_were() {
+fn without_a_file_contexts_are_encrypted_and_good_only_once() {
     let tpm = BuiltinTpm2Backend::new();
     startup(&tpm, TPM_SU_CLEAR).unwrap();
+    let list = |from: u32| {
+        let ask = [TPM_CAP_HANDLES.to_be_bytes(), from.to_be_bytes(), 100u32.to_be_bytes()].concat();
+        plain(&tpm, TPM2_CC_GET_CAPABILITY, &ask).unwrap()[9..].to_vec()
+    };
     let (first, nonce) = session(&tpm, TPM_SE_HMAC);
-    let context = plain(&tpm, TPM2_CC_CONTEXT_SAVE, &first).unwrap();
-    assert!(context.windows(32).any(|part| part == nonce), "not encrypted");
-    assert_eq!(session(&tpm, TPM_SE_HMAC).0, first, "the number is free again");
-    for _ in 0..2 {
-        assert_eq!(plain(&tpm, TPM2_CC_CONTEXT_LOAD, &context).unwrap(), first);
+    let save = |session: &[u8]| plain(&tpm, TPM2_CC_CONTEXT_SAVE, session).unwrap();
+    let load = |context: &[u8]| plain(&tpm, TPM2_CC_CONTEXT_LOAD, context);
+    let context = save(&first);
+    assert!(!context.windows(8).any(|part| nonce.windows(8).any(|secret| part == secret)));
+    let (second, _) = session(&tpm, TPM_SE_HMAC);
+    assert_ne!(second, first, "the number is still the saved one's");
+    assert_eq!((list(0x0200_0000), list(0x0300_0000)), (second, first.clone()));
+    assert_eq!(load(&context).unwrap(), first);
+    assert_eq!(load(&context), Err(0x1cb), "an old context must not bring an old nonce back");
+    let newer = save(&first);
+    assert_eq!(load(&context), Err(0x1cb));
+    // What was saved is lost with a new start, and its number is free again.
+    for how in [TPM_SU_STATE, TPM_SU_CLEAR] {
+        shutdown(&tpm, TPM_SU_STATE);
+        startup(&tpm, how).unwrap();
+        assert!(list(0x0200_0000).is_empty() && list(0x0300_0000).is_empty());
+        assert_eq!(load(&newer), Err(TPM_RC_INTEGRITY));
+        assert_eq!(session(&tpm, TPM_SE_HMAC).0, first);
     }
 }
 

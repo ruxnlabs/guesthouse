@@ -30,9 +30,10 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
     use crate::pci::kosm_bus::{KosmBusPci, KosmBusPciConfig};
     use crate::pci::parse_service_mask;
     use crate::pci::pvg_fwd::{
-        PVG_FWD_CLOCK, PVG_FWD_DOORBELL, PVG_FWD_HELLO, PVG_FWD_KOSM_ONLY_BIT, PVG_FWD_KOSM_PAGE,
-        PVG_FWD_KOSM_READY_BIT, PVG_FWD_KOSM_SETUP, PVG_FWD_MESSAGE_BYTES, PVG_FWD_RANGE, PVG_FWD_READY,
-        PVG_FWD_SETUP_KOSM, PvgFwdConfig, PvgFwdMessage, PvgFwdPci,
+        PVG_FWD_CLOCK, PVG_FWD_DOORBELL, PVG_FWD_HELLO, PVG_FWD_KOSM_DEVPAGE, PVG_FWD_KOSM_KBLOCK,
+        PVG_FWD_KOSM_KBLOCK_SIZE, PVG_FWD_KOSM_ONLY_BIT, PVG_FWD_KOSM_PAGE, PVG_FWD_KOSM_READY_BIT,
+        PVG_FWD_KOSM_SETUP, PVG_FWD_MESSAGE_BYTES, PVG_FWD_RANGE, PVG_FWD_READY, PVG_FWD_SETUP_KOSM,
+        PvgFwdConfig, PvgFwdMessage, PvgFwdPci,
     };
     use crate::psci::PsciCoordinator;
     use crate::vcpu::{VmSyncState, host_counter_ticks};
@@ -159,8 +160,11 @@ fn profil_b_multifunc_topology_and_pause_resume_clock_resync() {
     ecam.write(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 0), 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
     ecam.write(PciEcamDevice::encode_offset(PciBdf::new(0, 0x10, 1), 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
 
-    // Trigger PVG_FWD_KOSM_SETUP on BAR 4 Page 1 so `vm_state_change(true)` resends CLOCK.
+    // Trigger PVG_FWD_KOSM_SETUP on BAR 4 Page 1 with valid guest RAM GPAs so `vm_state_change(true)` resends CLOCK.
     let pvg_bar4_rel = bus.mapped_bar_ipa(PciBdf::new(0, 0x10, 0), 4).unwrap() - PCIE_MMIO32_BASE;
+    mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK, 8, RAM_BASE);
+    mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK_SIZE, 8, PVG_FWD_KOSM_PAGE);
+    mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DEVPAGE, 8, RAM_BASE + PVG_FWD_KOSM_PAGE);
     mmio32.write(pvg_bar4_rel + PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_SETUP, 8, 1);
 
     // Arm Kosm-Bus Admin MSI-X vector 0.

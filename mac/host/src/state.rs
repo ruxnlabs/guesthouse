@@ -160,6 +160,10 @@ pub struct Ending {
     /// The guest restarts (Restart in the guest, or Force Restart): the VMM left so that another
     /// can take its place.
     pub restarts: bool,
+    /// The VMM could not save all guest disks, NVRAM, or TPM state before exiting (exit 74 /
+    /// `LastSaves` timeout or flush error). Even a requested shutdown or restart must surface this
+    /// as a failure and must not automatically start the VM again.
+    pub unsaved: bool,
     /// How it ended, in words ("QEMU crashed (signal 11, SIGSEGV)"); empty when nothing is known.
     pub how: String,
     /// The first line it printed, which says why a start failed.
@@ -294,7 +298,11 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             Running | Paused | Unresponsive => {
                 Ok(Failed { reason: ending.run_reason(), stage: Stage::Run, log: ending.log.clone() })
             }
-            // Whatever the status, it went because it was asked to.
+            // Whatever the status, it went because it was asked to — unless it could not save its
+            // disks/NVRAM/TPM, which must surface as Failed and suppress any queued restart.
+            ShuttingDown { .. } if ending.unsaved => {
+                Ok(Failed { reason: ending.run_reason(), stage: Stage::Run, log: ending.log.clone() })
+            }
             ShuttingDown { .. } => Ok(Stopped),
             Stopped | Failed { .. } => unchanged(),
         },
@@ -462,6 +470,7 @@ mod tests {
         let ending = Ending {
             clean: false,
             restarts: false,
+            unsaved: false,
             how: "QEMU was ended by signal 9 (SIGKILL)".into(),
             first_line: Some("qemu: warning: an early word".into()),
             last_line: Some("qemu: hvf: something late".into()),

@@ -266,6 +266,25 @@ impl NvmeTestHarness {
 }
 
 #[test]
+fn function_level_reset_clears_msix_configuration_table_and_pending_bits() {
+    let h = NvmeTestHarness::new(1);
+    h.enable_msix(&[(0, MSI_INTID_BASE)]);
+    let msix = &h.nvme.core.msix;
+    assert!(msix.is_enabled());
+    assert_eq!(msix.table_read(12, 4), 0);
+    h.bus.config_write(h.bdf, CAP_MSIX_OFF + 2, 2, 0xc000);
+    assert!(msix.raise(0, h.irq.as_ref()));
+    assert_eq!(msix.pba_read(0, 8), 1);
+    h.bus.config_write(h.bdf, 0x58, 2, u64::from(PCI_EXP_DEVCTL_BCR_FLR));
+    assert!(!msix.is_enabled());
+    assert!(!msix.is_function_masked());
+    assert_eq!(msix.table_read(0, 8), 0);
+    assert_eq!(msix.table_read(8, 4), 0);
+    assert_eq!(msix.table_read(12, 4), 1);
+    assert_eq!(msix.pba_read(0, 8), 0);
+}
+
+#[test]
 fn pci_config_caps_register_access_reset_and_shutdown() {
     let mut h = NvmeTestHarness::new(4);
     let ecam = h.bus.ecam_device();
