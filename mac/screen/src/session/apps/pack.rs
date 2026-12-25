@@ -46,8 +46,11 @@ pub(super) struct Window {
 pub(super) fn largest(windows: &[Window], w: i32, h: i32, least: i32, low: i32) -> Option<(i32, i32)> {
     const STEPS: i32 = 32;
     let givers = || windows.iter().filter(|one| one.may);
-    let (most, tallest) = (givers().map(|one| one.w).max()?.min(w), givers().map(|one| one.h).max()?);
+    let (most, tallest) = (givers().map(|one| one.w).max()?.min(w), givers().map(|one| one.h).max()?.min(h));
     let mut heights = vec![tallest, (h - GAP) / 2];
+    if windows.len() >= 5 {
+        heights.push((h - 2 * GAP) / 3);
+    }
     // The room below each other window. The guest says how many there are, so not for all of a crowd.
     heights.extend(windows.iter().filter(|one| !one.may).take(6).map(|one| h - GAP - one.h));
     let widest = |tall: i32| {

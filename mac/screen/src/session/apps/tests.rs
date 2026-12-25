@@ -849,3 +849,63 @@ fn app_windows_open_command_passes_document_args_for_builtins_and_verified_start
         json!({"t":"launch","n":2,"path":r"C:\Tools\editor.exe","args":"\"Z:\\Docs\\note.txt\""})
     );
 }
+
+#[test]
+fn app_windows_fit_row_packs_crowded_multi_app_grids_and_tall_frames() {
+    let make = |id: &str, w, h, covered| {
+        let mut c = cells::Cell { id: id.into(), ..notepad() };
+        (c.frame.w, c.frame.h, c.resizable) = (w, h, true);
+        if covered {
+            c.state = cells::State::Covered;
+        }
+        c
+    };
+
+    // Four full-size apps on 1920x1080@150% pack into 2x2 instead of staying covered.
+    let four_1080: Vec<_> = (1..=4).map(|i| make(&i.to_string(), 1400, 900, i == 4)).collect();
+    let fit = fit_row(Size { w: 1920, h: 1080 }, &four_1080, 150, &["4"]);
+    assert_eq!(fit.len(), 4, "{fit:?}");
+    let sizes: Vec<_> = fit
+        .iter()
+        .map(|r| match r {
+            Request::Resize { w, h, .. } => (*w + 8, *h + 8),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert!(pack::packs_into(&sizes, 1920, 1080 - 72), "2x2 did not pack: {sizes:?}");
+    assert!(sizes.iter().all(|&(w, _)| w >= 900), "windows stayed cramped: {sizes:?}");
+
+    // Four full-size apps on 2560x1440@200% pack into 2x2 instead of staying covered.
+    let four_1440: Vec<_> = (1..=4).map(|i| make(&i.to_string(), 1800, 1100, i == 4)).collect();
+    let fit = fit_row(Size { w: 2560, h: 1440 }, &four_1440, 200, &["4"]);
+    assert_eq!(fit.len(), 4, "{fit:?}");
+    let sizes: Vec<_> = fit
+        .iter()
+        .map(|r| match r {
+            Request::Resize { w, h, .. } => (*w + 8, *h + 8),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert!(pack::packs_into(&sizes, 2560, 1440 - 96), "1440p 2x2 did not pack: {sizes:?}");
+    assert!(sizes.iter().all(|&(w, _)| w >= 1200), "1440p windows stayed cramped: {sizes:?}");
+
+    // Maximized/DWM-shadow frames taller than screen.h no longer abort fit_row.
+    let tall = [make("1", 1920, 1096, false), make("2", 1920, 1096, true)];
+    let fit = fit_row(Size { w: 1920, h: 1080 }, &tall, 150, &["2"]);
+    assert_eq!(fit.len(), 2, "{fit:?}");
+    assert!(fit.iter().all(|r| matches!(r, Request::Resize { w, h, .. } if *w <= 952 && *h <= 1000)));
+
+    // Nine full-size apps on 5K@200% use 3 rows instead of squeezing into narrow columns.
+    let nine_5k: Vec<_> = (1..=9).map(|i| make(&i.to_string(), 2400, 1600, i == 9)).collect();
+    let fit = fit_row(Size { w: 5120, h: 2880 }, &nine_5k, 200, &["9"]);
+    assert_eq!(fit.len(), 9, "{fit:?}");
+    let sizes: Vec<_> = fit
+        .iter()
+        .map(|r| match r {
+            Request::Resize { w, h, .. } => (*w + 8, *h + 8),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert!(pack::packs_into(&sizes, 5120, 2880 - 96), "5K 3x3 did not pack: {sizes:?}");
+    assert!(sizes.iter().all(|&(w, _)| w >= 1600), "5K 3x3 should use 3 wide columns: {sizes:?}");
+}

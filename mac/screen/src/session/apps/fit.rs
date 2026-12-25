@@ -37,7 +37,7 @@ pub(super) fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32, came: &[&
     if main.len() < 2
         || main.len() > layout::MAX_WINDOWS
         || !main.iter().any(|c| c.state == cells::State::Covered || c.overflow)
-        || main.iter().any(|c| !(1..=8192).contains(&c.frame.w) || !(1..=screen.h).contains(&c.frame.h))
+        || main.iter().any(|c| !(1..=8192).contains(&c.frame.w) || !(1..=8192).contains(&c.frame.h))
     {
         return vec![];
     }
@@ -45,6 +45,11 @@ pub(super) fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32, came: &[&
     // the rest for larger ones. The allowance includes the helper's cell gap.
     pub(super) const ALLOWANCE: i32 = 8;
     let percent = scale.clamp(100, 500) as i32;
+    let points = |n: i32| n * percent / 100;
+    let usable_h = screen.h - points(48);
+    if usable_h <= ALLOWANCE {
+        return vec![];
+    }
     let count = main.len() as i32;
     let mut free = screen.w - ALLOWANCE * count;
     let minimum = if count == 2 { 320 } else { 320 * percent / 100 };
@@ -58,27 +63,44 @@ pub(super) fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32, came: &[&
         }
         free -= c.frame.w;
     }
-    let Some(row) = row else { return vec![] };
+    let tall_overflow = main.iter().any(|c| c.resizable && c.frame.h + ALLOWANCE > usable_h);
+    if row.is_none() && !tall_overflow {
+        return vec![];
+    }
     // Where their heights allow more than one row, the windows can stay wider. The helper has them
     // in the order of the layout, and keeps clear of the taskbar.
-    let points = |n: i32| n * percent / 100;
-    let largest = |may: &dyn Fn(&cells::Cell) -> bool, least: i32| {
+    let largest = |may: &dyn Fn(&cells::Cell) -> bool, least: i32, low: i32| {
         let windows: Vec<_> = cells
             .iter()
             .filter(|c| main.iter().any(|m| m.id == c.id))
             .map(|c| pack::Window { w: c.frame.w + ALLOWANCE, h: c.frame.h + ALLOWANCE, may: may(c) })
             .collect();
-        pack::largest(&windows, screen.w, screen.h - points(48), least + ALLOWANCE, points(480))
+        pack::largest(&windows, screen.w, usable_h, least + ALLOWANCE, low)
             .map(|(w, h)| (w - ALLOWANCE, h - ALLOWANCE))
     };
     // The window that came last gives way, and those already open stay as they are. When it would
     // become too small for that, all of them share.
     // The helper may call a new window covered at first, and only later the one without room.
     let newest = |c: &cells::Cell| c.overflow || came.contains(&c.id.as_str());
-    let last = largest(&|c| c.resizable && newest(c), points(640));
+    let last = largest(&|c| c.resizable && newest(c), points(640), points(480));
     let size = last.or_else(|| {
-        let row = (row >= minimum).then_some((row, screen.h));
-        largest(&|c| c.resizable, minimum).filter(|size| row.is_none_or(|row| size.0 > row.0)).or(row)
+        let row = row
+            .filter(|&r| r >= minimum)
+            .map(|r| (r, if tall_overflow { usable_h - ALLOWANCE } else { screen.h }));
+        let grid_low = if main.len() >= 5 {
+            points(480).min((usable_h - 4) / 3).max(points(300))
+        } else {
+            points(480)
+        };
+        let comfortable = largest(&|c| c.resizable, minimum, grid_low)
+            .filter(|size| row.is_none_or(|row| size.0 > row.0))
+            .or(row);
+        comfortable.or_else(|| {
+            // When 3+ full-size apps cannot fit in one row or at 480 pt tall, allow 2-row (300 pt)
+            // or 3-row (for 5+ windows on spacious displays) packing rather than leaving apps covered.
+            let compact_low = if main.len() >= 5 { points(240) } else { points(300) };
+            largest(&|c| c.resizable, minimum, compact_low)
+        })
     });
     let Some((w, h)) = size else { return vec![] };
     main.iter()
