@@ -591,6 +591,73 @@ pub fn usb_cmd(machines: &Path, action: &UsbAction, out: &mut dyn Write) -> Resu
             usb::detach(machines, &m.id, device_id).map_err(fail)?;
             writeln!(out, "Detached USB device {device_id} from {}.", m.name)?;
         }
+        UsbAction::RuleList { machine } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let rules = crate::usb_rules::list_rules(machines, &m.id).map_err(fail)?;
+            if rules.is_empty() {
+                writeln!(out, "No USB auto-connect rules for {}.", m.name)?;
+            } else {
+                for r in rules {
+                    let serial = r.serial.as_deref().unwrap_or("-");
+                    let label = r.label.as_deref().unwrap_or("");
+                    writeln!(out, "{:04x}:{:04x}  serial={serial}  {label}", r.vendor_id, r.product_id)?;
+                }
+            }
+        }
+        UsbAction::RuleAdd { machine, vid_pid, serial, label } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let (vendor_id, product_id) = crate::usb_rules::parse_vid_pid(vid_pid).map_err(fail)?;
+            crate::usb_rules::add_rule(
+                machines,
+                &m.id,
+                crate::usb_rules::UsbAutoRule {
+                    vendor_id,
+                    product_id,
+                    serial: serial.clone(),
+                    label: label.clone(),
+                    auto_connect: true,
+                },
+            )
+            .map_err(fail)?;
+            writeln!(
+                out,
+                "Added USB auto-connect rule {:04x}:{:04x} for {}.",
+                vendor_id, product_id, m.name
+            )?;
+        }
+        UsbAction::RuleRemove { machine, vid_pid, serial } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let (vendor_id, product_id) = crate::usb_rules::parse_vid_pid(vid_pid).map_err(fail)?;
+            crate::usb_rules::remove_rule(machines, &m.id, vendor_id, product_id, serial.as_deref())
+                .map_err(fail)?;
+            writeln!(
+                out,
+                "Removed USB auto-connect rule {:04x}:{:04x} from {}.",
+                vendor_id, product_id, m.name
+            )?;
+        }
+        UsbAction::Disks => {
+            let disks = crate::usb_disk::list_usb_block_disks().map_err(fail)?;
+            if disks.is_empty() {
+                writeln!(out, "No external USB block disks found.")?;
+            } else {
+                for d in disks {
+                    let state = if d.mounted_partitions.is_empty() {
+                        "unmounted".to_owned()
+                    } else {
+                        format!("mounted ({})", d.mounted_partitions.join(", "))
+                    };
+                    let gib = d.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    writeln!(out, "{:<12} {:>6.1} GiB  {:<24} {}", d.device_node, gib, d.media_name, state)?;
+                }
+            }
+        }
+        UsbAction::AttachDisk { machine, disk, unmount, read_only } => {
+            let m = crate::cli::find_machine(machines, machine)?;
+            let entry = crate::usb_disk::attach_usb_disk(machines, &m.id, disk, *unmount, *read_only)
+                .map_err(fail)?;
+            writeln!(out, "Attached raw USB block disk {} to {}.", entry.path, m.name)?;
+        }
     }
     Ok(())
 }

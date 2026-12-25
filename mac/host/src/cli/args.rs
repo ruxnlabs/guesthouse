@@ -76,6 +76,11 @@ pub enum UsbAction {
     List { machine: Option<String> },
     Attach { machine: String, device_id: String },
     Detach { machine: String, device_id: String },
+    RuleList { machine: String },
+    RuleAdd { machine: String, vid_pid: String, serial: Option<String>, label: Option<String> },
+    RuleRemove { machine: String, vid_pid: String, serial: Option<String> },
+    Disks,
+    AttachDisk { machine: String, disk: String, unmount: bool, read_only: bool },
 }
 
 fn usage_err(msg: impl Into<String>) -> Problem {
@@ -424,7 +429,7 @@ fn parse_idle(rest: &[String]) -> Result<Command, Problem> {
 }
 
 fn parse_usb(rest: &[String]) -> Result<Command, Problem> {
-    let sub = need(rest, 0, "list, attach, or detach")?;
+    let sub = need(rest, 0, "list, attach, detach, rule, disks, or attach-disk")?;
     let args = &rest[1..];
     let action = match sub {
         "list" => {
@@ -446,9 +451,78 @@ fn parse_usb(rest: &[String]) -> Result<Command, Problem> {
             ensure_consumed(args, 2)?;
             UsbAction::Detach { machine, device_id }
         }
+        "rule" => parse_usb_rule(args)?,
+        "disks" => {
+            ensure_consumed(args, 0)?;
+            UsbAction::Disks
+        }
+        "attach-disk" => {
+            let machine = need(args, 0, "machine")?.to_owned();
+            let disk = need(args, 1, "disk node (e.g. disk4)")?.to_owned();
+            let mut unmount = false;
+            let mut read_only = false;
+            for flag in &args[2..] {
+                match flag.as_str() {
+                    "--unmount" => unmount = true,
+                    "--read-only" => read_only = true,
+                    other => return Err(usage_err(format!("Unknown flag `{other}` for usb attach-disk."))),
+                }
+            }
+            UsbAction::AttachDisk { machine, disk, unmount, read_only }
+        }
         other => return Err(usage_err(format!("Unknown usb subcommand `{other}`."))),
     };
     Ok(Command::Usb(action))
+}
+
+fn parse_usb_rule(args: &[String]) -> Result<UsbAction, Problem> {
+    let sub = need(args, 0, "list, add, or remove")?;
+    let tail = &args[1..];
+    match sub {
+        "list" => {
+            let machine = need(tail, 0, "machine")?.to_owned();
+            ensure_consumed(tail, 1)?;
+            Ok(UsbAction::RuleList { machine })
+        }
+        "add" => {
+            let machine = need(tail, 0, "machine")?.to_owned();
+            let vid_pid = need(tail, 1, "VID:PID")?.to_owned();
+            let mut serial = None;
+            let mut label = None;
+            let mut i = 2;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--serial" => {
+                        serial = Some(need(tail, i + 1, "serial")?.to_owned());
+                        i += 2;
+                    }
+                    "--label" => {
+                        label = Some(need(tail, i + 1, "label")?.to_owned());
+                        i += 2;
+                    }
+                    other => return Err(usage_err(format!("Unknown flag `{other}` for usb rule add."))),
+                }
+            }
+            Ok(UsbAction::RuleAdd { machine, vid_pid, serial, label })
+        }
+        "remove" => {
+            let machine = need(tail, 0, "machine")?.to_owned();
+            let vid_pid = need(tail, 1, "VID:PID")?.to_owned();
+            let mut serial = None;
+            let mut i = 2;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--serial" => {
+                        serial = Some(need(tail, i + 1, "serial")?.to_owned());
+                        i += 2;
+                    }
+                    other => return Err(usage_err(format!("Unknown flag `{other}` for usb rule remove."))),
+                }
+            }
+            Ok(UsbAction::RuleRemove { machine, vid_pid, serial })
+        }
+        other => Err(usage_err(format!("Unknown usb rule subcommand `{other}`."))),
+    }
 }
 
 fn parse_check_update(rest: &[String]) -> Result<Command, Problem> {
@@ -596,6 +670,38 @@ mod tests {
         assert_eq!(
             parse(&s(&["usb", "attach", "vm", "046d:c52b@14100000"])).unwrap(),
             Command::Usb(UsbAction::Attach { machine: "vm".into(), device_id: "046d:c52b@14100000".into() })
+        );
+        assert_eq!(
+            parse(&s(&["usb", "rule", "add", "vm", "1050:0407", "--serial", "SN1", "--label", "Key"]))
+                .unwrap(),
+            Command::Usb(UsbAction::RuleAdd {
+                machine: "vm".into(),
+                vid_pid: "1050:0407".into(),
+                serial: Some("SN1".into()),
+                label: Some("Key".into()),
+            })
+        );
+        assert_eq!(
+            parse(&s(&["usb", "rule", "list", "vm"])).unwrap(),
+            Command::Usb(UsbAction::RuleList { machine: "vm".into() })
+        );
+        assert_eq!(
+            parse(&s(&["usb", "rule", "remove", "vm", "1050:0407"])).unwrap(),
+            Command::Usb(UsbAction::RuleRemove {
+                machine: "vm".into(),
+                vid_pid: "1050:0407".into(),
+                serial: None,
+            })
+        );
+        assert_eq!(parse(&s(&["usb", "disks"])).unwrap(), Command::Usb(UsbAction::Disks));
+        assert_eq!(
+            parse(&s(&["usb", "attach-disk", "vm", "disk6", "--unmount", "--read-only"])).unwrap(),
+            Command::Usb(UsbAction::AttachDisk {
+                machine: "vm".into(),
+                disk: "disk6".into(),
+                unmount: true,
+                read_only: true,
+            })
         );
         assert!(parse(&s(&["duplicate", "vm", "--delete-when-stopped"])).is_err());
         assert!(parse(&s(&["bogus"])).is_err());

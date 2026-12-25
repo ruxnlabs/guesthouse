@@ -72,6 +72,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   scan-all MACHINE           clear Defender folder exclusions
   usb list [MACHINE]         list host USB devices and attachment state
   usb attach|detach MACHINE ID
+  usb rule list|add|remove MACHINE [VID:PID [--serial S] [--label L]]
+  usb disks                  list external USB block disks for raw-block bridging
+  usb attach-disk MACHINE DISK [--unmount] [--read-only]
   telemetry                  show host memory and the guest RAM each running VM holds
   check-update [--nightly]   check for newer Guesthouse releases
 
