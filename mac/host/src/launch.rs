@@ -200,10 +200,10 @@ pub struct Launch {
     /// off, as on the Linux host). Off, the card is still there and plays into nothing, as with a
     /// QEMU that cannot play.
     pub sound_on: bool,
-    /// Whether a Linux machine's processors run in x86's memory ordering, from `machine.json`'s
-    /// `tso`. The guest is told by `TSO_FILE`, so the VMM ends the start if the Mac refuses the mode:
-    /// FEX would leave its own ordering out and nothing would take its place. Not passed to other
-    /// guests.
+    /// Whether a Linux or Windows machine's processors run in x86's memory ordering (`--tso 1`),
+    /// from `machine.json`'s `tso`. Linux also gets `TSO_FILE` over `fw-cfg` so FEX can leave its
+    /// own ordering out; the VMM ends the start if the Mac refuses the mode. Not passed to other
+    /// guest kinds.
     pub tso: bool,
     /// The agent checks that QEMU knows the user network MTU before enabling it.
     pub large_mtu: bool,
@@ -211,6 +211,9 @@ pub struct Launch {
     /// has free back to the Mac, from `machine.json`'s `memory_give_back`. Not passed to other
     /// guests.
     pub memory_give_back: bool,
+    /// Whether opt-in nested virtualization is enabled for a Linux machine, from `machine.json`'s
+    /// `nested`. Always `false` for non-Linux.
+    pub nested: bool,
     /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device), from
     /// `machine.json`'s `host_swap_mb` or `GUESTHOUSE_HOST_SWAP_MB`. Always `0` for non-Linux.
     pub host_swap_mb: u64,

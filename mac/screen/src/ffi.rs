@@ -59,7 +59,7 @@ pub struct RmfCursorCallbacks {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GHDirectDisplayState {
     pub fullscreen: bool,
     pub metal_active: bool,
@@ -71,6 +71,27 @@ pub struct GHDirectDisplayState {
     pub vsync: bool,
     pub metal_cursor: bool,
     pub ready: bool,
+    pub edr_headroom: f32,
+    pub edr_potential: f32,
+}
+
+impl Default for GHDirectDisplayState {
+    fn default() -> Self {
+        Self {
+            fullscreen: false,
+            metal_active: false,
+            opaque: false,
+            edr_active: false,
+            scale_1to1: false,
+            visible_overlays: 0,
+            drawables: 0,
+            vsync: false,
+            metal_cursor: false,
+            ready: false,
+            edr_headroom: 1.0,
+            edr_potential: 1.0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -110,6 +131,7 @@ pub struct GHScreenCallbacks {
     pub on_output_retry: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_will_terminate: Option<unsafe extern "C" fn(*mut c_void)>,
     pub app_pins: Option<unsafe extern "C" fn(*const c_char) -> *mut c_char>,
+    pub on_app_targets: Option<unsafe extern "C" fn(*mut c_void, bool)>,
 }
 
 unsafe extern "C" {

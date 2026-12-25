@@ -64,15 +64,20 @@ pub enum Button {
     Left,
     Right,
     Middle,
+    Side,
+    Extra,
 }
 
 impl Button {
-    /// The window's button number (`NSEvent.buttonNumber`): 0 left, 1 right, 2 middle.
+    /// The window's button number (`NSEvent.buttonNumber`): 0 left, 1 right, 2 middle, 3 side,
+    /// 4 extra.
     pub fn from_number(number: u32) -> Option<Button> {
         match number {
             0 => Some(Button::Left),
             1 => Some(Button::Right),
             2 => Some(Button::Middle),
+            3 => Some(Button::Side),
+            4 => Some(Button::Extra),
             _ => None,
         }
     }
@@ -82,6 +87,8 @@ impl Button {
             Button::Left => "left",
             Button::Right => "right",
             Button::Middle => "middle",
+            Button::Side => "side",
+            Button::Extra => "extra",
         }
     }
 
@@ -91,6 +98,8 @@ impl Button {
             Button::Left => crate::input_ring::BTN_LEFT,
             Button::Middle => crate::input_ring::BTN_MIDDLE,
             Button::Right => crate::input_ring::BTN_RIGHT,
+            Button::Side => crate::input_ring::BTN_SIDE,
+            Button::Extra => crate::input_ring::BTN_EXTRA,
         }
     }
 }
@@ -243,6 +252,11 @@ impl Input {
         wheel_events(self.scroll_notches(dx, dy, precise, gesture))
     }
 
+    /// Returns `true` when the key for macOS `code` is currently held in the guest.
+    pub fn is_key_held(&self, code: u16) -> bool {
+        keys::qcode(code).is_some_and(|name| self.keys.contains(&name))
+    }
+
     /// Updates non-modifier key state without allocating JSON; returns `(qcode, linux_keycode)`
     /// when state changed.
     pub fn key_change(&mut self, code: u16, down: bool) -> Option<(&'static str, u16)> {
@@ -303,6 +317,63 @@ impl Input {
             ModifierChange::Key { qcode, down, .. } => vec![key_event(qcode, down)],
             ModifierChange::Tap { qcode, .. } => vec![key_event(qcode, true), key_event(qcode, false)],
         }
+    }
+
+    /// Reconciles held Shift, Control and Option keys with macOS `modifierFlags` (including
+    /// device-dependent left/right masks when present), returning `(qcode, linux, down)` changes.
+    pub fn sync_modifiers_raw(&mut self, flags: u64) -> Vec<(&'static str, u16, bool)> {
+        const FAMILIES: [(u64, u64, u64, u16, u16); 3] = [
+            (1 << 17, 0x0002, 0x0004, 0x38, 0x3C), // Shift
+            (1 << 18, 0x0001, 0x2000, 0x3B, 0x3E), // Control
+            (1 << 19, 0x0020, 0x0040, 0x3A, 0x3D), // Option / Alt
+        ];
+        let mut out = Vec::new();
+        for (family, left_mask, right_mask, left, right) in FAMILIES {
+            let want = (flags & family) != 0;
+            let has_left = self.is_key_held(left);
+            let has_right = self.is_key_held(right);
+            if !want {
+                if has_left && let Some((q, l)) = self.key_change(left, false) {
+                    out.push((q, l, false));
+                }
+                if has_right && let Some((q, l)) = self.key_change(right, false) {
+                    out.push((q, l, false));
+                }
+                continue;
+            }
+            let want_left = (flags & left_mask) != 0;
+            let want_right = (flags & right_mask) != 0;
+            if want_left || want_right {
+                if want_left
+                    && !has_left
+                    && let Some((q, l)) = self.key_change(left, true)
+                {
+                    out.push((q, l, true));
+                } else if !want_left
+                    && has_left
+                    && let Some((q, l)) = self.key_change(left, false)
+                {
+                    out.push((q, l, false));
+                }
+                if want_right
+                    && !has_right
+                    && let Some((q, l)) = self.key_change(right, true)
+                {
+                    out.push((q, l, true));
+                } else if !want_right
+                    && has_right
+                    && let Some((q, l)) = self.key_change(right, false)
+                {
+                    out.push((q, l, false));
+                }
+            } else if !has_left
+                && !has_right
+                && let Some((q, l)) = self.key_change(left, true)
+            {
+                out.push((q, l, true));
+            }
+        }
+        out
     }
 
     /// Releases every held key and button (last pressed first) without allocating JSON.
@@ -560,6 +631,49 @@ mod tests {
             input.release_all(),
             [key_event("c", false), key_event("ctrl", false), button_event("right", false)]
         );
+        assert!(input.release_all().is_empty());
+    }
+
+    #[test]
+    fn sync_modifiers_presses_and_releases_without_toggling_held_keys() {
+        let mut input = Input::default();
+        const SHIFT: u64 = 1 << 17;
+        const CTRL: u64 = 1 << 18;
+        const RSHIFT: u64 = 0x0004;
+        // Shift held on click-to-focus presses left shift once; repeating is a no-op.
+        let pressed = input.sync_modifiers_raw(SHIFT);
+        assert_eq!(pressed.len(), 1);
+        assert_eq!((pressed[0].0, pressed[0].2), ("shift", true));
+        assert!(input.sync_modifiers_raw(SHIFT).is_empty());
+        // Device mask switches to right shift cleanly, and clearing releases both.
+        let switched = input.sync_modifiers_raw(SHIFT | RSHIFT | CTRL);
+        assert!(switched.iter().any(|&(q, _, d)| q == "shift" && !d));
+        assert!(switched.iter().any(|&(q, _, d)| q == "shift_r" && d));
+        assert!(switched.iter().any(|&(q, _, d)| q == "ctrl" && d));
+        let cleared = input.sync_modifiers_raw(0);
+        assert_eq!(cleared.len(), 2);
+        assert!(cleared.iter().all(|&(_, _, d)| !d));
+        assert!(input.release_all().is_empty());
+    }
+
+    #[test]
+    fn side_and_extra_buttons_map_and_forward() {
+        assert_eq!(Button::from_number(3), Some(Button::Side));
+        assert_eq!(Button::from_number(4), Some(Button::Extra));
+        assert_eq!(Button::from_number(5), None);
+
+        assert_eq!(Button::Side.name(), "side");
+        assert_eq!(Button::Extra.name(), "extra");
+        assert_eq!(Button::Side.ring_code(), crate::input_ring::BTN_SIDE);
+        assert_eq!(Button::Extra.ring_code(), crate::input_ring::BTN_EXTRA);
+
+        let mut input = Input::default();
+        assert_eq!(input.button(Button::Side, true), [button_event("side", true)]);
+        assert!(input.button(Button::Side, true).is_empty());
+        assert_eq!(input.button(Button::Extra, true), [button_event("extra", true)]);
+        assert_eq!(input.button(Button::Side, false), [button_event("side", false)]);
+        assert!(input.button(Button::Side, false).is_empty());
+        assert_eq!(input.release_all(), [button_event("extra", false)]);
         assert!(input.release_all().is_empty());
     }
 

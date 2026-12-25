@@ -179,9 +179,10 @@ struct Settings {
     on_close: OnClose,
     #[serde(default)]
     remote_port: Option<u16>,
-    /// A Linux machine's processors in x86's memory ordering, which FEX's x86 programs then run
-    /// without ordering of their own. Without the key nobody chose, and it is off (`tso_on`). The
-    /// app's Processor & Memory card and `guesthouse-vm set` write it (`set_tso`).
+    /// A Linux or Windows machine's processors in x86's memory ordering (`--tso 1`). Linux also
+    /// receives `TSO_FILE` over `fw-cfg` so FEX can drop its own ordering. Without the key nobody
+    /// chose, and it is off (`tso_on`). The app's Processor & Memory card (Linux) and
+    /// `guesthouse-vm set` (Linux or Windows) write it (`set_tso`).
     #[serde(default)]
     tso: Option<bool>,
     /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
@@ -197,6 +198,9 @@ struct Settings {
     /// (`set_memory_give_back`).
     #[serde(default)]
     memory_give_back: bool,
+    /// Opt-in nested virtualization for a Linux machine (`set_nested`). Off by default.
+    #[serde(default)]
+    nested: bool,
     /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device).
     /// Absent or `Some(0)` disables it (`set_host_swap_mb`).
     #[serde(default)]
@@ -258,7 +262,8 @@ struct Settings {
 
 impl Settings {
     fn tso_on(&self) -> bool {
-        self.kind == crate::launch::LINUX && self.tso.unwrap_or(false)
+        matches!(self.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS)
+            && self.tso.unwrap_or(false)
     }
 }
 
@@ -300,10 +305,14 @@ pub struct Machine {
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
+    /// Whether opt-in nested virtualization is enabled for a Linux machine (`nested`).
+    #[serde(default)]
+    pub nested: bool,
     /// Paravirtual host-swap size in MiB for a Linux machine (`host_swap_mb`), when configured.
     #[serde(default)]
     pub host_swap_mb: Option<u64>,
-    /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
+    /// Whether a Linux or Windows machine's processors run in x86's memory ordering from its next
+    /// start (`tso`).
     pub tso: bool,
     /// What was chosen for it, `None` for auto. `tso` is what comes of that.
     #[serde(skip)]
@@ -453,9 +462,12 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         None => (settings.frames, settings.qmp),
     };
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
+    let nested = settings.kind == crate::launch::LINUX && settings.nested;
     let host_swap_mb =
         if settings.kind == crate::launch::LINUX { settings.host_swap_mb.filter(|&mb| mb > 0) } else { None };
-    let tso_choice = settings.tso.filter(|_| settings.kind == crate::launch::LINUX);
+    let tso_choice = settings
+        .tso
+        .filter(|_| matches!(settings.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS));
     let system_disk_virtio = settings.kind == crate::launch::LINUX && settings.system_disk_virtio;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let virtiofs_folder = shared_folder
@@ -521,6 +533,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         sound: settings.sound,
         start_with_pc: settings.start_with_pc,
         memory_give_back,
+        nested,
         host_swap_mb,
         tso,
         tso_choice,
@@ -611,7 +624,9 @@ pub fn set_require_confinement(machines: &Path, id: &str, on: bool) -> Result<()
 }
 
 mod linux_switches;
-pub use linux_switches::{set_host_swap_mb, set_memory_give_back, set_system_disk_virtio, set_tso};
+pub use linux_switches::{
+    set_host_swap_mb, set_memory_give_back, set_nested, set_system_disk_virtio, set_tso,
+};
 
 pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
@@ -689,6 +704,12 @@ fn default_modes(folder: &Path) -> Vec<String> {
     let last = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).unwrap_or_default();
     standard_modes_at(last.trim())
         .unwrap_or_else(|| DEFAULT_MODES.iter().rev().map(|mode| mode.to_string()).collect())
+}
+
+/// The mode kept by `remember_screen_mode`, if there is one.
+pub(crate) fn last_screen_mode(folder: &Path) -> Option<String> {
+    let mode = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).ok()?.trim().to_string();
+    mode_size(&mode).is_some().then_some(mode)
 }
 
 /// The mode `first` with the standard sizes no larger behind it: a guest's driver or compositor
@@ -790,6 +811,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             && settings.network.mode == crate::network::NetworkMode::Nat
             && settings.large_mtu,
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
+        nested: settings.kind == crate::launch::LINUX && settings.nested,
         host_swap_mb: if settings.kind == crate::launch::LINUX {
             crate::launch::host_swap_mb_override().or(settings.host_swap_mb).unwrap_or(0)
         } else {

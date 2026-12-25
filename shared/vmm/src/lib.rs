@@ -26,13 +26,15 @@ pub mod psci;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod random;
 pub mod sandbox;
+#[cfg(all(test, any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+mod skipped;
 pub mod smbios;
 pub mod storage;
 pub mod traits;
 pub mod vcpu;
 pub mod virtio;
 
-pub use acpi::{AcpiBlobs, AcpiConfig, AcpiGicMsiMode, Arm64HypervAcpiConfig};
+pub use acpi::{AcpiBlobs, AcpiCacheGeometry, AcpiConfig, AcpiGicMsiMode, Arm64HypervAcpiConfig};
 pub use control::ControlServer;
 #[cfg(unix)]
 pub use devices::SwtpmBackend;
@@ -58,7 +60,9 @@ pub use layout::IpaLayout;
     all(windows, target_arch = "x86_64")
 ))]
 pub use machine::Machine;
-pub use machine::{CLI_USAGE, CliParseOutcome, DiskController, DiskCowMode, GuestOs, MachineConfig};
+pub use machine::{
+    CLI_USAGE, CliParseOutcome, DiskController, DiskCowMode, GpuCardChoice, GuestOs, MachineConfig,
+};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader, GuestRamSpan};

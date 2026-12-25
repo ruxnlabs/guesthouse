@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,28 @@ pub struct VmStatus {
     pub total_vcpus: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_reason: Option<String>,
+}
+
+/// Virtual ACPI AC adapter and battery state reported via `status` and updated via `power_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerState {
+    pub ac_online: bool,
+    pub battery_present: bool,
+    pub battery_percent: u8,
+    pub charging: bool,
+    pub critical: bool,
+}
+
+impl Default for PowerState {
+    fn default() -> Self {
+        Self {
+            ac_online: true,
+            battery_present: false,
+            battery_percent: 100,
+            charging: false,
+            critical: false,
+        }
+    }
 }
 
 /// Cumulative block-device transfer counters reported by `{"op": "blockstats"}`.
@@ -165,6 +188,12 @@ pub trait VmControlTarget: Send + Sync {
     /// Request a graceful guest powerdown (e.g. via GED power button IRQ).
     fn powerdown(&self) -> Result<(), String>;
 
+    /// The same, and the guest is to end the programs that don't want to go, with what isn't saved in them. A
+    /// guest that can't be told that is only asked once more.
+    fn powerdown_by_force(&self) -> Result<(), String> {
+        self.powerdown()
+    }
+
     /// Request a guest reset.
     fn reset(&self) -> Result<(), String>;
 
@@ -181,6 +210,17 @@ pub trait VmControlTarget: Send + Sync {
 
     /// What the VM's sockets send its input through, one after the other. A VM with one socket needs none.
     fn input_order(&self) -> Option<Arc<InputOrder>> {
+        None
+    }
+
+    /// How long ago a key was last pressed through any of the VM's sockets, where that is kept.
+    fn last_key(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether the guest's system has written to the serial port, not counting its firmware and what that starts first.
+    /// `None` if the VMM can't tell the two apart.
+    fn system_said(&self) -> Option<bool> {
         None
     }
 
@@ -260,6 +300,16 @@ pub trait VmControlTarget: Send + Sync {
     /// Detach a previously attached host USB device (`usb_detach` RPC).
     fn usb_detach(&self, _device_id: &str) -> Result<(), String> {
         Err("USB passthrough is not enabled on this machine.".to_string())
+    }
+
+    /// Current virtual ACPI AC/battery power state, if supported by this VM.
+    fn power_state(&self) -> Option<PowerState> {
+        None
+    }
+
+    /// Update virtual ACPI AC/battery power state and notify the guest if it changed (`power_state` RPC).
+    fn set_power_state(&self, _state: PowerState) -> Result<PowerState, String> {
+        Err("power_state is not supported".to_owned())
     }
 }
 

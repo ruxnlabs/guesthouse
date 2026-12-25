@@ -2,6 +2,8 @@
 #import "screen_objc.h"
 #import <os/lock.h>
 
+extern bool GHAppsOwnKeyboard(void);
+
 static GHAppDelegate *gAppDelegate = nil;
 
 @implementation GHAppDelegate
@@ -12,15 +14,7 @@ static GHAppDelegate *gAppDelegate = nil;
     [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory
                                      : NSApplicationActivationPolicyRegular];
 
-    NSMenu *mainMenu = [[NSMenu alloc] init];
-    NSMenuItem *appItem = [[NSMenuItem alloc] init];
-    NSMenu *appMenu = [[NSMenu alloc] init];
-    [appMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
-    [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"Quit Guesthouse Screen" action:@selector(terminate:) keyEquivalent:@"q"];
-    appItem.submenu = appMenu;
-    [mainMenu addItem:appItem];
-    NSApp.mainMenu = mainMenu;
+    NSApp.mainMenu = GHAppsBuildMainMenu();
 
     if (self.onReady) self.onReady(self.readyCtx);
 
@@ -111,6 +105,43 @@ bool gh_screen_test_drag_boundary(void) {
     uint32_t _ddDrawableH;
     uint32_t _ddScreenW;
     uint32_t _ddScreenH;
+    uint32_t _ddSafeW;
+    uint32_t _ddSafeH;
+}
+
+- (void)invalidateWindowResources {
+    [_displayLink invalidate];
+    _displayLink = nil;
+    for (id obs in _windowObservers) {
+        [NSNotificationCenter.defaultCenter removeObserver:obs];
+    }
+    [_windowObservers removeAllObjects];
+    if (_hoverMonitor) {
+        [NSEvent removeMonitor:_hoverMonitor];
+        _hoverMonitor = nil;
+    }
+}
+
+- (void)dealloc {
+    for (id obs in _windowObservers) {
+        [NSNotificationCenter.defaultCenter removeObserver:obs];
+    }
+    [_windowObservers removeAllObjects];
+    CADisplayLink *dl = _displayLink;
+    _displayLink = nil;
+    id hm = _hoverMonitor;
+    _hoverMonitor = nil;
+    if (dl || hm) {
+        void (^releaseMain)(void) = ^{
+            [dl invalidate];
+            if (hm) [NSEvent removeMonitor:hm];
+        };
+        if ([NSThread isMainThread]) {
+            releaseMain();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), releaseMain);
+        }
+    }
 }
 
 - (instancetype)initWithTitle:(NSString *)title callbacks:(GHScreenCallbacks)cb {
@@ -169,12 +200,28 @@ bool gh_screen_test_drag_boundary(void) {
     CGFloat scale = win ? win.backingScaleFactor : (scr ? scr.backingScaleFactor : 1.0);
     uint32_t sw = scr ? (uint32_t)llround(scr.frame.size.width * scale) : 0;
     uint32_t sh = scr ? (uint32_t)llround(scr.frame.size.height * scale) : 0;
+    NSEdgeInsets insets = NSEdgeInsetsZero;
+    if (scr) {
+        if (@available(macOS 12.0, *)) {
+            insets = scr.safeAreaInsets;
+        }
+    }
+    CGFloat safePtsW = scr ? MAX(0.0, scr.frame.size.width - insets.left - insets.right) : 0.0;
+    CGFloat safePtsH = scr ? MAX(0.0, scr.frame.size.height - insets.top - insets.bottom) : 0.0;
+    uint32_t safeW = scr ? (uint32_t)llround(safePtsW * scale) : 0;
+    uint32_t safeH = scr ? (uint32_t)llround(safePtsH * scale) : 0;
+    CGFloat curEdr = scr ? scr.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+    CGFloat potEdr = scr ? scr.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
+    float edrHeadroom = (isfinite(curEdr) && curEdr >= 1.0) ? (float)curEdr : 1.0f;
+    float edrPotential = (isfinite(potEdr) && potEdr >= 1.0) ? (float)potEdr : 1.0f;
 
     os_unfair_lock_lock(&_ddLock);
     _ddCache.fullscreen = fs;
     _ddCache.metal_active = metalActive;
     _ddCache.opaque = opaque;
     _ddCache.edr_active = edr;
+    _ddCache.edr_headroom = edrHeadroom;
+    _ddCache.edr_potential = edrPotential;
     _ddCache.visible_overlays = overlays;
     _ddCache.drawables = drawables;
     _ddCache.vsync = vsync;
@@ -183,6 +230,8 @@ bool gh_screen_test_drag_boundary(void) {
     _ddDrawableH = dh;
     _ddScreenW = sw;
     _ddScreenH = sh;
+    _ddSafeW = safeW;
+    _ddSafeH = safeH;
     os_unfair_lock_unlock(&_ddLock);
 }
 
@@ -192,9 +241,12 @@ bool gh_screen_test_drag_boundary(void) {
     GHDirectDisplayState st = _ddCache;
     uint32_t dw = _ddDrawableW, dh = _ddDrawableH;
     uint32_t sw = _ddScreenW, sh = _ddScreenH;
+    uint32_t safeW = _ddSafeW, safeH = _ddSafeH;
     os_unfair_lock_unlock(&_ddLock);
     bool picMatches = (picW > 0 && picH > 0 && dw == picW && dh == picH);
-    bool screenMatches = (!st.fullscreen || (sw > 0 && sh > 0 && dw == sw && dh == sh));
+    bool matchesFull = (sw > 0 && sh > 0 && dw == sw && dh == sh);
+    bool matchesSafe = (safeW > 0 && safeH > 0 && dw == safeW && dh == safeH);
+    bool screenMatches = (!st.fullscreen || matchesFull || matchesSafe);
     st.scale_1to1 = picMatches && screenMatches;
     st.ready = st.fullscreen && st.metal_active && st.opaque && st.visible_overlays == 0 && st.scale_1to1;
     *outState = st;
@@ -294,6 +346,11 @@ bool gh_screen_test_drag_boundary(void) {
     else if (_emptyActionKind == 2 && _cb.on_report_problem) _cb.on_report_problem(_cb.ctx);
 }
 
+- (void)releaseKeyboard:(BOOL)resigning {
+    // Ordering out the desktop can finish after an Osmose window has taken the keyboard.
+    if (!GHAppsOwnKeyboard() && _cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, resigning);
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [_displayLink invalidate];
@@ -309,7 +366,7 @@ bool gh_screen_test_drag_boundary(void) {
     if (!win) {
         [_fastInput stop];
         if (_cb.on_live_resize) _cb.on_live_resize(_cb.ctx, false);
-        if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, false);
+        [self releaseKeyboard:NO];
         return;
     }
 
@@ -363,6 +420,7 @@ bool gh_screen_test_drag_boundary(void) {
                 GHScreenView *v = weakSelf;
                 if (!v || !v.cb.on_window_key_changed) return;
                 BOOL active = [notification.name isEqual:NSApplicationDidBecomeActiveNotification];
+                if (GHAppsActive()) GHAppsApplicationActiveChanged(active, v.cb);
                 v.cb.on_window_key_changed(v.cb.ctx, active && (focusedViewer(v.window) || GHAppWindowFocused()));
                 [v.fastInput updateFocusState];
             }];
@@ -380,8 +438,8 @@ bool gh_screen_test_drag_boundary(void) {
         v.lastDrag = nil;
         [v.guestButtons removeAllIndexes];
         [v.pillView updatePointer:NSZeroPoint inside:NO pointerLocked:NO];
-        if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
-        if (v.cb.on_release_keyboard) v.cb.on_release_keyboard(v.cb.ctx, false);
+        if (!GHAppsOwnKeyboard() && v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
+        [v releaseKeyboard:NO];
         [v.fastInput updateFocusState];
     });
     watch(NSWindowWillStartLiveResizeNotification, ^(GHScreenView *v) {
@@ -397,9 +455,34 @@ bool gh_screen_test_drag_boundary(void) {
     });
     watch(NSWindowDidChangeScreenNotification, ^(GHScreenView *v) {
         if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
+        [v updateLayerGeometry];
+        [v.pillView layoutPanels];
         [v.fastInput updateGeometry];
         [v emitSizeSettled];
     });
+    watch(NSWindowDidChangeScreenProfileNotification, ^(GHScreenView *v) {
+        if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
+        [v updateLayerGeometry];
+        [v.fastInput updateGeometry];
+        [v emitSizeSettled];
+    });
+    {
+        id token = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:NSApp
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) {
+                        (void)n;
+                        GHScreenView *v = weakSelf;
+                        if (!v) return;
+                        if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
+                        [v updateLayerGeometry];
+                        [v.pillView layoutPanels];
+                        [v.fastInput updateGeometry];
+                        [v emitSizeSettled];
+                    }];
+        [_windowObservers addObject:token];
+    }
     watch(NSWindowDidEnterFullScreenNotification, ^(GHScreenView *v) {
         v.isFullscreen = YES;
         [v.pillView setFullscreen:YES];
@@ -457,6 +540,10 @@ bool gh_screen_test_drag_boundary(void) {
 - (void)viewDidChangeBackingProperties {
     [super viewDidChangeBackingProperties];
     [self updateLayerGeometry];
+    [self.fastInput updateGeometry];
+    if (self.window != nil) {
+        [self emitSizeSettled];
+    }
 }
 
 - (void)layout {
@@ -493,12 +580,14 @@ bool gh_screen_test_drag_boundary(void) {
 }
 
 - (void)mouseEntered:(NSEvent *)event {
+    if (GHAppsActive() && !self.window.visible) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [_pillView updatePointer:p inside:YES pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, true, p.x, p.y);
 }
 
 - (void)mouseExited:(NSEvent *)event {
+    if (GHAppsActive() && !self.window.visible) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [_pillView updatePointer:p inside:NO pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, p.x, p.y);
@@ -565,7 +654,8 @@ bool gh_screen_test_drag_boundary(void) {
     if (!_captured) { [super scrollWheel:event]; return; }
     uint32_t gesture = 0;
     if ((event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) != 0) gesture = 1;
-    else if (((event.phase | event.momentumPhase) & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) gesture = 2;
+    else if ((event.phase & NSEventPhaseCancelled) != 0 ||
+             (event.momentumPhase & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) gesture = 2;
     if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas, gesture);
 }
 
@@ -610,7 +700,8 @@ bool gh_screen_test_drag_boundary(void) {
     return [super performKeyEquivalent:event];
 }
 - (BOOL)resignFirstResponder {
-    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    // The bridge clears captured before it asks AppKit to resign on its behalf.
+    if (_captured) [self releaseKeyboard:YES];
     return YES;
 }
 
@@ -641,15 +732,22 @@ bool gh_screen_test_drag_boundary(void) {
     [self beginDraggingSessionWithItems:items event:event source:self];
 }
 
-- (NSArray<NSURL *> *)droppedURLs:(id<NSDraggingInfo>)sender {
-    NSInteger change = sender.draggingPasteboard.changeCount;
-    if (!GHShareableBoard(sender.draggingPasteboard)) return @[];
-    NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-    if (change != sender.draggingPasteboard.changeCount) return @[];
+NSArray<NSURL *> *GHDroppedFileURLsFromPasteboard(NSPasteboard *board) {
+    if (!board) return @[];
+    NSInteger change = board.changeCount;
+    if (!GHShareableBoard(board)) return @[];
+    NSArray *urls = [board readObjectsForClasses:@[[NSURL class]]
+                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (change != board.changeCount) return @[];
     NSMutableArray<NSURL *> *out = [[NSMutableArray alloc] init];
     for (NSURL *u in urls) if (u.isFileURL) [out addObject:u];
     return out;
 }
+
+NSArray<NSURL *> *GHDroppedFileURLs(id<NSDraggingInfo> sender) {
+    return GHDroppedFileURLsFromPasteboard(sender.draggingPasteboard);
+}
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
         !_cb.on_drop_files || ![sender.draggingPasteboard.types containsObject:NSPasteboardTypeFileURL])
@@ -657,7 +755,7 @@ bool gh_screen_test_drag_boundary(void) {
     return NSDragOperationCopy;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    NSArray<NSURL *> *urls = [self droppedURLs:sender];
+    NSArray<NSURL *> *urls = GHDroppedFileURLs(sender);
     if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
         !urls.count || !_cb.on_drop_files) return NO;
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];

@@ -3,7 +3,8 @@
 //! - Ports 1–2: USB 2.0 HID Boot Keyboard and Absolute Tablet (pre-OS, WinPE, pre-`0.4.0` Windows)
 //! - Ports 5–6: USB 3.0 BOT Mass Storage CD-ROM (`--cdrom` and `--answer-disc`)
 //! - Port 9: Removable USB 3.0 BOT read-write disk (`--usb-stick`)
-//! - Port 10, on Linux hosts: a relative USB 2.0 HID mouse, for a pointer a window has captured
+//! - Port 10, on Linux and x86-64 Windows hosts: a relative USB 2.0 HID mouse, for a pointer that a window
+//!   has captured
 //! - Ports 4 and 7–8, and 11–16 on Linux hosts: devices of the PC (`hotplug.rs`)
 //!
 //! Enables stock EDK2 `edk2-aarch64-code.fd` and Windows 11 ARM64 WinPE to boot ISOs directly
@@ -31,6 +32,8 @@ use crate::pci::ahci::media::CdromMedia;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
 use crate::traits::{DiscError, IrqSink, VmmInputEvent};
+#[cfg(windows)]
+pub use camera::CameraLink;
 #[cfg(unix)]
 pub use camera::CameraSocketServer;
 use camera::UsbUvcCamera;
@@ -41,15 +44,23 @@ pub use passthrough::AttachedUsbInfo;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use passthrough::{PassthroughWorker, UsbPassthroughDevice};
 use regs::*;
+#[cfg(windows)]
+use ring_exec::has_transfer;
 use ring_exec::{complete_transfer_td, process_command, wake_ep};
 use std::io;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use storage::UsbMassStorageCdrom;
 use trb::{ErdpSplit, EventRing, RingCursor, Trb};
+pub(crate) use usb_stick::StickImage;
 use usb_stick::UsbMassStorageStick;
+
+const MFINDEX_MASK: u32 = 0x3fff;
+const MFINDEX_PERIOD_US: u64 = 125;
+const MFINDEX_WRAP_US: u64 = (MFINDEX_MASK as u64 + 1) * MFINDEX_PERIOD_US;
 
 /// Configuration for creating an [`XhciPci`] controller.
 #[derive(Clone, Debug)]
@@ -157,6 +168,8 @@ struct XhciState {
     cmd_cursor: RingCursor,
     dcbaap: u64,
     config: u32,
+    mfindex_elapsed_us: u64,
+    mfindex_started_at: Option<Instant>,
     ports: [PortState; MAX_PORTS],
     slots: [SlotState; MAX_SLOTS],
     event_ring: EventRing,
@@ -208,6 +221,8 @@ impl XhciState {
             cmd_cursor: RingCursor::default(),
             dcbaap: 0,
             config: MAX_SLOTS as u32,
+            mfindex_elapsed_us: 0,
+            mfindex_started_at: None,
             ports,
             slots: std::array::from_fn(|_| SlotState::default()),
             event_ring: EventRing::default(),
@@ -230,6 +245,28 @@ impl XhciState {
         port_count(self.mouse.is_some(), MORE_USB2_PORTS)
     }
 
+    fn mfindex_at(&self, now: Instant) -> u32 {
+        let running_us = self
+            .mfindex_started_at
+            .map_or(0u128, |started| now.saturating_duration_since(started).as_micros());
+        let total_us = (u128::from(self.mfindex_elapsed_us) + running_us) % u128::from(MFINDEX_WRAP_US);
+        ((total_us / u128::from(MFINDEX_PERIOD_US)) as u32) & MFINDEX_MASK
+    }
+
+    fn start_mfindex(&mut self, now: Instant) {
+        if self.mfindex_started_at.is_none() {
+            self.mfindex_started_at = Some(now);
+        }
+    }
+
+    fn stop_mfindex(&mut self, now: Instant) {
+        if let Some(started) = self.mfindex_started_at.take() {
+            self.mfindex_elapsed_us = ((u128::from(self.mfindex_elapsed_us)
+                + now.saturating_duration_since(started).as_micros())
+                % u128::from(MFINDEX_WRAP_US)) as u64;
+        }
+    }
+
     fn hard_reset(&mut self) {
         self.usbcmd = 0;
         self.usbsts = USBSTS_HCH;
@@ -238,6 +275,8 @@ impl XhciState {
         self.cmd_cursor = RingCursor::default();
         self.dcbaap = 0;
         self.config = MAX_SLOTS as u32;
+        self.mfindex_elapsed_us = 0;
+        self.mfindex_started_at = None;
         self.event_ring.reset();
         for p in &mut self.ports {
             p.reset_keep_device();
@@ -308,6 +347,7 @@ impl XhciState {
 
     fn halt_controller(&mut self, mem: &GuestMemory) {
         self.usbsts |= USBSTS_HCH;
+        self.stop_mfindex(Instant::now());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let retired = self.worker.cancel_all(true);
@@ -461,6 +501,7 @@ fn choose_pointer(st: &mut XhciState, relative: bool) -> HidChanged {
 /// PCIe xHCI 1.1 controller (`qemu-xhci`).
 pub struct XhciPci {
     core: Arc<XhciCore>,
+    pub(crate) stick: Option<Arc<StickImage>>,
     bdf: PciBdf,
     bars: [BarDef; 1],
     cd_rd_bytes: Arc<AtomicU64>,
@@ -506,6 +547,7 @@ impl XhciPci {
             bdf: cfg.bdf,
             bars,
             cd_rd_bytes,
+            stick: usb_stick.as_ref().map(|stick| Arc::clone(&stick.image)),
             core: Arc::new(XhciCore {
                 mem,
                 irq_sink,
@@ -732,6 +774,31 @@ impl XhciPci {
     /// Clear buffered virtual UVC camera state when the viewer disconnects.
     pub fn clear_camera_stream(&self) {
         self.core.state.lock().unwrap_or_else(|e| e.into_inner()).camera.clear_stream();
+    }
+
+    /// Names the thread that is woken when the guest waits for a picture.
+    #[cfg(windows)]
+    pub(crate) fn wakes_for_camera(&self, thread: Option<std::thread::Thread>) {
+        self.core.state.lock().unwrap_or_else(|e| e.into_inner()).camera.wakes(thread);
+    }
+
+    /// Whether the guest took some of a picture since this was asked last.
+    #[cfg(windows)]
+    pub(crate) fn camera_gave_some(&self) -> bool {
+        self.core.state.lock().unwrap_or_else(|e| e.into_inner()).camera.took_some()
+    }
+
+    /// Whether the guest waits for a picture now. While it uses the camera it does so whenever it isn't taking one,
+    /// and never otherwise.
+    #[cfg(windows)]
+    pub(crate) fn camera_is_waited_for(&self) -> bool {
+        let st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.usbsts & USBSTS_HCH == 0
+            && st.camera.is_configured()
+            && (0..MAX_SLOTS).any(|slot| {
+                usize::from(st.slots[slot].port_id) == PORT_CAMERA
+                    && has_transfer(&st, &self.core.mem, slot, 3)
+            })
     }
 
     fn emit_initial_port_events(&self, st: &mut XhciState) {

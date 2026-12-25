@@ -21,6 +21,7 @@ use crate::ffi::{
 };
 use crate::input_bridge::{FastInputPath, InputConn, InputState};
 mod apps;
+pub(crate) use apps::{FineWheel, fine_wheel, turn_wheel};
 mod callbacks;
 use crate::pipeline::metal::MetalState;
 use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};
@@ -36,7 +37,7 @@ use crate::status::{
 use callbacks::*;
 use guesthouse_core::store;
 use libc::{c_char, c_double, c_int, c_void};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,6 +96,7 @@ pub struct ScreenSession {
     frames: Mutex<FrameState>,
     layer_idle: Condvar,
     visible: AtomicBool,
+    apps_visible: AtomicBool,
     fullscreen: AtomicBool,
     apps: AtomicBool,
     route_override: RouteOverride,
@@ -103,6 +105,7 @@ pub struct ScreenSession {
     // Keep ownership of the displayed GPU slot on one route after switching back.
     use_metal: AtomicBool,
     cells: Mutex<guesthouse_window_cells_core::Model>,
+    explorer_cells: Mutex<HashSet<String>>,
     metal: Arc<(Mutex<MetalState>, Condvar)>,
     ticker_stop: Arc<(Mutex<bool>, Condvar)>,
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -114,6 +117,7 @@ pub struct ScreenSession {
     share: Mutex<ShareStatus>,
     refused_reason: Mutex<Option<String>>,
     settled: Mutex<Option<(f64, f64, i32, f64)>>,
+    last_wanted: Mutex<Option<WantedScreen>>,
     size_not_taken: AtomicBool,
     was_alive: AtomicBool,
     did_auto_fullscreen: AtomicBool,
@@ -194,6 +198,7 @@ impl ScreenSession {
                 on_output_retry: Some(cb_output_retry),
                 on_will_terminate: Some(cb_will_terminate),
                 app_pins: Some(apps::pins),
+                on_app_targets: Some(apps::targets),
             };
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let ui = unsafe {
@@ -226,6 +231,7 @@ impl ScreenSession {
                 sub: Mutex::new(0),
                 layer_idle: Condvar::new(),
                 visible: AtomicBool::new(false),
+                apps_visible: AtomicBool::new(false),
                 fullscreen: AtomicBool::new(false),
                 route_override,
                 metal_cursor_env: metal_cfg.metal_cursor,
@@ -233,6 +239,7 @@ impl ScreenSession {
                 use_metal: AtomicBool::new(initial_app.is_some() || force_metal),
                 apps: AtomicBool::new(initial_app.is_some()),
                 cells: Mutex::default(),
+                explorer_cells: Mutex::default(),
                 frames: Mutex::new(FrameState {
                     slots: Vec::new(),
                     generation: 0,
@@ -274,6 +281,7 @@ impl ScreenSession {
                 share: Mutex::new(ShareStatus::default()),
                 refused_reason: Mutex::new(None),
                 settled: Mutex::new(None),
+                last_wanted: Mutex::new(None),
                 size_not_taken: AtomicBool::new(false),
                 was_alive: AtomicBool::new(false),
                 did_auto_fullscreen: AtomicBool::new(false),
@@ -299,9 +307,9 @@ impl ScreenSession {
         }
     }
 
-    /// Nobody can see the machine's window. App windows are other windows, so with them it draws.
+    /// The desktop and its app windows report occlusion independently.
     fn covered(&self) -> bool {
-        !self.visible.load(Ordering::Acquire) && !self.apps.load(Ordering::Acquire)
+        !self.visible.load(Ordering::Acquire) && !self.apps_visible.load(Ordering::Acquire)
     }
 
     fn present_loop(self: &Arc<Self>) {
@@ -354,6 +362,10 @@ impl ScreenSession {
                 }
                 for r in done {
                     self.release_slot(r.generation, r.slot);
+                }
+                if !ok && replay && !m.stop && m.retry_replay(step) {
+                    // A hidden or resizing layer can refuse immediately. A new frame wakes us sooner.
+                    drop(cv.wait_timeout(m, Duration::from_millis(50)).unwrap());
                 }
             }
             if replay {
@@ -586,6 +598,7 @@ impl ScreenSession {
         let mut inp = self.input.lock().unwrap();
         let active = self.metal_cursor_env
             && (fs || inp.pointer_taken)
+            && !inp.apps_active
             && self.route_override != RouteOverride::ForceLayer;
         inp.fullscreen = fs;
         inp.metal_cursor_active = active;
@@ -644,12 +657,14 @@ impl ScreenSession {
             };
             let dd_line = if self.print_stats {
                 Some(format!(
-                    "direct_display ready={} fullscreen={} metal={} opaque={} edr={} scale_1to1={} overlays={} drawables={} vsync={} metal_cursor={}",
+                    "direct_display ready={} fullscreen={} metal={} opaque={} edr={} edr_headroom={:.2} edr_potential={:.2} scale_1to1={} overlays={} drawables={} vsync={} metal_cursor={}",
                     u8::from(dd.ready),
                     u8::from(dd.fullscreen),
                     u8::from(dd.metal_active),
                     u8::from(dd.opaque),
                     u8::from(dd.edr_active),
+                    dd.edr_headroom,
+                    dd.edr_potential,
                     u8::from(dd.scale_1to1),
                     dd.visible_overlays,
                     dd.drawables,
@@ -667,6 +682,9 @@ impl ScreenSession {
                 st_txt.push_str(&format!("\n{w} × {h}"));
             } else {
                 st_txt.push_str("\nNo picture");
+            }
+            if dd.edr_active || dd.edr_potential > 1.01 {
+                st_txt.push_str(&format!("\nEDR {:.2}/{:.2}", dd.edr_headroom, dd.edr_potential));
             }
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
@@ -708,6 +726,8 @@ impl ScreenSession {
                 dd_state.metal_active,
                 dd_state.opaque,
                 dd_state.edr_active,
+                dd_state.edr_headroom,
+                dd_state.edr_potential,
                 dd_state.scale_1to1,
                 dd_state.visible_overlays,
                 dd_state.drawables,
@@ -821,7 +841,7 @@ impl ScreenSession {
                 Some(m) => guesthouse_core::screen_size::tell(&m, core_w).is_err(),
                 None => false,
             };
-            me.size_not_taken.store(not_taken, Ordering::Relaxed);
+            callbacks::record_wanted_result(&me, &wanted, not_taken);
             let ctx = Arc::into_raw(Arc::clone(&me)) as *mut c_void;
             unsafe { gh_screen_dispatch_main_async(Some(cb_refresh_ui), ctx) };
         });
@@ -918,6 +938,7 @@ impl AgentEvents for SessionAgentEvents {
         }
         *s.status.lock().unwrap() = st;
         *s.share.lock().unwrap() = shares.get(&s.machine.id).cloned().unwrap_or_default();
+        apps::notify_connected(&s);
         s.refresh_ui();
     }
 
@@ -932,6 +953,7 @@ impl AgentEvents for SessionAgentEvents {
             unsafe { gh_screen_app_terminate() };
         }
         let before = std::mem::replace(&mut *s.status.lock().unwrap(), status.clone());
+        apps::notify_state();
         if let Some(why) = status.held_up(&before) {
             unsafe { gh_screen_ui_alert(s.ui, cstr("May Not Shut Down").as_ptr(), cstr(why).as_ptr()) };
         }
@@ -951,5 +973,26 @@ impl AgentEvents for SessionAgentEvents {
         if let Some(s) = self.weak.upgrade() {
             s.refresh_ui();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedups_wanted_screen_unless_changed_or_not_taken() {
+        let mut last = None;
+        let base = WantedScreen::wanted(1280.0, 760.0, true, 60);
+        assert!(should_send_wanted_screen(&mut last, &base, false));
+        assert!(!should_send_wanted_screen(&mut last, &base, false));
+        assert!(should_send_wanted_screen(&mut last, &base, true));
+        assert!(!should_send_wanted_screen(&mut last, &base, false));
+        let scale_changed = WantedScreen::wanted(1280.0, 760.0, false, 60);
+        assert!(should_send_wanted_screen(&mut last, &scale_changed, false));
+        let size_changed = WantedScreen::wanted(1440.0, 900.0, false, 60);
+        assert!(should_send_wanted_screen(&mut last, &size_changed, false));
+        let hz_changed = WantedScreen::wanted(1440.0, 900.0, false, 120);
+        assert!(should_send_wanted_screen(&mut last, &hz_changed, false));
     }
 }

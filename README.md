@@ -67,7 +67,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 
 ## What Guesthouse does
 
-- **Direct GPU sharing, no API translation overhead on Linux/Windows hosts.** Linux hosts speak Hyper-V GPU-PV over VMBus (`dxgkrnl`) so Windows guests load the stock NVIDIA, AMD, or Intel driver. Windows hosts partition the card through HCS / Virtual Machine Platform.
+- **Direct GPU sharing, no API translation overhead on Linux/Windows hosts.** Linux hosts speak Hyper-V GPU-PV over VMBus (`dxgkrnl`) so Windows guests load the stock NVIDIA, AMD, or Intel driver. Windows hosts partition the card through HCS / Virtual Machine Platform. Guesthouse's own VMM for Windows can give a guest the PC's AMD card too, with an option that is off by default (NVIDIA doesn't work yet, [docs/windows-host.md](docs/windows-host.md#the-pcs-graphics-card)).
 - **Zero-copy frame paths.** Local displays stay in GPU memory (DMA-BUF on Linux, DXGI on Windows, IOSurface on macOS) up to 4K, HDR, and high refresh rates.
 - **Hardware video &amp; compute.** NVENC, NVDEC, CUDA (`nvfwd`) and OpenCL on NVIDIA, and AMD's hardware decoders and encoders on Radeon.
 - **Portability &amp; isolation.** Snapshots, auto-snapshots before driver upgrades, instant clones, throwaway VMs, and portable machine exports ([docs/copies.md](docs/copies.md)). On Linux, QEMU and the GPU daemon run sandboxed under Landlock and seccomp ([docs/security.md](docs/security.md)).
@@ -98,6 +98,10 @@ Choose **Send Report** in the app's **•••** menu (or run `guesthouse-repor
 ## Bring your own
 
 No proprietary NVIDIA, AMD, Intel, or Microsoft binaries live in this repository. You bring your own OS images and vendor GPU drivers. See [THIRD-PARTY.md](THIRD-PARTY.md) for bundled components. macOS guests run Apple's OS under Apple's license; Android images are built from LineageOS, not Google Android.
+
+## Thanks
+
+Thank you to everyone whose work has gone into Guesthouse: [@a17t](https://github.com/a17t), [@alcgabriel](https://github.com/alcgabriel), [@fproverbio](https://github.com/fproverbio), [@galactopus799](https://github.com/galactopus799), [@oowl](https://github.com/oowl), [@Petru101](https://github.com/Petru101), [@pharra](https://github.com/pharra), [@player131007](https://github.com/player131007), [@s3k000](https://github.com/s3k000), [@StayBlue](https://github.com/StayBlue), [@Stereo8](https://github.com/Stereo8), [@svgop](https://github.com/svgop), [@the-cave-dweller](https://github.com/the-cave-dweller), [@TheDiamondSquidy](https://github.com/TheDiamondSquidy) and [@Yi3d](https://github.com/Yi3d).
 
 ## Commercial support
 

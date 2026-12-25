@@ -321,6 +321,7 @@ fn on_became_showing(s: &ScreenSession) {
     if s.apps.load(Ordering::Acquire) {
         return;
     }
+    *s.last_wanted.lock().unwrap() = None;
     s.refresh_ui();
     let (mut w, mut h, mut hz, mut scale) = (0.0, 0.0, 60, 2.0);
     unsafe { gh_screen_ui_query_view_metrics(s.ui, &mut w, &mut h, &mut hz, &mut scale) };
@@ -342,6 +343,35 @@ fn on_became_showing(s: &ScreenSession) {
         .unwrap_or_default();
         unsafe { gh_screen_ui_enter_fullscreen(s.ui, cstr(&mon).as_ptr()) };
     }
+}
+
+pub(super) fn should_send_wanted_screen(
+    last: &mut Option<WantedScreen>,
+    wanted: &WantedScreen,
+    size_not_taken: bool,
+) -> bool {
+    if !size_not_taken && last.as_ref() == Some(wanted) {
+        return false;
+    }
+    *last = Some(wanted.clone());
+    true
+}
+
+pub(super) fn record_wanted_result(s: &ScreenSession, wanted: &WantedScreen, not_taken: bool) {
+    let mut last = s.last_wanted.lock().unwrap();
+    if apply_wanted_result(&mut last, wanted, not_taken) {
+        s.size_not_taken.store(not_taken, Ordering::Release);
+    }
+}
+
+fn apply_wanted_result(last: &mut Option<WantedScreen>, w: &WantedScreen, fail: bool) -> bool {
+    if last.as_ref() != Some(w) {
+        return false;
+    }
+    if fail {
+        *last = None;
+    }
+    true
 }
 
 fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64) {
@@ -383,6 +413,11 @@ fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64)
     };
 
     if let Some(wanted) = wanted {
+        let mut last = s.last_wanted.lock().unwrap();
+        if !should_send_wanted_screen(&mut last, &wanted, s.size_not_taken.load(Ordering::Acquire)) {
+            return;
+        }
+        drop(last);
         let arc_s = unsafe { Arc::from_raw(s as *const ScreenSession) };
         let cloned = Arc::clone(&arc_s);
         std::mem::forget(arc_s);
@@ -391,6 +426,7 @@ fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64)
 }
 
 fn clear_to_waiting(s: &ScreenSession) {
+    *s.last_wanted.lock().unwrap() = None;
     let mut extra = Vec::new();
     {
         let mut m = s.metal.0.lock().unwrap();
@@ -474,20 +510,32 @@ pub unsafe extern "C" fn cb_on_cursor_glyph(
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(pixels, bytes as usize) };
-    unsafe { gh_screen_presenter_set_cursor_glyph(s.ui, w, h, hx, hy, slice.as_ptr(), slice.len()) };
+    let glyph = GuestCursorGlyph {
+        width: w as i32,
+        height: h as i32,
+        hot_x: hx as i32,
+        hot_y: hy as i32,
+        bgra: slice.to_vec(),
+    }
+    .legible();
+    unsafe {
+        gh_screen_presenter_set_cursor_glyph(
+            s.ui,
+            glyph.width as u32,
+            glyph.height as u32,
+            glyph.hot_x as u32,
+            glyph.hot_y as u32,
+            glyph.bgra.as_ptr(),
+            glyph.bgra.len(),
+        )
+    };
     let (showing, pic) = {
         let f = s.frames.lock().unwrap();
         (f.showing, f.picture_size)
     };
     let redraw = {
         let mut inp = s.input.lock().unwrap();
-        inp.cursor_glyph = Some(GuestCursorGlyph {
-            width: w as i32,
-            height: h as i32,
-            hot_x: hx as i32,
-            hot_y: hy as i32,
-            bgra: slice.to_vec(),
-        });
+        inp.cursor_glyph = Some(glyph);
         inp.update_cursor(s.ui, showing, pic);
         showing && inp.metal_cursor_active && inp.cursor_shown
     };
@@ -666,8 +714,15 @@ pub unsafe extern "C" fn cb_pointer_inside(ctx: *mut c_void, inside: bool, x: c_
         (f.showing, f.picture_size)
     };
     let mut inp = s.input.lock().unwrap();
-    inp.pointer_inside = inside;
-    inp.last_pointer_xy = (x, y);
+    if inp.apps_active {
+        inp.apps_cursor_inside = inside;
+        if inside && x.is_finite() && x > 0.0 {
+            inp.apps_cursor_scale = x;
+        }
+    } else {
+        inp.pointer_inside = inside;
+        inp.last_pointer_xy = (x, y);
+    }
     inp.update_cursor(s.ui, showing, pic);
 }
 
@@ -732,6 +787,18 @@ pub unsafe extern "C" fn cb_send_clipboard(ctx: *mut c_void) {
     }
 }
 
+pub(crate) fn osmose_drop_uses_desktop(
+    apps: bool,
+    copy: bool,
+    cells: &[guesthouse_window_cells_core::Cell],
+    explorers: &HashSet<String>,
+) -> bool {
+    if !apps || copy {
+        return false;
+    }
+    cells.iter().find(|c| c.focus).is_some_and(|c| !explorers.contains(&c.id))
+}
+
 pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_char) {
     let Some(s) = (unsafe { input_session(ctx) }) else { return };
     if paths_json.is_null() {
@@ -749,6 +816,18 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
         Selection::Drop(paths) => (paths, None),
         Selection::Copy { clipboard, change } => (clipboard, Some(change)),
     };
+    let (to_desktop, drop_target) = {
+        let apps = s.apps.load(Ordering::Acquire);
+        let model = s.cells.lock().unwrap();
+        let explorers = s.explorer_cells.lock().unwrap();
+        let to_desktop = osmose_drop_uses_desktop(apps, copy.is_some(), model.cells(), &explorers);
+        let target = if apps && copy.is_none() {
+            model.cells().iter().find(|c| c.focus).map(|c| (c.id.clone(), c.pid))
+        } else {
+            None
+        };
+        (to_desktop, target)
+    };
     let mut input = s.input.lock().unwrap();
     if !input.transfers.can_start(input.key_window) {
         return;
@@ -765,11 +844,25 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
     }
     let windows = input.machine_kind == "windows";
     let bridge = input.shared_clipboard(&s.machine.folder, s.machine.clipboard.as_deref());
+    let session_weak = Arc::downgrade(&s);
+    let same_target = move || {
+        let Some((ref want_id, want_pid)) = drop_target else {
+            return true;
+        };
+        let Some(s) = session_weak.upgrade() else {
+            return false;
+        };
+        if !s.apps.load(Ordering::Acquire) {
+            return false;
+        }
+        let model = s.cells.lock().unwrap();
+        model.cells().iter().find(|c| c.focus).is_some_and(|c| c.id == *want_id && c.pid == want_pid)
+    };
     let job = match bridge {
         Some(b) if windows && b.negotiating() => {
             Err("Clipboard is connecting. Drop the files again when ready.".into())
         }
-        Some(b) if copy.is_some() || b.supports_drop() => b.prepare(paths, copy),
+        Some(b) if copy.is_some() || b.supports_drop() => b.prepare(paths, copy, to_desktop, same_target),
         _ if copy.is_some() => Err("Clipboard sharing unavailable".into()),
         _ => {
             let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);
@@ -901,3 +994,6 @@ pub unsafe extern "C" fn cb_will_terminate(ctx: *mut c_void) {
         unsafe { gh_screen_ui_destroy(s.ui) };
     }
 }
+
+#[cfg(test)]
+mod tests;
