@@ -46,7 +46,7 @@ pub fn check_account(guest: Guest, account: &str) -> Result<(), String> {
     }
     let problem = match guest {
         Guest::Windows => windows_name_problem(account),
-        Guest::Ubuntu | Guest::Debian | Guest::Fedora => linux_name_problem(account),
+        Guest::Ubuntu | Guest::Debian | Guest::Fedora | Guest::GamingLinux => linux_name_problem(account),
     };
     problem.map_or(Ok(()), Err)
 }

@@ -156,6 +156,14 @@ struct Settings {
     installer_initrd: Option<String>,
     #[serde(default)]
     installer_command_line: Option<String>,
+    /// Optional persistent direct-kernel fast-boot paths for Linux appliances (`--kernel`/`--initrd`/`--append`).
+    /// Used automatically when both files exist on disk; otherwise falls back cleanly to UEFI firmware.
+    #[serde(default)]
+    boot_kernel: Option<String>,
+    #[serde(default)]
+    boot_initrd: Option<String>,
+    #[serde(default)]
+    boot_command_line: Option<String>,
     #[serde(default)]
     modes: Option<Modes>,
     /// Off unless the person turned it on: nothing listens for other devices by default.
@@ -625,7 +633,7 @@ pub fn set_require_confinement(machines: &Path, id: &str, on: bool) -> Result<()
 
 mod linux_switches;
 pub use linux_switches::{
-    set_host_swap_mb, set_memory_give_back, set_nested, set_system_disk_virtio, set_tso,
+    set_direct_boot, set_host_swap_mb, set_memory_give_back, set_nested, set_system_disk_virtio, set_tso,
 };
 
 pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), String> {
@@ -683,13 +691,32 @@ fn resolve(folder: &Path, path: &str) -> PathBuf {
     folder.join(path)
 }
 
-/// The installer's kernel for the firmware, when the machine names both its files.
+/// Direct-kernel boot spec: prefers an active installer kernel/initrd, otherwise uses a Linux
+/// machine's configured `boot_kernel` + `boot_initrd` whenever both files exist on disk.
 fn installer_boot(folder: &Path, settings: &Settings) -> Option<InstallerBoot> {
-    Some(InstallerBoot {
-        kernel: resolve(folder, settings.installer_kernel.as_deref()?),
-        initrd: resolve(folder, settings.installer_initrd.as_deref()?),
-        command_line: settings.installer_command_line.clone().unwrap_or_default(),
-    })
+    if let (Some(k), Some(i)) = (settings.installer_kernel.as_deref(), settings.installer_initrd.as_deref()) {
+        return Some(InstallerBoot {
+            kernel: resolve(folder, k),
+            initrd: resolve(folder, i),
+            command_line: settings.installer_command_line.clone().unwrap_or_default(),
+        });
+    }
+    if settings.kind == crate::launch::LINUX
+        && let (Some(k), Some(i)) = (settings.boot_kernel.as_deref(), settings.boot_initrd.as_deref())
+        && linux_switches::is_machine_relative_path(k)
+        && linux_switches::is_machine_relative_path(i)
+    {
+        let kernel = resolve(folder, k);
+        let initrd = resolve(folder, i);
+        if kernel.is_file() && initrd.is_file() {
+            return Some(InstallerBoot {
+                kernel,
+                initrd,
+                command_line: settings.boot_command_line.clone().unwrap_or_default(),
+            });
+        }
+    }
+    None
 }
 
 /// The file in a machine's folder that keeps the last mode its screen window had, which the

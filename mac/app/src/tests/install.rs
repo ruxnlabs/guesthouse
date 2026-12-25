@@ -584,3 +584,27 @@ fn unknown_windows_sha256_needs_a_separate_choice_and_never_looks_verified() {
     assert!(details(&app).disc.unwrap().subtitle.contains("not recognized"));
     assert!(app.build_model().areas.new_machine.dialog.unwrap().can_create);
 }
+
+#[test]
+fn one_click_gaming_linux_card_sends_gaming_linux_appliance_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut agent) = new_app(tmp.path());
+    open_kind(&mut app, MacNewKind::GamingLinux);
+    let dialog = app.build_model().areas.new_machine.dialog.unwrap();
+    let vm = dialog.details.unwrap();
+    assert_eq!(vm.name, "Gaming Linux");
+    assert!(vm.system.is_none(), "1-click Gaming Linux profile needs no distro selector");
+    assert!(vm.desktop.is_none(), "1-click Gaming Linux profile locks minimal Weston + gamescope");
+    assert_eq!(vm.disk.value, 64);
+    assert!(vm.ram.value >= 4 && vm.ram.value <= 8);
+    assert!(vm.verdict_text.contains("gamescope") && vm.verdict_text.contains("EnTSO"));
+    assert!(dialog.can_create);
+
+    ui(&mut app, NewMachineAction::Create);
+    let op = agent.next_install();
+    let (guest, desktop, name, file) = install_of(op);
+    assert_eq!(
+        (guest.as_str(), desktop.as_deref(), name.as_str(), file),
+        ("gaming-linux", Some("weston"), "Gaming Linux", None)
+    );
+}

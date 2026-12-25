@@ -31,8 +31,15 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     let details = st.kind.map(|kind| {
         let windows = kind == MacNewKind::Windows;
         let linux = (kind == MacNewKind::Linux).then_some(st.linux);
-        let needs_disc =
-            matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::LinuxIso | MacNewKind::Disk);
+        let gaming = kind == MacNewKind::GamingLinux;
+        let needs_disc = matches!(
+            kind,
+            MacNewKind::Windows
+                | MacNewKind::Linux
+                | MacNewKind::GamingLinux
+                | MacNewKind::LinuxIso
+                | MacNewKind::Disk
+        );
         let (subtitle, windows_iso) = if windows {
             let (line, vm) = st.windows_source();
             (line, Some(vm))
@@ -40,6 +47,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             (match kind {
                 MacNewKind::Windows => unreachable!(),
                 MacNewKind::Linux => download_line(st.linux.guest),
+                MacNewKind::GamingLinux => download_line(Guest::GamingLinux),
                 MacNewKind::LinuxIso => "Choose a bootable ARM64 UEFI Linux ISO".into(),
                 MacNewKind::Disk => "Choose an existing raw/qcow2 disk image".into(),
                 MacNewKind::Import => "Choose a .guesthouse machine bundle".into(),
@@ -52,6 +60,8 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             verdict_title: kind.title().into(),
             verdict_text: if windows {
                 "Express prepares the new disk and installs Windows 11, Kosmodrom, Guesthouse Tools and the clipboard helper. Choose the edition if your ISO has more than one, accept the license and set up a local account in Windows. Sign in again after the restart.".into()
+            } else if gaming {
+                "Prepares a minimal Fedora 45 ARM64 gaming appliance with Weston, gamescope, EnTSO, virtio-balloon, 4 GiB ram-swap, Kosmodrom Vulkan 1.4, VA-API VideoToolbox, and turnkey FEX + DXVK/vkd3d-proton bootstrap (no Steam login required).".into()
             } else if kind == MacNewKind::LinuxIso {
                 "After installation, shut down and eject the ISO in Storage. Start again to boot from disk."
                     .into()
@@ -62,7 +72,10 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             desktop: linux.map(desktop_choice),
             disc: needs_disc.then_some(SourceRowVm {
                 subtitle,
-                can_download: matches!(kind, MacNewKind::Windows | MacNewKind::Linux),
+                can_download: matches!(
+                    kind,
+                    MacNewKind::Windows | MacNewKind::Linux | MacNewKind::GamingLinux
+                ),
                 can_choose: !st.creating && !st.windows_disc.busy(),
             }),
             image: None,
@@ -92,6 +105,10 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
                         "Sparse APFS / raw image; the install needs about {} GB free on this Mac",
                         space_needed_gb(linux.guest, u64::from(st.disk_gb))
                     ),
+                    None if gaming => format!(
+                        "Sparse APFS / raw image; the install needs about {} GB free on this Mac",
+                        space_needed_gb(Guest::GamingLinux, u64::from(st.disk_gb))
+                    ),
                     None if windows => format!(
                         "Grows as needed. Allow {} GB free for Windows after downloading the ISO.",
                         guesthouse_core::install::plan::space_needed_after_installer_gb(
@@ -112,7 +129,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             cards: None,
             driver: None,
             backend: None,
-            account: linux.map(|_| {
+            account: (linux.is_some() || gaming).then(|| {
                 let (user_problem, password_problem) = st.linux_account_problems();
                 AccountVm {
                     note: "The password is saved in macOS Keychain.".into(),
@@ -216,7 +233,9 @@ fn desktop_line(desktop: Desktop, guest: Guest) -> String {
 fn download_line(guest: Guest) -> String {
     let (url, file) = match guest {
         Guest::Debian => (debian::RELEASE_URL, "Debian's generic arm64 cloud image (.tar.xz)"),
-        Guest::Fedora => (fedora::RELEASE_URL, "Fedora's generic aarch64 cloud image (.qcow2)"),
+        Guest::Fedora | Guest::GamingLinux => {
+            (fedora::RELEASE_URL, "Fedora's generic aarch64 cloud image (.qcow2)")
+        }
         _ => (ubuntu::RELEASE_URL, "an Ubuntu arm64 live server ISO"),
     };
     format!("{} is downloaded from {}, or choose {file}", guest.release(), host_of(url))

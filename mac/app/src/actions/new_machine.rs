@@ -22,18 +22,21 @@ use crate::view_model::devices::host_limits;
 pub enum MacNewKind {
     Windows,
     Linux,
+    GamingLinux,
     LinuxIso,
     Disk,
     Import,
 }
 
 impl MacNewKind {
-    pub const ALL: [Self; 5] = [Self::Windows, Self::Linux, Self::LinuxIso, Self::Disk, Self::Import];
+    pub const ALL: [Self; 6] =
+        [Self::Windows, Self::Linux, Self::GamingLinux, Self::LinuxIso, Self::Disk, Self::Import];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Windows => "Install Windows",
             Self::Linux => "Express Linux Install",
+            Self::GamingLinux => "Gaming Linux",
             Self::LinuxIso => "Custom Linux ISO",
             Self::Disk => "Use an Existing Disk",
             Self::Import => "Import .guesthouse Machine",
@@ -44,6 +47,9 @@ impl MacNewKind {
         match self {
             Self::Windows => "Windows 11 ARM64 Express with Kosmodrom and Guesthouse Tools",
             Self::Linux => "Ubuntu, Debian or Fedora ARM64 with automatic setup and a graphics driver",
+            Self::GamingLinux => {
+                "Minimal Fedora ARM64 with Weston, gamescope, EnTSO, ram-swap, Kosmodrom Vulkan 1.4, VA-API, and FEX + DXVK/vkd3d-proton"
+            }
             Self::LinuxIso => {
                 "Use the installer on an ARM64 UEFI ISO. Driver support varies by distribution."
             }
@@ -110,14 +116,13 @@ impl NewMachineState {
     }
 
     pub fn linux_account_problems(&self) -> (Option<String>, Option<String>) {
-        (
-            password::check_account(self.linux.guest, self.user.trim()).err(),
-            password::check(&self.password).err(),
-        )
+        let guest =
+            if self.kind == Some(MacNewKind::GamingLinux) { Guest::GamingLinux } else { self.linux.guest };
+        (password::check_account(guest, self.user.trim()).err(), password::check(&self.password).err())
     }
 
     pub fn linux_size_problem(&self, (cores, memory): (u32, u64)) -> Option<String> {
-        if !matches!(self.kind, Some(MacNewKind::Linux | MacNewKind::LinuxIso)) {
+        if !matches!(self.kind, Some(MacNewKind::Linux | MacNewKind::GamingLinux | MacNewKind::LinuxIso)) {
             return None;
         }
         create::hardware_problems(self.cores, u64::from(self.ram_gb) * 1024, cores, memory).into_iter().next()
@@ -208,13 +213,18 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 if matches!(kind, MacNewKind::Linux | MacNewKind::LinuxIso) {
                     (st.cores, st.ram_gb, st.disk_gb) = machine::linux_sizes(host_cores, host_mem_mb);
                 }
-                if kind == MacNewKind::Linux && st.user.is_empty() && st.password.is_empty() {
+                if kind == MacNewKind::GamingLinux {
+                    (st.cores, st.ram_gb, st.disk_gb) = machine::gaming_linux_sizes(host_cores, host_mem_mb);
+                }
+                if matches!(kind, MacNewKind::Linux | MacNewKind::GamingLinux)
+                    && st.user.is_empty()
+                    && st.password.is_empty()
+                {
+                    let guest =
+                        if kind == MacNewKind::GamingLinux { Guest::GamingLinux } else { st.linux.guest };
                     let name = windows::mac_user().to_ascii_lowercase();
-                    st.user = if password::check_account(st.linux.guest, &name).is_ok() {
-                        name
-                    } else {
-                        "user".into()
-                    };
+                    st.user =
+                        if password::check_account(guest, &name).is_ok() { name } else { "user".into() };
                     st.password = password::generate();
                 }
                 if kind == MacNewKind::Windows {
@@ -228,6 +238,7 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 app.areas.new_machine.name = match kind {
                     MacNewKind::Windows => "Windows 11".into(),
                     MacNewKind::Linux => app.areas.new_machine.linux.guest.title().into(),
+                    MacNewKind::GamingLinux => Guest::GamingLinux.title().into(),
                     MacNewKind::LinuxIso => "Linux".into(),
                     MacNewKind::Disk => "Custom VM".into(),
                     MacNewKind::Import => unreachable!(),
@@ -245,7 +256,9 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             }
         }
         // Linux is downloaded when no file is chosen: Download goes back to that.
-        NewMachineAction::DownloadDisc if app.areas.new_machine.kind == Some(MacNewKind::Linux) => {
+        NewMachineAction::DownloadDisc
+            if matches!(app.areas.new_machine.kind, Some(MacNewKind::Linux | MacNewKind::GamingLinux)) =>
+        {
             app.areas.new_machine.source_path.clear();
         }
         NewMachineAction::DownloadDisc
@@ -367,7 +380,7 @@ fn submit_create(app: &mut App) {
     }
 
     match kind {
-        MacNewKind::Windows | MacNewKind::Linux => {
+        MacNewKind::Windows | MacNewKind::Linux | MacNewKind::GamingLinux => {
             let express = kind == MacNewKind::Windows;
             if !express {
                 let (user, password) = st.linux_account_problems();
@@ -398,7 +411,16 @@ fn submit_create(app: &mut App) {
             };
             let file = (!st.source_path.is_empty()).then(|| st.source_path.clone());
             let disk_folder = (!st.place.is_empty()).then(|| st.place.clone());
-            let guest = if kind == MacNewKind::Windows { Guest::Windows } else { st.linux.guest };
+            let guest = match kind {
+                MacNewKind::Windows => Guest::Windows,
+                MacNewKind::GamingLinux => Guest::GamingLinux,
+                _ => st.linux.guest,
+            };
+            let desktop = match kind {
+                MacNewKind::Linux => Some(st.linux.desktop.word().into()),
+                MacNewKind::GamingLinux => Some(Desktop::Weston.word().into()),
+                _ => None,
+            };
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::Install {
                 name: st.name.trim().to_string(),
@@ -410,7 +432,7 @@ fn submit_create(app: &mut App) {
                 cores: Some(st.cores),
                 memory_mb: Some(u64::from(st.ram_gb) * 1024),
                 disk_gb: Some(u64::from(st.disk_gb)),
-                desktop: (kind == MacNewKind::Linux).then(|| st.linux.desktop.word().into()),
+                desktop,
                 windows_express: express,
                 keep_windows_auto_logon: false,
                 windows_sha256: st.windows_disc.approved(),
