@@ -93,6 +93,32 @@ pub fn program_key(key: &str) -> bool {
         || key.strip_prefix("menu:").is_some_and(menu_id)
 }
 
+/// Validates command-line arguments passed to an Osmose program launch (e.g. quoted shared-drive paths).
+pub fn valid_launch_args(args: &str) -> bool {
+    args.len() <= 4096 && !args.chars().any(char::is_control)
+}
+
+/// Formats an Osmose control command for `apps.ctl` / `OPEN_APP`. Plain launches keep the bare key.
+pub fn format_launch_command(key: &str, args: &str) -> Option<String> {
+    if !program_key(key) || !valid_launch_args(args) {
+        return None;
+    }
+    if args.is_empty() {
+        Some(key.to_owned())
+    } else {
+        Some(format!("open:{key}\n{args}"))
+    }
+}
+
+/// Parses an Osmose control command into `(program_key, args)`.
+pub fn parse_launch_command(cmd: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = cmd.strip_prefix("open:") {
+        let (key, args) = rest.split_once('\n')?;
+        return (program_key(key) && !args.is_empty() && valid_launch_args(args)).then_some((key, args));
+    }
+    program_key(cmd).then_some((cmd, ""))
+}
+
 /// First Windows package that retries a failed contiguous Kosmodrom allocation
 /// with the smaller value table. Older guests can still run Osmose.
 pub fn graphics_advice(installed: &str) -> Option<String> {
@@ -165,6 +191,9 @@ fn icon_file(run: &Path, slot: usize) -> std::path::PathBuf {
     run.join(format!("osmose-icon-{}.json", slot % ICON_SLOTS))
 }
 
+pub const MAX_ICON_BASE64: usize = 512 * 1024;
+const MAX_ICON_FILE: u64 = (MAX_ICON_BASE64 + 8 * 1024) as u64;
+
 pub fn remember_icon(
     run: &Path,
     slot: usize,
@@ -174,7 +203,7 @@ pub fn remember_icon(
     data: &str,
 ) -> io::Result<()> {
     if data.is_empty()
-        || data.len() >= 128 * 1024
+        || data.len() >= MAX_ICON_BASE64
         || !data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
     {
         return Err(io::ErrorKind::InvalidData.into());
@@ -204,11 +233,11 @@ pub fn recent_icon(run: &Path, target: &str, name: &str) -> Option<Vec<u8>> {
                 .open(icon_file(run, slot))
                 .ok()?;
             let meta = file.metadata().ok()?;
-            if !meta.is_file() || meta.len() > 132 * 1024 {
+            if !meta.is_file() || meta.len() > MAX_ICON_FILE {
                 return None;
             }
             let mut bytes = Vec::new();
-            file.take(132 * 1024).read_to_end(&mut bytes).ok()?;
+            file.take(MAX_ICON_FILE).read_to_end(&mut bytes).ok()?;
             let icon: WindowIcon = serde_json::from_slice(&bytes).ok()?;
             let exact = !target.is_empty() && by_app == icon.app;
             let file = !exe.is_empty() && by_exe == icon.exe;
@@ -340,7 +369,7 @@ mod tests {
         remember_icon(run, 3, r"C:\B\Editor.exe", "Editor.exe", "Editor", "ZQ==").unwrap();
         assert_eq!(recent_icon(run, r"C:\A\EDITOR.EXE", "Editor").unwrap(), b"d");
         assert!(remember_icon(run, 2, "", "x", "y", "abc\n").is_err());
-        assert!(remember_icon(run, 2, "", "x", "y", &"A".repeat(128 * 1024)).is_err());
+        assert!(remember_icon(run, 2, "", "x", "y", &"A".repeat(MAX_ICON_BASE64)).is_err());
         // Packaged apps match by exact case-insensitive AUMID without colliding on ApplicationFrameHost.exe.
         remember_icon(
             run,
@@ -353,5 +382,16 @@ mod tests {
         .unwrap();
         assert_eq!(recent_icon(run, "aumid:CONTOSO.EDITOR_8WEKYB3D8BBWE!APP", "Unseen App").unwrap(), b"f");
         assert_eq!(recent_icon(run, "aumid:Other.App_8wekyb3d8bbwe!App", "Unseen App"), None);
+    }
+
+    #[test]
+    fn app_windows_launch_command_round_trips_bare_and_with_args() {
+        assert_eq!(format_launch_command("notepad.exe", "").as_deref(), Some("notepad.exe"));
+        assert_eq!(parse_launch_command("notepad.exe"), Some(("notepad.exe", "")));
+        let cmd = format_launch_command("menu:Tools/Editor", r#""Z:\Docs\note.txt""#).unwrap();
+        assert_eq!(parse_launch_command(&cmd), Some(("menu:Tools/Editor", r#""Z:\Docs\note.txt""#)));
+        assert_eq!(format_launch_command("notepad.exe", "bad\nline"), None);
+        assert_eq!(parse_launch_command("open:notepad.exe\n"), None);
+        assert_eq!(parse_launch_command("open:evil.exe\n\"Z:\\a\""), None);
     }
 }

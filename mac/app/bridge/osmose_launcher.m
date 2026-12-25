@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
-// A standalone, fixed executable. No paths, commands or document handlers from the bundle.
+// A standalone, fixed executable. Forwards only its bundle ids and any user-dropped file URLs.
 #import <AppKit/AppKit.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+static const NSUInteger MAX_OPEN_FILES = 16;
 
 static BOOL validID(id text) {
     NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"];
@@ -15,6 +17,7 @@ static BOOL validID(id text) {
 
 static void problem(NSString *message, BOOL obsolete) {
     [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp activate];
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Guesthouse Osmose";
@@ -54,8 +57,8 @@ static BOOL machinePresent(NSString *support, NSString *receipt) {
 }
 
 // Same one-line handoff as instance.rs. Do not start a second GUI just to
-// forward two ids. A test library can only reach its own running instance.
-static BOOL forward(NSString *support, NSString *ids) {
+// forward ids. A test library can only reach its own running instance.
+static BOOL forwardLine(NSString *support, NSString *line) {
     NSString *path = [support stringByAppendingPathComponent:@"Run/app.sock"];
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_len = sizeof addr};
     if (strlcpy(addr.sun_path, path.fileSystemRepresentation, sizeof addr.sun_path) >= sizeof addr.sun_path)
@@ -63,7 +66,7 @@ static BOOL forward(NSString *support, NSString *ids) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return NO;
     int yes = 1;
-    NSData *request = [[NSString stringWithFormat:@"osmose:%@\n", ids] dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *request = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
     BOOL sent = fcntl(fd, F_SETFL, O_NONBLOCK) == 0 &&
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes) == 0 &&
         connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0 &&
@@ -71,6 +74,87 @@ static BOOL forward(NSString *support, NSString *ids) {
     close(fd);
     return sent;
 }
+
+static NSString *openPayloadJSON(NSString *machine, NSString *program, NSArray<NSString *> *files) {
+    NSDictionary *payload = @{@"machine": machine, @"program": program, @"files": files};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!data || data.length > 32 * 1024) return nil;
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+@interface GHOsmoseLauncherDelegate : NSObject <NSApplicationDelegate>
+@property (nonatomic, copy) NSString *machine;
+@property (nonatomic, copy) NSString *program;
+@property (nonatomic, copy) NSString *support;
+@property (nonatomic, copy) NSString *custom;
+@property (nonatomic, strong) NSMutableArray<NSString *> *files;
+@property (nonatomic) BOOL dispatched;
+@end
+
+@implementation GHOsmoseLauncherDelegate
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _files = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (void)application:(NSApplication *)sender openURLs:(NSArray<NSURL *> *)urls {
+    (void)sender;
+    for (NSURL *url in urls) {
+        if (self.files.count >= MAX_OPEN_FILES) break;
+        if (!url.isFileURL) continue;
+        NSString *path = url.path;
+        if (path.length && path.length <= 4096) [self.files addObject:path];
+    }
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    (void)note;
+    if (self.dispatched) return;
+    self.dispatched = YES;
+
+    NSString *flag = @"--osmose";
+    NSString *arg = [NSString stringWithFormat:@"%@:%@", self.machine, self.program];
+    NSString *line = [NSString stringWithFormat:@"osmose:%@", arg];
+
+    if (self.files.count > 0) {
+        NSString *json = openPayloadJSON(self.machine, self.program, self.files);
+        if (json) {
+            flag = @"--osmose-open";
+            arg = json;
+            line = [NSString stringWithFormat:@"osmose-open:%@", json];
+        }
+    }
+
+    if (forwardLine(self.support, line)) exit(0);
+    if (self.custom) {
+        problem(@"Open Guesthouse with this test library first.", NO);
+        exit(1);
+    }
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    NSURL *url = [workspace URLForApplicationWithBundleIdentifier:@"com.ruxn.guesthouse"];
+    if (!url) {
+        problem(@"Open Guesthouse once on this Mac, then try again.", NO);
+        exit(1);
+    }
+    NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
+    // Start Guesthouse silently in the background so only the Windows app window comes to front.
+    config.createsNewApplicationInstance = YES;
+    config.activates = NO;
+    config.hides = YES;
+    config.arguments = @[flag, arg];
+    [workspace openApplicationAtURL:url configuration:config
+                 completionHandler:^(NSRunningApplication *app, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!app || error) problem(@"Could not open Guesthouse.", NO);
+            exit(app && !error ? 0 : 1);
+        });
+    }];
+}
+
+@end
 
 int main(void) {
     @autoreleasepool {
@@ -98,32 +182,15 @@ int main(void) {
             problem(@"This machine or its Osmose shortcuts are no longer in Guesthouse.", YES);
             return 1;
         }
-        NSString *ids = [NSString stringWithFormat:@"%@:%@", machine, program];
-        if (forward(support, ids)) return 0;
-        if (custom) {
-            problem(@"Open Guesthouse with this test library first.", NO);
-            return 1;
-        }
-        NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
-        NSURL *url = [workspace URLForApplicationWithBundleIdentifier:@"com.ruxn.guesthouse"];
-        if (!url) {
-            problem(@"Open Guesthouse once on this Mac, then try again.", NO);
-            return 1;
-        }
-        NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
-        // Start Guesthouse silently in the background so only the Windows app window comes to front.
-        config.createsNewApplicationInstance = YES;
-        config.activates = NO;
-        config.hides = YES;
-        config.arguments = @[@"--osmose", ids];
-        [workspace openApplicationAtURL:url configuration:config
-                     completionHandler:^(NSRunningApplication *app, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!app || error) problem(@"Could not open Guesthouse.", NO);
-                exit(app && !error ? 0 : 1);
-            });
-        }];
-        [NSRunLoop.mainRunLoop run];
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        GHOsmoseLauncherDelegate *delegate = [GHOsmoseLauncherDelegate new];
+        delegate.machine = machine;
+        delegate.program = program;
+        delegate.support = support;
+        delegate.custom = custom;
+        NSApp.delegate = delegate;
+        [NSApp run];
     }
-    return 1;
+    return 0;
 }

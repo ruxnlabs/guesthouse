@@ -807,3 +807,45 @@ fn error_gate_limits_bursts_and_repeated_refusals() {
     // Once the first alert ages out of the 30 s window, a new sheet is allowed again.
     assert!(gate.allow(t0 + Duration::from_secs(30)));
 }
+
+#[test]
+fn app_windows_open_command_passes_document_args_for_builtins_and_verified_start_menu_targets() {
+    assert_eq!(
+        program("open:notepad.exe\n\"Z:\\Docs\\note.txt\""),
+        Some(Request::Launch(Launch::Path {
+            path: "notepad.exe".into(),
+            args: "\"Z:\\Docs\\note.txt\"".into(),
+        }))
+    );
+
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let mut reader = BufReader::new(peer);
+    let cmd = "open:menu:Tools/Editor\n\"Z:\\Docs\\note.txt\"";
+    let mut session = Session::new(socket, program(cmd).unwrap());
+    session.queue_menu_args(cmd);
+    session.start_program(session.pending[0].clone()).unwrap();
+    let ask_apps = control::record(&mut reader, 1024).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ask_apps).unwrap(),
+        json!({"t":"apps","n":1,"icons":false})
+    );
+    let answer = cells::Answer {
+        re: 1,
+        ok: true,
+        error: String::new(),
+        apps: Some(vec![cells::App {
+            id: "Tools/Editor".into(),
+            name: "Editor".into(),
+            target: r"C:\Tools\editor.exe".into(),
+            icon: String::new(),
+            minor: false,
+        }]),
+        icon: None,
+    };
+    assert_eq!(session.launch_from_catalog("Tools/Editor", answer).unwrap(), None);
+    let launched = control::record(&mut reader, 1024).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&launched).unwrap(),
+        json!({"t":"launch","n":2,"path":r"C:\Tools\editor.exe","args":"\"Z:\\Docs\\note.txt\""})
+    );
+}

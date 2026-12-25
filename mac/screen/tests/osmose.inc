@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 // Include inside the local AppKit replay immediately before its final PASS.
 assert([b.title isEqual:@"Windows — Notepad"]);
-for (int side = 32; side <= 64; side *= 2) {
+for (int side = 32; side <= 512; side *= 2) {
     NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
         pixelsWide:side pixelsHigh:side bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
         isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
     NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-    assert(png.length && (windowIcon(png) != nil) == (side == 64));
+    assert(png.length && (windowIcon(png) != nil) == (side >= 64));
 }
 assert(!windowIcon([@"Not an icon" dataUsingEncoding:NSUTF8StringEncoding]));
-puts("Windows title and 64x64 Dock PNG OK");
+puts("Windows title and 64..512px Retina Dock PNG OK");
 // The fixture still claims key-window status and confirmed Windows focus.
 // Events queued before Show Screen must no longer reach the input callbacks.
 NSEvent *late = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint

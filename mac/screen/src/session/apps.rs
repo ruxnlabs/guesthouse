@@ -170,14 +170,18 @@ pub(super) unsafe extern "C" fn targets(ctx: *mut c_void, visible: bool) {
 }
 
 fn program(key: &str) -> Option<Request> {
-    if !control::program_key(key) {
-        return None;
-    }
+    let (key, args) = control::parse_launch_command(key)?;
     let launch = match key.strip_prefix("menu:") {
         Some(id) => Launch::App(id.to_owned()),
-        None => Launch::Path { path: key.into(), args: String::new() },
+        None => Launch::Path { path: key.into(), args: args.to_owned() },
     };
     Some(Request::Launch(launch))
+}
+
+fn menu_args(cmd: &str) -> Option<(String, String)> {
+    let (key, args) = control::parse_launch_command(cmd)?;
+    let id = key.strip_prefix("menu:")?;
+    (!args.is_empty()).then(|| (id.to_owned(), args.to_owned()))
 }
 
 fn text_requests(payload: &str) -> Vec<Request> {
@@ -418,6 +422,7 @@ struct Session {
     ending: Option<Instant>,
     launches: std::collections::HashSet<u64>,
     catalog: HashMap<u64, String>,
+    menu_args: HashMap<String, VecDeque<String>>,
 }
 
 impl Session {
@@ -441,6 +446,13 @@ impl Session {
             ending: None,
             launches: Default::default(),
             catalog: HashMap::new(),
+            menu_args: HashMap::new(),
+        }
+    }
+
+    fn queue_menu_args(&mut self, cmd: &str) {
+        if let Some((id, args)) = menu_args(cmd) {
+            self.menu_args.entry(id).or_default().push_back(args);
         }
     }
 
@@ -520,7 +532,12 @@ impl Session {
                 "This program is no longer in the Windows Start menu. Remove its shortcut in Osmose.",
             ));
         };
-        self.ask(Request::Launch(Launch::App(app.id)))?;
+        let args = self.menu_args.get_mut(id).and_then(VecDeque::pop_front).unwrap_or_default();
+        if !args.is_empty() && !control::packaged_id(&app.id) && !app.target.is_empty() {
+            self.ask(Request::Launch(Launch::Path { path: app.target, args }))?;
+        } else {
+            self.ask(Request::Launch(Launch::App(app.id)))?;
+        }
         Ok(None)
     }
 
@@ -608,11 +625,11 @@ impl Session {
                     if let cells::Change::Added(cell) = change
                         && !cell.popup
                     {
-                        self.ask(Request::Icon { id: cell.id, size: 64 })?;
+                        self.ask(Request::Icon { id: cell.id, size: 256 })?;
                     }
                 }
                 for id in reidentified {
-                    self.ask(Request::Icon { id, size: 64 })?;
+                    self.ask(Request::Icon { id, size: 256 })?;
                 }
             }
             GuestMessage::Desktop(kind) => {
@@ -643,7 +660,7 @@ impl Session {
                         update(s, json!({"error":error}));
                     }
                 } else if let Some((id, pid)) = self.icons.take(a.re, &self.model) {
-                    if let Some(icon) = a.icon.filter(|i| a.ok && i.len() < 128 * 1024) {
+                    if let Some(icon) = a.icon.filter(|i| a.ok && i.len() < control::MAX_ICON_BASE64) {
                         if let (Some(cell), Some(launch)) = (self.model.get(&id), &s.machine.launch) {
                             static SLOT: std::sync::atomic::AtomicUsize =
                                 std::sync::atomic::AtomicUsize::new(0);
@@ -773,6 +790,7 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                             // The controller starts a new session after the old one exits.
                             reopen = Some(key);
                         } else {
+                            sess.queue_menu_args(&key);
                             sess.launch(req, paused)?;
                             update(&s, json!({"activate":true}));
                         }
@@ -781,7 +799,9 @@ fn controller(s: Arc<ScreenSession>, run: PathBuf, rx: mpsc::Receiver<Event>, tx
                         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
                         epoch += 1;
                         reader(socket.try_clone()?, epoch, tx.clone());
-                        session = Some(Session::new(socket, req));
+                        let mut sess = Session::new(socket, req);
+                        sess.queue_menu_args(&key);
+                        session = Some(sess);
                         let _ = std::fs::write(&active, b"");
                         s.use_metal.store(true, Ordering::Release);
                         s.apps.store(true, Ordering::Release);

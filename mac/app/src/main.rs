@@ -121,7 +121,7 @@ mod mac_main {
             msg_tx.clone(),
             running_count.clone(),
         );
-        if opts.osmose.is_some() {
+        if opts.pending_osmose().is_some() {
             shell.hide_app();
         }
         let initial = app.build_model();
