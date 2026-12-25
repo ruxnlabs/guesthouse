@@ -186,6 +186,7 @@ struct _RUXNWDDM_KOSM {
 	ULONG helper_version;
 	ULONG helper_epoch;
 	BOOLEAN pages_enabled;
+	BOOLEAN irq_armed;
 	ULONG open_serial;
 	ULONG region_serial;
 	volatile LONG gone;
