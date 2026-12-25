@@ -136,20 +136,32 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
     // SAFETY: CoreFoundation owns the returned bundle; no reference is kept.
     unsafe { CFBundleGetMainBundle() };
 
-    // Redirect Metal's shader, modules, and gpuarchiver caches into the per-VM `cache_real/metal-cache`
-    // directory strictly BEFORE `MTLCreateSystemDefaultDevice()` so the Seatbelt profile needs ZERO
-    // rules (no read, no write, no `file-issue-extension`) anywhere under `<DARWIN_USER_CACHE_DIR>`.
-    let metal_per_vm_cache = cache_real.join("metal-cache");
+    // Redirect Metal's shader, modules, and gpuarchiver caches strictly BEFORE
+    // `MTLCreateSystemDefaultDevice()`: inside `cache_real/metal-cache` on internal volumes, or
+    // in `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host/machines/<vm>/metal-cache` when
+    // `cache_real` resides on an external volume (`/Volumes/*`).
+    let probe_vm_id = format!("probe-{}", std::process::id());
+    let metal_per_vm_cache = guesthouse_pvg_host::sandbox::metal_shader_cache_dir(&cache_real, &probe_vm_id);
     let redirected = guesthouse_pvg_host::sandbox::redirect_metal_shader_cache(&metal_per_vm_cache);
-    let writable = vec![cache_real.clone()];
+    let metal_cache_real =
+        fs::canonicalize(&metal_per_vm_cache).unwrap_or_else(|_| metal_per_vm_cache.clone());
+    let mut writable = vec![cache_real.clone()];
+    let separate_metal_cache = redirected && !metal_cache_real.starts_with(&cache_real);
+    if separate_metal_cache {
+        writable.push(metal_cache_real.clone());
+    }
     let darwin_cache = darwin_user_cache_dir().expect("Darwin user cache dir");
     let gpuarchiver_dir = darwin_cache.join("com.apple.gpuarchiver");
     let metal_cache_dir = darwin_cache.join("com.apple.metal");
     let metalfe_cache_dir = darwin_cache.join("com.apple.metalfe");
+    let sibling_metal_cache =
+        darwin_cache.join("com.ruxn.guesthouse.pvg-host/machines/sibling-vm/metal-cache");
     fs::create_dir_all(&gpuarchiver_dir).unwrap();
     let _ = fs::create_dir_all(&metal_cache_dir);
     let _ = fs::create_dir_all(&metalfe_cache_dir);
+    let _ = fs::create_dir_all(&sibling_metal_cache);
     let gpuarchiver_real = fs::canonicalize(&gpuarchiver_dir).unwrap();
+    let sibling_real = fs::canonicalize(&sibling_metal_cache).unwrap_or(sibling_metal_cache);
     let extension_only = if redirected { Vec::new() } else { vec![gpuarchiver_real.clone()] };
 
     // Enter pvg-host's Seatbelt sandbox with ONLY `writable` (per-VM) writable.
@@ -190,6 +202,11 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
         refused(fs::read_dir(&gpuarchiver_real)),
         "direct listing of com.apple.gpuarchiver must be denied"
     );
+    assert!(
+        refused(fs::write(sibling_real.join("poison.bin"), b"x")),
+        "write to sibling VM metal-cache must be denied"
+    );
+    assert!(refused(fs::read_dir(&sibling_real)), "listing sibling VM metal-cache must be denied");
 
     // When `MTLSetShaderCachePath` redirected Metal caches to `cache_real/metal-cache`, even
     // `sandbox_extension_issue_file` on `<DARWIN_USER_CACHE_DIR>/com.apple.gpuarchiver` is denied.
@@ -285,16 +302,19 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
         "Metal device, shader compilation, GPU rendering, and MTL4 archive must work under pvg_host sandbox",
     );
     if redirected {
-        let entries = fs::read_dir(&metal_per_vm_cache)
-            .expect("list per-VM metal-cache")
-            .filter_map(Result::ok)
-            .count();
+        let entries =
+            fs::read_dir(&metal_cache_real).expect("list per-VM metal-cache").filter_map(Result::ok).count();
         assert!(entries > 0, "per-VM metal-cache must receive Metal cache entries when redirected");
     }
-    println!("T-JAIL-PVG Metal probe PASS (redirected={redirected}): {probe_info}");
+    println!(
+        "T-JAIL-PVG Metal probe PASS (redirected={redirected}, separate={separate_metal_cache}): {probe_info}"
+    );
 
-    // Clean up inside cache dir (parent dir removal happens from unconfined parent or OS tmp).
+    // Clean up inside cache dirs (parent dir removal happens from unconfined parent or OS tmp).
     let _ = fs::remove_dir_all(&cache_real);
+    if separate_metal_cache {
+        let _ = fs::remove_dir_all(&metal_cache_real);
+    }
 }
 
 fn control_cmd(control: &Path, line: &str) -> String {
