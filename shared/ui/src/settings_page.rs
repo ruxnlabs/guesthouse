@@ -208,7 +208,21 @@ fn mac_rows(prefs: &MacSettingsVm, cx: &PageCx) -> Vec<Div> {
         segmented("st-quit", &quits.map(|(_, label)| label), Some(prefs.quit_behavior), true, cx.p, |n| {
             cx.on(mac(MacUiAction::SetQuitBehavior(quits[n].0)))
         });
+    let login_note = if prefs.start_at_login_note.is_empty() {
+        "Opens Guesthouse at login so machines marked Start With This Mac can boot."
+    } else {
+        prefs.start_at_login_note.as_str()
+    };
+    let notify_btn = button("st-notify", "Open Settings…", true, mac(MacUiAction::ToggleNotifications), cx);
     vec![
+        switch(
+            "st-login",
+            "Start Guesthouse at Login",
+            login_note,
+            prefs.start_at_login,
+            mac(MacUiAction::ToggleStartAtLogin),
+            cx,
+        ),
         switch(
             "st-menubar",
             "Menu Bar Item",
@@ -217,13 +231,11 @@ fn mac_rows(prefs: &MacSettingsVm, cx: &PageCx) -> Vec<Div> {
             mac(MacUiAction::ToggleMenuBarItem),
             cx,
         ),
-        switch(
-            "st-notify",
+        setting_row(
             "Notifications",
-            "When a machine starts, installs or stops in the background.",
-            prefs.notifications,
-            mac(MacUiAction::ToggleNotifications),
-            cx,
+            "Managed in macOS System Settings for background starts, installs and stops.",
+            notify_btn,
+            cx.p,
         ),
         switch(
             "st-shortcuts",
@@ -316,8 +328,14 @@ fn files_and_tools(cx: &PageCx) -> Section {
         let show = button("st-folder", "Show in Finder", known, mac(MacUiAction::ShowMachinesInFinder), cx);
         rows = rows.child(setting_row("Machines Folder", &prefs.machines_folder, show, p));
         if let Some(path) = &prefs.guesthouse_vm_path {
-            let copy = button("st-cli", "Copy PATH Command", true, mac(MacUiAction::CopyCliPath), cx);
-            rows = rows.child(setting_row("Command-Line Tool", path, copy, p));
+            let cli_controls = div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(6.0))
+                .child(button("st-cli", "Copy Path", true, mac(MacUiAction::CopyCliPath), cx))
+                .child(button("st-cli-link", "Install CLI", true, mac(MacUiAction::InstallCliSymlink), cx));
+            rows = rows.child(setting_row("Command-Line Tool", path, cli_controls.into_any_element(), p));
         }
     }
     let config = &model.settings.mcp_config_json;

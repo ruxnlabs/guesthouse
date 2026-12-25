@@ -32,7 +32,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
     };
     let (mode_short, mode_long) = match m.network.mode {
         NetworkMode::Nat => (
-            "Guest shares this Mac's internet connection via QEMU user-mode NAT.".into(),
+            "Guest shares this Mac's internet connection via built-in NAT.".into(),
             "Inbound access from the Mac uses Port Forwards below.".into(),
         ),
         NetworkMode::None => ("No network interface attached to this machine.".into(), String::new()),

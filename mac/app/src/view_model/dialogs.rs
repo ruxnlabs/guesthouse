@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared Settings, About, Report, Shortcuts, App Log, and Mac Settings extras mapping.
 
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use guesthouse_core::tools;
 use guesthouse_ui::areas::dialogs::{
     AboutVm, DialogsArea, DialogsSheet, LogVm, MacSettingsVm, ReportSheetVm, ShortcutsVm,
 };
@@ -11,6 +13,7 @@ use crate::actions::dialogs::DialogsState;
 use crate::app::App;
 use crate::app::palette::tab_keys;
 use crate::shell::prefs::QuitBehavior;
+use crate::shell::{BundleInfo, LoginItemStatus};
 
 /// The app's icon, for About. Its file is made for 1024 pixels, and shrunk from that it looks rough,
 /// so this one asks to be drawn at about the size it shows at.
@@ -57,7 +60,17 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
         app.agent_error.clone().unwrap_or_else(|| "Connecting…".to_string())
     };
 
+    let login_status = app.shell.login_item_status();
+    let start_at_login_note = match login_status {
+        LoginItemStatus::NeedsApproval => {
+            "Approve Guesthouse in System Settings → General → Login Items.".to_string()
+        }
+        _ => "Opens Guesthouse at login so machines marked Start With This Mac can boot.".to_string(),
+    };
+
     area.mac_settings = Some(MacSettingsVm {
+        start_at_login: login_status != LoginItemStatus::Disabled,
+        start_at_login_note,
         menu_bar_item: app.prefs.show_in_menu_bar,
         quit_behavior: quit_idx,
         notifications: true,
@@ -66,8 +79,29 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
         machines_folder: app.support_dir.to_string_lossy().into_owned(),
         vmm_status: format!("Resolved: {vmm_found}"),
         agent_route: agent_line,
-        guesthouse_vm_path: Some(bundle.exe_path),
+        guesthouse_vm_path: Some(resolved_cli_path(&bundle).to_string_lossy().into_owned()),
     });
+}
+
+/// Resolves the bundled `guesthouse-vm` helper binary path (`Contents/Helpers/guesthouse-vm`).
+pub fn resolved_cli_path(bundle: &BundleInfo) -> PathBuf {
+    if !bundle.exe_path.is_empty()
+        && let Some(helpers) = tools::helpers_beside(Path::new(&bundle.exe_path))
+    {
+        return helpers.join("guesthouse-vm");
+    }
+    if !bundle.bundle_path.is_empty() && bundle.bundle_path.ends_with(".app") {
+        return PathBuf::from(&bundle.bundle_path).join("Contents/Helpers/guesthouse-vm");
+    }
+    if !bundle.exe_path.is_empty()
+        && let Some(dir) = Path::new(&bundle.exe_path).parent()
+    {
+        let sibling = dir.join("guesthouse-vm");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vm")
 }
 
 /// The keys the window takes (`shared/ui/src/view/keys.rs`): each what it does, then the keys. The

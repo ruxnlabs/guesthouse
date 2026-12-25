@@ -41,6 +41,15 @@ pub enum AgentRegistration {
     Failed(String),
 }
 
+/// Registration status of `SMAppService.mainAppService` ("Start Guesthouse at Login").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoginItemStatus {
+    #[default]
+    Disabled,
+    Enabled,
+    NeedsApproval,
+}
+
 /// Item serialized into the native NSStatusItem menu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MenuBarItem {
@@ -81,6 +90,7 @@ pub trait Shell: Send + Sync {
     fn show_in_finder(&self, path: &str);
     fn move_to_trash(&self, path: &str) -> bool;
     fn open_url(&self, url: &str);
+    fn copy_to_clipboard(&self, text: &str) -> bool;
     fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()>;
     fn activate_app(&self);
     fn activate_pid(&self, _pid: u32) -> bool {
@@ -94,6 +104,8 @@ pub trait Shell: Send + Sync {
 
     fn register_launch_agent(&self) -> AgentRegistration;
     fn unregister_launch_agent(&self) -> Result<(), String>;
+    fn login_item_status(&self) -> LoginItemStatus;
+    fn set_login_item(&self, enabled: bool) -> Result<LoginItemStatus, String>;
     /// Whether macOS can check the process against the agent's signing rule, and it passes. It
     /// cannot for an agent whose program file was deleted or replaced (`agent_left`).
     fn agent_checks_out(&self, pid: i32) -> bool;

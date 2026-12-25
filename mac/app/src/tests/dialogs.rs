@@ -218,3 +218,62 @@ fn menu_bar_items_carry_name_state_and_pause_continue_actions() {
     let names: Vec<&str> = ops.iter().filter_map(|v| v["op"].as_str()).collect();
     assert_eq!(names, ["pause", "continue", "shutdown"]);
 }
+
+#[test]
+fn mac_settings_login_item_notifications_cli_copy_and_nat_copy() {
+    use crate::actions::dialogs::install_cli_symlink;
+    use crate::shell::LoginItemStatus;
+    use guesthouse_ui::areas::dialogs::MacUiAction;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+
+    // Start Guesthouse at Login toggles through SMAppService seam.
+    let settings = app.build_model().areas.dialogs.mac_settings.unwrap();
+    assert!(!settings.start_at_login);
+    assert_eq!(
+        settings.guesthouse_vm_path.as_deref(),
+        Some("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vm")
+    );
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::ToggleStartAtLogin)));
+    assert_eq!(*shell.login_item_state.lock().unwrap(), LoginItemStatus::Enabled);
+    assert!(app.build_model().areas.dialogs.mac_settings.unwrap().start_at_login);
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::ToggleStartAtLogin)));
+    assert_eq!(*shell.login_item_state.lock().unwrap(), LoginItemStatus::Disabled);
+
+    // Notifications opens macOS System Settings Notifications pane.
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::ToggleNotifications)));
+    assert_eq!(
+        *shell.urls.lock().unwrap(),
+        ["x-apple.systempreferences:com.apple.Notifications-Settings.extension"]
+    );
+
+    // CopyCliPath copies Contents/Helpers/guesthouse-vm to pasteboard.
+    send(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::CopyCliPath)));
+    assert_eq!(
+        *shell.copied_text.lock().unwrap(),
+        ["/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vm"]
+    );
+
+    // CLI symlink helper links cleanly, updates an existing symlink, and refuses to overwrite a regular file.
+    let bin_dir = tmp.path().join("local-bin");
+    let fake_cli = tmp.path().join("guesthouse-vm");
+    assert!(install_cli_symlink(&fake_cli, &bin_dir).is_err(), "missing binary fails");
+    std::fs::write(&fake_cli, b"#!/bin/sh\n").unwrap();
+    let link = install_cli_symlink(&fake_cli, &bin_dir).unwrap();
+    assert_eq!(std::fs::read_link(&link).unwrap(), fake_cli);
+    let fake_cli2 = tmp.path().join("guesthouse-vm-2");
+    std::fs::write(&fake_cli2, b"#!/bin/sh\n").unwrap();
+    let link2 = install_cli_symlink(&fake_cli2, &bin_dir).unwrap();
+    assert_eq!(std::fs::read_link(&link2).unwrap(), fake_cli2);
+    std::fs::remove_file(&link2).unwrap();
+    std::fs::write(&link2, b"user binary").unwrap();
+    assert!(install_cli_symlink(&fake_cli, &bin_dir).is_err(), "must not clobber regular file");
+
+    // NAT copy no longer mentions QEMU user-mode NAT.
+    let net = app.build_model().machines[0].areas.network.network.clone().unwrap();
+    assert!(!net.mode_short.contains("QEMU"), "stale copy: {}", net.mode_short);
+    assert!(net.mode_short.contains("built-in NAT"), "unexpected copy: {}", net.mode_short);
+}

@@ -240,6 +240,16 @@ fn act_mac(app: &mut App, action: MacUiAction) {
                 PowerAsk::ForceOff => app.force_off_machine(&id),
             }
         }
+        MacUiAction::ToggleStartAtLogin => {
+            let enable = app.shell.login_item_status() == crate::shell::LoginItemStatus::Disabled;
+            match app.shell.set_login_item(enable) {
+                Ok(crate::shell::LoginItemStatus::NeedsApproval) => {
+                    app.set_toast("Approve Guesthouse in System Settings → General → Login Items", false);
+                }
+                Ok(_) => {}
+                Err(e) => app.set_toast(format!("Could not update Login Item: {e}"), true),
+            }
+        }
         MacUiAction::ToggleMenuBarItem => {
             app.prefs.show_in_menu_bar = !app.prefs.show_in_menu_bar;
             app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
@@ -254,7 +264,7 @@ fn act_mac(app: &mut App, action: MacUiAction) {
             app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
         }
         MacUiAction::ToggleNotifications => {
-            app.set_toast("Notifications are managed in macOS System Settings", false);
+            app.shell.open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension");
         }
         MacUiAction::ToggleShortcutsToGuest => {
             app.prefs.shortcuts_on_focus = !app.prefs.shortcuts_on_focus;
@@ -276,10 +286,64 @@ fn act_mac(app: &mut App, action: MacUiAction) {
             app.shell.show_in_finder(&app.support_dir.to_string_lossy());
         }
         MacUiAction::CopyCliPath => {
-            let exe = app.shell.bundle_info().exe_path;
-            app.set_toast(format!("CLI path: {exe}"), false);
+            let cli = crate::view_model::dialogs::resolved_cli_path(&app.shell.bundle_info());
+            let cli_str = cli.to_string_lossy().into_owned();
+            if app.shell.copy_to_clipboard(&cli_str) {
+                app.set_toast("Copied guesthouse-vm path to clipboard", false);
+            } else {
+                app.set_toast(format!("CLI path: {cli_str}"), true);
+            }
+        }
+        MacUiAction::InstallCliSymlink => {
+            let cli = crate::view_model::dialogs::resolved_cli_path(&app.shell.bundle_info());
+            let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+                app.set_toast("Could not determine home folder for ~/.local/bin", true);
+                return;
+            };
+            let bin_dir = PathBuf::from(home).join(".local/bin");
+            match install_cli_symlink(&cli, &bin_dir) {
+                Ok(link) => {
+                    let in_path = std::env::var_os("PATH")
+                        .map(|p| std::env::split_paths(&p).any(|entry| entry == bin_dir))
+                        .unwrap_or(false);
+                    if in_path {
+                        app.set_toast(format!("Linked {}", link.display()), false);
+                    } else {
+                        app.set_toast(
+                            format!("Linked {} (add ~/.local/bin to PATH)", link.display()),
+                            false,
+                        );
+                    }
+                }
+                Err(e) => app.set_toast(e, true),
+            }
         }
     }
+}
+
+/// Links `<link_dir>/guesthouse-vm -> target` without requiring administrator privileges.
+/// Refuses to overwrite an existing non-symlink file.
+pub fn install_cli_symlink(target: &std::path::Path, link_dir: &std::path::Path) -> Result<PathBuf, String> {
+    if !target.is_file() {
+        return Err(format!("guesthouse-vm was not found at {}", target.display()));
+    }
+    std::fs::create_dir_all(link_dir)
+        .map_err(|e| format!("Cannot create {}: {e}", link_dir.display()))?;
+    let link = link_dir.join("guesthouse-vm");
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::remove_file(&link)
+                .map_err(|e| format!("Cannot update symlink {}: {e}", link.display()))?;
+        }
+        Ok(_) => {
+            return Err(format!("Refusing to replace existing file at {}", link.display()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect {}: {e}", link.display())),
+    }
+    std::os::unix::fs::symlink(target, &link)
+        .map_err(|e| format!("Cannot link {}: {e}", link.display()))?;
+    Ok(link)
 }
 
 pub fn set_field(app: &mut App, field: DialogsField, value: String) {

@@ -229,6 +229,21 @@ void gh_mac_open_url(const char *url) {
     });
 }
 
+bool gh_mac_copy_text(const char *text) {
+    if (!text) return false;
+    NSString *str = [NSString stringWithUTF8String:text];
+    if (!str) return false;
+    __block BOOL ok = NO;
+    void (^copy)(void) = ^{
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        ok = [pb setString:str forType:NSPasteboardTypeString];
+    };
+    if (NSThread.isMainThread) copy();
+    else dispatch_sync(dispatch_get_main_queue(), copy);
+    return ok;
+}
+
 void gh_mac_activate_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
 #pragma clang diagnostic push
