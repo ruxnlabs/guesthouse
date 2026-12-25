@@ -38,13 +38,15 @@ use window::UiClick;
 
 pub struct X11Screen {
     pub(super) session: ScreenSession,
+    /// Above `conn`, as fields are dropped in order: its swapchain and surface use the connection
+    /// until they are gone.
+    vulkan: VulkanPresenter,
     pub(super) conn: XCBConnection,
     pub(super) root: Window,
     pub(super) window: Window,
     pub(super) atoms: X11Atoms,
     pub(super) input: X11Input,
     clip: X11ClipboardDnd,
-    vulkan: VulkanPresenter,
     painter: Painter,
     loop_handle: LoopHandle<'static, Self>,
     socket_fd_token: Option<RegistrationToken>,
