@@ -424,8 +424,9 @@ fn remove_client(
     fd: RawFd,
     target: &InputTarget<'_>,
 ) {
-    if let Some(client) = clients.remove(&fd) {
+    if let Some(mut client) = clients.remove(&fd) {
         let _ = poller.deregister(fd);
+        client.disconnect_gamepads(target);
         target.let_go(client.held);
     }
 }
@@ -502,8 +503,9 @@ fn control_loop(
         }
     }
 
-    for (fd, client) in clients {
+    for (fd, mut client) in clients {
         let _ = poller.deregister(fd);
+        client.disconnect_gamepads(&target);
         target.let_go(client.held);
     }
 }

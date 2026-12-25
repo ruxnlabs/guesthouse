@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::traits::VmmInputEvent;
+use crate::traits::{VmmGamepadState, VmmInputEvent};
 
 /// Maximum number of event objects permitted in one `{"op": "send_input"}` JSON-RPC request.
 pub const MAX_INPUT_EVENTS_PER_RPC: usize = 128;
@@ -352,4 +352,43 @@ pub fn parse_send_input_events(req: &Value) -> Result<Vec<VmmInputEvent>, String
         }
     }
     Ok(out)
+}
+
+/// Parse and validate `{"op": "gamepad", "pad": 0..3, "connected": bool, ...}` into [`VmmGamepadState`].
+pub fn parse_gamepad_state(req: &Value) -> Result<VmmGamepadState, String> {
+    let Some(pad_raw) = req.get("pad").and_then(Value::as_u64) else {
+        return Err("missing integer 'pad' (0..3)".to_string());
+    };
+    if pad_raw >= 4 {
+        return Err(format!("'pad' {pad_raw} out of range 0..3"));
+    }
+    let Some(connected) = req.get("connected").and_then(Value::as_bool) else {
+        return Err("missing boolean 'connected'".to_string());
+    };
+    if !connected {
+        return Ok(VmmGamepadState { pad: pad_raw as u8, connected: false, ..Default::default() });
+    }
+    let u16_opt = |field: &str| -> Result<u16, String> {
+        let Some(v) = req.get(field) else { return Ok(0) };
+        v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| format!("invalid u16 '{field}'"))
+    };
+    let u8_opt = |field: &str| -> Result<u8, String> {
+        let Some(v) = req.get(field) else { return Ok(0) };
+        v.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or_else(|| format!("invalid u8 '{field}'"))
+    };
+    let i16_opt = |field: &str| -> Result<i16, String> {
+        let Some(v) = req.get(field) else { return Ok(0) };
+        v.as_i64().and_then(|n| i16::try_from(n).ok()).ok_or_else(|| format!("invalid i16 '{field}'"))
+    };
+    Ok(VmmGamepadState {
+        pad: pad_raw as u8,
+        connected: true,
+        buttons: u16_opt("buttons")?,
+        lt: u8_opt("lt")?,
+        rt: u8_opt("rt")?,
+        lx: i16_opt("lx")?,
+        ly: i16_opt("ly")?,
+        rx: i16_opt("rx")?,
+        ry: i16_opt("ry")?,
+    })
 }

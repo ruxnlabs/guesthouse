@@ -457,6 +457,7 @@ impl RealSteps<'_> {
         let label = match self.setup.guest {
             Guest::Windows => {
                 let language = setting(&folder, "installer_language");
+                let win_keyboard = crate::keyboard_layout::mac_windows_layout();
                 let answers_data = windows::Answers {
                     account: &account,
                     password: &secret,
@@ -464,6 +465,7 @@ impl RealSteps<'_> {
                     edition: if express { "" } else { windows::EDITION },
                     ui_language: language.as_deref(),
                     time_zone: Some(windows::host_time_zone()),
+                    keyboard_locale: win_keyboard.map(|k| k.input_locale),
                     lean: self.setup.lean,
                 };
                 let text = if express {

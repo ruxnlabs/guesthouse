@@ -924,4 +924,22 @@ mod tests {
         }
         assert_eq!(unsafe { gh_screen_test_rgha_edr_and_metal() }, 0);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_metalfx_spatial_upscaler_passes() {
+        assert_eq!(unsafe { crate::ffi::gh_screen_test_metalfx() }, 0);
+    }
+
+    #[test]
+    fn metalfx_prefers_metal_route_in_auto_mode_and_respects_force_layer() {
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, true, RouteOverride::Auto),
+            PresentRoute::MetalLayer
+        );
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, true, RouteOverride::ForceLayer),
+            PresentRoute::ZeroBlitLayer
+        );
+    }
 }

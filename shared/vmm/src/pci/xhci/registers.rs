@@ -115,6 +115,9 @@ impl PciDevice for XhciPci {
             OP_CONFIG => u64::from(st.config),
             x if (PORT_REGS_BASE..PORT_REGS_END).contains(&x) => {
                 let idx = ((x - PORT_REGS_BASE) / PORT_REGS_STRIDE) as usize;
+                if idx >= st.port_count() {
+                    return 0;
+                }
                 let off = (x - PORT_REGS_BASE) % PORT_REGS_STRIDE;
                 match off {
                     PORT_OFF_PORTSC => u64::from(st.ports[idx].portsc),
@@ -227,6 +230,9 @@ impl PciDevice for XhciPci {
             OP_CONFIG => st.config = (val as u32) & 0xff,
             x if (PORT_REGS_BASE..PORT_REGS_END).contains(&x) => {
                 let idx = ((x - PORT_REGS_BASE) / PORT_REGS_STRIDE) as usize;
+                if idx >= st.port_count() {
+                    return;
+                }
                 let off = (x - PORT_REGS_BASE) % PORT_REGS_STRIDE;
                 if off == PORT_OFF_PORTSC {
                     let w = val as u32;

@@ -677,6 +677,34 @@ try { Add-Type -TypeDefinition $code -Language CSharp } catch { Write-AgentLog (
                 cached_kib = [uint64]$res[3]
             }
         }
+        'set_keyboard_layout' {
+            $tip = [string]$req.input_locale
+            $klid = [string]$req.klid
+            $tag = [string]$req.tag
+            if ($tip -notmatch '^[0-9a-fA-F]{4}:[0-9a-fA-F]{8}$' -or $klid -notmatch '^[0-9a-fA-F]{8}$') {
+                return @{ ok = $false; error = 'Invalid Windows keyboard layout identifier.' }
+            }
+            try {
+                if ($tag -match '^[A-Za-z]{2,3}-[A-Za-z]{2,4}$') {
+                    $list = Get-WinUserLanguageList -ErrorAction SilentlyContinue
+                    if ($list) {
+                        $entry = $list | Where-Object { $_.LanguageTag -eq $tag } | Select-Object -First 1
+                        if (-not $entry) {
+                            $entry = New-WinUserLanguageList -Language $tag | Select-Object -First 1
+                            $list.Add($entry)
+                        }
+                        if ($entry -and -not ($entry.InputMethodTips -contains $tip)) {
+                            $entry.InputMethodTips.Insert(0, $tip)
+                        }
+                        Set-WinUserLanguageList $list -Force -ErrorAction SilentlyContinue | Out-Null
+                    }
+                }
+                Set-WinDefaultInputMethodOverride -InputTip $tip -ErrorAction SilentlyContinue | Out-Null
+                return @{ ok = $true; input_locale = $tip; klid = $klid }
+            } catch {
+                return @{ ok = $false; error = $_.Exception.Message }
+            }
+        }
         default { return @{ ok = $false; error = "Unknown operation: $op" } }
     }
 }

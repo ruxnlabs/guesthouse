@@ -56,6 +56,9 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
                    cbCtx:(void * _Nullable)cbCtx;
 - (void)setMetalCursorEnabled:(BOOL)enabled;
 - (BOOL)metalCursorEnabled;
+- (void)setMetalFXEnabled:(BOOL)enabled;
+- (BOOL)metalFXEnabled;
+- (BOOL)metalFXActive;
 - (void)updateCursorGlyphWidth:(uint32_t)w height:(uint32_t)h hotX:(uint32_t)hx hotY:(uint32_t)hy bgra:(const uint8_t * _Nullable)pixels bytes:(size_t)len;
 - (void)updateCursorPositionX:(int32_t)x y:(int32_t)y shown:(BOOL)shown;
 - (void)clear;

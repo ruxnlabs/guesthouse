@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::input::parse_send_input_events;
+use super::input::{parse_gamepad_state, parse_send_input_events};
 use crate::os::OwnedObject;
 use crate::traits::VmControlTarget;
 
@@ -96,6 +96,10 @@ pub fn dispatch_rpc_with_fd(
         "send_input" => match parse_send_input_events(req) {
             Ok(events) if events.is_empty() => (json!({"ok": true}), false),
             Ok(events) => ok_or_err(target.send_input(&events)),
+            Err(err) => (json!({"ok": false, "error": err}), false),
+        },
+        "gamepad" => match parse_gamepad_state(req) {
+            Ok(state) => ok_or_err(target.send_gamepad(state)),
             Err(err) => (json!({"ok": false, "error": err}), false),
         },
         "blockstats" => (target.block_stats().to_rpc_json(), false),
@@ -211,6 +215,13 @@ mod tests {
 
     struct MockTarget {
         power: Option<Mutex<PowerState>>,
+        gamepads: Mutex<Vec<crate::traits::VmmGamepadState>>,
+    }
+
+    impl MockTarget {
+        fn new(power: Option<PowerState>) -> Self {
+            Self { power: power.map(Mutex::new), gamepads: Mutex::new(Vec::new()) }
+        }
     }
 
     impl VmControlTarget for MockTarget {
@@ -231,6 +242,10 @@ mod tests {
         }
         fn quit(&self) {}
         fn send_key(&self, _qcode: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_gamepad(&self, state: crate::traits::VmmGamepadState) -> Result<(), String> {
+            self.gamepads.lock().unwrap().push(state);
             Ok(())
         }
         fn block_stats(&self) -> BlockStats {
@@ -263,7 +278,7 @@ mod tests {
 
     #[test]
     fn power_state_rpc_validates_partial_updates_and_status_inclusion() {
-        let unsupported = MockTarget { power: None };
+        let unsupported = MockTarget::new(None);
         let (st_no_power, quit) = dispatch_rpc(&json!({"op": "status"}), &unsupported);
         assert!(!quit);
         assert_eq!(st_no_power["ok"], true);
@@ -272,7 +287,7 @@ mod tests {
         let (err_reply, _) = dispatch_rpc(&json!({"op": "power_state", "ac_online": false}), &unsupported);
         assert_eq!(err_reply["ok"], false);
 
-        let target = MockTarget { power: Some(Mutex::new(PowerState::default())) };
+        let target = MockTarget::new(Some(PowerState::default()));
         let (st, _) = dispatch_rpc(&json!({"op": "status"}), &target);
         assert_eq!(st["ok"], true);
         assert_eq!(st["power_state"], json!(PowerState::default()));
@@ -321,5 +336,106 @@ mod tests {
             assert!(!quit);
             assert_eq!(bad_rep["ok"], false, "expected rejection for {bad}");
         }
+    }
+
+    #[test]
+    fn gamepad_rpc_parses_valid_and_rejects_invalid() {
+        let target = MockTarget::new(None);
+        let (rep, quit) = dispatch_rpc(
+            &json!({
+                "op": "gamepad",
+                "pad": 1,
+                "connected": true,
+                "buttons": 0x1055,
+                "lx": -12000,
+                "ly": 32767,
+                "rx": 1234,
+                "ry": -32768,
+                "lt": 200,
+                "rt": 255
+            }),
+            &target,
+        );
+        assert!(!quit);
+        assert_eq!(rep["ok"], true);
+        let got = target.gamepads.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0],
+            crate::traits::VmmGamepadState {
+                pad: 1,
+                connected: true,
+                buttons: 0x1055,
+                lt: 200,
+                rt: 255,
+                lx: -12000,
+                ly: 32767,
+                rx: 1234,
+                ry: -32768,
+            }
+        );
+        drop(got);
+
+        for bad in [
+            json!({"op": "gamepad", "pad": 4, "connected": true}),
+            json!({"op": "gamepad", "pad": -1, "connected": true}),
+            json!({"op": "gamepad", "pad": 0, "connected": "yes"}),
+            json!({"op": "gamepad", "pad": 0, "connected": true, "buttons": 70000}),
+            json!({"op": "gamepad", "pad": 0, "connected": true, "lx": 40000}),
+            json!({"op": "gamepad", "pad": 0, "connected": true, "lt": 256}),
+        ] {
+            let (bad_rep, quit) = dispatch_rpc(&bad, &target);
+            assert!(!quit);
+            assert_eq!(bad_rep["ok"], false, "expected rejection for {bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gamepad_disconnects_on_control_client_eof() {
+        use std::io::{BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("gh-vmm-gp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("vmm.sock");
+
+        let target = Arc::new(MockTarget::new(None));
+        let mut srv = crate::control::ControlServer::start(
+            sock.clone(),
+            Arc::clone(&target) as Arc<dyn VmControlTarget>,
+        )
+        .unwrap();
+
+        {
+            let mut client = UnixStream::connect(&sock).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            writeln!(client, "{}", json!({"op": "gamepad", "pad": 2, "connected": true, "buttons": 1}))
+                .unwrap();
+            let mut reader = BufReader::new(&client);
+            let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 4096).unwrap().unwrap();
+            assert!(line.contains("\"ok\":true"), "unexpected reply: {line}");
+        }
+
+        // Wait briefly for server to notice client EOF and unplug pad 2.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = target.gamepads.lock().unwrap().clone();
+            if events.len() >= 2 {
+                assert_eq!(events[0].pad, 2);
+                assert!(events[0].connected);
+                assert_eq!(events[1].pad, 2);
+                assert!(!events[1].connected);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for gamepad unplug on EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        srv.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

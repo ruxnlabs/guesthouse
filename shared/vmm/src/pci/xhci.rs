@@ -12,6 +12,7 @@
 
 mod camera;
 mod device;
+mod gamepad;
 mod hid;
 mod hotplug;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -31,13 +32,14 @@ use crate::os::OwnedObject;
 use crate::pci::ahci::media::CdromMedia;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
-use crate::traits::{DiscError, IrqSink, VmmInputEvent};
+use crate::traits::{DiscError, IrqSink, VmmGamepadState, VmmInputEvent};
 #[cfg(windows)]
 pub use camera::CameraLink;
 #[cfg(unix)]
 pub use camera::CameraSocketServer;
 use camera::UsbUvcCamera;
 use device::UsbDevice;
+use gamepad::UsbHidGamepad;
 use hid::{UsbHidKeyboard, UsbHidMouse, UsbHidTablet, WINDOW_INPUT};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use passthrough::AttachedUsbInfo;
@@ -72,6 +74,8 @@ pub struct XhciConfig {
     pub usb_stick: Option<PathBuf>,
     /// A mouse that moves by steps, beside the tablet, as QEMU's `usb-mouse`.
     pub relative_mouse: bool,
+    /// Exposes hot-pluggable virtual USB 2.0 HID gamepad ports (`17..=20`).
+    pub gamepad: bool,
 }
 
 impl Default for XhciConfig {
@@ -84,6 +88,7 @@ impl Default for XhciConfig {
             answer_disc: None,
             usb_stick: None,
             relative_mouse: false,
+            gamepad: false,
         }
     }
 }
@@ -178,6 +183,8 @@ struct XhciState {
     mouse: Option<UsbHidMouse>,
     /// The mouse has the buttons and the wheel, and not the tablet.
     mouse_chosen: bool,
+    gamepad_enabled: bool,
+    gamepads: [UsbHidGamepad; GAMEPAD_COUNT],
     camera: UsbUvcCamera,
     cdrom: Option<UsbMassStorageCdrom>,
     answer_disc: Option<UsbMassStorageCdrom>,
@@ -194,6 +201,7 @@ impl XhciState {
         answer_disc: Option<UsbMassStorageCdrom>,
         usb_stick: Option<UsbMassStorageStick>,
         relative_mouse: bool,
+        gamepad: bool,
     ) -> Self {
         let mut ports = std::array::from_fn(|_| PortState::disconnected());
         ports[PORT_HID_KEYBOARD - 1] = PortState::connected(SPEED_HIGH);
@@ -230,6 +238,8 @@ impl XhciState {
             tablet: UsbHidTablet::new(),
             mouse: relative_mouse.then(UsbHidMouse::new),
             mouse_chosen: false,
+            gamepad_enabled: gamepad,
+            gamepads: std::array::from_fn(|i| UsbHidGamepad::new(i as u8)),
             camera: UsbUvcCamera::new(),
             cdrom,
             answer_disc,
@@ -242,7 +252,7 @@ impl XhciState {
     }
 
     fn port_count(&self) -> usize {
-        port_count(self.mouse.is_some(), MORE_USB2_PORTS)
+        port_count_with_gamepad(self.mouse.is_some(), MORE_USB2_PORTS, self.gamepad_enabled)
     }
 
     fn mfindex_at(&self, now: Instant) -> u32 {
@@ -290,6 +300,9 @@ impl XhciState {
             mouse.reset();
         }
         self.mouse_chosen = false;
+        for gp in &mut self.gamepads {
+            gp.reset();
+        }
         self.camera.reset();
         if let Some(ref mut cd) = self.cdrom {
             cd.reset();
@@ -388,6 +401,11 @@ impl XhciState {
             PORT_CDROM => self.cdrom.as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_ANSWER_DISC => self.answer_disc.as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_USB_STICK => self.usb_stick.as_mut().map(|d| d as &mut dyn UsbDevice),
+            p if self.gamepad_enabled
+                && (PORT_HID_GAMEPAD_FIRST..PORT_HID_GAMEPAD_FIRST + GAMEPAD_COUNT).contains(&p) =>
+            {
+                Some(&mut self.gamepads[p - PORT_HID_GAMEPAD_FIRST])
+            }
             _ => None,
         }
     }
@@ -553,7 +571,13 @@ impl XhciPci {
                 irq_sink,
                 msix,
                 intx_intid: cfg.intx_intid,
-                state: Mutex::new(XhciState::new(cdrom, answer_disc, usb_stick, cfg.relative_mouse)),
+                state: Mutex::new(XhciState::new(
+                    cdrom,
+                    answer_disc,
+                    usb_stick,
+                    cfg.relative_mouse,
+                    cfg.gamepad,
+                )),
             }),
         })
     }
@@ -712,6 +736,45 @@ impl XhciPci {
             mouse: st.mouse.as_mut().is_some_and(UsbHidMouse::release_all),
         };
         self.wake_hid(&mut st, changed);
+    }
+
+    /// Hot-plugs, updates, or unplugs one virtual USB 2.0 HID gamepad (`pad` in `0..4`).
+    pub fn update_gamepad(&self, state: VmmGamepadState) -> Result<(), String> {
+        let pad = usize::from(state.pad);
+        if pad >= GAMEPAD_COUNT {
+            return Err(format!("gamepad slot {} out of range (0..{})", state.pad, GAMEPAD_COUNT));
+        }
+        let port_id = (PORT_HID_GAMEPAD_FIRST + pad) as u8;
+        let idx = usize::from(port_id) - 1;
+        let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.gamepad_enabled {
+            return Err("virtual gamepad is not enabled on this controller".to_string());
+        }
+        if !state.connected {
+            if st.ports[idx].connected_speed.is_some() {
+                st.gamepads[pad].reset();
+                st.ports[idx] = PortState {
+                    portsc: PORTSC_PP | PORTSC_CSC | PORTSC_PLS_RXDETECT,
+                    portpmsc: 0,
+                    portli: 0,
+                    connected_speed: None,
+                };
+                self.core.port_changed(&mut st, port_id);
+            }
+            return Ok(());
+        }
+        if st.ports[idx].connected_speed.is_none() {
+            st.gamepads[pad].reset();
+            st.ports[idx] = PortState::connected(SPEED_HIGH);
+            self.core.port_changed(&mut st, port_id);
+        }
+        if st.gamepads[pad].update(&state)
+            && st.gamepads[pad].is_configured()
+            && wake_ep(&mut st, &self.core.mem, port_id, 3)
+        {
+            self.core.set_irq(&mut st, true);
+        }
+        Ok(())
     }
 
     pub fn change_disc(&self, path: Option<&Path>, force: bool) -> Result<(), DiscError> {

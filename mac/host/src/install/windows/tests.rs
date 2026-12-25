@@ -10,6 +10,7 @@ fn sample<'a>(edition: &'a str, ui_language: Option<&'a str>, time_zone: Option<
         edition,
         ui_language,
         time_zone,
+        keyboard_locale: None,
         lean: false,
     }
 }
@@ -75,11 +76,18 @@ fn what_a_person_types_cannot_break_the_answers_out_of_their_place() {
         edition: "E",
         ui_language: None,
         time_zone: None,
+        keyboard_locale: None,
         lean: false,
     };
     let text = autounattend(&answers);
     assert!(text.contains("<Name>a&lt;b&gt;&amp;&quot;c</Name>"));
     assert!(!text.contains("a<b>"));
+
+    let mut de_answers = sample("Windows 11 Pro", Some("en-US"), None);
+    de_answers.keyboard_locale = Some("0407:00000407");
+    let de_xml = autounattend(&de_answers);
+    assert_eq!(de_xml.matches("<InputLocale>0407:00000407</InputLocale>").count(), 2);
+    assert!(de_xml.contains("<UILanguage>en-US</UILanguage>"));
 
     let mut lean_answers = sample("Windows 11 Pro", None, None);
     assert!(!autounattend(&lean_answers).contains("lean.ps1"));

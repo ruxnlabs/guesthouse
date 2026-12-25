@@ -71,6 +71,12 @@ impl ScreenPrefs {
     pub const SHOW_STATISTICS_KEY: &str = "showScreenStatistics";
     pub const FULLSCREEN_MONITOR_KEY: &str = "fullscreenMonitor";
     pub const SHORTCUTS_ON_FOCUS_KEY: &str = "shortcutsOnFocus";
+    pub const METALFX_KEY: &str = "viewerMetalFX";
+    pub const INPUT_CMD_SENDS_CTRL_KEY: &str = guesthouse_core::input_settings::INPUT_CMD_SENDS_CTRL_KEY;
+    pub const INPUT_RIGHT_CMD_ALTGR_KEY: &str = guesthouse_core::input_settings::INPUT_RIGHT_CMD_ALTGR_KEY;
+    pub const INPUT_PC_KEYBOARD_KEY: &str = guesthouse_core::input_settings::INPUT_PC_KEYBOARD_KEY;
+    pub const INPUT_NATURAL_SCROLL_KEY: &str = guesthouse_core::input_settings::INPUT_NATURAL_SCROLL_KEY;
+    pub const INPUT_SCROLL_SPEED_PCT_KEY: &str = guesthouse_core::input_settings::INPUT_SCROLL_SPEED_PCT_KEY;
 
     pub fn shared_suite() -> Option<&'static str> {
         if guesthouse_core::environment::development("GUESTHOUSE_SUPPORT_DIR").is_some() {
@@ -194,5 +200,6 @@ mod tests {
         assert_eq!(ScreenPrefs::opens_fullscreen_key("m1"), "screenOpensFullscreen.m1");
         assert_eq!(ScreenPrefs::fixed_resolution_key("m1"), "screenFixedResolution.m1");
         assert_eq!(ScreenPrefs::fixed_refresh_hz_key("m1"), "screenFixedRefreshHz.m1");
+        assert_eq!(ScreenPrefs::METALFX_KEY, "viewerMetalFX");
     }
 }

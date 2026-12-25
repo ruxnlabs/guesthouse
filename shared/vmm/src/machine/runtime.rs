@@ -410,6 +410,7 @@ impl Machine {
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
                         relative_mouse: true,
+                        gamepad: true,
                     },
                     Arc::clone(&mem),
                     Arc::clone(&gic),

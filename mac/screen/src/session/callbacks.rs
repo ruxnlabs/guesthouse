@@ -206,7 +206,7 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
             select_present_route_for_mode(
                 frame.signal_value,
                 fmt,
-                s.fullscreen.load(Ordering::Acquire),
+                s.fullscreen.load(Ordering::Acquire) || s.metalfx.load(Ordering::Acquire),
                 s.route_override,
             )
         };

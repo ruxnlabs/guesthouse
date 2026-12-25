@@ -163,6 +163,7 @@ fn prefs_sync_writes_exact_screen_prefs_keys() {
     let shell = MockShell::new();
     let prefs = Prefs {
         show_screen_statistics: true,
+        viewer_metalfx: true,
         fullscreen_monitor: "Studio Display".into(),
         shortcuts_on_focus: false,
         ..Prefs::default()
@@ -170,6 +171,7 @@ fn prefs_sync_writes_exact_screen_prefs_keys() {
     prefs.save(tmp.path(), &shell, true);
 
     assert!(*shell.defaults_bool.lock().unwrap().get("showScreenStatistics").unwrap());
+    assert!(*shell.defaults_bool.lock().unwrap().get("viewerMetalFX").unwrap());
     assert_eq!(shell.defaults_str.lock().unwrap().get("fullscreenMonitor").unwrap(), "Studio Display");
     assert!(!*shell.defaults_bool.lock().unwrap().get("shortcutsOnFocus").unwrap());
 
@@ -218,15 +220,32 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
     assert_eq!(tabs.len(), 8);
     assert!(tabs.contains(&TabId::Apps));
 
-    // Display: toggle MatchWindow + SharpRetina + Fixed Resolution
+    // Display: toggle MatchWindow + SharpRetina + Fixed Resolution + Input ergonomics
     app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Display)));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::MatchWindow))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::ChooseScreenSize(1))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::ChooseRate(2))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::CmdSendsCtrl))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::RightCmdAltGr))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::NaturalScroll))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::MetalFxUpscaling))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Choose(
+        guesthouse_ui::areas::display::DisplayChoice::ScrollSpeed,
+        4,
+    ))));
     let sp = Prefs::machine_screen(shell.as_ref(), true, "win11");
     assert!(!sp.follows_window);
     assert_eq!(sp.fixed_resolution, "2560x1440");
     assert_eq!(sp.fixed_refresh_hz, 120);
+    assert!(
+        app.prefs.input_cmd_sends_ctrl && app.prefs.input_right_cmd_altgr && !app.prefs.input_natural_scroll
+    );
+    assert!(app.prefs.viewer_metalfx && app.prefs.input_scroll_speed_pct == 200);
+    let bools = shell.defaults_bool.lock().unwrap();
+    assert!(*bools.get("inputCmdSendsCtrl").unwrap() && *bools.get("inputRightCmdAltGr").unwrap());
+    assert!(!*bools.get("inputNaturalScroll").unwrap() && *bools.get("viewerMetalFX").unwrap());
+    drop(bools);
+    assert_eq!(*shell.defaults_int.lock().unwrap().get("inputScrollSpeedPct").unwrap(), 200);
 
     // Devices & Hardware & Security & Startup
     app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Step(DevicesStepper::Cores, 2))));

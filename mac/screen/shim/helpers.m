@@ -390,6 +390,14 @@ void gh_screen_presenter_set_metal_cursor(GHScreenUI *ui, bool enabled) {
     if (ui && ui->presenter) [ui->presenter setMetalCursorEnabled:enabled];
 }
 
+void gh_screen_presenter_set_metalfx(GHScreenUI *ui, bool enabled) {
+    if (ui && ui->presenter) [ui->presenter setMetalFXEnabled:enabled];
+}
+
+bool gh_screen_presenter_metalfx_active(GHScreenUI *ui) {
+    return (ui && ui->presenter) ? ([ui->presenter metalFXActive] ? true : false) : false;
+}
+
 void gh_screen_presenter_set_cursor_glyph(
     GHScreenUI *ui, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
     const uint8_t *bgra, size_t len)
