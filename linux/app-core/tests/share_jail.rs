@@ -32,10 +32,52 @@ struct Shared {
     way: Way,
 }
 
-fn command(folder: &Scratch, access: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_guesthouse-share"));
+const SERVER: &str = env!("CARGO_BIN_EXE_guesthouse-share");
+/// What a session usually starts its programs with.
+const USUAL_HANDLES: u32 = 1024;
+
+fn command(program: &str, folder: &Scratch, access: &str) -> Command {
+    let mut command = Command::new(program);
     command.env("SHARE", folder.path("shared")).env("SHARE_KEY", KEY).env("SHARE_ACCESS", access);
     command
+}
+
+/// The folder on the native channel, from a server that may have this many handles at first.
+fn on_channel(folder: Scratch, access: &'static str, handles: u32) -> Shared {
+    let (net, server) = UnixStream::pair().unwrap();
+    net.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut program = command("sh", &folder, access)
+        .args(["-c", &format!("ulimit -S -n {handles} && exec \"$@\""), "sh", SERVER])
+        .args(["--serve", "", &std::process::id().to_string()])
+        .stdin(Stdio::from(OwnedFd::from(server)))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    program.stdout.as_mut().unwrap().read_exact(&mut [0]).expect("the server is set up");
+    Shared { folder, access, way: Way::Channel(Mutex::new(net), program) }
+}
+
+/// Whether the channel has a connection by then.
+fn offers(net: &UnixStream, within: Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let within = Timespec::try_from(within).unwrap();
+    poll(&mut [PollFd::new(net, PollFlags::IN)], Some(&within)).unwrap() == 1
+}
+
+/// The channel's next connection, which the server doesn't know to be taken until it is told.
+fn taken(net: &UnixStream) -> UnixStream {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut data = [0];
+    recvmsg(net, &mut [IoSliceMut::new(&mut data)], &mut control, RecvFlags::CMSG_CLOEXEC).unwrap();
+    assert_eq!(data, *b"+");
+    let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() else {
+        panic!("no connection");
+    };
+    let stream = UnixStream::from(fds.next().unwrap());
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
 }
 
 /// The same folder on the native channel, a named listener and QEMU.
@@ -45,22 +87,13 @@ fn all_ways(access: &'static str) -> [Shared; 3] {
         folder.write("shared/notes.txt", "for the guest");
         folder.write("shared/big", vec![b'b'; BIG]);
         if way == 0 {
-            let (net, server) = UnixStream::pair().unwrap();
-            net.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut program = command(&folder, access)
-                .args(["--serve", "", &std::process::id().to_string()])
-                .stdin(Stdio::from(OwnedFd::from(server)))
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            program.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
-            return Shared { folder, access, way: Way::Channel(Mutex::new(net), program) };
+            return on_channel(folder, access, USUAL_HANDLES);
         }
         if way == 1 {
             return Shared { folder, access, way: Way::Qemu(Mutex::default()) };
         }
         let socket = folder.path("share.sock");
-        let mut program = command(&folder, access)
+        let mut program = command(SERVER, &folder, access)
             .arg("--socket")
             .arg(&socket)
             .args(["--", "sh", "-c", "echo started; exec cat"])
@@ -95,19 +128,10 @@ impl Shared {
     fn connect(&self) -> (UnixStream, u32) {
         let servers = match &self.way {
             Way::Channel(net, program) => {
-                use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
                 let mut net = net.lock().unwrap();
-                let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-                let mut control = RecvAncillaryBuffer::new(&mut space);
-                let mut data = [0];
-                recvmsg(&*net, &mut [IoSliceMut::new(&mut data)], &mut control, RecvFlags::CMSG_CLOEXEC)
-                    .unwrap();
-                assert_eq!(data, *b"+");
-                let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() else {
-                    panic!("no connection");
-                };
+                let stream = taken(&net);
                 net.write_all(b"+").unwrap();
-                return (UnixStream::from(fds.next().unwrap()), program.id());
+                return (stream, program.id());
             }
             Way::Socket(socket, _) => {
                 let stream = UnixStream::connect(socket).unwrap();
@@ -118,7 +142,7 @@ impl Shared {
         };
         let (stream, theirs) = UnixStream::pair().unwrap();
         let end = || Stdio::from(OwnedFd::from(theirs.try_clone().unwrap()));
-        let mut server = command(&self.folder, self.access);
+        let mut server = command(SERVER, &self.folder, self.access);
         let server = server.stdin(end()).stdout(end()).stderr(end()).spawn().unwrap();
         let pid = server.id();
         servers.lock().unwrap().push(server);
@@ -227,6 +251,60 @@ fn a_burst_of_connections_is_served() {
                 scope.spawn(|| assert_eq!(shared.ask("GET", "big", "", b"").1.len(), BIG));
             }
         });
+    }
+}
+
+#[test]
+fn a_channel_s_server_started_with_few_handles_gets_itself_more() {
+    let folder = Scratch::new();
+    folder.write("shared/a/b/c/notes.txt", "for the guest");
+    let shared = on_channel(folder, "read-only", 32);
+    let Way::Channel(net, _) = &shared.way else { unreachable!() };
+    let mut net = net.lock().unwrap();
+    let mut waiting = Vec::new();
+    while offers(&net, Duration::ZERO) {
+        waiting.push(taken(&net));
+    }
+    assert!(waiting.len() > 32, "{} connections wait", waiting.len());
+    for stream in &mut waiting {
+        net.write_all(b"+").unwrap();
+        write!(stream, "GET /{KEY}/a/b/c/notes.txt HTTP/1.1\r\nHost: 10.0.2.4\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    }
+    for mut stream in waiting {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with("for the guest"), "{answer}");
+    }
+}
+
+#[test]
+fn a_channel_s_server_out_of_handles_serves_who_waits_and_gets_new_ones_later() {
+    use rustix::process::{Pid, Resource, getrlimit, prlimit};
+    let folder = Scratch::new();
+    folder.write("shared/notes.txt", "for the guest");
+    let shared = on_channel(folder, "read-only", USUAL_HANDLES);
+    let Way::Channel(net, program) = &shared.way else { unreachable!() };
+    let pid = Pid::from_child(program);
+    // Once it serves, it has raised its limit for the last time.
+    assert_eq!(shared.does("OPTIONS", "", "", b""), 200);
+    // It keeps what it has open and gets nothing more.
+    let mut few = getrlimit(Resource::Nofile);
+    few.current = Some(3);
+    let before = prlimit(Some(pid), Resource::Nofile, few).unwrap();
+
+    let mut served = 0;
+    while offers(&net.lock().unwrap(), Duration::from_millis(500)) {
+        // This needs no file.
+        assert_eq!(shared.does("OPTIONS", "", "", b""), 200, "after {served}");
+        served += 1;
+        assert!(served < 200, "it still makes new ones");
+    }
+    assert!(served > 1, "{served}");
+
+    prlimit(Some(pid), Resource::Nofile, before).unwrap();
+    for _ in 0..80 {
+        assert_eq!(shared.ask("GET", "notes.txt", "", b"").0, 200);
     }
 }
 

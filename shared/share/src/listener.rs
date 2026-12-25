@@ -21,7 +21,7 @@ const HANDLES: u64 = 10_240;
 const NO_HANDLES_PAUSE: Duration = Duration::from_millis(100);
 
 /// Raises this process's limit of open files towards `HANDLES`, as far as it is allowed to.
-pub(crate) fn raise_handle_limit() {
+pub fn raise_handle_limit() {
     let mut limit = getrlimit(Resource::Nofile);
     let most = limit.maximum.map_or(HANDLES, |maximum| maximum.min(HANDLES));
     if limit.current.is_some_and(|current| current < most) {
@@ -30,15 +30,22 @@ pub(crate) fn raise_handle_limit() {
     }
 }
 
+/// Whether an error is a lack of handles or memory that passes when connections end. Linux says
+/// `TOOMANYREFS` when too many handles are on their way between the user's processes.
+pub fn is_shortage(error: &io::Error) -> bool {
+    [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM, Errno::TOOMANYREFS]
+        .iter()
+        .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
+}
+
 /// What to do about a connection that could not be taken: go on at once, go on after a pause, or
 /// (`None`) give up, as the listener itself is broken. Running out of handles or memory is the
 /// guest's doing, with many connections deep in the folder, and passes when they end. Ending the
 /// server for it would let a guest take the share away until the machine is started again.
 pub(crate) fn after_refused(error: &io::Error) -> Option<Duration> {
-    let passes = [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM];
     if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) {
         Some(Duration::ZERO)
-    } else if passes.iter().any(|errno| error.raw_os_error() == Some(errno.raw_os_error())) {
+    } else if is_shortage(error) {
         Some(NO_HANDLES_PAUSE)
     } else {
         None
