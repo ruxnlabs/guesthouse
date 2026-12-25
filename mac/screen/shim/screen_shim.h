@@ -126,6 +126,9 @@ typedef struct {
 
 void gh_screen_ui_direct_display_state(GHScreenUI *ui, uint32_t pic_w, uint32_t pic_h, GHDirectDisplayState *out);
 void gh_screen_presenter_set_metal_cursor(GHScreenUI *ui, bool enabled);
+void gh_screen_presenter_set_metalfx(GHScreenUI *ui, bool enabled);
+bool gh_screen_presenter_metalfx_active(GHScreenUI *ui);
+bool gh_screen_metalfx_supported(void);
 void gh_screen_presenter_set_cursor_glyph(
     GHScreenUI *ui, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
     const uint8_t *bgra, size_t len);
@@ -200,6 +203,7 @@ bool gh_screen_pasteboard_set_string(const char *text);
 
 /* Native self-tests called by Rust cargo test */
 int gh_screen_test_rgha_edr_and_metal(void);
+int gh_screen_test_metalfx(void);
 int gh_screen_test_cursor_builder(void);
 int gh_screen_test_fast_input(void);
 

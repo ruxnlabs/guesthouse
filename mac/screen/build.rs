@@ -3,9 +3,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OBJECTIVE_C: [&str; 13] = [
+const OBJECTIVE_C: [&str; 14] = [
     "shim/apps.m",
     "shim/presenter.m",
+    "shim/metalfx.m",
     "shim/window.m",
     "shim/pill.m",
     "shim/helpers.m",
@@ -19,7 +20,7 @@ const OBJECTIVE_C: [&str; 13] = [
     "shim/output_mixer.m",
 ];
 const C_SOURCES: [&str; 2] = ["../rmframes/rmframes_sub.c", "../rmframes/rmframes_peer.c"];
-const HEADERS: [&str; 15] = [
+const HEADERS: [&str; 16] = [
     "../Resources/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png",
     "shim/apps_menu.h",
     "shim/apps_view.h",
@@ -27,6 +28,7 @@ const HEADERS: [&str; 15] = [
     "shim/osmose_icon.h",
     "shim/screen_shim.h",
     "shim/screen_objc.h",
+    "shim/metalfx.h",
     "shim/fast_input.h",
     "shim/gamepad.h",
     "shim/media_shim.h",
@@ -36,7 +38,7 @@ const HEADERS: [&str; 15] = [
     "../rmframes/rmframes_sub.h",
     "../rmframes/rmframes_peer.h",
 ];
-const FRAMEWORKS: [&str; 19] = [
+const FRAMEWORKS: [&str; 20] = [
     "AppKit",
     "ApplicationServices",
     "QuartzCore",
@@ -45,6 +47,7 @@ const FRAMEWORKS: [&str; 19] = [
     "ImageIO",
     "Carbon",
     "Metal",
+    "MetalFX",
     "IOSurface",
     "Foundation",
     "CoreFoundation",

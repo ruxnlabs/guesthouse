@@ -274,7 +274,8 @@ fn toggle(app: &mut App, machine: &Machine, switch: DisplaySwitch) {
         | DisplaySwitch::CmdSendsCtrl
         | DisplaySwitch::RightCmdAltGr
         | DisplaySwitch::PcKeyboard
-        | DisplaySwitch::NaturalScroll => {}
+        | DisplaySwitch::NaturalScroll
+        | DisplaySwitch::MetalFxUpscaling => {}
     }
 }
 

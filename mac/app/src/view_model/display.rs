@@ -191,6 +191,14 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
                 app.prefs.show_screen_statistics,
                 true,
             ),
+            switch_row(
+                DisplaySwitch::MetalFxUpscaling,
+                "MetalFX Spatial Upscaling",
+                "Upscale smaller guest resolutions on the GPU with MetalFX",
+                "Active only when the viewer drawable is larger than the guest surface. Falls back cleanly at 1:1.",
+                app.prefs.viewer_metalfx,
+                true,
+            ),
             DisplayRow::Choice(ChoiceVm {
                 key: DisplayChoice::FullscreenMonitor,
                 title: "Fullscreen Display".into(),

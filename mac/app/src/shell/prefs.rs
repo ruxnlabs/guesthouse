@@ -96,6 +96,7 @@ pub struct Prefs {
     pub auto_check_updates: bool,
     pub quit_behavior: QuitBehavior,
     pub show_screen_statistics: bool,
+    pub viewer_metalfx: bool,
     pub fullscreen_monitor: String,
     pub shortcuts_on_focus: bool,
     pub input_cmd_sends_ctrl: bool,
@@ -122,6 +123,7 @@ impl Default for Prefs {
             auto_check_updates: true,
             quit_behavior: QuitBehavior::Ask,
             show_screen_statistics: false,
+            viewer_metalfx: false,
             fullscreen_monitor: String::new(),
             shortcuts_on_focus: true,
             input_cmd_sends_ctrl: false,
@@ -151,6 +153,7 @@ impl Prefs {
         let suite = Some(screen_defaults_suite(custom_support_dir));
         prefs.show_screen_statistics =
             shell.defaults_get_bool(suite, "showScreenStatistics", prefs.show_screen_statistics);
+        prefs.viewer_metalfx = shell.defaults_get_bool(suite, "viewerMetalFX", prefs.viewer_metalfx);
         if let Some(mon) = shell.defaults_get_string(suite, "fullscreenMonitor") {
             prefs.fullscreen_monitor = mon;
         }
@@ -190,6 +193,7 @@ impl Prefs {
     pub fn sync_defaults(&self, shell: &dyn Shell, custom_support_dir: bool) {
         let suite = Some(screen_defaults_suite(custom_support_dir));
         shell.defaults_set_bool(suite, "showScreenStatistics", self.show_screen_statistics);
+        shell.defaults_set_bool(suite, "viewerMetalFX", self.viewer_metalfx);
         let mon = (!self.fullscreen_monitor.is_empty()).then_some(self.fullscreen_monitor.as_str());
         shell.defaults_set_string(suite, "fullscreenMonitor", mon);
         shell.defaults_set_bool(suite, "shortcutsOnFocus", self.shortcuts_on_focus);

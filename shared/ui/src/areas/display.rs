@@ -153,6 +153,8 @@ pub enum DisplaySwitch {
     PcKeyboard,
     /// Keep macOS natural scroll direction in the guest viewer (Mac).
     NaturalScroll,
+    /// Opt-in viewer-side MetalFX Spatial upscaling when guest resolution is smaller than drawable (Mac).
+    MetalFxUpscaling,
 }
 
 /// The Display area's rows of chips.

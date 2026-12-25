@@ -137,6 +137,11 @@ fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
             app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
             return;
         }
+        DisplaySwitch::MetalFxUpscaling => {
+            app.prefs.viewer_metalfx = !app.prefs.viewer_metalfx;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            return;
+        }
         DisplaySwitch::CmdSendsCtrl => {
             app.prefs.input_cmd_sends_ctrl = !app.prefs.input_cmd_sends_ctrl;
             app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);

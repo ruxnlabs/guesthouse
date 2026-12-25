@@ -7,7 +7,7 @@ use crate::cursor::GuestCursorGlyph;
 use crate::ffi::{
     CFRelease, CFRetain, DispatchQueueT, GHDirectDisplayState, GHScreenCallbacks, GHScreenUIPtr,
     IOSurfaceRef, RMF_HELLO_GPU_SYNC, RmfCursorCallbacks, RmfFrameMsg, RmfSubCallbacks, RmfSubPtr, cstr,
-    dispatch_queue_create, dispatch_release, gh_screen_app_terminate, gh_screen_detect_surface_format,
+    dispatch_queue_create, dispatch_release, gh_screen_detect_surface_format,
     gh_screen_dispatch_after_secs, gh_screen_dispatch_main_async, gh_screen_prefs_bool, gh_screen_prefs_int,
     gh_screen_prefs_set_bool, gh_screen_prefs_string, gh_screen_presenter_clear,
     gh_screen_presenter_clear_slots, gh_screen_presenter_present_layer, gh_screen_presenter_present_metal,
@@ -23,6 +23,9 @@ use crate::input_bridge::{FastInputPath, InputConn, InputState};
 mod apps;
 pub(crate) use apps::{FineWheel, fine_wheel, turn_wheel};
 mod callbacks;
+mod events;
+mod metalfx;
+use events::SessionAgentEvents;
 use crate::pipeline::metal::MetalState;
 use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};
 use crate::pipeline::{
@@ -98,6 +101,7 @@ pub struct ScreenSession {
     visible: AtomicBool,
     apps_visible: AtomicBool,
     fullscreen: AtomicBool,
+    metalfx: AtomicBool,
     apps: AtomicBool,
     route_override: RouteOverride,
     metal_cursor_env: bool,
@@ -217,6 +221,8 @@ impl ScreenSession {
                 .join("\n");
             unsafe { gh_screen_ui_set_send_keys(ui, cstr(&sk_titles).as_ptr()) };
 
+            let metalfx_on = metalfx::read_enabled();
+            unsafe { crate::ffi::gh_screen_presenter_set_metalfx(ui, metalfx_on) };
             let events: Arc<dyn AgentEvents> = Arc::new(SessionAgentEvents { weak: weak.clone() });
             let agent = AgentClient::new(events);
 
@@ -233,6 +239,7 @@ impl ScreenSession {
                 visible: AtomicBool::new(false),
                 apps_visible: AtomicBool::new(false),
                 fullscreen: AtomicBool::new(false),
+                metalfx: AtomicBool::new(metalfx_on),
                 route_override,
                 metal_cursor_env: metal_cfg.metal_cursor,
                 last_cursor_redraw: Mutex::new(Instant::now()),
@@ -686,6 +693,8 @@ impl ScreenSession {
             if dd.edr_active || dd.edr_potential > 1.01 {
                 st_txt.push_str(&format!("\nEDR {:.2}/{:.2}", dd.edr_headroom, dd.edr_potential));
             }
+            metalfx::sync(self);
+            metalfx::append_stats(self, &mut st_txt);
             let suite = ScreenPrefs::shared_suite().map(cstr);
             let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
             let show_stats =
@@ -922,61 +931,6 @@ impl Drop for ScreenSession {
     }
 }
 
-struct SessionAgentEvents {
-    weak: std::sync::Weak<ScreenSession>,
-}
-
-impl AgentEvents for SessionAgentEvents {
-    fn on_list_applied(
-        &self,
-        statuses: HashMap<String, MachineStatus>,
-        shares: HashMap<String, ShareStatus>,
-    ) {
-        let Some(s) = self.weak.upgrade() else { return };
-        let st = statuses.get(&s.machine.id).cloned().unwrap_or_else(MachineStatus::off);
-        if st.is_alive() {
-            s.was_alive.store(true, Ordering::Relaxed);
-        }
-        *s.status.lock().unwrap() = st;
-        *s.share.lock().unwrap() = shares.get(&s.machine.id).cloned().unwrap_or_default();
-        apps::notify_connected(&s);
-        s.refresh_ui();
-    }
-
-    fn on_state_changed(&self, machine: String, status: MachineStatus) {
-        let Some(s) = self.weak.upgrade() else { return };
-        if machine != s.machine.id {
-            return;
-        }
-        if status.is_alive() {
-            s.was_alive.store(true, Ordering::Relaxed);
-        } else if status.closes_window(s.was_alive.load(Ordering::Relaxed)) {
-            unsafe { gh_screen_app_terminate() };
-        }
-        let before = std::mem::replace(&mut *s.status.lock().unwrap(), status.clone());
-        apps::notify_state();
-        if let Some(why) = status.held_up(&before) {
-            unsafe { gh_screen_ui_alert(s.ui, cstr("May Not Shut Down").as_ptr(), cstr(why).as_ptr()) };
-        }
-        s.refresh_ui();
-    }
-
-    fn on_share_changed(&self, machine: String, share: ShareStatus) {
-        let Some(s) = self.weak.upgrade() else { return };
-        if machine != s.machine.id {
-            return;
-        }
-        *s.share.lock().unwrap() = share;
-        s.refresh_ui();
-    }
-
-    fn on_disconnected(&self) {
-        if let Some(s) = self.weak.upgrade() {
-            s.refresh_ui();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,16 +938,19 @@ mod tests {
     #[test]
     fn dedups_wanted_screen_unless_changed_or_not_taken() {
         let mut last = None;
-        let base = WantedScreen::wanted(1280.0, 760.0, true, 60);
-        assert!(should_send_wanted_screen(&mut last, &base, false));
-        assert!(!should_send_wanted_screen(&mut last, &base, false));
-        assert!(should_send_wanted_screen(&mut last, &base, true));
-        assert!(!should_send_wanted_screen(&mut last, &base, false));
-        let scale_changed = WantedScreen::wanted(1280.0, 760.0, false, 60);
-        assert!(should_send_wanted_screen(&mut last, &scale_changed, false));
-        let size_changed = WantedScreen::wanted(1440.0, 900.0, false, 60);
-        assert!(should_send_wanted_screen(&mut last, &size_changed, false));
-        let hz_changed = WantedScreen::wanted(1440.0, 900.0, false, 120);
-        assert!(should_send_wanted_screen(&mut last, &hz_changed, false));
+        for (w, h, sharp, hz, want) in [
+            (1280.0, 760.0, true, 60, true),
+            (1280.0, 760.0, true, 60, false),
+            (1280.0, 760.0, false, 60, true),
+            (1440.0, 900.0, false, 60, true),
+            (1440.0, 900.0, false, 120, true),
+        ] {
+            let s = WantedScreen::wanted(w, h, sharp, hz);
+            assert_eq!(should_send_wanted_screen(&mut last, &s, false), want);
+            if !want {
+                assert!(should_send_wanted_screen(&mut last, &s, true));
+                assert!(!should_send_wanted_screen(&mut last, &s, false));
+            }
+        }
     }
 }

@@ -267,6 +267,9 @@ unsafe extern "C" {
         out: *mut GHDirectDisplayState,
     );
     pub fn gh_screen_presenter_set_metal_cursor(ui: GHScreenUIPtr, enabled: bool);
+    pub fn gh_screen_presenter_set_metalfx(ui: GHScreenUIPtr, enabled: bool);
+    pub fn gh_screen_presenter_metalfx_active(ui: GHScreenUIPtr) -> bool;
+    pub fn gh_screen_metalfx_supported() -> bool;
     pub fn gh_screen_presenter_set_cursor_glyph(
         ui: GHScreenUIPtr,
         width: u32,
@@ -366,6 +369,8 @@ unsafe extern "C" {
     pub fn gh_screen_gamepad_stop(handle: *mut GHGamepadBridgeHandle);
     #[cfg(test)]
     pub fn gh_screen_test_gamepad() -> c_int;
+    #[cfg(test)]
+    pub fn gh_screen_test_metalfx() -> c_int;
     pub fn gh_screen_pasteboard_set_string(text: *const c_char) -> bool;
 
     pub fn guesthouse_agent_socket_path() -> *mut c_char;

@@ -433,6 +433,14 @@
 - (void)selectScrollSpeed:(NSMenuItem *)item {
     [self.preferences setInteger:item.tag forKey:@"inputScrollSpeedPct"];
 }
+- (void)toggleMetalFX:(NSMenuItem *)item {
+    (void)item;
+    BOOL next = ![self inputBoolForKey:@"viewerMetalFX" fallback:NO];
+    [self.preferences setBool:next forKey:@"viewerMetalFX"];
+    if ([self.superview isKindOfClass:[GHScreenView class]]) {
+        [((GHScreenView *)self.superview).presenter setMetalFXEnabled:next];
+    }
+}
 - (BOOL)inputBoolForKey:(NSString *)key fallback:(BOOL)fallback {
     return ([self.preferences objectForKey:key] != nil) ? [self.preferences boolForKey:key] : fallback;
 }
@@ -529,6 +537,15 @@
         item.state = [preferred isEqualToString:name] ? NSControlStateValueOn : NSControlStateValueOff;
     }
     [menu addItem:displayRoot];
+    BOOL fxSupported = gh_screen_metalfx_supported();
+    NSMenuItem *fxItem = [[NSMenuItem alloc] initWithTitle:@"MetalFX Spatial Upscaling"
+                                                    action:@selector(toggleMetalFX:)
+                                             keyEquivalent:@""];
+    fxItem.target = self;
+    fxItem.enabled = fxSupported;
+    fxItem.state = (fxSupported && [self inputBoolForKey:@"viewerMetalFX" fallback:NO])
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:fxItem];
     NSMenuItem *statsItem = [[NSMenuItem alloc] initWithTitle:@"Performance Overlay" action:@selector(onToggleStats:) keyEquivalent:@""];
     statsItem.target = self;
     statsItem.state = _statsOn ? NSControlStateValueOn : NSControlStateValueOff;
