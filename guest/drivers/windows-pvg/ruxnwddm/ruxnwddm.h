@@ -125,6 +125,9 @@ struct _RUXNWDDM_ADAPTER {
 	// BAR 4 as assigned: the doorbell's page, then the registers'.
 	PHYSICAL_ADDRESS kosm_phys;
 	ULONG kosm_length;
+	// Optional BAR 2 host-memory window (KOSM_FEATURE_HOSTMEM_BAR).
+	PHYSICAL_ADDRESS hostmem_phys;
+	ULONG64 hostmem_length;
 	ULONG interrupt_messages;
 
 	// The early framebuffer's bank as read at start.

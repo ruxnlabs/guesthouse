@@ -660,6 +660,7 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a)
 		pool_init(kosm);
 	else
 		ruxnwddm_record_ulong(L"KosmPoolMiBActual", 0);
+	kosm_hostmem_init(kosm);
 	kosm_display_init(kosm);
 	kosm_surfaces_init(kosm);
 	kosm->irq_armed = ((*(volatile ULONG *)&kosm->dev->caps.features & KOSM_FEATURE_IRQ_ARMED) != 0 &&
@@ -732,6 +733,7 @@ void kosm_stop(RUXNWDDM_ADAPTER *a)
 	KeReleaseSpinLock(&kosm->ctx_lock, irql);
 
 	reap_run(kosm);
+	kosm_hostmem_stop(kosm);
 	if (kosm->reap_item) {
 		IoFreeWorkItem(kosm->reap_item);
 		kosm->reap_item = NULL;

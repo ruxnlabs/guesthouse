@@ -23,10 +23,19 @@
 #define KOSM_REG_DEVPAGE	(KOSM_BAR_PAGE + 0x18u)
 #define KOSM_REG_SETUP		(KOSM_BAR_PAGE + 0x20u)
 #define KOSM_REG_STATUS		(KOSM_BAR_PAGE + 0x28u)
+#define KOSM_REG_HOSTMEM_SIZE	(KOSM_BAR_PAGE + 0x30u)
+#define KOSM_REG_DISCARD_OFF	(KOSM_BAR_PAGE + 0x38u)
+#define KOSM_REG_DISCARD_LEN	(KOSM_BAR_PAGE + 0x40u)
 #define KOSM_ID_VALUE		0x424b4b52u	// "RKKB"
 #define KOSM_STATUS_READY	1u
 #define KOSM_STATUS_SET		2u
 #define KOSM_STATUS_GONE	4u
+
+// PCI BAR 2 host-memory window (KOSM_FEATURE_HOSTMEM_BAR): 2 MiB chunks.
+#define KOSM_HOSTMEM_SHIFT		21u
+#define KOSM_HOSTMEM_CHUNK		(1ULL << KOSM_HOSTMEM_SHIFT)
+#define KOSM_HOSTMEM_MIN		(256ULL << 20)
+#define KOSM_HOSTMEM_DISCARD_MAX	(64ULL << 20)
 
 // Kernel block: kosm_kernel_block struct followed by the 16 KiB kernel ring.
 #define KOSM_KRING_OFFSET	((ULONG)KOSM_ALIGN_UP(KOSM_KERNEL_BLOCK_MOST, KOSM_HOST_PAGE))
@@ -57,6 +66,8 @@
 
 #define KOSM_MMIO_READ32(base, off) \
 	READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)(base) + (off)))
+#define KOSM_MMIO_READ64(base, off) \
+	READ_REGISTER_ULONG64((volatile ULONG64 *)((volatile UCHAR *)(base) + (off)))
 #define KOSM_MMIO_WRITE32(base, off, v) \
 	WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)(base) + (off)), (ULONG)(v))
 #define KOSM_MMIO_WRITE64(base, off, v) \
@@ -92,6 +103,9 @@ typedef struct _RUXNWDDM_KOSM_REGION {
 	PMDL pages_mdl;
 	RUXNWDDM_PAGES pieces_table;
 	ULONG piece_count;
+	// KOSM_REGION_WINDOW: contiguous 2 MiB chunks inside PCI BAR 2 hostmem.
+	ULONG hostmem_chunk;
+	ULONG hostmem_chunks;
 	PMDL mdl;
 	PVOID user_va;
 	PHYSICAL_ADDRESS phys;
@@ -172,6 +186,9 @@ typedef struct _RUXNWDDM_KOSM_COUNTS {
 	ULONG64 owned_fp16_regions;
 	ULONG64 owned_fp16_shows;
 	ULONG64 standard_fp16_shows;
+	ULONG64 hostmem_chunks;
+	ULONG64 hostmem_bytes;
+	ULONG64 hostmem_fallbacks;
 } RUXNWDDM_KOSM_COUNTS;
 
 struct _RUXNWDDM_KOSM {
@@ -243,6 +260,19 @@ struct _RUXNWDDM_KOSM {
 	RUXNWDDM_LOCK display_lock;
 	RUXNWDDM_LOCK cursor_lock;
 	RUXNWDDM_PAGES cursor_glyph;
+
+	// PCI BAR 2 host-memory window (pvg_kosm_hostmem.c).
+	BOOLEAN hostmem_on;
+	PHYSICAL_ADDRESS hostmem_phys;
+	ULONG64 hostmem_size;
+	PVOID hostmem_va;
+	ULONG hostmem_total_chunks;
+	ULONG *hostmem_used_buf;
+	ULONG *hostmem_dirty_buf;
+	RTL_BITMAP hostmem_used;
+	RTL_BITMAP hostmem_dirty;
+	KSPIN_LOCK hostmem_lock;
+	RUXNWDDM_LOCK discard_lock;
 };
 
 // pvg_kosm.c
@@ -294,6 +324,16 @@ void kosm_ctx_wake(RUXNWDDM_KOSM_CTX *ctx, BOOLEAN force_error);
 NTSTATUS kosm_wait_escape(RUXNWDDM_KOSM_CTX *ctx, struct ruxnwddm_escape_kosm_wait *req);
 NTSTATUS kosm_event_bind_escape(RUXNWDDM_KOSM_CTX *ctx,
 				struct ruxnwddm_escape_kosm_event_bind *req);
+
+// pvg_kosm_hostmem.c
+void kosm_hostmem_init(RUXNWDDM_KOSM *kosm);
+void kosm_hostmem_stop(RUXNWDDM_KOSM *kosm);
+BOOLEAN kosm_hostmem_enabled(const RUXNWDDM_KOSM *kosm);
+NTSTATUS kosm_hostmem_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size,
+			    ULONG *chunk_out, ULONG *chunks_out);
+NTSTATUS kosm_hostmem_map_user(const RUXNWDDM_KOSM *kosm, ULONG chunk, SIZE_T bytes,
+			       PMDL *mdl_out, PVOID *user_out);
+void kosm_hostmem_free(RUXNWDDM_KOSM *kosm, ULONG chunk, ULONG chunks, BOOLEAN discard);
 
 // pvg_kosm_pages.c
 NTSTATUS kosm_pages_table(PMDL mdl, ULONG64 size, RUXNWDDM_PAGES *table, ULONG *pieces);
