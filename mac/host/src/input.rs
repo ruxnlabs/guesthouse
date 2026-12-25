@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The window's mouse and keyboard as QMP `input-send-event` events. The guest has a USB tablet
-//! and a USB keyboard; this keeps track of what is held so it can all be let go at once, and
-//! turns the window's points into the tablet's range.
+//! The window's mouse and keyboard events. The guest has an absolute tablet and a keyboard;
+//! this keeps track of what is held so it can all be let go at once, and turns the window's
+//! points into the tablet's range.
 //!
-//! A machine has a USB mouse as well (`launch::RELATIVE_MOUSE`), for a game that holds the
-//! pointer and reads how far it moved. While the window has taken the pointer its motion goes out
-//! as relative events, which QEMU gives the mouse, and where the Mac's pointer is says nothing;
-//! the rest of the time positions go to the tablet as before. Buttons and the wheel go to the
-//! device QEMU has first, which `link` sets to the one the motion goes to (`Pointer`).
+//! A machine has a relative mouse as well, for a game that holds the pointer and reads how far
+//! it moved. While the window has taken the pointer its motion goes out as relative events to
+//! the mouse, and where the Mac's pointer is says nothing; the rest of the time positions go to
+//! the tablet as before. Buttons and the wheel go to the active pointer (`Pointer`), which
+//! `link` switches when taking or releasing pointer capture.
 //!
 //! Nothing here touches a socket: each call returns the events for one command, or none, and
 //! `link` sends them.

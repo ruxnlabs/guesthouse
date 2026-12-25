@@ -13,7 +13,6 @@ fn launch() -> Launch {
         memory_give_back: false,
         nested: false,
         host_swap_mb: 0,
-        kosm_input: false,
         kosm_bus: false,
         kosm_bus_services: KosmBusServices::default(),
         kosm_fs_bin: None,
@@ -37,8 +36,6 @@ fn launch() -> Launch {
         frame_name: "guesthouse.win".into(),
         run_dir: "/s/Run/win".into(),
         control_socket: "/s/Run/win/vmm.sock".into(),
-        input_socket: "/s/Run/win/input.sock".into(),
-        remote_socket: "/s/Run/win/remote.sock".into(),
         clipboard_socket: "/s/Run/win/clipboard.sock".into(),
         guest_agent_socket: "/s/Run/win/agent.sock".into(),
         app_windows_socket: None,
@@ -92,7 +89,7 @@ fn modes_at_refresh_updates_rate_and_clamps_bounds() {
 #[test]
 fn long_socket_paths_and_missing_files_are_reported_before_starting() {
     let mut long = launch();
-    long.input_socket = PathBuf::from("/x".repeat(60));
+    long.control_socket = PathBuf::from("/x".repeat(60));
     assert!(long.problem().unwrap().contains("too long"));
     // The files in the fixture do not exist.
     assert!(launch().problem().unwrap().contains("is not there"));
@@ -125,7 +122,7 @@ fn long_native_helper_and_vmm_sockets_in_run_dir_are_validated_against_max_socke
     std::fs::write(&code, b"").unwrap();
     std::fs::write(&vars, b"").unwrap();
 
-    // Build a run_dir where legacy sockets (`control.sock` = 12 B, `clip.sock` = 9 B) fit within
+    // Build a run_dir where shorter sockets (`control.sock` = 12 B, `clip.sock` = 9 B) fit within
     // MAX_SOCKET_PATH (103), while `audio-sup.sock` (14 B) overflows by 1 byte (89 + 1 + 14 = 104).
     let run_89 = PathBuf::from(format!("/{}", "a".repeat(88)));
     assert_eq!(run_89.as_os_str().len(), 89);
@@ -134,9 +131,7 @@ fn long_native_helper_and_vmm_sockets_in_run_dir_are_validated_against_max_socke
         firmware_code: code.clone(),
         firmware_vars: vars.clone(),
         run_dir: run_dir.to_path_buf(),
-        control_socket: run_dir.join("qmp.sock"),
-        input_socket: run_dir.join("input.sock"),
-        remote_socket: run_dir.join("remote.sock"),
+        control_socket: run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
         clipboard_socket: run_dir.join("clip.sock"),
         guest_agent_socket: run_dir.join("agent.sock"),
         host_socket: run_dir.join("host.sock"),

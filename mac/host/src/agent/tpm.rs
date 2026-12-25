@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Manages the per-VM `swtpm` TPM 2.0 emulator subprocess alongside QEMU or `guesthouse-vmm`,
+//! Manages the per-VM `swtpm` TPM 2.0 emulator subprocess alongside `guesthouse-vmm`,
 //! wrapping it inside `guesthouse-kosm-helper swtpm-jail` whenever available (and failing closed
 //! in signed builds when `guesthouse-kosm-helper` is absent). It is started before the VMM and
 //! must open its control socket first; `--terminate` ends it when the VMM goes, and an end of its

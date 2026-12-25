@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! How a machine's QEMU ended, from what the agent can know of it.
+//! How the agent determines why a machine's VMM exited.
 //!
-//! - Its own child: the wait status. Exit status 0 is a guest that powered off (or QEMU told to
-//!   quit), unless QEMU's last words are that it was ended by a signal: QEMU leaves with 0 after a
-//!   SIGTERM from outside too, and says so first ("terminating on signal 15 from pid …").
-//!   `NATIVE_RESTART_STATUS` is a guest that restarts.
-//! - A QEMU found running after the agent restarted is not its child, so there is no status. What
-//!   it left tells: QEMU removes its own pid file (`launch::QEMU_PID_FILE`) on its way out, so a
-//!   file left behind means it crashed or was killed; and what it printed after it was found.
-//!   When neither tells, the end is said as not known, never as a clean stop.
+//! - For its own child the agent reads the exit status. A guest shutdown or `quit` normally
+//!   returns 0. An external SIGTERM can also return 0, so the agent checks the log for
+//!   "terminating on signal 15". A guest restart returns `NATIVE_RESTART_STATUS`.
+//! - For an adopted VMM there is no wait status. The agent checks the log since adoption and
+//!   whether the VMM removed its own `vmm.pid` on exit. A leftover pid file suggests a crash
+//!   or a kill. If neither source explains the exit, the agent reports the cause as unknown.
 
 use super::diagnostics;
 use crate::process;
@@ -22,7 +20,7 @@ use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
 
-/// What a VMM prints when it leaves because of SIGTERM, SIGINT or SIGHUP (`qemu_kill_report`).
+/// The diagnostic `guesthouse-vmm` prints when it exits on SIGTERM or SIGINT.
 const SIGNALLED: &str = "terminating on signal";
 
 /// How our own VMM child ended, with the run folder it ran in.

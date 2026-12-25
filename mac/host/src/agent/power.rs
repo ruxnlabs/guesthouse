@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! System sleep is one hold across all machines. The notification thread waits for the
-//! workers, never for a particular QEMU, disk or snapshot. A wake consumes the hold once,
+//! workers, never for a particular VMM, disk or snapshot. A wake consumes the hold once,
 //! whether the notification or the two clocks got there first.
 
 use super::{Agent, Status, clock, lock};

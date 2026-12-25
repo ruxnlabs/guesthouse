@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The Windows shared folder has one server for the lifetime of this QEMU.
+//! The Windows shared folder has one server for the lifetime of the VMM.
 //! Each guest connection reaches the socket by name, so replacing a server
-//! needs neither a QEMU restart nor a new drive mapping.
+//! needs neither a VMM restart nor a new drive mapping.
 
 use super::{PID_FILE, lock};
 use crate::launch::{self, Launch, ShareWay, WEBDAV_SOCKET};
@@ -20,7 +20,7 @@ const PID: &str = "share.pid";
 const LOG: &str = "share.out";
 const READY: Duration = Duration::from_secs(5);
 
-/// Held across QEMU spawn and by its watcher. Dropping this guard also
+/// Held while starting the VMM and then by its watcher. Dropping this guard also
 /// cancels a concurrent restart, before the next run can reuse the socket.
 pub(super) struct Server {
     dir: PathBuf,
@@ -39,7 +39,7 @@ pub(super) fn named(dir: &Path) -> Option<Pid> {
 }
 
 /// The server survives an agent restart in its own process group. Its PID
-/// and start time let the next agent stop it when the adopted QEMU exits.
+/// and start time let the next agent stop it when the adopted VMM exits.
 /// With no agent left it ends with the VMM by itself.
 pub(super) fn stop_leftover(dir: &Path) {
     if let Some(pid) = named(dir) {

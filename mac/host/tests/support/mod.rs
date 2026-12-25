@@ -49,7 +49,7 @@ pub fn graphics_process(root: &Path) -> PathBuf {
     fs::create_dir_all(&folder).unwrap();
     let program = folder.join("guesthouse-pvg-host");
     if !program.exists() {
-        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake_pvg_host"), &program).unwrap();
+        place_regular_exec(Path::new(env!("CARGO_BIN_EXE_fake_pvg_host")), &program);
     }
     fs::write(folder.join(guesthouse_core::launch::KOSM_DYLIB), b"").unwrap();
     program

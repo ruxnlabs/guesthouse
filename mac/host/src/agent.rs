@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! The agent's machines: starts QEMU for a machine, watches it, asks it to stop, and finds it
-//! again if the agent itself restarts. What it says goes out as lines of `protocol`; how those
-//! lines travel (a Unix socket, XPC) is up to `server` and the Swift shell around it.
+//! The agent starts and watches each machine's VMM, asks it to stop, and finds it again
+//! if the agent restarts. The agent sends lines of `protocol` over a Unix socket or XPC
+//! through `server` and the Swift shell around it.
 //!
 //! Each machine has a slot with its status. Everything that happens to it, whether the user
 //! asked or a watcher noticed, becomes a `state::Event` applied under one lock, so the status
@@ -115,8 +115,8 @@ pub struct InstallConfig {
     pub fake: bool,
     /// The folder the driver's build gathers its files in (`GUESTHOUSE_DRIVER_DIR`).
     pub driver_dir: Option<PathBuf>,
-    /// A folder holding QEMU's firmware (`edk2-aarch64-code.fd` and the vars file) and the option
-    /// ROM, tried after the folders beside QEMU (`GUESTHOUSE_FIRMWARE_DIR`).
+    /// A fallback folder for EDK2 firmware (`edk2-aarch64-code.fd` and the vars file)
+    /// and the option ROM (`GUESTHOUSE_FIRMWARE_DIR`).
     pub firmware_dir: Option<PathBuf>,
 }
 
@@ -124,7 +124,7 @@ pub struct InstallConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub machines: PathBuf,
-    /// Legacy QEMU binary path when a request names none (`GUESTHOUSE_QEMU`).
+    /// Legacy binary path (`GUESTHOUSE_QEMU`) used to locate sibling tools and firmware.
     pub qemu: Option<PathBuf>,
     /// Native `guesthouse-vmm` binary path when explicitly configured (`GUESTHOUSE_VMM_BIN`).
     pub native_vmm: Option<PathBuf>,
@@ -145,7 +145,7 @@ pub struct Config {
     pub shutdown_timeout: Duration,
     /// How long after the power button press a guest that is still running gets the one more.
     pub second_press_after: Duration,
-    /// How long QEMU has to open its control socket.
+    /// How long the VMM has to open its control socket.
     pub start_timeout: Duration,
 }
 
@@ -195,9 +195,9 @@ struct Slot {
     old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
-    /// Continue was requested, by itself or by a shutdown, but QEMU has not yet acknowledged it.
+    /// The VMM has yet to acknowledge a Continue requested on its own or during shutdown.
     resume_pending: bool,
-    /// Serialize pause, continue and snapshots per QEMU. One silent machine must not
+    /// Serialize pause, continue and snapshots per VMM. One silent machine must not
     /// take the other machines' entire sleep budget.
     run_state: Arc<Mutex<()>>,
     pid: Option<Pid>,
@@ -538,6 +538,7 @@ impl Agent {
         snapshots::restarting(waited, status == Some(Status::Starting))
     }
 
+    /// Resolve the legacy path hint for this start. The agent launches `guesthouse-vmm`.
     fn start_qemu(&self, requested: Option<&str>) -> Option<PathBuf> {
         requested
             .filter(|path| !path.is_empty())
@@ -701,7 +702,7 @@ impl Agent {
         let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
             return;
         };
-        // A graphics watcher can finish after the shutdown or QEMU's own exit.
+        // A graphics watcher can finish after shutdown or the VMM's own exit.
         if !slot.status().is_alive() || matches!(slot.status, Some(Status::ShuttingDown { .. })) {
             return;
         }

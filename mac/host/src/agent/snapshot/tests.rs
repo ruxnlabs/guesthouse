@@ -1,4 +1,4 @@
-// A machine `m` with a disk and firmware settings, a fake QMP and a fake guest helper, both saying
+// A machine `m` with a disk and firmware settings, a fake VMM and a fake guest helper, both saying
 // what they were asked into one channel, so the order across the two is the order it happened in.
 
 use super::*;
@@ -14,12 +14,12 @@ const WAIT: Duration = Duration::from_secs(5);
 /// Long enough for something that should not be said to have been said.
 const QUIET: Duration = Duration::from_millis(300);
 
-/// What the fake QEMU and guest do.
+/// What the fake VMM and guest do.
 #[derive(Clone, Copy)]
 struct Fakes {
-    /// QEMU's guest runs (`query-status`).
+    /// Whether the VMM reports a running guest in its `status` reply.
     runs: bool,
-    /// A QMP command QEMU refuses.
+    /// A command the VMM refuses.
     refuse: &'static str,
     /// The guest's helper knows `sync`; else it answers as one from before it.
     syncs: bool,
@@ -27,7 +27,7 @@ struct Fakes {
 
 const UP: Fakes = Fakes { runs: true, refuse: "", syncs: true };
 
-fn fake_qmp(run: &Path, fakes: Fakes, said: Sender<String>) {
+fn fake_vmm(run: &Path, fakes: Fakes, said: Sender<String>) {
     let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
     thread::spawn(move || {
         let mut lost_stop = false;
@@ -37,14 +37,13 @@ fn fake_qmp(run: &Path, fakes: Fakes, said: Sender<String>) {
             let mut lines = BufReader::new(stream).lines();
             let Some(Ok(line)) = lines.next() else { continue };
             let request: Value = serde_json::from_str(&line).unwrap();
-            let command = request["op"].as_str().unwrap_or_default().to_string();
-            let qmp_name = if command == "status" { "query-status" } else { command.as_str() };
-            let _ = said.send(format!("qmp {qmp_name}"));
+            let command = request["op"].as_str().unwrap_or_default();
+            let _ = said.send(format!("vmm {command}"));
             if fakes.refuse == "lost-stop" && (command == "stop" || (lost_stop && command == "status")) {
                 lost_stop = true;
                 continue;
             }
-            let reply = match command.as_str() {
+            let reply = match command {
                 "status" => format!(r#"{{"ok": true, "running": {}}}"#, fakes.runs),
                 "stop" if fakes.refuse == "flush-failed" => {
                     r#"{"ok":false,"paused":true,"error":"disk flush failed"}"#.into()
@@ -113,7 +112,7 @@ struct World {
 }
 
 impl World {
-    /// Machine `m` listed as `status`, with QEMU and its guest as `fakes` say.
+    /// Machine `m` listed as `status`, with the VMM and its guest configured by `fakes`.
     fn new(status: Status, fakes: Fakes) -> World {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let machines = dir.path().join("Machines");
@@ -127,7 +126,7 @@ impl World {
         let run = crate::store::run_folder(&machines, "m");
         std::fs::create_dir_all(&run).unwrap();
         let (said, heard) = mpsc::channel();
-        fake_qmp(&run, fakes, said.clone());
+        fake_vmm(&run, fakes, said.clone());
         fake_guest(&run, fakes, said);
         let agent = Agent::new(config(machines));
         lock(&agent.shared.slots).entry("m".into()).or_default().status = Some(status);
@@ -139,7 +138,7 @@ impl World {
         serde_json::from_str(&self.agent.handle(&line)).unwrap()
     }
 
-    /// What QEMU and the guest were asked, in order, until nothing more comes.
+    /// What the VMM and the guest were asked, in order, until nothing more comes.
     fn said(&self) -> Vec<String> {
         let mut said = Vec::new();
         while let Ok(line) = self.heard.recv_timeout(QUIET) {
@@ -166,7 +165,7 @@ fn a_running_machine_is_synced_then_held_cloned_and_let_go_and_its_clock_checked
     assert_eq!(running["flushed"], true);
     assert!(running["held_ms"].as_u64().is_some_and(|ms| ms < 1000), "{answer}");
     let said = world.said();
-    assert_eq!(said[..4], ["guest sync", "qmp query-status", "qmp stop", "qmp cont"], "{said:?}");
+    assert_eq!(said[..4], ["guest sync", "vmm status", "vmm stop", "vmm cont"], "{said:?}");
     // After `cont`, the clock is looked at as after Continue.
     assert_eq!(said[4..], ["guest hello"], "{said:?}");
     assert_eq!(world.state(), "running");
@@ -183,7 +182,7 @@ fn a_helper_from_before_sync_leaves_the_snapshot_crash_consistent_and_says_so() 
     let answer = world.ask("Old helper");
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["snapshot"]["running"]["flushed"], false);
-    assert_eq!(world.said()[..4], ["guest sync", "qmp query-status", "qmp stop", "qmp cont"]);
+    assert_eq!(world.said()[..4], ["guest sync", "vmm status", "vmm stop", "vmm cont"]);
 }
 
 #[test]
@@ -192,7 +191,7 @@ fn a_paused_machine_is_neither_asked_to_sync_nor_continued() {
     let answer = world.ask("While paused");
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["snapshot"]["running"], json!({"flushed": false}));
-    assert_eq!(world.said(), ["qmp query-status", "qmp stop"]);
+    assert_eq!(world.said(), ["vmm status", "vmm stop"]);
     assert_eq!(world.state(), "paused");
 }
 
@@ -204,29 +203,29 @@ fn a_paused_machine_stays_paused_without_a_snapshot_if_stop_cannot_confirm_the_f
         assert_eq!(answer["ok"], false, "{answer}");
         assert!(answer["error"].as_str().unwrap().contains(reason), "{answer}");
         let said = world.said();
-        assert_eq!(said[..2], ["qmp query-status", "qmp stop"]);
-        assert!(said[2..].iter().all(|op| op == "qmp stop"), "{said:?}");
+        assert_eq!(said[..2], ["vmm status", "vmm stop"]);
+        assert!(said[2..].iter().all(|op| op == "vmm stop"), "{said:?}");
         assert!(world.snapshots().is_empty());
         assert_eq!(world.state(), "paused");
     }
 }
 
 #[test]
-fn what_qemu_says_decides_not_the_listing() {
-    // Listed paused, but the pause has not reached QEMU yet: it is held for the clones, and let go.
+fn vmm_status_decides_whether_to_resume_after_the_snapshot() {
+    // The listing says paused before the VMM receives the request. Hold and resume the guest.
     let world = World::new(Status::Paused, UP);
     assert_eq!(world.ask("Pause on its way")["ok"], true);
-    assert_eq!(world.said()[..3], ["qmp query-status", "qmp stop", "qmp cont"]);
+    assert_eq!(world.said()[..3], ["vmm status", "vmm stop", "vmm cont"]);
 }
 
 #[test]
-fn when_qemu_will_not_go_on_the_snapshot_is_kept_and_the_machine_is_listed_paused() {
+fn when_the_vmm_will_not_go_on_the_snapshot_is_kept_and_the_machine_is_listed_paused() {
     let world = World::new(Status::Running, Fakes { refuse: "cont", ..UP });
     let answer = world.ask("Stuck");
     assert_eq!(answer["ok"], true, "{answer}");
     let said = world.said();
-    assert_eq!(said[..3], ["guest sync", "qmp query-status", "qmp stop"]);
-    assert_eq!(said[3..], ["qmp cont", "qmp cont", "qmp cont"], "tried as Continue tries");
+    assert_eq!(said[..3], ["guest sync", "vmm status", "vmm stop"]);
+    assert_eq!(said[3..], ["vmm cont", "vmm cont", "vmm cont"], "tried as Continue tries");
     assert_eq!(world.state(), "paused", "so the app offers Continue");
     assert_eq!(world.snapshots().len(), 1);
 }
@@ -235,28 +234,25 @@ fn when_qemu_will_not_go_on_the_snapshot_is_kept_and_the_machine_is_listed_pause
 fn an_unconfirmed_stop_aborts_the_snapshot_and_undoes_the_temporary_hold() {
     let world = World::new(Status::Running, Fakes { refuse: "lost-stop", ..UP });
     assert_eq!(world.ask("Unconfirmed")["ok"], false);
-    assert_eq!(
-        world.said()[..5],
-        ["guest sync", "qmp query-status", "qmp stop", "qmp query-status", "qmp cont"]
-    );
+    assert_eq!(world.said()[..5], ["guest sync", "vmm status", "vmm stop", "vmm status", "vmm cont"]);
     assert!(world.snapshots().is_empty());
     assert_eq!(world.state(), "running");
 }
 
 #[test]
-fn when_qemu_will_not_hold_the_machine_no_snapshot_is_taken_and_nothing_continued() {
+fn when_the_vmm_will_not_hold_the_machine_no_snapshot_is_taken_and_nothing_continued() {
     let world = World::new(Status::Running, Fakes { refuse: "stop", ..UP });
     let answer = world.ask("Unheld");
     assert_eq!(answer["ok"], false);
     assert!(answer["error"].as_str().unwrap().contains("could not be held"), "{answer}");
     let said = world.said();
-    assert!(!said.iter().any(|line| line == "qmp cont"), "{said:?}");
+    assert!(!said.iter().any(|line| line == "vmm cont"), "{said:?}");
     assert_eq!(world.state(), "running");
     assert!(world.snapshots().is_empty());
 }
 
 #[test]
-fn a_machine_starting_or_shutting_down_is_refused_and_a_stopped_one_is_cloned_without_qemu() {
+fn a_machine_starting_or_shutting_down_is_refused_and_a_stopped_one_is_cloned_without_the_vmm() {
     for (status, why) in [
         (Status::Starting, "the machine is still starting; take the snapshot once it runs"),
         (Status::ShuttingDown { stalled: false }, "the machine is shutting down"),
@@ -270,7 +266,7 @@ fn a_machine_starting_or_shutting_down_is_refused_and_a_stopped_one_is_cloned_wi
     let answer = world.ask("Off");
     assert_eq!(answer["ok"], true, "{answer}");
     assert!(answer["snapshot"].get("running").is_none(), "{answer}");
-    assert!(world.said().is_empty(), "a stopped machine has no QEMU to ask");
+    assert!(world.said().is_empty(), "a stopped machine has no VMM to ask");
 }
 
 #[test]
@@ -440,7 +436,7 @@ fn stale_snapshot_hold_is_rejected_on_stop_and_cont_cannot_pause_a_newer_run() {
     };
     let err = stale_run_hold.stop().unwrap_err();
     assert!(err.contains("stopped or restarted"), "{err}");
-    assert!(world.said().is_empty(), "stale hold must not send QMP/VMM commands");
+    assert!(world.said().is_empty(), "stale hold must not send VMM commands");
 
     // 2. Same generation but slot left Running/Paused (e.g., ShuttingDown) must also reject.
     {

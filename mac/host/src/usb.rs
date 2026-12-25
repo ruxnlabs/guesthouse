@@ -36,7 +36,7 @@ fn clean_id_part(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
 }
 
-fn make_qemu_id(vendor_hex: &str, product_hex: &str, location: &str, seen: &mut HashSet<String>) -> String {
+fn make_device_id(vendor_hex: &str, product_hex: &str, location: &str, seen: &mut HashSet<String>) -> String {
     let loc_token = clean_id_part(location.split('/').next().unwrap_or(""));
     let loc_suffix: String =
         if loc_token.is_empty() { "0".to_owned() } else { loc_token.chars().take(12).collect() };
@@ -101,7 +101,7 @@ fn walk_items(items: &[Value], seen_ids: &mut HashSet<String>, out: &mut Vec<Usb
             let product_hex = format!("{product_id:04x}");
             let location_id =
                 str_field(obj, &["USBKeyLocationID", "location_id"]).unwrap_or("0x0").to_owned();
-            let id = make_qemu_id(&vendor_hex, &product_hex, &location_id, seen_ids);
+            let id = make_device_id(&vendor_hex, &product_hex, &location_id, seen_ids);
             let manufacturer = str_field(obj, &["USBDeviceKeyVendorName", "manufacturer"]).map(str::to_owned);
             let serial = str_field(obj, &["USBDeviceKeySerialNumber", "serial_num"]).map(str::to_owned);
             out.push(UsbDevice {
@@ -162,7 +162,7 @@ pub fn list_host_devices() -> Result<Vec<UsbDevice>, String> {
 pub fn list_for_machine(machines: &Path, id: &str) -> Result<Vec<UsbDevice>, String> {
     store::find(machines, id)?;
     let run = store::run_folder(machines, id);
-    let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+    let sock = run.join(crate::vmm::NATIVE_CONTROL_SOCKET);
     let attached: HashSet<String> = crate::vmm::native::NativeControl::new(sock)
         .usb_list()
         .map(|ids| ids.into_iter().collect())
@@ -191,7 +191,7 @@ pub fn attach(
         return Err("Invalid USB device identifier.".to_owned());
     }
     let run = store::run_folder(machines, id);
-    let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+    let sock = run.join(crate::vmm::NATIVE_CONTROL_SOCKET);
     crate::vmm::native::NativeControl::new(sock)
         .usb_attach(device_id, vendor_id, product_id)
         .map_err(|e| format!("Could not attach USB device: {e}"))
@@ -204,7 +204,7 @@ pub fn detach(machines: &Path, id: &str, device_id: &str) -> Result<(), String> 
         return Err("Invalid USB device identifier.".to_owned());
     }
     let run = store::run_folder(machines, id);
-    let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+    let sock = run.join(crate::vmm::NATIVE_CONTROL_SOCKET);
     crate::vmm::native::NativeControl::new(sock)
         .usb_detach(device_id)
         .map_err(|e| format!("Could not detach USB device: {e}"))
@@ -297,7 +297,7 @@ mod tests {
         .unwrap();
         fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
 
-        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+        let sock = run.join(crate::vmm::NATIVE_CONTROL_SOCKET);
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
             for idx in 0..3 {

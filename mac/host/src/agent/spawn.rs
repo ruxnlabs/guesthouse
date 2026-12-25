@@ -15,7 +15,6 @@ use std::thread;
 use std::time::Instant;
 
 struct VmmSpawn<'a> {
-    kind: crate::vmm::VmmKind,
     binary: &'a Path,
     tpm_enabled: bool,
 }
@@ -38,20 +37,23 @@ impl Agent {
             return Err(problem.into());
         }
         let qemu_opt = self.start_qemu(qemu);
+        // Prefer an existing native graphics helper as the sibling hint so unsigned CLI launches
+        // discover CLI-adjacent `guesthouse-vmm`/`guesthouse-fsd` without QEMU, and ignore stale
+        // non-existent legacy paths so `/Applications/Guesthouse.app` fallback is not suppressed.
+        let sibling_hint = pvg_host
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.shared.config.pvg_host.clone())
+            .or_else(|| qemu_opt.clone())
+            .filter(|path| path.exists());
         let native_bin = self.shared.config.native_vmm.clone().or_else(|| {
-            crate::vmm::find_native_vmm_binary_for(qemu_opt.as_deref(), self.shared.config.signed)
+            crate::vmm::find_native_vmm_binary_for(sibling_hint.as_deref(), self.shared.config.signed)
         });
-        let mut routing = crate::vmm::VmmRoutingContext::from_machine_launch(
+        let routing = crate::vmm::VmmRoutingContext::for_machine(
             machine,
-            launch,
             crate::vmm::NativeBackend::is_available(native_bin.as_deref()),
-            false,
         );
-        if launch.kind == crate::launch::LINUX || launch.kind == crate::launch::WINDOWS {
-            routing.kosm_bus_disabled = !crate::vmm::native::kosm_bus_for(&launch.kind);
-        }
-        routing.require_confinement = machine.require_confinement;
-        let vmm_kind = crate::vmm::resolve_vmm_decision(launch.vmm, &routing)?;
+        crate::vmm::resolve_vmm_decision(launch.vmm, &routing)?;
 
         let vmm_bin =
             native_bin.ok_or("guesthouse-vmm was requested, but the native VMM backend is not available.")?;
@@ -63,7 +65,7 @@ impl Agent {
         let resolved_fsd = self.resolve_shared_folder_native(
             machine,
             &vmm_bin,
-            qemu_opt.as_deref(),
+            sibling_hint.as_deref(),
             ask.share_program,
             launch,
         )?;
@@ -117,7 +119,7 @@ impl Agent {
         }
         let kosm_fs_bin = resolved_fsd.or_else(|| {
             (kosm_bus && kosm_bus_services.fs)
-                .then(|| crate::vmm::find_fsd_binary(&vmm_bin, qemu_opt.as_deref()))
+                .then(|| crate::vmm::find_fsd_binary(&vmm_bin, sibling_hint.as_deref()))
                 .flatten()
         });
         let large_mtu = kosm_bus && kosm_bus_services.net;
@@ -127,7 +129,6 @@ impl Agent {
             large_mtu,
             hostmem_mb,
             host_swap_mb,
-            kosm_input: false,
             kosm_bus,
             kosm_bus_services,
             kosm_fs_bin,
@@ -181,11 +182,9 @@ impl Agent {
         self.stop_vdec(&machine.id, &run_dir);
         self.stop_tpm(&run_dir);
         for stale in [
-            &launch.control_socket,
             &run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
             &run_dir.join(crate::vmm::NATIVE_PID_FILE),
             &run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
-            &launch.input_socket,
             &run_dir.join(launch::INPUT_RING_FILE),
             &run_dir.join(launch::INPUT_WAKE_FILE),
             &run_dir.join(crate::input_ring::KOSM_BUS_INPUT_SHM_FILE),
@@ -193,7 +192,6 @@ impl Agent {
             &run_dir.join(crate::guest_files::KOSM_STREAM_SHM_FILE),
             &run_dir.join(crate::guest_files::KOSM_STREAM_WAKE_FILE),
             &run_dir.join(crate::guest_files::KOSM_DROP_SPACE_WAKE_FILE),
-            &launch.remote_socket,
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
             &run_dir.join("serial.sock"),
@@ -226,7 +224,6 @@ impl Agent {
         // A copy that deletes itself has run if this was to go on with that run. An older version may
         // have left the mark in one that is no throwaway any more.
         let may_go = ask.again && machine.throwaway;
-        let machine_folder = PathBuf::from(&machine.folder);
         let machine_name = machine.name.clone();
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
@@ -246,9 +243,8 @@ impl Agent {
                             .spawn_vmm(
                                 (&id, &machine_name),
                                 run,
-                                &machine_folder,
                                 &mut launch,
-                                VmmSpawn { kind: vmm_kind, binary: &vmm_bin, tpm_enabled },
+                                VmmSpawn { binary: &vmm_bin, tpm_enabled },
                             )
                             .inspect(|_| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
@@ -277,23 +273,23 @@ impl Agent {
         Ok(())
     }
 
-    /// Starts the selected VMM process (`QEMU` or native `guesthouse-vmm`). Returns what starts the
-    /// threads that watch it.
+    /// Starts the `guesthouse-vmm` process. Returns what starts the threads that watch it.
     fn spawn_vmm(
         &self,
         (id, machine_name): (&str, &str),
         run: u64,
-        machine_folder: &Path,
         launch: &mut Launch,
         vmm: VmmSpawn<'_>,
     ) -> Result<impl FnOnce() + use<>, String> {
         let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
         let run_dir = &launch.run_dir;
-        let _ =
-            fs::write(run_dir.join(crate::vmm::BACKEND_MARKER_FILE), format!("{}\n", vmm.kind.marker_name()));
-        let log_file = vmm.kind.log_file_name();
-        let log = crate::agent_log::output(&run_dir.join(log_file), false)
-            .map_err(|error| format!("cannot write {}: {error}", run_dir.join(log_file).display()))?;
+        let _ = fs::write(
+            run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
+            format!("{}\n", crate::vmm::NATIVE_VMM_BINARY),
+        );
+        let log_file = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
+        let log = crate::agent_log::output(&log_file, false)
+            .map_err(|error| format!("cannot write {}: {error}", log_file.display()))?;
         let webdav = webdav::start(launch)?;
         let mut kosm_helpers =
             kosm_helpers::KosmHelperGuard::start(vmm.binary, launch, run_dir, self.shared.config.signed)?;
@@ -333,17 +329,11 @@ impl Agent {
         if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
             slot.pid = Some(pid);
         }
-        if vmm.kind == crate::vmm::VmmKind::GuesthouseVmm
-            && launch.kind == launch::WINDOWS
-            && let Err(err) = crate::vmm::VmmRoutingContext::mark_windows_kosm_bus_ready(machine_folder)
-        {
-            eprintln!("guesthouse-agent: {id}: cannot persist kosm-bus-ready marker: {err}");
-        }
         let agent = self.clone();
         let (id, run_dir) = (id.to_string(), run_dir.clone());
         Ok(move || {
             let (ready, ready_id) = (agent.clone(), id.clone());
-            let socket = run_dir.join(vmm.kind.control_socket_name());
+            let socket = run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET);
             thread::spawn(move || {
                 agent.watch_child(&id, run, child, &run_dir, webdav, kosm_helpers);
                 drop(overlay);
@@ -352,7 +342,7 @@ impl Agent {
         })
     }
 
-    /// Waits for QEMU, our own child, and tells how it ended.
+    /// Waits for `guesthouse-vmm`, our own child, and tells how it ended.
     fn watch_child(
         &self,
         id: &str,
@@ -370,7 +360,7 @@ impl Agent {
         });
     }
 
-    /// Calls the machine running once QEMU answers on its control socket.
+    /// Calls the machine running once `guesthouse-vmm` answers on its control socket.
     fn wait_until_ready(&self, id: &str, run: u64, socket: &Path) {
         let deadline = Instant::now() + self.shared.config.start_timeout;
         let mut directory = crate::watch::Watch::parent(socket);
@@ -383,7 +373,7 @@ impl Agent {
                 self.share_when_ready(id);
                 return;
             }
-            // Creation can precede listen(). Only a QMP handshake counts,
+            // Creation can precede listen(). Only an answered `status` counts,
             // and the usual retry stays in place if nothing else is written.
             let left = POLL.min(deadline.saturating_duration_since(Instant::now()));
             if let Some((_, watch)) = &directory {

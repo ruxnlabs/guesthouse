@@ -6,7 +6,7 @@ use crate::extra_disks::DiskController;
 use std::path::{Path, PathBuf};
 
 /// Native VMM and helper sockets created under `run_dir` that must fit within `MAX_SOCKET_PATH`.
-pub(super) const NATIVE_RUN_SOCKETS: [&str; 11] = [
+pub(crate) const NATIVE_RUN_SOCKETS: [&str; 11] = [
     "audio-sup.sock",
     "dns-watch.sock",
     "fsd-sup.sock",
@@ -28,7 +28,7 @@ pub fn socket_problem(sockets: &[&Path]) -> Option<String> {
 }
 
 impl Launch {
-    /// Every file of the Mac this start hands to QEMU for the guest to read, write or run:
+    /// Every file of the Mac this start hands to the VMM for the guest to read, write or run:
     /// disks, discs, firmware and an installer's kernel. A new field that names one belongs here,
     /// since importing a machine checks this list (`carry::import`).
     pub fn host_files(&self) -> Vec<&Path> {
@@ -48,7 +48,7 @@ impl Launch {
 
     /// Why this cannot be started as it stands, if it cannot.
     pub fn problem(&self) -> Option<String> {
-        let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
+        let mut sockets = vec![&self.control_socket];
         let serial = self.run_dir.join("serial.sock");
         if self.manual_linux {
             sockets.push(&serial);

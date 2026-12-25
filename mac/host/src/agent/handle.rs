@@ -9,7 +9,7 @@ use guesthouse_remote_view_core::pairing::Event as PairEvent;
 use std::path::PathBuf;
 
 impl Agent {
-    /// Snapshots, simulated sleep and disc changes can wait for QEMU before answering.
+    /// Snapshots, simulated sleep and disc changes can wait for the VMM before answering.
     pub fn handle(&self, line: &str) -> String {
         let request = match protocol::parse_request(line) {
             Ok(request) => request,

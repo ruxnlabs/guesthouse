@@ -233,8 +233,9 @@ char *guesthouse_telemetry(void);
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 
-/* A machine's input, sent to its QMP socket as input-send-event. Opaque. Use a handle from one
- * thread at a time. No call waits on QEMU; input sent while QEMU is not there is dropped. */
+/* A machine's input, delivered via the shared-memory input ring or VMM control socket fallback.
+ * Opaque. Use a handle from one thread at a time. No call waits on the VMM; input sent while
+ * the VMM is not there is dropped. */
 /* USB microphone. A successful open owns a private PCM connection for this viewer.
    Send mono S16LE samples at 48 kHz on a serial queue. Close once after the last write.
    Errors from open/close are released with guesthouse_string_free. */
@@ -252,8 +253,9 @@ char *guesthouse_camera_close(GuesthouseCamera *camera);
 
 typedef struct GuesthouseInput GuesthouseInput;
 
-/* Starts sending input to the QMP socket at `path`, which need not exist yet: it is tried
- * every second. NULL when `path` is NULL or not UTF-8. Close it with guesthouse_input_close. */
+/* Starts sending input to the VMM control socket at `path` (preferring sibling `kosm-input.shm`
+ * when armed), which need not exist yet. NULL when `path` is NULL or not UTF-8. Close it with
+ * guesthouse_input_close. */
 GuesthouseInput *guesthouse_input_open(const char *path);
 
 /* The pointer is at (x, y) in a view of view_width by view_height, from its top left, showing

@@ -26,7 +26,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   stop MACHINE               ask guest to shut down and wait
   pause MACHINE              pause a running machine
   continue MACHINE           resume a paused machine
-  off MACHINE                power off (QMP quit + SIGTERM fallback)
+  off MACHINE                power off (VMM quit + SIGTERM fallback)
   ssh MACHINE [--user U] [--port P] [-- ARGS...]
                              connect to a running machine over SSH (auto-forwards port 22)
   shell MACHINE [--user U] [--port P] [-- ARGS...]
@@ -36,8 +36,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   screen MACHINE             open or focus the screen viewer for a running machine
   app MACHINE PROGRAM [--start-menu]
                              open a program in a running guest
-  log MACHINE [--lines N]    print QEMU log tail
-  command MACHINE            print the QEMU command line
+  log MACHINE [--lines N]    print VMM log tail
+  command MACHINE            print the VMM command line
   new NAME --disk-image IMG --code CODE --vars VARS [--cores N] [--ram GIB]
                              [--disk-folder PATH] [--kind windows|linux]
                              [--set-up-for RECIPE] [--skip-scanning on|off] [--yes]
@@ -92,12 +92,14 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   check-update [--nightly]   check for newer Guesthouse releases
 
 For Linux VirtIO-FS, shut down, choose a share, set share-read-only on, then
-share-virtiofs on. Only set share-read-only off to allow changes and deletions
-in that folder. While shut down, set share-project-files on|off independently.
-Turning it on exposes all dotfiles, including .env and .git, to the guest.
-With write access the guest can change Git configuration, hooks, owner
-permissions and timestamps. Choosing a folder or switching back to 9p
-restores Read Only and turns off Project Files.
+share-virtiofs on to enable directory-pinned write, project-file, and cache
+controls. Legacy Linux shares also run over VirtIO-FS automatically. Only set
+share-read-only off to allow changes and deletions in that folder. While shut
+down, set share-project-files on|off independently. Turning it on exposes all
+dotfiles, including .env and .git, to the guest. With write access the guest
+can change Git configuration, hooks, owner permissions and timestamps. Choosing
+a folder or turning share-virtiofs off restores Read Only and turns off Project
+Files.
 
 MACHINE may be a machine ID or name (case-insensitive).";
 
@@ -164,7 +166,7 @@ pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), 
         Command::Log { machine, lines } => {
             show_log(machines, &find_machine(machines, &machine)?, lines, out)?
         }
-        Command::ShowCommand(name) => show_command(&find_machine(machines, &name)?, out)?,
+        Command::ShowCommand(name) => show_command(machines, &find_machine(machines, &name)?, out)?,
         Command::New { name, options } => settings::new_machine(machines, &name, &options, out)?,
         Command::Remove { machine, yes } => {
             ops::remove(machines, &find_machine(machines, &machine)?, yes, out)?
@@ -284,7 +286,7 @@ fn show_status(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Resul
 
 fn show_log(machines: &Path, machine: &Machine, lines: usize, out: &mut dyn Write) -> Result<(), Problem> {
     let run_dir = store::run_folder(machines, &machine.id);
-    let log_path = crate::vmm::backend_for_run_dir(&run_dir).log_file_path(&run_dir);
+    let log_path = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
     writeln!(out, "Log: {}", log_path.display())?;
     let Ok(contents) = fs::read_to_string(&log_path) else {
         writeln!(out, "(no log written yet)")?;
@@ -337,34 +339,52 @@ fn find_share_program() -> Option<std::path::PathBuf> {
     crate::tools::locate(crate::tools::Tool::Share, &places).ok().map(|f| f.path)
 }
 
-fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) -> Result<(), Problem> {
+fn populate_share_for_command(
+    machines: &Path,
+    machine: &Machine,
+    launch: &mut launch::Launch,
+) -> Result<(), Problem> {
     if launch.shared_folder.is_some() {
         return Ok(());
     }
     let Some(folder) = machine.shared_folder.as_deref().filter(|p| !p.is_empty()) else {
         return Ok(());
     };
+    let all = store::list(machines)
+        .map(|listing| listing.machines)
+        .map_err(|e| Problem::Failed(format!("Cannot check machine disks before sharing: {e}")))?;
+    if let Some(problem) = crate::share::share_problem(machines.parent(), &all, folder) {
+        return Err(Problem::Failed(problem));
+    }
     let way = match launch.kind.as_str() {
-        launch::LINUX if machine.shared_folder_virtiofs => launch::ShareWay::VirtioFs {
-            project_files: machine.shared_folder_project_files,
-            cache_ms: machine.shared_folder_virtiofs_cache_ms,
-            iothread: true,
-        },
+        launch::LINUX => {
+            // Auto-promote legacy Linux 9p configurations to VirtIO-FS, matching the agent.
+            let cache_ms = if machine.shared_folder_virtiofs {
+                machine.shared_folder_virtiofs_cache_ms
+            } else {
+                store::DEFAULT_VIRTIOFS_CACHE_MS
+            };
+            launch::ShareWay::VirtioFs {
+                project_files: machine.shared_folder_project_files,
+                cache_ms,
+                iothread: true,
+            }
+        }
         _ if machine.shared_folder_virtiofs => {
             return Err(Problem::Failed("VirtIO-FS requires a Linux guest.".into()));
         }
-        launch::LINUX => launch::ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_owned() },
         launch::WINDOWS => {
             let Some(program) = find_share_program() else { return Ok(()) };
             let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return Ok(()) };
-            // A standalone QEMU command has no agent to run a socket server.
+            // A standalone VMM command has no agent to run a socket server.
             launch::ShareWay::WebDav { program, key, socket: false, folders: vec![] }
         }
         _ => return Ok(()),
     };
+    let is_virtiofs = matches!(way, launch::ShareWay::VirtioFs { .. });
     launch.shared_folder = Some(launch::SharedFolder {
-        path: if matches!(way, launch::ShareWay::VirtioFs { .. }) {
-            machine.virtiofs_path(folder).map_err(Problem::Failed)?
+        path: if is_virtiofs {
+            machine.virtiofs_path_or_resolve(folder).map_err(Problem::Failed)?
         } else {
             folder.into()
         },
@@ -372,21 +392,31 @@ fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) ->
         quarantine: machine.share_quarantine,
         way,
     });
+    if is_virtiofs {
+        launch.kosm_bus_services.fs = true;
+    }
     Ok(())
 }
 
-fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+fn show_command(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     let mut launch = machine
         .launch
         .clone()
         .ok_or_else(|| Problem::Failed(format!("{} has no launch configuration.", machine.name)))?;
-    populate_share_for_command(machine, &mut launch)?;
+    populate_share_for_command(machines, machine, &mut launch)?;
     let args = crate::vmm::native::command_args(
         &launch,
         &launch.run_dir,
         launch.kosm_fs_bin.as_deref(),
         launch.kosm_bus_services,
     );
+    if machine.require_confinement && !args.windows(2).any(|w| w == ["--require-sandbox", "1"]) {
+        return Err(Problem::Failed(
+            "This machine requires hypervisor confinement (require_confinement=true) and needs \
+             agent-managed helpers; start it with `guesthouse-vm start` instead."
+                .into(),
+        ));
+    }
     let quoted: Vec<String> = args.into_iter().map(|a| shell_quote(&a)).collect();
     writeln!(out, "{} \\", crate::vmm::NATIVE_VMM_BINARY)?;
     for (idx, arg) in quoted.iter().enumerate() {

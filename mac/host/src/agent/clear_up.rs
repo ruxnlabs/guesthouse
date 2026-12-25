@@ -78,8 +78,6 @@ impl Agent {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
-            launch::INPUT_RING_FILE,
-            launch::INPUT_WAKE_FILE,
             input_ring::KOSM_BUS_INPUT_SHM_FILE,
             input_ring::KOSM_BUS_INPUT_WAKE_FILE,
             guest_files::KOSM_STREAM_SHM_FILE,
@@ -87,6 +85,14 @@ impl Agent {
             guest_files::KOSM_DROP_SPACE_WAKE_FILE,
             // The next run begins with its own size.
             crate::screen_size::LEFT_FILE,
+            // Pre-native builds could leave these sockets and input files in Run/<id>.
+            // Keep the old names here for cleanup on stop after an upgrade. Native runs
+            // use vmm.sock and the Kosm-Bus input files above.
+            "qmp.sock",
+            "input.sock",
+            "remote.sock",
+            launch::INPUT_RING_FILE,
+            launch::INPUT_WAKE_FILE,
         ] {
             let _ = fs::remove_file(run_dir.join(file));
         }
@@ -117,15 +123,17 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::agent::pause;
+    use std::os::unix::net::UnixListener;
 
     #[test]
-    fn clear_up_removes_native_vmm_sockets_markers_and_serial_sock_while_keeping_log() {
+    fn clear_up_removes_native_and_legacy_run_files_but_keeps_the_vmm_log() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let machines = dir.path().join("Machines");
         let folder = machines.join("m");
         let run_dir = store::run_folder(&machines, "m");
         fs::create_dir_all(&folder).unwrap();
         fs::create_dir_all(&run_dir).unwrap();
+        let agent = Agent::new(pause::tests::config(machines));
 
         let removed = [
             PID_FILE,
@@ -134,19 +142,33 @@ mod tests {
             crate::vmm::NATIVE_PID_FILE,
             crate::vmm::BACKEND_MARKER_FILE,
             "serial.sock",
+            input_ring::KOSM_BUS_INPUT_SHM_FILE,
+            input_ring::KOSM_BUS_INPUT_WAKE_FILE,
+            guest_files::KOSM_STREAM_SHM_FILE,
+            guest_files::KOSM_STREAM_WAKE_FILE,
+            guest_files::KOSM_DROP_SPACE_WAKE_FILE,
+            crate::screen_size::LEFT_FILE,
+            "qmp.sock",
+            "input.sock",
+            "remote.sock",
+            "input.ring",
+            "input.wake",
         ];
         for name in removed {
-            fs::write(run_dir.join(name), b"leftover").unwrap();
+            if name.ends_with(".sock") {
+                drop(UnixListener::bind(run_dir.join(name)).unwrap());
+            } else {
+                fs::write(run_dir.join(name), b"leftover").unwrap();
+            }
         }
         let log = run_dir.join(crate::vmm::NATIVE_LOG_FILE);
         fs::write(&log, b"guesthouse-vmm: exited\n").unwrap();
 
-        let agent = Agent::new(pause::tests::config(machines));
         agent.clear_up("m", 1, &run_dir, false, || {});
 
         for name in removed {
             assert!(!run_dir.join(name).exists(), "{name} should be removed by clear_up");
         }
-        assert!(log.is_file(), "vmm.log must be preserved for post-mortem diagnostics");
+        assert_eq!(fs::read(&log).unwrap(), b"guesthouse-vmm: exited\n");
     }
 }

@@ -14,7 +14,7 @@
 //! - **Stop.** By what the slot holds and what its pid file names, with the grace it has.
 //! - **Adoption.** A new agent finds it by its pid file and watches it as the last agent
 //!   watched its child.
-//! - **A leftover.** One whose QEMU is gone, found when the agent starts, is ended.
+//! - **A leftover.** At startup the agent ends any helper whose VMM has exited.
 
 use super::{Agent, Slot, lock};
 use crate::process::{self, Pid};
@@ -198,13 +198,13 @@ impl Agent {
         Some(pid)
     }
 
-    /// Ends `helper` of a machine whose QEMU is gone, found when the agent starts.
+    /// Ends a `helper` found at startup after its VMM has exited.
     pub(super) fn end_leftover_helper(&self, helper: &Helper) {
         let pid_path = helper.path(helper.pid_file);
         if let Some(pid) = process::read_file(&pid_path)
             && process::is_running(&pid)
         {
-            eprintln!("{AGENT_SAYS}{}: ending a {} left without its QEMU", helper.machine, helper.name);
+            eprintln!("{AGENT_SAYS}{}: ending a {} left without its VMM", helper.machine, helper.name);
             end(&pid, helper.grace);
         }
         let _ = fs::remove_file(pid_path);
@@ -295,7 +295,7 @@ impl Agent {
             }
             tracked.pid = None;
             if !machine_runs {
-                // Its QEMU is gone or going: the stop that follows clears up.
+                // The VMM is shutting down or gone. The stop path handles cleanup.
                 return;
             }
             may_replace(&mut tracked.restarts, Instant::now(), most, window)

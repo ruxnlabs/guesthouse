@@ -601,3 +601,124 @@ packages = ["git"]
     let chosen = crate::recipes::read_chosen(Path::new(&machine.folder)).expect("recipe.json persisted");
     assert_eq!(chosen.recipe.name, "Dev Box");
 }
+
+#[test]
+fn legacy_linux_9p_share_command_promotes_to_virtiofs_without_virtio9p() {
+    let dir = scratch();
+    let machines = dir.0.join("Support/Machines");
+    let shared = dir.0.join("Shared");
+    fs::create_dir_all(&shared).unwrap();
+    let canonical = fs::canonicalize(&shared).unwrap();
+
+    for (id, extra) in [("explicit-false", r#", "shared_folder_virtiofs": false"#), ("omitted", "")] {
+        let vm = machines.join(id);
+        fs::create_dir_all(&vm).unwrap();
+        let raw = format!(
+            r#"{{"name": "{id}", "kind": "linux", "cores": 2, "memory_mb": 2048,
+                "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+                "shared_folder": "{}", "shared_folder_read_only": true{extra}}}"#,
+            shared.display()
+        );
+        fs::write(vm.join(store::MACHINE_FILE), raw).unwrap();
+
+        let machine = store::find(&machines, id).unwrap();
+        assert!(!machine.shared_folder_virtiofs);
+        let mut launch = machine.launch.clone().unwrap();
+        populate_share_for_command(&machines, &machine, &mut launch).unwrap();
+        let sf = launch.shared_folder.as_ref().expect("shared folder populated");
+        assert_eq!(sf.path, canonical);
+        assert!(sf.read_only);
+        assert!(matches!(
+            sf.way,
+            launch::ShareWay::VirtioFs { cache_ms: store::DEFAULT_VIRTIOFS_CACHE_MS, iothread: true, .. }
+        ));
+        assert!(launch.kosm_bus_services.fs);
+
+        let cmd = run_str(&machines, &["command", id]).unwrap();
+        assert!(cmd.contains("guesthouse-vmm"), "{cmd}");
+        assert!(cmd.contains("input+stream+fs"), "{cmd}");
+        assert!(cmd.contains("--fs-path"), "{cmd}");
+        assert!(cmd.contains(&canonical.display().to_string()), "{cmd}");
+        assert!(cmd.contains("--fs-tag"), "{cmd}");
+        assert!(cmd.contains(launch::VIRTIOFS_TAG), "{cmd}");
+        assert!(cmd.contains("--fs-cache-ms \\\n  1000"), "{cmd}");
+    }
+}
+
+#[test]
+fn command_enforces_share_restrictions_and_mandatory_confinement() {
+    let dir = scratch();
+    let support = dir.0.join("Support");
+    let machines = support.join("Machines");
+    let shared = dir.0.join("Shared");
+    fs::create_dir_all(&shared).unwrap();
+
+    let write_vm = |id: &str, json: serde_json::Value| {
+        let vm = machines.join(id);
+        fs::create_dir_all(&vm).unwrap();
+        fs::write(vm.join(store::MACHINE_FILE), json.to_string()).unwrap();
+    };
+
+    // 1. Missing legacy shared folder returns descriptive share_problem error (not bare os error 2).
+    let missing = dir.0.join("DoesNotExist");
+    write_vm(
+        "missing-share",
+        serde_json::json!({
+            "name": "MissingShare", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "shared_folder": missing, "shared_folder_virtiofs": false
+        }),
+    );
+    let err = run_str(&machines, &["command", "missing-share"]).unwrap_err();
+    assert!(
+        matches!(&err, Problem::Failed(msg) if msg.contains("is missing") && msg.contains("DoesNotExist")),
+        "expected descriptive missing-folder error, got {err:?}"
+    );
+
+    // 2. Symlink redirected to Guesthouse's support directory is rejected identically to agent startup.
+    let link = dir.0.join("EvilLink");
+    std::os::unix::fs::symlink(&support, &link).unwrap();
+    write_vm(
+        "evil-link",
+        serde_json::json!({
+            "name": "EvilLink", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "shared_folder": link, "shared_folder_virtiofs": false
+        }),
+    );
+    let err = run_str(&machines, &["command", "evil-link"]).unwrap_err();
+    assert!(
+        matches!(&err, Problem::Failed(msg) if msg.contains("application support")),
+        "expected support-folder overlap refusal, got {err:?}"
+    );
+
+    // 3. Offline Linux VM with require_confinement=true + shared folder refuses to emit unconfined command.
+    write_vm(
+        "confined-share",
+        serde_json::json!({
+            "name": "ConfinedShare", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "network": { "mode": "none" }, "sound": false,
+            "shared_folder": shared, "shared_folder_virtiofs": false,
+            "require_confinement": true
+        }),
+    );
+    let err = run_str(&machines, &["command", "confined-share"]).unwrap_err();
+    assert!(
+        matches!(&err, Problem::Failed(msg) if msg.contains("require_confinement=true")),
+        "expected confinement refusal for unsupervised FS, got {err:?}"
+    );
+
+    // 4. Offline, muted Linux VM with require_confinement=true and no shared folder still emits --require-sandbox 1.
+    write_vm(
+        "confined-clean",
+        serde_json::json!({
+            "name": "ConfinedClean", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "network": { "mode": "none" }, "sound": false,
+            "require_confinement": true
+        }),
+    );
+    let cmd = run_str(&machines, &["command", "confined-clean"]).unwrap();
+    assert!(cmd.contains("--require-sandbox \\\n  1"), "{cmd}");
+}

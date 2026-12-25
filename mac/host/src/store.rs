@@ -71,7 +71,7 @@ pub fn run_folder(machines: &Path, id: &str) -> PathBuf {
 pub const RUN_FOLDER_MODE: u32 = 0o700;
 
 /// Makes a machine's run folder (and the `Run` folder above it) readable by this user only. The
-/// graphics process and QEMU make their sockets there under the process's umask, which leaves them
+/// graphics process and VMM make their sockets there under the process's umask, which leaves them
 /// open to every user of the Mac, so the folder is what keeps them private. Done at every start, so
 /// a folder an older version made with the default mode is closed too.
 pub fn make_run_folder_private(run_dir: &Path) -> io::Result<()> {
@@ -84,7 +84,7 @@ pub fn make_run_folder_private(run_dir: &Path) -> io::Result<()> {
 }
 
 /// Makes the `Run` folder itself, for what lives in it before any machine starts (the agent's log,
-/// the app's own socket, an install's QEMU), with the same mode.
+/// the app's own socket, an install's VMM), with the same mode.
 pub fn make_private_folder(folder: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(folder)?;
@@ -201,17 +201,15 @@ struct Settings {
     /// `guesthouse-vm set` (Linux or Windows) write it (`set_tso`).
     #[serde(default)]
     tso: Option<bool>,
-    /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
+    /// Ask for a larger MTU on the private link between a Linux guest and the VMM.
     /// On by default for Linux NAT; set `"large_mtu": false` in `machine.json` to opt out.
     #[serde(default = "default_on")]
     large_mtu: bool,
-    /// Use `virtio-blk-pci` with a dedicated non-polling IOThread (`sys-io`) for a Linux
-    /// machine's main boot disk (`bootindex=1`) instead of NVMe. Off by default.
+    /// Use VirtIO block for a Linux machine's main boot disk instead of NVMe. Off by default.
     #[serde(default)]
     system_disk_virtio: bool,
-    /// A Linux machine gives the memory its guest has free back to the Mac
-    /// (`launch::BALLOON_DEVICE`). Off without the key; the app's Processor & Memory card sets it
-    /// (`set_memory_give_back`).
+    /// A Linux machine gives the memory its guest has free back to the Mac. Off without the key;
+    /// the app's Processor & Memory card sets it (`set_memory_give_back`).
     #[serde(default)]
     memory_give_back: bool,
     /// Opt-in nested virtualization for a Linux machine (`set_nested`). Off by default.
@@ -271,10 +269,10 @@ struct Settings {
     /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest (`op: "exec"`).
     #[serde(default)]
     allow_mcp_exec: bool,
-    /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
+    /// Preferred VMM backend (`"auto"` or `"guesthouse-vmm"`; legacy `"qemu"` loads as `Auto`).
     #[serde(default)]
     vmm: crate::vmm::VmmPreference,
-    /// Require hypervisor confinement (`guesthouse-vmm`) and refuse any fallback to unconfined QEMU.
+    /// Require hypervisor confinement (`guesthouse-vmm`).
     #[serde(default)]
     require_confinement: bool,
 }
@@ -298,7 +296,8 @@ pub struct Machine {
     pub disk_flush: crate::launch::DiskFlush,
     /// The bootstrap name the machine's screen is published under, if it has one.
     pub frames: Option<String>,
-    /// The QMP socket that takes the machine's input, if it has one.
+    /// The control/input socket that takes the machine's input (`<run_dir>/vmm.sock` by default),
+    /// if it has one.
     pub qmp: Option<String>,
     /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
     pub clipboard: Option<String>,
@@ -350,7 +349,8 @@ pub struct Machine {
     pub shared_folder: Option<String>,
     /// Whether the shared folder is read-only to the guest.
     pub shared_folder_read_only: bool,
-    /// Whether a Linux guest uses VirtIO-FS instead of 9p.
+    /// Whether explicit VirtIO-FS permissions (write/project-files/cache grants) are enabled on a
+    /// Linux shared folder.
     pub shared_folder_virtiofs: bool,
     /// Maximum age of cached VirtIO-FS metadata, in milliseconds (defaults to 1000 for VirtIO-FS).
     pub shared_folder_virtiofs_cache_ms: u32,
@@ -389,10 +389,10 @@ pub struct Machine {
     pub allow_mcp: bool,
     /// Opt-in gate allowing `ruxn-mcp` to execute commands inside this guest.
     pub allow_mcp_exec: bool,
-    /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
+    /// Preferred VMM backend (`"auto"` or `"guesthouse-vmm"`; legacy `"qemu"` loads as `Auto`).
     #[serde(default)]
     pub vmm: crate::vmm::VmmPreference,
-    /// Whether this machine requires hypervisor confinement and must never fall back to unconfined QEMU.
+    /// Whether this machine requires hypervisor confinement.
     #[serde(default)]
     pub require_confinement: bool,
     #[serde(skip)]
@@ -404,7 +404,7 @@ impl Machine {
     /// `host_ram_mb` (or macOS `hw.memsize` when `None`).
     pub fn memory_budget(
         &self,
-        qemu_supports_hostmem: bool,
+        supports_hostmem: bool,
         host_ram_mb: Option<u64>,
     ) -> crate::launch::MemoryBudget {
         let host_mb =
@@ -415,7 +415,7 @@ impl Machine {
         let explicit = self.launch.as_ref().and_then(|l| (l.hostmem_mb > 0).then_some(l.hostmem_mb));
         crate::launch::budget_for_launch_with_override(
             &self.kind,
-            qemu_supports_hostmem,
+            supports_hostmem,
             self.memory_mb,
             swap_mb,
             explicit,
@@ -477,12 +477,12 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     let id = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let tso = settings.tso_on();
     let launch = launch_for(folder, &id, &settings);
-    // A machine the agent starts gets its screen and input names made up; one run by hand
-    // keeps what its file says.
+    // A machine the agent starts always points its input/control handle at its own run folder's
+    // `vmm.sock` (normalizing stale historical `qmp` paths); one run by hand keeps what its file says.
     let (frames, qmp) = match &launch {
         Some(launch) => (
             settings.frames.or(Some(launch.frame_name.clone())),
-            settings.qmp.or(Some(launch.input_socket.display().to_string())),
+            Some(launch.control_socket.display().to_string()),
         ),
         None => (settings.frames, settings.qmp),
     };
@@ -645,7 +645,7 @@ pub fn vmm_preference(machines: &Path, id: &str) -> Result<crate::vmm::VmmPrefer
     find(machines, id).map(|machine| machine.vmm)
 }
 
-/// Saves the VMM backend preference (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`) in `machine.json`.
+/// Saves the VMM backend preference (`"auto"` or `"guesthouse-vmm"`) in `machine.json`.
 pub fn set_vmm(machines: &Path, id: &str, vmm: crate::vmm::VmmPreference) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         settings["vmm"] = vmm.name().into();
@@ -681,7 +681,7 @@ pub fn set_pause_on_sleep(machines: &Path, id: &str, on: bool) -> Result<(), Str
     })
 }
 
-/// A larger link is meaningful only on Linux with QEMU user networking.
+/// A larger link is meaningful only on Linux with Shared (NAT) networking.
 pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         if settings["kind"] != crate::launch::LINUX
@@ -867,7 +867,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         scale: DEFAULT_SCALE,
         // The Mac's, when the machine starts (agent).
         keyboard: None,
-        // The QEMU's, when the machine starts (agent).
+        // Whether host audio output is enabled, set when the machine starts (agent).
         sound: false,
         sound_on: settings.sound,
         tso: settings.tso_on(),
@@ -881,7 +881,6 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         } else {
             0
         },
-        kosm_input: false,
         kosm_bus: false,
         kosm_bus_services: Default::default(),
         kosm_fs_bin: None,
@@ -905,9 +904,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         installer_boot: installer_boot(folder, settings),
         modes,
         frame_name: format!("guesthouse.{id}"),
-        control_socket: run_dir.join("qmp.sock"),
-        input_socket: run_dir.join("input.sock"),
-        remote_socket: run_dir.join("remote.sock"),
+        control_socket: run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
         clipboard_socket: run_dir.join("clip.sock"),
         guest_agent_socket: run_dir.join("agent.sock"),
         app_windows_socket: (settings.kind == crate::launch::WINDOWS && folder.join("app-windows").is_file())

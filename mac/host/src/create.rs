@@ -180,8 +180,11 @@ pub(crate) fn pick_id(machines: &Path, name: &str) -> Result<String, String> {
 
 fn sockets_fit(machines: &Path, id: &str) -> bool {
     let run = store::run_folder(machines, id);
-    // The longest names of the sockets a machine is given.
-    socket_problem(&[&run.join("qmp.sock"), &run.join("input.sock"), &run.join("control.sock")]).is_none()
+    let mut paths: Vec<PathBuf> =
+        crate::launch::NATIVE_RUN_SOCKETS.iter().map(|name| run.join(name)).collect();
+    paths.push(run.join("control.sock"));
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    socket_problem(&refs).is_none()
 }
 
 /// Makes the machine and returns its id, or every problem found. Nothing is left behind when it
@@ -319,7 +322,7 @@ pub fn rename(machines: &Path, id: &str, name: &str) -> Result<(), String> {
 }
 
 /// Gives a machine another processor count and memory size, checked as a new machine's are.
-/// The machine must not be running: its QEMU has them already, and the app only asks of a
+/// The machine must not be running: its VMM has them already, and the app only asks of a
 /// stopped one. Every other setting in `machine.json` stays as it is.
 pub fn set_hardware(
     machines: &Path,

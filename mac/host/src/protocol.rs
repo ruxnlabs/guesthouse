@@ -57,7 +57,7 @@ pub struct Request {
 pub enum Op {
     /// Every machine the agent knows and where it stands.
     List,
-    /// Starts a machine. `qemu` is retained for agent v1 JSON compatibility and ignored.
+    /// Starts a machine. The legacy `qemu` path hint is retained for agent v1 JSON compatibility.
     Start {
         machine: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,12 +90,12 @@ pub enum Op {
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
-    /// Check a running guest's clock once after an external QMP continue.
+    /// Check a running guest's clock once after another client sends `cont` to the VMM.
     SyncClock { machine: String },
-    /// Holds a running machine (QMP `stop`); its state becomes `paused`. A paused one is left so.
+    /// Sends `stop` to the VMM for a running machine. A paused machine stays paused.
     Pause { machine: String },
-    /// Lets a paused machine go on (QMP `cont`) and sets its guest's clock; its state becomes
-    /// `running`. A running one is left so.
+    /// Resumes a paused machine with `cont` and sets its guest's clock. A running machine
+    /// stays running.
     Continue {
         machine: String,
         /// Why the machine is continued, for Osmose's automatic rest. Absent means the user
@@ -122,7 +122,7 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         compact: bool,
     },
-    /// Quits QEMU, and ends it if it stays.
+    /// Asks the VMM to quit and terminates it if it stays alive.
     ForceOff { machine: String },
     /// Asks the guest to power off, as `Shutdown`, and starts the machine again once it has. The
     /// rest is what a `Start` carries, for that start. Newer than version 1's first agents, which
@@ -338,7 +338,7 @@ pub struct MachineState {
     /// does not stop an older app from reading the line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
-    /// With `failed`: the file that tells more, QEMU's log or the graphics process's output.
+    /// For a failed machine, the path to the VMM log or the graphics process's output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
     /// What happened to the graphics process in this run, when anything did.
@@ -755,14 +755,14 @@ mod tests {
     #[test]
     fn a_crash_in_the_middle_of_a_run_is_told_and_older_lines_still_read() {
         let crashed = Status::Failed {
-            reason: "QEMU crashed (signal 11, SIGSEGV)".into(),
+            reason: "guesthouse-vmm crashed (signal 11, SIGSEGV)".into(),
             stage: crate::state::Stage::Run,
-            log: Some("/Run/win/qemu.log".into()),
+            log: Some("/Run/win/vmm.log".into()),
         };
         let mut state = MachineState::new("win", &crashed);
         state.graphics = Some(GraphicsNews { restarts: 1, lost: false, said: Some("gone".into()) });
         let line = StateChange::line(state.clone());
-        assert!(line.contains(r#""failure":"run","log":"/Run/win/qemu.log""#), "{line}");
+        assert!(line.contains(r#""failure":"run","log":"/Run/win/vmm.log""#), "{line}");
         assert!(line.contains(r#""graphics":{"restarts":1,"lost":false,"said":"gone"}"#), "{line}");
         let back: MachineState = serde_json::from_str(&line).unwrap();
         assert_eq!(back, state);

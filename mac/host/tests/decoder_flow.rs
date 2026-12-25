@@ -2,7 +2,7 @@
 //! The video decoder of a Windows machine with stand-ins: `fake_vmm`, `fake_pvg_host` and a
 //! decoder that says where it was asked to connect and waits. Covers a decoder that ends while
 //! its machine runs and is followed by another, the limit of three in a minute, a decoder that
-//! outlives its QEMU, and a new agent that finds the decoder again and follows it the same way.
+//! outlives its VMM, and a new agent that finds the decoder again and follows it the same way.
 #![cfg(target_os = "macos")]
 
 mod support;
@@ -221,7 +221,7 @@ fn the_fourth_decoder_that_ends_in_a_minute_is_not_followed_and_the_machine_runs
 }
 
 #[test]
-fn a_decoder_that_outlives_its_qemu_is_ended_and_not_followed() {
+fn a_decoder_that_outlives_its_vmm_is_ended_and_not_followed() {
     let support = Support::new();
     support.machine("decq");
     let agent = support.agent();
@@ -230,9 +230,9 @@ fn a_decoder_that_outlives_its_qemu_is_ended_and_not_followed() {
     let run = support.run("decq");
     let decoder = decoder(&run, None);
     assert_eq!(started(&run, 1).len(), 1);
-    let qemu = process::read_file(&run.join("machine.pid")).unwrap();
-    // QEMU goes from outside, as a crash would; the decoder would wait for it for ever.
-    assert!(process::terminate(&qemu));
+    let vmm = process::read_file(&run.join("machine.pid")).unwrap();
+    // Simulate an unexpected VMM exit. The decoder would otherwise wait indefinitely.
+    assert!(process::terminate(&vmm));
     wait_for("the decoder to be ended", || gone(&decoder));
     // watch_child publishes the final state after stop_helper removes both
     // files. The process can already be gone while end_named is returning.
@@ -243,15 +243,14 @@ fn a_decoder_that_outlives_its_qemu_is_ended_and_not_followed() {
     assert_ne!(state_of(&agent, "decq").state, "running");
 }
 
-/// What a machine found running consists of: a QEMU, here a `sleep`, and its decoder, each
-/// with its pid file, as the last agent left them.
+/// Leave a stand-in VMM (`sleep`) and decoder running with their pid files for adoption.
 fn left_running(support: &Support, id: &str) -> (Child, Child) {
     let run = support.run(id);
     fs::create_dir_all(&run).unwrap();
-    let qemu = Command::new("sleep").arg("600").spawn().unwrap();
-    let pid = process::identify(qemu.id() as i32).unwrap();
+    let vmm = Command::new("sleep").arg("600").spawn().unwrap();
+    let pid = process::identify(vmm.id() as i32).unwrap();
     process::write_file(&run.join("machine.pid"), &pid).unwrap();
-    fs::write(run.join("vmm.pid"), format!("{}\n", qemu.id())).unwrap();
+    fs::write(run.join("vmm.pid"), format!("{}\n", vmm.id())).unwrap();
     let decoder = Command::new(support.fake_decoder())
         .arg("--socket")
         .arg(run.join("vdec.sock"))
@@ -262,7 +261,7 @@ fn left_running(support: &Support, id: &str) -> (Child, Child) {
     process::write_file(&run.join("vdec.pid"), &pid).unwrap();
     // Up, as a decoder the last agent watched for a while would be.
     started(&run, 1);
-    (qemu, decoder)
+    (vmm, decoder)
 }
 
 #[test]
@@ -270,11 +269,11 @@ fn a_new_agent_finds_the_decoder_again_and_follows_it_as_its_own() {
     let support = Support::new();
     support.machine("decfound");
     let run = support.run("decfound");
-    let (mut qemu, mut first) = left_running(&support, "decfound");
+    let (mut vmm, mut first) = left_running(&support, "decfound");
     let found = decoder(&run, None);
 
     let agent = support.agent();
-    // The stand-in is sleep and has no QMP monitor. Its live pid still owns the decoder.
+    // The stand-in has no control socket. Its live pid still owns the decoder.
     assert_eq!(state_of(&agent, "decfound").display_state(), "unresponsive");
     // The decoder the agent did not start ends: another takes its place.
     first.kill().unwrap();
@@ -286,8 +285,8 @@ fn a_new_agent_finds_the_decoder_again_and_follows_it_as_its_own() {
 
     // Simulate guesthouse-vmm removing its own pid file on a clean exit.
     fs::remove_file(run.join("vmm.pid")).unwrap();
-    qemu.kill().unwrap();
-    qemu.wait().unwrap();
+    vmm.kill().unwrap();
+    vmm.wait().unwrap();
     wait_for("the second decoder to be ended", || gone(&second));
     wait_state(&agent, "decfound", "off");
 }
