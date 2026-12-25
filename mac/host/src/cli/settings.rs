@@ -95,6 +95,12 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Start with Mac:  {}", on_off(machine.start_with_pc))?;
     writeln!(out, "On close:        {}", machine.on_close.name())?;
     writeln!(out, "Pause on sleep:  {}", on_off(machine.pause_on_sleep))?;
+    writeln!(out, "Idle action:     {}", machine.idle_action.name())?;
+    writeln!(out, "Idle minutes:    {}", machine.idle_minutes)?;
+    writeln!(out, "Travel mode:     {}", on_off(machine.travel_mode))?;
+    if machine.travel_mode {
+        writeln!(out, "Travel idle min: {}", machine.travel_idle_minutes)?;
+    }
     writeln!(out, "Allow MCP:       {}", on_off(machine.allow_mcp))?;
     writeln!(out, "Auto-snapshot:   {}", on_off(machine.auto_snapshot))?;
     writeln!(out, "Throwaway:       {}", on_off(machine.throwaway))?;
@@ -230,6 +236,33 @@ pub fn set(
             store::set_on_close(machines, id, action).map_err(fail)?;
         }
         "pause-on-sleep" => store::set_pause_on_sleep(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "idle-action" => {
+            let action = store::IdleAction::parse(value).map_err(Problem::Usage)?;
+            store::set_idle_action(machines, id, action).map_err(fail)?;
+        }
+        "idle-minutes" => {
+            let minutes: u32 = value.parse().map_err(|_| {
+                Problem::Usage(format!(
+                    "idle-minutes expects a whole number from {} to {}.",
+                    store::MIN_IDLE_MINUTES,
+                    store::MAX_IDLE_MINUTES
+                ))
+            })?;
+            store::set_idle_minutes(machines, id, minutes).map_err(fail)?;
+        }
+        "travel-mode" | "battery-mode" => {
+            store::set_travel_mode(machines, id, parse_bool(value, key)?).map_err(fail)?;
+        }
+        "travel-idle-minutes" => {
+            let minutes: u32 = value.parse().map_err(|_| {
+                Problem::Usage(format!(
+                    "travel-idle-minutes expects a whole number from {} to {}.",
+                    store::MIN_IDLE_MINUTES,
+                    store::MAX_IDLE_MINUTES
+                ))
+            })?;
+            store::set_travel_idle_minutes(machines, id, minutes).map_err(fail)?;
+        }
         "allow-mcp" => store::set_allow_mcp(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "auto-snapshot" => auto_snapshot::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "throwaway" => throwaway::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,

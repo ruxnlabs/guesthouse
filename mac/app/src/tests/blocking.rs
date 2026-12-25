@@ -714,7 +714,7 @@ fn pause_on_sleep_is_saved_in_the_background_for_running_windows_and_linux_machi
         write_test_machine(tmp.path(), "vm", "Work", kind);
         let mut rig = Rig::new(tmp.path());
         rig.app.selected = Some("vm".into());
-        assert!(!row(&rig).on);
+        assert!(row(&rig).on);
         rig.app.machines[0].state = "installing".into();
         assert!(!row(&rig).can_edit);
         rig.act(toggle.clone());
@@ -726,11 +726,11 @@ fn pause_on_sleep_is_saved_in_the_background_for_running_windows_and_linux_machi
         assert!(!row(&rig).can_edit);
         rig.act(toggle.clone());
         rig.finish();
-        assert!(row(&rig).on && row(&rig).can_edit);
-        assert!(Rig::new(tmp.path()).app.machines[0].machine.pause_on_sleep);
+        assert!(!row(&rig).on && row(&rig).can_edit);
+        assert!(!Rig::new(tmp.path()).app.machines[0].machine.pause_on_sleep);
         rig.act(toggle.clone());
         rig.finish();
-        assert!(!row(&rig).on);
+        assert!(row(&rig).on);
     }
 }
 
