@@ -249,12 +249,13 @@ fn answer(mut stream: UnixStream, quirks: Quirks) {
                 RUNNING.store(true, Ordering::SeqCst);
                 json!({"ok": true})
             }
-            // As the guest's own restart does: it leaves, and says so by its status and last line.
+            // A teardown diagnostic can follow the guest's restart marker.
             "reset" => {
                 append_line("fake-vmm.resets", "reset");
                 let _ = writeln!(stream, r#"{{"ok":true}}"#);
                 let _ = stream.flush();
                 println!("guesthouse-vmm: the guest restarts");
+                println!("nvme0: reads=5 writes=2");
                 leave(75);
             }
             "send_key" => {

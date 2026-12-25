@@ -201,6 +201,8 @@ struct Slot {
     /// take the other machines' entire sleep budget.
     run_state: Arc<Mutex<()>>,
     pid: Option<Pid>,
+    /// What we observed of a VMM whose exit status we cannot collect.
+    adopted: Option<ending::Found>,
     /// The machine's graphics process.
     host: Option<Pid>,
     /// The VideoToolbox decode helper of a Windows machine.
@@ -593,6 +595,7 @@ impl Agent {
         slot.resume_pending = false;
         slot.ticket += 1;
         slot.pid = None;
+        slot.adopted = None;
         slot.graphics = GraphicsNews::default();
         slot.snapshotting = false;
         slot.again = None;

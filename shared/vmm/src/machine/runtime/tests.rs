@@ -99,14 +99,16 @@ fn a_fw_cfg_file_is_a_small_regular_file() {
 
 #[test]
 fn everything_the_guest_wrote_is_saved_at_the_end_and_what_is_not_is_named() {
+    use crate::devices::{BuiltinTpm2Backend, TpmTis};
     use crate::storage::held_disk::HeldDisk;
     use crate::virtio::blk::tests_waits::blk_with_a_write_under_way;
 
     let disk = Arc::<HeldDisk>::default();
     let virtio = [blk_with_a_write_under_way(&disk)];
-    let tpm = Arc::new(TpmCrb::new(Arc::new(BuiltinTpm2Backend::new())));
-    let saves =
-        |nvram: fn() -> io::Result<()>| what_to_save(std::iter::empty(), &virtio, None, nvram, Some(&tpm));
+    let tpm: Arc<dyn TpmDevice> = Arc::new(TpmTis::new(Arc::new(BuiltinTpm2Backend::new())));
+    let saves = |nvram: fn() -> io::Result<()>| {
+        what_to_save(std::iter::empty(), &virtio, None, nvram, Some(tpm.clone()))
+    };
     let limit = Duration::from_secs(30);
     let all = LastSaves::within(saves(|| Ok(())), limit, limit);
     assert_eq!(all.left(), ["virtio disk 0", "NVRAM", "TPM"]);

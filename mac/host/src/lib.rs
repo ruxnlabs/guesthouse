@@ -25,6 +25,7 @@ pub mod driver_update_ffi;
 pub mod driver_version;
 pub mod duplicate;
 pub mod extra_disks;
+mod file_lock;
 pub mod gamepad;
 pub mod guest_channel;
 pub mod guest_files;

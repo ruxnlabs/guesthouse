@@ -40,17 +40,21 @@ impl Agent {
                 continue;
             };
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
-            let found = ending::Found::now(&run_dir);
+            let mut found = ending::Found::now(&run_dir);
             // Read now: once the VMM is gone, these files may name the next run's.
             let mut helpers = bus_helpers::named(&run_dir);
             helpers.extend(webdav::named(&run_dir));
             let status = pause::found(&id, &crate::vmm::control_socket_for_run_dir(&run_dir));
+            if status.is_some() {
+                found.observe_pid(&run_dir, &pid);
+            }
             let (run, ticket) = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
                 slot.run += 1;
                 slot.status = Some(status.clone().unwrap_or(Status::Unresponsive));
                 slot.pid = Some(pid.clone());
+                slot.adopted = Some(found);
                 slot.for_apps = crate::rest::read_note(&run_dir, &id);
                 // An agent that is not signed may know a graphics process from requests only, and
                 // none names one when the guest restarts: it goes on with the one the machine has.
@@ -58,41 +62,34 @@ impl Agent {
                 slot.started.pvg_host = crate::tools::requested(self.shared.config.signed, host);
                 (slot.run, slot.ticket)
             };
-            if status.is_none() {
-                self.recheck_adopted(&id, run, ticket);
-            }
             self.adopt_host(&id, run, &run_dir);
             self.adopt_vdec(&id, &run_dir);
             self.adopt_share(&id, &run_dir);
-            // A machine found running with sharing allowed and no rmhost is shared now.
-            if self.share_state(&id).is_none() && self.shared.config.rmhost.is_some() {
-                let agent = self.clone();
-                let id = id.clone();
-                thread::spawn(move || agent.share_when_ready(&id));
+            if status.is_none() {
+                self.recheck_adopted(&id, run, ticket);
+            } else if status == Some(Status::Running) {
+                self.share_adopted(&id, run);
             }
             let agent = self.clone();
-            thread::spawn(move || agent.watch_found(&id, run, &pid, &run_dir, &found, &helpers));
+            thread::spawn(move || agent.watch_found(&id, run, &pid, &run_dir, &helpers));
         }
     }
 
     /// An adopted VMM has no wait status for this agent. Watch its pid and use the files
     /// it leaves behind to diagnose its exit (`ending::Found`).
-    fn watch_found(
-        &self,
-        id: &str,
-        run: u64,
-        pid: &Pid,
-        run_dir: &Path,
-        found: &ending::Found,
-        helpers: &[Pid],
-    ) {
+    fn watch_found(&self, id: &str, run: u64, pid: &Pid, run_dir: &Path, helpers: &[Pid]) {
         process::wait_for_exit(pid);
-        let mut ending = found.ending(run_dir);
         let end_helpers = || {
             for helper in helpers {
                 process::terminate(helper);
             }
         };
+        let found = lock(&self.shared.slots)
+            .get_mut(id)
+            .filter(|slot| slot.run == run)
+            .and_then(|slot| slot.adopted.take());
+        let Some(found) = found else { return end_helpers() };
+        let mut ending = found.ending(run_dir);
         if ending.restarts && self.shared.for_one_start {
             // The app's agent starts it again, with a throwaway's disk as it is.
             self.clear_up(id, run, run_dir, true, end_helpers);

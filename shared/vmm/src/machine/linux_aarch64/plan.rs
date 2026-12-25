@@ -87,7 +87,7 @@ pub fn plan_arm64_kvm_platform(
             el2: false,
             gic_maint_intid: None,
             el2_timer_intid: None,
-            tpm_enabled: cfg.tpm_enabled(),
+            tpm_enabled: cfg.tpm_in_device_tree(),
         },
         firmware,
         cpu_affinity,
@@ -171,7 +171,6 @@ const PHANDLE_ITS: u32 = 0x8002;
 pub(super) fn build_arm64_kvm_dtb(
     plan: &Arm64KvmPlatformPlan,
     boot: Arm64BootInfo,
-    tpm: bool,
 ) -> Result<Vec<u8>, String> {
     let cfg = &plan.dtb;
     let mut fdt = FdtBuilder::new();
@@ -305,10 +304,10 @@ pub(super) fn build_arm64_kvm_dtb(
         fdt.prop_reg_pairs(&[(PFLASH0_BASE, PFLASH0_SIZE), (PFLASH1_BASE, PFLASH1_SIZE)]);
         fdt.end_node();
     }
-    if tpm {
-        fdt.begin_node(&format!("tpm@{TPM_CRB_BASE:x}"));
-        fdt.prop_string("compatible", "tcg,tpm-crb");
-        fdt.prop_reg_pairs(&[(TPM_CRB_BASE, TPM_CRB_SIZE)]);
+    if cfg.tpm_enabled {
+        fdt.begin_node(&format!("tpm@{TPM_TIS_BASE:x}"));
+        fdt.prop_string("compatible", "tcg,tpm-tis-mmio");
+        fdt.prop_reg_pairs(&[(TPM_TIS_BASE, TPM_TIS_SIZE)]);
         fdt.end_node();
     }
     fdt.begin_node(&format!("pcie@{PCIE_ECAM_BASE:x}"));

@@ -38,6 +38,7 @@ mod running;
 #[cfg(test)]
 use crate::agent::PID_FILE;
 use crate::driver_version;
+use crate::file_lock::FileLock;
 use crate::install::state::{self as install_state, Phase};
 #[cfg(test)]
 use crate::process;
@@ -53,7 +54,6 @@ pub use running::{Hold, Taken, take_running};
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -336,46 +336,35 @@ pub fn list(machines: &Path, id: &str) -> Result<Vec<Shown>, String> {
 /// Keep this through the clones or until the new PID is visible to other clients.
 ///
 /// An agent that clears up after the last run has it too (`lock_ended`), so it is waited for.
-pub(crate) fn lock_stopped(machines: &Path, machine: &Machine, go_on: GoOn) -> Result<File, Denied> {
+pub(crate) fn lock_stopped(machines: &Path, machine: &Machine, go_on: GoOn) -> Result<FileLock, Denied> {
     let dir = File::open(&machine.folder).map_err(|e| format!("Cannot open {}: {e}", machine.folder))?;
-    if !lock_in_time(&dir, go_on).map_err(|e| format!("Cannot lock {}: {e}", machine.folder))? {
+    let Some(held) = FileLock::lock_while(dir, LOCK_POLL, go_on)
+        .map_err(|e| format!("Cannot lock {}: {e}", machine.folder))?
+    else {
         let why = format!("{} is starting, stopping or taking a snapshot.", machine.name);
         return Err(Denied { busy: true, why });
-    }
+    };
     refuse_running(machines, machine)?;
     // The lock outlives the folder: a copy that is deleted when it stops went while this waited.
     if !Path::new(&machine.folder).exists() {
         return Err(format!("{} was deleted when it stopped.", machine.name).into());
     }
-    Ok(dir)
-}
-
-/// Locks `file` for as long as it is open. False when another still has it and `go_on` says no.
-fn lock_in_time(file: &File, go_on: GoOn) -> std::io::Result<bool> {
-    let began = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(true),
-            Err(fs::TryLockError::WouldBlock) if go_on(began.elapsed()) => thread::sleep(LOCK_POLL),
-            Err(fs::TryLockError::WouldBlock) => return Ok(false),
-            Err(fs::TryLockError::Error(error)) => return Err(error),
-        }
-    }
+    Ok(held)
 }
 
 /// The same lock, to clear up after a run whose VMM is gone. `None` when the run folder is not that
 /// run's any more: a start has the lock, or the VMM it started runs.
-pub(crate) fn lock_ended(machines: &Path, id: &str) -> Option<File> {
+pub(crate) fn lock_ended(machines: &Path, id: &str) -> Option<FileLock> {
     let run_dir = store::run_folder(machines, id);
     // A machine whose folder is gone can't start, so then the run folder will do.
     let dir = File::open(machines.join(id)).or_else(|_| File::open(&run_dir)).ok()?;
-    dir.try_lock().ok()?;
-    crate::vmm::live_pid(&run_dir).is_none().then_some(dir)
+    let held = FileLock::try_lock(dir).ok()?;
+    crate::vmm::live_pid(&run_dir).is_none().then_some(held)
 }
 
 /// `lock_ended`, waiting for a snapshot or another that clears up. A start is not waited for once
 /// its VMM runs.
-pub(crate) fn wait_ended(machines: &Path, id: &str) -> Option<File> {
+pub(crate) fn wait_ended(machines: &Path, id: &str) -> Option<FileLock> {
     let run_dir = store::run_folder(machines, id);
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
@@ -544,10 +533,12 @@ pub(crate) fn finish_going_back(machine: &Machine, go_on: GoOn) -> Result<(), De
         return Ok(());
     }
     let file = lock_file(&place.snapshots)?;
-    if !lock_in_time(&file, go_on).map_err(|e| format!("Cannot lock {}: {e}", place.snapshots.display()))? {
+    let Some(_held) = FileLock::lock_while(file, LOCK_POLL, go_on)
+        .map_err(|e| format!("Cannot lock {}: {e}", place.snapshots.display()))?
+    else {
         let why = format!("A snapshot of {} is still being taken or put back.", place.name);
         return Err(Denied { busy: true, why });
-    }
+    };
     Ok(finish_going_back_in(&place)?)
 }
 
@@ -617,14 +608,9 @@ fn refuse_installing(machine: &Machine) -> Result<(), String> {
 }
 
 /// Holds the machine's snapshot lock until what is returned is dropped.
-fn lock(snapshots: &Path) -> Result<File, String> {
+fn lock(snapshots: &Path) -> Result<FileLock, String> {
     let file = lock_file(snapshots)?;
-    // SAFETY: flock has no memory effects; the descriptor is open for the call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        let path = snapshots.join(LOCK);
-        return Err(format!("Cannot lock {}: {}", path.display(), std::io::Error::last_os_error()));
-    }
-    Ok(file)
+    FileLock::lock(file).map_err(|e| format!("Cannot lock {}: {e}", snapshots.join(LOCK).display()))
 }
 
 /// The file that is locked, made if it is not there yet.

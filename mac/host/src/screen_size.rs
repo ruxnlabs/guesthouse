@@ -11,9 +11,10 @@
 //! given its scale when it starts (`launch::SCALE_FILE`). A mode the graphics process took is
 //! kept in the machine's folder (`tell`), and the machine starts in it next time.
 
+use crate::file_lock::FileLock;
 use guesthouse_basics::capped_line::read_capped_line;
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::OpenOptions;
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -181,7 +182,7 @@ fn roomy_mode(modes: &[String]) -> String {
 #[derive(Debug)]
 pub struct Room {
     left: PathBuf,
-    _lock: File,
+    _lock: FileLock,
 }
 
 /// In a machine's run folder while its guest has Osmose's screen size. Without a `Room` held too,
@@ -195,17 +196,8 @@ impl Room {
     /// `None` when that one still has it then.
     pub fn take(run_dir: &Path, wait: Duration) -> std::io::Result<Option<Room>> {
         let lock = OpenOptions::new().create(true).append(true).open(run_dir.join(LOCK_FILE))?;
-        let until = Instant::now() + wait;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => return Ok(Some(Room { left: run_dir.join(LEFT_FILE), _lock: lock })),
-                Err(TryLockError::WouldBlock) if Instant::now() < until => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(TryLockError::WouldBlock) => return Ok(None),
-                Err(TryLockError::Error(error)) => return Err(error),
-            }
-        }
+        let held = FileLock::lock_while(lock, Duration::from_millis(20), |elapsed| elapsed < wait)?;
+        Ok(held.map(|lock| Room { left: run_dir.join(LEFT_FILE), _lock: lock }))
     }
 
     /// Whether the guest still has the large screen.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Stream viewer capture media over private native Unix sockets (`mic.sock`, `camera.sock`).
 
-use crate::{into_c_string, machines_ffi::text, store};
+use crate::{file_lock::FileLock, into_c_string, machines_ffi::text, store};
 use std::ffi::c_char;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
@@ -37,8 +37,8 @@ const CAMERA_FRAME_BYTES: usize = 640 * 480 * 2;
 pub struct CaptureLink {
     stream: UnixStream,
     device: Device,
-    // Released by the kernel on exit.
-    _lock: File,
+    // Keep the device until the stream closes, including on setup errors.
+    _lock: FileLock,
 }
 
 fn io(why: io::Error) -> String {
@@ -301,7 +301,7 @@ fn set_sock_nosigpipe(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn open_native_socket(sock_path: &Path, device: Device, lock: File) -> Result<CaptureLink, String> {
+fn open_native_socket(sock_path: &Path, device: Device, lock: FileLock) -> Result<CaptureLink, String> {
     let meta =
         std::fs::symlink_metadata(sock_path).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
     if meta.file_type().is_symlink() {
@@ -339,10 +339,8 @@ impl CaptureLink {
             .mode(0o600)
             .open(run.join(device.lock_file))
             .map_err(io)?;
-        // SAFETY: lock owns this valid descriptor until the capture device is dropped.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(format!("Another viewer has the {} for this machine.", device.name));
-        }
+        let lock = FileLock::try_lock(lock)
+            .map_err(|_| format!("Another viewer has the {} for this machine.", device.name))?;
         open_native_socket(&run.join(device.native_socket), device, lock)
     }
 
@@ -474,7 +472,8 @@ mod tests {
     fn camera_pair() -> (CaptureLink, UnixStream) {
         let (stream, peer) = UnixStream::pair().unwrap();
         stream.set_write_timeout(Some(CAMERA.write_timeout)).unwrap();
-        (CaptureLink { stream, device: CAMERA, _lock: tempfile::tempfile().unwrap() }, peer)
+        let lock = FileLock::try_lock(tempfile::tempfile().unwrap()).unwrap();
+        (CaptureLink { stream, device: CAMERA, _lock: lock }, peer)
     }
 
     #[test]
@@ -611,6 +610,8 @@ mod tests {
 
         let err = CaptureLink::open(&machines, "sym-vm", MICROPHONE).err().unwrap();
         assert!(err.contains("symlink"), "expected symlink rejection, got: {err}");
+        let lock = OpenOptions::new().write(true).open(run.join(MICROPHONE.lock_file)).unwrap();
+        let _next = FileLock::try_lock(lock).expect("a failed connection releases the microphone");
 
         // Direct unit check of `getpeereid` mismatch rejection.
         let (a, _b) = UnixStream::pair().unwrap();

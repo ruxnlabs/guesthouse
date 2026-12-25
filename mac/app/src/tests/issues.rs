@@ -57,8 +57,8 @@ fn the_more_menu_shuts_down_restarts_force_restarts_and_forces_off_with_the_agen
 }
 
 #[test]
-fn the_activity_log_shows_the_end_of_qemus_log_and_the_agents_lines_for_the_machine_only_when_shown() {
-    use crate::app::activity::{AGENT_LINES, QEMU_LINES};
+fn the_activity_log_shows_the_end_of_vmm_log_and_the_agents_lines_for_the_machine_only_when_shown() {
+    use crate::app::activity::{AGENT_LINES, VMM_LINES};
     use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
     use std::io::Write;
 
@@ -91,9 +91,9 @@ fn the_activity_log_shows_the_end_of_qemus_log_and_the_agents_lines_for_the_mach
     assert_eq!(agent_lines.len(), AGENT_LINES);
     assert_eq!(agent_lines.last().unwrap().as_str(), "Agent: line 29");
     assert!(lines.iter().all(|line| !line.contains("other")));
-    assert_eq!(vmm_lines.len(), QEMU_LINES);
+    assert_eq!(vmm_lines.len(), VMM_LINES);
     assert_eq!(vmm_lines.last().unwrap().as_str(), "VMM: vmm says 19999");
-    assert_eq!(vmm_lines[0].as_str(), format!("VMM: vmm says {}", 20_000 - QEMU_LINES));
+    assert_eq!(vmm_lines[0].as_str(), format!("VMM: vmm says {}", 20_000 - VMM_LINES));
     assert_eq!(app.activity.reads(), 2);
     assert_eq!(
         model.machines[0].activity_buttons,
@@ -379,7 +379,7 @@ fn self_update_install_closes_the_app_for_the_swapper_and_surfaces_errors() {
 
 #[test]
 fn the_activity_log_prefers_vmm_log_and_reveals_it_for_native_vmm_runs() {
-    use crate::app::activity::QEMU_LINES;
+    use crate::app::activity::VMM_LINES;
     use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
     use std::io::Write;
 
@@ -398,7 +398,7 @@ fn the_activity_log_prefers_vmm_log_and_reveals_it_for_native_vmm_runs() {
 
     let lines = app.build_model().machines[0].activity_lines.clone();
     let vmm_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("VMM: ")).collect();
-    assert_eq!(vmm_lines.len(), QEMU_LINES);
+    assert_eq!(vmm_lines.len(), VMM_LINES);
     assert_eq!(vmm_lines.last().unwrap().as_str(), "VMM: vmm line 99");
     assert!(lines.iter().all(|l| !l.contains("stale qemu line")), "{lines:?}");
 
@@ -415,7 +415,7 @@ fn the_activity_log_prefers_vmm_log_and_reveals_it_for_native_vmm_runs() {
 }
 
 #[test]
-fn native_vmm_suppresses_missing_hypervisor_banner_enables_virtiofs_and_skips_qemu_mtu_probe() {
+fn native_vmm_suppresses_missing_hypervisor_banner_enables_virtiofs_and_skips_mtu_probe() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();

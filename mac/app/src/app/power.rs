@@ -8,7 +8,6 @@ use super::{App, Op, Prefs, Tool, actions};
 
 /// What a start carries beyond the machine (`App::start_inputs`).
 struct StartInputs {
-    qemu: Option<String>,
     rmhost: Option<String>,
     pvg_host: Option<String>,
     scale: Option<u32>,
@@ -70,12 +69,12 @@ impl App {
     /// Sends the start, the checks done.
     pub fn start_now(&mut self, machine_id: &str, for_apps: bool) {
         actions::drop_questions(self, machine_id);
-        let StartInputs { qemu, rmhost, pvg_host, scale, refresh_hz, share_program } =
+        let StartInputs { rmhost, pvg_host, scale, refresh_hz, share_program } =
             self.start_inputs(machine_id);
         self.push_log(format!("Starting machine '{machine_id}'"));
         self.agent.send(Op::Start {
             machine: machine_id.to_owned(),
-            qemu,
+            qemu: None,
             rmhost,
             pvg_host,
             scale,
@@ -89,7 +88,6 @@ impl App {
     fn start_inputs(&self, machine_id: &str) -> StartInputs {
         let sp = Prefs::machine_screen(self.shell.as_ref(), self.custom_support_dir, machine_id);
         StartInputs {
-            qemu: None,
             rmhost: self.resolved_tool(Tool::Rmhost),
             pvg_host: self.resolved_tool(Tool::PvgHost),
             scale: Some(if sp.sharp { 2 } else { 1 }),
@@ -122,12 +120,12 @@ impl App {
             self.set_toast("Wait until the driver is ready for the next start", false);
             return;
         }
-        let StartInputs { qemu, rmhost, pvg_host, scale, refresh_hz, share_program } =
+        let StartInputs { rmhost, pvg_host, scale, refresh_hz, share_program } =
             self.start_inputs(machine_id);
         self.push_log(format!("Restarting machine '{machine_id}'"));
         self.agent.send(Op::Restart {
             machine: machine_id.to_string(),
-            qemu,
+            qemu: None,
             rmhost,
             pvg_host,
             scale,

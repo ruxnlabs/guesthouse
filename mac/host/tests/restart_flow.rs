@@ -8,8 +8,8 @@ mod support;
 
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::process;
-use guesthouse_core::protocol::Response;
-use guesthouse_core::vmm::{NativeControl, VmmControl};
+use guesthouse_core::protocol::{Response, ShareState};
+use guesthouse_core::vmm::{NATIVE_GAVE_UP, NATIVE_RESTART_LINE, NativeControl, VmmControl};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -72,10 +72,15 @@ impl Support {
         path
     }
 
+    fn rmhost(&self) -> PathBuf {
+        self.script("rmhost", r#"printf 'rmhost: remoteman host "vm" listening: 0.0.0.0:7800\tabcd1234abcd1234 (address, fingerprint), pairing off\n'
+exec /bin/sleep 60"#)
+    }
+
     /// The VMM of a machine whose agent is gone. This test is its parent, so it collects it.
     fn vmm_without_agent(&self) -> Running {
         let run = self.run();
-        let log = fs::File::create(run.join("vmm.log")).unwrap();
+        let log = fs::File::options().create(true).append(true).open(run.join("vmm.log")).unwrap();
         let child = Command::new(support::vmm_binary(self.0.path()))
             .args(["--disk", "disk.img", "--pid-file", "vmm.pid", "--vmm-sock", "vmm.sock"])
             .current_dir(&run)
@@ -106,11 +111,120 @@ impl Support {
         let before = self.vmm();
         self.guest_restarts();
         wait_for("the machine to come back", || {
+            assert!(!agent.is_idle(), "the agent would leave during the restart");
             assert_ne!(state_of(agent).0, "failed", "{:?}", state_of(agent).1);
             // Asked once: the old one may end at any time.
             let now = self.vmm();
             now.is_some() && now != before && state_of(agent).0 == "running"
         });
+    }
+}
+
+fn sharing(agent: &Agent) -> bool {
+    request(agent, "list")
+        .shares
+        .unwrap()
+        .iter()
+        .any(|s| s.machine == "vm" && s.state == ShareState::Listening)
+}
+
+#[test]
+fn an_adopted_linux_restart_keeps_the_agent_alive_and_replaces_the_remote_viewer_host() {
+    let support = Support::new(serde_json::json!({
+        "kind": "linux", "allow_remote_view": true, "remote_port": 7800
+    }));
+    let run = support.run();
+    let rmhost = support.rmhost();
+    let config = Config { signed: true, rmhost: Some(rmhost.clone()), ..support.config() };
+    // Both pid files are present after a detached guesthouse-vm start.
+    let vmm = support.vmm_without_agent();
+    let before = process::identify(vmm.0.id() as i32).unwrap();
+    process::write_file(&run.join("machine.pid"), &before).unwrap();
+    let host = Running(
+        Command::new(rmhost).stdout(fs::File::create(run.join("rmhost.log")).unwrap()).spawn().unwrap(),
+    );
+    let old = process::identify(host.0.id() as i32).unwrap();
+    let pid_file = run.join("rmhost.pid");
+    process::write_file(&pid_file, &old).unwrap();
+    let agent = Agent::new(config);
+    wait_for("the adopted share", || sharing(&agent));
+    assert_eq!(process::read_file(&pid_file), Some(old.clone()));
+    assert_eq!(state_of(&agent).0, "running");
+
+    // Keep the new start waiting so the state between VMMs is observable without a subscription.
+    let snapshots = support.machine().join("Snapshots");
+    fs::create_dir_all(&snapshots).unwrap();
+    let held = fs::File::create(snapshots.join("lock")).unwrap();
+    held.lock().unwrap();
+    support.guest_restarts();
+    wait_for("the restart to begin", || {
+        assert!(!agent.is_idle(), "{:?}", state_of(&agent));
+        state_of(&agent).0 == "starting"
+    });
+    let log = fs::read_to_string(run.join("vmm.log")).unwrap();
+    assert!(log.contains(&format!("{NATIVE_RESTART_LINE}\nnvme0:")), "{log}");
+    assert!(!process::is_running(&old) && !pid_file.exists());
+    assert!(!sharing(&agent) && !agent.is_idle());
+    held.unlock().unwrap();
+    wait_for("the replacement VMM and share", || {
+        assert!(!agent.is_idle(), "{:?}", state_of(&agent));
+        support.vmm().is_some_and(|pid| pid != before) && state_of(&agent).0 == "running" && sharing(&agent)
+    });
+    let new = process::read_file(&pid_file).unwrap();
+    assert_ne!(new, old);
+    assert!(process::is_running(&new));
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
+    assert!(!process::is_running(&new) && !pid_file.exists());
+    assert!(agent.is_idle());
+}
+
+#[test]
+fn an_agent_adopting_during_cli_start_observes_the_later_vmm_pid() {
+    let support = Support::new(serde_json::json!({
+        "kind": "linux", "allow_remote_view": true, "remote_port": 7800
+    }));
+    let config = Config { rmhost: Some(support.rmhost()), ..support.config() };
+    let vmm = support.vmm_without_agent();
+    let run = support.run();
+    // The launcher publishes machine.pid before the VMM publishes vmm.pid and its socket.
+    let pid = process::identify(vmm.0.id() as i32).unwrap();
+    process::write_file(&run.join("machine.pid"), &pid).unwrap();
+    fs::rename(run.join("vmm.pid"), run.join("pending.pid")).unwrap();
+    fs::rename(run.join("vmm.sock"), run.join("pending.sock")).unwrap();
+    let agent = Agent::new(config);
+    assert!(agent.list()[0].monitor_unresponsive);
+    assert!(!run.join("rmhost.pid").exists());
+    fs::rename(run.join("pending.pid"), run.join("vmm.pid")).unwrap();
+    fs::rename(run.join("pending.sock"), run.join("vmm.sock")).unwrap();
+    wait_state(&agent, "running");
+    wait_for("sharing once the monitor answers", || sharing(&agent));
+    support.restart(&agent);
+    wait_for("sharing after the restart", || sharing(&agent));
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
+}
+
+#[test]
+fn an_adopted_restart_after_a_save_failure_or_external_signal_stays_failed() {
+    let [before, after] = NATIVE_GAVE_UP;
+    for (diagnostic, reason) in [
+        (format!("{before}NVMe disk 0 15{after}"), "could not save everything"),
+        ("guesthouse-vmm: terminating on signal 15".to_string(), "ended from outside"),
+    ] {
+        let support = Support::new(serde_json::json!({"kind": "linux"}));
+        let config = support.config();
+        let _vmm = support.vmm_without_agent();
+        let agent = Agent::new(config);
+        assert_eq!(state_of(&agent).0, "running");
+        fs::write(support.run().join("vmm.log"), format!("{diagnostic}\n")).unwrap();
+        support.guest_restarts();
+        wait_for("the failed exit", || state_of(&agent).0 != "running");
+        let (state, why) = state_of(&agent);
+        assert_eq!(state, "failed");
+        let why = why.unwrap();
+        assert!(why.contains(reason) && why.contains(&diagnostic), "{why}");
+        assert!(support.vmm().is_none() && agent.is_idle());
     }
 }
 
@@ -265,4 +379,72 @@ fn a_machine_closed_before_its_vmm_answers_is_asked_and_not_cut_off() {
     wait_state(&agent, "off");
     let presses = fs::read_to_string(support.run().join("fake-vmm.presses")).unwrap_or_default();
     assert_eq!(presses.lines().count(), 1, "it was not asked");
+}
+
+/// An early-adopting agent must adopt a launcher's live `rmhost.pid` instead of spawning a second
+/// `rmhost` and orphaning the first.
+#[test]
+fn an_early_adopting_agent_adopts_the_launchers_rmhost_without_orphaning_it() {
+    let support = Support::new(serde_json::json!({
+        "kind": "linux", "allow_remote_view": true, "remote_port": 7800
+    }));
+    let run = support.run();
+    let vmm = support.vmm_without_agent();
+    let pid = process::identify(vmm.0.id() as i32).unwrap();
+    process::write_file(&run.join("machine.pid"), &pid).unwrap();
+    fs::rename(run.join("vmm.pid"), run.join("pending.pid")).unwrap();
+    fs::rename(run.join("vmm.sock"), run.join("pending.sock")).unwrap();
+
+    // App agent adopts while VMM is not yet answering and before `rmhost.pid` exists.
+    let agent = Agent::new(Config { rmhost: Some(support.rmhost()), ..support.config() });
+    assert!(agent.list()[0].monitor_unresponsive);
+
+    // Simulate the CLI launcher spawning `rmhost` and writing `rmhost.pid` before the recheck confirms.
+    let launcher_rmhost_log =
+        fs::File::options().create(true).truncate(true).write(true).open(run.join("rmhost.log")).unwrap();
+    let launcher_rmhost = Command::new(support.rmhost())
+        .current_dir(&run)
+        .stdout(launcher_rmhost_log.try_clone().unwrap())
+        .stderr(launcher_rmhost_log)
+        .spawn()
+        .unwrap();
+    let launcher_pid = process::identify(launcher_rmhost.id() as i32).unwrap();
+    process::write_file(&run.join("rmhost.pid"), &launcher_pid).unwrap();
+    let _launcher_rmhost = Running(launcher_rmhost);
+
+    fs::rename(run.join("pending.pid"), run.join("vmm.pid")).unwrap();
+    fs::rename(run.join("pending.sock"), run.join("vmm.sock")).unwrap();
+
+    wait_state(&agent, "running");
+    wait_for("adopted share listening", || sharing(&agent));
+    assert_eq!(
+        process::read_file(&run.join("rmhost.pid")).as_ref(),
+        Some(&launcher_pid),
+        "agent must adopt the launcher's live rmhost instead of replacing it"
+    );
+
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
+    wait_for("adopted launcher rmhost terminated", || !process::is_running(&launcher_pid));
+}
+
+/// A machine adopted while paused must start sharing once the user chooses Continue.
+#[test]
+fn a_machine_adopted_while_paused_shares_after_continue() {
+    let support = Support::new(serde_json::json!({
+        "kind": "linux", "allow_remote_view": true, "remote_port": 7800
+    }));
+    let _vmm = support.vmm_without_agent();
+    NativeControl::new(support.run().join("vmm.sock")).stop().unwrap();
+
+    let agent = Agent::new(Config { rmhost: Some(support.rmhost()), ..support.config() });
+    assert_eq!(state_of(&agent).0, "paused");
+    assert!(!sharing(&agent));
+
+    ask(&agent, "continue");
+    wait_state(&agent, "running");
+    wait_for("share listening after continue", || sharing(&agent));
+
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
 }

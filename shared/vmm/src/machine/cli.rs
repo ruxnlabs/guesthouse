@@ -704,8 +704,9 @@ Options:
   --fw-cfg-string <opt/...=val>   Register fw_cfg string entry under opt/ (repeatable)
   --tso <0|1>                     Enable Apple Silicon ACTLR_EL1.EnTSO (default: 1)
   --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1, on Windows 0)
-  --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
-  --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
+  --tpm-socket <path>             Attach TPM 2.0 backed by external swtpm Unix control socket (CRB; on
+                                  ARM64 without ACPI TIS, for the device tree)
+  --tpm-builtin <0|1>             The same backed by built-in in-process emulator (default: 0)
   --tpm-program <path>            Attach the full TPM 2.0, which Windows guests need: guesthouse-tpm.exe, started
                                   for this machine in a jail of its own (Windows hosts only). It needs
                                   --tpm-state, with a file that --new-full-tpm-state made, and doesn't go with

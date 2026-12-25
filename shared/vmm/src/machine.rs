@@ -3,6 +3,8 @@
 //! wiring firmware, DTB, platform peripherals, PCIe/VirtIO/Guesthouse-Bus devices, `<run_dir>/vmm.sock`
 //! control server, `SIGTERM`/`SIGINT` handling, and clean shutdown teardown.
 
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
+mod arm_tpm;
 mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
@@ -690,7 +692,13 @@ impl MachineConfig {
         (self.guesthouse_bus_service_mask() & GH_BUS_HOST_SVC_NET) != 0
     }
 
-    /// Whether a TPM 2.0 CRB device (`swtpm` socket, the built-in one or the full one) is enabled.
+    /// Whether an ARM64 guest finds its TPM in the device tree. With ACPI it is behind other registers, which the
+    /// tree has no name for that a guest knows (see `arm_tpm`).
+    pub fn tpm_in_device_tree(&self) -> bool {
+        self.tpm_enabled() && !self.acpi
+    }
+
+    /// Whether a TPM 2.0 device (`swtpm` socket, the built-in one or the full one) is enabled.
     pub fn tpm_enabled(&self) -> bool {
         self.tpm_socket.is_some()
             || self.tpm_builtin

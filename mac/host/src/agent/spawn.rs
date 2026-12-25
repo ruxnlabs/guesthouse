@@ -374,7 +374,7 @@ impl Agent {
             }
             if crate::vmm::control_for_socket(socket).ping().is_ok() {
                 self.apply(id, Some(run), Event::Ready);
-                self.share_when_ready(id);
+                self.share_when_ready(id, run);
                 return;
             }
             // Creation can precede listen(). Only an answered `status` counts,
