@@ -24,12 +24,13 @@ pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// drops (`drop_bin: 1`) on top of helper 5's `power`. 7 finds its port on Kosm-Bus by itself and
 /// refuses `power` while a program holds shutdowns back. A driver package brings only a newer one.
 pub const HELPER_VERSION: u64 = 7;
-/// Windows helper 4 reports tools health, renews per-port access and checks the Lean directory.
-pub const WINDOWS_HELPER_VERSION: u64 = 4;
+/// Windows helper 5 writes dropped files to the signed-in user's Desktop under that user's token
+/// with CREATE_NEW (4 reported tools health, renewed per-port access and checked the Lean directory).
+pub const WINDOWS_HELPER_VERSION: u64 = 5;
 /// The first Linux helper that takes `power`.
 pub const LINUX_POWER_HELPER: u64 = 5;
 /// The first Windows helper that will take `power`.
-pub const WINDOWS_POWER_HELPER: u64 = 5;
+pub const WINDOWS_POWER_HELPER: u64 = 6;
 /// The first Linux helper that takes `trim_caches`.
 pub const LINUX_TRIM_CACHES_HELPER: u64 = 6;
 // Until a Windows helper takes `power`, one that said so would be asked and never do it.
