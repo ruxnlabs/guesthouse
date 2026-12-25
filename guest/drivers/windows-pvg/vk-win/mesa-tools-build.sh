@@ -48,7 +48,7 @@ cp "$spv_bdir/src/kosmickrisp/libkk/libkk.spv" "$spv_cache/libkk.spv"
 cp "$spv_bdir/src/poly/cl/libpoly.spv" "$spv_cache/libpoly.spv"
 cp "$spv_bdir/src/compiler/clc/mesa_clc" "$native_bin/mesa_clc"
 
-spv_rel=$("$venv/python3" -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$spv_cache" "$mesa")
+spv_rel=$("$venv/python3" -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$spv_cache" "$mesa")
 tools_bdir="$root/build/mesa-native-tools"
 if [ ! -f "$tools_bdir/build.ninja" ]; then
 	"$venv/meson" setup "$tools_bdir" "$mesa" \
@@ -66,6 +66,16 @@ if [ ! -f "$tools_bdir/build.ninja" ]; then
 		-Dzstd=disabled
 fi
 ninja -C "$tools_bdir" src/kosmickrisp/clc/kk_clc src/compiler/spirv/vtn_bindgen2
+# Stubs normally generate MSL. Exercise the same AIR path as the Windows ICD
+# before copying the tools, so an incomplete libkk is caught on the Mac.
+"$tools_bdir/src/kosmickrisp/clc/kk_clc" --air "$spv_cache/libkk.spv" \
+	"$tools_bdir/libkk_shaders.h" "$tools_bdir/libkk_shaders.c"
+for kernel in write_header instances unpack_triangles unpack_aabbs finish_query geometry; do
+	grep -q "^#define libkk_as_${kernel}(" "$tools_bdir/libkk_shaders.h" || {
+		echo "error: libkk.spv lacks libkk_as_$kernel from kk_acceleration.cl" >&2
+		exit 1
+	}
+done
 cp "$tools_bdir/src/kosmickrisp/clc/kk_clc" "$native_bin/kk_clc"
 cp "$tools_bdir/src/compiler/spirv/vtn_bindgen2" "$native_bin/vtn_bindgen2"
 echo "mesa-tools-build.sh: wrote $spv_cache and $native_bin"
