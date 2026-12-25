@@ -149,9 +149,9 @@ static void barrier_transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *re
 }
 
 static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fence *fence,
-			 HANDLE ev, UINT64 *fence_val)
+			 HANDLE ev, UINT64 *fence_val, BOOL attachments)
 {
-	D3D12_DESCRIPTOR_HEAP_DESC rtv_hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0 };
+	D3D12_DESCRIPTOR_HEAP_DESC rtv_hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, attachments ? 3u : 1u, 0, 0 };
 	D3D12_HEAP_PROPERTIES def_hp = { D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1 };
 	D3D12_HEAP_PROPERTIES rb_hp = { D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1 };
 	D3D12_RESOURCE_DESC rt_desc, rb_desc;
@@ -160,10 +160,10 @@ static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fen
 	ID3D12DescriptorHeap *rtv_heap = NULL;
 	ID3D12RootSignature *rootsig = NULL;
 	ID3D12PipelineState *pso = NULL;
-	ID3D12Resource *rt = NULL, *rb = NULL;
+	ID3D12Resource *rt = NULL, *rb = NULL, *extra = NULL;
 	ID3D12CommandAllocator *alloc = NULL;
 	ID3D12GraphicsCommandList *cl = NULL;
-	D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv, targets[2], null_rtv;
 	D3D12_TEXTURE_COPY_LOCATION src_loc, dst_loc;
 	D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f };
 	D3D12_RECT sc = { 0, 0, W, H };
@@ -171,7 +171,7 @@ static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fen
 	UINT pitch = ((W * 4) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) &
 		     ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
 	UCHAR *pixels = NULL;
-	ULONG lit = 0, cleared = 0;
+	ULONG lit = 0, cleared = 0, left = 0;
 	UINT x, y;
 
 	CHECK("RTV heap", ID3D12Device_CreateDescriptorHeap(dev, &rtv_hd, &IID_ID3D12DescriptorHeap, (void **)&rtv_heap));
@@ -191,6 +191,20 @@ static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fen
 						   D3D12_RESOURCE_STATE_RENDER_TARGET, NULL,
 						   &IID_ID3D12Resource, (void **)&rt));
 	ID3D12Device_CreateRenderTargetView(dev, rt, NULL, rtv);
+	targets[0] = rtv;
+	if (attachments) {
+		UINT step = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		D3D12_RENDER_TARGET_VIEW_DESC view = {0};
+		view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+		view.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+		rt_desc.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+		CHECK("unwritten RT", ID3D12Device_CreateCommittedResource(dev, &def_hp, D3D12_HEAP_FLAG_NONE,
+		      &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&extra));
+		targets[1].ptr = rtv.ptr + step;
+		null_rtv.ptr = targets[1].ptr + step;
+		ID3D12Device_CreateRenderTargetView(dev, extra, &view, targets[1]);
+		ID3D12Device_CreateRenderTargetView(dev, NULL, &view, null_rtv);
+	}
 
 	memset(&rb_desc, 0, sizeof(rb_desc));
 	rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -221,7 +235,9 @@ static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fen
 	pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
 	pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 	pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-	pso_desc.NumRenderTargets = 1;
+	pso_desc.NumRenderTargets = attachments ? 2 : 1;
+	if (attachments)
+		pso_desc.RTVFormats[1] = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 	pso_desc.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
 	pso_desc.SampleDesc.Count = 1;
 	CHECK("GraphicsPSO", ID3D12Device_CreateGraphicsPipelineState(dev, &pso_desc, &IID_ID3D12PipelineState, (void **)&pso));
@@ -231,11 +247,22 @@ static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fen
 
 	ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, rootsig);
 	ID3D12GraphicsCommandList_RSSetViewports(cl, 1, &vp);
+	if (attachments)
+		sc.right = W / 2;
 	ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &sc);
-	ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+	ID3D12GraphicsCommandList_OMSetRenderTargets(cl, pso_desc.NumRenderTargets, targets, FALSE, NULL);
 	ID3D12GraphicsCommandList_ClearRenderTargetView(cl, rtv, clear_col, 0, NULL);
 	ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ID3D12GraphicsCommandList_DrawInstanced(cl, 3, 1, 0, 0);
+	if (attachments) {
+		// Same PSO, but now the second slot is a null descriptor.
+		targets[1] = null_rtv;
+		sc.left = W / 2;
+		sc.right = W;
+		ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &sc);
+		ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 2, targets, FALSE, NULL);
+		ID3D12GraphicsCommandList_DrawInstanced(cl, 3, 1, 0, 0);
+	}
 	barrier_transition(cl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
 	memset(&src_loc, 0, sizeof(src_loc));
@@ -261,9 +288,10 @@ static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fen
 	for (y = 0; y < H; y++) {
 		const UCHAR *row = pixels + (size_t)y * pitch;
 		for (x = 0; x < W; x++) {
-			if (row[4 * x] != CLEAR || row[4 * x + 1] != CLEAR || row[4 * x + 2] != CLEAR)
+			if (row[4 * x] != CLEAR || row[4 * x + 1] != CLEAR || row[4 * x + 2] != CLEAR) {
 				lit++;
-			else
+				left += x < W / 2;
+			} else
 				cleared++;
 		}
 	}
@@ -282,7 +310,14 @@ static int test_graphics(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fen
 	ID3D12RootSignature_Release(rootsig);
 	ID3D12Resource_Release(rb);
 	ID3D12Resource_Release(rt);
+	if (extra)
+		ID3D12Resource_Release(extra);
 	ID3D12DescriptorHeap_Release(rtv_heap);
+	if (attachments) {
+		printf("d3d12tri attachments: bound=%lu null=%lu triangle pixels\n", left, lit - left);
+		if (!left || left == lit)
+			return 1;
+	}
 	return lit > 0 && cleared > 0 ? 0 : 1;
 }
 
@@ -479,7 +514,7 @@ static int test_present(ID3D12Device *dev, ID3D12CommandQueue *queue, ID3D12Fenc
 
 int main(int argc, char **argv)
 {
-	BOOL sys_mode, do_present = FALSE;
+	BOOL sys_mode, do_present = FALSE, attachments = FALSE;
 	HMODULE m_wm = NULL, m_dxgi = NULL, m_d3d12 = NULL;
 	IDXGIAdapter1 *adapter = NULL;
 	ID3D12Device *dev = NULL;
@@ -492,13 +527,15 @@ int main(int argc, char **argv)
 	WCHAR *slash;
 
 	if (argc < 2 || (strcmp(argv[1], "dxmt") != 0 && strcmp(argv[1], "system") != 0)) {
-		printf("usage: d3d12tri dxmt|system [present]\n");
+		printf("usage: d3d12tri dxmt|system [present] [attachments]\n");
 		return 2;
 	}
 	sys_mode = strcmp(argv[1], "system") == 0;
 	for (i = 2; i < argc; i++)
 		if (strcmp(argv[i], "present") == 0)
 			do_present = TRUE;
+		else if (strcmp(argv[i], "attachments") == 0)
+			attachments = TRUE;
 
 	GetModuleFileNameW(NULL, folder, MAX_PATH);
 	slash = wcsrchr(folder, L'\\');
@@ -543,7 +580,7 @@ int main(int argc, char **argv)
 	if (!ev)
 		return 1;
 
-	if (test_graphics(dev, queue, fence, ev, &fence_val))
+	if (test_graphics(dev, queue, fence, ev, &fence_val, attachments))
 		rc = 1;
 	if (!rc && test_compute(dev, queue, fence, ev, &fence_val))
 		rc = 1;

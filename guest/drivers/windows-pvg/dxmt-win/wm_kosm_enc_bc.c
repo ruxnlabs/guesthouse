@@ -492,11 +492,11 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 	case WMTComputeCommandSetBuffer: {
 		const struct wmtcmd_compute_setbuffer *c = (const void *)cmd;
 		uint64_t gpu = 0;
-		if (c->index >= KOSM_ARG_MAX_BUFFERS || !c->buffer ||
-		    !wm_kosm_buf_info(c->buffer, c->offset, NULL, &gpu, NULL, NULL))
+		if (c->index >= KOSM_ARG_MAX_BUFFERS ||
+		    (c->buffer && !wm_kosm_buf_info(c->buffer, c->offset, NULL, &gpu, NULL, NULL)))
 			break;
 		wm_kosm_emit_set_addr(e, wm_kosm_cs_table(), c->index, gpu);
-		e->cs_base[c->index] = gpu - c->offset;
+		e->cs_base[c->index] = c->buffer ? gpu - c->offset : 0;
 		e->cs_dirty = true;
 		break;
 	}
@@ -527,7 +527,7 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 	case WMTComputeCommandDispatch:
 	case WMTComputeCommandDispatchThreads: {
 		const struct wmtcmd_compute_dispatch *c = (const void *)cmd;
-		if (!e->has_pipeline)
+		if (!e->has_pipeline || !c->size.width || !c->size.height || !c->size.depth)
 			break;
 		if (!e->concurrent && e->sub_ops > 0)
 			wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
@@ -536,9 +536,9 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		if (!d)
 			break;
 		bool by_threads = cmd->type == WMTComputeCommandDispatchThreads;
-		uint32_t g0 = (uint32_t)(c->size.width ? c->size.width : 1);
-		uint32_t g1 = (uint32_t)(c->size.height ? c->size.height : 1);
-		uint32_t g2 = (uint32_t)(c->size.depth ? c->size.depth : 1);
+		uint32_t g0 = (uint32_t)c->size.width;
+		uint32_t g1 = (uint32_t)c->size.height;
+		uint32_t g2 = (uint32_t)c->size.depth;
 		if (!by_threads && e->persistent_compute && g1 == 1 && g2 == 1) {
 			uint32_t max_g = wm_persistent_max_groups();
 			if (max_g && g0 > max_g)
