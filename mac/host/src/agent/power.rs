@@ -262,6 +262,9 @@ impl Agent {
         if now_active != prev_active {
             self.apply_travel_refresh_to_running(now_active);
         }
+        if let Some(watcher) = self.shared.host_power_watcher.get() {
+            watcher.notify();
+        }
     }
 
     fn apply_travel_refresh_to_running(&self, travel_active: bool) {

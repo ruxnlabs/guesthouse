@@ -33,6 +33,7 @@ pub(crate) mod ending;
 mod guard;
 mod handle;
 mod helper;
+mod host_power;
 mod idle_watch;
 mod install;
 mod kali;
@@ -271,6 +272,8 @@ struct Shared {
     next_subscriber: Mutex<u64>,
     /// Which build this agent is, told by the program that made it (`set_build`).
     build: std::sync::OnceLock<crate::agent_build::Identity>,
+    /// Live host AC/battery watcher, started only for live daemon processes (`set_build`).
+    host_power_watcher: std::sync::OnceLock<host_power::WatcherGuard>,
 }
 
 /// The agent. Cloning gives another handle on the same machines.
@@ -370,6 +373,7 @@ impl Agent {
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
                 build: std::sync::OnceLock::new(),
+                host_power_watcher: std::sync::OnceLock::new(),
             }),
         };
         agent.adopt_running();
@@ -388,6 +392,12 @@ impl Agent {
         if let Some(identity) = identity {
             let _ = self.shared.build.set(identity);
         }
+        // Only the live agent daemon calls `set_build` at startup; unit tests calling `Agent::new`
+        // never spawn the background host power watcher.
+        let _ = self
+            .shared
+            .host_power_watcher
+            .get_or_init(|| host_power::spawn_watcher(Arc::downgrade(&self.shared)));
     }
 
     /// Every machine in the machines folder, and any running one whose folder is gone.
@@ -637,9 +647,12 @@ impl Agent {
 
     /// Stores a new status and tells everyone if it is a change.
     fn set(&self, id: &str, slot: &mut Slot, new: Status) {
-        if slot.status() == new {
+        let previous = slot.status();
+        if previous == new {
             return;
         }
+        let was_running = previous == Status::Running;
+        let is_running = new == Status::Running;
         eprintln!(
             "guesthouse-agent: {id}: {}{}",
             new.name(),
@@ -665,6 +678,11 @@ impl Agent {
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
         if auto_usb {
             crate::usb_rules::spawn_auto_connect(self.shared.config.machines.clone(), id.to_owned());
+        }
+        if (was_running || is_running)
+            && let Some(watcher) = self.shared.host_power_watcher.get()
+        {
+            watcher.notify();
         }
     }
 
