@@ -393,11 +393,7 @@ mod tests {
         use std::io::Write;
         child.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "{name} failed sh -n: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{name} failed sh -n: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

@@ -603,5 +603,8 @@ fn one_click_gaming_linux_card_sends_gaming_linux_appliance_install() {
     ui(&mut app, NewMachineAction::Create);
     let op = agent.next_install();
     let (guest, desktop, name, file) = install_of(op);
-    assert_eq!((guest.as_str(), desktop.as_deref(), name.as_str(), file), ("gaming-linux", Some("weston"), "Gaming Linux", None));
+    assert_eq!(
+        (guest.as_str(), desktop.as_deref(), name.as_str(), file),
+        ("gaming-linux", Some("weston"), "Gaming Linux", None)
+    );
 }

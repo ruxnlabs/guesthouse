@@ -116,11 +116,8 @@ impl NewMachineState {
     }
 
     pub fn linux_account_problems(&self) -> (Option<String>, Option<String>) {
-        let guest = if self.kind == Some(MacNewKind::GamingLinux) {
-            Guest::GamingLinux
-        } else {
-            self.linux.guest
-        };
+        let guest =
+            if self.kind == Some(MacNewKind::GamingLinux) { Guest::GamingLinux } else { self.linux.guest };
         (password::check_account(guest, self.user.trim()).err(), password::check(&self.password).err())
     }
 
@@ -223,13 +220,11 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                     && st.user.is_empty()
                     && st.password.is_empty()
                 {
-                    let guest = if kind == MacNewKind::GamingLinux {
-                        Guest::GamingLinux
-                    } else {
-                        st.linux.guest
-                    };
+                    let guest =
+                        if kind == MacNewKind::GamingLinux { Guest::GamingLinux } else { st.linux.guest };
                     let name = windows::mac_user().to_ascii_lowercase();
-                    st.user = if password::check_account(guest, &name).is_ok() { name } else { "user".into() };
+                    st.user =
+                        if password::check_account(guest, &name).is_ok() { name } else { "user".into() };
                     st.password = password::generate();
                 }
                 if kind == MacNewKind::Windows {
