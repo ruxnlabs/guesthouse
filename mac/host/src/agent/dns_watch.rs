@@ -307,7 +307,7 @@ fn write_frame_to_stream(stream: &UnixStream, frame: &[u8]) -> bool {
         if n < 0 {
             match io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) => return true,
+                Some(libc::EAGAIN) => return off == 0,
                 _ => return false,
             }
         }
