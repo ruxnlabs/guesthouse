@@ -472,3 +472,96 @@ fn a_render_queue_xe_wont_key_stops_and_is_not_made_any_other_way() {
 fn the_header_used_in_these_tests_is_a_compact_one() {
     assert_eq!(Header::read(&compact_header()).verdict, Length::Compact);
 }
+
+#[test]
+fn each_queue_waits_for_a_bind_point_only_until_an_exec_succeeds_past_it() {
+    let mut rig = ready(Stage::Everything);
+    let after_point = |exec: &Call| match exec {
+        Call::Exec { syncs, .. } => syncs.iter().find_map(|sync| match sync {
+            Sync::After { point, .. } => Some(*point),
+            _ => None,
+        }),
+        _ => panic!("expected exec call"),
+    };
+    let send = |rig: &mut Rig, queue: u32, value: u64| {
+        let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(queue, value)) else {
+            panic!("expected submission to start")
+        };
+        assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::Rung);
+        after_point(&rig.xe.calls_named("exec").pop().unwrap())
+    };
+
+    // Rig::second_space() maps batch, data, and fence (bind point 3).
+    assert_eq!(send(&mut rig, 1, 1), Some(3));
+    assert_eq!(send(&mut rig, 1, 2), None);
+
+    // A new mapping advances bind_point to 4; queue 1 waits once, then skips again.
+    let (extra, _) = rig.work.allocate(0x1000, crate::xe::plan::BufferUse::Card).unwrap();
+    rig.work.map(&crate::work::testing::map_request(rig.space, extra, 0x600_0000, 0, 0x1000)).unwrap();
+    assert_eq!(send(&mut rig, 1, 3), Some(4));
+    assert_eq!(send(&mut rig, 1, 4), None);
+
+    // A second queue in the same space has not yet waited for bind point 4.
+    assert_eq!(send(&mut rig, 2, 1), Some(4));
+    assert_eq!(send(&mut rig, 2, 2), None);
+
+    // EAGAIN (NotYet) must not advance last_bind_waited; a submission prepared before the first
+    // succeeds still waits for the new bind point.
+    let (extra2, _) = rig.work.allocate(0x1000, crate::xe::plan::BufferUse::Card).unwrap();
+    rig.work.map(&crate::work::testing::map_request(rig.space, extra2, 0x700_0000, 0, 0x1000)).unwrap();
+    let WorkStart::Started { doorbell: first, .. } = rig.start(&rig.submission(1, 5)) else { panic!() };
+    rig.xe.fail("exec", libc::EAGAIN);
+    assert_eq!(rig.work.ring_doorbell(first).unwrap(), Doorbell::NotYet);
+    rig.xe.heal();
+    let WorkStart::Started { doorbell: second, .. } = rig.start(&rig.submission(1, 6)) else { panic!() };
+    assert_eq!(rig.work.ring_doorbell(first).unwrap(), Doorbell::Rung);
+    assert_eq!(rig.work.ring_doorbell(second).unwrap(), Doorbell::Rung);
+    let execs = rig.xe.calls_named("exec");
+    let len = execs.len();
+    assert_eq!(after_point(&execs[len - 2]), Some(5));
+    assert_eq!(after_point(&execs[len - 1]), Some(5));
+    assert_eq!(send(&mut rig, 1, 7), None);
+}
+
+#[test]
+fn ending_falls_back_when_fast_tail_is_only_padding_or_end_sits_at_boundary() {
+    let mut rig = Rig::new(Stage::Everything);
+
+    // Batch > 64 bytes with BATCH_END followed by > 64 bytes of NOOP padding.
+    let mut padded = vec![batch::NOOP; 24];
+    padded[0] = batch::BATCH_END;
+    rig.write_batch(&padded);
+    let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(1, 1)) else { panic!() };
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::Rung);
+
+    // Batch of 20 dwords (80 bytes): MI_SEMAPHORE_WAIT starts at dword 2, so its address-low
+    // operand (equal to BATCH_END) sits at dword 4 — dword 0 of the 64-byte tail.
+    let mut spanning = vec![batch::NOOP; 20];
+    spanning[2] = batch::SEMAPHORE_WAIT_HEADER | 1 << 15 | 1 << 12;
+    spanning[3] = 1;
+    spanning[4] = batch::BATCH_END;
+    spanning[5] = 0;
+    spanning[6] = 0;
+    rig.write_batch(&spanning);
+    let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(2, 1)) else { panic!() };
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::RungToStay);
+
+    // Same boundary case with a low address dword sharing BATCH_END's opcode (0x0500_1040).
+    let end_like = batch::BATCH_END | 0x1040;
+    spanning[4] = end_like;
+    rig.write_batch(&spanning);
+    let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(3, 1)) else { panic!() };
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::RungToStay);
+
+    // MI_SEMAPHORE_WAIT starting 1 dword before the 64-byte tail, placing 0x0500_1040 at dword 1
+    // of the truncated tail.
+    let mut spanning_one_before = vec![batch::NOOP; 20];
+    spanning_one_before[3] = batch::SEMAPHORE_WAIT_HEADER | 1 << 15 | 1 << 12;
+    spanning_one_before[4] = 1;
+    spanning_one_before[5] = end_like;
+    spanning_one_before[6] = 0;
+    spanning_one_before[7] = 0;
+    rig.write_batch(&spanning_one_before);
+    let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(4, 1)) else { panic!() };
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::RungToStay);
+}
