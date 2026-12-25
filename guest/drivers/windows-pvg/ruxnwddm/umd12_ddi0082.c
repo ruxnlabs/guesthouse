@@ -17,6 +17,7 @@
 // does nothing.
 
 #include "umd12.h"
+#include "umd12_fl12_2.h"
 #include <stddef.h>
 
 // Each slot the 0022 fill writes must sit where the newer table has it.
@@ -108,6 +109,8 @@ SHADER_0026(create_gs, FALSE, "CreateGeometryShader")
 SHADER_0026(create_cs, FALSE, "CreateComputeShader")
 SHADER_0026(create_hs, FALSE, "CreateHullShader")
 SHADER_0026(create_domain, FALSE, "CreateDomainShader")
+SHADER_0026(create_as, FALSE, "CreateAmplificationShader")
+SHADER_0026(create_ms, FALSE, "CreateMeshShader")
 
 // --- Command queues (0050: handles passed beside the arguments) ---
 
@@ -243,6 +246,88 @@ static HRESULT APIENTRY enum_meta_command_params(D3D12DDI_HDEVICE h, GUID id, D3
 	return umd12_ret("EnumerateMetaCommandParameters (no meta commands)", E_INVALIDARG);
 }
 
+// --- Raytracing Acceleration Structure Prebuild Info (0054 / DXR 1.1) ---
+
+static UINT64 rt_desc_prim_count(const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *in,
+				 UINT *shape_out)
+{
+	UINT i;
+	UINT64 total = 0;
+
+	if (in->Type == D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+		*shape_out = UMD12_KOSM_AS_INSTANCES;
+		return in->NumDescs;
+	}
+	*shape_out = UMD12_KOSM_AS_TRIANGLES;
+	for (i = 0; i < in->NumDescs; i++) {
+		const D3D12DDI_RAYTRACING_GEOMETRY_DESC_0054 *g =
+			(in->DescsLayout == D3D12DDI_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS)
+			? (in->ppGeometryDescs ? in->ppGeometryDescs[i] : NULL)
+			: (in->pGeometryDescs ? &in->pGeometryDescs[i] : NULL);
+
+		if (!g)
+			continue;
+		if (g->Type == D3D12DDI_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
+			*shape_out = UMD12_KOSM_AS_BOXES;
+			total += g->AABBs.AABBCount;
+		} else if (g->Type == D3D12DDI_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+			UINT n = g->Triangles.IndexCount ? (g->Triangles.IndexCount / 3u) :
+				 (g->Triangles.VertexCount / 3u);
+			total += n;
+		}
+	}
+	return total;
+}
+
+static void APIENTRY get_rt_as_prebuild_info(
+	D3D12DDI_HDEVICE h,
+	const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *inputs,
+	D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_0054 *out)
+{
+	UINT shape = UMD12_KOSM_AS_TRIANGLES;
+	UINT64 prims, res = 0, scratch = 0, update = 0;
+
+	UNREFERENCED_PARAMETER(h);
+	if (!out)
+		return;
+	umd_zero(out, sizeof(*out));
+	if (!inputs)
+		return;
+	prims = rt_desc_prim_count(inputs, &shape);
+	if (prims <= UMD12_KOSM_AS_MAX_COUNT &&
+	    umd12_inner_query_as_sizes(shape, (UINT)prims, &res, &scratch) && res > 0) {
+		out->ResultDataMaxSizeInBytes = umd12_align_up_256(res);
+		out->ScratchDataSizeInBytes = umd12_align_up_256(scratch);
+		out->UpdateScratchDataSizeInBytes = umd12_align_up_256(scratch);
+		return;
+	}
+	umd12_rt_fallback_prebuild_sizes(shape, prims, &res, &scratch, &update);
+	out->ResultDataMaxSizeInBytes = res;
+	out->ScratchDataSizeInBytes = scratch;
+	out->UpdateScratchDataSizeInBytes = update;
+}
+
+static void APIENTRY build_rt_as(D3D12DDI_HCOMMANDLIST hcl,
+				 const D3D12DDIARG_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_0054 *args)
+{
+	static volatile LONG once;
+
+	UNREFERENCED_PARAMETER(hcl);
+	if (!InterlockedExchange(&once, 1))
+		umd_logf("umd12 BuildRaytracingAccelerationStructure type=%u descs=%u",
+			 args ? (ULONG64)args->Inputs.Type : 0,
+			 args ? (ULONG64)args->Inputs.NumDescs : 0);
+}
+
+static void APIENTRY dispatch_mesh(D3D12DDI_HCOMMANDLIST hcl, UINT x, UINT y, UINT z)
+{
+	static volatile LONG once;
+
+	UNREFERENCED_PARAMETER(hcl);
+	if (!InterlockedExchange(&once, 1))
+		umd_logf("umd12 DispatchMesh %ux%ux%u", (ULONG64)x, (ULONG64)y, (ULONG64)z);
+}
+
 void umd12_fill_device_core_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f)
 {
 	umd12_fill_device_core((D3D12DDI_DEVICE_FUNCS_CORE_0022 *)f);
@@ -252,12 +337,17 @@ void umd12_fill_device_core_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f)
 
 	f->pfnCalcPrivateShaderSize = calc_shader_size;
 	f->pfnCalcPrivateTessellationShaderSize = calc_shader_size;
+	f->pfnCalcPrivateMeshShaderSize = calc_shader_size;
 	f->pfnCreateVertexShader = create_vs;
 	f->pfnCreatePixelShader = create_ps;
 	f->pfnCreateGeometryShader = create_gs;
 	f->pfnCreateComputeShader = create_cs;
 	f->pfnCreateHullShader = create_hs;
 	f->pfnCreateDomainShader = create_domain;
+	f->pfnCreateAmplificationShader = create_as;
+	f->pfnCreateMeshShader = create_ms;
+
+	f->pfnGetRaytracingAccelerationStructurePrebuildInfo = get_rt_as_prebuild_info;
 
 	f->pfnCalcPrivateCommandQueueSize = calc_queue_size;
 	f->pfnCreateCommandQueue = create_queue;
@@ -282,6 +372,8 @@ void umd12_fill_cmdlist_3d_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f)
 	umd12_fill_cmdlist_3d((D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *)f);
 	umd12_fill_reset_0074(f);
 	umd12_fill_cmdlist_extras_0074(f);
+	f->pfnBuildRaytracingAccelerationStructure = build_rt_as;
+	f->pfnDispatchMesh = dispatch_mesh;
 	f->pfnPresent = present;
 }
 
