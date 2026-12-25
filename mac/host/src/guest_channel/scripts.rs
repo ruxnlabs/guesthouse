@@ -127,7 +127,8 @@ param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
 # machine. 4: tools_health, individual device permissions and Lean directory checks.
-$helperVersion = 4
+# 5: desktop drop resolves the active user's Desktop and writes with their token using CREATE_NEW.
+$helperVersion = 5
 $script:confirmedHere = $false
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
 $kosmPortName = '\\.\KosmAgent'
@@ -298,12 +299,71 @@ public static class GhVioPort {
     static extern void WTSFreeMemory(IntPtr memory);
 
     // SYSTEM's own drive table is unrelated to the interactive user's.
-    [DllImport("wtsapi32.dll")]
+    [DllImport("wtsapi32.dll", SetLastError = true)]
     static extern bool WTSQueryUserToken(uint session, out IntPtr token);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
     [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
     static extern int WNetGetConnectionW(string drive, StringBuilder remote, ref int length);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
+
+    static Guid FOLDERID_Desktop = new Guid("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
+
+    public static string WriteDesktopDrop(string tempPath, string fileName) {
+        if (string.IsNullOrEmpty(fileName) || fileName == "." || fileName == ".." ||
+            fileName.IndexOfAny(new char[] { '\\', '/', ':' }) >= 0 ||
+            Path.GetFileName(fileName) != fileName) {
+            throw new ArgumentException("Invalid dropped file name.");
+        }
+        int session = ActiveSession();
+        if (session <= 0) throw new InvalidOperationException("No active desktop session.");
+        IntPtr token;
+        if (!WTSQueryUserToken((uint)session, out token)) {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "WTSQueryUserToken failed.");
+        }
+        try {
+            IntPtr pathPtr = IntPtr.Zero;
+            int hr = SHGetKnownFolderPath(ref FOLDERID_Desktop, 0, token, out pathPtr);
+            if (hr != 0 || pathPtr == IntPtr.Zero) {
+                throw new InvalidOperationException("Could not resolve user Desktop folder (0x" + hr.ToString("X8") + ").");
+            }
+            string desktopDir;
+            try { desktopDir = Marshal.PtrToStringUni(pathPtr); }
+            finally { Marshal.FreeCoTaskMem(pathPtr); }
+            if (string.IsNullOrEmpty(desktopDir)) {
+                throw new InvalidOperationException("User Desktop folder path was empty.");
+            }
+            string stem = Path.GetFileNameWithoutExtension(fileName);
+            string ext = Path.GetExtension(fileName);
+            using (var src = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                using (System.Security.Principal.WindowsIdentity.Impersonate(token)) {
+                    for (int n = 0; n < 1000; n++) {
+                        string candidate = n == 0 ? fileName : (stem + " (" + n + ")" + ext);
+                        string dstPath = Path.Combine(desktopDir, candidate);
+                        try {
+                            using (var dst = new FileStream(dstPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                                src.CopyTo(dst);
+                                dst.Flush();
+                            }
+                            return dstPath;
+                        } catch (IOException e) {
+                            int code = Win32Error(e);
+                            if (code == 80 || code == 183) {
+                                src.Position = 0;
+                                continue;
+                            }
+                            throw;
+                        }
+                    }
+                }
+            }
+            throw new IOException("Too many conflicting files with that name on Desktop.");
+        } finally {
+            CloseHandle(token);
+            try { File.Delete(tempPath); } catch {}
+        }
+    }
 
     public static int ActiveSession() {
         foreach (string row in Sessions().Split('\n')) {
@@ -381,19 +441,6 @@ function Get-RuxnDriverVersion {
 }
 
 try { Add-Type -TypeDefinition $code -Language CSharp } catch { Write-AgentLog ("Add-Type: " + $_.Exception.Message) }
-
-function Active-DesktopDir {
-    try {
-        $owner = (Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1).GetOwner()
-        if ($owner.User) {
-            $prof = Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$($owner.User)" } | Select-Object -First 1
-            if ($prof -and (Test-Path (Join-Path $prof.LocalPath 'Desktop'))) {
-                return (Join-Path $prof.LocalPath 'Desktop')
-            }
-        }
-    } catch {}
-    return [Environment]::GetFolderPath('Desktop')
-}
 
 # Load the same reader that can be run interactively, without entering its CLI loop.
 . {
@@ -514,7 +561,7 @@ function Active-DesktopDir {
         'drop_begin' {
             $id = [string]$req.id
             $name = Split-Path ([string]$req.name) -Leaf
-            if (-not $id -or -not $name) { return @{ ok = $false; error = 'Missing file name.' } }
+            if ($id -notmatch '^[A-Za-z0-9._-]{1,64}$' -or -not $name) { return @{ ok = $false; error = 'Invalid drop request.' } }
             $temp = Join-Path $dropRoot ($id + '.part')
             $fs = [System.IO.File]::Create($temp)
             $drops[$id] = @{ fs = $fs; temp = $temp; name = $name }
@@ -533,11 +580,13 @@ function Active-DesktopDir {
             if (-not $d) { return @{ ok = $false; error = 'Unknown transfer.' } }
             $d.fs.Close()
             $drops.Remove($id)
-            $destDir = Active-DesktopDir
-            if (-not $destDir) { $destDir = 'C:\Users\Public\Desktop' }
-            New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-            Move-Item -Force $d.temp (Join-Path $destDir $d.name)
-            return @{ ok = $true; path = (Join-Path $destDir $d.name) }
+            try {
+                $saved = [GhVioPort]::WriteDesktopDrop($d.temp, $d.name)
+                return @{ ok = $true; path = $saved }
+            } catch {
+                Remove-Item -LiteralPath $d.temp -Force -ErrorAction SilentlyContinue
+                return @{ ok = $false; error = $_.Exception.Message }
+            }
         }
         'set_remote_access' {
             if ($null -ne $req.PSObject.Properties['remote_desktop']) {
@@ -792,5 +841,41 @@ mod tests {
         for word in ["shutdown", "Stop-", "Set-", "Remove-", "Disable-"] {
             assert!(!WIN_NETWORK_SCRIPT.contains(word), "{word}");
         }
+    }
+
+    #[test]
+    fn windows_desktop_drop_impersonates_active_user_with_known_folder_and_create_new() {
+        assert!(!WIN_AGENT_SCRIPT.contains("Active-DesktopDir"));
+        assert!(!WIN_AGENT_SCRIPT.contains(").GetOwner()"));
+        assert!(!WIN_AGENT_SCRIPT.contains(r"C:\Users\Public\Desktop"));
+
+        let drop_fn = WIN_AGENT_SCRIPT
+            .split("public static string WriteDesktopDrop(")
+            .nth(1)
+            .unwrap()
+            .split("public static int ActiveSession()")
+            .next()
+            .unwrap();
+        assert!(drop_fn.contains("ActiveSession()"));
+        assert!(drop_fn.contains("WTSQueryUserToken"));
+        assert!(drop_fn.contains("SHGetKnownFolderPath(ref FOLDERID_Desktop, 0, token"));
+        assert!(drop_fn.contains("WindowsIdentity.Impersonate(token)"));
+        assert!(drop_fn.contains("FileMode.CreateNew"));
+        assert!(drop_fn.contains("File.Delete(tempPath)"));
+        // Staged file must be opened before impersonation so the user token writes only to Desktop.
+        let open_src = drop_fn.find("new FileStream(tempPath, FileMode.Open").unwrap();
+        let impersonate = drop_fn.find("WindowsIdentity.Impersonate(token)").unwrap();
+        let create_dst = drop_fn.find("new FileStream(dstPath, FileMode.CreateNew").unwrap();
+        assert!(open_src < impersonate && impersonate < create_dst);
+
+        let drop_end = WIN_AGENT_SCRIPT
+            .split("'drop_end' {")
+            .nth(1)
+            .unwrap()
+            .split("'set_remote_access' {")
+            .next()
+            .unwrap();
+        assert!(drop_end.contains("[GhVioPort]::WriteDesktopDrop($d.temp, $d.name)"));
+        assert!(!drop_end.contains("Move-Item"));
     }
 }
