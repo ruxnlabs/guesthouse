@@ -68,6 +68,7 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
         )?;
     }
     writeln!(out, "Network mode:    {}", machine.network.mode.name())?;
+    writeln!(out, "Local DNS:       {}", crate::local_dns::machine_hostname(&machine.name))?;
     if let Some(mac) = &machine.network.mac {
         writeln!(out, "MAC:             {mac}")?;
     }
@@ -352,6 +353,53 @@ pub fn forward(
 ) -> Result<(), Problem> {
     let host_name = crate::local_dns::machine_hostname(&machine.name);
     match action {
+        ForwardAction::List => {
+            let auto = network::list_auto_forwards(machines, &machine.id);
+            if machine.network.forwards.is_empty() && auto.is_empty() {
+                writeln!(out, "No port forwards configured for {}.", machine.name)?;
+                return Ok(());
+            }
+            for fwd in &machine.network.forwards {
+                writeln!(
+                    out,
+                    "{} 127.0.0.1:{} ({}:{}) -> {}",
+                    fwd.protocol.name(),
+                    fwd.host,
+                    host_name,
+                    fwd.host,
+                    fwd.guest
+                )?;
+            }
+            for fwd in &auto {
+                writeln!(
+                    out,
+                    "{} 127.0.0.1:{} ({}:{}) -> {} [auto]",
+                    fwd.protocol.name(),
+                    fwd.host,
+                    host_name,
+                    fwd.host,
+                    fwd.guest
+                )?;
+            }
+        }
+        ForwardAction::Auto => {
+            let synced = network::sync_guest_auto_forwards(machines, &machine.id).map_err(fail)?;
+            if synced.is_empty() {
+                writeln!(out, "No additional listening guest ports found for {}.", machine.name)?;
+            } else {
+                for fwd in &synced {
+                    writeln!(
+                        out,
+                        "Auto-forwarded {} 127.0.0.1:{} ({}:{}) -> {}",
+                        fwd.protocol.name(),
+                        fwd.host,
+                        host_name,
+                        fwd.host,
+                        fwd.guest
+                    )?;
+                }
+            }
+        }
         ForwardAction::Add { protocol, host, guest } => {
             let rule = PortForward { protocol: *protocol, host: *host, guest: *guest };
             network::add_forward(machines, &machine.id, rule).map_err(|errs| fail(errs.join("\n")))?;
