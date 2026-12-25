@@ -85,12 +85,13 @@ static void set_render_stage_buf(struct wm_kosm_enc *e, enum rstage st, uint32_t
 	uint64_t *bases = rstage_bases(e, st, &dirty);
 	uint64_t gpu = 0;
 
-	if (!tbl || !bases || !buf_h || idx >= KOSM_ARG_MAX_BUFFERS)
+	if (!tbl || !bases || idx >= KOSM_ARG_MAX_BUFFERS)
 		return;
-	if (!wm_kosm_buf_info(buf_h, offset, NULL, &gpu, NULL, NULL))
+	if (buf_h && !wm_kosm_buf_info(buf_h, offset, NULL, &gpu, NULL, NULL))
 		return;
+	// Explicitly unbind a previous buffer in the reused argument table.
 	wm_kosm_emit_set_addr(e, tbl, idx, gpu);
-	bases[idx] = gpu - offset;
+	bases[idx] = buf_h ? gpu - offset : 0;
 	*dirty = true;
 }
 
@@ -124,6 +125,8 @@ static uint32_t wmt_render_stages_to_mtl(uint32_t s)
 static void emit_draw_mesh(struct wm_kosm_enc *e, const uint32_t grid[3],
 			   const uint32_t object_tg[3], const uint32_t mesh_tg[3])
 {
+	if (!grid[0] || !grid[1] || !grid[2])
+		return;
 	flush_render_tables(e);
 	struct kosm_s_draw_mesh *d = wm_kosm_stream_emit(e->cb, sizeof(*d));
 	if (!d)
