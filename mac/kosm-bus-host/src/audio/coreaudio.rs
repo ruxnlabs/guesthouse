@@ -6,6 +6,8 @@ use guesthouse_kosm_bus_proto::KOSM_AUDIO_DEFAULT_PERIOD_FRAMES;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const fn fourcc(bytes: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*bytes)
@@ -106,6 +108,68 @@ unsafe extern "C" {
     fn AudioUnitUninitialize(in_unit: AudioUnit) -> OSStatus;
     fn AudioOutputUnitStart(ci: AudioUnit) -> OSStatus;
     fn AudioOutputUnitStop(ci: AudioUnit) -> OSStatus;
+    fn gh_coreaudio_register_default_output_listener(callback: extern "C" fn()) -> OSStatus;
+}
+
+static DEFAULT_OUTPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_OUTPUT_LISTENER_READY: OnceLock<()> = OnceLock::new();
+static DEFAULT_OUTPUT_LISTENER_LOCK: Mutex<()> = Mutex::new(());
+
+fn ensure_listener_registered(
+    ready: &OnceLock<()>,
+    lock: &Mutex<()>,
+    register_fn: impl FnOnce() -> OSStatus,
+) -> Result<(), OSStatus> {
+    if ready.get().is_some() {
+        return Ok(());
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if ready.get().is_some() {
+        return Ok(());
+    }
+    let rc = register_fn();
+    if rc == OS_STATUS_NO_ERR {
+        let _ = ready.set(());
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// CoreAudio system default-output device change listener.
+///
+/// Registers a single process-wide `AudioObjectAddPropertyListenerBlock` on a
+/// serial dispatch queue for `kAudioHardwarePropertyDefaultOutputDevice` backed
+/// by a `'static` generation counter, so callbacks fire in `kqueue`-based
+/// processes without a `CFRunLoop` and never race with instance teardown.
+/// Transient registration errors are not latched so later attempts can recover.
+pub(super) struct DefaultOutputListener {
+    last_seen: AtomicU64,
+}
+
+impl DefaultOutputListener {
+    /// Registers (once per process on success) and returns a cursor for macOS
+    /// default output device changes.
+    pub(super) fn register() -> Result<Self, OSStatus> {
+        ensure_listener_registered(&DEFAULT_OUTPUT_LISTENER_READY, &DEFAULT_OUTPUT_LISTENER_LOCK, || {
+            // SAFETY: `default_output_changed_callback` is an `extern "C" fn()`
+            // that only increments a `'static` atomic counter.
+            unsafe { gh_coreaudio_register_default_output_listener(default_output_changed_callback) }
+        })?;
+        Ok(Self { last_seen: AtomicU64::new(DEFAULT_OUTPUT_GENERATION.load(Ordering::Acquire)) })
+    }
+
+    pub(super) fn take_changed(&self) -> bool {
+        let generation = DEFAULT_OUTPUT_GENERATION.load(Ordering::Acquire);
+        self.last_seen.swap(generation, Ordering::AcqRel) != generation
+    }
+}
+
+/// CoreAudio property listener callback for default output device changes.
+///
+/// Performs ZERO locks, ZERO heap allocations, and ZERO CoreAudio calls.
+extern "C" fn default_output_changed_callback() {
+    DEFAULT_OUTPUT_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// CoreAudio `DefaultOutput` wrapper owned exclusively by `kosm-audio-mgr`.
@@ -338,4 +402,71 @@ unsafe extern "C" fn coreaudio_render_callback(
     }
 
     OS_STATUS_NO_ERR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_listener_registered_retries_transient_error_then_latches_ok() {
+        let ready = OnceLock::new();
+        let lock = Mutex::new(());
+        let mut attempts = 0u32;
+
+        // First two calls fail with a transient coreaudiod error; neither latches.
+        let err1 = ensure_listener_registered(&ready, &lock, || {
+            attempts += 1;
+            -50
+        });
+        assert_eq!(err1, Err(-50));
+        assert_eq!(attempts, 1);
+        assert!(ready.get().is_none());
+
+        let err2 = ensure_listener_registered(&ready, &lock, || {
+            attempts += 1;
+            -10875
+        });
+        assert_eq!(err2, Err(-10875));
+        assert_eq!(attempts, 2);
+        assert!(ready.get().is_none());
+
+        // Third call succeeds and latches Ok(()).
+        let ok1 = ensure_listener_registered(&ready, &lock, || {
+            attempts += 1;
+            OS_STATUS_NO_ERR
+        });
+        assert_eq!(ok1, Ok(()));
+        assert_eq!(attempts, 3);
+        assert!(ready.get().is_some());
+
+        // Subsequent calls return Ok(()) without invoking register_fn again.
+        let ok2 = ensure_listener_registered(&ready, &lock, || {
+            attempts += 1;
+            -1
+        });
+        assert_eq!(ok2, Ok(()));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn default_output_listener_register_signal_and_drop() {
+        match (DefaultOutputListener::register(), DefaultOutputListener::register()) {
+            (Ok(first), Ok(second)) => {
+                assert!(!first.take_changed(), "first listener must start clean");
+                assert!(!second.take_changed(), "second listener must start clean");
+
+                // Simulate CoreAudio invoking the property listener on a default-device switch.
+                default_output_changed_callback();
+                assert!(first.take_changed(), "first listener must observe generation bump");
+                assert!(!first.take_changed(), "first listener must reset after take_changed");
+                assert!(second.take_changed(), "second listener must observe generation bump independently");
+                assert!(!second.take_changed(), "second listener must reset after take_changed");
+            }
+            (Err(status), _) | (_, Err(status)) => {
+                // Gracefully allow headless Macs without an active CoreAudio HAL session.
+                assert_ne!(status, OS_STATUS_NO_ERR);
+            }
+        }
+    }
 }

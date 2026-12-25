@@ -55,6 +55,14 @@ fn main() {
             "gh_dns_watch_macos",
             &["-fblocks"],
         );
+        compile_c_shim(
+            &out_dir,
+            mac_arch.as_deref(),
+            "src/audio/coreaudio_listener.c",
+            "coreaudio_listener.o",
+            "gh_coreaudio_listener",
+            &["-fblocks"],
+        );
     }
 }
 
