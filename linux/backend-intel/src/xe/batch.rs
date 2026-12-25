@@ -469,7 +469,7 @@ pub fn end_needs_left_context(tail: &[u8]) -> bool {
     matches!(
         last,
         Some(index)
-            if dword_at(chunks, index) == BATCH_END && index < WAIT_OPERANDS_THAT_CAN_BE_ANYTHING.len()
+            if is(dword_at(chunks, index), BATCH_END) && index < WAIT_OPERANDS_THAT_CAN_BE_ANYTHING.len()
     )
 }
 
@@ -832,9 +832,13 @@ mod tests {
 
     #[test]
     fn end_near_slice_start_needs_left_context() {
+        const BATCH_END_LIKE: u32 = BATCH_END | 0x1040;
         assert!(end_needs_left_context(&tail(&[BATCH_END, NOOP, NOOP])));
         assert!(end_needs_left_context(&tail(&[0x1234, BATCH_END, NOOP])));
         assert!(!end_needs_left_context(&tail(&[0x1234, 0x5678, BATCH_END, NOOP])));
+        assert!(end_needs_left_context(&tail(&[BATCH_END_LIKE, NOOP, NOOP])));
+        assert!(end_needs_left_context(&tail(&[0x1234, BATCH_END_LIKE, NOOP])));
+        assert!(!end_needs_left_context(&tail(&[0x1234, 0x5678, BATCH_END_LIKE, NOOP])));
         assert!(!end_needs_left_context(&tail(&[NOOP, NOOP])));
         assert!(!end_needs_left_context(&[0, 0, 0, 5, 0]));
     }

@@ -545,4 +545,23 @@ fn ending_falls_back_when_fast_tail_is_only_padding_or_end_sits_at_boundary() {
     rig.write_batch(&spanning);
     let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(2, 1)) else { panic!() };
     assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::RungToStay);
+
+    // Same boundary case with a low address dword sharing BATCH_END's opcode (0x0500_1040).
+    let end_like = batch::BATCH_END | 0x1040;
+    spanning[4] = end_like;
+    rig.write_batch(&spanning);
+    let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(3, 1)) else { panic!() };
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::RungToStay);
+
+    // MI_SEMAPHORE_WAIT starting 1 dword before the 64-byte tail, placing 0x0500_1040 at dword 1
+    // of the truncated tail.
+    let mut spanning_one_before = vec![batch::NOOP; 20];
+    spanning_one_before[3] = batch::SEMAPHORE_WAIT_HEADER | 1 << 15 | 1 << 12;
+    spanning_one_before[4] = 1;
+    spanning_one_before[5] = end_like;
+    spanning_one_before[6] = 0;
+    spanning_one_before[7] = 0;
+    rig.write_batch(&spanning_one_before);
+    let WorkStart::Started { doorbell, .. } = rig.start(&rig.submission(4, 1)) else { panic!() };
+    assert_eq!(rig.work.ring_doorbell(doorbell).unwrap(), Doorbell::RungToStay);
 }
