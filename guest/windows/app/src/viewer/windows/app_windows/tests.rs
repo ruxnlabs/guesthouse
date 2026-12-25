@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize};
 use std::sync::{Arc, Mutex};
 
 mod connection;
+mod roles;
 
 #[test]
 fn a_trackpads_turn_keeps_its_size_and_direction() {
