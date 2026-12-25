@@ -187,6 +187,8 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		out->AddedGpuWork = TRUE;
 	} else {
 		present_ready(cl ? cl->dev : NULL, q);
+		if (src && src->surface_token)
+			umd_surfsync_publish_write(src->surface_token);
 		if (q && src && src->surface_token)
 			umd12_q_write_release(q, src->surface_token, q->internal_value);
 		if (!dst && src && src->surface_token)

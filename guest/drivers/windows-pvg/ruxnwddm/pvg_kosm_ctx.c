@@ -246,7 +246,7 @@ static NTSTATUS region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGIO
 }
 
 static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
-			 struct ruxnwddm_escape_kosm_open *req)
+			 struct ruxnwddm_escape_kosm_open *req, UINT size)
 {
 	RUXNWDDM_KOSM_CTX *ctx;
 	struct kosm_k_ctx_open rec;
@@ -411,6 +411,10 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	req->device_va = (ULONG64)(ULONG_PTR)ctx->dev_va;
 	req->device_size = KOSM_HOST_PAGE;
 	req->doorbell_va = (ULONG64)(ULONG_PTR)ctx->db_va;
+	if (size >= sizeof(*req)) {
+		req->open_serial = ctx->open_serial;
+		req->pad_open = 0;
+	}
 	return STATUS_SUCCESS;
 
 err_unmap:
@@ -861,12 +865,14 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *inf
 		info->show_refused = kosm->kb->show_refused;
 		info->owned_regions = kosm->counts.owned_regions;
 	}
-	if (size >= sizeof(*info)) {
+	if (size >= FIELD_OFFSET(struct ruxnwddm_escape_kosm_info, shows_wait)) {
 		info->owned_fp16_regions = kosm->counts.owned_fp16_regions;
 		info->owned_fp16_shows = kosm->counts.owned_fp16_shows;
 		info->standard_fp16_shows = kosm->counts.standard_fp16_shows;
 		info->fp16_scanout = kosm_fp16_scanout(a);
 	}
+	if (size >= sizeof(*info))
+		info->shows_wait = kosm->counts.shows_wait;
 	KeReleaseSpinLock(&kosm->counts_lock, irql);
 	if (size >= FIELD_OFFSET(struct ruxnwddm_escape_kosm_info, owned_fp16_regions) && a->pvg) {
 		ruxnwddm_lock(&a->pvg->surfaces_lock);
@@ -904,6 +910,10 @@ static NTSTATUS ctx_escape(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev, RUXNWDDM_K
 	case RUXNWDDM_ESCAPE_KOSM_DOORBELL:
 		kosm_ring_doorbell(kosm);
 		return STATUS_SUCCESS;
+	case RUXNWDDM_ESCAPE_KOSM_SURFACE_COMMIT:
+		if (size < sizeof(struct ruxnwddm_escape_kosm_surface_commit))
+			return STATUS_BUFFER_TOO_SMALL;
+		return kosm_surface_commit_escape(kosm, ctx, data);
 	default:
 		return STATUS_INVALID_PARAMETER;
 	}
@@ -928,8 +938,8 @@ NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT
 		return STATUS_INVALID_DEVICE_REQUEST;
 	ruxnwddm_lock(&dev->kosm_ctx_lock);
 	if (hdr->command == RUXNWDDM_ESCAPE_KOSM_OPEN) {
-		st = size < sizeof(struct ruxnwddm_escape_kosm_open) ? STATUS_BUFFER_TOO_SMALL :
-			ctx_open(kosm, dev, data);
+		st = size < FIELD_OFFSET(struct ruxnwddm_escape_kosm_open, open_serial) ?
+			STATUS_BUFFER_TOO_SMALL : ctx_open(kosm, dev, data, size);
 		ruxnwddm_unlock(&dev->kosm_ctx_lock);
 		return st;
 	}

@@ -42,6 +42,7 @@
 #define RUXNWDDM_ESCAPE_KOSM_DOORBELL	20	// kernel-side BAR 4 doorbell ring fallback
 
 #define RUXNWDDM_ESCAPE_VIDEO		21	// video_request and inline data (vdec_request.h)
+#define RUXNWDDM_ESCAPE_KOSM_SURFACE_COMMIT 22	// record producer commit_no on a surface for K_SHOW wait
 
 // What the user-mode driver reports: which event (UMD_NOTE_* in umd.h), a
 // value, and the process it happened in. Kept as counters and last values.
@@ -287,6 +288,7 @@ struct ruxnwddm_escape_kosm_info {
 	unsigned long long standard_fp16_shows;
 	unsigned int fp16_scanout;
 	unsigned int pad_fp16;
+	unsigned long long shows_wait;
 };
 
 struct ruxnwddm_escape_kosm_open {
@@ -305,6 +307,8 @@ struct ruxnwddm_escape_kosm_open {
 	unsigned long long device_va;	// out: RO user mapping of device page
 	unsigned long long device_size;	// out
 	unsigned long long doorbell_va;	// out: WO user mapping of doorbell (0 -> use escape)
+	unsigned int open_serial;	// out: context generation for cross-context/display GPU waits
+	unsigned int pad_open;
 };
 
 struct ruxnwddm_escape_kosm_region {
@@ -353,6 +357,14 @@ struct ruxnwddm_escape_kosm_close {
 
 struct ruxnwddm_escape_kosm_doorbell {
 	struct ruxnwddm_escape_header header;
+};
+
+struct ruxnwddm_escape_kosm_surface_commit {
+	struct ruxnwddm_escape_header header;
+	unsigned long long surface_token;	// in: exported surface token
+	unsigned long long commit_no;		// in: producer commit_no on this context
+	unsigned int queue;			// in: producer queue index (0)
+	unsigned int pad;
 };
 
 #endif

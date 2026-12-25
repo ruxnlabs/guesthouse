@@ -102,6 +102,7 @@ static BOOL CALLBACK load12(PINIT_ONCE once, PVOID param, PVOID *context)
 		GetProcAddress(wm, "RuxnSurfaceImportNext");
 	surface_token = (SURFACE_TOKEN)(void *)GetProcAddress(wm, "RuxnSurfaceToken");
 	work_lost = (WORK_LOST)(void *)GetProcAddress(wm, "RuxnWorkLost");
+	umd_surfsync_bind_winemetal(wm);
 	return TRUE;
 }
 

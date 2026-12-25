@@ -275,6 +275,7 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 	case RUXNWDDM_ESCAPE_KOSM_EVENT_BIND:
 	case RUXNWDDM_ESCAPE_KOSM_CLOSE:
 	case RUXNWDDM_ESCAPE_KOSM_DOORBELL:
+	case RUXNWDDM_ESCAPE_KOSM_SURFACE_COMMIT:
 		status = kosm_escape(a, args->hDevice, header, size);
 		break;
 	default:

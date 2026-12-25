@@ -126,6 +126,13 @@ uint32_t wm_kosm_multi_draw(void);
 bool wm_kosm_has_timestamps(void);
 uint64_t wm_kosm_timestamp_frequency(void);
 bool wm_kosm_clock_calibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);
+bool wm_kosm_context_identity(uint32_t *ctx_out, uint32_t *serial_out,
+			      uint32_t *epoch_out, uint32_t *features_out);
+bool wm_kosm_queue_wait_ctx(uint32_t producer_ctx, uint32_t producer_queue,
+			    uint32_t producer_open_serial, uint64_t commit_no);
+struct wm_kosm_wait_ctx_entry;
+unsigned wm_kosm_drain_wait_ctx(struct wm_kosm_wait_ctx_entry *out, unsigned max);
+bool wm_kosm_mark_surface_commit(uint64_t surface_token, uint64_t commit_no);
 
 void wm_kosm_ids_init(uint32_t value_slots);
 uint32_t wm_kosm_alloc_id(bool need_value_slot);

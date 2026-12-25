@@ -176,6 +176,7 @@ typedef struct _RUXNWDDM_KOSM_COUNTS {
 	ULONG64 event_binds;
 	ULONG64 event_signalled;
 	ULONG64 shows;
+	ULONG64 shows_wait;
 	ULONG64 shown;
 	ULONG64 shows_failed;
 	ULONG64 shows_refused;
@@ -251,6 +252,7 @@ struct _RUXNWDDM_KOSM {
 	// Direct display over the kernel ring (pvg_kosm_display.c).
 	BOOLEAN display;
 	BOOLEAN display_all;
+	BOOLEAN show_wait;
 	volatile LONG display_taken;
 	ULONG64 show_seq;
 	ULONG64 show_done;
@@ -308,6 +310,8 @@ void kosm_reap_schedule(RUXNWDDM_KOSM *kosm);
 // pvg_kosm_display.c
 void kosm_display_init(RUXNWDDM_KOSM *kosm);
 void kosm_display_dpc(RUXNWDDM_KOSM *kosm);
+NTSTATUS kosm_surface_commit_escape(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx,
+				    const struct ruxnwddm_escape_kosm_surface_commit *req);
 
 // pvg_kosm_ctx.c
 BOOLEAN kosm_quiesce_surface_regions(RUXNWDDM_KOSM *kosm);

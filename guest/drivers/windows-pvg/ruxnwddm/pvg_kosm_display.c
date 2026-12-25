@@ -19,6 +19,8 @@ void kosm_display_init(RUXNWDDM_KOSM *kosm)
 	ruxnwddm_lock_init(&kosm->cursor_lock);
 	kosm->display = (features & KOSM_FEATURE_DISPLAY) != 0;
 	kosm->display_all = kosm->display && ((features & KOSM_FEATURE_DISPLAY_ALL) != 0);
+	kosm->show_wait = kosm->display_all && ((features & KOSM_FEATURE_SHOW_WAIT) != 0) &&
+			  (ruxnwddm_record_read_default(L"KosmShowWait", 1) != 0);
 	kosm->show_refused = *(volatile ULONG64 *)&kosm->kb->show_refused;
 
 	if (kosm->display_all &&
@@ -27,6 +29,7 @@ void kosm_display_init(RUXNWDDM_KOSM *kosm)
 
 	ruxnwddm_record_ulong(L"KosmDisplayCap",
 			      kosm->display_all ? 2u : kosm->display ? 1u : 0u);
+	ruxnwddm_record_ulong(L"KosmShowWait", kosm->show_wait ? 1u : 0u);
 }
 
 BOOLEAN kosm_display_all(RUXNWDDM_ADAPTER *a)
@@ -91,11 +94,35 @@ void kosm_display_release(RUXNWDDM_ADAPTER *a)
 	ruxnwddm_unlock(&kosm->display_lock);
 }
 
+NTSTATUS kosm_surface_commit_escape(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx,
+				    const struct ruxnwddm_escape_kosm_surface_commit *req)
+{
+	RUXNWDDM_PVG *pvg = kosm && kosm->adapter ? kosm->adapter->pvg : NULL;
+	struct pvg_surface *surface = NULL;
+	NTSTATUS st;
+
+	if (!pvg || !req->surface_token || !req->commit_no || req->queue >= ctx->queues)
+		return STATUS_INVALID_PARAMETER;
+	st = pvg_surface_hold_token(pvg, req->surface_token, &surface);
+	if (!NT_SUCCESS(st))
+		return st;
+	ruxnwddm_lock(&pvg->surfaces_lock);
+	surface->kosm_commit_ctx = ctx->index;
+	surface->kosm_commit_serial = ctx->open_serial;
+	surface->kosm_commit_queue = req->queue;
+	surface->kosm_commit_no = req->commit_no;
+	ruxnwddm_unlock(&pvg->surfaces_lock);
+	pvg_surface_drop(pvg, surface);
+	return STATUS_SUCCESS;
+}
+
 static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, struct pvg_surface *surface)
 {
-	struct kosm_k_show rec;
-	ULONG64 refused, seq;
-	ULONG mapping, format;
+	struct kosm_k_show_wait wrec;
+	ULONG64 refused, seq, wait_commit = 0;
+	ULONG mapping, format, arg;
+	ULONG wait_ctx = 0, wait_serial = 0, wait_queue = 0;
+	BOOLEAN use_wait;
 
 	if (kosm->stopping || !surface || !kosm_display_all(a))
 		return FALSE;
@@ -113,23 +140,46 @@ static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, str
 	if (!NT_SUCCESS(kosm_surface_mapping(kosm, surface, format, FALSE, &mapping)))
 		return FALSE;
 
+	if (kosm->show_wait && a->pvg) {
+		ruxnwddm_lock(&a->pvg->surfaces_lock);
+		wait_ctx = surface->kosm_commit_ctx;
+		wait_serial = surface->kosm_commit_serial;
+		wait_queue = surface->kosm_commit_queue;
+		wait_commit = surface->kosm_commit_no;
+		ruxnwddm_unlock(&a->pvg->surfaces_lock);
+	}
+	use_wait = kosm->show_wait && wait_commit != 0 && wait_serial != 0;
+
 	seq = ++kosm->show_seq;
 	KeMemoryBarrier();
 
-	RtlZeroMemory(&rec, sizeof(rec));
-	rec.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(struct kosm_k_show),
-		((format == KOSM_SURFACE_FORMAT_RGB10 || format == KOSM_SURFACE_FORMAT_BGR10) &&
-		 a->output_pq) ? KOSM_SHOW_PQ : 0);
-	rec.mapping_id = mapping;
-	rec.width = surface->width;
-	rec.height = surface->height;
-	rec.pitch = surface->pitch;
-	rec.format = format;
-	rec.seq = kosm_u64_make(seq);
-
-	if (!NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec)))) {
-		kosm_count_add(kosm, &kosm->counts.shows_failed, 1);
-		return FALSE;
+	arg = ((format == KOSM_SURFACE_FORMAT_RGB10 || format == KOSM_SURFACE_FORMAT_BGR10) &&
+	       a->output_pq) ? KOSM_SHOW_PQ : 0;
+	RtlZeroMemory(&wrec, sizeof(wrec));
+	wrec.show.mapping_id = mapping;
+	wrec.show.width = surface->width;
+	wrec.show.height = surface->height;
+	wrec.show.pitch = surface->pitch;
+	wrec.show.format = format;
+	wrec.show.seq = kosm_u64_make(seq);
+	if (use_wait) {
+		wrec.show.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(struct kosm_k_show_wait),
+					 arg | KOSM_SHOW_WAIT_COMMIT);
+		wrec.wait_ctx = wait_ctx;
+		wrec.wait_queue = wait_queue;
+		wrec.wait_commit_no = kosm_u64_make(wait_commit);
+		wrec.wait_open_serial = wait_serial;
+		if (!NT_SUCCESS(kosm_kring_put(kosm, &wrec, sizeof(wrec)))) {
+			kosm_count_add(kosm, &kosm->counts.shows_failed, 1);
+			return FALSE;
+		}
+		kosm_count_add(kosm, &kosm->counts.shows_wait, 1);
+	} else {
+		wrec.show.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(struct kosm_k_show), arg);
+		if (!NT_SUCCESS(kosm_kring_put(kosm, &wrec.show, sizeof(wrec.show)))) {
+			kosm_count_add(kosm, &kosm->counts.shows_failed, 1);
+			return FALSE;
+		}
 	}
 	kosm_count_add(kosm, &kosm->counts.shows, 1);
 	kosm_count_add(kosm, &kosm->counts.owned_shows, 1);

@@ -3,6 +3,7 @@
 // Kosmodrom command buffer, stream chunking, and sync/commit for winemetal.dll (Protocol 1.4).
 
 #include "wm_kosm_enc_priv.h"
+#include "wm_kosm_sync.h"
 
 #define MAX_NO_ATTACH_TARGETS 32u
 
@@ -750,6 +751,17 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 		goto out;
 	if (cb->open_encoder)
 		end_encoding_locked(cb->open_encoder);
+	{
+		struct wm_kosm_wait_ctx_entry ctx_waits[WM_KOSM_MAX_PENDING_CTX_WAITS];
+		unsigned nw = wm_kosm_drain_wait_ctx(ctx_waits, WM_KOSM_MAX_PENDING_CTX_WAITS);
+
+		for (unsigned i = 0; i < nw; i++) {
+			struct kosm_queue_wait_ctx wr;
+
+			wm_kosm_fill_queue_wait_ctx(&wr, &ctx_waits[i]);
+			wm_kosm_ring_write(&wr, sizeof(wr));
+		}
+	}
 	for (unsigned i = 0; i < cb->wait_count; i++) {
 		struct kosm_queue_event r;
 		memset(&r, 0, sizeof(r));

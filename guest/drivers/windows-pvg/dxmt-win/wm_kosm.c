@@ -5,6 +5,7 @@
 
 #include "wm_internal.h"
 #include "wm_kosm.h"
+#include "wm_kosm_sync.h"
 #include "ruxnwddm_escape.h"
 #include "wm_kosm_open.h"
 
@@ -84,6 +85,8 @@ static uint64_t ring_head, cached_tail, next_commit_no;
 static unsigned uncommitted_work_cbs;
 static uint32_t vs_table_id, fs_table_id, cs_table_id, os_table_id, ms_table_id;
 static uint32_t resolve_fence_id, kosm_version;
+static uint32_t kosm_ctx_index, kosm_open_serial;
+static struct wm_kosm_wait_ctx_queue pending_ctx_waits;
 
 static uint32_t next_event_slot;
 
@@ -122,12 +125,15 @@ uint64_t wm_kosm_completed(void)
 
 uint64_t wm_kosm_last_commit(void)
 {
-	return next_commit_no;
+	return __atomic_load_n(&next_commit_no, __ATOMIC_ACQUIRE);
 }
 
 uint64_t wm_kosm_next_commit_no(void)
 {
-	return ++next_commit_no;
+	uint64_t n = next_commit_no + 1;
+
+	__atomic_store_n(&next_commit_no, n, __ATOMIC_RELEASE);
+	return n;
 }
 
 uint64_t wm_kosm_destroy_commit_no(void)
@@ -159,6 +165,64 @@ uint32_t wm_kosm_ms_table(void) { return ms_table_id; }
 uint32_t wm_kosm_resolve_fence(void) { return resolve_fence_id; }
 const struct kosm_device_page *wm_kosm_device_page(void) { return connected ? dp : NULL; }
 uint32_t wm_kosm_version(void) { return kosm_version; }
+
+bool wm_kosm_context_identity(uint32_t *ctx_out, uint32_t *serial_out,
+			      uint32_t *epoch_out, uint32_t *features_out)
+{
+	if (!connected || !dp || !kosm_open_serial)
+		return false;
+	if (ctx_out)
+		*ctx_out = kosm_ctx_index;
+	if (serial_out)
+		*serial_out = kosm_open_serial;
+	if (epoch_out)
+		*epoch_out = __atomic_load_n(&dp->helper_epoch, __ATOMIC_ACQUIRE);
+	if (features_out)
+		*features_out = dp->caps.features;
+	return true;
+}
+
+bool wm_kosm_queue_wait_ctx(uint32_t producer_ctx, uint32_t producer_queue,
+			    uint32_t producer_open_serial, uint64_t commit_no)
+{
+	if (!connected || !dp || !(dp->caps.features & KOSM_FEATURE_QUEUE_WAIT_CTX))
+		return false;
+	return wm_kosm_wait_ctx_push(&pending_ctx_waits, kosm_ctx_index, kosm_open_serial,
+				     producer_ctx, producer_queue, producer_open_serial,
+				     commit_no);
+}
+
+unsigned wm_kosm_drain_wait_ctx(struct wm_kosm_wait_ctx_entry *out, unsigned max)
+{
+	unsigned n = pending_ctx_waits.count;
+
+	if (!n)
+		return 0;
+	if (n > max)
+		n = max;
+	memcpy(out, pending_ctx_waits.items, n * sizeof(*out));
+	if (n < pending_ctx_waits.count)
+		memmove(pending_ctx_waits.items, pending_ctx_waits.items + n,
+			(pending_ctx_waits.count - n) * sizeof(*out));
+	pending_ctx_waits.count -= n;
+	return n;
+}
+
+bool wm_kosm_mark_surface_commit(uint64_t surface_token, uint64_t commit_no)
+{
+	struct ruxnwddm_escape_kosm_surface_commit req;
+	LONG st = 0;
+
+	if (!connected || !dp || !(dp->caps.features & KOSM_FEATURE_SHOW_WAIT) ||
+	    !surface_token || !commit_no)
+		return false;
+	memset(&req, 0, sizeof(req));
+	req.surface_token = surface_token;
+	req.commit_no = commit_no;
+	req.queue = 0;
+	return pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_SURFACE_COMMIT, &req, sizeof(req), &st) &&
+	       st >= 0;
+}
 
 uint32_t wm_kosm_alloc_event_slot(void)
 {
@@ -635,6 +699,8 @@ bool wm_kosm_try_open(void)
 		return false;
 	}
 	kosm_version = esc.version;
+	kosm_ctx_index = esc.ctx_index;
+	kosm_open_serial = esc.open_serial;
 	if (kosm_version >= ((KOSM_VERSION_MAJOR << 16) | 10u)) {
 		if ((dp->caps.features & KOSM_FEATURE_MESH) &&
 		    (!create_arg_table(&os_table_id) || !create_arg_table(&ms_table_id))) {

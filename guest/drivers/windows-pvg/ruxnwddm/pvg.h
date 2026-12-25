@@ -64,6 +64,11 @@ struct pvg_surface {
 	volatile LONG kosm_regions;	// includes region creation until its publication
 	BOOLEAN dispose_pending;
 	BOOLEAN forget_pages;
+	// Producer Kosmodrom commit stamped for KOSM_FEATURE_SHOW_WAIT (under surfaces_lock).
+	ULONG kosm_commit_ctx;
+	ULONG kosm_commit_serial;
+	ULONG kosm_commit_queue;
+	ULONG64 kosm_commit_no;
 };
 
 // The pointer as Windows last set it, between DxgkDdiSetPointer* and the
