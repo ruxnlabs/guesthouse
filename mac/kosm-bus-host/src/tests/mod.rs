@@ -253,11 +253,11 @@ fn mmio_service_directory_and_admin_clock_resume() {
     assert_eq!(host.mmio_read(u64::from(KOSM_BUS_REG_SVC_STATUS), 4), u64::from(KOSM_BUS_SVC_STATUS_OK));
     assert_eq!(host.mmio_read(stream_dir + 12, 4), u64::from(KOSM_BUS_SVC_STATE_ACTIVE));
 
-    host.mmio_write(u64::from(KOSM_BUS_REG_SVC_ARG0_LO), 9, 8);
+    host.mmio_write(u64::from(KOSM_BUS_REG_SVC_ARG0_LO), u64::from(KOSM_STREAM_NUM_QUEUES - 1), 8);
     host.mmio_write(u64::from(KOSM_BUS_REG_SVC_CMD), u64::from(KOSM_BUS_SVC_CMD_BIND_RING), 4);
     assert_eq!(host.mmio_read(u64::from(KOSM_BUS_REG_SVC_STATUS), 4), u64::from(KOSM_BUS_SVC_STATUS_OK));
 
-    host.mmio_write(u64::from(KOSM_BUS_REG_SVC_ARG0_LO), 10, 8);
+    host.mmio_write(u64::from(KOSM_BUS_REG_SVC_ARG0_LO), u64::from(KOSM_STREAM_NUM_QUEUES), 8);
     host.mmio_write(u64::from(KOSM_BUS_REG_SVC_CMD), u64::from(KOSM_BUS_SVC_CMD_BIND_RING), 4);
     assert_eq!(host.mmio_read(u64::from(KOSM_BUS_REG_SVC_STATUS), 4), u64::from(KOSM_BUS_SVC_STATUS_EINVAL));
 

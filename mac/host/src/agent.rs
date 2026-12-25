@@ -50,6 +50,7 @@ mod start_over;
 mod tpm;
 mod vdec;
 mod webdav;
+mod webdav_bridge;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";

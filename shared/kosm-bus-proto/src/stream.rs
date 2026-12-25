@@ -54,13 +54,15 @@ pub const KOSM_STREAM_AGENT_SOCK: &str = "agent.sock";
 pub const KOSM_STREAM_CLIP_SOCK: &str = "clip.sock";
 pub const KOSM_STREAM_VDEC_SOCK: &str = "vdec.sock";
 pub const KOSM_STREAM_APPS_SOCK: &str = "apps.sock";
+pub const KOSM_STREAM_SHARE_SOCK: &str = "share-stream.sock";
 
 pub const KOSM_STREAM_CH_AGENT: u32 = 0;
 pub const KOSM_STREAM_CH_CLIPBOARD: u32 = 1;
 pub const KOSM_STREAM_CH_DROP: u32 = 2;
 pub const KOSM_STREAM_CH_VDEC: u32 = 3;
 pub const KOSM_STREAM_CH_APPS: u32 = 4;
-pub const KOSM_STREAM_CH_COUNT: u32 = 5;
+pub const KOSM_STREAM_CH_SHARE: u32 = 5;
+pub const KOSM_STREAM_CH_COUNT: u32 = 6;
 pub const KOSM_STREAM_NUM_QUEUES: u32 = KOSM_STREAM_CH_COUNT * 2;
 
 /// Offset of the power-of-two byte buffer inside each stream ring region (16 KiB).
@@ -124,7 +126,14 @@ pub const KOSM_STREAM_APPS_RX_OFFSET: u32 = 0x7d_c000;
 pub const KOSM_STREAM_APPS_RX_DATA_SIZE: u32 = 0x08_0000; // 512 KiB
 pub const KOSM_STREAM_APPS_RX_REGION_SIZE: u32 = 0x08_4000;
 
-pub const KOSM_STREAM_SHM_USED_SIZE: u32 = 0x86_0000;
+pub const KOSM_STREAM_SHARE_TX_OFFSET: u32 = 0x86_0000;
+pub const KOSM_STREAM_SHARE_TX_DATA_SIZE: u32 = 0x10_0000; // 1 MiB
+pub const KOSM_STREAM_SHARE_TX_REGION_SIZE: u32 = 0x10_4000;
+pub const KOSM_STREAM_SHARE_RX_OFFSET: u32 = 0x96_4000;
+pub const KOSM_STREAM_SHARE_RX_DATA_SIZE: u32 = 0x10_0000; // 1 MiB
+pub const KOSM_STREAM_SHARE_RX_REGION_SIZE: u32 = 0x10_4000;
+
+pub const KOSM_STREAM_SHM_USED_SIZE: u32 = 0xa6_8000;
 
 /// Offsets of `u32` connection/mode flags inside stream `KosmRingHdr::svc_state`.
 pub const KOSM_STREAM_STATE_HOST_CONN_OFF: usize = 0;
@@ -235,6 +244,20 @@ pub const STREAM_CHANNEL_LAYOUTS: [StreamChannelLayout; KOSM_STREAM_CH_COUNT as 
         rx_data_size: KOSM_STREAM_APPS_RX_DATA_SIZE,
         rx_region_size: KOSM_STREAM_APPS_RX_REGION_SIZE,
     },
+    StreamChannelLayout {
+        channel_id: KOSM_STREAM_CH_SHARE,
+        name: "share",
+        msix_vector: KOSM_BUS_MSIX_STREAM_SHARE,
+        tx_queue: KOSM_STREAM_CH_SHARE * 2,
+        rx_queue: KOSM_STREAM_CH_SHARE * 2 + 1,
+        isolated_vdec_slice: false,
+        tx_offset: KOSM_STREAM_SHARE_TX_OFFSET,
+        tx_data_size: KOSM_STREAM_SHARE_TX_DATA_SIZE,
+        tx_region_size: KOSM_STREAM_SHARE_TX_REGION_SIZE,
+        rx_offset: KOSM_STREAM_SHARE_RX_OFFSET,
+        rx_data_size: KOSM_STREAM_SHARE_RX_DATA_SIZE,
+        rx_region_size: KOSM_STREAM_SHARE_RX_REGION_SIZE,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -322,7 +345,19 @@ const _: () = {
     assert!(KOSM_STREAM_APPS_TX_OFFSET + KOSM_STREAM_APPS_TX_REGION_SIZE == KOSM_STREAM_APPS_RX_OFFSET);
     assert!(KOSM_STREAM_APPS_RX_DATA_SIZE.is_power_of_two());
     assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_APPS_RX_DATA_SIZE == KOSM_STREAM_APPS_RX_REGION_SIZE);
-    assert!(KOSM_STREAM_APPS_RX_OFFSET + KOSM_STREAM_APPS_RX_REGION_SIZE == KOSM_STREAM_SHM_USED_SIZE);
+    assert!(KOSM_STREAM_APPS_RX_OFFSET + KOSM_STREAM_APPS_RX_REGION_SIZE == KOSM_STREAM_SHARE_TX_OFFSET);
+
+    assert!(KOSM_STREAM_SHARE_TX_OFFSET.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_SHARE_TX_DATA_SIZE.is_power_of_two());
+    assert!(
+        KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_SHARE_TX_DATA_SIZE == KOSM_STREAM_SHARE_TX_REGION_SIZE
+    );
+    assert!(KOSM_STREAM_SHARE_TX_OFFSET + KOSM_STREAM_SHARE_TX_REGION_SIZE == KOSM_STREAM_SHARE_RX_OFFSET);
+    assert!(KOSM_STREAM_SHARE_RX_DATA_SIZE.is_power_of_two());
+    assert!(
+        KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_SHARE_RX_DATA_SIZE == KOSM_STREAM_SHARE_RX_REGION_SIZE
+    );
+    assert!(KOSM_STREAM_SHARE_RX_OFFSET + KOSM_STREAM_SHARE_RX_REGION_SIZE == KOSM_STREAM_SHM_USED_SIZE);
 
     assert!(KOSM_STREAM_SHM_USED_SIZE as u64 <= KOSM_BUS_BAR4_STREAM_SIZE);
     assert!(KOSM_STREAM_STATE_DIRECT_SHM_OFF + 4 <= 128);

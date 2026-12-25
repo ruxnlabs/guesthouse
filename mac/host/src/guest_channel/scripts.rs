@@ -127,7 +127,8 @@ param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
 # machine. 4: tools_health, individual device permissions and Lean directory checks.
-# 5: desktop drop resolves the active user's Desktop and writes with their token using CREATE_NEW.
+# 5: desktop drop resolves the active user's Desktop and writes with their token using CREATE_NEW,
+# and trim_caches reclaims working sets and standby pages under host memory pressure.
 $helperVersion = 5
 $script:confirmedHere = $false
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
@@ -386,7 +387,9 @@ public static class GhVioPort {
                     string path = remote.ToString();
                     if (path.StartsWith(@"\\10.0.2.4\", StringComparison.OrdinalIgnoreCase) ||
                         path.StartsWith(@"\\10.0.2.4@80\", StringComparison.OrdinalIgnoreCase) ||
-                        path.StartsWith("http://10.0.2.4/", StringComparison.OrdinalIgnoreCase)) return "ready";
+                        path.StartsWith("http://10.0.2.4/", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith(@"\\127.0.0.1@41980\", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith("http://127.0.0.1:41980/", StringComparison.OrdinalIgnoreCase)) return "ready";
                 }
             }
         } finally { CloseHandle(token); }
@@ -409,6 +412,14 @@ public static class GhVioPort {
 }
 
 '@
+Add-Type -Language CSharp -TypeDefinition @'
+"#,
+    include_str!("win_mem_trim.cs"),
+    r#"'@
+Add-Type -Language CSharp -TypeDefinition @'
+"#,
+    include_str!("win_share_bridge.cs"),
+    r#"'@
 $logPath = 'C:\ProgramData\Guesthouse\agent.log'
 function Write-AgentLog([string]$msg) {
     try {
@@ -652,6 +663,20 @@ try { Add-Type -TypeDefinition $code -Language CSharp } catch { Write-AgentLog (
             $current = @((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath | Where-Object { $_ })
             return @{ ok = $true; folders = $current }
         }
+        'trim_caches' {
+            $lvl = if ($req.level -eq 'critical') { 'critical' } else { 'warn' }
+            $force = [bool]$req.force
+            $res = [GhMemTrim]::Trim($lvl, $force)
+            return @{
+                ok = $true
+                level = $lvl
+                throttled = ($res[0] -ne 0)
+                compacted = $false
+                freed_kib = [uint64]$res[1]
+                mem_available_kib = [uint64]$res[2]
+                cached_kib = [uint64]$res[3]
+            }
+        }
         default { return @{ ok = $false; error = "Unknown operation: $op" } }
     }
 }
@@ -666,6 +691,7 @@ if ($GpuBusy) {
 }
 
 New-Item -ItemType Directory -Force -Path $dropRoot | Out-Null
+try { [GhShareBridge]::StartBackground() } catch { Write-AgentLog 'share bridge start failed' }
 Write-AgentLog 'agent starting'
 while ($true) {
     $stream = $null
@@ -817,6 +843,21 @@ mod tests {
         assert!(read_line.contains("pending.Clear();"));
         assert!(read_line.contains("Thread.Sleep(100);"));
         assert!(!read_line.contains("virtio-serial port closed"));
+    }
+
+    #[test]
+    fn windows_agent_trim_caches_trims_working_sets_and_purges_standby_list() {
+        assert!(WIN_AGENT_SCRIPT.contains("$helperVersion = 5"));
+        assert!(WIN_AGENT_SCRIPT.contains("'trim_caches' {"));
+        assert!(WIN_AGENT_SCRIPT.contains("EmptyWorkingSet"));
+        assert!(WIN_AGENT_SCRIPT.contains("NtSetSystemInformation"));
+        assert!(WIN_AGENT_SCRIPT.contains("SeProfileSingleProcessPrivilege"));
+        assert!(WIN_AGENT_SCRIPT.contains("SeIncreaseQuotaPrivilege"));
+        assert!(WIN_AGENT_SCRIPT.contains("MemoryPurgeStandbyList"));
+        assert!(WIN_AGENT_SCRIPT.contains("MemoryEmptyWorkingSets"));
+        assert!(WIN_AGENT_SCRIPT.contains("[GhShareBridge]::StartBackground()"));
+        assert!(WIN_AGENT_SCRIPT.contains(r"\\.\KosmShare"));
+        assert!(WIN_AGENT_SCRIPT.contains("IPAddress.Loopback"));
     }
 
     #[test]
