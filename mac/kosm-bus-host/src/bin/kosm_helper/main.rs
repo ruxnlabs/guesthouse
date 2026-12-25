@@ -110,7 +110,7 @@ Subcommands:
   net-helper     --sock <path> [--mac <xx:xx:xx:xx:xx:xx>] [--queues <1..4>]
                  [--mtu <bytes>] [--host-loopback <0|1>] [--bridge-interface <ifname>]
                  [--restrict <0|1>] [--only-through <ifname> --dns <ip> [--ipv6 <0|1>]]
-                 [--dns-watch-fd <fd>]
+                 [--dns-watch-sock <path> | --dns-watch-fd <fd>]
                  [--hostfwd <tcp|udp:host:guest>]... [--guestfwd <ip:port:sock>]...
   usb-helper     --sock <path>
   swtpm-jail     --bin <swtpm> --state-dir <dir> --sock <sock> --log <log>
@@ -663,6 +663,7 @@ Subcommands:
         let mut only_dns: Option<IpAddr> = None;
         let mut only_ipv6 = false;
         let mut dns_watch_fd: Option<libc::c_int> = None;
+        let mut dns_watch_sock: Option<PathBuf> = None;
 
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -704,6 +705,9 @@ Subcommands:
                     only_dns = Some(v.parse().map_err(|_| format!("invalid --dns '{v}'"))?);
                 }
                 "--ipv6" => only_ipv6 = parse_bool("--ipv6", next_val("--ipv6", &mut it)?)?,
+                "--dns-watch-sock" => {
+                    dns_watch_sock = Some(PathBuf::from(next_val("--dns-watch-sock", &mut it)?));
+                }
                 "--dns-watch-fd" => {
                     let v = next_val("--dns-watch-fd", &mut it)?;
                     let fd: libc::c_int = v.parse().map_err(|_| format!("invalid --dns-watch-fd '{v}'"))?;
@@ -761,7 +765,12 @@ Subcommands:
             .map_err(|e| format!("bind net-helper: {e}"))?;
             (bound, false)
         };
-        if let Some(raw_fd) = dns_watch_fd {
+        if let Some(sock) = dns_watch_sock {
+            let sock = canonicalize_parent(sock);
+            bound = bound
+                .with_dns_watch_sock(&sock)
+                .map_err(|e| format!("connect --dns-watch-sock {}: {e}", sock.display()))?;
+        } else if let Some(raw_fd) = dns_watch_fd {
             // SAFETY: launcher passed this inherited pipe descriptor exclusively for the DNS watcher.
             let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
             bound = bound.with_dns_watch(owned).map_err(|e| format!("attach --dns-watch-fd: {e}"))?;

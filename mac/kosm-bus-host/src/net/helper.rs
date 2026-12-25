@@ -254,9 +254,16 @@ impl BoundNetHelper {
         Ok(self)
     }
 
-    /// Attaches a non-blocking pipe receiving live DNS / split-DNS snapshots from an unsandboxed watcher.
+    /// Attaches a non-blocking pipe or Unix socket receiving live DNS / split-DNS snapshots.
     pub fn with_dns_watch(mut self, read_fd: OwnedFd) -> io::Result<Self> {
         let rx = DnsWatchReceiver::from_pipe_fd(read_fd)?;
+        self.environment.attach_dns_watch(rx);
+        Ok(self)
+    }
+
+    /// Connects to an unsandboxed launcher's live DNS watcher Unix socket before Seatbelt entry.
+    pub fn with_dns_watch_sock(mut self, sock_path: &Path) -> io::Result<Self> {
+        let rx = DnsWatchReceiver::connect_unix_sock(sock_path)?;
         self.environment.attach_dns_watch(rx);
         Ok(self)
     }

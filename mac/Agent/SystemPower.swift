@@ -95,8 +95,8 @@ final class SystemPower: @unchecked Sendable {
 
         // Socket mode does not run RunLoop.main, so run the IOPS notification source on a
         // dedicated lightweight thread so both --xpc and --socket receive battery changes live.
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        Thread.detachNewThread {
+        Thread.detachNewThread { [self] in
+            let context = Unmanaged.passUnretained(self).toOpaque()
             guard let source = IOPSNotificationCreateRunLoopSource({ raw in
                 guard let raw else { return }
                 let listener = Unmanaged<SystemPower>.fromOpaque(raw).takeUnretainedValue()

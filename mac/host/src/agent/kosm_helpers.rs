@@ -10,7 +10,6 @@ use crate::launch::{self, Launch, ShareWay, SharedFolder};
 use crate::process::{self, Pid};
 use crate::vmm::native::NativeHelperSockets;
 use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -22,6 +21,7 @@ pub(super) const AUDIO_SUP_SOCK: &str = "audio-sup.sock";
 pub(super) const NET_SUP_SOCK: &str = "net-sup.sock";
 pub(super) const USB_SUP_SOCK: &str = "usb-sup.sock";
 pub(super) const MIC_SOCK: &str = "mic.sock";
+const DNS_WATCH_SOCK: &str = "dns-watch.sock";
 
 const FS_SUP_PID: &str = "fs-supervisor.pid";
 const AUDIO_SUP_PID: &str = "audio-helper.pid";
@@ -29,7 +29,8 @@ const NET_SUP_PID: &str = "net-helper.pid";
 const USB_SUP_PID: &str = "usb-helper.pid";
 
 const ALL_PID_FILES: [&str; 4] = [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID];
-const ALL_SOCK_FILES: [&str; 5] = [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, USB_SUP_SOCK, MIC_SOCK];
+const ALL_SOCK_FILES: [&str; 6] =
+    [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, USB_SUP_SOCK, MIC_SOCK, DNS_WATCH_SOCK];
 
 /// Debug opt-out forcing in-process Kosm-Bus helpers inside `guesthouse-vmm` (`1` disables split).
 const INPROCESS_HELPERS_ENV: &str = "GUESTHOUSE_VMM_INPROCESS_HELPERS";
@@ -292,7 +293,6 @@ impl KosmHelperGuard {
                     "--host-loopback".to_owned(),
                     "0".to_owned(),
                 ];
-                let mut dns_pipe: Option<(OwnedFd, OwnedFd)> = None;
                 if launch.network.mode == crate::network::NetworkMode::Bridged {
                     let iface = launch
                         .network
@@ -320,10 +320,17 @@ impl KosmHelperGuard {
                         args.push(dns.to_owned());
                         args.push("--ipv6".to_owned());
                         args.push(bool01(launch.network.only_through_ipv6));
-                    } else if let Ok(pair) = make_cloexec_pipe() {
-                        args.push("--dns-watch-fd".to_owned());
-                        args.push(pair.0.as_raw_fd().to_string());
-                        dns_pipe = Some(pair);
+                    } else {
+                        match DnsWatch::bind(run_dir.join(DNS_WATCH_SOCK)) {
+                            Ok(watch) => {
+                                args.push("--dns-watch-sock".to_owned());
+                                args.push(watch.socket_path().display().to_string());
+                                guard.dns_watch = Some(watch);
+                            }
+                            Err(err) => {
+                                eprintln!("guesthouse-agent: live DNS watcher unavailable: {err}");
+                            }
+                        }
                     }
                     for fwd in &launch.network.forwards {
                         args.push("--hostfwd".to_owned());
@@ -343,26 +350,8 @@ impl KosmHelperGuard {
                     }
                 }
                 let pid_file = run_dir.join(NET_SUP_PID);
-                let inherit_fd = dns_pipe.as_ref().map(|(rd, _)| rd.as_raw_fd());
-                let child = spawn_one_with_fd(
-                    helper_bin,
-                    "net-helper",
-                    &args,
-                    run_dir,
-                    &sock,
-                    &pid_file,
-                    "net-helper.log",
-                    inherit_fd,
-                )?;
-                if let Some((rd, wr)) = dns_pipe {
-                    drop(rd);
-                    match DnsWatch::start(wr) {
-                        Ok(watch) => guard.dns_watch = Some(watch),
-                        Err(err) => {
-                            eprintln!("guesthouse-agent: live DNS watcher unavailable: {err}");
-                        }
-                    }
-                }
+                let child =
+                    spawn_one(helper_bin, "net-helper", &args, run_dir, &sock, &pid_file, "net-helper.log")?;
                 guard.children.push(ManagedHelper {
                     name: "net-helper",
                     child,
@@ -443,23 +432,6 @@ fn bool01(v: bool) -> String {
     if v { "1".to_owned() } else { "0".to_owned() }
 }
 
-fn make_cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-element array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: descriptors were just created by `pipe`.
-    let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    // SAFETY: setting FD_CLOEXEC on newly created owned descriptors.
-    unsafe {
-        let _ = libc::fcntl(rd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        let _ = libc::fcntl(wr.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-    }
-    Ok((rd, wr))
-}
-
 fn spawn_one(
     helper_bin: &Path,
     name: &'static str,
@@ -468,20 +440,6 @@ fn spawn_one(
     socket: &Path,
     pid_file: &Path,
     log_name: &str,
-) -> Result<Child, String> {
-    spawn_one_with_fd(helper_bin, name, args, run_dir, socket, pid_file, log_name, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_one_with_fd(
-    helper_bin: &Path,
-    name: &'static str,
-    args: &[String],
-    run_dir: &Path,
-    socket: &Path,
-    pid_file: &Path,
-    log_name: &str,
-    inherit_fd: Option<RawFd>,
 ) -> Result<Child, String> {
     let _ = fs::remove_file(socket);
     let _ = fs::remove_file(pid_file);
@@ -494,18 +452,6 @@ fn spawn_one_with_fd(
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log)
         .process_group(0);
-    if let Some(fd) = inherit_fd {
-        // SAFETY: `pre_exec` only calls async-signal-safe `fcntl(F_SETFD, 0)` on the single
-        // read-end pipe descriptor intended for `net-helper`.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
     let mut child = cmd.spawn().map_err(|e| format!("cannot start guesthouse-kosm-helper {name}: {e}"))?;
     let pid = crate::process::identify(child.id() as i32)
         .unwrap_or(crate::process::Pid { pid: child.id() as i32, started: "0.000000".into() });

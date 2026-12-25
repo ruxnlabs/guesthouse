@@ -232,19 +232,33 @@ pub(crate) enum WatchRead {
 
 #[cfg(unix)]
 impl DnsWatchReceiver {
-    /// Validates that `fd` is a pipe/FIFO, sets `FD_CLOEXEC` and `O_NONBLOCK`, and wraps it.
+    /// Validates that `fd` is a pipe or Unix socket, sets `FD_CLOEXEC` and `O_NONBLOCK`, and wraps it.
     pub fn from_pipe_fd(fd: OwnedFd) -> std::io::Result<Self> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `fd` is an open descriptor and `st` is writable.
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "dns watch fd must be a pipe"));
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind != libc::S_IFIFO && kind != libc::S_IFSOCK {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "dns watch fd must be a pipe or Unix socket",
+            ));
         }
         crate::shm::set_cloexec(fd.as_raw_fd())?;
         crate::shm::set_nonblock(fd.as_raw_fd())?;
         Ok(Self { fd, buf: Vec::with_capacity(512) })
+    }
+
+    /// Connects to an unsandboxed launcher's `dns-watch.sock` before entering Seatbelt, verifying
+    /// peer UID matches `geteuid()`.
+    pub fn connect_unix_sock(path: &std::path::Path) -> std::io::Result<Self> {
+        let stream = std::os::unix::net::UnixStream::connect(path)?;
+        // SAFETY: `geteuid` has no preconditions.
+        let my_uid = unsafe { libc::geteuid() };
+        crate::shm::verify_peer_uid(stream.as_raw_fd(), my_uid)?;
+        Self::from_pipe_fd(OwnedFd::from(stream))
     }
 
     #[inline]

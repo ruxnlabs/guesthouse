@@ -4,8 +4,12 @@
 //! Wi-Fi DNS changes take effect immediately without restarting the VM.
 
 use std::ffi::{CStr, c_void};
+use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
@@ -287,36 +291,79 @@ fn format_dns_snapshot(api: ScApi, store: SCDynamicStoreRef) -> String {
 
 struct WatchState {
     api: ScApi,
-    write_fd: OwnedFd,
-    last: Option<String>,
+    clients: Arc<Mutex<Vec<UnixStream>>>,
+    last: Arc<Mutex<Option<String>>>,
+}
+
+fn write_frame_to_stream(stream: &UnixStream, frame: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < frame.len() {
+        // SAFETY: `stream` is an open non-blocking socket with `SO_NOSIGPIPE`.
+        let n = unsafe { libc::write(stream.as_raw_fd(), frame[off..].as_ptr().cast(), frame.len() - off) };
+        if n > 0 {
+            off += n as usize;
+            continue;
+        }
+        if n < 0 {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return true,
+                _ => return false,
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn encode_frame(payload: &str) -> Vec<u8> {
+    let bytes = payload.as_bytes();
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(bytes);
+    frame
 }
 
 impl WatchState {
     fn push(&mut self, store: SCDynamicStoreRef) {
         let payload = format_dns_snapshot(self.api, store);
-        if self.last.as_deref() == Some(payload.as_str()) {
-            return;
-        }
-        let bytes = payload.as_bytes();
-        let mut frame = Vec::with_capacity(4 + bytes.len());
-        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        frame.extend_from_slice(bytes);
-        let mut off = 0usize;
-        while off < frame.len() {
-            // SAFETY: `self.write_fd` is a valid non-blocking pipe write end.
-            let n = unsafe {
-                libc::write(self.write_fd.as_raw_fd(), frame[off..].as_ptr().cast(), frame.len() - off)
-            };
-            if n > 0 {
-                off += n as usize;
-                continue;
+        {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_deref() == Some(payload.as_str()) {
+                return;
             }
-            if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
+            *last = Some(payload.clone());
         }
-        self.last = Some(payload);
+        let frame = encode_frame(&payload);
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|stream| write_frame_to_stream(stream, &frame));
+    }
+}
+
+fn peer_uid_matches(stream: &UnixStream) -> bool {
+    let mut euid: libc::uid_t = libc::uid_t::MAX;
+    let mut egid: libc::gid_t = libc::gid_t::MAX;
+    // SAFETY: `getpeereid` writes to valid stack pointers on macOS.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut euid, &raw mut egid) };
+    // SAFETY: `geteuid` has no preconditions.
+    rc == 0 && euid == unsafe { libc::geteuid() }
+}
+
+fn configure_client_stream(stream: &UnixStream) {
+    let one: libc::c_int = 1;
+    // SAFETY: `stream` is a valid Unix socket and `one` is a valid `c_int`.
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const one).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let flags = libc::fcntl(stream.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(stream.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
     }
 }
 
@@ -334,29 +381,35 @@ struct RunLoopSlot {
     stopped: bool,
 }
 
-/// Live `SCDynamicStore` DNS watcher thread that stops cleanly on `Drop`.
+/// Live `SCDynamicStore` DNS watcher bound to a `0600` Unix socket (`<run_dir>/dns-watch.sock`).
+/// Uses `posix_spawn`-clean pre-sandbox connect (no `fork()`/`pre_exec` needed).
 pub(super) struct DnsWatch {
+    sock_path: PathBuf,
     slot: Arc<(Mutex<RunLoopSlot>, Condvar)>,
-    thread: Option<JoinHandle<()>>,
+    accept_stop: Arc<std::sync::atomic::AtomicBool>,
+    sc_thread: Option<JoinHandle<()>>,
+    accept_thread: Option<JoinHandle<()>>,
 }
 
 impl DnsWatch {
-    /// Starts watching macOS DNS/VPN changes and pushes snapshots into `write_fd`.
-    pub(super) fn start(write_fd: OwnedFd) -> io::Result<Self> {
+    /// Binds `sock_path` (`0600`) and starts watching macOS DNS/VPN changes.
+    pub(super) fn bind(sock_path: PathBuf) -> io::Result<Self> {
         let api = sc_api()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "SystemConfiguration unavailable"))?;
-        // Set non-blocking so a stalled child can never block the watcher thread.
-        // SAFETY: `write_fd` is an open owned descriptor.
-        unsafe {
-            let flags = libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL);
-            if flags >= 0 {
-                let _ = libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)?;
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+        listener.set_nonblocking(true)?;
+
+        let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let last: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let slot = Arc::new((Mutex::new(RunLoopSlot { rl: None, stopped: false }), Condvar::new()));
+
         let slot_bg = Arc::clone(&slot);
-        let thread = thread::Builder::new().name("gh-dns-watch".to_owned()).spawn(move || {
-            let mut state = WatchState { api, write_fd, last: None };
+        let clients_sc = Arc::clone(&clients);
+        let last_sc = Arc::clone(&last);
+        let sc_thread = thread::Builder::new().name("gh-dns-watch".to_owned()).spawn(move || {
+            let mut state = WatchState { api, clients: clients_sc, last: last_sc };
             let Some(name) = cf_str("com.ruxn.guesthouse.agent.dns-watch") else {
                 signal_ready(&slot_bg, None);
                 return;
@@ -409,7 +462,7 @@ impl DnsWatch {
             }
             let _src_guard = CfGuard(source);
 
-            // Emit initial snapshot before entering the run loop.
+            // Capture initial snapshot before accepting clients.
             state.push(store);
 
             // SAFETY: running on our dedicated CFRunLoop thread.
@@ -438,7 +491,48 @@ impl DnsWatch {
                 guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         }
-        Ok(Self { slot, thread: Some(thread) })
+
+        let accept_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&accept_stop);
+        let clients_acc = Arc::clone(&clients);
+        let last_acc = Arc::clone(&last);
+        let accept_thread = thread::Builder::new().name("gh-dns-accept".to_owned()).spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: `pfd` is a valid 1-element pollfd array.
+                let rc = unsafe { libc::poll(&raw mut pfd, 1, 100) };
+                if rc <= 0 {
+                    continue;
+                }
+                while let Ok((stream, _)) = listener.accept() {
+                    if !peer_uid_matches(&stream) {
+                        continue;
+                    }
+                    configure_client_stream(&stream);
+                    let initial = last_acc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(payload) = initial
+                        && !write_frame_to_stream(&stream, &encode_frame(&payload))
+                    {
+                        continue;
+                    }
+                    let mut guard = clients_acc.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clear(); // One active net-helper client per VM run.
+                    guard.push(stream);
+                }
+            }
+        })?;
+
+        Ok(Self {
+            sock_path,
+            slot,
+            accept_stop,
+            sc_thread: Some(sc_thread),
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub(super) fn socket_path(&self) -> &Path {
+        &self.sock_path
     }
 }
 
@@ -456,6 +550,7 @@ fn signal_ready(slot: &(Mutex<RunLoopSlot>, Condvar), rl: Option<usize>) -> bool
 
 impl Drop for DnsWatch {
     fn drop(&mut self) {
+        self.accept_stop.store(true, std::sync::atomic::Ordering::Release);
         let rl = {
             let (lock, cvar) = &*self.slot;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -467,9 +562,13 @@ impl Drop for DnsWatch {
             // SAFETY: `ptr` was retained by the watcher thread until after `CFRunLoopRun` returns.
             unsafe { CFRunLoopStop(ptr as CFRunLoopRef) };
         }
-        if let Some(handle) = self.thread.take() {
+        if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.sc_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
     }
 }
 
@@ -477,33 +576,26 @@ impl Drop for DnsWatch {
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::os::fd::FromRawFd;
 
     #[test]
     fn watcher_emits_initial_length_prefixed_dns_frame_and_stops_cleanly() {
-        let mut fds = [-1i32; 2];
-        // SAFETY: `fds` is a valid 2-element array.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: `fds` were just returned by `pipe`.
-        unsafe {
-            libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        // SAFETY: wrapping freshly created descriptors.
-        let mut rd = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("dns-watch.sock");
+        let watch = DnsWatch::bind(sock.clone()).expect("DnsWatch should bind");
 
-        let watch = DnsWatch::start(wr).expect("DnsWatch should start");
+        let mut client = UnixStream::connect(&sock).expect("connect dns-watch.sock");
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         let mut hdr = [0u8; 4];
-        rd.read_exact(&mut hdr).expect("read initial frame header");
+        client.read_exact(&mut hdr).expect("read initial frame header");
         let len = u32::from_le_bytes(hdr) as usize;
         assert!(len <= MAX_PAYLOAD, "unexpected frame length {len}");
         let mut body = vec![0u8; len];
-        rd.read_exact(&mut body).expect("read initial frame body");
+        client.read_exact(&mut body).expect("read initial frame body");
         let text = std::str::from_utf8(&body).expect("utf-8 payload");
         for line in text.lines() {
             assert!(line.starts_with("G ") || line.starts_with("S "), "bad line: {line}");
         }
         drop(watch);
+        assert!(!sock.exists());
     }
 }
