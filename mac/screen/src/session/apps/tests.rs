@@ -146,7 +146,13 @@ fn app_windows_saved_menu_launch_needs_a_current_catalog_id_and_ignores_target()
     );
     let (id, args) = session.catalog.remove(&1).unwrap();
     let answer = |apps| cells::Answer { re: 1, ok: true, error: String::new(), apps: Some(apps), icon: None };
-    assert!(session.launch_from_catalog(&id, args.clone(), answer(vec![])).unwrap().unwrap().contains("no longer"));
+    assert!(
+        session
+            .launch_from_catalog(&id, args.clone(), answer(vec![]))
+            .unwrap()
+            .unwrap()
+            .contains("no longer")
+    );
     assert!(session.launches.is_empty());
     let app = cells::App {
         id: id.clone(),
@@ -381,7 +387,13 @@ fn packaged_entry_launched_only_after_fresh_catalog_match() {
     let (id, args) = session.catalog.remove(&1).unwrap();
     let answer = |apps| cells::Answer { re: 1, ok: true, error: String::new(), apps: Some(apps), icon: None };
     // Missing from fresh catalog: refused.
-    assert!(session.launch_from_catalog(&id, args.clone(), answer(vec![])).unwrap().unwrap().contains("no longer"));
+    assert!(
+        session
+            .launch_from_catalog(&id, args.clone(), answer(vec![]))
+            .unwrap()
+            .unwrap()
+            .contains("no longer")
+    );
     // Exact fresh catalog match: launched by opaque app id, never by target.
     let app = cells::App {
         id: aumid.into(),

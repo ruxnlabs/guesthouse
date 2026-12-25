@@ -173,7 +173,9 @@ fn program_command(cmd: &str) -> Option<(Request, String)> {
     let (key, args) = control::parse_launch_command(cmd)?;
     match key.strip_prefix("menu:") {
         Some(id) => Some((Request::Launch(Launch::App(id.to_owned())), args.to_owned())),
-        None => Some((Request::Launch(Launch::Path { path: key.into(), args: args.to_owned() }), String::new())),
+        None => {
+            Some((Request::Launch(Launch::Path { path: key.into(), args: args.to_owned() }), String::new()))
+        }
     }
 }
 

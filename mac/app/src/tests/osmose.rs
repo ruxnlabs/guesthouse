@@ -168,13 +168,9 @@ fn osmose_open_maps_shared_and_mac_folders_refuses_escapes_and_launches_silently
     // With shared_folder set, file inside maps to Z:\Projects\notes.txt; outside & symlink escape fail.
     Arc::get_mut(&mut app.machines[0].machine).unwrap().shared_folder =
         Some(share.to_string_lossy().into_owned());
-    let mapped = map_guest_files(
-        &app.machines[0],
-        &app.machines_dir(),
-        None,
-        &[doc.to_string_lossy().into()],
-    )
-    .unwrap();
+    let mapped =
+        map_guest_files(&app.machines[0], &app.machines_dir(), None, &[doc.to_string_lossy().into()])
+            .unwrap();
     assert_eq!(mapped, r#""Z:\Projects\notes.txt""#);
     assert!(
         map_guest_files(&app.machines[0], &app.machines_dir(), None, &[secret.to_string_lossy().into()])

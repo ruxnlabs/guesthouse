@@ -103,11 +103,7 @@ pub fn format_launch_command(key: &str, args: &str) -> Option<String> {
     if !program_key(key) || !valid_launch_args(args) {
         return None;
     }
-    if args.is_empty() {
-        Some(key.to_owned())
-    } else {
-        Some(format!("open:{key}\n{args}"))
-    }
+    if args.is_empty() { Some(key.to_owned()) } else { Some(format!("open:{key}\n{args}")) }
 }
 
 /// Parses an Osmose control command into `(program_key, args)`.

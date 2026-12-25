@@ -107,8 +107,9 @@ impl LaunchOptions {
                     out.osmose = Some(osmose_ids(next_val(&mut it, arg)?).ok_or("invalid Osmose shortcut")?);
                 }
                 "--osmose-open" => {
-                    out.osmose_open =
-                        Some(parse_osmose_open(next_val(&mut it, arg)?).ok_or("invalid Osmose open request")?);
+                    out.osmose_open = Some(
+                        parse_osmose_open(next_val(&mut it, arg)?).ok_or("invalid Osmose open request")?,
+                    );
                 }
                 "--screen" => out.screen_machine = Some(next_val(&mut it, arg)?.to_string()),
                 "--share" => out.share_machine = Some(next_val(&mut it, arg)?.to_string()),
@@ -179,9 +180,11 @@ impl LaunchOptions {
         if let Some(open) = &self.osmose_open {
             return Some(open.clone());
         }
-        self.osmose
-            .as_ref()
-            .map(|(machine, program)| OsmoseOpen { machine: machine.clone(), program: program.clone(), files: vec![] })
+        self.osmose.as_ref().map(|(machine, program)| OsmoseOpen {
+            machine: machine.clone(),
+            program: program.clone(),
+            files: vec![],
+        })
     }
 
     /// Returns the forwardable ask if a second instance should hand off to the first.

@@ -87,11 +87,8 @@ pub(super) fn fit_row(screen: Size, cells: &[cells::Cell], scale: u32, came: &[&
         let row = row
             .filter(|&r| r >= minimum)
             .map(|r| (r, if tall_overflow { usable_h - ALLOWANCE } else { screen.h }));
-        let grid_low = if main.len() >= 5 {
-            points(480).min((usable_h - 4) / 3).max(points(300))
-        } else {
-            points(480)
-        };
+        let grid_low =
+            if main.len() >= 5 { points(480).min((usable_h - 4) / 3).max(points(300)) } else { points(480) };
         let comfortable = largest(&|c| c.resizable, minimum, grid_low)
             .filter(|size| row.is_none_or(|row| size.0 > row.0))
             .or(row);

@@ -4,7 +4,10 @@ use super::{App, MachineEntry, bundle, bundle::Receipt, enabled, run, viewer};
 use crate::actions::work;
 use crate::args::OsmoseOpen;
 use guesthouse_core::app_windows::shortcut_id;
-use guesthouse_core::share::{DriveReport, drive_report, folders::{Mode, NAMES}};
+use guesthouse_core::share::{
+    DriveReport, drive_report,
+    folders::{Mode, NAMES},
+};
 use guesthouse_ui::TabId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -253,8 +256,9 @@ pub(crate) fn map_guest_files(
     }
     let mut quoted = Vec::with_capacity(files.len());
     for raw in files {
-        let canon = fs::canonicalize(raw)
-            .map_err(|_| "That file could not be opened. Check that it still exists on your Mac.".to_string())?;
+        let canon = fs::canonicalize(raw).map_err(|_| {
+            "That file could not be opened. Check that it still exists on your Mac.".to_string()
+        })?;
         let mapped = roots.iter().find_map(|(root, prefix)| {
             let rel = canon.strip_prefix(root).ok()?;
             let mut parts: Vec<String> = Vec::new();
@@ -290,7 +294,8 @@ pub(crate) fn map_guest_files(
 }
 
 pub fn launch_open(app: &mut App, open: OsmoseOpen) {
-    let Some(entry) = app.machines.iter().find(|e| shortcut_id(&e.machine.id) == open.machine).cloned() else {
+    let Some(entry) = app.machines.iter().find(|e| shortcut_id(&e.machine.id) == open.machine).cloned()
+    else {
         app.shell.activate_app();
         app.set_toast(
             "This Windows machine is no longer in Guesthouse. Remove the shortcut from Applications.",
@@ -385,10 +390,8 @@ pub fn sync_icons(app: &App, machine: &str) {
     let support = app.support_dir.clone();
     let run_dir = run(app, machine);
     let register = !app.custom_support_dir;
-    let mut targets: HashMap<String, String> = super::BUILTINS
-        .iter()
-        .map(|(k, _)| ((*k).to_string(), (*k).to_string()))
-        .collect();
+    let mut targets: HashMap<String, String> =
+        super::BUILTINS.iter().map(|(k, _)| ((*k).to_string(), (*k).to_string())).collect();
     if let Some(page) = app.areas.apps.pages.get(machine) {
         for p in &page.programs {
             targets.insert(format!("menu:{}", p.id), p.target.clone());

@@ -63,13 +63,8 @@ fn icns(bytes: &[u8]) -> Option<Vec<u8>> {
     let p128 = encode_png(bytes, 128)?;
     let p256 = encode_png(bytes, 256)?;
     let p512 = encode_png(bytes, 512)?;
-    let chunks: [(&[u8; 4], &[u8]); 5] = [
-        (b"ic07", &p128),
-        (b"ic08", &p256),
-        (b"ic13", &p256),
-        (b"ic09", &p512),
-        (b"ic14", &p512),
-    ];
+    let chunks: [(&[u8; 4], &[u8]); 5] =
+        [(b"ic07", &p128), (b"ic08", &p256), (b"ic13", &p256), (b"ic09", &p512), (b"ic14", &p512)];
     let total: usize = 8 + chunks.iter().map(|(_, data)| 8 + data.len()).sum::<usize>();
     let mut file = Vec::with_capacity(total);
     file.extend(b"icns");
@@ -273,13 +268,7 @@ impl Receipt {
     }
 
     /// Atomically replaces the shortcut bundle when a crisp Windows icon arrives (or on Retina upgrade).
-    pub fn refresh_icon(
-        &mut self,
-        root: &Path,
-        machine: &str,
-        key: &str,
-        icon: &[u8],
-    ) -> io::Result<bool> {
+    pub fn refresh_icon(&mut self, root: &Path, machine: &str, key: &str, icon: &[u8]) -> io::Result<bool> {
         let dir = directory(root, machine, false)?;
         let file = self.file();
         let name = CString::new(file.as_str()).unwrap();

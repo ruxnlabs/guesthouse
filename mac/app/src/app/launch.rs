@@ -104,9 +104,7 @@ impl App {
             SecondLaunchAsk::Osmose(machine, program) => {
                 actions::apps::shortcuts::launch(self, machine, program)
             }
-            SecondLaunchAsk::OsmoseOpen(open) => {
-                actions::apps::shortcuts::launch_open(self, open)
-            }
+            SecondLaunchAsk::OsmoseOpen(open) => actions::apps::shortcuts::launch_open(self, open),
             SecondLaunchAsk::Screen(name) => {
                 if let Some(m) = self.entry(&name) {
                     let id = m.machine.id.clone();
