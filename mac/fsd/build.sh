@@ -48,7 +48,7 @@ inc=$here/include
     exit 1
 }
 
-deploy_target=${MACOSX_DEPLOYMENT_TARGET:-27.0}
+deploy_target=${MACOSX_DEPLOYMENT_TARGET:-26.0}
 out_dir=$(dirname "$out")
 mkdir -p "$out_dir"
 tmp_out=$out.tmp.$$

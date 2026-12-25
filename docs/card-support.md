@@ -186,7 +186,7 @@ Reported testing: Arc B580 (unstable; intermittent host freezes).
 
 ## Apple Silicon
 
-Mac hosts are a nightly preview requiring Apple silicon and macOS 27. Windows 11 ARM guests use Guesthouse's Metal-backed display driver; Linux guests use Kosmodrom (Vulkan and OpenGL via Zink). Packages download automatically during setup. See [the Mac host](mac-host.md).
+Mac hosts are a nightly preview requiring Apple silicon and macOS 26 (Tahoe) or later. Windows 11 ARM guests use Guesthouse's Metal-backed display driver; Linux guests use Kosmodrom (Vulkan and OpenGL via Zink). Packages download automatically during setup. See [the Mac host](mac-host.md).
 
 On Windows 11 ARM, the desktop, Direct3D 9, Direct3D 11, Direct3D 12, Vulkan and OpenGL work. These were tested on a Mac mini (M4). OpenCL is unknown.
 

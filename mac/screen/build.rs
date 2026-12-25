@@ -71,7 +71,7 @@ fn compile(source: &str, arc: bool, out: &Path) -> PathBuf {
         "-Werror",
         "-O2",
         "-g",
-        "-mmacosx-version-min=27.0",
+        "-mmacosx-version-min=26.0",
         "-Ishim",
         "-I../rmframes",
     ]);

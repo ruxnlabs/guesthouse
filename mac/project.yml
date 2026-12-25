@@ -8,7 +8,7 @@ name: Guesthouse
 options:
   bundleIdPrefix: com.ruxn.guesthouse
   deploymentTarget:
-    macOS: "27.0"
+    macOS: "26.0"
 settings:
   base:
     SWIFT_VERSION: "6.0"

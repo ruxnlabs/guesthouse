@@ -12,7 +12,7 @@ Press **Command-K**, choose **Kosmodrom Monitor** and double-click the selected 
 
 - Guesthouse isn't made, endorsed or supported by Apple. macOS and Apple silicon are theirs.
 - It is not on the App Store and won't be. The App Store's sandbox would not let it do this. You build it, or you take a build signed with a Developer ID.
-- It needs macOS 27 and a Mac with Apple silicon.
+- It needs macOS 26 (Tahoe) or later and a Mac with Apple silicon.
 
 ## Installing Linux
 
