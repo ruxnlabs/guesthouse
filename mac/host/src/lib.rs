@@ -14,6 +14,7 @@ pub mod agent_left;
 pub mod agent_log;
 pub mod app_windows;
 pub mod auto_snapshot;
+pub mod backup;
 pub mod carry;
 pub mod cli;
 pub mod clipboard;

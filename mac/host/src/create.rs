@@ -220,6 +220,7 @@ fn make_machine(machines: &Path, request: &NewMachine, iso: Option<LinuxIso>) ->
         let _ = fs::remove_dir_all(&folder);
         return Err(vec![problem]);
     }
+    crate::backup::exclude_machine_paths(&folder, custom_disk.as_deref());
     Ok(id)
 }
 

@@ -48,6 +48,8 @@ pub struct DiskVm {
     pub can_grow: bool,
     /// Why Grow is greyed, when it is.
     pub why_not: Option<String>,
+    /// macOS Time Machine backup exclusion (`NSURLIsExcludedFromBackupKey`); `None` on other hosts.
+    pub exclude_from_backup: Option<bool>,
 }
 
 /// What the machine starts from: its disk image, or a whole drive of this PC in its place.
@@ -341,6 +343,8 @@ pub enum StorageAction {
     Explain(String),
     /// Opens the question for the disk's new size.
     AskGrowDisk,
+    /// Toggles macOS Time Machine exclusion on this machine's folder and disks.
+    ToggleExcludeFromBackup,
     /// Opens the chooser for an ISO.
     ChooseIso,
     Eject,

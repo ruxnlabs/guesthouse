@@ -60,6 +60,8 @@ pub fn duplicate(machines: &Path, id: &str, name: &str, throwaway_copy: bool) ->
     let result = populate_copy(&source, launch, &dest, name.trim(), throwaway_copy);
     if result.is_err() {
         let _ = fs::remove_dir_all(&dest);
+    } else {
+        crate::backup::exclude_machine_paths(&dest, None);
     }
     result.map(|()| new_id)
 }

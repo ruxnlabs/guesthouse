@@ -104,6 +104,7 @@ fn disk(machine: &Machine, read: Option<&Read>, off: bool) -> DiskVm {
         grow_shown,
         can_grow: off && cannot.is_none() && matches!(size, Some(Ok(_))),
         why_not: cannot.or(off_only).filter(|_| grow_shown),
+        exclude_from_backup: None,
     }
 }
 

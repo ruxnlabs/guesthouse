@@ -362,6 +362,7 @@ impl App {
         if let Some(sel) = self.selected.clone() {
             actions::storage::refresh_snapshots(self, &sel);
         }
+        actions::storage::refresh_backup_excluded(self);
         actions::network::refresh_interfaces(self);
         if self.print_states {
             self.dump_states();

@@ -81,6 +81,7 @@ pub fn create_machine_in(
     }
     let folder = machines.join(&id);
     fs::create_dir_all(&folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
+    crate::backup::exclude_machine_paths(&folder, None);
     let disk_entry = custom_disk.as_ref().map_or_else(|| "disk.img".to_string(), |p| p.display().to_string());
     let mut settings = serde_json::json!({
         "name": name.trim(),

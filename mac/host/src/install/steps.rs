@@ -398,6 +398,11 @@ impl RealSteps<'_> {
             File::create(&disk)
                 .and_then(|file| file.set_len(self.setup.disk_gb * 1024 * 1024 * 1024))
                 .map_err(|e| StepError::new(format!("Cannot make the disk: {e}")))?;
+            if disk.parent() != Some(folder.as_path())
+                && crate::backup::is_excluded_from_backup(&folder).unwrap_or(false)
+            {
+                let _ = crate::backup::set_excluded_from_backup(&disk, true);
+            }
         }
         if !folder.join("code.fd").exists() || !folder.join("vars.fd").exists() {
             let (code, vars) = find_firmware(&self.setup.firmware_dirs)?;

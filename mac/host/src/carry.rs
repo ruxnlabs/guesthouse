@@ -191,6 +191,7 @@ pub fn import(
 
         let target = machines.join(&new_id);
         fs::rename(&staging, &target).map_err(|e| format!("Cannot save imported machine: {e}"))?;
+        crate::backup::exclude_machine_paths(&target, None);
         Ok(new_id)
     })();
 

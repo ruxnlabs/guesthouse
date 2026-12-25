@@ -277,3 +277,25 @@ fn mac_settings_login_item_notifications_cli_copy_and_nat_copy() {
     assert!(!net.mode_short.contains("QEMU"), "stale copy: {}", net.mode_short);
     assert!(net.mode_short.contains("built-in NAT"), "unexpected copy: {}", net.mode_short);
 }
+
+#[test]
+fn storage_time_machine_exclusion_toggle_updates_filesystem_attribute() {
+    use guesthouse_core::backup;
+    use guesthouse_ui::areas::storage::StorageAction;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let vm_dir = tmp.path().join("Machines/win11");
+    backup::set_excluded_from_backup(&vm_dir, true).unwrap();
+
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    assert_eq!(app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup, Some(true));
+
+    send(&mut app, UiAction::Storage(StorageAction::ToggleExcludeFromBackup));
+    assert!(!backup::is_excluded_from_backup(&vm_dir).unwrap());
+    assert_eq!(app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup, Some(false));
+
+    send(&mut app, UiAction::Storage(StorageAction::ToggleExcludeFromBackup));
+    assert!(backup::is_excluded_from_backup(&vm_dir).unwrap());
+    assert_eq!(app.build_model().machines[0].areas.storage.disk.as_ref().unwrap().exclude_from_backup, Some(true));
+}
