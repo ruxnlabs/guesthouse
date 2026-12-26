@@ -8,6 +8,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -119,7 +122,7 @@ impl Networks {
             // Told apart from a mistake in the script, which must not pass for a skipped test.
             if networks.said("unavailable") || networks.log().contains("unshare: ") {
                 let (said, log) = (networks.said.lock().unwrap().clone(), networks.log());
-                eprintln!("SKIPPED: this PC can't make the networks: {said:?} {log}");
+                skipped::skipped(&format!("this PC can't make the networks: {said:?} {log}"));
                 return None;
             }
             assert!(Instant::now() < end, "the helper did not start: {}", networks.log());

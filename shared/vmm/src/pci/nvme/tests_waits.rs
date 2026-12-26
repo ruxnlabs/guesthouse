@@ -197,7 +197,9 @@ fn disk_full_keeps_the_nvme_write_and_its_fua_until_continue() {
 #[test]
 #[cfg(target_os = "linux")]
 fn deleting_an_sq_waits_for_the_ring_and_the_last_fua() {
-    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else { return };
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let mut h = NvmeTestHarness::with_backend(4, disk.clone());
     h.enable_controller(0);
     create_io_q1(&mut h, QUEUE);
@@ -226,7 +228,9 @@ fn deleting_an_sq_waits_for_the_ring_and_the_last_fua() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_small_cq_can_make_progress_while_a_batch_holds_the_last_slot() {
-    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else { return };
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let mut h = NvmeTestHarness::with_backend(4, disk);
     h.enable_controller(0);
     let cq = super::tests::IO_CQ1_GPA;
@@ -253,7 +257,9 @@ fn a_small_cq_can_make_progress_while_a_batch_holds_the_last_slot() {
 fn ready_nvme_reads_interrupt_while_a_pool_read_is_still_pending() {
     use super::tests::{IO_CQ1_GPA, PRP_LIST1_GPA};
     use crate::layout::MSI_INTID_BASE;
-    let Some(disk) = HeldDisk::with_ring() else { return };
+    let Some(disk) = HeldDisk::with_ring() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let mut h = NvmeTestHarness::with_backend(4, disk.clone());
     h.enable_controller(0);
     h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);

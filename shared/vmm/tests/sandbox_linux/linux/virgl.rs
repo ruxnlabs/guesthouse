@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) fn virgl_worker_confinement(real_dir: &Path) {
     let support = guesthouse_jail::Support::probe();
-    if !support.seccomp {
+    if !require_jail_support(&support, false) {
         return;
     }
 
@@ -31,7 +31,7 @@ pub(super) fn virgl_worker_confinement(real_dir: &Path) {
     let (target_sa, target_len) = make_unix_sockaddr(&sock_path);
     let (bind_sa, bind_len) = make_unix_sockaddr(&real_dir.join("virgl-new-bind.sock"));
 
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         let mut plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
         plan.grant(guesthouse_jail::Grant::Own, &cache_dir);
         guesthouse_jail::landlock::apply(&plan).expect("apply virgl_worker Landlock plan");
@@ -181,7 +181,7 @@ pub(super) fn virgl_worker_confinement(real_dir: &Path) {
 
     // 4. Ungranted paths (/etc/passwd, /dev/null, ungranted-nvidia0, ungranted-kvm,
     //    /dev/nvidia0, /dev/kvm) and unlink outside `<run>/cache` -> EACCES/EPERM.
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         for denied in [
             Path::new("/etc/passwd"),
             Path::new("/dev/null"),
@@ -212,7 +212,7 @@ pub(super) fn virgl_worker_confinement(real_dir: &Path) {
 
 pub(super) fn virgl_worker_native_confinement(real_dir: &Path) {
     let support = guesthouse_jail::Support::probe();
-    if !support.seccomp {
+    if !require_jail_support(&support, false) {
         return;
     }
 
@@ -224,7 +224,7 @@ pub(super) fn virgl_worker_native_confinement(real_dir: &Path) {
     let mut client = UnixStream::connect(&sock_path).expect("pre-connect virgl native client");
     client.write_all(b"nv-vg").expect("queue virgl native greeting");
 
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         let mut plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
         plan.grant(guesthouse_jail::Grant::Own, &cache_dir);
         guesthouse_jail::landlock::apply(&plan).expect("apply virgl_worker(false) Landlock plan");
@@ -306,7 +306,7 @@ pub(super) fn virgl_worker_native_confinement(real_dir: &Path) {
 
 pub(super) fn virgl_worker_software_confinement(real_dir: &Path) {
     let support = guesthouse_jail::Support::probe();
-    if !support.seccomp {
+    if !require_jail_support(&support, false) {
         return;
     }
 
@@ -326,7 +326,7 @@ pub(super) fn virgl_worker_software_confinement(real_dir: &Path) {
     let file_cstr = std::ffi::CString::new(real_dir.join("a").as_os_str().as_encoded_bytes()).unwrap();
     let renamed_cstr = std::ffi::CString::new(real_dir.join("b").as_os_str().as_encoded_bytes()).unwrap();
 
-    if support.landlock_abi >= 4 {
+    if require_landlock_v4(&support) {
         let plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
         guesthouse_jail::landlock::apply(&plan).expect("apply zero-grant Landlock for virgl software");
     }

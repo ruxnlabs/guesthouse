@@ -88,7 +88,9 @@ fn zero_all_waits_for_a_transfer_in_flight() {
 #[cfg(target_os = "linux")]
 #[test]
 fn guest_ram_rejects_sealed_hugetlb_memfd_before_mapping() {
-    let Some(fd) = sealed_hugetlb_memfd() else { return };
+    let Some(fd) = sealed_hugetlb_memfd() else {
+        return crate::skipped::skipped("hugetlbfs memfd is unavailable");
+    };
     let size = host_page_size();
     let err = GuestMemory::from_sealed_memfd_split(0, size, 1 << 32, size, fd).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

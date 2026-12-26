@@ -68,7 +68,9 @@ impl RingKick {
 
 #[test]
 fn a_kick_between_the_final_check_and_poll_wakes_the_ring_waiter() {
-    let Some(ring) = super::try_setup().unwrap() else { return };
+    let Some(ring) = super::try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let kick = RingKick::default();
     kick.prepare().unwrap();
     kick.wait(&ring, || {
@@ -83,7 +85,9 @@ fn a_kick_between_the_final_check_and_poll_wakes_the_ring_waiter() {
 fn a_completion_without_a_kick_wakes_the_same_waiter() {
     use io_uring::{opcode, types};
 
-    let Some(mut ring) = super::try_setup().unwrap() else { return };
+    let Some(mut ring) = super::try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let kick = RingKick::default();
     kick.prepare().unwrap();
     let file = tempfile::tempfile().unwrap();

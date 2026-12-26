@@ -44,7 +44,9 @@ fn image(file: File, ring: IoUring) -> IoUringBlockBackend {
 
 #[test]
 fn a_write_keeps_its_range_until_the_ring_consumes_its_result() {
-    let Some(inner) = IoUringBlockBackend::for_queue_test() else { return };
+    let Some(inner) = IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let disk = DiskErrors::for_machine(true).watch(0, inner);
     let locks = disk.raw_image().unwrap().watched.unwrap().ranges().unwrap();
     let mem = memory();
@@ -62,7 +64,9 @@ fn a_write_keeps_its_range_until_the_ring_consumes_its_result() {
 
 #[test]
 fn a_reused_write_buffer_never_overwrites_the_next_sector() {
-    let Some(inner) = IoUringBlockBackend::for_queue_test() else { return };
+    let Some(inner) = IoUringBlockBackend::for_queue_test() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     // Disk-full retries require a private copy even for the larger write.
     let disk = DiskErrors::for_machine(true).watch(0, inner.clone());
     let mem = memory();
@@ -95,7 +99,9 @@ fn a_reused_write_buffer_never_overwrites_the_next_sector() {
 #[test]
 fn a_ready_group_of_write_through_commands_shares_one_sync_before_completion() {
     for (lost, reads) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
-        let Some(disk) = IoUringBlockBackend::for_queue_test() else { return };
+        let Some(disk) = IoUringBlockBackend::for_queue_test() else {
+            return crate::skipped::skipped("io_uring is unavailable");
+        };
         disk.flush_lock.lock().unwrap().lost = lost;
         let mem = memory();
         let barrier = Arc::new(WriteBarrier::new());
@@ -138,7 +144,9 @@ fn a_ready_group_of_write_through_commands_shares_one_sync_before_completion() {
 
 #[test]
 fn a_full_queue_drains_and_each_command_completes_once() {
-    let Some(ring) = try_setup().unwrap() else { return };
+    let Some(ring) = try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let file = tempfile::tempfile().unwrap();
     file.set_len((DEPTH * PAGE) as u64).unwrap();
     let disk = image(file, ring);
@@ -168,7 +176,9 @@ fn a_full_queue_drains_and_each_command_completes_once() {
 
 #[test]
 fn failed_enter_does_not_replay_stale_writes_on_the_next_checkout() {
-    let Some(_probe) = try_setup().unwrap() else { return };
+    let Some(_probe) = try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let ring = IoUring::builder().setup_r_disabled().build(RING_ENTRIES).unwrap();
     let file = tempfile::tempfile().unwrap();
     file.set_len((DEPTH * PAGE) as u64).unwrap();
@@ -196,7 +206,9 @@ fn failed_enter_does_not_replay_stale_writes_on_the_next_checkout() {
 
 #[test]
 fn a_write_fault_in_the_middle_does_not_lose_either_read_or_its_error_record() {
-    let Some(ring) = try_setup().unwrap() else { return };
+    let Some(ring) = try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let image_file = tempfile::NamedTempFile::new().unwrap();
     image_file.as_file().set_len((PAGE * DEPTH) as u64).unwrap();
     // Advertise a writable image, but have the kernel refuse the write.
@@ -256,7 +268,9 @@ fn a_short_write_advances_across_vectors_and_retry_never_touches_the_prefix() {
 fn leaving_after_enter_waits_for_kernel_ownership_to_end_before_releasing_dma() {
     // Exercise direct DMA from the guest, beyond the small-write copy.
     const SIZE: usize = 2 * PAGE;
-    let Some(ring) = try_setup().unwrap() else { return };
+    let Some(ring) = try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let file = tempfile::tempfile().unwrap();
     file.set_len((DEPTH * SIZE) as u64).unwrap();
     let disk = image(file, ring);
@@ -285,7 +299,9 @@ fn one_continue_releases_all_full_writes_and_never_replays_a_written_prefix() {
     use std::fs;
     use std::thread;
 
-    let Some(ring) = try_setup().unwrap() else { return };
+    let Some(ring) = try_setup().unwrap() else {
+        return crate::skipped::skipped("io_uring is unavailable");
+    };
     let dir = tempfile::tempdir_in(std::env::var_os("GH_TEST_TMPFS").unwrap()).unwrap();
     let file = tempfile::tempfile_in(dir.path()).unwrap();
     file.set_len((DEPTH * PAGE) as u64).unwrap();

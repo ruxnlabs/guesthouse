@@ -330,6 +330,9 @@ fn make_machine(context: &Context, id: &str, kind: Kind) -> Machine {
     machine
 }
 
+#[path = "../../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 fn inner() {
     let mut context = Context::from_process().unwrap();
     context.scope = std::sync::Arc::new(guesthouse_app_core::scope::NoScope);
@@ -353,6 +356,8 @@ fn inner() {
         let passt: u32 = noted.split_whitespace().next().unwrap().parse().unwrap();
         assert!(!Path::new(&format!("/proc/{passt}")).exists(), "passt went with QEMU");
         println!("passt went with QEMU");
+    } else {
+        skipped::skipped("passt is not installed");
     }
 }
 

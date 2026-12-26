@@ -6,6 +6,8 @@ mod ioctls;
 mod net_audio;
 mod nvfwd;
 mod probes;
+#[path = "../../src/skipped.rs"]
+mod skipped;
 mod usb;
 mod virgl;
 mod vmm;
@@ -387,6 +389,10 @@ fn run_child(mode: &str) {
         let err = enter_strict(&[own_file.as_path()])
             .expect_err("must fail closed without Landlock ABI >= 4 and seccomp");
         assert!(err.contains("Landlock") || err.contains("seccomp"), "unexpected error: {err}");
+        skipped::skipped(&format!(
+            "kernel lacks strict jail (seccomp={}, landlock_abi={})",
+            support.seccomp, support.landlock_abi
+        ));
         return;
     }
 
@@ -471,6 +477,7 @@ fn run_child(mode: &str) {
             }
             NamespaceIsolation::Unavailable { reason } => {
                 assert!(!reason.is_empty(), "Unavailable must carry a diagnostic reason");
+                skipped::skipped(&format!("unprivileged namespaces unavailable: {reason}"));
             }
         }
     }
@@ -572,6 +579,25 @@ fn assert_execve_eperm(context: &str) {
     let exec_rc = unsafe { libc::execve(bin.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     assert_eq!(exec_rc, -1, "{context}: execve(/bin/true) must fail");
     assert_eperm(&io::Error::last_os_error(), context);
+}
+
+fn require_jail_support(support: &guesthouse_jail::Support, need_landlock_v4: bool) -> bool {
+    if !support.seccomp || (need_landlock_v4 && support.landlock_abi < 4) {
+        skipped::skipped(&format!(
+            "kernel lacks strict jail (seccomp={}, landlock_abi={})",
+            support.seccomp, support.landlock_abi
+        ));
+        return false;
+    }
+    true
+}
+
+fn require_landlock_v4(support: &guesthouse_jail::Support) -> bool {
+    if support.landlock_abi < 4 {
+        skipped::skipped(&format!("kernel lacks Landlock ABI >= 4 (abi={})", support.landlock_abi));
+        return false;
+    }
+    true
 }
 
 fn assert_confined_thread_flags() {

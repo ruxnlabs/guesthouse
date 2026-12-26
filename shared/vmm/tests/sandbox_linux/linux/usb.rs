@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) fn run_bus_usb_helper_child(real_dir: &Path) {
     let support = guesthouse_jail::Support::probe();
-    if !support.seccomp {
+    if !require_jail_support(&support, false) {
         return;
     }
     let probe_path = real_dir.join("usb-probe.bin");

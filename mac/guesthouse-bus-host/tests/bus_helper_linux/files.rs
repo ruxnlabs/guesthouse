@@ -375,7 +375,7 @@ int main(int argc, char **argv) {
 
 #[test]
 fn fs_supervisor_enters_landlock_and_seccomp_spawns_child_and_exits_cleanly_on_sigterm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("fs_sup");

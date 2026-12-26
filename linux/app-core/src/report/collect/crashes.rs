@@ -121,6 +121,7 @@ mod tests {
         for exe in [
             "/usr/lib/guesthouse/guesthouse-vmm",
             "/usr/lib/guesthouse/guesthouse-bus-helper",
+            "/usr/lib/guesthouse/guesthouse-kosm-helper",
             "/usr/lib/guesthouse/guesthouse-virgl-worker",
             "/usr/lib/guesthouse/guesthouse-nvfwd-worker",
         ] {

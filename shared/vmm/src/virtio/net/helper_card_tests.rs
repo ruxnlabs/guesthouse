@@ -723,3 +723,176 @@ fn bridged_rx_never_advertises_guest_csum_or_marks_data_valid_on_corrupt_lan_tcp
         "bridged LAN checksum bytes must not be rewritten"
     );
 }
+
+#[test]
+fn nat_tx_partial_checksum_completes_at_guest_requested_offset() {
+    use guesthouse_bus_host::{NetHelperServer, NetHostFwd};
+    use std::net::UdpSocket;
+
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("nat-csum.sock");
+    let net = NetConfig {
+        num_queues: 1,
+        host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 4789, udp: true }],
+        ..NetConfig::default()
+    };
+    let server =
+        NetHelperServer::start(NetHelperConfig { socket_path: socket.clone(), net, bridge_interface: None })
+            .unwrap();
+    let host_port = server.bound_hostfwd_ports()[0].0;
+    let card = HelperNetCard::connect(folder.path(), &socket, MAC, 1500, false).unwrap();
+    let guest = Guest::new(card);
+
+    // Negotiate VIRTIO_F_VERSION_1 + VIRTIO_NET_F_CSUM.
+    guest.write(STATUS, 1, 0);
+    for ring in RINGS {
+        guest.mem.write_bytes(ring, &[0; 0x3000]).unwrap();
+    }
+    guest.write(STATUS, 1, READY_FOR_FEATURES);
+    guest.write(0x08, 4, 0);
+    guest.write(0x0c, 4, VIRTIO_NET_F_CSUM);
+    guest.write(0x08, 4, 1);
+    guest.write(0x0c, 4, 1);
+    guest.write(STATUS, 1, FEATURES_OK);
+    for (queue, ring) in (0..).zip(RINGS) {
+        guest.write(0x16, 2, queue);
+        guest.write(0x18, 2, u64::from(SIZE));
+        for (register, at) in [(0x20, ring), (0x28, ring + AVAIL), (0x30, ring + USED)] {
+            guest.write(register, 8, at);
+        }
+        guest.write(0x1c, 2, 1);
+    }
+    guest.write(STATUS, 1, DRIVER_OK);
+
+    // Post RX buffers and send ARP so the NAT helper learns the guest MAC.
+    for i in 0..4u16 {
+        guest.describe(RINGS[0], i, (BUFFERS + BUFFER * u64::from(i), 2048, VRING_DESC_F_WRITE, 0));
+        guest.offer(RX_QUEUE, i + 1, i);
+    }
+    let mut arp = [0u8; 42];
+    arp[0..6].copy_from_slice(&[0xff; 6]);
+    arp[6..12].copy_from_slice(&MAC);
+    arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+    arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    arp[18] = 6;
+    arp[19] = 4;
+    arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+    arp[22..28].copy_from_slice(&MAC);
+    arp[28..32].copy_from_slice(&[10, 0, 2, 15]);
+    arp[38..42].copy_from_slice(&[10, 0, 2, 2]);
+    guest.send(1, &arp);
+    guest.wait_used(TX_QUEUE, 1);
+
+    // Send a host UDP datagram through the NAT hostfwd so the NAT helper creates a return
+    // mapping and delivers the inbound frame (with its ephemeral gateway source port) to the guest.
+    let host_sock = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    host_sock.set_read_timeout(Some(PATIENCE)).unwrap();
+    host_sock.send_to(b"wake", ("127.0.0.1", host_port)).unwrap();
+
+    let deadline = Instant::now() + PATIENCE;
+    let mut seen = 0u16;
+    let (gw_mac, gw_src_port) = loop {
+        let cur = guest.used(RX_QUEUE);
+        let mut found = None;
+        while seen < cur {
+            seen += 1;
+            let len = guest.used_len(RX_QUEUE, seen) as usize;
+            let slot = u64::from((seen - 1) % SIZE);
+            let mut pkt = vec![0u8; len];
+            guest.mem.read_bytes(BUFFERS + BUFFER * slot, &mut pkt).unwrap();
+            let eth = &pkt[VIRTIO_NET_HDR_LEN..];
+            if eth.len() >= 42
+                && eth[12..14] == [0x08, 0x00]
+                && eth[23] == 17
+                && u16::from_be_bytes([eth[36], eth[37]]) == 4789
+            {
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(&eth[6..12]);
+                let sport = u16::from_be_bytes([eth[34], eth[35]]);
+                found = Some((mac, sport));
+                break;
+            }
+        }
+        if let Some(pair) = found {
+            break pair;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for inbound NAT UDP hostfwd packet");
+        thread::sleep(Duration::from_millis(2));
+    };
+
+    let fold = |mut s: u32| -> u16 {
+        while (s >> 16) != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        s as u16
+    };
+    let sum_words = |b: &[u8]| -> u32 {
+        b.as_chunks::<2>().0.iter().fold(0u32, |a, &c| a + u32::from(u16::from_be_bytes(c)))
+    };
+
+    // Build an outer IPv4+UDP reply carrying an encapsulated inner IPv4+TCP packet whose checksum
+    // is deferred via VIRTIO_NET_HDR_F_NEEDS_CSUM at (csum_start = inner TCP, csum_offset = 16).
+    // The NAT helper forwards UDP payload bytes untouched, so the host receives a valid inner
+    // checksum only if `HelperNetCard::send` completed it at the guest-requested location.
+    let mut encap = vec![0u8; 14 + 20 + 8 + 20 + 24];
+    encap[0..6].copy_from_slice(&gw_mac);
+    encap[6..12].copy_from_slice(&MAC);
+    encap[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    encap[14] = 0x45;
+    encap[16..18].copy_from_slice(&72u16.to_be_bytes());
+    encap[22] = 64;
+    encap[23] = 17; // outer UDP
+    encap[26..30].copy_from_slice(&[10, 0, 2, 15]);
+    encap[30..34].copy_from_slice(&[10, 0, 2, 2]);
+    let ocsum = !fold(sum_words(&encap[14..34]));
+    encap[24..26].copy_from_slice(&ocsum.to_be_bytes());
+    encap[34..36].copy_from_slice(&4789u16.to_be_bytes());
+    encap[36..38].copy_from_slice(&gw_src_port.to_be_bytes());
+    encap[38..40].copy_from_slice(&52u16.to_be_bytes()); // outer UDP len = 8 + 44
+    // Inner IPv4 + TCP starting at offset 42 (inner TCP at offset 62).
+    let iip = 42;
+    encap[iip] = 0x45;
+    encap[iip + 2..iip + 4].copy_from_slice(&44u16.to_be_bytes());
+    encap[iip + 9] = 6;
+    encap[iip + 12..iip + 16].copy_from_slice(&[172, 16, 1, 1]);
+    encap[iip + 16..iip + 20].copy_from_slice(&[172, 16, 1, 2]);
+    let icsum = !fold(sum_words(&encap[iip..iip + 20]));
+    encap[iip + 10..iip + 12].copy_from_slice(&icsum.to_be_bytes());
+    let itcp = iip + 20;
+    encap[itcp..itcp + 2].copy_from_slice(&40000u16.to_be_bytes());
+    encap[itcp + 2..itcp + 4].copy_from_slice(&80u16.to_be_bytes());
+    encap[itcp + 12] = 0x50;
+    encap[itcp + 20..itcp + 24].copy_from_slice(b"nat!");
+    let inner_pseudo = fold(sum_words(&encap[iip + 12..iip + 20]) + 6 + 24);
+    encap[itcp + 16..itcp + 18].copy_from_slice(&inner_pseudo.to_be_bytes());
+
+    let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
+    hdr[0] = super::super::VIRTIO_NET_HDR_F_NEEDS_CSUM;
+    hdr[6..8].copy_from_slice(&(itcp as u16).to_le_bytes());
+    hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+    let mut tx_buf = hdr.to_vec();
+    tx_buf.extend_from_slice(&encap);
+    let tx_gpa = BUFFERS + 5 * BUFFER;
+    guest.mem.write_bytes(tx_gpa, &tx_buf).unwrap();
+    guest.describe(RINGS[1], 1, (tx_gpa, tx_buf.len() as u32, 0, 0));
+    guest.offer(TX_QUEUE, 2, 1);
+    guest.wait_used(TX_QUEUE, 2);
+
+    let mut received = [0u8; 256];
+    let n = host_sock.recv(&mut received).expect("host UDP socket must receive NAT-forwarded payload");
+    assert_eq!(n, 44);
+    assert_eq!(&received[40..44], b"nat!");
+    assert_ne!(
+        &received[36..38],
+        &inner_pseudo.to_be_bytes(),
+        "inner checksum field was left as raw pseudo-header sum"
+    );
+    assert_eq!(
+        !fold(sum_words(&received[12..20]) + 6 + 24 + sum_words(&received[20..44])),
+        0,
+        "NAT card must complete guest-requested partial checksum at (csum_start, csum_offset)"
+    );
+    drop(guest);
+    drop(server);
+}

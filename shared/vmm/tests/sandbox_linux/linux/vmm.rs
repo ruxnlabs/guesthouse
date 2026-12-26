@@ -122,7 +122,7 @@ pub(super) fn run_positive_ramfb_frame_socket_probe(sink: &Arc<FrameSocketRamFbS
 
 pub(super) fn run_guesthouse_bus_deferred_enter_strict_child(real_dir: &Path) {
     let support = guesthouse_jail::Support::probe();
-    if support.landlock_abi < 4 || !support.seccomp {
+    if !require_jail_support(&support, true) {
         return;
     }
 
@@ -233,7 +233,7 @@ pub(super) fn run_guesthouse_bus_deferred_enter_strict_child(real_dir: &Path) {
 
 pub(super) fn vmm_strict_permits_gpupv_map_fixed_and_scm_rights_while_denying_gpu_devices() {
     let support = guesthouse_jail::Support::probe();
-    if support.landlock_abi < 4 || !support.seccomp {
+    if !require_jail_support(&support, true) {
         return;
     }
 
@@ -521,7 +521,7 @@ pub(super) fn vmm_strict_vmbus_deferred_start_workers() {
     }
 
     let support = guesthouse_jail::Support::probe();
-    if support.landlock_abi < 4 || !support.seccomp {
+    if !require_jail_support(&support, true) {
         return;
     }
 
@@ -609,7 +609,7 @@ pub(super) fn vmm_strict_vmbus_deferred_start_workers() {
 
 pub(super) fn vmm_strict_gpu_worker_deferred_start_workers() {
     let support = guesthouse_jail::Support::probe();
-    if support.landlock_abi < 4 || !support.seccomp {
+    if !require_jail_support(&support, true) {
         return;
     }
 

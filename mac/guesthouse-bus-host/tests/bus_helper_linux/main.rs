@@ -9,6 +9,8 @@
 
 mod files;
 mod net;
+#[path = "../../../../shared/vmm/src/skipped.rs"]
+mod skipped;
 #[cfg(target_arch = "x86_64")]
 mod swtpm;
 
@@ -208,6 +210,15 @@ fn wait_for_jail_status(child: &mut ChildGuard, expect_seccomp: bool, timeout: D
     );
 }
 
+fn require_strict_jail() -> bool {
+    if kernel_supports_strict_jail() {
+        true
+    } else {
+        skipped::skipped("kernel lacks Landlock ABI >= 4 or seccomp");
+        false
+    }
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn kernel_supports_strict_jail() -> bool {
     let support = guesthouse_jail::Support::probe();
@@ -287,7 +298,7 @@ fn version_help_and_usb_helper_cli() {
 
 #[test]
 fn usb_helper_enters_jail_handles_client_protocol_and_sigterm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("usb_jail");
@@ -340,7 +351,7 @@ fn usb_helper_enters_jail_handles_client_protocol_and_sigterm() {
 /// Started detached, it has no parent to take it down, so it ends when its VMM leaves.
 #[test]
 fn usb_helper_ends_with_its_vmm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("usb_end");
@@ -364,7 +375,7 @@ fn usb_helper_ends_with_its_vmm() {
 
 #[test]
 fn audio_helper_enters_jail_handles_handshake_mixer_and_sigterm() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("audio_jail");
@@ -424,7 +435,7 @@ fn audio_helper_enters_jail_handles_handshake_mixer_and_sigterm() {
 
 #[test]
 fn release_builds_ignore_guesthouse_jail_off_env() {
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("audio_env_off");
@@ -457,7 +468,7 @@ fn release_builds_ignore_guesthouse_jail_off_env() {
 fn the_sound_helper_started_for_one_machine_ends_when_its_vmm_disconnects() {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
 
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("sound");
@@ -487,7 +498,7 @@ fn the_sound_helper_started_for_one_machine_ends_when_its_vmm_disconnects() {
 fn require_sandbox_zero_without_jail_off_keeps_helpers_jailed() {
     use std::os::fd::OwnedFd;
 
-    if !kernel_supports_strict_jail() {
+    if !require_strict_jail() {
         return;
     }
     let dir = TempDir::new("keep-jailed");

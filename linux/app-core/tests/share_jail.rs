@@ -2,6 +2,9 @@
 //! native backend and on a connection of QEMU's alike, and the server is in that jail.
 #![cfg(target_os = "linux")]
 
+#[path = "../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_jail::Support;
 use std::fs;
@@ -310,7 +313,8 @@ fn a_channel_s_server_out_of_handles_serves_who_waits_and_gets_new_ones_later() 
 
 #[test]
 fn whoever_answers_a_guest_is_in_the_filter() {
-    if Support::probe().refusal().is_some() {
+    if let Some(refusal) = Support::probe().refusal() {
+        skipped::skipped(refusal);
         return;
     }
     for access in ["read-only", "read-write"] {
