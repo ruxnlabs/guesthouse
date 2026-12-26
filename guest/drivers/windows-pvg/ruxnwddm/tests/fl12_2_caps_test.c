@@ -30,19 +30,20 @@ static void test_auto_selection(void)
 	assert(r10 == UMD12_RT_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v10, mesh_only, m10, r10) == UMD12_PIPELINE_LEVEL_12_1);
 
-	// 1.12 host with mesh + ray_query: FL 12_2, Mesh Tier 1, DXR Tier 1.1.
+	// 1.12 host with mesh + ray_query: default FL stays capped at 12_1
+	// while keeping Mesh Tier 1 and DXR Tier 1.1 active.
 	uint32_t m12 = umd12_select_mesh_tier(NULL, 0, v12, mesh_and_rt);
 	uint32_t r12 = umd12_select_raytracing_tier(NULL, 0, v12, mesh_and_rt);
 	assert(m12 == UMD12_MESH_TIER_1);
 	assert(r12 == UMD12_RT_TIER_1_1);
-	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m12, r12) == UMD12_PIPELINE_LEVEL_12_2);
+	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m12, r12) == UMD12_PIPELINE_LEVEL_12_1);
 
-	// Disabling raytracing via RUXN_RAYTRACING=0 drops auto-level back to 12_1.
+	// Disabling raytracing via RUXN_RAYTRACING=0 keeps FL 12_1.
 	uint32_t r_off = umd12_select_raytracing_tier("0", 1, v12, mesh_and_rt);
 	assert(r_off == UMD12_RT_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m12, r_off) == UMD12_PIPELINE_LEVEL_12_1);
 
-	// Disabling mesh via RUXN_MESH_SHADER=0 also prevents 12_2 auto-promotion.
+	// Disabling mesh via RUXN_MESH_SHADER=0 keeps FL 12_1 on a mesh-capable host.
 	uint32_t m_off = umd12_select_mesh_tier("0", 1, v12, mesh_and_rt);
 	assert(m_off == UMD12_MESH_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m_off, r12) == UMD12_PIPELINE_LEVEL_12_1);
@@ -59,9 +60,9 @@ static void test_env_overrides(void)
 	       UMD12_PIPELINE_LEVEL_12_1);
 	assert(umd12_select_pipeline_level("122", 3, 0, 0, UMD12_MESH_TIER_NONE, UMD12_RT_TIER_NONE) ==
 	       UMD12_PIPELINE_LEVEL_12_2);
-	// Malformed env string falls back to auto selection.
+	// Malformed env string falls back to default auto selection (12_1).
 	assert(umd12_select_pipeline_level("123", 3, v12, all, UMD12_MESH_TIER_1, UMD12_RT_TIER_1_1) ==
-	       UMD12_PIPELINE_LEVEL_12_2);
+	       UMD12_PIPELINE_LEVEL_12_1);
 }
 
 static void test_prebuild_fallback(void)

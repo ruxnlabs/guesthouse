@@ -67,13 +67,17 @@ static inline uint32_t umd12_select_raytracing_tier(const char *env_val, uint32_
 
 // Selects D3D12DDI_3DPIPELINELEVEL:
 // - Explicit RUXNUMD_PIPELINE12=120|121|122 wins unconditionally.
-// - Otherwise 12_2 when the host advertises both KOSM_FEATURE_MESH and
-//   KOSM_FEATURE_RAY_QUERY (unless either is explicitly disabled),
-//   12_1 when KOSM_FEATURE_MESH is present, else 12_0.
+// - Otherwise cap default auto-selection at 12_1 when KOSM_FEATURE_MESH is
+//   present (keeping Mesh Shader Tier 1 and DXR Tier 1.1 active without
+//   tripping Windows d3d12.dll mandatory FL 12_2 cap checks for VRS Tier 2,
+//   Sampler Feedback Tier 0.9, Tiled Resources Tier 3, and Conservative
+//   Rasterization Tier 3), else 12_0.
 static inline uint32_t umd12_select_pipeline_level(const char *env_val, uint32_t env_len,
 						   uint32_t kosm_version, uint32_t kosm_features,
 						   uint32_t mesh_tier, uint32_t rt_tier)
 {
+	(void)mesh_tier;
+	(void)rt_tier;
 	if (env_val && env_len == 3u && env_val[0] == '1' && env_val[1] == '2') {
 		if (env_val[2] == '0')
 			return UMD12_PIPELINE_LEVEL_12_0;
@@ -82,10 +86,6 @@ static inline uint32_t umd12_select_pipeline_level(const char *env_val, uint32_t
 		if (env_val[2] == '2')
 			return UMD12_PIPELINE_LEVEL_12_2;
 	}
-	if (mesh_tier >= UMD12_MESH_TIER_1 && rt_tier >= UMD12_RT_TIER_1_1 &&
-	    umd12_has_kosm_mesh(kosm_version, kosm_features) &&
-	    umd12_has_kosm_ray_query(kosm_version, kosm_features))
-		return UMD12_PIPELINE_LEVEL_12_2;
 	if (umd12_has_kosm_mesh(kosm_version, kosm_features))
 		return UMD12_PIPELINE_LEVEL_12_1;
 	return UMD12_PIPELINE_LEVEL_12_0;
