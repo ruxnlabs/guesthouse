@@ -45,7 +45,7 @@ pub fn start(passt: &Passt) -> io::Result<()> {
     };
     let mut command = Command::new(&passt.program);
     command.args(&passt.words).args([FOREGROUND_WORD, SOCKET_WORD, &theirs.as_raw_fd().to_string()]);
-    keep_only(&mut command, theirs.as_raw_fd());
+    keep_only(&mut command, Some(theirs.as_raw_fd()));
     let listening = if kept_to.is_some() { Some(guard::listen(&mut command)?) } else { None };
     let mut child = command.stdin(Stdio::null()).spawn().map_err(with_name)?;
     drop(theirs);

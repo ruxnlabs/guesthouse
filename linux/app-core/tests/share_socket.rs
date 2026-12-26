@@ -193,3 +193,45 @@ fn a_folder_that_can_not_be_served_starts_nothing() {
     assert!(!ran.status.success() && ran.stdout.is_empty());
     assert!(String::from_utf8_lossy(&ran.stderr).contains("not served"));
 }
+
+#[test]
+fn the_share_server_does_not_inherit_extra_descriptors_meant_for_the_program() {
+    use std::os::fd::OwnedFd;
+
+    for mode in ["--channel", "--socket"] {
+        let folder = Scratch::new();
+        fs::create_dir(folder.path("shared")).unwrap();
+        fs::write(folder.path("shared/notes.txt"), "for the guest").unwrap();
+        let target = if mode == "--channel" {
+            "10.0.2.4:80".to_owned()
+        } else {
+            folder.path("share.sock").display().to_string()
+        };
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        // On stdin the writer reaches this program and no other test's, whatever its number is here.
+        let wrapper = "exec 9>&0 </dev/null; exec \"$@\"";
+        let mut program = Command::new("sh")
+            .args(["-c", wrapper, "sh", env!("CARGO_BIN_EXE_guesthouse-share"), mode, &target, "--"])
+            .args(["sh", "-c", "printf open >&9; exec 9>&-; echo closed; exec sleep 60"])
+            .env("SHARE", folder.path("shared"))
+            .env("SHARE_KEY", KEY)
+            .env("SHARE_ACCESS", "read-only")
+            .stdin(Stdio::from(OwnedFd::from(writer)))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0u8; 32];
+        let n = program.stdout.as_mut().unwrap().read(&mut said).unwrap();
+        assert_eq!(String::from_utf8_lossy(&said[..n]).trim(), "closed");
+
+        // Its word shows that the program had the descriptor. It then closed it and lives on, so the end
+        // only comes at once when the server has no copy.
+        let mut word = String::new();
+        let read = reader.read_to_string(&mut word);
+        program.kill().unwrap();
+        program.wait().unwrap();
+        assert_eq!(word, "open", "mode {mode}");
+        read.unwrap_or_else(|error| panic!("the server holds the program's descriptor, {mode}: {error}"));
+    }
+}

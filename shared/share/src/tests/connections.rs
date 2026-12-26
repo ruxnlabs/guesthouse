@@ -92,7 +92,7 @@ fn the_listener_outlives_a_guest_that_uses_up_its_file_handles() {
     use rustix::io::Errno;
     use std::time::Duration;
     // What accept gives when every handle is taken by connections deep in the folder.
-    for errno in [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM] {
+    for errno in [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM, Errno::TOOMANYREFS] {
         let pause = after_refused(&io::Error::from(errno)).expect("the server must go on");
         assert!(pause > Duration::ZERO, "a full table must not be asked again at once");
     }

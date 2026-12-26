@@ -19,6 +19,20 @@ use std::sync::atomic::Ordering;
 const NEIGHBOR_ADVERTISEMENT: u8 = 136;
 
 impl NetEngine {
+    fn guest_forward(&self, ip: Ipv4Addr, port: u16) -> Option<TcpTarget> {
+        #[cfg(target_os = "linux")]
+        if let Some(share) = &self.share
+            && *share.address.ip() == ip
+            && share.address.port() == port
+        {
+            return Some(TcpTarget::Share(share.clone()));
+        }
+        self.guest_fwds
+            .iter()
+            .find(|g| g.guest_ipv4 == ip.to_bits() && g.guest_port == port)
+            .map(|g| TcpTarget::Unix(g.unix_path.clone()))
+    }
+
     pub(crate) fn drain_guest_tx_batch(&mut self) -> usize {
         // Move independent TX rings & reusable scratch buffers onto stack for zero-copy
         // direct dispatch into `self.process_guest_frame()` (eliminates intermediate `Vec<Vec<u8>>`).
@@ -158,20 +172,14 @@ impl NetEngine {
         if ip_proto == IPPROTO_TCP && l4.len() >= 20 {
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
             let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
-            let dst_bits = u32::from(dst_ip);
-            if let Some(unix_path) = self
-                .guest_fwds
-                .iter()
-                .find(|g| g.guest_ipv4 == dst_bits && g.guest_port == dst_port)
-                .map(|g| g.unix_path.clone())
-            {
+            if let Some(target) = self.guest_forward(dst_ip, dst_port) {
                 let tuple = TcpFourTuple {
                     guest_ip: IpAddr::V4(src_ip),
                     guest_port: src_port,
                     remote_ip: IpAddr::V4(dst_ip),
                     remote_port: dst_port,
                 };
-                self.handle_guest_tcp_frame(frame, l4, tuple, TcpTarget::Unix(unix_path));
+                self.handle_guest_tcp_frame(frame, l4, tuple, target);
                 return;
             }
         }

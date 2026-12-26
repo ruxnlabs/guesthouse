@@ -14,9 +14,10 @@ fn without_signal_scoping_the_optional_fs_service_does_not_cost_the_guest_its_ja
         ..Machine::new("win", "Windows", "/vm/disk.raw", "/vm/vars.fd")
     };
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
-    for abi in [4, 5, 6] {
+    for abi in [4, 5, 6, 8, 9] {
         let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, abi).unwrap();
         assert!(native.require_sandbox);
+        assert!(native.helpers.iter().any(|h| flag_value(&h.args, "--channel") == Some("10.0.2.4:80")));
         assert_eq!(native.helpers.iter().any(|h| h.kind == NativeHelperKind::Fs), abi >= 6);
         assert_eq!(flag_value(&native.args, "--fs-supervisor-sock").is_some(), abi >= 6);
         assert_eq!(flag_value(&native.args, "--fs-path"), None);
@@ -187,32 +188,35 @@ fn start_without_a_jail_takes_the_jail_from_nothing_that_the_kernel_can_jail() {
     }
 }
 
-/// Below ABI 9 the network helper goes without its jail when it serves a folder and may. The machine is
-/// jailed but for that, and must not be shown as jailed whole.
+/// Over the private channel the network helper stays jailed on Landlock ABI 4..=8 even when
+/// serving a shared folder, so the row has no unjailed-helper warning.
 #[test]
-fn a_shared_folder_that_costs_the_network_helper_its_jail_is_in_the_row() {
+fn a_shared_folder_keeps_the_network_helper_jailed_below_abi_9() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let bins = fake_binaries(&scratch);
-    let note = |share: &str, start_without_jail, abi| {
+    let folder = "/home/user/share";
+    for start_without_jail in [false, true] {
         let machine = Machine {
             kind: Kind::Windows,
             sound: false,
-            share: share.into(),
+            share: folder.into(),
             start_without_jail,
             ..Machine::new("win", "Windows", "/vm/disk.raw", "/vm/vars.fd")
         };
         let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
-        NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, abi).unwrap().jail_note
-    };
-    let unjailed = "The network helper isn't jailed, as this kernel's Landlock can't hold it back while it \
-                    serves the shared folder.";
-    let folder = "/home/user/share";
-    assert_eq!(note(folder, true, 8), format!("Jailed. {unjailed}"));
-    let older = note(folder, true, 4);
-    assert!(older.starts_with("Jailed. This kernel's Landlock ") && older.ends_with(unjailed), "{older}");
-    for (share, start_without_jail, abi) in [(folder, true, 9), (folder, false, 9), ("", true, 8)] {
-        assert_eq!(note(share, start_without_jail, abi), "", "{share:?} {start_without_jail} {abi}");
+        for abi in [4, 5, 6, 8, 9] {
+            let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, abi).unwrap();
+            let net = native.helpers.iter().find(|h| h.kind == NativeHelperKind::Net).unwrap();
+            assert_eq!(flag_value(&net.args, "--channel"), Some("10.0.2.4:80"), "ABI {abi}");
+            assert_eq!(flag_value(&net.args, "--guestfwd"), None, "ABI {abi}");
+            let expected_note = if abi < SIGNAL_SCOPE_ABI {
+                "Jailed. This kernel's Landlock can't hold back abstract sockets and signals."
+            } else {
+                ""
+            };
+            assert_eq!(native.jail_note, expected_note, "ABI {abi}, start_without_jail={start_without_jail}");
+        }
     }
 }
 

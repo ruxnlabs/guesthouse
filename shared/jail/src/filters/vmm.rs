@@ -183,7 +183,7 @@ const THREAD_CLONE: &[Condition] =
 const UNIX_STREAM_SOCKET: &[Condition] =
     &[Condition::Equals(0, AF_UNIX as u32), STREAM, Condition::Equals(2, 0)];
 
-const UNIX_STREAM_PAIR: &[Condition] = UNIX_STREAM_SOCKET;
+pub(super) const UNIX_STREAM_PAIR: &[Condition] = UNIX_STREAM_SOCKET;
 
 /// `socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)` used by Rust's `Command::spawn` on
 /// Linux for the child exec-error pipe.

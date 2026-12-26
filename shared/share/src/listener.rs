@@ -5,7 +5,7 @@ use crate::{MOST_QUIET, Share};
 use rustix::io::Errno;
 use rustix::process::{Resource, getrlimit, setrlimit};
 use std::io::{self, ErrorKind};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -21,7 +21,7 @@ const HANDLES: u64 = 10_240;
 const NO_HANDLES_PAUSE: Duration = Duration::from_millis(100);
 
 /// Raises this process's limit of open files towards `HANDLES`, as far as it is allowed to.
-pub(crate) fn raise_handle_limit() {
+pub fn raise_handle_limit() {
     let mut limit = getrlimit(Resource::Nofile);
     let most = limit.maximum.map_or(HANDLES, |maximum| maximum.min(HANDLES));
     if limit.current.is_some_and(|current| current < most) {
@@ -30,15 +30,22 @@ pub(crate) fn raise_handle_limit() {
     }
 }
 
+/// Whether an error is a lack of handles or memory that passes when connections end. Linux says
+/// `TOOMANYREFS` when too many handles are on their way between the user's processes.
+pub fn is_shortage(error: &io::Error) -> bool {
+    [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM, Errno::TOOMANYREFS]
+        .iter()
+        .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
+}
+
 /// What to do about a connection that could not be taken: go on at once, go on after a pause, or
 /// (`None`) give up, as the listener itself is broken. Running out of handles or memory is the
 /// guest's doing, with many connections deep in the folder, and passes when they end. Ending the
 /// server for it would let a guest take the share away until the machine is started again.
 pub(crate) fn after_refused(error: &io::Error) -> Option<Duration> {
-    let passes = [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM];
     if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) {
         Some(Duration::ZERO)
-    } else if passes.iter().any(|errno| error.raw_os_error() == Some(errno.raw_os_error())) {
+    } else if is_shortage(error) {
         Some(NO_HANDLES_PAUSE)
     } else {
         None
@@ -48,9 +55,17 @@ pub(crate) fn after_refused(error: &io::Error) -> Option<Duration> {
 /// Serves every connection to `listener` until the listener fails. Each connection gets a
 /// worker with its own parser, reader and writer; they share the folder and its policy.
 pub fn serve_listener(share: Share, listener: &UnixListener) -> io::Result<()> {
+    serve_connections(share, listener.incoming())
+}
+
+/// Apply the same worker and idle limits to connections handed over on a private channel.
+pub fn serve_connections(
+    share: Share,
+    incoming: impl Iterator<Item = io::Result<UnixStream>>,
+) -> io::Result<()> {
     raise_handle_limit();
     let share = Arc::new(share);
-    for incoming in listener.incoming() {
+    for incoming in incoming {
         let stream = match incoming {
             Ok(stream) => stream,
             Err(error) => {

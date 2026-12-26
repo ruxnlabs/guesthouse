@@ -103,7 +103,7 @@ pub fn open(tap: &Tap) -> io::Result<()> {
         format!("--fd={}", theirs.as_raw_fd()),
         format!("--br={}", tap.bridge),
     ]);
-    keep_only(&mut command, theirs.as_raw_fd());
+    keep_only(&mut command, Some(theirs.as_raw_fd()));
     let mut helper = command
         .spawn()
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", tap.helper.display())))?;

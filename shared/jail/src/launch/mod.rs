@@ -20,6 +20,7 @@ mod passt;
 mod tap;
 
 pub use guard::{CUT_FILE, Guard, OnlyThrough, cut_file_beside, interface_number};
+pub use handover::{close_extra_descriptors, keep_only};
 pub use passt::{start as start_passt, start_time};
 pub use tap::open as open_tap;
 

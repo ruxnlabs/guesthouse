@@ -3,16 +3,11 @@
 //! (`smoltcp`, BSD sockets, `EgressPolicy`, DNS proxy, `hostfwd`, `guestfwd`) so
 //! `guesthouse-vmm` runs with zero host network syscalls inside strict Seatbelt.
 //!
-//! Supports the pre-sandbox bind split required by `plans::net_helper`:
-//! 1. [`BoundNetHelper::bind`] binds `<run_dir>/net-sup.sock` (`0600`, race-free staging
-//!    + rename) before entering Seatbelt.
-//! 2. [`BoundNetHelper::run`] enters the event loop inside Seatbelt, accepts one VMM
-//!    session, validates and maps the 16 MiB shared memory slab, runs `NetEngine`,
-//!    relays doorbell/RESET/PING control traffic, and tears down cleanly on VMM EOF or
-//!    `SIGTERM`/stop signal.
-//!
-//! [`NetHelperServer`] wraps `BoundNetHelper` on a background thread for tests and
-//! in-process hosting.
+//! Bind listeners and capture the environment before confinement. Each VMM session
+//! gets a fresh engine with the same forwards.
+
+#[cfg(target_os = "linux")]
+pub(super) mod share;
 
 use super::bridged::{BridgedBackend, BridgedNetEngine, ExitKick};
 use super::dns_watch::DnsWatchReceiver;

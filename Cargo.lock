@@ -2467,6 +2467,7 @@ dependencies = [
  "guesthouse-bus-proto",
  "guesthouse-jail",
  "libc",
+ "rustix",
  "smoltcp",
  "windows 0.101.0",
  "windows-core 0.101.0",

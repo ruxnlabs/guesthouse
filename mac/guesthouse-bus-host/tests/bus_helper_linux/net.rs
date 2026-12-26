@@ -749,3 +749,120 @@ fn net_helper_guestfwd_requires_existing_socket_and_jails_cleanly_when_present()
     assert!(status.success(), "jailed guestfwd net-helper did not exit cleanly on SIGTERM: {status}");
     drop(svc);
 }
+
+#[test]
+fn net_helper_share_channel_enters_jail_without_abi_9_and_takes_connections() {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::io::IoSlice;
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsFd;
+
+    if !kernel_supports_strict_jail() {
+        return;
+    }
+    let dir = TempDir::new("net_share_channel_jail");
+    let guest_mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+
+    for require_sandbox in ["1", "0"] {
+        let sock = dir.path().join(format!("net-share-{require_sandbox}.sock"));
+        let (net_end, mut share_end) = UnixStream::pair().expect("share channel pair");
+        share_end.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let channel_raw = net_end.as_raw_fd();
+        const INHERITED_FD: i32 = 5;
+
+        let (mut ready, notify) = UnixStream::pair().unwrap();
+        ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut cmd = Command::new(HELPER_BIN);
+        cmd.args([
+            "net-helper",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--mac",
+            "52:54:00:aa:bb:cc",
+            "--queues",
+            "1",
+            "--mtu",
+            "1500",
+            "--share-channel",
+            &format!("10.0.2.4:80:{INHERITED_FD}"),
+            "--require-sandbox",
+            require_sandbox,
+        ])
+        .env_remove("GUESTHOUSE_JAIL")
+        .env("GUESTHOUSE_READY_ON_STDIN", "1")
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(notify)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        // SAFETY: `pre_exec` performs only async-signal-safe syscalls to place the channel FD
+        // at FD 5 without `FD_CLOEXEC`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if channel_raw != INHERITED_FD && libc::dup2(channel_raw, INHERITED_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(INHERITED_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let helper = ChildGuard::new(cmd.spawn().expect("spawn net-helper --share-channel"));
+        drop(net_end);
+
+        let mut byte = [0];
+        ready.read_exact(&mut byte).expect("net-helper --share-channel ready byte");
+        assert_eq!(byte, *b"\n");
+        assert_eq!(
+            proc_status_field(helper.pid(), "Seccomp:").as_deref(),
+            Some("2"),
+            "--share-channel must stay jailed even with --require-sandbox {require_sandbox}"
+        );
+        assert_eq!(proc_status_field(helper.pid(), "NoNewPrivs:").as_deref(), Some("1"));
+
+        let cfg = NetConfig { mac: guest_mac, num_queues: 1, mtu: 1500, ..NetConfig::default() };
+        let svc = NetService::start_with_helper(dir.path(), &cfg, &sock, Arc::new(HostCallbacks::default()))
+            .expect("connect NetService to jailed share-channel net-helper");
+        svc.ping_helper().expect("PING RPC to jailed share-channel net-helper");
+
+        if require_sandbox == "1" {
+            let (conn_net, _conn_server) = UnixStream::pair().expect("offered pair");
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            let files = [conn_net.as_fd()];
+            assert!(control.push(SendAncillaryMessage::ScmRights(&files)));
+            assert_eq!(
+                sendmsg(&share_end, &[IoSlice::new(b"+")], &mut control, SendFlags::NOSIGNAL).unwrap(),
+                1
+            );
+            drop(conn_net);
+
+            let mut shm = GuestNetShm::map(svc.shm_fd());
+            let syn = build_tcp_syn_frame(
+                guest_mac,
+                Ipv4Addr::new(10, 0, 2, 15),
+                Ipv4Addr::new(10, 0, 2, 4),
+                40100,
+                80,
+            );
+            assert!(shm.send_tx(&svc, &syn));
+
+            let mut ack = [0];
+            share_end.read_exact(&mut ack).expect("jailed net-helper acknowledges taken share socket");
+            assert_eq!(ack, *b"+");
+
+            let (reply, _) = shm
+                .recv_rx_timeout(&svc, Duration::from_secs(3))
+                .expect("expected TCP SYN-ACK from 10.0.2.4:80");
+            assert_eq!(u16::from_be_bytes([reply[12], reply[13]]), 0x0800);
+            assert_eq!(reply[14 + 9], 6, "expected TCP reply");
+            assert_eq!(reply[14 + 20 + 13] & 0x12, 0x12, "expected SYN-ACK flags");
+        }
+
+        helper.send_sigterm();
+        let status = helper.wait_exit(Duration::from_secs(3));
+        assert!(status.success(), "jailed share-channel net-helper did not exit cleanly: {status}");
+        drop(svc);
+    }
+}

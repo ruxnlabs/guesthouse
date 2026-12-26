@@ -29,10 +29,10 @@ pub(super) fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((ours, theirs))
 }
 
-/// Has what `command` starts keep only its standard streams and `kept`. The launcher holds what's
-/// meant for the program, the guest's memory among it, and a helper run first has no use for any of
-/// that.
-pub(super) fn keep_only(command: &mut Command, kept: RawFd) {
+/// Has what `command` starts keep only its standard streams and, if given, `kept`. The launcher
+/// holds what's meant for the program, the guest's memory among it, and a helper run first has no
+/// use for any of that.
+pub fn keep_only(command: &mut Command, kept: Option<RawFd>) {
     // SAFETY: between fork and exec the closure makes only system calls, which are async-signal-safe.
     unsafe {
         command.pre_exec(move || {
@@ -40,12 +40,44 @@ pub(super) fn keep_only(command: &mut Command, kept: RawFd) {
             // exec through still works. A kernel older than 5.11 doesn't know the flag, and the
             // helper then gets what it always got.
             let range = (FIRST_PAST_STANDARD, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC);
-            if libc::syscall(libc::SYS_close_range, range.0, range.1, range.2) == 0 {
+            if libc::syscall(libc::SYS_close_range, range.0, range.1, range.2) == 0
+                && let Some(kept) = kept
+            {
                 checked(libc::fcntl(kept, libc::F_SETFD, 0))?;
             }
             Ok(())
         });
     }
+}
+
+/// Closes every open descriptor past standard input, output and error in the current process.
+/// Call before opening the process's own descriptors so inherited ones meant for a sibling never
+/// survive, including on kernels older than 5.11 that lack `CLOSE_RANGE_CLOEXEC`.
+pub fn close_extra_descriptors() -> io::Result<()> {
+    // SAFETY: closes only descriptors past stdin/stdout/stderr; the kernel handles sparse ranges.
+    if unsafe { libc::syscall(libc::SYS_close_range, FIRST_PAST_STANDARD, libc::c_uint::MAX, 0u32) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ENOSYS) {
+        return Err(error);
+    }
+    let mut to_close = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        if let Ok(entry) = entry
+            && let Some(fd) = entry.file_name().to_str().and_then(|name| name.parse::<RawFd>().ok())
+            && fd >= FIRST_PAST_STANDARD as RawFd
+        {
+            to_close.push(fd);
+        }
+    }
+    for fd in to_close {
+        // SAFETY: best-effort close of inherited descriptor; closing an already-closed dirfd is harmless.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+    Ok(())
 }
 
 /// Puts `opened` at the number the program was told, open across the exec.
@@ -99,7 +131,10 @@ mod tests {
         let numbers = [theirs.as_raw_fd(), for_the_program.as_raw_fd()];
         assert_eq!(open_in_child(&mut Command::new("sh"), numbers), numbers, "both, with nothing done");
         let mut helper = Command::new("sh");
-        keep_only(&mut helper, theirs.as_raw_fd());
+        keep_only(&mut helper, Some(theirs.as_raw_fd()));
         assert_eq!(open_in_child(&mut helper, numbers), [theirs.as_raw_fd()]);
+        let mut standard_only = Command::new("sh");
+        keep_only(&mut standard_only, None);
+        assert_eq!(open_in_child(&mut standard_only, numbers), []);
     }
 }

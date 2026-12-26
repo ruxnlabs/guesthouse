@@ -109,6 +109,20 @@ pub fn share_server(writable: bool) -> Filter {
     Filter { rules, otherwise: Action::Fail(EPERM) }
 }
 
+/// Only the native server creates connected pairs. It hands them to its helper on stdin, and
+/// neither takes descriptors from the helper nor connects to any address.
+pub fn share_channel(writable: bool) -> Filter {
+    let mut filter = share_server(writable);
+    filter.rules.retain(|rule| rule.call != SYS_accept4);
+    filter.rules.push(Rule::when(
+        SYS_socketpair,
+        Condition::All(super::vmm::UNIX_STREAM_PAIR),
+        Action::Allow,
+    ));
+    filter.rules.push(Rule::when(SYS_sendmsg, Condition::Equals(0, STDIN_FILENO as u32), Action::Allow));
+    filter
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::SYS_FCHMODAT2;
@@ -116,6 +130,22 @@ mod tests {
 
     fn rules_of(filter: &Filter, call: c_long) -> Vec<Rule> {
         filter.rules.iter().filter(|rule| rule.call == call).copied().collect()
+    }
+
+    #[test]
+    fn only_the_private_channel_can_carry_descriptors_out_of_the_native_server() {
+        let filter = share_channel(true);
+        assert_eq!(
+            rules_of(&filter, SYS_sendmsg),
+            [Rule::when(SYS_sendmsg, Condition::Equals(0, 0), Action::Allow)]
+        );
+        assert_eq!(
+            rules_of(&filter, SYS_socketpair),
+            [Rule::when(SYS_socketpair, Condition::All(super::super::vmm::UNIX_STREAM_PAIR), Action::Allow)]
+        );
+        for call in [SYS_socket, SYS_connect, SYS_accept4, SYS_recvmsg, SYS_sendmmsg] {
+            assert_eq!(rules_of(&filter, call), [], "{call}");
+        }
     }
 
     #[test]
