@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! nvfwd BAR registration. KVM forbids overlapping slots, so a UVM mapping
-//! splits the containing BAR 4 slot and its removal coalesces the neighbors.
+//! nvfwd BAR registration. KVM forbids overlapping slots, and one taken away for a moment is one a
+//! vCPU can miss: its write to a doorbell there would come to the VMM and go nowhere. So BAR 4's lower
+//! part is one slot for as long as the BAR is mapped, and UVM's mappings are slots of their own above it.
 
 use std::io::{self, Write};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use guesthouse_gpu_worker_proto::nvfwd::NvfwdUvmMapReq;
+use guesthouse_gpu_worker_proto::nvfwd::{NvfwdUvmMapReq, uvm_part_start};
 
 use super::mapping::{HostmemBacking, Mapping, check_range, invalid};
 use crate::traits::Stage2Mapper;
 
-// Each UVM interval can introduce two extra Stage-2 slots.
-pub(super) const MAX_UVM_MAPPINGS: usize = 64;
+// Each is a Stage-2 slot, of which KVM has some 32,000 for everything.
+pub(super) const MAX_UVM_MAPPINGS: usize = 1024;
 
 #[derive(Clone)]
 struct Slot {
@@ -34,6 +35,8 @@ impl Slot {
 pub(super) struct Bar {
     pub backing: HostmemBacking,
     stage2: Arc<dyn Stage2Mapper>,
+    // How much of it, from its start, the backing covers in one slot.
+    backed: u64,
     // The logical layout survives PCI memory disable and relocation. In particular,
     // PciBus detaches the BAR before RESET prompts the worker to release its UVM maps.
     layout: Vec<Slot>,
@@ -44,8 +47,16 @@ pub(super) struct Bar {
 
 impl Bar {
     pub fn new(backing: HostmemBacking, stage2: Arc<dyn Stage2Mapper>) -> Self {
-        let size = backing.size() as u64;
-        Self { backing, stage2, layout: vec![Slot::window(0..size)], base: None, slots: Vec::new() }
+        let backed = backing.size() as u64;
+        Self { backing, stage2, backed, layout: vec![Slot::window(0..backed)], base: None, slots: Vec::new() }
+    }
+
+    /// BAR 4, with room for UVM's mappings.
+    pub fn window(backing: HostmemBacking, stage2: Arc<dyn Stage2Mapper>) -> Self {
+        let mut bar = Self::new(backing, stage2);
+        bar.backed = uvm_part_start(bar.backed);
+        bar.layout = vec![Slot::window(0..bar.backed)];
+        bar
     }
 
     pub fn map(&mut self, ipa: u64) -> io::Result<()> {
@@ -75,7 +86,7 @@ impl Bar {
             None => (&self.backing.mapping, slot.range.start as usize),
         };
         let ptr = owner.ptr.wrapping_add(offset);
-        // Keep BAR 4 in one slot between UVM splits. On Linux, KVM's
+        // Keep the driver's files in one slot. On Linux, KVM's
         // hva_to_pfn_slow and hva_to_pfn_remapped derive Stage-2 write
         // permission per page from writable GUP or the host PFN mapping.
         // MAP_FIXED invalidates old translations via MMU notifiers, so
@@ -96,99 +107,44 @@ impl Bar {
         Ok(())
     }
 
-    // Only touch the affected slots. On failure roll back as much as the
-    // mapper permits, always keeping owners for mappings still registered.
-    fn replace(&mut self, old: &[Slot], new: &[Slot]) -> io::Result<()> {
-        if self.base.is_some() {
-            self.replace_registered(old, new)?;
-        }
-        self.layout.retain(|s| !old.iter().any(|o| o.range == s.range));
-        self.layout.extend_from_slice(new);
-        Ok(())
-    }
-
-    fn replace_registered(&mut self, old: &[Slot], new: &[Slot]) -> io::Result<()> {
-        for (i, slot) in old.iter().enumerate() {
-            if let Err(err) = self.unregister(slot) {
-                for prev in &old[..i] {
-                    let _ = self.register(prev.clone());
-                }
-                return Err(err);
-            }
-        }
-        for (i, slot) in new.iter().enumerate() {
-            if let Err(err) = self.register(slot.clone()) {
-                for added in &new[..i] {
-                    let _ = self.unregister(added);
-                }
-                for prev in old {
-                    let _ = self.register(prev.clone());
-                }
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
     pub fn check_window(&self, offset: u64, len: u64) -> io::Result<()> {
-        check_range(offset, len, self.backing.size() as u64)?;
-        if self
-            .layout
-            .iter()
-            .any(|slot| slot.uvm.is_some() && offset < slot.range.end && slot.range.start < offset + len)
-        {
-            return Err(io::Error::from_raw_os_error(libc::EEXIST));
-        }
-        Ok(())
+        check_range(offset, len, self.backed)
     }
 
     pub fn map_uvm(&mut self, req: NvfwdUvmMapReq, fd: OwnedFd) -> io::Result<()> {
         if self.base.is_none() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        self.check_window(req.offset, req.len)?;
-        if self.layout.iter().filter(|s| s.uvm.is_some()).count() >= MAX_UVM_MAPPINGS {
+        check_range(req.offset, req.len, self.backing.size() as u64)?;
+        if req.offset < self.backed {
+            return Err(invalid());
+        }
+        let range = req.offset..req.offset + req.len;
+        if self.layout.iter().any(|s| range.start < s.range.end && s.range.start < range.end) {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        if self.layout.len() > MAX_UVM_MAPPINGS {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
-        let end = req.offset + req.len;
-        let old = self
-            .layout
-            .iter()
-            .find(|s| s.range.start <= req.offset && end <= s.range.end)
-            .cloned()
-            .ok_or_else(invalid)?;
-        let owner = Mapping::uvm(fd, req.address, req.len)?;
-        let mut new = Vec::with_capacity(3);
-        if old.range.start < req.offset {
-            new.push(Slot::window(old.range.start..req.offset));
-        }
-        if end < old.range.end {
-            new.push(Slot::window(end..old.range.end));
-        }
-        // Insert UVM last, so a failure in either neighbor never leaves an
-        // unacknowledged UVM mapping active.
-        new.push(Slot { range: req.offset..end, uvm: Some(owner) });
-        self.replace(&[old], &new)
+        let slot = Slot { range, uvm: Some(Mapping::uvm(fd, req.address, req.len)?) };
+        self.register(slot.clone())?;
+        self.layout.push(slot);
+        Ok(())
     }
 
     pub fn unmap_uvm(&mut self, req: NvfwdUvmMapReq) -> io::Result<()> {
         check_range(req.offset, req.len, self.backing.size() as u64)?;
-        let mut range = req.offset..req.offset + req.len;
-        let uvm = self
+        let range = req.offset..req.offset + req.len;
+        let i = self
             .layout
             .iter()
-            .find(|s| s.range == range && s.uvm.as_ref().is_some_and(|m| m.ptr as u64 == req.address))
-            .cloned()
+            .position(|s| s.range == range && s.uvm.as_ref().is_some_and(|m| m.ptr as u64 == req.address))
             .ok_or_else(invalid)?;
-        let mut old = vec![uvm];
-        for s in &self.layout {
-            if s.uvm.is_none() && (s.range.end == req.offset || s.range.start == req.offset + req.len) {
-                range.start = range.start.min(s.range.start);
-                range.end = range.end.max(s.range.end);
-                old.push(s.clone());
-            }
+        if self.base.is_some() {
+            self.unregister(&self.layout[i].clone())?;
         }
-        self.replace(&old, &[Slot::window(range)])
+        self.layout.swap_remove(i);
+        Ok(())
     }
 
     pub fn unmap_at(&mut self, old_ipa: u64) {
@@ -226,8 +182,17 @@ impl Bar {
         } else {
             self.unmap_all();
         }
-        self.layout.clear();
-        self.layout.push(Slot::window(0..self.backing.size() as u64));
+        self.keep_uvm();
+        self.layout.push(Slot::window(0..self.backed));
+    }
+
+    /// The worker has each of UVM's mappings undone before it says that the card is done with the guest. One
+    /// that is left is one it never said that of, and the card may still be writing there. The addresses
+    /// stay mapped until this process ends, which is soon: a machine doesn't start again in it after that.
+    fn keep_uvm(&mut self) {
+        for slot in self.layout.drain(..) {
+            std::mem::forget(slot.uvm);
+        }
     }
 
     fn unmap_all(&mut self) {
@@ -254,6 +219,7 @@ impl Bar {
 impl Drop for Bar {
     fn drop(&mut self) {
         self.unmap_all();
+        self.keep_uvm();
         // Borrowing mappers can outlive the device. Never free a mapping
         // underneath a slot when even its final unmap failed.
         for slot in self.slots.drain(..) {

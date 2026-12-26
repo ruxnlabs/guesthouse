@@ -33,6 +33,7 @@ const MSI_CAP_OFFSET: u16 = 0x40;
 const RET_OFFSET: usize = 20;
 // Window::reset releases each live mapping separately (7,168 by default).
 const MAX_RESET_MAP_OPS: usize = 8192;
+const SHUTDOWN_RESET_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration for [`NvfwdProxyPci`].
 #[derive(Clone, Debug)]
@@ -43,8 +44,6 @@ pub struct NvfwdProxyConfig {
     pub connect_timeout: Duration,
     /// Budget for one kick or reset, capped at five seconds.
     pub request_timeout: Duration,
-    /// Opt in only when the worker and VMM support cross-process UVM mappings.
-    pub allow_uvm_mmap: bool,
 }
 
 impl NvfwdProxyConfig {
@@ -55,7 +54,6 @@ impl NvfwdProxyConfig {
             win_size: NVFWD_DEFAULT_WIN_SIZE,
             connect_timeout: Duration::from_secs(5),
             request_timeout: REQUEST_TIMEOUT,
-            allow_uvm_mmap: false,
         }
     }
 }
@@ -107,7 +105,6 @@ struct Bars {
     wake_bits: Mutex<Bar>,
     slots: Mutex<Bar>,
     map_lock: Mutex<Bar>,
-    allow_uvm_mmap: bool,
 }
 
 impl Bars {
@@ -149,9 +146,6 @@ impl Bars {
                 let r = NvfwdWindowRestoreReq::decode(&frame.expect(PROXY_OP_WINDOW_RESTORE)?)?;
                 window.check_window(r.offset, r.len)?;
                 window.backing.restore(r.offset, r.len)
-            }
-            PROXY_OP_UVM_MAP | PROXY_OP_UVM_UNMAP if !self.allow_uvm_mmap => {
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP).into())
             }
             PROXY_OP_UVM_MAP => {
                 let r = NvfwdUvmMapReq::decode(&frame.payload)?;
@@ -468,7 +462,7 @@ impl NvfwdProxyPci {
         stage2: Arc<dyn Stage2Mapper>,
     ) -> io::Result<Arc<Self>> {
         let mut worker = Worker::new(stream, cfg.connect_timeout)?;
-        let window = Bar::new(HostmemBacking::new_aperture(cfg.win_size)?, stage2.clone());
+        let window = Bar::window(HostmemBacking::new_aperture(cfg.win_size)?, stage2.clone());
         let slots = Bar::new(HostmemBacking::new_shared_memfd(NVFWD_SLOTS_BAR_SIZE)?, stage2.clone());
         let wake_bits = Bar::new(HostmemBacking::new_shared_memfd(NVFWD_WAKE_BAR_SIZE)?, stage2);
         let private_slots = slots.backing.private_view()?;
@@ -511,7 +505,6 @@ impl NvfwdProxyPci {
             BarDef { index: NVFWD_BAR_WINDOW, size: cfg.win_size, kind: prefetch },
         ];
         let msi = Arc::new(MsiState::new(1).with_devid(cfg.bdf.requester_id()));
-        let allow_uvm_mmap = cfg.allow_uvm_mmap;
         let transport = Arc::new(Transport {
             worker,
             features: ready.features,
@@ -523,7 +516,6 @@ impl NvfwdProxyPci {
                 wake_bits: Mutex::new(wake_bits),
                 slots: Mutex::new(slots),
                 map_lock: Mutex::new(window),
-                allow_uvm_mmap,
             },
             write_lock: Mutex::new(()),
             kicks: std::array::from_fn(|_| Completion::default()),
@@ -558,6 +550,7 @@ impl NvfwdProxyPci {
             st.reader = Some(thread::Builder::new().name("nvfwd-reader".into()).spawn(move || {
                 if let Err(err) = transport.read_frames()
                     && !transport.failed.load(Ordering::Acquire)
+                    && !transport.closing.load(Ordering::Acquire)
                 {
                     transport.fail(None);
                     eprintln!("guesthouse-vmm: nvfwd worker read failed: {err}");
@@ -582,7 +575,21 @@ impl NvfwdProxyPci {
         Instant::now() + self.cfg.request_timeout.min(REQUEST_TIMEOUT)
     }
 
+    /// Has the worker close all the guest's files, and waits for that.
+    fn reset_worker(&self, st: &ProxyState, deadline: Instant) {
+        if self.transport.submit(None, st.reader.is_some(), deadline) {
+            self.transport.wait(&self.transport.reset);
+        }
+    }
+
     pub fn shutdown(&self) {
+        if !self.transport.closing.load(Ordering::Acquire) && !self.transport.failed.load(Ordering::Acquire) {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.reader.is_some() {
+                // Work a guest that was turned off left on the card ends here, before its memory goes.
+                self.reset_worker(&st, Instant::now() + SHUTDOWN_RESET_TIMEOUT);
+            }
+        }
         if !self.transport.closing.swap(true, Ordering::AcqRel) {
             let _ = self.transport.send(PROXY_OP_SHUTDOWN, &[]);
             self.transport.fail(None);
@@ -689,10 +696,7 @@ impl PciDevice for NvfwdProxyPci {
     fn reset(&self) {
         let mut st = self.state.lock().unwrap();
         if !self.transport.closing.load(Ordering::Acquire) {
-            let deadline = self.deadline();
-            if self.transport.submit(None, st.reader.is_some(), deadline) {
-                self.transport.wait(&self.transport.reset);
-            }
+            self.reset_worker(&st, self.deadline());
             self.teardown(&mut st);
             let _ = (&*self.event).read(&mut [0; 8]);
         }

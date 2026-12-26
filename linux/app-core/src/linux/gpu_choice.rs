@@ -7,7 +7,7 @@ use super::amd::{AmdCard, linux_card, linux_maker};
 use super::card::{ForwardedCard, forwarded_card};
 use super::forwarding::{amd_problem, forwarding_problem};
 use super::gpu_off::{
-    GUEST_NO_ALLOW_LIST, GUEST_NO_AMD_CARD, GUEST_NO_DEVICE, GUEST_NO_FIRMWARE, GUEST_NO_GL,
+    GUEST_NO_ALLOW_LIST, GUEST_NO_AMD_CARD, GUEST_NO_FIRMWARE, GUEST_NO_GL, GUEST_NO_NATIVE_GPU,
     GUEST_NO_XE_CARD, GUEST_TURNED_OFF, GpuOff,
 };
 use super::guest_sources;
@@ -94,7 +94,7 @@ fn virgl_worker(
 fn nvfwd_problem(context: &Context, machine: &Machine, native: Option<&NativeVmmBinaries>) -> Option<GpuOff> {
     if native.is_none_or(|programs| programs.nvfwd_worker.is_none()) {
         return Some(GpuOff::new(
-            GUEST_NO_DEVICE,
+            GUEST_NO_NATIVE_GPU,
             "guesthouse-nvfwd-worker was not found beside guesthouse-vmm, so this machine has no NVIDIA GPU \
              on the native backend. Turn off the Linux GPU or use QEMU instead.",
         ));

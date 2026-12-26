@@ -78,17 +78,11 @@ impl LocalHost<'_> {
         if jail_off {
             command.env("GUESTHOUSE_JAIL", "off");
         }
-        // Helpers and `virgl-worker` bind sockets before entering their jail and initializing.
+        // Helpers and the GPU workers bind sockets before entering their jail and initializing.
         // Give them a private readiness channel on stdin separate from logs and the VMM socket.
-        let ready = if spec.kind == NativeHelperKind::Nvfwd {
-            command.stdin(Stdio::null());
-            None
-        } else {
-            let (read, write) = UnixStream::pair()?;
-            read.set_read_timeout(Some(spec.ready_within()))?;
-            command.env("GUESTHOUSE_READY_ON_STDIN", "1").stdin(Stdio::from(OwnedFd::from(write)));
-            Some(read)
-        };
+        let (mut ready, write) = UnixStream::pair()?;
+        ready.set_read_timeout(Some(spec.ready_within()))?;
+        command.env("GUESTHOUSE_READY_ON_STDIN", "1").stdin(Stdio::from(OwnedFd::from(write)));
         let mut cut_file: Option<(std::os::fd::OwnedFd, std::os::fd::RawFd)> = None;
         if spec.kind == NativeHelperKind::Net
             && let Some(fd) = spec
@@ -134,46 +128,44 @@ impl LocalHost<'_> {
         };
         let clock = &self.context.clock;
         let end = clock.now() + spec.ready_within();
-        if let Some(mut ready) = ready {
-            let mut byte = [0];
-            let got = ready.read_exact(&mut byte);
-            if !matches!(&got, Ok(()) if byte == *b"\n") {
-                if matches!(&got, Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof) {
-                    // Let a failing helper finish exiting without reaping its zombie before
-                    // `end_qemu` cleans up any child process group it may have spawned.
-                    let settle_end = std::time::Instant::now() + Duration::from_millis(500);
-                    while std::time::Instant::now() < settle_end {
-                        let stat = fs::read_to_string(format!("/proc/{}/stat", child.id())).ok();
-                        if crate::process_stat::has_ended(stat.as_deref()) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
+        let mut byte = [0];
+        let got = ready.read_exact(&mut byte);
+        if !matches!(&got, Ok(()) if byte == *b"\n") {
+            if matches!(&got, Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof) {
+                // Let a failing helper finish exiting without reaping its zombie before
+                // `end_qemu` cleans up any child process group it may have spawned.
+                let settle_end = std::time::Instant::now() + Duration::from_millis(500);
+                while std::time::Instant::now() < settle_end {
+                    let stat = fs::read_to_string(format!("/proc/{}/stat", child.id())).ok();
+                    if crate::process_stat::has_ended(stat.as_deref()) {
+                        break;
                     }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                self.end_qemu(&mut child);
-                let timed_out = matches!(
-                    &got,
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        )
-                );
-                let message = match helper_last_words(&spec.log_file) {
-                    Some(reason) if timed_out => format!(
-                        "The VM did not start: {} did not report readiness in time: {reason}",
-                        spec.kind.display_name()
-                    ),
-                    Some(reason) => {
-                        format!("The VM did not start: {} exited early: {reason}", spec.kind.display_name())
-                    }
-                    None => format!(
-                        "The VM did not start: {} exited early or did not report readiness in time.",
-                        spec.kind.display_name()
-                    ),
-                };
-                return Err(Failure(message));
             }
+            self.end_qemu(&mut child);
+            let timed_out = matches!(
+                &got,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+            );
+            let message = match helper_last_words(&spec.log_file) {
+                Some(reason) if timed_out => format!(
+                    "The VM did not start: {} did not report readiness in time: {reason}",
+                    spec.kind.display_name()
+                ),
+                Some(reason) => {
+                    format!("The VM did not start: {} exited early: {reason}", spec.kind.display_name())
+                }
+                None => format!(
+                    "The VM did not start: {} exited early or did not report readiness in time.",
+                    spec.kind.display_name()
+                ),
+            };
+            return Err(Failure(message));
         }
         loop {
             if let Some(status) = child.try_wait()? {

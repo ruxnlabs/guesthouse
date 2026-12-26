@@ -550,7 +550,7 @@ fn native_nvidia_nvfwd_worker_clears_env_protects_symlinks_and_cleans_up_on_earl
     let helper_bin = scratch.program("bin/guesthouse-bus-helper", &helper_script);
 
     let nvfwd_script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'nvfwd-started'\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nenv > {}\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--sock' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\necho $$ > {}\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'nvfwd-started'\necho >&0\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         nvfwd_args.display(),
         nvfwd_env.display(),
         nvfwd_pid.display()

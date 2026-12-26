@@ -34,7 +34,15 @@ pub const NVFWD_DATA_SIZE: usize = NVFWD_SLOT_SIZE - NVFWD_HDR_SIZE;
 pub const NVFWD_MAX_FIX: usize = 128;
 pub const NVFWD_DEFAULT_WIN_SIZE: u64 = 64 << 30; // 64 GiB
 
-/// Guest `nvfwd_req.op` opcodes (exact parity with `qemu/qemu-gpupv.patch` `nvfwd_proto.h`).
+/// Where BAR 4's part for UVM's mappings starts. The driver's other files are mapped below, over one memory
+/// slot that covers all of it. A mapping of UVM's has to stay at the address it was made for, so it is a
+/// slot of its own, and up here one can come and go without that big one being taken away under a vCPU
+/// that is ringing a doorbell in it.
+pub const fn uvm_part_start(win_size: u64) -> u64 {
+    (win_size / 2).next_multiple_of(4096)
+}
+
+/// Guest `nvfwd_req.op` opcodes (the same as in `guest/linux/guest/nvfwd_proto.h`).
 pub const NVFWD_OP_OPEN: u32 = 1;
 pub const NVFWD_OP_CLOSE: u32 = 2;
 pub const NVFWD_OP_IOCTL: u32 = 3;
