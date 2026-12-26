@@ -3,6 +3,9 @@
 
 use super::{GpuSlotTracker, MetalPresentMailbox, PendingMetalFrame};
 
+/// Bounded retries while an async main-queue SDR/HDR layer format change completes.
+const FORMAT_TRANSITION_RETRIES: u8 = 8;
+
 #[derive(Default)]
 pub struct MetalState {
     pub mailbox: MetalPresentMailbox,
@@ -11,10 +14,18 @@ pub struct MetalState {
     pub redraw: bool,
     /// The window was covered since the last frame was taken, even if it is seen again by now.
     pub was_covered: bool,
+    /// Remaining retries for a frame skipped while `CAMetalLayer` switches pixel formats.
+    pub format_retries: u8,
     pub stop: bool,
 }
 
 impl MetalState {
+    pub fn begin_generation(&mut self, generation: u32, format_changed: bool) {
+        self.active_generation = generation;
+        let _ = self.mailbox.clear_pending();
+        self.gpu_slots.reset_for_new_generation();
+        self.format_retries = if format_changed { FORMAT_TRANSITION_RETRIES } else { 0 };
+    }
     /// The next frame to draw, and whether it is the shown one again. A covered window draws
     /// nothing: the mailbox keeps the newest frame, and a redraw stays asked for.
     pub fn next_frame(&mut self, covered: bool) -> Option<(PendingMetalFrame, bool)> {
@@ -73,6 +84,17 @@ impl MetalState {
             self.mailbox.pending = Some(PendingMetalFrame { host_time: 0, ..frame });
         }
         keep
+    }
+
+    /// Keeps a frame that was skipped while `CAMetalLayer` finishes switching between SDR and HDR.
+    /// Call before `finish_presenting`.
+    pub fn keep_format_transition(&mut self, frame: PendingMetalFrame) -> bool {
+        if self.format_retries == 0 || self.mailbox.has_pending() || !self.gpu_slots.reading() {
+            return false;
+        }
+        self.format_retries -= 1;
+        self.mailbox.pending = Some(PendingMetalFrame { host_time: 0, ..frame });
+        true
     }
 }
 
@@ -197,5 +219,27 @@ mod tests {
         let f = failed(&mut m);
         m.gpu_slots.reset_for_new_generation();
         assert!(!m.keep_undrawn(f, true));
+    }
+
+    #[test]
+    fn format_transition_retries_undrawn_frame_until_exhausted() {
+        let mut m = MetalState::default();
+        m.begin_generation(2, true);
+        let f = PendingMetalFrame {
+            token: FrameSlotToken { generation: 2, slot: 0, width: 1920, height: 1080 },
+            host_time: 5,
+            signal_value: 0,
+            stream: 1,
+            sequence: 1,
+        };
+        m.mailbox.enqueue(f);
+        for _ in 0..FORMAT_TRANSITION_RETRIES {
+            let (step, replay) = m.next_frame(false).unwrap();
+            assert!(!replay);
+            assert!(m.keep_format_transition(step));
+            m.gpu_slots.finish_presenting(step.token, false);
+        }
+        let (step, _) = m.next_frame(false).unwrap();
+        assert!(!m.keep_format_transition(step));
     }
 }

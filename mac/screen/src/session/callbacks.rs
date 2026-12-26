@@ -137,14 +137,9 @@ pub unsafe extern "C" fn cb_on_slots(
         _ => SurfaceFormat::SdrBgra8,
     };
 
-    {
-        let mut m = s.metal.0.lock().unwrap();
-        m.active_generation = generation;
-        let _ = m.mailbox.clear_pending();
-        m.gpu_slots.reset_for_new_generation();
-    }
-
     let mut f = s.frames.lock().unwrap();
+    let format_changed = f.format != fmt;
+    s.metal.0.lock().unwrap().begin_generation(generation, format_changed);
     for old in f.slots.drain(..) {
         if !old.is_null() {
             unsafe { CFRelease(old) };

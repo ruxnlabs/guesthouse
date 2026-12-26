@@ -424,6 +424,7 @@ struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
     fn new(socket: UnixStream, req: Request) -> Self {
         Self::new_with_args(socket, req, String::new())
     }
@@ -451,6 +452,7 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     fn launch(&mut self, req: Request, paused: bool) -> std::io::Result<()> {
         self.launch_with_args(req, String::new(), paused)
     }
