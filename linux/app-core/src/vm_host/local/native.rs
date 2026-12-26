@@ -89,12 +89,49 @@ impl LocalHost<'_> {
             command.env("GUESTHOUSE_READY_ON_STDIN", "1").stdin(Stdio::from(OwnedFd::from(write)));
             Some(read)
         };
+        let mut cut_file: Option<(std::os::fd::OwnedFd, std::os::fd::RawFd)> = None;
+        if spec.kind == NativeHelperKind::Net
+            && let Some(fd) = spec
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--cut-fd")
+                .and_then(|pair| pair[1].parse::<std::os::fd::RawFd>().ok())
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let notes = self.context.notes_folder(None);
+            crate::context::make_private_folder(&notes)?;
+            let path = notes.join(guesthouse_jail::launch::CUT_FILE);
+            let _ = fs::remove_file(&path);
+            let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(flags.bits() as i32)
+                .open(&path)?;
+            let kept = rustix::io::fcntl_dupfd_cloexec(&file, guesthouse_daemon::handover::KEPT_ABOVE)
+                .map_err(std::io::Error::from)?;
+            cut_file = Some((kept, fd));
+        }
+        if let Some((ref file, fd)) = cut_file {
+            leave_open_at(&mut command, &[(file, fd)]);
+        }
         let mut child = detached(&mut command)
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .spawn()
             .map_err(|error| not_run(&spec.program.display().to_string(), &error))?;
         drop(command);
+        // Record before waiting for the socket so Force Off can still find and end the helper
+        // while it is initializing (e.g. `guesthouse-share` opening a folder or `virgl-worker`).
+        let started = match self.note_native_pid(spec.kind.pid_file_name(), child.id()) {
+            Ok(started) => started,
+            Err(err) => {
+                self.end_qemu(&mut child);
+                return Err(err);
+            }
+        };
         let clock = &self.context.clock;
         let end = clock.now() + spec.ready_within();
         if let Some(mut ready) = ready {
@@ -127,13 +164,6 @@ impl LocalHost<'_> {
             }
             clock.sleep(POLL);
         }
-        let started = match self.note_native_pid(spec.kind.pid_file_name(), child.id()) {
-            Ok(started) => started,
-            Err(err) => {
-                self.end_qemu(&mut child);
-                return Err(err);
-            }
-        };
         Ok((child, started))
     }
 
@@ -168,6 +198,11 @@ impl LocalHost<'_> {
             .stderr(Stdio::from(log))
             .spawn()
             .map_err(|error| not_run(&spec.program.display().to_string(), &error))?;
+        // Record before waiting for the socket so Force Off can still terminate swtpm mid-start.
+        if let Err(err) = self.note_native_pid(BUS_SWTPM_PID_FILE, child.id()) {
+            self.end_qemu(&mut child);
+            return Err(err);
+        }
         let clock = &self.context.clock;
         let end = clock.now() + TPM_READY_WAIT;
         while !spec.socket.exists() {
@@ -187,7 +222,6 @@ impl LocalHost<'_> {
             }
             clock.sleep(POLL);
         }
-        let _ = self.note_native_pid(BUS_SWTPM_PID_FILE, child.id())?;
         Ok(child)
     }
 
@@ -259,16 +293,8 @@ impl LocalHost<'_> {
 
         let (memory, mut daemon) = if plan.is_gpu() {
             let ram_bytes = u64::from(machine.ram_gib) * GIB;
-            let reserve = || (self.context.reserve_memory)(self.context, plan.slot, ram_bytes);
-            #[cfg(feature = "live-ram-preview")]
-            let memory = match plan.live_ram {
-                Some(layout) => {
-                    GuestMemory::claim_in(self.context, plan.slot, ram_bytes, layout.file_bytes())?
-                }
-                None => reserve()?,
-            };
-            #[cfg(not(feature = "live-ram-preview"))]
-            let memory = reserve()?;
+            // Native `guesthouse-vmm` has no balloon hot-add; never reserve a live-RAM ceiling beyond `ram_bytes`.
+            let memory = (self.context.reserve_memory)(self.context, plan.slot, ram_bytes)?;
             let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref())
                 .with_vm_name(&machine.name);
             if native_plan.jail_off {

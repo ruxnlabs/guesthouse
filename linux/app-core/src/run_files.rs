@@ -13,23 +13,35 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Native `swtpm`'s own log sits in its isolated `<run>/tpm/` subfolder.
+pub const NATIVE_SWTPM_LOG: &str = "tpm/swtpm.log";
+
 /// What the host's side of a run leaves: the daemon's output and QEMU's, QEMU's own log, the TPM's,
 /// the Linux GPU device's calls, and the small notes the app and the daemon leave for the machine's
 /// row (written in daemon/src/display_note.rs, daemon/src/gpu_note.rs, actions/ubuntu.rs and
 /// actions/desktop.rs). The jail's note is the app's own, in its notes folder: see `jailing.rs`.
-pub const HOST_LOGS: [&str; 9] = [
+pub const HOST_LOGS: [&str; 18] = [
     daemon::OUTPUT_FILE,
     vm_args::OUTPUT_FILE,
     "qemu.log",
     "swtpm.log",
+    NATIVE_SWTPM_LOG,
     "calls.log",
+    "bus-net.log",
+    crate::native_vmm::BUS_BRIDGE_LOG,
+    "bus-audio.log",
+    "bus-fs.log",
+    "bus-usb.log",
+    crate::native_vmm::BUS_SWTPM_LOG,
+    crate::native_vmm::VIRGL_WORKER_LOG,
+    crate::native_vmm::NVFWD_WORKER_LOG,
     "display-ring",
     "gpu-stopped",
     "gpu-off-reason",
     "guesthouse-boots",
 ];
 /// The logs a start keeps from the run before, in vm_host/local.rs.
-pub const KEPT_HOST_LOGS: [&str; 2] = [daemon::OUTPUT_FILE, "qemu.log"];
+pub const KEPT_HOST_LOGS: [&str; 3] = [daemon::OUTPUT_FILE, vm_args::OUTPUT_FILE, "qemu.log"];
 /// What the guest wrote to its serial port.
 pub const GUEST_SERIAL: &str = "serial.log";
 /// What an Ubuntu install wrote to its serial port.
@@ -66,31 +78,66 @@ pub fn kept_run_of(folder: &Path, id: &str) -> Option<SystemTime> {
 }
 
 /// Each of these files, with `suffix` added, that is there and changed at or after `since`.
+/// Subdirectories under `folder` (such as `tpm/swtpm.log`) are checked without following any link.
 pub fn files_since(folder: &Path, names: &[&str], suffix: &str, since: SystemTime) -> Vec<(String, PathBuf)> {
-    found_since(names, suffix, since, |name| folder.join(name))
-}
-
-fn found_since(
-    names: &[&str],
-    suffix: &str,
-    since: SystemTime,
-    place: impl Fn(&str) -> PathBuf,
-) -> Vec<(String, PathBuf)> {
     names
         .iter()
         .map(|name| format!("{name}{suffix}"))
+        .filter(|name| modified_in(folder, name).is_some_and(|changed| changed >= since))
         .map(|name| {
-            let path = place(&name);
+            let path = folder.join(&name);
             (name, path)
         })
-        .filter(|(_, path)| modified(path).is_some_and(|changed| changed >= since))
         .collect()
+}
+
+fn modified_in(folder: &Path, rel: &str) -> Option<SystemTime> {
+    let file = open_run_file_in(folder, rel).ok()?;
+    file.metadata().ok()?.modified().ok()
 }
 
 /// When the file was last changed, if it's a plain file and not a link.
 pub fn modified(path: &Path) -> Option<SystemTime> {
     let metadata = fs::symlink_metadata(path).ok()?;
     metadata.is_file().then(|| metadata.modified().ok()).flatten()
+}
+
+/// Opens a file at relative path `rel` inside `folder`, refusing symlinks at every path component
+/// and accepting only a plain file.
+pub fn open_run_file_in(folder: &Path, rel: &str) -> std::io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::path::Component;
+
+    let parts: Vec<&std::ffi::OsStr> = Path::new(rel)
+        .components()
+        .map(|c| match c {
+            Component::Normal(part) => Ok(part),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid run file path")),
+        })
+        .collect::<std::io::Result<_>>()?;
+    let (file_name, dirs) = parts
+        .split_last()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty run file path"))?;
+    let mut dir = open(folder, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+    for part in dirs {
+        dir = openat(
+            &dir,
+            *part,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+    }
+    let fd = openat(
+        &dir,
+        *file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a plain file"));
+    }
+    Ok(file)
 }
 
 /// Opens a file of a run folder to read, following no link and only if it's a plain file. A jailed

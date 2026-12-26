@@ -19,7 +19,15 @@ const OWN_PROGRAMS: [&str; 7] = [
     "guesthouse-report",
 ];
 /// What a crash report adds: the VM's programs, whose crashes are as often the system's as ours.
-const VM_PROGRAMS: [&str; 3] = ["qemu-system-x86_64", "swtpm", "guesthouse-jail"];
+const VM_PROGRAMS: [&str; 7] = [
+    "qemu-system-x86_64",
+    "swtpm",
+    "guesthouse-jail",
+    crate::vmm_backend::NATIVE_VMM_BINARY,
+    crate::vmm_backend::BUS_HELPER_BINARY,
+    crate::vmm_backend::VIRGL_WORKER_BINARY,
+    crate::vmm_backend::NVFWD_WORKER_BINARY,
+];
 const RECENT: &str = "--since=-3d";
 const LONGER: &str = "--since=-14d";
 /// The newest few, as a crash that repeats has the same trace each time.
@@ -56,11 +64,7 @@ pub fn collect(kind: ProblemKind, found: &mut Collection) {
         }
     };
     let listed: Vec<Listed> = serde_json::from_str(&listing).unwrap_or_default();
-    let ours = |crash: &&Listed| {
-        let program = Path::new(&crash.exe).file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        OWN_PROGRAMS.contains(&program) || (every && VM_PROGRAMS.contains(&program))
-    };
-    let crashes: Vec<&Listed> = listed.iter().filter(ours).collect();
+    let crashes: Vec<&Listed> = listed.iter().filter(|crash| is_our_crash(&crash.exe, every)).collect();
     if crashes.is_empty() {
         found.notes.push("systemd-coredump has no recent crash of Guesthouse's programs.".to_owned());
         return;
@@ -77,6 +81,11 @@ pub fn collect(kind: ProblemKind, found: &mut Collection) {
         text.push('\n');
     }
     found.add(NAME, text);
+}
+
+fn is_our_crash(exe: &str, every: bool) -> bool {
+    let program = Path::new(exe).file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    OWN_PROGRAMS.contains(&program) || (every && VM_PROGRAMS.contains(&program))
 }
 
 fn without_pc_lines(record: &str) -> String {
@@ -104,5 +113,20 @@ mod tests {
             assert!(!kept.contains(gone), "{gone} is still in:\n{kept}");
         }
         assert!(kept.contains("PID: 4242") && kept.contains("pthread_kill"));
+    }
+
+    #[test]
+    fn crash_reports_include_native_vmm_and_its_helpers() {
+        for exe in [
+            "/usr/lib/guesthouse/guesthouse-vmm",
+            "/usr/lib/guesthouse/guesthouse-bus-helper",
+            "/usr/lib/guesthouse/guesthouse-virgl-worker",
+            "/usr/lib/guesthouse/guesthouse-nvfwd-worker",
+        ] {
+            assert!(is_our_crash(exe, true), "crash report must include {exe}");
+            assert!(!is_our_crash(exe, false), "non-crash report leaves out VM programs: {exe}");
+        }
+        assert!(is_our_crash("/usr/bin/guesthouse", false));
+        assert!(!is_our_crash("/usr/bin/firefox", true));
     }
 }

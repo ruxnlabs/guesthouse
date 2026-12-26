@@ -50,7 +50,7 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::log::read_log;
 use crate::machine::{Kind, Machine, load_all};
-use crate::network::{self, InUse};
+use crate::network;
 use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
@@ -625,7 +625,7 @@ fn show_status(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Re
     if let Some(point) = &found.restore_point {
         writeln!(plain, "{}", snapshots::offer(&machine.id, point))?;
     }
-    if in_use == Some(InUse::Cut) {
+    if in_use.is_some() {
         writeln!(plain, "{}", network::in_use_text(in_use))?;
     }
     Ok(())

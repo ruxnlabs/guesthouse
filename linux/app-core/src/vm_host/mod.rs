@@ -41,6 +41,11 @@ pub fn send_key(context: &Context, key: &str) {
     let _ = vm_in_slot(context, None).send_key(key);
 }
 
+/// Ends any passt or native companion helpers left running in this process's slot.
+pub(crate) fn end_helpers(context: &Context) {
+    LocalHost::new(context).end_helpers();
+}
+
 #[cfg(test)]
 pub mod stand_in {
     use super::*;

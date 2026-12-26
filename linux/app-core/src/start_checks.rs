@@ -163,6 +163,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let mut settings_problems = machine.problems(max_vram_gib_for(context, machine));
     settings_problems.extend(crate::cpu_placement::problem(context, machine));
     settings_problems.extend(crate::native_limits::disk_problem(machine));
+    settings_problems.extend(crate::native_limits::vcpu_problem(machine));
     settings_problems.extend(system_drive_problems(context, machine));
     settings_problems.extend(crate::plugins::serial_port_problem(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
@@ -510,6 +511,19 @@ mod tests {
         let (context, machine) = startable(&scratch);
         let found = start_problems(&context, &Machine { cores: 9, ram_gib: 1000, ..machine }).unwrap();
         assert!(says(&found, "8 cores") && says(&found, "GiB at most"));
+    }
+
+    #[test]
+    fn native_machines_over_64_vcpus_are_refused_before_launch() {
+        let scratch = Scratch::new();
+        let (mut context, machine) = startable(&scratch);
+        context.cpus = fake_cpus(&scratch, "many-cpus", &[32768; 192]);
+        let disk = scratch.write("disk.raw", vec![0; 512]).display().to_string();
+        let native =
+            Machine { disk, vmm_backend: crate::vmm_backend::VmmBackend::Native, cores: 96, ..machine };
+        let found = start_problems(&context, &native).unwrap();
+        assert!(says(&found, "at most 64 vCPUs"), "{found:?}");
+        assert_eq!(crate::limits::cores_range(&context, &Machine { cores: 8, ..native.clone() }).1, 64);
     }
 
     #[test]

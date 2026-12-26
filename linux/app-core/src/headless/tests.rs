@@ -219,6 +219,64 @@ fn status_says_when_a_machine_held_to_an_interface_had_its_network_cut() {
 }
 
 #[test]
+fn status_shows_native_network_mode_and_only_through_cut() {
+    use crate::native_vmm::{BUS_NET_PID_FILE, NET_HELPER_SOCKET};
+    use crate::vmm_backend::VmmBackend;
+    use guesthouse_jail::launch::{CUT_FILE, start_time};
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = make(&context, "nat", "Native VM", Kind::Plain);
+    machine.vmm_backend = VmmBackend::Native;
+    machine.only_through = "wg0".into();
+    machine.save(&context).unwrap();
+
+    let run_folder = context.run_folder(None);
+    let notes = context.notes_folder(None);
+    std::fs::create_dir_all(&run_folder).unwrap();
+    std::fs::create_dir_all(&notes).unwrap();
+
+    let vmm_sock = run_folder.join(crate::vmm_control::VMM_CONTROL_SOCKET).display().to_string();
+    let net_sock = run_folder.join(NET_HELPER_SOCKET).display().to_string();
+    fake_process(
+        &context,
+        50,
+        &[
+            "/bin/guesthouse-vmm",
+            "--vmm-sock",
+            &vmm_sock,
+            "--disk",
+            &machine.disk,
+            "--net-helper-sock",
+            &net_sock,
+        ],
+        &[],
+        "",
+    );
+    fake_process(
+        &context,
+        51,
+        &["/bin/guesthouse-bus-helper", "net-helper", "--socket", &net_sock, "--only-through", "wg0"],
+        &[],
+        "",
+    );
+    let stat = std::fs::read_to_string(context.processes.join("51/stat")).unwrap();
+    let started = start_time(&stat).unwrap();
+    std::fs::write(notes.join(BUS_NET_PID_FILE), format!("51 {started}\n")).unwrap();
+
+    // Empty pre-created network-cut file means the interface is still up -> shows native NAT.
+    std::fs::write(notes.join(CUT_FILE), "").unwrap();
+    let (out, _) = said(&context, "status nat");
+    assert!(out.contains("Running now with native NAT."), "{out}");
+    assert!(!out.contains("network is cut"), "{out}");
+
+    // Once net-helper writes a cut notice to its pre-opened descriptor, status reports Cut.
+    std::fs::write(notes.join(CUT_FILE), "wg0 went away\n").unwrap();
+    let (out, _) = said(&context, "status nat");
+    assert!(out.contains("Its network is cut"), "{out}");
+}
+
+#[test]
 fn every_step_is_said_even_one_that_comes_and_goes_between_two_looks() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

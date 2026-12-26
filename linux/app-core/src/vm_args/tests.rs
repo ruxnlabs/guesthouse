@@ -49,10 +49,10 @@ fn a_gpu_vms_arguments_stay_word_for_word_the_same() {
         run_folder,
         ..plan
     };
+    // As on a CPU that addresses more than 40 bits: see `window_devices`.
     let base = format!("{:#x}", guesthouse_daemon::guest_memory::window_base());
-    let expected: Vec<String> =
-        include_str!("gpu-arguments.txt").lines().map(|line| line.replace("0x10000000000", &base)).collect();
-    assert_eq!(plan.qemu_arguments(), expected);
+    let expected = include_str!("gpu-arguments.txt").replace("0x10000000000", &base);
+    assert_eq!(plan.qemu_arguments(), expected.lines().collect::<Vec<_>>());
 }
 
 /// A QEMU that opens the memory by path has the same machine, and only these two words change.

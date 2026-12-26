@@ -10,14 +10,15 @@ use crate::gpu_maker::GpuMaker;
 use crate::iso::kernel_package;
 use crate::jailing::choose;
 use crate::library::make_disk;
-use crate::linux::amd::{amd_mode, linux_card, linux_maker};
+use crate::linux::amd::{AmdCard, AmdMode, amd_mode, linux_card, linux_maker};
 use crate::linux::amd_image::amd_setup_image;
 use crate::linux::card::forwarded_card;
 use crate::linux::driver_host::LoaderHost;
 use crate::linux::driver_image::{Outcome, prepare};
 use crate::linux::forwarding::{amd_problem, forwarding_problem};
 use crate::linux::gpu_off::{
-    GUEST_NO_AMD_CARD, GUEST_NO_CARD, GUEST_NO_IMAGE, GUEST_NO_XE_CARD, GUEST_TURNED_OFF, GpuOff,
+    GUEST_NO_ALLOW_LIST, GUEST_NO_AMD_CARD, GUEST_NO_CARD, GUEST_NO_DEVICE, GUEST_NO_GL, GUEST_NO_IMAGE,
+    GUEST_NO_XE_CARD, GUEST_TURNED_OFF, GpuOff,
 };
 use crate::linux::layout::ALLOW_LIST;
 use crate::linux::seed::make_seed;
@@ -25,19 +26,23 @@ use crate::linux::{exec_agent, guest_sources, sensor_daemon};
 use crate::network::{Protocol, port_taken};
 use crate::start_checks::start_problems;
 use crate::vm_args::{AmdBoot, Boot, INSTALL_LOG, UbuntuBoot, UbuntuInstall, VmPlan, ssh_port};
+use crate::vmm_backend::{find_native_vmm_binaries, runs_native};
 #[cfg(test)]
 use guesthouse_serial_words_core::linux_host::INSTALL_FINISHED;
 use guesthouse_serial_words_core::linux_host::installed;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// How long the installer is given, the steps said and every sentence, as the Linux host has them in
 /// every host's `guesthouse_install_steps_core`.
 use guesthouse_install_steps_core::linux_host::ubuntu_guest::{self as steps, INSTALL_HOURS};
 use guesthouse_install_steps_core::linux_host::{NOT_IN_FOLDER, disc_missing};
 const REASON_FILE: &str = "gpu-off-reason";
+const VIRGL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const VIRGL_PROBE_STDERR_CAP: usize = 4096;
 const NO_CARD_DETAIL: &str = "The NVIDIA driver doesn't list the card setup chose, so it has no device file to open. \
                               Run Setup Again from the menu if the card has changed.";
 
@@ -149,7 +154,12 @@ pub(super) fn gpu_boot(task: &mut Task) -> Result<UbuntuBoot> {
     }
     let sources = guest_sources(context);
     let allow_list = sources.join(ALLOW_LIST);
-    if let Some(off) = forwarding_problem(&context.paths.qemu, &allow_list) {
+    let problem = if runs_native(&task.machine) {
+        native_forwarding_problem(context, &allow_list)
+    } else {
+        forwarding_problem(&context.paths.qemu, &allow_list)
+    };
+    if let Some(off) = problem {
         task.error = format!("Starting without the GPU: {}", off.detail);
         return refused(task, off);
     }
@@ -181,9 +191,19 @@ pub(super) fn gpu_boot(task: &mut Task) -> Result<UbuntuBoot> {
 /// said that failed. A Linux the user installed gets the scripts it sets itself up from.
 fn amd_boot(task: &Task, pci: &str) -> std::result::Result<AmdBoot, GpuOff> {
     let context = task.context;
-    if let Some(off) = amd_problem(&context.paths.qemu) {
-        return Err(off);
-    }
+    let native_worker = if runs_native(&task.machine) {
+        Some(find_native_vmm_binaries(&context.paths).and_then(|bins| bins.virgl_worker).ok_or_else(|| {
+            GpuOff::new(
+                GUEST_NO_GL,
+                "guesthouse-virgl-worker was not found beside guesthouse-vmm, so this machine has no Linux GPU on the native backend.",
+            )
+        })?)
+    } else {
+        if let Some(off) = amd_problem(&context.paths.qemu) {
+            return Err(off);
+        }
+        None
+    };
     let Some((maker, card)) = linux_card(context, pci) else {
         return Err(match linux_maker(context, pci) {
             GpuMaker::Intel => GpuOff::new(
@@ -201,13 +221,163 @@ fn amd_boot(task: &Task, pci: &str) -> std::result::Result<AmdBoot, GpuOff> {
             ),
         });
     };
+    let mode = amd_mode(context, &task.machine);
+    if let Some(worker_bin) = native_worker
+        && let Some(off) = native_virgl_probe(context, &worker_bin, maker, &card, mode)
+    {
+        return Err(off);
+    }
     let setup_image = match task.machine.own_linux_gpu() {
         true => Some(setup_image(context).map_err(|failure| {
             GpuOff::new(GUEST_NO_IMAGE, format!("The setup image could not be made: {}", failure.0))
         })?),
         false => None,
     };
-    Ok(AmdBoot { maker, card, mode: amd_mode(context, &task.machine), setup_image })
+    Ok(AmdBoot { maker, card, mode, setup_image })
+}
+
+enum ProbeOutcome {
+    Exited(ExitStatus, String),
+    TimedOut,
+}
+
+fn run_virgl_probe(
+    worker_bin: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> io::Result<ProbeOutcome> {
+    let mut command = Command::new(worker_bin);
+    command
+        .env_clear()
+        .args(args)
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let _ = rustix::fs::fcntl_setfl(&stderr, rustix::fs::OFlags::NONBLOCK);
+    let deadline = Instant::now() + timeout;
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 512];
+    let mut eof = false;
+    loop {
+        // Check exit before draining so bytes flushed before exit are captured without waiting
+        // on any grandchild that may still hold stderr open.
+        let status = child.try_wait()?;
+        if !eof {
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let room = VIRGL_PROBE_STDERR_CAP.saturating_sub(captured.len());
+                        captured.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(exit) = status {
+            return Ok(ProbeOutcome::Exited(exit, String::from_utf8_lossy(&captured).into_owned()));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ProbeOutcome::TimedOut);
+        };
+        let slice = remaining.min(Duration::from_millis(50));
+        if !eof {
+            if let Ok(ts) = rustix::event::Timespec::try_from(slice) {
+                let _ = rustix::event::poll(
+                    &mut [rustix::event::PollFd::new(&stderr, rustix::event::PollFlags::IN)],
+                    Some(&ts),
+                );
+            }
+        } else {
+            std::thread::sleep(slice);
+        }
+    }
+}
+
+fn native_virgl_probe(
+    context: &crate::context::Context,
+    worker_bin: &Path,
+    maker: GpuMaker,
+    card: &AmdCard,
+    mode: AmdMode,
+) -> Option<GpuOff> {
+    let args = vec![
+        "--probe".to_owned(),
+        // As the worker itself is started. Without it, it takes an app that is a container's first process for
+        // one that has gone.
+        "--detached".to_owned(),
+        "--render-node".to_owned(),
+        card.render_node.display().to_string(),
+        "--mode".to_owned(),
+        mode.word().to_owned(),
+    ];
+    let env = crate::native_vmm::virgl_worker_env(&context.paths.qemu, worker_bin, maker, mode, None);
+    match run_virgl_probe(worker_bin, &args, &env, VIRGL_PROBE_TIMEOUT) {
+        Ok(ProbeOutcome::Exited(status, _)) if status.success() => None,
+        Ok(ProbeOutcome::Exited(status, stderr)) => {
+            let reason = stderr
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| line.strip_prefix("guesthouse-virgl-worker:").map_or(line, str::trim));
+            let detail = match reason {
+                Some(reason) => format!(
+                    "guesthouse-virgl-worker cannot offer {} GPU on {}: {reason}",
+                    mode.word(),
+                    card.render_node.display()
+                ),
+                None => format!(
+                    "guesthouse-virgl-worker cannot offer {} GPU on {} ({status}).",
+                    mode.word(),
+                    card.render_node.display()
+                ),
+            };
+            Some(GpuOff::new(GUEST_NO_GL, detail))
+        }
+        Ok(ProbeOutcome::TimedOut) => Some(GpuOff::new(
+            GUEST_NO_GL,
+            format!(
+                "guesthouse-virgl-worker did not finish its {} GPU check on {} in time.",
+                mode.word(),
+                card.render_node.display()
+            ),
+        )),
+        Err(error) => Some(GpuOff::new(
+            GUEST_NO_GL,
+            format!("guesthouse-virgl-worker could not run its GPU check: {error}"),
+        )),
+    }
+}
+
+fn native_forwarding_problem(context: &crate::context::Context, allow_list: &Path) -> Option<GpuOff> {
+    let has_worker = find_native_vmm_binaries(&context.paths).is_some_and(|bins| bins.nvfwd_worker.is_some());
+    if !has_worker {
+        return Some(GpuOff::new(
+            GUEST_NO_DEVICE,
+            "guesthouse-nvfwd-worker was not found beside guesthouse-vmm, so this machine has no NVIDIA GPU on the native backend.",
+        ));
+    }
+    (!allow_list.exists()).then(|| {
+        GpuOff::new(
+            GUEST_NO_ALLOW_LIST,
+            format!("{} is missing, so no call could reach the host.", allow_list.display()),
+        )
+    })
 }
 
 fn setup_image(context: &crate::context::Context) -> Result<PathBuf> {
@@ -267,7 +437,12 @@ pub(super) fn jailed(task: &mut Task, plan: VmPlan) -> Result<VmPlan> {
     if !plan.has_forwarded_gpu() && !plan.has_amd_gpu() {
         return Ok(plan);
     }
-    let choice = choose(task.context, &task.machine, &plan, &(task.context.jail_offer)(&plan))?;
+    let probe = if runs_native(&task.machine) {
+        VmPlan { qemu: PathBuf::new(), sound: None, ..plan.clone() }
+    } else {
+        plan.clone()
+    };
+    let choice = choose(task.context, &task.machine, &plan, &(task.context.jail_offer)(&probe))?;
     let jail = match choice.qemu {
         // A raw disk is built on nothing, whatever its guest has it begin with.
         Some(jail) if DiskFormat::of_main(&task.machine) == DiskFormat::Raw => Some(jail),
@@ -482,5 +657,78 @@ mod tests {
         let host = RecordingHost::default();
         let mut task = Task::new(&context, &host, "install", vm);
         assert!(install(&mut task).unwrap_err().0.contains("not an Ubuntu server ISO"));
+    }
+
+    #[test]
+    fn a_native_amd_worker_that_fails_its_probe_starts_without_the_gpu_and_says_why() {
+        use crate::linux::amd::stand_in::fake_render_node;
+        use crate::vmm_backend::{VIRGL_WORKER_BINARY, VmmBackend};
+
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.drm_class = scratch.path("drm");
+        fake_render_node(&scratch, 128, "0000:7c:00.0", "0x1002", 0x13c0);
+        crate::testing::with_native_backend(&scratch, &context);
+
+        let bundled_lib = context.paths.binaries.join("lib");
+        fs::create_dir_all(&bundled_lib).unwrap();
+        fs::write(bundled_lib.join("libvirglrenderer.so.1"), b"").unwrap();
+
+        let record = scratch.path("probe-args.txt");
+        let virgl = context.paths.binaries.join(VIRGL_WORKER_BINARY);
+        let script = format!(
+            "#!/bin/sh\nprintf 'ARGS:%s\\nLD:%s\\nRS:%s\\n' \"$*\" \"$LD_LIBRARY_PATH\" \"$RENDER_SERVER_EXEC_PATH\" > '{}'\n\
+             echo 'guesthouse-virgl-worker: Native requires libvirglrenderer.so.1: missing' >&2\nexit 2\n",
+            record.display()
+        );
+        let fake_virgl = scratch.program("native/guesthouse-virgl-worker", &script);
+        fs::rename(fake_virgl, &virgl).unwrap();
+
+        let vm =
+            Machine { vmm_backend: VmmBackend::Native, amd_gpu: "0000:7c:00.0".into(), ..ubuntu(&context) };
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "start", vm.clone());
+        let boot = gpu_boot(&mut task).unwrap();
+        let UbuntuBoot::NoGpu { reason_file } = boot else {
+            panic!("expected NoGpu when worker probe fails, got: {boot:?}");
+        };
+        assert!(task.error.contains("libvirglrenderer.so.1"), "{}", task.error);
+        let guest_reason = fs::read_to_string(&reason_file).unwrap();
+        assert!(guest_reason.starts_with(GUEST_NO_GL), "{guest_reason}");
+        assert!(!guest_reason.contains('/'), "{guest_reason}");
+
+        let recorded = fs::read_to_string(&record).unwrap();
+        assert!(recorded.contains("--probe"), "{recorded}");
+        assert!(recorded.contains("--mode native"), "{recorded}");
+        assert!(recorded.contains("--render-node /dev/dri/renderD128"), "{recorded}");
+        assert!(!recorded.contains("--sock") && !recorded.contains("--frame-sock"), "{recorded}");
+        assert!(recorded.contains(&format!("LD:{}", bundled_lib.display())), "{recorded}");
+
+        // In Venus mode the probe asks for venus with RENDER_SERVER_EXEC_PATH and succeeds on exit 0.
+        crate::linux::amd::fall_back(&context, &vm, "native failed").unwrap();
+        let ok_script = format!(
+            "#!/bin/sh\nprintf 'ARGS:%s\\nRS:%s\\n' \"$*\" \"$RENDER_SERVER_EXEC_PATH\" > '{}'\nexit 0\n",
+            record.display()
+        );
+        let ok_virgl = scratch.program("native/guesthouse-virgl-worker-ok", &ok_script);
+        fs::rename(ok_virgl, &virgl).unwrap();
+        let mut task = Task::new(&context, &host, "start", vm);
+        let boot = gpu_boot(&mut task).unwrap();
+        let UbuntuBoot::Amd(amd) = boot else { panic!("expected Venus AmdBoot, got: {boot:?}") };
+        assert_eq!(amd.mode, crate::linux::amd::AmdMode::Venus);
+        let recorded = fs::read_to_string(&record).unwrap();
+        assert!(recorded.contains("--probe") && recorded.contains("--mode venus"), "{recorded}");
+        assert!(recorded.contains("/virgl_render_server"), "{recorded}");
+    }
+
+    #[test]
+    fn a_hanging_virgl_worker_probe_times_out_promptly() {
+        let scratch = Scratch::new();
+        let hanging = scratch.program("hanging-virgl", "#!/bin/sh\nexec sleep 30\n");
+        let started = Instant::now();
+        let outcome =
+            run_virgl_probe(&hanging, &["--probe".to_owned()], &[], Duration::from_millis(150)).unwrap();
+        assert!(matches!(outcome, ProbeOutcome::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(3), "elapsed: {:?}", started.elapsed());
     }
 }

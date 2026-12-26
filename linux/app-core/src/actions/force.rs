@@ -24,10 +24,22 @@ fn signal(pid: u32, sent: Signal) {
     }
 }
 
+const OTHER_TASK_WAIT_SECONDS: u64 = 2;
+
 /// Takes over from another task, if given one. For the guest this is a power cut.
 pub(super) fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
-    if let Some(pid) = other.and_then(|text| text.parse().ok()).and_then(Pid::from_raw) {
+    if let Some(raw_pid) = other.and_then(|text| text.parse::<u32>().ok())
+        && raw_pid != std::process::id()
+        && let Some(pid) = Pid::from_raw(raw_pid as i32)
+    {
         let _ = kill_process_group(pid, Signal::TERM);
+        // Let the superseded task exit before sweeping its slot's helpers so it cannot spawn more.
+        let end = task.now() + Duration::from_secs(OTHER_TASK_WAIT_SECONDS);
+        while !crate::process_stat::has_ended(crate::process_stat::read(task.context, raw_pid).as_deref())
+            && task.now() < end
+        {
+            task.sleep(FORCE_POLL);
+        }
     }
     task.step("Turning off the VM");
     let was_up = task.pid().is_some();
@@ -49,6 +61,9 @@ pub(super) fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
     crate::remote_view::end(task.context, None);
     crate::remote_view::sweep_clocks(task.context, &task.machine);
     crate::plugins::end(task.context, None);
+    // Helpers live in their own process groups and survive killing the start task; end them for
+    // every machine kind, not only Windows GPU machines that go on to `release()`.
+    crate::vm_host::end_helpers(task.context);
     if task.machine.has_gpu() { task.host.release() } else { Ok(()) }
 }
 
@@ -61,3 +76,7 @@ pub(super) fn clean_up(task: &mut Task) -> Result<()> {
     }
     task.host.release()
 }
+
+#[cfg(test)]
+#[path = "force_tests.rs"]
+mod tests;

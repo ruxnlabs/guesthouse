@@ -79,7 +79,7 @@ pub const MACHINE_NOTE: &str = "run-machine";
 /// The last run's logs are the only evidence of whatever made someone restart. The note goes along,
 /// so the kept logs still say whose they are. It is the app's own, in its notes folder, as the run
 /// folder is the jailed programs' to write in.
-const LOGS_TO_KEEP: [&str; 3] = [daemon::OUTPUT_FILE, "serial.log", "qemu.log"];
+const LOGS_TO_KEEP: [&str; 4] = [daemon::OUTPUT_FILE, OUTPUT_FILE, "serial.log", "qemu.log"];
 
 /// A new VM hasn't booted yet, whatever an earlier one noted.
 const BOOTS_FILE: &str = "guesthouse-boots";
@@ -178,6 +178,12 @@ impl LocalHost<'_> {
         }
         let _ = vm_in_slot(self.context, None).powerdown();
         self.wait_gone(DRIVE_STOP_SECONDS - alone)
+    }
+
+    /// Ends any passt or native companion helpers left running in this process's slot.
+    pub(super) fn end_helpers(&self) {
+        self.end_passt();
+        self.end_bus_helpers();
     }
 
     /// Presses the power button, and once more if the guest hasn't gone a moment later. That moment is part

@@ -57,6 +57,7 @@ pub(crate) use net::card_problem;
 use ports::allocate_native_forwards;
 use reach::{GuestReach, build_bridge_helper, build_net_helper};
 use serial::serial_log;
+pub(crate) use workers::virgl_worker_env;
 use workers::{
     build_audio_helper, build_fs_helper, build_nvfwd_worker, build_usb_helper, build_virgl_worker,
 };
@@ -124,11 +125,15 @@ pub const BRIDGE_HELPER_SOCKET: &str = "bus-bridge.sock";
 /// Capped stdout/stderr log for a bridge's net helper inside `<run>`.
 pub const BUS_BRIDGE_LOG: &str = "bus-bridge.log";
 
+/// Inherited descriptor number handed to `net-helper --only-through` for writing `<notes>/network-cut`.
+pub(crate) const NET_CUT_FD: RawFd = 14;
+
 pub const AUDIO_HELPER_SOCKET: &str = "bus-audio.sock";
 pub const FS_HELPER_SOCKET: &str = "bus-fs.sock";
 pub const USB_HELPER_SOCKET: &str = "bus-usb.sock";
 pub const NVFWD_WORKER_SOCKET: &str = "nvfwd.sock";
 pub const VIRGL_WORKER_SOCKET: &str = "virgl.sock";
+pub const VIRGL_STATS_SOCKET: &str = "virgl-stats.sock";
 
 /// Capped stdout/stderr logs for companion Linux GPU workers inside `<run>`.
 pub const NVFWD_WORKER_LOG: &str = "nvfwd-worker.log";
@@ -435,6 +440,7 @@ impl NativeVmmLaunchPlan {
                 "Native guesthouse-vmm does not support Android guests; use the QEMU backend.",
             ));
         }
+        crate::native_limits::check_vcpus(plan.cores)?;
         let guest_reach = GuestReach::of(plan)?;
 
         // Fail closed on any `.qcow2` disk or firmware image before allocating ports or planning helpers.
@@ -481,8 +487,9 @@ impl NativeVmmLaunchPlan {
         // Landlock signal scoping for the processes it starts. Never move it into the VMM.
         let fs_share = plan.share.as_deref().filter(|_| host.landlock_abi >= SIGNAL_SCOPE_ABI);
         let fs_enabled = fs_share.is_some();
-        // Windows enables xHCI + USB passthrough by default; Linux/Plain can opt in when helper exists.
-        let usb_enabled = is_windows && binaries.bus_helper.is_some();
+        // Enable xHCI USB passthrough for Windows, Plain, and OwnLinux guests whenever the helper exists.
+        let usb_enabled = binaries.bus_helper.is_some()
+            && (is_windows || matches!(plan.boot, Boot::Plain { .. } | Boot::OwnLinux { .. }));
 
         let needs_mandatory_helper = net_enabled || audio_enabled || fs_enabled;
         if needs_mandatory_helper && binaries.bus_helper.is_none() && !machine.start_without_jail {

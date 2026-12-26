@@ -230,18 +230,20 @@ pub fn port_taken(protocol: Protocol, port: u16) -> bool {
     }
 }
 
-/// What a running QEMU's network is, from its arguments.
+/// What a running VM's network is, from its (or its native net helper's) arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InUse {
     Passt,
-    /// passt, held to one interface that has since gone, so nothing gets out any more.
+    /// Held to one interface that has since gone, so nothing gets out any more.
     Cut,
     Bridge,
     Restricted,
     Slirp,
+    NativeNat,
 }
 
 const SLIRP_NAME: &str = "QEMU's built-in NAT (slirp)";
+const NATIVE_NAT_NAME: &str = "native NAT";
 const CUT: &str = "Its network is cut, as the interface it goes out through went away. \
                    Start the machine again once the interface is back.";
 const SECOND_ADAPTER: &str = "The guest sees a second network adapter, which only Guesthouse uses.";
@@ -260,6 +262,41 @@ pub fn in_use_of(words: &[Vec<u8>]) -> Option<InUse> {
     } else {
         InUse::Slirp
     })
+}
+
+/// What a running native `guesthouse-vmm`'s network really is, from its arguments and its verified
+/// `bus-net.pid` / `bus-bridge.pid` helper arguments.
+pub fn native_in_use_of(
+    vmm_words: &[Vec<u8>],
+    net_words: Option<&[Vec<u8>]>,
+    bridge_words: Option<&[Vec<u8>]>,
+) -> Option<InUse> {
+    let has_flag = |words: &[Vec<u8>], flag: &[u8]| words.iter().any(|word| word == flag);
+    let flag_eq = |words: &[Vec<u8>], flag: &[u8], value: &[u8]| {
+        words.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+    };
+    if bridge_words.is_some()
+        || has_flag(vmm_words, b"--link-net-helper-sock")
+        || vmm_words.windows(2).any(|pair| {
+            pair[0] == b"--net-helper-sock"
+                && pair[1].ends_with(crate::native_vmm::BRIDGE_HELPER_SOCKET.as_bytes())
+        })
+    {
+        return Some(InUse::Bridge);
+    }
+    if let Some(words) = net_words {
+        return Some(if has_flag(words, b"--bridge") || has_flag(words, b"--bridge-interface") {
+            InUse::Bridge
+        } else if flag_eq(words, b"--restrict", b"1") {
+            InUse::Restricted
+        } else {
+            InUse::NativeNat
+        });
+    }
+    if flag_eq(vmm_words, b"--no-net", b"1") {
+        return Some(InUse::Restricted);
+    }
+    crate::processes::is_native_vmm_words(vmm_words).then_some(InUse::NativeNat)
 }
 
 /// What these settings give the guest. `only_through` is the interface everything is held to, or empty.
@@ -289,6 +326,7 @@ pub fn in_use_text(found: Option<InUse>) -> String {
         Some(InUse::Bridge) => "the bridge",
         Some(InUse::Restricted) => "no internet",
         Some(InUse::Slirp) => SLIRP_NAME,
+        Some(InUse::NativeNat) => NATIVE_NAT_NAME,
         None => return String::new(),
     };
     format!("Running now with {name}.")
@@ -398,7 +436,41 @@ mod tests {
         assert_eq!(in_use_of(&words("user,restrict=on")), Some(InUse::Restricted));
         assert_eq!(in_use_of(&words("user,model=e1000e")), Some(InUse::Slirp));
         assert_eq!(in_use_text(None), "");
+        assert_eq!(in_use_text(Some(InUse::NativeNat)), "Running now with native NAT.");
         assert!(in_use_text(Some(InUse::Cut)).contains("Start the machine again"));
+
+        let v = |slice: &[&str]| slice.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+        let vmm = v(&["/bin/guesthouse-vmm", "--net-helper-sock", "/r/bus-net.sock"]);
+        assert_eq!(
+            native_in_use_of(&vmm, Some(&v(&["guesthouse-bus-helper", "net-helper"])), None),
+            Some(InUse::NativeNat)
+        );
+        assert_eq!(
+            native_in_use_of(
+                &vmm,
+                Some(&v(&["guesthouse-bus-helper", "net-helper", "--restrict", "1"])),
+                None
+            ),
+            Some(InUse::Restricted)
+        );
+        assert_eq!(
+            native_in_use_of(
+                &v(&[
+                    "/bin/guesthouse-vmm",
+                    "--net-helper-sock",
+                    "/r/bus-bridge.sock",
+                    "--link-net-helper-sock",
+                    "/r/bus-net.sock"
+                ]),
+                Some(&v(&["guesthouse-bus-helper", "net-helper", "--restrict", "1"])),
+                Some(&v(&["guesthouse-bus-helper", "net-helper", "--bridge", "br0"])),
+            ),
+            Some(InUse::Bridge)
+        );
+        assert_eq!(
+            native_in_use_of(&v(&["/bin/guesthouse-vmm", "--no-net", "1"]), None, None),
+            Some(InUse::Restricted)
+        );
     }
 
     #[test]

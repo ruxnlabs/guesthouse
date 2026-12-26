@@ -47,6 +47,16 @@ const VIRTIO_DISK: &str = "virtio-blk-pci,drive=hd0,bootindex=1";
 /// The scratch disk Windows puts that driver on, read only and empty.
 const SCRATCH_NODE: &str = "scratch";
 
+/// The guest's bus and the global channel, with the window the guest shares with the daemon at `base`. That
+/// is [`window_base`], as the daemon answers for no other address, and a CPU that addresses few bits has no
+/// room for the usual one.
+fn window_devices(base: u64) -> [String; 2] {
+    [
+        format!("vmbus-bridge,mmio-base={base:#x},mmio-size={WINDOW_SIZE:#x}"),
+        format!("gpupv-global,chardev=gpg,instanceid={GLOBAL_INSTANCE},iomem=gpio,iomem-base={base:#x}"),
+    ]
+}
+
 impl VmPlan {
     /// The firmware only offers modes that fit the VGA memory, and with Windows' highestmode boot
     /// option the largest one wins, so this memory size picks the mode.
@@ -222,8 +232,7 @@ impl VmPlan {
     }
 
     fn gpu_arguments(&self) -> Vec<String> {
-        // KVM must be able to map the entire window at the same GPA the daemon uses.
-        let window_base = window_base();
+        let [bus, global] = window_devices(window_base());
         let disc = self.driver_disc.as_ref().or(self.tools_disc.as_ref());
         let tools = disc.map_or_else(String::new, |path| path.display().to_string());
         let mut arguments = Vec::new();
@@ -241,7 +250,7 @@ impl VmPlan {
             "-device",
             "ide-cd,bus=ahci.2,drive=cd1",
             "-device",
-            &format!("vmbus-bridge,mmio-base={window_base:#x},mmio-size={WINDOW_SIZE:#x}"),
+            &bus,
             // Windows keeps its clock on the host's through this. OpenGL needs the two close.
             "-device",
             "hv-timesync",
@@ -254,9 +263,7 @@ impl VmPlan {
                 self.memory_path(Part::Window).display()
             ),
             "-device",
-            &format!(
-                "gpupv-global,chardev=gpg,instanceid={GLOBAL_INSTANCE},iomem=gpio,iomem-base={window_base:#x}"
-            ),
+            &global,
             "-chardev",
             &self.client_socket("gpv", VGPU_SOCKET),
             "-device",
@@ -418,4 +425,35 @@ impl VmPlan {
 
 pub(super) fn words(items: &[&str]) -> Vec<String> {
     items.iter().map(|word| (*word).to_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::Machine;
+    use crate::native_vmm::{vmbus_mmio_base, window_base_for_phys_bits};
+    use crate::slots;
+    use crate::testing::{Scratch, scratch_context};
+
+    #[test]
+    fn the_shared_window_is_inside_what_the_cpu_addresses_and_where_it_always_was_on_a_wide_one() {
+        for (bits, base) in
+            [(39, "0x4000000000"), (40, "0x8000000000"), (41, "0x10000000000"), (52, "0x10000000000")]
+        {
+            let [bus, global] = window_devices(window_base_for_phys_bits(bits));
+            assert_eq!(bus, format!("vmbus-bridge,mmio-base={base},mmio-size=0x1000000000"), "{bits} bits");
+            assert!(global.ends_with(&format!(",iomem=gpio,iomem-base={base}")), "{bits} bits: {global}");
+        }
+    }
+
+    #[test]
+    fn qemu_is_told_the_daemons_window_as_the_native_vmm_is() {
+        let scratch = Scratch::new();
+        let machine = Machine::new("win", "Win", "/m/disk.qcow2", "/m/vars.fd");
+        let plan = VmPlan::new(&scratch_context(&scratch), &machine, Boot::Gpu, slots::first(), 0);
+        let arguments = plan.qemu_arguments();
+        for device in window_devices(vmbus_mmio_base()) {
+            assert!(arguments.contains(&device), "{device}");
+        }
+    }
 }

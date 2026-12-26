@@ -8,7 +8,7 @@
 //! table, where its daemon and QEMU are looked up.
 
 use super::engine_time::{Look, shares};
-use super::fdinfo::{Client, clients_of};
+use super::fdinfo::{Client, clients_of, parse as parse_fdinfo};
 use super::process_table::{machine_part, read_table};
 use super::whole_card::{self, WholeCard};
 use crate::context::Context;
@@ -16,17 +16,30 @@ use crate::daemon::is_own_daemon;
 use crate::gpu_maker::GpuMaker;
 use crate::host_sensors::sensors_file;
 use crate::linux::amd::linux_maker;
-use crate::machine::Machine;
+use crate::machine::{Machine, sorted_names};
+use crate::native_vmm::{NVFWD_PID_FILE, VIRGL_PID_FILE, VIRGL_STATS_SOCKET};
+use crate::own_socket;
+use crate::process_stat;
+use crate::processes::verified_noted_pid;
 use crate::render_cards::render_card;
 use crate::settings::read_setup;
 use crate::setup::cards::normal_address;
 use crate::slots;
+use guesthouse_jail::launch::start_time;
 use guesthouse_sensors::card_processes::ProcessTable;
 use guesthouse_sensors::guest_use::{GuestUse, SharedGuestUse};
 use guesthouse_sensors::{SharedSnapshot, SnapshotReader};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::time::Duration;
+
+const MAX_WORKER_DESCENDANTS: usize = 64;
+const MAX_VIRGL_STATS_BYTES: u64 = 64 * 1024;
+const VIRGL_STATS_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// The card a machine's GPU is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,14 +143,130 @@ fn guest_use(context: &Context, slot: u8) -> Option<GuestUse> {
     file.read().filter(|used| is_own_daemon(context, &used.daemon.to_string(), slot))
 }
 
+fn client_on_card(client: &Client, card: &OnCard) -> bool {
+    match (&client.card, &card.pci) {
+        (Some(theirs), Some(ours)) => theirs == ours,
+        _ => true,
+    }
+}
+
 /// The clients of `card` its processes hold. A client that names no card is the card's, as a
 /// process here only opens the one it was given.
 fn clients(context: &Context, pids: &[u32], card: &OnCard) -> Vec<Client> {
-    let on_card = |client: &Client| match (&client.card, &card.pci) {
-        (Some(theirs), Some(ours)) => theirs == ours,
-        _ => true,
+    pids.iter()
+        .flat_map(|pid| clients_of(&context.processes, *pid))
+        .filter(|client| client_on_card(client, card))
+        .collect()
+}
+
+/// DRM clients reported directly by the slot's non-dumpable `guesthouse-virgl-worker` over its
+/// private `<run>/virgl-stats.sock`, verified by `SO_PEERCRED` against `virgl_pid`.
+fn virgl_stats_clients(context: &Context, slot: u8, virgl_pid: u32, card: &OnCard) -> Vec<Client> {
+    let Some(slot) = slots::all().find(|known| known.number() == slot) else {
+        return Vec::new();
     };
-    pids.iter().flat_map(|pid| clients_of(&context.processes, *pid)).filter(on_card).collect()
+    let path = context.paths.run_folder(slot).join(VIRGL_STATS_SOCKET);
+    let Ok((stream, peer_pid)) = own_socket::connect(&path, own_socket::Full::Refuse) else {
+        return Vec::new();
+    };
+    if peer_pid != virgl_pid {
+        return Vec::new();
+    }
+    let _ = stream.set_read_timeout(Some(VIRGL_STATS_TIMEOUT));
+    let mut raw = Vec::new();
+    if stream.take(MAX_VIRGL_STATS_BYTES).read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&raw)
+        .split("\n\n")
+        .filter_map(parse_fdinfo)
+        .filter(|client| client_on_card(client, card))
+        .collect()
+}
+
+fn ppid_of(stat: &str) -> Option<u32> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn process_uid(processes: &Path, pid: u32) -> Option<u32> {
+    let folder = processes.join(pid.to_string());
+    // `/proc/<pid>/status` stays readable and reports the real/effective UID even when a worker
+    // marked itself non-dumpable (`PR_SET_DUMPABLE=0`), where `/proc/<pid>` is owned by root.
+    if let Ok(status) = fs::read_to_string(folder.join("status"))
+        && let Some(line) = status.lines().find(|line| line.starts_with("Uid:"))
+        && let Some(euid) = line.split_whitespace().nth(2).and_then(|value| value.parse::<u32>().ok())
+    {
+        return Some(euid);
+    }
+    fs::metadata(folder).ok().map(|meta| meta.uid())
+}
+
+/// Verified out-of-process Linux GPU workers (`guesthouse-virgl-worker`, `guesthouse-nvfwd-worker`)
+/// noted for `slot`, plus live same-UID descendants (including Venus's `virgl_render_server` and
+/// its per-context worker grandchildren). Returns `(verified_virgl_pid, all_worker_pids)`.
+fn gpu_worker_pids(context: &Context, slot: u8) -> (Option<u32>, Vec<u32>) {
+    let Some(slot) = slots::all().find(|known| known.number() == slot) else {
+        return (None, Vec::new());
+    };
+    let notes = context.paths.notes_folder(slot);
+    let virgl_pid = verified_noted_pid(&context.processes, &notes.join(VIRGL_PID_FILE));
+    let nvfwd_pid = verified_noted_pid(&context.processes, &notes.join(NVFWD_PID_FILE));
+    let mut found = Vec::new();
+    for pid in virgl_pid.into_iter().chain(nvfwd_pid) {
+        if !found.contains(&pid) {
+            found.push(pid);
+        }
+    }
+    if found.is_empty() {
+        return (virgl_pid, found);
+    }
+
+    let mut queue: VecDeque<(u32, Option<u32>, Option<u64>)> = found
+        .iter()
+        .map(|&pid| {
+            let uid = process_uid(&context.processes, pid);
+            let started = process_stat::read(context, pid).and_then(|stat| start_time(&stat));
+            (pid, uid, started)
+        })
+        .collect();
+
+    let live: Vec<(u32, u32, Option<u32>, Option<u64>)> = sorted_names(&context.processes)
+        .into_iter()
+        .filter_map(|name| {
+            let pid = name.parse::<u32>().ok()?;
+            let stat = process_stat::read(context, pid)?;
+            if process_stat::has_ended(Some(&stat)) {
+                return None;
+            }
+            let ppid = ppid_of(&stat)?;
+            let uid = process_uid(&context.processes, pid);
+            let started = start_time(&stat);
+            Some((pid, ppid, uid, started))
+        })
+        .collect();
+
+    while let Some((parent_pid, parent_uid, parent_started)) = queue.pop_front() {
+        for &(pid, ppid, child_uid, child_started) in &live {
+            if ppid != parent_pid || found.contains(&pid) {
+                continue;
+            }
+            if parent_uid.is_none() || child_uid != parent_uid {
+                continue;
+            }
+            if let (Some(p_start), Some(c_start)) = (parent_started, child_started)
+                && c_start < p_start
+            {
+                continue;
+            }
+            if found.len() >= MAX_WORKER_DESCENDANTS {
+                return (virgl_pid, found);
+            }
+            found.push(pid);
+            queue.push_back((pid, child_uid, child_started));
+        }
+    }
+    (virgl_pid, found)
 }
 
 fn whole(
@@ -197,8 +326,18 @@ fn look_with(
     for one in running {
         let Some(card) = card_of(context, &one.machine) else { continue };
         let video = guest_use(context, one.slot);
-        let pids: Vec<u32> = video.map(|used| used.daemon).into_iter().chain(one.qemu).collect();
-        let now = Look { at, clients: clients(context, &pids, &card) };
+        let mut pids: Vec<u32> = video.map(|used| used.daemon).into_iter().chain(one.qemu).collect();
+        let (virgl_pid, worker_pids) = gpu_worker_pids(context, one.slot);
+        for pid in worker_pids {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        let mut found_clients = clients(context, &pids, &card);
+        if let Some(virgl_pid) = virgl_pid {
+            found_clients.extend(virgl_stats_clients(context, one.slot, virgl_pid, &card));
+        }
+        let now = Look { at, clients: found_clients };
         let engines = before.machines.get(&one.machine.id).and_then(|earlier| shares(earlier, &now));
         let fdinfo_vram = video.is_none().then(|| client_vram_bytes(&now.clients)).flatten();
         looks.machines.insert(one.machine.id.clone(), now);
@@ -526,5 +665,166 @@ mod tests {
         let (second, looks) = look(&context, &running(machine), &looks, Duration::from_secs(2));
         assert!(looks.card_idle.is_empty());
         assert_eq!(second[0].whole, WholeCard::default());
+    }
+
+    fn write_proc_with_ppid(context: &Context, pid: u32, ppid: u32, started: u64, uid: u32) {
+        let folder = context.processes.join(pid.to_string());
+        fs::create_dir_all(&folder).unwrap();
+        let stat =
+            format!("{pid} (worker) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {started} 1 2");
+        fs::write(folder.join("stat"), stat).unwrap();
+        fs::write(folder.join("status"), format!("Name:\tworker\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"))
+            .unwrap();
+    }
+
+    #[test]
+    fn native_virgl_worker_and_its_venus_child_supply_fdinfo_load_and_vram() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        scratch.write(&format!("pci/{CARD}/gpu_busy_percent"), "55\n");
+
+        let mut machine = Machine::new("lin-amd", "Linux AMD", "/d", "/v");
+        machine.kind = Kind::Plain;
+        machine.linux_gpu = true;
+        machine.amd_gpu = CARD.to_owned();
+
+        let virgl_pid = 810;
+        let venus_child = 811;
+        let other_uid_child = 812;
+        write_proc_with_ppid(&context, virgl_pid, 1, 500, 1000);
+        write_proc_with_ppid(&context, venus_child, virgl_pid, 505, 1000);
+        write_proc_with_ppid(&context, other_uid_child, virgl_pid, 506, 2000);
+
+        let notes = context.paths.notes_folder(slots::first());
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(VIRGL_PID_FILE), format!("{virgl_pid} 500\n")).unwrap();
+
+        // The VMM itself (`QEMU`) opens no DRM node; the Venus child holds the amdgpu client.
+        let child_fdinfo = context.processes.join(venus_child.to_string()).join("fdinfo");
+        fs::create_dir_all(&child_fdinfo).unwrap();
+        fs::write(child_fdinfo.join("9"), AMDGPU).unwrap();
+        // A child of another UID must be ignored.
+        let foreign_fdinfo = context.processes.join(other_uid_child.to_string()).join("fdinfo");
+        fs::create_dir_all(&foreign_fdinfo).unwrap();
+        fs::write(foreign_fdinfo.join("9"), AMDGPU.replace("3162", "9999")).unwrap();
+
+        let at = Duration::from_secs(10);
+        let (first, looks) = look(&context, &running(machine.clone()), &Looks::new(), at);
+        assert_eq!(first[0].machines[0].card_bytes, Some(110_504 << 10));
+
+        let busier = AMDGPU.replace("4671345800 ns", "5171345800 ns");
+        fs::write(child_fdinfo.join("9"), busier).unwrap();
+        let (second, _) = look(&context, &running(machine), &looks, at + Duration::from_secs(1));
+        let GpuTime::Engines(engines) = &second[0].machines[0].time else { panic!("expected engines") };
+        assert_eq!(engines["gfx"], 50);
+        assert_eq!(second[0].machines[0].card_bytes, Some(110_504 << 10));
+    }
+
+    #[test]
+    fn native_nvfwd_worker_is_matched_in_nvidia_process_table() {
+        use guesthouse_sensors::card_processes::{Process, Use};
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let (_, ubuntu) = nvidia_machines(&context);
+
+        let nvfwd_pid = 910;
+        write_proc_with_ppid(&context, nvfwd_pid, 1, 700, 1000);
+        let notes = context.paths.notes_folder(slots::number(1));
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(NVFWD_PID_FILE), format!("{nvfwd_pid} 700\n")).unwrap();
+
+        let mut table = super::super::process_table::tests::measured(false);
+        table.processes.push(Process {
+            pid: nvfwd_pid,
+            used: Some(Use { sm: 42, encoder: 5, decoder: 0 }),
+            bytes: Some(2 << 30),
+        });
+
+        let run = vec![Running { machine: ubuntu, slot: 1, qemu: Some(QEMU) }];
+        let (cards, _) = look_with(&context, &run, &Looks::new(), Duration::ZERO, |_| Some(table.clone()));
+        let GpuTime::Engines(engines) = &cards[0].machines[0].time else { panic!("expected engines") };
+        assert_eq!((engines["sm"], engines["enc"]), (42, 5));
+        assert_eq!(cards[0].machines[0].card_bytes, Some(2 << 30));
+    }
+
+    #[test]
+    fn native_virgl_stats_socket_and_venus_grandchild_supply_load_and_vram() {
+        use crate::native_vmm::VIRGL_STATS_SOCKET;
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        scratch.write(&format!("pci/{CARD}/gpu_busy_percent"), "60\n");
+
+        let mut machine = Machine::new("lin-amd-stats", "Linux AMD Stats", "/d", "/v");
+        machine.kind = Kind::Plain;
+        machine.linux_gpu = true;
+        machine.amd_gpu = CARD.to_owned();
+
+        // 1. Worker whose `/proc/<pid>/fdinfo` is missing/unreadable (non-dumpable) serves fdinfo
+        //    over `<run>/virgl-stats.sock`. Use this test's own PID so `SO_PEERCRED` matches.
+        let worker_pid = std::process::id();
+        write_proc_with_ppid(&context, worker_pid, 1, 500, 1000);
+        let notes = context.paths.notes_folder(slots::first());
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(VIRGL_PID_FILE), format!("{worker_pid} 500\n")).unwrap();
+
+        let run_dir = context.paths.run_folder(slots::first());
+        fs::create_dir_all(&run_dir).unwrap();
+        let listener = UnixListener::bind(run_dir.join(VIRGL_STATS_SOCKET)).unwrap();
+        let busier = AMDGPU.replace("4671345800 ns", "5171345800 ns");
+        let server = std::thread::spawn(move || {
+            for payload in [AMDGPU.to_owned(), busier] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(payload.as_bytes()).unwrap();
+            }
+        });
+
+        let at = Duration::from_secs(10);
+        let (first, looks) = look(&context, &running(machine.clone()), &Looks::new(), at);
+        assert_eq!(first[0].machines[0].card_bytes, Some(110_504 << 10));
+        let (second, _) = look(&context, &running(machine.clone()), &looks, at + Duration::from_secs(1));
+        let GpuTime::Engines(engines) = &second[0].machines[0].time else {
+            panic!("expected engines from virgl stats socket, got: {:?}", second[0].machines[0].time);
+        };
+        assert_eq!(engines["gfx"], 50);
+        assert_eq!(second[0].machines[0].card_bytes, Some(110_504 << 10));
+        server.join().unwrap();
+
+        // 2. Venus grandchild under `virgl_render_server` holds the card while worker and server do not.
+        let _ = fs::remove_file(run_dir.join(VIRGL_STATS_SOCKET));
+        let virgl_pid = 820;
+        let render_server = 821;
+        let venus_worker = 822;
+        let foreign_grandchild = 823;
+        let stale_grandchild = 824;
+        write_proc_with_ppid(&context, virgl_pid, 1, 500, 1000);
+        write_proc_with_ppid(&context, render_server, virgl_pid, 505, 1000);
+        write_proc_with_ppid(&context, venus_worker, render_server, 510, 1000);
+        write_proc_with_ppid(&context, foreign_grandchild, render_server, 511, 2000);
+        write_proc_with_ppid(&context, stale_grandchild, render_server, 504, 1000);
+        fs::write(notes.join(VIRGL_PID_FILE), format!("{virgl_pid} 500\n")).unwrap();
+
+        let worker_fdinfo = context.processes.join(venus_worker.to_string()).join("fdinfo");
+        fs::create_dir_all(&worker_fdinfo).unwrap();
+        fs::write(worker_fdinfo.join("11"), AMDGPU).unwrap();
+        for bad in [foreign_grandchild, stale_grandchild] {
+            let dir = context.processes.join(bad.to_string()).join("fdinfo");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("11"), AMDGPU.replace("3162", &bad.to_string())).unwrap();
+        }
+
+        let (first, looks) = look(&context, &running(machine.clone()), &Looks::new(), at);
+        assert_eq!(first[0].machines[0].card_bytes, Some(110_504 << 10));
+        let busier = AMDGPU.replace("4671345800 ns", "5171345800 ns");
+        fs::write(worker_fdinfo.join("11"), busier).unwrap();
+        let (second, _) = look(&context, &running(machine), &looks, at + Duration::from_secs(1));
+        let GpuTime::Engines(engines) = &second[0].machines[0].time else {
+            panic!("expected engines from Venus grandchild, got: {:?}", second[0].machines[0].time);
+        };
+        assert_eq!(engines["gfx"], 50);
+        assert_eq!(second[0].machines[0].card_bytes, Some(110_504 << 10));
     }
 }

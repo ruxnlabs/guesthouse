@@ -30,6 +30,7 @@ mod ubuntu;
 
 pub use agent_controller::{AGENT_V2_CHARDEV, AGENT_V2_PORT_NAME, AGENT_V2_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
+pub(crate) use amd::{mesa_egl, vulkan_manifest_for};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use arguments::XHCI_PORTS;
 pub use clipboard_port::{CLIPBOARD_CHARDEV, CLIPBOARD_PORT_NAME, CLIPBOARD_SOCKET};

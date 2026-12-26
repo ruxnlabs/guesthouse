@@ -1,8 +1,8 @@
 //! How far a native machine's guest may go, and the net helpers that see to it.
 
 use super::{
-    BRIDGE_HELPER_SOCKET, Card, NET_HELPER_SOCKET, NativeForward, NativeHelperKind, NativeHelperSpec, bool01,
-    effective_mac,
+    BRIDGE_HELPER_SOCKET, Card, NET_CUT_FD, NET_HELPER_SOCKET, NativeForward, NativeHelperKind,
+    NativeHelperSpec, bool01, effective_mac,
 };
 use crate::failure::{Failure, Result};
 use crate::network::{self, CONTROL_MAC, DEFAULT_BRIDGE, Mode};
@@ -106,9 +106,12 @@ pub(super) fn build_net_helper(
     match reach {
         GuestReach::Anywhere => {}
         GuestReach::OnlyThrough { interface, ipv6, dns } => {
-            for (flag, value) in
-                [("--only-through", interface.clone()), ("--dns", dns.to_string()), ("--ipv6", bool01(*ipv6))]
-            {
+            for (flag, value) in [
+                ("--only-through", interface.clone()),
+                ("--dns", dns.to_string()),
+                ("--ipv6", bool01(*ipv6)),
+                ("--cut-fd", NET_CUT_FD.to_string()),
+            ] {
                 more.extend([flag.to_owned(), value]);
             }
         }
@@ -247,6 +250,7 @@ mod tests {
             assert_eq!(flag_value(&net.args, "--only-through"), Some("wg0"));
             assert_eq!(flag_value(&net.args, "--dns"), Some("10.64.0.1"));
             assert_eq!(flag_value(&net.args, "--ipv6"), Some(if ipv6 { "1" } else { "0" }));
+            assert_eq!(flag_value(&net.args, "--cut-fd"), Some("14"));
             assert_eq!(flag_value(&net.args, "--host-loopback"), Some("0"));
             assert_eq!(flag_value(&net.args, "--restrict"), None);
             assert_eq!(helper_forwards(net), forward_words(&native));
@@ -258,7 +262,7 @@ mod tests {
         // A plain NAT is told of neither.
         plan.network.only_through = None;
         let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
-        for flag in ["--only-through", "--restrict", "--dns", "--ipv6"] {
+        for flag in ["--only-through", "--restrict", "--dns", "--ipv6", "--cut-fd"] {
             assert_eq!(flag_value(&native.helpers[0].args, flag), None, "{flag}");
         }
     }

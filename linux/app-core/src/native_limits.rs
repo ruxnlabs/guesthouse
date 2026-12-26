@@ -14,6 +14,9 @@ use crate::vmm_backend::{
 };
 use std::path::Path;
 
+/// The native VMM's per-machine vCPU limit (`shared/vmm/src/machine/validate.rs`).
+pub const MAX_VCPUS: u32 = 64;
+
 pub const NO_SNAPSHOTS: &str = "This disk can't hold snapshots, as it is not a file.";
 pub const NO_GROWING: &str = "This disk can't be made larger here, as it is not a file.";
 const NOT_THIS_KIND: &str = "The native backend runs no macOS or Android machines.";
@@ -83,6 +86,27 @@ pub fn new_ubuntu_problem(context: &Context) -> Option<String> {
     check_native(context, &ubuntu).err().map(|refused| refused.0)
 }
 
+/// Refuses a vCPU count above what the native VMM supports before spawning helpers or the VMM.
+pub(crate) fn check_vcpus(vcpus: u32) -> Result<()> {
+    if vcpus > MAX_VCPUS {
+        Err(Failure(format!(
+            "The native backend runs at most {MAX_VCPUS} vCPUs, and this machine asks for {vcpus}. Lower \
+             its cores to {MAX_VCPUS} or fewer, or use the QEMU backend."
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Why the machine's configured CPU count can't start on the native backend. When `entire_cpu` is on,
+/// [`crate::cpu_placement`] caps the live vCPU count at [`MAX_VCPUS`] automatically.
+pub fn vcpu_problem(machine: &Machine) -> Option<String> {
+    if !runs_native(machine) || machine.entire_cpu() {
+        return None;
+    }
+    check_vcpus(machine.cores).err().map(|refused| refused.0)
+}
+
 /// Refuses a machine set to start from a drive of this PC, whose image must not start in its place.
 pub(crate) fn check_start_disk(machine: &Machine) -> Result<()> {
     if machine.starts_from_drive() { Err(Failure::new(NOT_FROM_DRIVE)) } else { Ok(()) }
@@ -97,6 +121,9 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
         return Err(Failure::new(NO_UBUNTU));
     }
     check_start_disk(machine)?;
+    if !machine.entire_cpu() {
+        check_vcpus(machine.cores)?;
+    }
     let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
     if let Some(problem) = linux_gpu_problem(context, machine, &native) {
         return Err(Failure::new(problem));
@@ -198,6 +225,13 @@ mod tests {
         assert_eq!(check_native(&context, &mac).unwrap_err().0, NOT_THIS_KIND);
         let ubuntu = Machine { kind: Kind::Linux, ..machine.clone() };
         assert_eq!(check_native(&context, &ubuntu).unwrap_err().0, NO_UBUNTU);
+        let too_many = Machine { cores: MAX_VCPUS + 1, ..machine.clone() };
+        assert!(check_native(&context, &too_many).unwrap_err().0.contains("at most 64 vCPUs"));
+        assert!(vcpu_problem(&too_many).is_some());
+        let mut full_cpu = too_many.clone();
+        full_cpu.cpu_placement.entire_cpu = true;
+        check_native(&context, &full_cpu).unwrap();
+        assert_eq!(vcpu_problem(&full_cpu), None);
         let mut fedora = context.clone();
         fedora.paths.firmware.code = scratch.write("firmware/CODE.qcow2", b"QFI\xfb");
         assert!(check_native(&fedora, &machine).unwrap_err().0.contains("raw .fd"));

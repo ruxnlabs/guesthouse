@@ -16,6 +16,7 @@ use crate::process_stat::{Seen, has_ended};
 use crate::slots;
 use crate::tasks::{read_task, task_alive, task_path};
 use crate::text::qemu_value;
+use crate::vm_args::SHARE_PROGRAM;
 use crate::vmm_backend::{
     BUS_HELPER_BINARY, LEGACY_KOSM_HELPER_BINARY, NATIVE_VMM_BINARY, NVFWD_WORKER_BINARY, VIRGL_WORKER_BINARY,
 };
@@ -158,8 +159,19 @@ pub fn is_gpu_worker_words(words: &[Vec<u8>]) -> bool {
     is_nvfwd_worker_words(words) || is_virgl_worker_words(words)
 }
 
+fn is_share_program_words(words: &[Vec<u8>]) -> bool {
+    words.first().and_then(|word| program_basename(word)) == Some(SHARE_PROGRAM)
+}
+
 fn is_managed_helper_binary(name: &str) -> bool {
-    matches!(name, BUS_HELPER_BINARY | LEGACY_KOSM_HELPER_BINARY | NVFWD_WORKER_BINARY | VIRGL_WORKER_BINARY)
+    matches!(
+        name,
+        BUS_HELPER_BINARY
+            | LEGACY_KOSM_HELPER_BINARY
+            | NVFWD_WORKER_BINARY
+            | VIRGL_WORKER_BINARY
+            | SHARE_PROGRAM
+    )
 }
 
 fn pids(context: &Context) -> Vec<u32> {
@@ -338,11 +350,14 @@ pub fn bus_helper_pids(context: &Context, slot: Option<Slot>) -> Vec<u32> {
         let Some(words) = process_words(context, pid) else { continue };
         let is_helper = match process_exe_basename(&context.processes, pid) {
             Some(exe) => is_managed_helper_binary(&exe),
-            None => is_bus_helper_words(&words) || is_gpu_worker_words(&words),
+            None => {
+                is_bus_helper_words(&words) || is_gpu_worker_words(&words) || is_share_program_words(&words)
+            }
         };
-        let serves_slot = words
-            .windows(2)
-            .any(|pair| (pair[0] == b"--socket" || pair[0] == b"--sock") && pair[1].starts_with(&prefix));
+        let serves_slot = words.windows(2).any(|pair| {
+            (pair[0] == b"--socket" || pair[0] == b"--sock" || pair[0] == b"--serve")
+                && pair[1].starts_with(&prefix)
+        });
         if is_helper && serves_slot {
             found.insert(pid);
         }
