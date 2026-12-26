@@ -213,7 +213,8 @@ impl<'a> Task<'a> {
     /// Only for the task program: the process that says a step counts as the machine's task until it calls
     /// `finish` or ends.
     pub fn step(&self, text: &str) {
-        println!("{} {} {text}", clock_text(), self.action);
+        // The log is on the host's disk, which can be full, and that must keep no VM from being turned off.
+        let _ = writeln!(std::io::stdout(), "{} {} {text}", clock_text(), self.action);
         #[cfg(test)]
         self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(text.to_owned());
         // A step that can't be written costs the user a line of progress, and the task goes on.
