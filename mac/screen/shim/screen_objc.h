@@ -59,6 +59,7 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
 - (void)setMetalFXEnabled:(BOOL)enabled;
 - (BOOL)metalFXEnabled;
 - (BOOL)metalFXActive;
+- (void)setVsyncEnabled:(BOOL)enabled;
 - (void)updateCursorGlyphWidth:(uint32_t)w height:(uint32_t)h hotX:(uint32_t)hx hotY:(uint32_t)hy bgra:(const uint8_t * _Nullable)pixels bytes:(size_t)len;
 - (void)updateCursorPositionX:(int32_t)x y:(int32_t)y shown:(BOOL)shown;
 - (void)setVrrMinDuration:(double)seconds;
@@ -78,6 +79,7 @@ CAFrameRateRange gh_screen_vrr_frame_rate_range(float maxHz, float preferredHz, 
 
 @interface GHPillView : NSGlassEffectView
 @property (nonatomic, strong) NSUserDefaults *preferences;
+@property (nonatomic, copy, nullable) NSString *machineId;
 - (void)toggleFullscreen;
 @property (nonatomic, assign) GHScreenCallbacks cb;
 - (instancetype)initWithTitle:(nullable NSString *)title callbacks:(GHScreenCallbacks)cb;
@@ -98,7 +100,9 @@ CAFrameRateRange gh_screen_vrr_frame_rate_range(float maxHz, float preferredHz, 
 @end
 
 NSMenu * _Nullable GHAppsDockMenu(void);
+NSMenu *GHAppsBuildMainMenuForTitle(NSString * _Nullable appName);
 NSMenu *GHAppsBuildMainMenu(void);
+NSImage * _Nullable GHScreenDefaultIcon(void);
 BOOL GHAppsActive(void);
 BOOL GHAppWindowFocused(void);
 @class GHScreenView;
@@ -144,6 +148,7 @@ void GHAppsApplicationActiveChanged(BOOL active, GHScreenCallbacks cb);
 @property (nonatomic, strong) NSTextField *viewerLabel;
 - (instancetype)initWithTitle:(nullable NSString *)title callbacks:(GHScreenCallbacks)cb;
 - (void)refreshDirectDisplaySnapshot;
+- (void)emitSizeSettled;
 - (void)setVrrPreferredHz:(float)preferredHz adaptive:(BOOL)adaptive;
 - (void)invalidateWindowResources;
 - (void)readDirectDisplayStateForPictureWidth:(uint32_t)picW height:(uint32_t)picH outState:(GHDirectDisplayState *)outState;

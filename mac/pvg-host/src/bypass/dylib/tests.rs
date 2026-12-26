@@ -17,24 +17,26 @@ fn a_dylib_that_does_not_load_is_not_offered() {
 }
 
 #[test]
-fn hdr10_flags_default_to_v2_and_honor_legacy_opt_in_and_kill_switch() {
-    assert_eq!(hdr10_flags_from_env(None), KOSM_HOST_OWNED_SCANOUT_HDR10_V2);
-    assert_eq!(hdr10_flags_from_env(Some("")), KOSM_HOST_OWNED_SCANOUT_HDR10_V2);
+fn hdr10_flags_follow_host_flag_and_honor_legacy_opt_in_and_kill_switch() {
+    assert_eq!(hdr10_flags_from_env(None, true), KOSM_HOST_OWNED_SCANOUT_HDR10_V2);
+    assert_eq!(hdr10_flags_from_env(Some(""), true), KOSM_HOST_OWNED_SCANOUT_HDR10_V2);
+    assert_eq!(hdr10_flags_from_env(None, false), 0);
+    assert_eq!(hdr10_flags_from_env(Some(""), false), 0);
     assert_eq!(
-        hdr10_flags_from_env(Some("1")),
+        hdr10_flags_from_env(Some("1"), false),
         KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2
     );
     assert_eq!(
-        hdr10_flags_from_env(Some("true")),
+        hdr10_flags_from_env(Some("true"), true),
         KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2
     );
     assert_eq!(
-        hdr10_flags_from_env(Some(" ON ")),
+        hdr10_flags_from_env(Some(" ON "), false),
         KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2
     );
-    assert_eq!(hdr10_flags_from_env(Some("0")), 0);
-    assert_eq!(hdr10_flags_from_env(Some("false")), 0);
-    assert_eq!(hdr10_flags_from_env(Some(" OFF ")), 0);
+    assert_eq!(hdr10_flags_from_env(Some("0"), true), 0);
+    assert_eq!(hdr10_flags_from_env(Some("false"), true), 0);
+    assert_eq!(hdr10_flags_from_env(Some(" OFF "), true), 0);
     assert_ne!(KOSM_HOST_OWNED_SCANOUT_HDR10_V2, KOSM_HOST_OWNED_SCANOUT_ZERO_COPY);
 }
 

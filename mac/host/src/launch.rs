@@ -228,6 +228,8 @@ pub struct Launch {
     /// Preferred VMM backend from `machine.json` (`"auto"` or `"guesthouse-vmm"`; legacy `"qemu"`
     /// loads as `Auto`).
     pub vmm: crate::vmm::VmmPreference,
+    /// Per-VM HDR override (`None` follows Mac display capability, `Some(true)` forces on, `Some(false)` forces off).
+    pub hdr: Option<bool>,
 }
 
 pub(crate) fn share_env(share: &SharedFolder, key: &str, run_dir: &Path) -> Vec<(&'static str, String)> {
@@ -264,7 +266,7 @@ pub fn modes_at_refresh(modes: &[String], refresh_hz: u16) -> Vec<String> {
 /// The arguments for `guesthouse-pvg-host`. The picture goes to the app through the frames it
 /// publishes under the machine's name.
 pub fn host_args(launch: &Launch) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--socket".into(),
         launch.host_socket.display().to_string(),
         "--control".into(),
@@ -273,7 +275,13 @@ pub fn host_args(launch: &Launch) -> Vec<String> {
         launch.frame_name.clone(),
         "--modes".into(),
         launch.modes.join(","),
-    ]
+    ];
+    match launch.hdr {
+        Some(true) => args.extend(["--hdr".into(), "on".into()]),
+        Some(false) => args.extend(["--hdr".into(), "off".into()]),
+        None => {}
+    }
+    args
 }
 
 #[cfg(test)]

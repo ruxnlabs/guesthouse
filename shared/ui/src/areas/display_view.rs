@@ -23,6 +23,7 @@ pub(crate) fn sections(tab: TabId, area: &DisplayArea, cx: &PageCx, out: &mut Ca
     let screen = area.screen.is_some() || area.rate.is_some() || !area.display_rows.is_empty();
     out.put(tab, CardId::Screen, || screen.then(|| display_card(area, cx, &explain)));
     out.put(tab, CardId::Viewer, || area.viewer.as_ref().map(|viewer| card_of(viewer, cx, &explain)));
+    out.put(tab, CardId::ViewerInput, || area.input.as_ref().map(|input| card_of(input, cx, &explain)));
     out.put(tab, CardId::Gpu, || area.gpu.as_ref().map(|gpu| card_of(gpu, cx, &explain)));
     out.put(tab, CardId::GraphicsTuning, || {
         area.graphics.as_ref().map(|graphics| card_of(graphics, cx, &explain))

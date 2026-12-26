@@ -703,6 +703,7 @@ mod tests {
             tpm_socket: None,
             secure_boot: false,
             vmm: VmmPreference::Auto,
+            hdr: None,
         }
     }
 

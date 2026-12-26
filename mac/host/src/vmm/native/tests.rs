@@ -81,6 +81,7 @@ fn linux_desktop_launch() -> Launch {
         tpm_socket: None,
         secure_boot: false,
         vmm: super::super::VmmPreference::Auto,
+        hdr: None,
     }
 }
 

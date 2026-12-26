@@ -142,6 +142,15 @@ void gh_screen_ui_destroy(GHScreenUI *ui) {
     free(ui);
 }
 
+void gh_screen_ui_set_machine_id(GHScreenUI *ui, const char *machine_id) {
+    if (!ui) return;
+    NSString *mid = machine_id ? [NSString stringWithUTF8String:machine_id] : nil;
+    GHScreenView *v = ui->view;
+    void (^apply)(void) = ^{ v.pillView.machineId = mid; };
+    if ([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
 void gh_screen_ui_set_title_subtitle(GHScreenUI *ui, const char *title, const char *subtitle) {
     if (!ui) return;
     NSString *t = title ? [NSString stringWithUTF8String:title] : @"";

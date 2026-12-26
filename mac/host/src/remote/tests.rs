@@ -49,6 +49,7 @@ fn launch() -> Launch {
         tpm_socket: None,
         secure_boot: false,
         vmm: Default::default(),
+        hdr: None,
     }
 }
 

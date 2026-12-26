@@ -305,6 +305,7 @@ mod native_vmm_tests {
             tpm_socket: None,
             secure_boot: false,
             vmm,
+            hdr: None,
         }
     }
 

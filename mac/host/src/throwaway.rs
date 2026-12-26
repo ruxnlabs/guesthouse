@@ -201,6 +201,7 @@ mod tests {
             tpm_socket: None,
             secure_boot: false,
             vmm: Default::default(),
+            hdr: None,
         };
 
         prepare_run(&machine, &mut launch, false).unwrap();

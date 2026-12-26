@@ -31,6 +31,8 @@ pub enum CardId {
     Screen,
     /// Display area: the viewer and its keys.
     Viewer,
+    /// Display area: keyboard remapping and scrolling controls (Mac).
+    ViewerInput,
     /// Display area: window speed, direct frames, DLSS, stream clocks.
     GraphicsTuning,
     /// Storage area: the disk, its size and Grow.
@@ -81,7 +83,7 @@ use CardId::*;
 pub const PLACEMENT: &[(TabId, &[CardId])] = &[
     (TabId::Overview, &[Token]),
     (TabId::Hardware, &[Processor, Gpu, VideoMemory, CardShare, Sound, Printers, Usb]),
-    (TabId::Display, &[Screen, Viewer, GraphicsTuning]),
+    (TabId::Display, &[Screen, Viewer, ViewerInput, GraphicsTuning]),
     (TabId::Storage, &[Disk, Snapshots, VirtualDisks, HostDrives, Disc, Copies]),
     (TabId::Network, &[NetworkMode, Forwards, NetworkAdvanced]),
     (TabId::Sharing, &[Sharing, RemoteView, RemoteAccess, Mcp]),
@@ -123,6 +125,7 @@ pub fn has(m: &MachineVm, card: CardId) -> bool {
         Usb => devices.usb.is_some(),
         Screen => display.screen.is_some() || display.rate.is_some() || !display.display_rows.is_empty(),
         Viewer => display.viewer.is_some(),
+        ViewerInput => display.input.is_some(),
         GraphicsTuning => display.graphics.is_some(),
         Disk => storage.disk.is_some(),
         Snapshots => storage.snapshots.is_some(),

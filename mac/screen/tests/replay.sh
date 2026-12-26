@@ -14,6 +14,7 @@ xcrun clang ${GH_PROBE:-} ${GH_REPLAY_CFLAGS:-} -Wall -Wextra -Werror -g -O1 -fo
     -I"$ROOT/mac/screen/shim" -I"$ROOT/mac/screen/tests" -I"$ROOT/mac/rmframes" \
     "$ROOT/mac/screen/tests/replay.m" \
     "$ROOT/mac/screen/shim/presenter.m" \
+    "$ROOT/mac/screen/shim/identity.m" \
     "$ROOT/mac/screen/shim/pasteboard.m" \
     "$ROOT/mac/screen/shim/window.m" \
     "$ROOT/mac/screen/shim/pill.m" \

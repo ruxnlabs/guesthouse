@@ -26,7 +26,7 @@ use std::process::exit;
 use std::thread;
 use std::time::Duration;
 
-const USAGE: &str = "pvg-host: usage: guesthouse-pvg-host --socket PATH --frames NAME [--control PATH] [--modes WxH@R,...] [--name NAME] [--resume PATH]";
+const USAGE: &str = "pvg-host: usage: guesthouse-pvg-host --socket PATH --frames NAME [--control PATH] [--modes WxH@R,...] [--name NAME] [--resume PATH] [--hdr auto|on|off]";
 
 pub fn main() {
     fake_parent::end_with_parent();
@@ -43,7 +43,7 @@ pub fn main() {
                 value();
                 resumed = true;
             }
-            "--modes" | "--name" => {
+            "--modes" | "--name" | "--hdr" => {
                 value();
             }
             _ => {

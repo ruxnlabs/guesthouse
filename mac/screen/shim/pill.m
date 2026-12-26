@@ -441,6 +441,34 @@
         [((GHScreenView *)self.superview).presenter setMetalFXEnabled:next];
     }
 }
+- (void)toggleMatchWindow:(NSMenuItem *)item {
+    (void)item;
+    if (!self.machineId.length) return;
+    NSString *key = [NSString stringWithFormat:@"screenFollowsWindow.%@", self.machineId];
+    BOOL next = ![self inputBoolForKey:key fallback:YES];
+    [self.preferences setBool:next forKey:key];
+    if ([self.superview isKindOfClass:[GHScreenView class]]) {
+        [(GHScreenView *)self.superview emitSizeSettled];
+    }
+}
+- (void)toggleSharpRetina:(NSMenuItem *)item {
+    (void)item;
+    if (!self.machineId.length) return;
+    NSString *key = [NSString stringWithFormat:@"screenSharp.%@", self.machineId];
+    BOOL next = ![self inputBoolForKey:key fallback:YES];
+    [self.preferences setBool:next forKey:key];
+    if ([self.superview isKindOfClass:[GHScreenView class]]) {
+        [(GHScreenView *)self.superview emitSizeSettled];
+    }
+}
+- (void)toggleVsync:(NSMenuItem *)item {
+    (void)item;
+    BOOL next = ![self inputBoolForKey:@"viewerVsync" fallback:NO];
+    [self.preferences setBool:next forKey:@"viewerVsync"];
+    if ([self.superview isKindOfClass:[GHScreenView class]]) {
+        [((GHScreenView *)self.superview).presenter setVsyncEnabled:next];
+    }
+}
 - (BOOL)inputBoolForKey:(NSString *)key fallback:(BOOL)fallback {
     return ([self.preferences objectForKey:key] != nil) ? [self.preferences boolForKey:key] : fallback;
 }
@@ -530,19 +558,47 @@
     inputRoot.submenu = inputSub;
     [menu addItem:inputRoot];
 
-    NSMenuItem *displayRoot = [[NSMenuItem alloc] initWithTitle:@"Full Screen Display" action:nil keyEquivalent:@""];
-    displayRoot.submenu = [[NSMenu alloc] initWithTitle:displayRoot.title];
+    NSMenuItem *displayMenuRoot = [[NSMenuItem alloc] initWithTitle:@"Display" action:nil keyEquivalent:@""];
+    NSMenu *displaySub = [[NSMenu alloc] initWithTitle:@"Display"];
+    displaySub.autoenablesItems = NO;
+
+    BOOL hasMachine = self.machineId.length > 0;
+    NSString *followsKey = hasMachine ? [NSString stringWithFormat:@"screenFollowsWindow.%@", self.machineId] : nil;
+    NSMenuItem *matchItem = [[NSMenuItem alloc] initWithTitle:@"Match Window Size"
+                                                       action:@selector(toggleMatchWindow:)
+                                                keyEquivalent:@""];
+    matchItem.target = self;
+    matchItem.enabled = hasMachine;
+    matchItem.state = (hasMachine && [self inputBoolForKey:followsKey fallback:YES])
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    [displaySub addItem:matchItem];
+
+    NSString *sharpKey = hasMachine ? [NSString stringWithFormat:@"screenSharp.%@", self.machineId] : nil;
+    NSMenuItem *sharpItem = [[NSMenuItem alloc] initWithTitle:@"Sharp Retina Scaling"
+                                                       action:@selector(toggleSharpRetina:)
+                                                keyEquivalent:@""];
+    sharpItem.target = self;
+    sharpItem.enabled = hasMachine;
+    sharpItem.state = (hasMachine && [self inputBoolForKey:sharpKey fallback:YES])
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    [displaySub addItem:sharpItem];
+
+    [displaySub addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *fsDisplayRoot = [[NSMenuItem alloc] initWithTitle:@"Full Screen Display" action:nil keyEquivalent:@""];
+    fsDisplayRoot.submenu = [[NSMenu alloc] initWithTitle:fsDisplayRoot.title];
     NSString *preferred = [self.preferences stringForKey:@"fullscreenMonitor"] ?: @"";
     NSMutableArray *names = [NSMutableArray arrayWithObject:@""];
     for (NSScreen *screen in NSScreen.screens) [names addObject:screen.localizedName];
     for (NSString *name in names) {
-        NSMenuItem *item = [displayRoot.submenu addItemWithTitle:name.length ? name : @"Current Display"
-                                                         action:@selector(selectDisplay:) keyEquivalent:@""];
+        NSMenuItem *item = [fsDisplayRoot.submenu addItemWithTitle:name.length ? name : @"Current Display"
+                                                            action:@selector(selectDisplay:) keyEquivalent:@""];
         item.target = self;
         item.representedObject = name;
         item.state = [preferred isEqualToString:name] ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    [menu addItem:displayRoot];
+    [displaySub addItem:fsDisplayRoot];
+
     BOOL fxSupported = gh_screen_metalfx_supported();
     NSMenuItem *fxItem = [[NSMenuItem alloc] initWithTitle:@"MetalFX Spatial Upscaling"
                                                     action:@selector(toggleMetalFX:)
@@ -551,18 +607,30 @@
     fxItem.enabled = fxSupported;
     fxItem.state = (fxSupported && [self inputBoolForKey:@"viewerMetalFX" fallback:NO])
         ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:fxItem];
-    NSMenuItem *statsItem = [[NSMenuItem alloc] initWithTitle:@"Performance Overlay" action:@selector(onToggleStats:) keyEquivalent:@""];
-    statsItem.target = self;
-    statsItem.state = _statsOn ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:statsItem];
+    [displaySub addItem:fxItem];
 
     id vrrObj = [self.preferences objectForKey:@"viewerAdaptivePacing"];
     BOOL vrrOn = vrrObj ? [self.preferences boolForKey:@"viewerAdaptivePacing"] : YES;
     NSMenuItem *vrrItem = [[NSMenuItem alloc] initWithTitle:@"Adaptive Refresh (ProMotion VRR)" action:@selector(onToggleAdaptivePacing:) keyEquivalent:@""];
     vrrItem.target = self;
     vrrItem.state = vrrOn ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:vrrItem];
+    [displaySub addItem:vrrItem];
+
+    NSMenuItem *vsyncItem = [[NSMenuItem alloc] initWithTitle:@"VSync"
+                                                       action:@selector(toggleVsync:)
+                                                keyEquivalent:@""];
+    vsyncItem.target = self;
+    vsyncItem.state = [self inputBoolForKey:@"viewerVsync" fallback:NO]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    [displaySub addItem:vsyncItem];
+
+    NSMenuItem *statsItem = [[NSMenuItem alloc] initWithTitle:@"Performance Overlay" action:@selector(onToggleStats:) keyEquivalent:@""];
+    statsItem.target = self;
+    statsItem.state = _statsOn ? NSControlStateValueOn : NSControlStateValueOff;
+    [displaySub addItem:statsItem];
+
+    displayMenuRoot.submenu = displaySub;
+    [menu addItem:displayMenuRoot];
 
     [menu addItem:[NSMenuItem separatorItem]];
 

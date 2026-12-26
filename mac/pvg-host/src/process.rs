@@ -15,6 +15,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 
+/// Per-VM HDR scanout mode requested via `--hdr`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HdrMode {
+    /// Follow whether any online Mac display advertises extended dynamic range (EDR/HDR).
+    #[default]
+    Auto,
+    /// Always advertise HDR10 scanout to the guest.
+    On,
+    /// Force SDR scanout even on HDR-capable displays.
+    Off,
+}
+
 /// What the process is started with.
 pub struct Options {
     /// Where QEMU's forwarding device connects.
@@ -27,6 +39,8 @@ pub struct Options {
     pub frames: Option<String>,
     /// The keeper's socket, for a process that takes the place of one that ended (`keep`).
     pub resume: Option<PathBuf>,
+    /// Per-VM HDR scanout policy (`--hdr auto|on|off`).
+    pub hdr: HdrMode,
 }
 
 /// The frame export's thread, which also holds the display's picture: ended and joined before

@@ -171,6 +171,8 @@ pub struct Bypass {
     epoch: u32,
     /// Whether the guest took the whole display.
     taken: Arc<Taken>,
+    /// Whether HDR10 scanout is enabled for this VM (`--hdr` resolved against host display).
+    hdr_enabled: bool,
 }
 
 /// The control socket's GPU reading is scoped to the guest's active Kosmodrom instance.
@@ -184,7 +186,13 @@ pub fn gpu_busy_reply(kosm: Option<&Bypass>) -> String {
 }
 
 impl Bypass {
-    pub fn new(taker: Taker, memory: GuestMemory, raise: Raise, export: Option<Sender<Shown>>) -> Self {
+    pub fn new(
+        taker: Taker,
+        memory: GuestMemory,
+        raise: Raise,
+        export: Option<Sender<Shown>>,
+        hdr_enabled: bool,
+    ) -> Self {
         let taken = Arc::new(Taken::new());
         Self {
             taken,
@@ -198,6 +206,7 @@ impl Bypass {
             running: None,
             export,
             epoch: 0,
+            hdr_enabled,
         }
     }
 
@@ -262,6 +271,7 @@ impl Bypass {
                 self.epoch,
                 self.export.clone(),
                 Arc::clone(&self.taken),
+                self.hdr_enabled,
             )
             .map(Consumer::Dylib),
             Taker::Stub => {
@@ -379,7 +389,7 @@ mod tests {
         kblock.word(12).expect("kring_size").store(KRING_SIZE, Ordering::Relaxed);
 
         let devpage = memory::Window::new(&memory, DEV_PAGE, 0x4000).expect("devpage window");
-        let mut bypass = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None);
+        let mut bypass = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None, true);
         let (doorbell, _guest) = UnixStream::pair().unwrap();
         doorbell.set_nonblocking(true).unwrap();
         bypass.doorbell(doorbell.into());
@@ -428,7 +438,7 @@ mod tests {
         }
 
         let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 0x1_0000);
-        let mut bypass = Bypass::new(Taker::Stub, memory.clone(), Arc::new(|| {}), None);
+        let mut bypass = Bypass::new(Taker::Stub, memory.clone(), Arc::new(|| {}), None, true);
         bypass.running =
             Some(Consumer::Dylib(dylib::Running::for_clock_test(memory, noop_stop, Some(record_clock))));
 
@@ -442,7 +452,7 @@ mod tests {
     fn hostmem_gpa_updates_live_and_resets_on_device_reset() {
         let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 0x1_0000);
         let hostmem = HostMem::for_test(0x1_0000);
-        let mut bypass = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None);
+        let mut bypass = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None, true);
 
         // GPA received before set_hostmem is applied when hostmem attaches.
         bypass.message(&wire_message(11, 0x80_0000_0000, 0x1_0000, 0)).unwrap();
@@ -474,7 +484,7 @@ mod tests {
         }
 
         let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 0x1_0000);
-        let mut bypass = Bypass::new(Taker::Stub, memory.clone(), Arc::new(|| {}), None);
+        let mut bypass = Bypass::new(Taker::Stub, memory.clone(), Arc::new(|| {}), None, true);
         bypass.running = Some(Consumer::Dylib(dylib::Running::for_clock_test(memory, record_stop, None)));
         bypass.taken.set(true);
         assert!(bypass.display_taken());
