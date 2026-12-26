@@ -84,8 +84,8 @@ impl GuestEnd {
             return Err(refused("no QEMU answers in the slot"));
         };
         let started_with = fs::read(self.processes.join(format!("{}/cmdline", answered.0)))?;
-        let mut words = started_with.split(|byte| *byte == 0);
-        if words.any(|word| crate::processes::opens_disk(word, &self.machine)) {
+        let words: Vec<&[u8]> = started_with.split(|byte| *byte == 0).collect();
+        if crate::processes::words_run_machine(&words, &self.machine) {
             Ok(answered)
         } else {
             Err(refused("the slot's QEMU runs another machine"))
@@ -408,6 +408,25 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let _qemu = act_as_qemu(&context, &other, None, &[(AGENT, port)]);
+        assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(1)).is_err());
+        assert!(listener.accept().is_err(), "no connection was made");
+    }
+
+    #[test]
+    fn a_machine_that_has_this_ones_disk_as_an_extra_one_is_not_connected_to() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let (vm, other) = (machine(&context, "vm"), machine(&context, "other"));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _qemu = act_as_qemu(&context, &other, None, &[(AGENT, port)]);
+        let disk = |name: &str, disk: &str| {
+            json!({"node-name": name, "file": {"driver": "file", "filename": disk}}).to_string()
+        };
+        let words = ["qemu", "-blockdev", &disk("hd0", &other.disk), "-blockdev", &disk("extra1", &vm.disk)];
+        let cmdline = context.processes.join(format!("{}/cmdline", std::process::id()));
+        fs::write(cmdline, words.join("\0")).unwrap();
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(1)).is_err());
         assert!(listener.accept().is_err(), "no connection was made");
     }

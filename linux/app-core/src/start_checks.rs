@@ -198,7 +198,9 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let others = other_machines(context);
     let own_disks = disks_in_use(machine);
     let disk_in_use =
-        own_disks.iter().any(|disk| others.iter().any(|other| disks_in_use(other).contains(disk)));
+        own_disks.iter().any(|disk| others.iter().any(|other| disks_in_use(other).contains(disk)))
+            || (!machine.starts_from_drive()
+                && crate::processes::another_has_its_disk(context, machine, Some(context.slot)));
     let drive_problems = drive_problems(context, machine, &OtherMachines::from_running(&others));
     let slot_taken = qemu_pid(context, None).is_some().then(|| no_slot_text(context));
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);

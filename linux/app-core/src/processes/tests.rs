@@ -506,3 +506,56 @@ fn gpu_workers_require_verified_note_exe_or_cmdline_never_bare_comm() {
     std::os::unix::fs::symlink(&spoof_note, notes1.join(VIRGL_PID_FILE)).unwrap();
     assert_eq!(bus_helper_pids(&context, Some(slots::number(1))), vec![509]);
 }
+
+/// `other` runs in slot 1 with `lent`'s disk as its extra one. Neither is saved, as where another library has them.
+#[test]
+fn a_vm_is_only_the_machines_whose_disk_it_starts_from() {
+    use crate::duplicate::{DISK_IN_USE, removal_problem};
+    use crate::machine::{ExtraDisk, Kind};
+    use crate::tasks::{State, status};
+    use crate::vm_args::{Boot, VmPlan};
+
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.cpus = crate::host::stand_in::fake_cpus(&scratch, "cpus", &[32768; 16]);
+    let slot = slots::number(1);
+    let machine = |id: &str| Machine {
+        kind: Kind::Plain,
+        ..Machine::new(id, id, &format!("/m/{id}.raw"), &format!("/m/{id}.fd"))
+    };
+    let lent = machine("lent");
+    let other = Machine { extra_disks: vec![ExtraDisk::attached(lent.disk.clone())], ..machine("other") };
+
+    let plan = VmPlan::new(&context, &other, Boot::Plain { iso: String::new() }, slot, 0);
+    let mut qemu = vec![context.paths.qemu.display().to_string()];
+    qemu.extend(plan.qemu_arguments());
+    let socket = context.paths.run_folder(slot).join(VMM_CONTROL_SOCKET).display().to_string();
+    let native = |main: [&str; 2]| {
+        [
+            "/usr/libexec/guesthouse/guesthouse-vmm",
+            "--vmm-sock",
+            &socket,
+            main[0],
+            main[1],
+            "--disk",
+            &lent.disk,
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    let spec = r#"{"path":"/m/other.raw","controller":"nvme","cow":"auto","flush":"none","scratch_fd":7}"#;
+    for words in [qemu, native(["--disk", &other.disk]), native(["--disk-spec", spec])] {
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        fake_process(&context, 70, &words, &[], "");
+        assert_eq!(running_machine(&context, &other).map(|(_, vm)| vm.seen.pid), Some(70), "{words:?}");
+        assert!(running_machine(&context, &lent).is_none(), "{words:?}");
+        assert_eq!(status(&context, &other).state, State::Running, "{words:?}");
+        assert_eq!(status(&context, &lent).state, State::Off, "{words:?}");
+
+        // It is off, and its disk is still not free to be deleted, switched to the other backend or started from.
+        assert_eq!(removal_problem(&context, &lent).unwrap().0, DISK_IN_USE);
+        assert_eq!(crate::backend_switch::check_off(&context, &lent).unwrap_err().0, DISK_IN_USE);
+        let problems = crate::start_checks::start_problems(&context, &lent).unwrap();
+        assert!(problems.iter().any(|problem| problem.contains("This machine is running.")), "{problems:?}");
+    }
+}

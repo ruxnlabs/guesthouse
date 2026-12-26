@@ -80,7 +80,7 @@ const SECTOR_BYTES: u64 = 512;
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 /// How qemu-img ends when somebody else's locks are on a disk.
 const HELD_BY_QEMU: &str = "Is another process using the image";
-pub(crate) const DISK_IN_USE: &str = "Its disk is in use by a VM this app didn't start. Stop that VM first.";
+pub(crate) const DISK_IN_USE: &str = "Its disk is in use by a VM. Stop that VM first.";
 
 /// What a copy is to be, before anything is made.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,6 +191,9 @@ pub(crate) fn removal_problem(context: &Context, machine: &Machine) -> Option<Fa
     let current = status(context, machine);
     let busy = current.state != State::Off || current.busy;
     busy.then(|| Failure::new(SHUT_DOWN_FIRST))
+        .or_else(|| {
+            crate::processes::another_has_its_disk(context, machine, None).then(|| Failure::new(DISK_IN_USE))
+        })
         .or_else(|| disk_in_use(&machine.disk, DiskFormat::of_main(machine), DISK_IN_USE))
 }
 
