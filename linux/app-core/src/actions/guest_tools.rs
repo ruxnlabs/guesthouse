@@ -85,7 +85,30 @@ pub(super) fn keep_guest_tools(task: &mut Task) -> bool {
         Outcome::Newer(has) => Some(has.clone()),
         _ => None,
     };
+    if matches!(outcome, Outcome::Current | Outcome::Newer(_)) {
+        note_agent_v2(task);
+    }
     matches!(outcome, Outcome::Current)
+}
+
+/// Notes that this machine's Windows answers sealed agent requests, once its tools are settled,
+/// the switch is enabled, this is not a throwaway run, and a direct sealed `'up'` check succeeds.
+fn note_agent_v2(task: &Task) {
+    if task.machine.throwaway || !crate::agent_link::switch_is_on() {
+        return;
+    }
+    let mark = crate::agent_link::mark_file(task.context, &task.machine);
+    if fs::symlink_metadata(&mark).is_ok_and(|meta| meta.is_file()) {
+        return;
+    }
+    let said = task.context.ask_guest_sealed(&task.machine, "'up'", QUESTION_SECONDS, None);
+    if !said.lines().any(|line| line.trim() == "up") {
+        log(task, "the agent did not answer a sealed request, so the sealed note was not written");
+        return;
+    }
+    if let Err(error) = crate::agent_link::write_mark(task.context, &task.machine) {
+        log(task, &format!("the sealed note could not be written: {error}"));
+    }
 }
 
 fn bring_tools(task: &Task) -> Outcome {

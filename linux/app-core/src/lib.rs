@@ -19,6 +19,7 @@ pub mod account;
 pub mod actions;
 pub mod agent;
 pub mod agent_broker;
+pub mod agent_link;
 pub mod android_setup;
 pub mod app_windows;
 pub mod auto_snapshot;

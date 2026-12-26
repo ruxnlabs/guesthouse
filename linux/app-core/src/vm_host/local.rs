@@ -439,7 +439,12 @@ impl LocalHost<'_> {
 
     /// Asks the processes themselves, and not `/proc`. Just after a spawn returns, `/proc` can show a
     /// new QEMU with no words at all, and on a busy PC that lasts long enough to look like it's gone.
-    fn wait_for_agent(&self, machine: &Machine, qemu: &mut Child, daemon: &mut Child) -> Result<()> {
+    pub(super) fn wait_for_agent(
+        &self,
+        machine: &Machine,
+        qemu: &mut Child,
+        daemon: &mut Child,
+    ) -> Result<()> {
         for _ in 0..AGENT_ATTEMPTS {
             if self.context.ask_guest(machine, AGENT_UP_SCRIPT, AGENT_ANSWER_SECONDS, None).contains("up") {
                 return Ok(());
@@ -454,7 +459,7 @@ impl LocalHost<'_> {
             }
             self.context.clock.sleep(AGENT_RETRY);
         }
-        Err(Failure::new("The VM did not start: the agent never answered."))
+        Err(Failure(crate::agent_link::silent_agent_message(self.context, machine)))
     }
 
     fn daemons(&self) -> Vec<u32> {

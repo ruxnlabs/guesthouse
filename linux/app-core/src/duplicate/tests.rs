@@ -938,3 +938,31 @@ fn a_disk_that_does_not_answer_is_not_waited_for_and_may_be_in_use() {
     let refused = in_use_by(&looked, "/far/disk.qcow2", DISK_IN_USE).unwrap().0;
     assert!(refused.contains("/far/disk.qcow2") && refused.contains("doesn't answer"), "{refused}");
 }
+
+#[test]
+fn a_copy_keeps_the_sealed_agent_note_for_its_disk_and_snapshots() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let source = create(&context, &new_plain(&scratch, "Sealed", "")).unwrap();
+    crate::agent_link::write_mark(&context, &source).unwrap();
+    let host = RecordingHost::default();
+    let mut snap_task = Task::new(&context, &host, "take_snapshot", source.clone());
+    crate::snapshots::take_snapshot(&mut snap_task, "Marked").unwrap();
+    let tag = crate::snapshots::list_snapshots(&context, &source)[0].tag.clone();
+
+    let copy = copy_called(&context, &source, "Sealed Copy").unwrap();
+    for path in [
+        crate::agent_link::mark_file(&context, &copy),
+        copy.folder(&context).join(format!("snapshots/{tag}.state/agent-v2")),
+    ] {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{}", path.display());
+        assert_eq!(meta.mode() & 0o777, 0o600, "{}", path.display());
+    }
+
+    // A throwaway copy also keeps `agent-v2` in its clean notes.
+    let mut task = Task::new(&context, &host, DUPLICATE_TASK, source.clone());
+    duplicate(&mut task, "Sealed Throwaway", true, false).unwrap();
+    let throwaway = load(&context, "sealed-throwaway").unwrap();
+    assert!(throwaway.folder(&context).join("throwaway-clean/agent-v2").is_file());
+}

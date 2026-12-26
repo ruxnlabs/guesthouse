@@ -1,15 +1,36 @@
-use super::door::{Door, End, LINE_TIME, Line, MOST_WAITING, has_token, read_line};
+use super::door::{
+    Accepted, Door, End, First, LINE_TIME, Line, MOST_WAITING, has_token, read_first, read_line,
+};
+use super::hvsock::{
+    AF_HYPERV, HV_GUID_PARENT, HV_GUID_ZERO, HvGuid, SERVICE_GUID, SERVICE_PORT, SockaddrHv, is_parent_peer,
+    port_service,
+};
 use super::shell::{Shell, answer_in};
 use super::turn::Way;
 use super::*;
+use guesthouse_agent_link_core::{
+    Answer, Error as LinkError, HostSession, MAX_ANSWER_BYTES, MAX_SCRIPT_BYTES, WORD_RUN, format_host_hello,
+    read_guest_hello,
+};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{JoinHandle, sleep, spawn};
 
 pub(super) const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const TOKEN_V2_NEW: &str = "fedcba9876543210fedcba9876543210";
 const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+fn next_nonce() -> Option<String> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    Some(format!("{n:032x}"))
+}
+
+fn no_nonce() -> Option<String> {
+    None
+}
 
 fn parse(words: &[&str]) -> Result<Options, String> {
     Options::parse(&words.iter().map(|&word| word.to_owned()).collect::<Vec<_>>())
@@ -218,21 +239,37 @@ fn way(is_other: &AtomicBool) -> Way {
 
 impl Agent {
     fn start(host: IpAddr, line_time: Duration) -> Self {
+        Self::start_with(host, line_time, TOKEN, next_nonce)
+    }
+
+    fn start_with(
+        host: IpAddr,
+        line_time: Duration,
+        initial_token: &str,
+        nonce: fn() -> Option<String>,
+    ) -> Self {
         let folder = Folder::new();
+        let token = Token::read(&folder.file("token.txt", format!("{initial_token}\r\n"))).unwrap();
         let listener = TcpListener::bind((HERE, 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let door = Door::open(listener, host, folder.token(), line_time).unwrap();
+        let door = Door::open(listener, host, token, line_time, nonce).unwrap();
         let is_other = Arc::new(AtomicBool::new(false));
         let (token_file, other) = (folder.0.join("token.txt"), Arc::clone(&is_other));
         let run = move |script: &str| match script {
             "exit" => None,
+            "empty" => Some(String::new()),
             "long" => Some("x".repeat(20 << 20)),
+            "over 4m utf8" => Some(format!("a{}", "é".repeat(2 << 20))),
             "slow" => {
                 sleep(Duration::from_millis(700));
                 Some(script.to_owned())
             }
             "new token" => {
                 fs::write(&token_file, "new").unwrap();
+                Some("changed".into())
+            }
+            "new token v2" => {
+                fs::write(&token_file, TOKEN_V2_NEW).unwrap();
                 Some("changed".into())
             }
             _ => Some(script.to_owned()),
@@ -541,4 +578,346 @@ fn a_connection_with_frames_has_no_end_of_its_own_and_keeps_the_agent() {
     assert_eq!(agent.ask(TOKEN, "a"), "a");
     drop(stream);
     assert_eq!(agent.serving.join().unwrap(), End::Changed);
+}
+
+fn sealed_handshake(stream: &mut TcpStream, token: &str) -> Result<HostSession, LinkError> {
+    let h = next_nonce().unwrap();
+    let line1 = format_host_hello(&h).unwrap();
+    stream.write_all(line1.as_bytes()).map_err(LinkError::Io)?;
+    let line2 = match read_guest_hello(stream) {
+        Ok(line) => line,
+        Err(guesthouse_agent_link_core::ReadHelloError::EmptyClose) => return Err(LinkError::UnexpectedEof),
+        Err(guesthouse_agent_link_core::ReadHelloError::Other(err)) => return Err(err),
+    };
+    HostSession::verify(token.as_bytes(), &h, &line2)
+}
+
+fn sealed_ask(agent: &Agent, token: &str, script: &str) -> Result<Answer, LinkError> {
+    let mut stream = agent.connect();
+    let session = sealed_handshake(&mut stream, token)?;
+    let opener = session.send_run(&mut stream, script.as_bytes())?;
+    opener.open_answer(&mut stream)
+}
+
+#[test]
+fn read_first_recognizes_sealed_opening_and_rejects_trailing_bytes() {
+    let folder = Folder::new();
+    let token = folder.token();
+    let line = format!("gh-agent-2 {TOKEN}\n");
+    assert!(
+        matches!(read_first(&mut line.as_bytes(), &token, Accepted::Any), Some(First::Sealed(got)) if got == line.as_bytes())
+    );
+    assert!(matches!(
+        read_first(&mut Slow(line.as_bytes()), &token, Accepted::Any),
+        Some(First::Sealed(got)) if got == line.as_bytes()
+    ));
+    assert!(matches!(
+        read_first(&mut Slow(line.as_bytes()), &token, Accepted::SealedOnly),
+        Some(First::Sealed(got)) if got == line.as_bytes()
+    ));
+    let with_extra = format!("{line}extra");
+    assert!(
+        read_first(&mut with_extra.as_bytes(), &token, Accepted::Any).is_none(),
+        "bytes after line 1 end are rejected"
+    );
+    let too_long = format!("gh-agent-2 {}\n", "a".repeat(200));
+    assert!(read_first(&mut too_long.as_bytes(), &token, Accepted::Any).is_none());
+
+    // SealedOnly rejects legacy lines immediately without accepting them.
+    let legacy = format!("{TOKEN} YQ==\n");
+    assert!(read_first(&mut legacy.as_bytes(), &token, Accepted::SealedOnly).is_none());
+    assert!(read_first(&mut Slow(legacy.as_bytes()), &token, Accepted::SealedOnly).is_none());
+    assert!(read_first(&mut b"gh-agent-2\n".as_slice(), &token, Accepted::SealedOnly).is_none());
+}
+
+#[test]
+fn sealed_requests_answer_truncate_and_refuse_wrong_tokens() {
+    let agent = Agent::start(HERE, LINE_TIME);
+
+    // UTF-8 request and answer, plus a multi-MiB script.
+    match sealed_ask(&agent, TOKEN, "é ✓").unwrap() {
+        Answer::Said(bytes) => assert_eq!(String::from_utf8(bytes).unwrap(), "é ✓"),
+        Answer::Failed => panic!("expected said"),
+    }
+    let long = "ü".repeat(2 << 20);
+    match sealed_ask(&agent, TOKEN, &long).unwrap() {
+        Answer::Said(bytes) => assert_eq!(String::from_utf8(bytes).unwrap(), long),
+        Answer::Failed => panic!("expected said"),
+    }
+
+    // Empty output is `said 0`, whereas PowerShell exiting is `failed 0`.
+    match sealed_ask(&agent, TOKEN, "empty").unwrap() {
+        Answer::Said(bytes) => assert!(bytes.is_empty()),
+        Answer::Failed => panic!("empty output must be said 0, not failed"),
+    }
+    assert!(matches!(sealed_ask(&agent, TOKEN, "exit").unwrap(), Answer::Failed));
+
+    // Wrong token is caught at line 2 proof verification.
+    let wrong = TOKEN.replace('f', "e");
+    assert!(matches!(sealed_ask(&agent, &wrong, "'up'"), Err(LinkError::BadProof)));
+
+    // Truncation at 4 MiB happens on a UTF-8 character boundary.
+    match sealed_ask(&agent, TOKEN, "over 4m utf8").unwrap() {
+        Answer::Said(bytes) => {
+            assert_eq!(bytes.len(), MAX_ANSWER_BYTES - 1, "must not cut through 2-byte char");
+            let text = String::from_utf8(bytes).expect("truncated answer must be valid UTF-8");
+            assert!(text.starts_with("aé") && text.ends_with('é'));
+        }
+        Answer::Failed => panic!("expected truncated said"),
+    }
+
+    // Trailing bytes after line 1 or CRLF close silently without line 2.
+    let mut stream = agent.connect();
+    stream.write_all(format!("gh-agent-2 {TOKEN}\nmore").as_bytes()).unwrap();
+    assert_eq!(rest(stream), "");
+    let mut stream = agent.connect();
+    stream.write_all(format!("gh-agent-2 {TOKEN}\r\n").as_bytes()).unwrap();
+    assert_eq!(rest(stream), "");
+
+    // Short token (< 32 bytes) or missing nonce closes sealed connections.
+    let short_agent = Agent::start_with(HERE, LINE_TIME, "short", next_nonce);
+    assert!(matches!(sealed_ask(&short_agent, TOKEN, "a"), Err(LinkError::UnexpectedEof)));
+    assert_eq!(short_agent.ask("short", "a"), "a", "legacy still works with short token");
+
+    let no_rng = Agent::start_with(HERE, LINE_TIME, TOKEN, no_nonce);
+    assert!(matches!(sealed_ask(&no_rng, TOKEN, "a"), Err(LinkError::UnexpectedEof)));
+}
+
+#[test]
+fn sealed_token_rotation_matches_legacy_semantics() {
+    let agent = Agent::start(HERE, LINE_TIME);
+
+    let send_queued = |script: &str| {
+        let mut stream = agent.connect();
+        let session = sealed_handshake(&mut stream, TOKEN).unwrap();
+        let opener = session.send_run(&mut stream, script.as_bytes()).unwrap();
+        (stream, opener)
+    };
+
+    let (mut slow_s, slow_o) = send_queued("slow");
+    sleep(Duration::from_millis(100));
+    let (mut change_s, change_o) = send_queued("new token v2");
+    sleep(Duration::from_millis(100));
+    let (mut late_s, late_o) = send_queued("late");
+
+    match slow_o.open_answer(&mut slow_s).unwrap() {
+        Answer::Said(b) => assert_eq!(b, b"slow"),
+        Answer::Failed => panic!("slow should succeed"),
+    }
+    match change_o.open_answer(&mut change_s).unwrap() {
+        Answer::Said(b) => assert_eq!(b, b"changed"),
+        Answer::Failed => panic!("change answer must be sealed with the old token"),
+    }
+    assert!(
+        matches!(late_o.open_answer(&mut late_s).unwrap(), Answer::Failed),
+        "queued request authenticated under the old token must fail after rotation"
+    );
+
+    match sealed_ask(&agent, TOKEN_V2_NEW, "a").unwrap() {
+        Answer::Said(b) => assert_eq!(b, b"a"),
+        Answer::Failed => panic!("new token must work immediately"),
+    }
+    assert!(matches!(sealed_ask(&agent, TOKEN, "a"), Err(LinkError::BadProof)));
+
+    fs::remove_file(agent.folder.0.join("token.txt")).unwrap();
+    match sealed_ask(&agent, TOKEN_V2_NEW, "a").unwrap() {
+        Answer::Said(b) => assert_eq!(b, b"a"),
+        Answer::Failed => panic!("last token stays in force if file is gone"),
+    }
+}
+
+#[test]
+fn sealed_head_with_48_mib_and_bad_mac_closes_immediately_without_reading_body() {
+    let agent = Agent::start(HERE, LINE_TIME);
+    let mut stream = agent.connect();
+    let _session = sealed_handshake(&mut stream, TOKEN).unwrap();
+    let bad_mac = "0".repeat(64);
+    let head = format!("{WORD_RUN} {MAX_SCRIPT_BYTES} {bad_mac}\n");
+    stream.write_all(head.as_bytes()).unwrap();
+
+    // Do NOT send any body bytes and do NOT shut down writes; the guest must reject the header
+    // immediately and close the socket well before LINE_TIME.
+    let begun = Instant::now();
+    let mut buf = [0u8; 16];
+    let read = stream.read(&mut buf);
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "guest waited instead of rejecting at header: {:?}",
+        begun.elapsed()
+    );
+    assert!(matches!(read, Ok(0) | Err(_)), "expected immediate close, got {read:?}");
+}
+
+#[test]
+fn sealed_trickling_in_every_stage_ends_at_line_time() {
+    let line_time = Duration::from_millis(400);
+    let agent = Agent::start(HERE, line_time);
+
+    // Stage 1: trickling line 1.
+    let mut s1 = agent.connect();
+    let begun = Instant::now();
+    let mut w1 = s1.try_clone().unwrap();
+    let t1 = spawn(move || {
+        for byte in b"gh-agent-2 0123456789abcdef0123456789abcdef\n" {
+            if w1.write_all(&[*byte]).is_err() {
+                break;
+            }
+            sleep(Duration::from_millis(80));
+        }
+    });
+    let mut out = Vec::new();
+    let _ = s1.read_to_end(&mut out);
+    assert!(out.is_empty() && begun.elapsed() < Duration::from_secs(3), "stage 1: {:?}", begun.elapsed());
+    t1.join().unwrap();
+
+    // Stage 2: trickling frame header after line 2.
+    let mut s2 = agent.connect();
+    let _session = sealed_handshake(&mut s2, TOKEN).unwrap();
+    let begun = Instant::now();
+    let mut w2 = s2.try_clone().unwrap();
+    let t2 = spawn(move || {
+        while begun.elapsed() < Duration::from_secs(4) && w2.write_all(b"r").is_ok() {
+            sleep(Duration::from_millis(60));
+        }
+    });
+    let mut out = Vec::new();
+    let _ = s2.read_to_end(&mut out);
+    assert!(out.is_empty() && begun.elapsed() < Duration::from_secs(3), "stage 2: {:?}", begun.elapsed());
+    t2.join().unwrap();
+
+    // Stage 3: valid head sent, then trickling body bytes.
+    let mut s3 = agent.connect();
+    let session = sealed_handshake(&mut s3, TOKEN).unwrap();
+    let mut wire = Vec::new();
+    let _opener = session.send_run(&mut wire, &[b'z'; 200]).unwrap();
+    let head_end = wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+    s3.write_all(&wire[..head_end]).unwrap();
+    let rest_wire = wire[head_end..].to_vec();
+    let begun = Instant::now();
+    let mut w3 = s3.try_clone().unwrap();
+    let t3 = spawn(move || {
+        for &byte in &rest_wire {
+            if w3.write_all(&[byte]).is_err() || begun.elapsed() >= Duration::from_secs(4) {
+                break;
+            }
+            sleep(Duration::from_millis(60));
+        }
+    });
+    let mut out = Vec::new();
+    let _ = s3.read_to_end(&mut out);
+    assert!(out.is_empty() && begun.elapsed() < Duration::from_secs(3), "stage 3: {:?}", begun.elapsed());
+    t3.join().unwrap();
+}
+
+#[test]
+fn silent_callers_do_not_evict_a_sealed_caller_after_valid_head() {
+    let agent = Agent::start(HERE, LINE_TIME);
+    let mut stream = agent.connect();
+    let session = sealed_handshake(&mut stream, TOKEN).unwrap();
+    let script = "after-valid-head-".repeat(10);
+    let mut wire = Vec::new();
+    let opener = session.send_run(&mut wire, script.as_bytes()).unwrap();
+    let head_end = wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+
+    // Send only the authenticated header and give the guest a moment to promote the caller.
+    stream.write_all(&wire[..head_end]).unwrap();
+    sleep(Duration::from_millis(150));
+
+    // Flood all waiting slots with silent callers; they must not evict our verified upload,
+    // and marking the program as changed must not stop the agent mid-receive.
+    let _silent: Vec<TcpStream> = (0..MOST_WAITING + 2).map(|_| agent.connect()).collect();
+    agent.is_other.store(true, Ordering::Relaxed);
+    sleep(Duration::from_millis(200));
+    assert!(!agent.serving.is_finished(), "agent must not exit while receiving a verified request");
+
+    // Now finish sending the body and tag; the request must still succeed.
+    stream.write_all(&wire[head_end..]).unwrap();
+    match opener.open_answer(&mut stream).unwrap() {
+        Answer::Said(bytes) => assert_eq!(String::from_utf8(bytes).unwrap(), script),
+        Answer::Failed => panic!("verified upload should have completed"),
+    }
+}
+
+#[test]
+fn sealed_entry_serves_sealed_requests_and_refuses_legacy() {
+    let folder = Folder::new();
+    let token = folder.token();
+    let tcp = TcpListener::bind((HERE, 0)).unwrap();
+    let door = Door::open(tcp, HERE, token, LINE_TIME, next_nonce).unwrap();
+    let entry = door.sealed_entry();
+
+    // Second listener stands in for the Hyper-V socket feeding into `Door::sealed_entry`.
+    let second = TcpListener::bind((HERE, 0)).unwrap();
+    let second_addr = second.local_addr().unwrap();
+    let feeder = spawn(move || {
+        for stream in second.incoming().flatten() {
+            if entry.is_closed() {
+                break;
+            }
+            entry.accept(stream);
+        }
+    });
+
+    let is_other = Arc::new(AtomicBool::new(false));
+    let other = Arc::clone(&is_other);
+    let serving =
+        spawn(move || door.serve(|script| Some(format!("hv:{script}")), || other.load(Ordering::Relaxed)));
+
+    // 1. Sealed request through the second entry succeeds.
+    let mut stream = TcpStream::connect(second_addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let session = sealed_handshake(&mut stream, TOKEN).unwrap();
+    let opener = session.send_run(&mut stream, "é ok".as_bytes()).unwrap();
+    match opener.open_answer(&mut stream).unwrap() {
+        Answer::Said(bytes) => assert_eq!(String::from_utf8(bytes).unwrap(), "hv:é ok"),
+        Answer::Failed => panic!("sealed request via second entry must succeed"),
+    }
+
+    // 2. Legacy request with the valid token through the second entry is rejected immediately.
+    let mut legacy = TcpStream::connect(second_addr).unwrap();
+    legacy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    writeln!(legacy, "{TOKEN} {}", base64_encode(b"'up'")).unwrap();
+    assert_eq!(rest(legacy), "", "second entry must never accept legacy lines");
+
+    is_other.store(true, Ordering::Relaxed);
+    assert_eq!(serving.join().unwrap(), End::Changed);
+    let _ = TcpStream::connect(second_addr);
+    feeder.join().unwrap();
+}
+
+#[test]
+fn hvsock_service_guid_and_parent_peer_filter_match_spec() {
+    assert_eq!(SERVICE_PORT, 8765);
+    assert_eq!(
+        SERVICE_GUID,
+        HvGuid {
+            data1: 0x0000_223d,
+            data2: 0xfacb,
+            data3: 0x11e6,
+            data4: [0xbd, 0x58, 0x64, 0x00, 0x6a, 0x79, 0x86, 0xd3],
+        }
+    );
+    assert_eq!(port_service(8765), SERVICE_GUID);
+
+    let full = size_of::<SockaddrHv>() as i32;
+    let parent =
+        SockaddrHv { family: AF_HYPERV, reserved: 0, vm_id: HV_GUID_PARENT, service_id: SERVICE_GUID };
+    assert!(is_parent_peer(&parent, full));
+    assert!(!is_parent_peer(&parent, full - 1), "truncated address must be rejected");
+
+    let wrong_family = SockaddrHv { family: 2, ..parent };
+    assert!(!is_parent_peer(&wrong_family, full));
+
+    let zero_peer = SockaddrHv { vm_id: HV_GUID_ZERO, ..parent };
+    assert!(!is_parent_peer(&zero_peer, full));
+
+    // HV_GUID_LOOPBACK = e0e16197-dd56-4a10-9195-5ee7a155a838
+    let loopback_guid = HvGuid {
+        data1: 0xe0e1_6197,
+        data2: 0xdd56,
+        data3: 0x4a10,
+        data4: [0x91, 0x95, 0x5e, 0xe7, 0xa1, 0x55, 0xa8, 0x38],
+    };
+    let loopback_peer = SockaddrHv { vm_id: loopback_guid, ..parent };
+    assert!(!is_parent_peer(&loopback_peer, full), "local loopback peer must be rejected");
 }

@@ -16,17 +16,18 @@
 
 use guesthouse_basics::text::base64_encode;
 use std::fs;
-use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 mod door;
+mod hvsock;
 #[cfg(windows)]
 pub mod leave;
 #[cfg(test)]
 mod leaving_tests;
+mod sealed;
 mod shell;
 #[cfg(test)]
 mod tests;
@@ -121,12 +122,6 @@ fn token_in(file: &Path) -> Option<String> {
     let text = String::from_utf8(fs::read(file).ok()?).ok()?;
     let token = text.trim_matches(|letter: char| letter.is_whitespace() || letter == '\u{feff}');
     (!token.is_empty()).then(|| token.to_owned())
-}
-
-/// Whether two texts are the same, in a time that tells nothing of where they differ.
-fn is_same(given: &[u8], wanted: &[u8]) -> bool {
-    let differ = given.iter().zip(wanted).fold(0, |differ, (a, b)| black_box(differ | (a ^ b)));
-    given.len() == wanted.len() && differ == 0
 }
 
 /// Text as PowerShell's `-EncodedCommand` takes it: Base64 of its UTF-16, the low byte first.

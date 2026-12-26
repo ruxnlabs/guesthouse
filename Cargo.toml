@@ -40,6 +40,7 @@ members = [
 default-members = [
     "shared/account",
     "shared/agent-broker",
+    "shared/agent-link",
     "shared/agent-proto",
     "shared/answers",
     "linux/app-core",
@@ -152,6 +153,7 @@ guesthouse-host-windows = { path = "windows/host" }
 guesthouse-remote-view-core = { path = "shared/remote-view" }
 guesthouse-report-core = { path = "shared/report" }
 guesthouse-basics = { path = "shared/basics" }
+guesthouse-agent-link-core = { path = "shared/agent-link" }
 guesthouse-account-core = { path = "shared/account" }
 guesthouse-agent-broker = { path = "shared/agent-broker" }
 guesthouse-agent-proto = { path = "shared/agent-proto" }

@@ -63,6 +63,8 @@ guesthouse-backend-nvidia.workspace = true
 guesthouse-update-check.workspace = true
 # Small pieces every host shares that belong to no one subject.
 guesthouse-basics.workspace = true
+# Sealed agent messages and shared HMAC-SHA256 helper proofs.
+guesthouse-agent-link-core.workspace = true
 # Which names and passwords a guest's account takes, the rules every host shares.
 guesthouse-account-core.workspace = true
 # The building blocks of a guest's unattended install, as each host has them.

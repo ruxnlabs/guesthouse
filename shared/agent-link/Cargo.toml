@@ -1,0 +1,19 @@
+[package]
+name = "guesthouse-agent-link-core"
+description = "The sealed message framing and mutual token proof shared by the Linux host and the Windows guest's agent and helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[dependencies]
+# ChaCha20 (RFC 8439) for encrypting each request and answer under a one-use session key.
+chacha20 = { version = "0.10", default-features = false, features = ["cipher"] }
+# HMAC-SHA256 for mutual token proofs, session key derivation and frame authentication.
+hmac = "0.13"
+# SHA-256 underneath HMAC-SHA256.
+sha2 = "0.11"
+
+[lints]
+workspace = true

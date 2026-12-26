@@ -39,7 +39,12 @@ pub struct GuestEnd {
     pub monitor: PathBuf,
     /// Where processes and sockets are read from: `/proc`, or a test's stand-in.
     processes: PathBuf,
+    log_file: PathBuf,
     machine: Machine,
+    /// How `TcpAgent` speaks to the agent on this end; other ports leave this unused.
+    agent_mode: crate::agent_link::AgentMode,
+    /// Whether `hv-agent.sock` may be tried before TCP: only for a marked machine on `SealedOnly`.
+    try_hvsock: bool,
 }
 
 fn refused(why: &str) -> io::Error {
@@ -53,18 +58,54 @@ impl GuestEnd {
             guest_port,
             monitor: context.run_folder(slot).join(MAIN_SOCKET),
             processes: context.processes.clone(),
+            log_file: context.paths.log_file(),
             machine: machine.clone(),
+            agent_mode: crate::agent_link::AgentMode::Legacy,
+            try_hvsock: false,
         }
     }
 
     /// The machine's agent.
     pub fn agent(context: &Context, machine: &Machine, slot: Option<Slot>) -> Self {
-        Self::new(context, machine, slot, crate::network::GUEST_AGENT_PORT)
+        let mut end = Self::new(context, machine, slot, crate::network::GUEST_AGENT_PORT);
+        let mode = crate::agent_link::mode_for(context, machine);
+        end.agent_mode = mode;
+        end.try_hvsock = mode == crate::agent_link::AgentMode::SealedOnly;
+        end
+    }
+
+    /// The machine's agent, strictly on `gh-agent-2` over TCP with no fallback.
+    pub(crate) fn agent_sealed(context: &Context, machine: &Machine, slot: Option<Slot>) -> Self {
+        let mut end = Self::new(context, machine, slot, crate::network::GUEST_AGENT_PORT);
+        end.agent_mode = crate::agent_link::AgentMode::SealedOnly;
+        end
+    }
+
+    pub(crate) fn agent_mode(&self) -> crate::agent_link::AgentMode {
+        self.agent_mode
+    }
+
+    pub(crate) fn try_hvsock(&self) -> bool {
+        self.try_hvsock
+    }
+
+    pub(crate) fn machine_id(&self) -> &str {
+        &self.machine.id
+    }
+
+    pub(crate) fn write_log(&self, text: &str) {
+        let _ = crate::log::write_log_to(&self.log_file, text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_agent_mode(mut self, mode: crate::agent_link::AgentMode) -> Self {
+        self.agent_mode = mode;
+        self.try_hvsock = mode == crate::agent_link::AgentMode::SealedOnly;
+        self
     }
 
     /// The pid of the slot's QEMU or native VMM running this machine's disk.
-    #[cfg(test)]
-    fn vm_pid(&self) -> io::Result<u32> {
+    pub(crate) fn vm_pid(&self) -> io::Result<u32> {
         self.ask_qemu(&Command::bare("query-chardev")).map(|(pid, _)| pid)
     }
 

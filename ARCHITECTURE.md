@@ -35,6 +35,7 @@ A crate's folder name drops its host's word (`windows/app` is `app-windows`'s fo
 | Crate | Its job |
 |---|---|
 | `basics` | Small pieces every host shares that belong to no one subject, each a value in and a value out or a plain file, moved from a host as they were and still reachable at their old paths there. Its package is `guesthouse-basics`. |
+| `agent-link` | The sealed message framing and mutual token proof shared by the Linux host and the Windows guest's agent and helpers: HMAC-SHA256 proofs, one-use session keys, and authenticated ChaCha20 frames, with no sockets and no random source. Its package is `guesthouse-agent-link-core`. |
 | `transport` | The byte stream from QEMU: frames, packet kinds, guest page ranges. |
 | `messages` | What the guest's messages look like, and how to write the answers. No state, no decisions. |
 | `sensors` | The host card's newest readings, each process's part of an NVIDIA card, and each guest's video memory by its daemon's books, in small files any process of the user can read. |
