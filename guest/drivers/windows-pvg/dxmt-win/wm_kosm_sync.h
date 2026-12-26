@@ -91,4 +91,19 @@ static inline void wm_kosm_fill_show_wait(struct kosm_k_show_wait *rec, uint32_t
 	rec->wait_open_serial = wait_open_serial;
 }
 
+static inline void wm_kosm_fill_surface_region_flags(bool imported, uint32_t surface_handle,
+						     uint64_t surface_token, uint32_t *flags_out,
+						     uint32_t *handle_out, uint64_t *token_out)
+{
+	if (imported) {
+		*flags_out = KOSM_REGION_IMPORTED;
+		*handle_out = 0;
+		*token_out = surface_token;
+	} else {
+		*flags_out = 0;
+		*handle_out = surface_handle;
+		*token_out = 0;
+	}
+}
+
 #endif

@@ -12,6 +12,8 @@
 #define MAX_STREAM_CHUNKS_INIT   16u
 #define MAX_INLINE_RECS_INIT     32u
 #define MAX_SYNC_RECS_INIT       16u
+#define WM_KOSM_CB_MAX_SURFACES  16u
+#define WM_KOSM_BLIT_TRACK_MAX   16u
 
 struct kosm_stream_chunk {
 	uint32_t region;
@@ -55,6 +57,12 @@ struct wm_kosm_cb {
 	uint32_t *multi_waiting;
 	uint32_t multi_total;
 
+	// Shared display surfaces read/written by this command buffer (published at commit).
+	uint64_t surf_reads[WM_KOSM_CB_MAX_SURFACES];
+	unsigned surf_read_count;
+	uint64_t surf_writes[WM_KOSM_CB_MAX_SURFACES];
+	unsigned surf_write_count;
+
 	obj_handle_t open_encoder;
 	uint64_t commit_no;
 	uint32_t pending_for_render;
@@ -84,6 +92,10 @@ struct wm_kosm_enc {
 	uint32_t op_count;
 	uint32_t sub_ops;
 	uint32_t multi_ops;	// prepares among them, which need no order
+	uint32_t blit_written[WM_KOSM_BLIT_TRACK_MAX];
+	uint8_t blit_written_count;
+	bool blit_written_overflow;
+	bool compute_had_barrier;
 
 	uint32_t rt_formats[KOSM_MAX_COLOR];
 	uint64_t vs_base[KOSM_ARG_MAX_BUFFERS];
@@ -109,6 +121,8 @@ struct wm_kosm_enc {
 };
 
 void wm_kosm_fail_cb(struct wm_kosm_cb *cb, const char *why);
+void wm_kosm_cb_note_surface(struct wm_kosm_cb *cb, uint64_t token, bool is_write);
+uint64_t wm_kosm_tex_surface_token(obj_handle_t tex_h);
 void *wm_kosm_stream_emit(struct wm_kosm_cb *cb, uint32_t bytes);
 
 // Keep the zero fill next to the fixed-size record stores. This lets the

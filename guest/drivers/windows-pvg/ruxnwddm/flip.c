@@ -671,7 +671,7 @@ NTSTATUS ruxnwddm_check_primary_plane(const HANDLE adapter, DXGKARG_CHECKMULTIPL
 
 	args->ReturnInfo.Value = 0;
 	args->Supported = FALSE;
-	if (!kosm_hdr10_scanout(a) || args->PostCompositionCount || args->PlaneCount != 1 || !args->ppPlanes)
+	if (args->PostCompositionCount || args->PlaneCount != 1 || !args->ppPlanes)
 		return STATUS_SUCCESS;
 	plane = args->ppPlanes[0];
 	if (!plane || plane->LayerIndex || plane->VidPnSourceId != RUXNWDDM_SOURCE_ID)
@@ -680,11 +680,14 @@ NTSTATUS ruxnwddm_check_primary_plane(const HANDLE adapter, DXGKARG_CHECKMULTIPL
 	if (!al || !al->surface || !primary_plane_geometry(al, &plane->PlaneAttributes))
 		return STATUS_SUCCESS;
 	if (al->surface->format == PVG_FORMAT_RGHA)
-		args->Supported = plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+		args->Supported = kosm_fp16_scanout(a) &&
+			plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
 	else if (al->surface->format == PVG_FORMAT_RGB10 || al->surface->format == PVG_FORMAT_BGR10)
-		args->Supported = a->output_pq && plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+		args->Supported = kosm_hdr10_scanout(a) && a->output_pq &&
+			plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 	else if (al->surface->format == PVG_FORMAT_BGRA)
-		args->Supported = !a->output_pq && plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+		args->Supported = !a->output_pq &&
+			plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 	return STATUS_SUCCESS;
 }
 

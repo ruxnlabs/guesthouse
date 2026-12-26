@@ -177,9 +177,23 @@ static void APIENTRY check_handle_sizes(D3D10DDI_HDEVICE h, UINT *count, D3D11DD
 
 // A managed primary may flip straight to the host only when the allocation
 // actually names the exported surface. Companion textures need a blit.
+static BOOL flip_surface_common(const UMD_RESOURCE *r)
+{
+	return r && r->allocation && r->surface_token && !r->display && r->samples <= 1;
+}
+
+static BOOL sdr_flip_surface(const UMD_RESOURCE *r)
+{
+	if (!flip_surface_common(r))
+		return FALSE;
+	return r->format == DXGI_FORMAT_B8G8R8A8_UNORM || r->format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+	       r->format == DXGI_FORMAT_B8G8R8A8_TYPELESS || r->format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+	       r->format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB || r->format == DXGI_FORMAT_B8G8R8X8_TYPELESS;
+}
+
 static BOOL hdr_flip_surface(const UMD_RESOURCE *r)
 {
-	if (!r || !r->allocation || !r->surface_token || r->display || r->samples > 1)
+	if (!flip_surface_common(r))
 		return FALSE;
 	return r->format == DXGI_FORMAT_R16G16B16A16_FLOAT || r->format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
 	       r->format == DXGI_FORMAT_R10G10B10A2_UNORM || r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS;
@@ -189,9 +203,12 @@ static void APIENTRY check_direct_flip(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE a,
 				       D3D10DDI_HRESOURCE b, UINT flags, BOOL *supported)
 {
 	const UMD_RESOURCE *app = a.pDrvPrivate, *desktop = b.pDrvPrivate;
+	BOOL same_size = app && desktop && app->width == desktop->width && app->height == desktop->height;
+
 	UNREFERENCED_PARAMETER(h);
-	*supported = !flags && umd_inner_hdr10() && hdr_flip_surface(app) && hdr_flip_surface(desktop) &&
-		app->width == desktop->width && app->height == desktop->height;
+	*supported = !flags && same_size &&
+		((sdr_flip_surface(app) && sdr_flip_surface(desktop)) ||
+		 (umd_inner_hdr10() && hdr_flip_surface(app) && hdr_flip_surface(desktop)));
 }
 
 // Take snapshots so that a process which exits without destroying its

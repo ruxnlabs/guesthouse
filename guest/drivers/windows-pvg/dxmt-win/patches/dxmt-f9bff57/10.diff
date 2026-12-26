@@ -111,7 +111,7 @@ index 187df0b..446e0a9 100644
  
  constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
 +#ifdef DXMT_PVG
-+constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x800000; // 8MB, see kStagingBlockSize
++constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB, see kStagingBlockSize
 +#else
  constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
 +#endif
@@ -127,8 +127,8 @@ index 5c92d92..ecf9b76 100644
  namespace dxmt {
  
 +#ifdef DXMT_PVG
-+// A buffer object of ruxnpvg is at most 16 MiB of contiguous guest memory.
-+constexpr size_t kStagingBlockSize = 0x800000; // 8MB
++// Kosmodrom KOSM_REGION_PAGES supports 32 MiB staging blocks, cutting chunk flushes.
++constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
 +#else
  constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
 +#endif

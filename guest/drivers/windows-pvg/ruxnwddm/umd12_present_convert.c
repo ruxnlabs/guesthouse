@@ -52,9 +52,13 @@ static struct umd12_blt_dst blt_dsts[UMD12_BLT_CACHE];
 static struct umd12_blt_hint blt_hints[UMD12_BLT_CACHE];
 static ULONG blt_clock;
 static UINT blt_desc_slot;
+#define UMD12_BLT_PSO_CACHE	4
+
 static UMD12_DEVICE *blt_made_for;
 static ID3D12RootSignature *blt_root;
-static ID3D12PipelineState *blt_pso;
+static DXGI_FORMAT blt_pso_fmts[UMD12_BLT_PSO_CACHE];
+static ID3D12PipelineState *blt_psos[UMD12_BLT_PSO_CACHE];
+static UINT blt_pso_count;
 static ID3D12DescriptorHeap *blt_srv_heap, *blt_rtv_heap;
 
 static UMD12_DEVICE *made_for;
@@ -348,7 +352,7 @@ static void set_barrier(D3D12_RESOURCE_BARRIER *b, ID3D12Resource *res,
 	b->Transition.StateAfter = after;
 }
 
-static BOOL make_blt_pipeline(UMD12_DEVICE *dev)
+static ID3D12PipelineState *make_blt_pipeline(UMD12_DEVICE *dev, DXGI_FORMAT dst_fmt)
 {
 	D3D12_DESCRIPTOR_RANGE1 range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
 					  D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0 };
@@ -361,69 +365,90 @@ static BOOL make_blt_pipeline(UMD12_DEVICE *dev)
 	D3D12_DESCRIPTOR_HEAP_DESC rh = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, UMD12_BLT_CACHE,
 					  D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
 	ID3DBlob *blob = NULL;
-	HRESULT hr;
+	ID3D12PipelineState *pso = NULL;
+	DXGI_FORMAT rtv_fmt = (DXGI_FORMAT)concrete_blt_format(dst_fmt);
+	HRESULT hr = S_OK;
+	UINT i;
 
-	if (blt_made_for == dev && blt_pso)
-		return TRUE;
-	blt_made_for = dev;
-	umd_zero(params, sizeof(params));
-	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-	params[0].Constants.ShaderRegister = 0;
-	params[0].Constants.Num32BitValues = 4;
-	params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-	params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	params[1].DescriptorTable.NumDescriptorRanges = 1;
-	params[1].DescriptorTable.pDescriptorRanges = &range;
-	params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-	umd_zero(&samp, sizeof(samp));
-	samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-	samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-	samp.MaxLOD = D3D12_FLOAT32_MAX;
-	samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-	umd_zero(&vd, sizeof(vd));
-	vd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-	vd.Desc_1_1.NumParameters = 2;
-	vd.Desc_1_1.pParameters = params;
-	vd.Desc_1_1.NumStaticSamplers = 1;
-	vd.Desc_1_1.pStaticSamplers = &samp;
-	hr = umd12_inner_serialize_rootsig(&vd, &blob);
-	if (SUCCEEDED(hr) && blob) {
-		hr = ID3D12Device_CreateRootSignature(dev->inner, 1, ID3D10Blob_GetBufferPointer(blob),
-						      ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature,
-						      (void **)&blt_root);
-		ID3D10Blob_Release(blob);
+	if (blt_made_for != dev) {
+		blt_made_for = dev;
+		blt_root = NULL;
+		blt_srv_heap = NULL;
+		blt_rtv_heap = NULL;
+		blt_pso_count = 0;
+		umd_zero(blt_pso_fmts, sizeof(blt_pso_fmts));
+		umd_zero(blt_psos, sizeof(blt_psos));
 	}
-	if (SUCCEEDED(hr)) {
-		umd_zero(&gd, sizeof(gd));
-		gd.pRootSignature = blt_root;
-		gd.VS.pShaderBytecode = g_blt_vs_dxbc;
-		gd.VS.BytecodeLength = sizeof(g_blt_vs_dxbc);
-		gd.PS.pShaderBytecode = g_blt_ps_dxbc;
-		gd.PS.BytecodeLength = sizeof(g_blt_ps_dxbc);
-		gd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-		gd.SampleMask = 0xffffffffu;
-		gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-		gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-		gd.RasterizerState.DepthClipEnable = TRUE;
-		gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-		gd.NumRenderTargets = 1;
-		gd.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
-		gd.SampleDesc.Count = 1;
-		hr = ID3D12Device_CreateGraphicsPipelineState(dev->inner, &gd, &IID_ID3D12PipelineState,
-							      (void **)&blt_pso);
+	if (!blt_root) {
+		umd_zero(params, sizeof(params));
+		params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		params[0].Constants.ShaderRegister = 0;
+		params[0].Constants.Num32BitValues = 4;
+		params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+		params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		params[1].DescriptorTable.NumDescriptorRanges = 1;
+		params[1].DescriptorTable.pDescriptorRanges = &range;
+		params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		umd_zero(&samp, sizeof(samp));
+		samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+		samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		samp.MaxLOD = D3D12_FLOAT32_MAX;
+		samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		umd_zero(&vd, sizeof(vd));
+		vd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+		vd.Desc_1_1.NumParameters = 2;
+		vd.Desc_1_1.pParameters = params;
+		vd.Desc_1_1.NumStaticSamplers = 1;
+		vd.Desc_1_1.pStaticSamplers = &samp;
+		hr = umd12_inner_serialize_rootsig(&vd, &blob);
+		if (SUCCEEDED(hr) && blob) {
+			hr = ID3D12Device_CreateRootSignature(dev->inner, 1, ID3D10Blob_GetBufferPointer(blob),
+							      ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature,
+							      (void **)&blt_root);
+			ID3D10Blob_Release(blob);
+		}
+		if (SUCCEEDED(hr))
+			hr = ID3D12Device_CreateDescriptorHeap(dev->inner, &sh, &IID_ID3D12DescriptorHeap,
+							       (void **)&blt_srv_heap);
+		if (SUCCEEDED(hr))
+			hr = ID3D12Device_CreateDescriptorHeap(dev->inner, &rh, &IID_ID3D12DescriptorHeap,
+							       (void **)&blt_rtv_heap);
+		if (FAILED(hr) || !blt_root || !blt_srv_heap || !blt_rtv_heap) {
+			umd_logf("umd12 FAIL blt root/heaps hr=%x", (ULONG64)(ULONG)hr);
+			blt_root = NULL;
+			return NULL;
+		}
 	}
-	if (SUCCEEDED(hr))
-		hr = ID3D12Device_CreateDescriptorHeap(dev->inner, &sh, &IID_ID3D12DescriptorHeap,
-						       (void **)&blt_srv_heap);
-	if (SUCCEEDED(hr))
-		hr = ID3D12Device_CreateDescriptorHeap(dev->inner, &rh, &IID_ID3D12DescriptorHeap,
-						       (void **)&blt_rtv_heap);
-	if (FAILED(hr)) {
-		umd_logf("umd12 FAIL blt pipeline hr=%x", (ULONG64)(ULONG)hr);
-		blt_pso = NULL;
-		return FALSE;
+	for (i = 0; i < blt_pso_count; i++) {
+		if (blt_pso_fmts[i] == rtv_fmt && blt_psos[i])
+			return blt_psos[i];
 	}
-	return TRUE;
+	umd_zero(&gd, sizeof(gd));
+	gd.pRootSignature = blt_root;
+	gd.VS.pShaderBytecode = g_blt_vs_dxbc;
+	gd.VS.BytecodeLength = sizeof(g_blt_vs_dxbc);
+	gd.PS.pShaderBytecode = g_blt_ps_dxbc;
+	gd.PS.BytecodeLength = sizeof(g_blt_ps_dxbc);
+	gd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gd.SampleMask = 0xffffffffu;
+	gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gd.RasterizerState.DepthClipEnable = TRUE;
+	gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gd.NumRenderTargets = 1;
+	gd.RTVFormats[0] = rtv_fmt;
+	gd.SampleDesc.Count = 1;
+	hr = ID3D12Device_CreateGraphicsPipelineState(dev->inner, &gd, &IID_ID3D12PipelineState, (void **)&pso);
+	if (FAILED(hr) || !pso) {
+		umd_logf("umd12 FAIL blt pipeline fmt=%u hr=%x", (ULONG64)rtv_fmt, (ULONG64)(ULONG)hr);
+		return NULL;
+	}
+	if (blt_pso_count < UMD12_BLT_PSO_CACHE) {
+		blt_pso_fmts[blt_pso_count] = rtv_fmt;
+		blt_psos[blt_pso_count] = pso;
+		blt_pso_count++;
+	}
+	return pso;
 }
 
 static struct umd12_blt_hint *query_blt_hint(UMD12_DEVICE *dev, ULONG64 src_tok)
@@ -586,9 +611,11 @@ static BOOL record_blt(UMD12_DEVICE *dev, ID3D12GraphicsCommandList *l, UMD12_RE
 		return TRUE;
 	}
 
-	if (!make_blt_pipeline(dev))
-		return FALSE;
 	{
+		ID3D12PipelineState *pso = make_blt_pipeline(dev, (DXGI_FORMAT)h->format);
+
+		if (!pso)
+			return FALSE;
 		UINT slot = (blt_desc_slot++) & (UMD12_BLT_CACHE - 1);
 		UINT sstep = ID3D12Device_GetDescriptorHandleIncrementSize(
 			dev->inner, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -623,7 +650,7 @@ static BOOL record_blt(UMD12_DEVICE *dev, ID3D12GraphicsCommandList *l, UMD12_RE
 		ID3D12GraphicsCommandList_SetGraphicsRootSignature(l, blt_root);
 		ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(l, 0, 4, uv, 0);
 		ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(l, 1, table);
-		ID3D12GraphicsCommandList_SetPipelineState(l, blt_pso);
+		ID3D12GraphicsCommandList_SetPipelineState(l, pso);
 		ID3D12GraphicsCommandList_RSSetViewports(l, 1, &vp);
 		ID3D12GraphicsCommandList_RSSetScissorRects(l, 1, &sc);
 		ID3D12GraphicsCommandList_OMSetRenderTargets(l, 1, &rtv, FALSE, NULL);

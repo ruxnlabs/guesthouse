@@ -383,11 +383,19 @@ obj_handle_t wm_kosm_new_texture(struct WMTTextureInfo *info)
 	if (wm_surface_wanted(info)) {
 		ULONG sh = 0;
 		ULONG64 token = 0;
+		bool imported = false;
 		uint32_t reg = 0, ser = 0, sw = 0, shh = 0, spitch = 0;
+		uint32_t fmt = wm_base_format(info->pixel_format);
+		bool ok;
 
-		if (!wm_surface_acquire(info, &sh, &token) ||
-		    !wm_kosm_region_import_surface(token, wm_base_format(info->pixel_format),
-						   &reg, &ser, &sw, &shh, &spitch)) {
+		if (!wm_surface_acquire(info, &sh, &token, &imported)) {
+			wm_kosm_free_id(tid);
+			return 0;
+		}
+		ok = imported
+			? wm_kosm_region_import_surface(token, fmt, &reg, &ser, &sw, &shh, &spitch)
+			: wm_kosm_region_own_surface(sh, fmt, &reg, &ser, &sw, &shh, &spitch);
+		if (!ok) {
 			if (sh)
 				wm_surface_release(sh);
 			wm_kosm_free_id(tid);
@@ -416,6 +424,7 @@ obj_handle_t wm_kosm_new_texture(struct WMTTextureInfo *info)
 		k->owns_id = true;
 		k->is_surface = true;
 		k->surf_handle = sh;
+		k->surface_token = token;
 		k->region_id = reg;
 		k->region_serial = ser;
 		k->tex_info = *info;
@@ -614,6 +623,7 @@ obj_handle_t wm_kosm_new_texture_view(obj_handle_t texture, enum WMTPixelFormat 
 	k->id = vid;
 	k->owns_id = true;
 	k->is_view = true;
+	k->surface_token = t->u.kosm.surface_token;
 	k->over = texture;
 	objects[texture].references++;
 	k->tex_info = t->u.kosm.tex_info;

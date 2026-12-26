@@ -430,20 +430,6 @@ BOOL umd_async_order_present(UMD_DEVICE *dev)
 		ResetEvent(ev);
 		ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
 		umd_unlock(dev);
-		if (umd_surfsync_gpu_enabled()) {
-			UINT k;
-
-			for (k = 0; k < ss->read_count; k++) {
-				umd_surfsync_publish_read(ss->reads[k]);
-				umd_surfsync_read_end(ss->reads[k]);
-			}
-			for (k = 0; k < ss->write_count; k++) {
-				umd_surfsync_publish_write(ss->writes[k]);
-				umd_surfsync_write_end(ss->writes[k]);
-			}
-			ss->read_count = 0;
-			ss->write_count = 0;
-		}
 	}
 
 	kernel_value = v + 1;

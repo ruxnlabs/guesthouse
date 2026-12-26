@@ -479,7 +479,7 @@ BOOLEAN ruxnwddm_hdr_timings;
 
 void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)
 {
-	ruxnwddm_hdr_timings = ruxnwddm_record_read(L"KosmHdrTimings") == 1;
+	ruxnwddm_hdr_timings = ruxnwddm_record_read_default(L"KosmHdrTimings", 1) != 0;
 	init->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_2;
 	if (ruxnwddm_hdr_timings) {
 		init->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_5;

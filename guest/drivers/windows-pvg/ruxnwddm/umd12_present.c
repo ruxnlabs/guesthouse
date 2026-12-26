@@ -187,8 +187,6 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		out->AddedGpuWork = TRUE;
 	} else {
 		present_ready(cl ? cl->dev : NULL, q);
-		if (src && src->surface_token)
-			umd_surfsync_publish_write(src->surface_token);
 		if (q && src && src->surface_token)
 			umd12_q_write_release(q, src->surface_token, q->internal_value);
 		if (!dst && src && src->surface_token)
@@ -342,15 +340,28 @@ static HRESULT APIENTRY dxgi_overlay_group_caps12(
 // compositor's). Said once if anything but sRGB (G22 P709) is asked about;
 // buffers shown through a BGRA8 companion are clamped to 0..1 whatever
 // the colour space (umd12_present_convert.c).
+static BOOL sdr_overlay_format12(DXGI_FORMAT fmt)
+{
+	return fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+	       fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+	       fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+}
+
 static HRESULT APIENTRY dxgi_overlay_colour_space12(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
 {
 	static volatile LONG said;
 
 	if (!args)
 		return E_INVALIDARG;
-	args->Supported = args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+	args->Supported =
+		(sdr_overlay_format12(args->Format) &&
+		 args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) ||
+		(args->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+		 args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) ||
+		(umd12_inner_hdr10() && args->Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+		 args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
 	if (!args->Supported && !InterlockedExchange(&said, 1))
-		umd_logf("umd12 a colour space other than sRGB asked about: %u, format %u (shown clamped as sRGB)",
+		umd_logf("umd12 unsupported colour space asked about: %u, format %u",
 			 (ULONG64)args->ColorSpace, (ULONG64)args->Format);
 	return S_OK;
 }

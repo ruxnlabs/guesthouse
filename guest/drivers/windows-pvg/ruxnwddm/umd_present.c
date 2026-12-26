@@ -202,8 +202,6 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 			umd_inner_wait(dev);
 			umd_sync_release_all(dev);
 		}
-		if (shown && shown->surface_token)
-			umd_surfsync_publish_write(shown->surface_token);
 	}
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
@@ -438,13 +436,24 @@ static HRESULT APIENTRY overlay_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROU
 	return S_OK;
 }
 
+static BOOL sdr_overlay_format(DXGI_FORMAT fmt)
+{
+	return fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+	       fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+	       fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+}
+
 static HRESULT APIENTRY overlay_color_space(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
 {
-	args->Supported = umd_inner_hdr10() &&
-		((args->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
-		  args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) ||
-		 (args->Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
-		  args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+	if (!args)
+		return E_INVALIDARG;
+	args->Supported =
+		(sdr_overlay_format(args->Format) &&
+		 args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) ||
+		(args->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+		 args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) ||
+		(umd_inner_hdr10() && args->Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+		 args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
 	return S_OK;
 }
 

@@ -148,13 +148,22 @@ void umd12_q_write_acquire(UMD12_COMMAND_QUEUE *q, ULONG64 token)
 
 	if (!q || !token)
 		return;
-	for (i = 0; i < q->active_write_count; i++)
-		if (q->active_writes[i] == token)
+	for (i = 0; i < q->active_write_count; i++) {
+		if (q->active_writes[i] == token) {
+			// A subsequent ExecuteCommandLists touching the same backbuffer
+			// in the same frame needs its own GPU pending-commit hold so DWM
+			// waits for this later commit too.
+			if (umd_surfsync_write_rearm(token))
+				q->active_write_holds[i]++;
 			return;
+		}
+	}
 	if (q->active_write_count >= UMD12_Q_SYNC_MAX)
 		return;
 	umd_surfsync_write_begin(token);
-	q->active_writes[q->active_write_count++] = token;
+	q->active_writes[q->active_write_count] = token;
+	q->active_write_holds[q->active_write_count] = 1;
+	q->active_write_count++;
 }
 
 void umd12_q_write_release(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mark_v)
@@ -165,8 +174,12 @@ void umd12_q_write_release(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mark_v)
 		return;
 	for (i = 0; i < q->active_write_count; i++) {
 		if (q->active_writes[i] == token) {
+			UINT holds = q->active_write_holds[i];
+
 			q->active_writes[i] = q->active_writes[--q->active_write_count];
-			umd12_async_release_write(q, token, mark_v);
+			q->active_write_holds[i] = q->active_write_holds[q->active_write_count];
+			while (holds--)
+				umd12_async_release_write(q, token, mark_v);
 			return;
 		}
 	}
@@ -178,8 +191,12 @@ void umd12_q_write_release_all(UMD12_COMMAND_QUEUE *q)
 
 	if (!q)
 		return;
-	for (i = 0; i < q->active_write_count; i++)
-		umd_surfsync_write_end(q->active_writes[i]);
+	for (i = 0; i < q->active_write_count; i++) {
+		UINT holds = q->active_write_holds[i];
+
+		while (holds--)
+			umd_surfsync_write_end(q->active_writes[i]);
+	}
 	q->active_write_count = 0;
 }
 

@@ -210,29 +210,36 @@ static bool imported_surface(ULONG64 token, UINT width, ULONG *handle)
 }
 
 // Makes or imports the surface this thread's pending RuxnSurfaceNext or
-// RuxnSurfaceImportNext asked for: its handle and its token.
-bool wm_surface_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out)
+// RuxnSurfaceImportNext asked for: its handle, token, and whether it was
+// imported (false = created locally by this process).
+bool wm_surface_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out,
+			bool *imported_out)
 {
 	ULONG handle = 0;
 	ULONG64 token = request.token;
+	bool is_import = request.import;
 	bool ok;
 
 	*handle_out = 0;
 	*token_out = 0;
+	if (imported_out)
+		*imported_out = false;
 	// The request's token is cleared before anything can fail, and the
 	// import is handed the one it asked for (run rn8: it read the cleared
 	// one, and every import went to the kernel as token 0).
 	request.pending = false;
 	request.token = 0;
-	ok = request.import ? imported_surface(token, surface_width(info), &handle) :
-			      new_surface(surface_width(info),
-					  storage_flag(wm_base_format(info->pixel_format)),
-					  &handle, &token);
+	ok = is_import ? imported_surface(token, surface_width(info), &handle) :
+			 new_surface(surface_width(info),
+				     storage_flag(wm_base_format(info->pixel_format)),
+				     &handle, &token);
 	if (!ok)
 		return false;
 	request.token = token;
 	*handle_out = handle;
 	*token_out = token;
+	if (imported_out)
+		*imported_out = is_import;
 	if (handle <= RUXNPVG_MAX_SURFACES)
 		handle_refs[handle]++;
 	return true;

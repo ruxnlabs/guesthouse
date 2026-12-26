@@ -283,9 +283,7 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
 		// Windows uses exactly one desktop HDR scanout format. Independent
 		// FP16 primaries remain available through VidPn mode enumeration.
-		if (!ruxnwddm_hdr_timings && kosm_hdr10_scanout(a))
-			ext->Value = 0x04 | 0x08;
-		else if (kosm_hdr10_scanout(a))
+		if (kosm_hdr10_scanout(a))
 			ext->HdrARGB10ScanoutSupport = 1;
 		else if (kosm_fp16_scanout(a))
 			ext->HdrFP16ScanoutSupport = 1;

@@ -226,6 +226,36 @@ unsigned wm_kosm_drain_wait_ctx(struct wm_kosm_wait_ctx_entry *out, unsigned max
 	return n;
 }
 
+static wm_kosm_surface_commit_fn surface_commit_notify;
+static LONG any_mesh_used;
+
+bool wm_kosm_any_mesh_used(void)
+{
+	return __atomic_load_n(&any_mesh_used, __ATOMIC_ACQUIRE) != 0;
+}
+
+void wm_kosm_note_mesh_used(void)
+{
+	__atomic_store_n(&any_mesh_used, 1, __ATOMIC_RELEASE);
+}
+
+void wm_kosm_set_surface_commit_notify(wm_kosm_surface_commit_fn fn)
+{
+	__atomic_store_n(&surface_commit_notify, fn, __ATOMIC_RELEASE);
+}
+
+void wm_kosm_notify_surface_commit(uint64_t surface_token, bool is_write, uint64_t commit_no)
+{
+	wm_kosm_surface_commit_fn fn = __atomic_load_n(&surface_commit_notify, __ATOMIC_ACQUIRE);
+	uint32_t ctx = 0, serial = 0, epoch = 0, features = 0;
+
+	if (!fn || !surface_token || !commit_no)
+		return;
+	if (!wm_kosm_context_identity(&ctx, &serial, &epoch, &features))
+		return;
+	fn(surface_token, is_write ? 1 : 0, ctx, serial, epoch, features, commit_no);
+}
+
 bool wm_kosm_mark_surface_commit(uint64_t surface_token, uint64_t commit_no)
 {
 	struct ruxnwddm_escape_kosm_surface_commit req;
@@ -585,9 +615,10 @@ bool wm_kosm_region_alloc_guest(uint64_t size, bool wc, bool streams,
 	return true;
 }
 
-bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
-				   uint32_t *region_out, uint32_t *serial_out,
-				   uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out)
+static bool region_open_surface(bool imported, ULONG surface_handle, ULONG64 token,
+				uint32_t pixel_format, uint32_t *region_out,
+				uint32_t *serial_out, uint32_t *w_out,
+				uint32_t *h_out, uint32_t *pitch_out)
 {
 	struct ruxnwddm_escape_kosm_region reg;
 	const struct kosm_region_slot *slot = NULL;
@@ -595,11 +626,20 @@ bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
 
 	memset(&reg, 0, sizeof(reg));
 	reg.kind = KOSM_REGION_SURFACE;
-	reg.flags = KOSM_REGION_IMPORTED;
 	reg.surface_format = pixel_format;
-	reg.surface_token = token;
+	{
+		uint32_t rflags = 0, rhandle = 0;
+		uint64_t rtoken = 0;
+
+		wm_kosm_fill_surface_region_flags(imported, (uint32_t)surface_handle, (uint64_t)token,
+						  &rflags, &rhandle, &rtoken);
+		reg.flags = rflags;
+		reg.surface_handle = rhandle;
+		reg.surface_token = rtoken;
+	}
 	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION, &reg, sizeof(reg), &st)) {
-		pvg_log("FAILED: kosm surface import token %016llx: status 0x%08lx",
+		pvg_log("FAILED: kosm surface %s (handle=%lu token=%016llx): status 0x%08lx",
+			imported ? "import" : "own", (unsigned long)surface_handle,
 			(unsigned long long)token, (unsigned long)st);
 		return false;
 	}
@@ -620,6 +660,22 @@ bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
 	*h_out = reg.height;
 	*pitch_out = reg.pitch;
 	return true;
+}
+
+bool wm_kosm_region_own_surface(ULONG surface_handle, uint32_t pixel_format,
+				uint32_t *region_out, uint32_t *serial_out,
+				uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out)
+{
+	return region_open_surface(false, surface_handle, 0, pixel_format,
+				   region_out, serial_out, w_out, h_out, pitch_out);
+}
+
+bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
+				   uint32_t *region_out, uint32_t *serial_out,
+				   uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out)
+{
+	return region_open_surface(true, 0, token, pixel_format,
+				   region_out, serial_out, w_out, h_out, pitch_out);
 }
 
 void wm_kosm_destroy_id_now(uint32_t id)

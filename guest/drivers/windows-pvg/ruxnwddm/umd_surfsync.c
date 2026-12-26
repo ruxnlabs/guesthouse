@@ -26,16 +26,22 @@ typedef unsigned long long (*KOSM_LAST_COMMIT)(void);
 typedef int (*KOSM_QUEUE_WAIT_CTX)(unsigned int ctx, unsigned int queue,
 				   unsigned int open_serial, unsigned long long commit_no);
 typedef int (*KOSM_MARK_SURFACE_COMMIT)(unsigned long long token, unsigned long long commit_no);
+typedef void (WINAPI *KOSM_SURFACE_COMMIT_FN)(unsigned long long token, int is_write,
+					      unsigned int ctx, unsigned int serial,
+					      unsigned int epoch, unsigned int features,
+					      unsigned long long commit_no);
+typedef void (*KOSM_SET_SURFACE_COMMIT_NOTIFY)(KOSM_SURFACE_COMMIT_FN fn);
 
 struct surfsync_slot {
 	volatile LONG64 token;		//  0: surface_token (0 = unused)
-	volatile LONG state;		//  8: bits 0..15 readers, bits 16..30 writers
+	volatile LONG state;		//  8: CPU fallback: bits 0..15 readers, bits 16..30 writers
 	volatile LONG read_pid;		// 12: last reader PID
 	volatile LONG write_pid;	// 16: last writer PID
 	volatile ULONG read_ms;		// 20: GetTickCount() of last read_begin
 	volatile ULONG write_ms;	// 24: GetTickCount() of last write_begin
 	volatile ULONG last_ms;		// 28: GetTickCount() of last release
-	ULONG reserved[8];		// 32..63: cache-line pad
+	volatile LONG gpu_pending;	// 32: GPU pending-commit gate (same mask layout as state)
+	ULONG reserved[7];		// 36..63: cache-line pad
 	// Cache line 2: seqlocked Kosmodrom 1.12 GPU-to-GPU commit tuples.
 	volatile LONG gpu_seq;		// 64: odd while updating writer/reader tuple
 	ULONG write_ctx;		// 68: last writer Kosmodrom ctx_index
@@ -48,7 +54,9 @@ struct surfsync_slot {
 	ULONG gpu_pad0;			// 100
 	ULONG64 read_commit;		// 104: last reader commit_no
 	volatile LONG gpu_owner_pid;	// 112: PID holding odd gpu_seq (dead-owner recovery)
-	ULONG gpu_reserved[3];		// 116..127
+	ULONG write_queue;		// 116: last writer Kosmodrom queue index (0 for DXMT)
+	ULONG read_queue;		// 120: last reader Kosmodrom queue index (0 for DXMT)
+	ULONG gpu_reserved[1];		// 124..127
 };
 
 struct surfsync_table {
@@ -68,6 +76,9 @@ struct surfsync_table {
 };
 
 _Static_assert(sizeof(struct surfsync_slot) == 128, "surfsync_slot size");
+_Static_assert(offsetof(struct surfsync_slot, gpu_pending) == 32, "surfsync_slot gpu_pending offset");
+_Static_assert(offsetof(struct surfsync_slot, write_queue) == 116, "surfsync_slot write_queue offset");
+_Static_assert(offsetof(struct surfsync_slot, read_queue) == 120, "surfsync_slot read_queue offset");
 _Static_assert(offsetof(struct surfsync_table, slots) == 64, "surfsync_table layout");
 
 static INIT_ONCE sync_once = INIT_ONCE_STATIC_INIT;
@@ -81,10 +92,22 @@ static KOSM_GET_IDENTITY kosm_get_identity;
 static KOSM_LAST_COMMIT kosm_last_commit;
 static KOSM_QUEUE_WAIT_CTX kosm_queue_wait_ctx;
 static KOSM_MARK_SURFACE_COMMIT kosm_mark_surface_commit;
-// Per-process counts of active CPU s->state holds per slot, so _end only
-// decrements s->state when this process actually acquired it (not on GPU fast-path).
+static KOSM_SET_SURFACE_COMMIT_NOTIFY kosm_set_surface_commit_notify;
+// Per-process counts of active CPU s->state and GPU s->gpu_pending holds per
+// slot. When wm_kosm_cb_commit() releases a GPU pending hold early, it adds a
+// credit to local_gpu_*_committed so the later _end call at GPU completion is
+// a clean no-op without touching a pipelined next frame's pending hold.
 static volatile LONG local_cpu_reads[SURFSYNC_SLOTS];
 static volatile LONG local_cpu_writes[SURFSYNC_SLOTS];
+static volatile LONG local_gpu_reads[SURFSYNC_SLOTS];
+static volatile LONG local_gpu_writes[SURFSYNC_SLOTS];
+static volatile LONG local_gpu_read_committed[SURFSYNC_SLOTS];
+static volatile LONG local_gpu_write_committed[SURFSYNC_SLOTS];
+
+static void WINAPI surfsync_on_kosm_commit(unsigned long long token, int is_write,
+					   unsigned int ctx, unsigned int serial,
+					   unsigned int epoch, unsigned int features,
+					   unsigned long long commit_no);
 
 static BOOL process_dead(LONG pid);
 static LONG64 qpc_now(void);
@@ -212,6 +235,10 @@ void umd_surfsync_bind_winemetal(HMODULE winemetal)
 	kosm_last_commit = (KOSM_LAST_COMMIT)(void *)GetProcAddress(winemetal, "RuxnKosmLastCommit");
 	kosm_queue_wait_ctx = (KOSM_QUEUE_WAIT_CTX)(void *)GetProcAddress(winemetal, "RuxnKosmQueueWaitCtx");
 	kosm_mark_surface_commit = (KOSM_MARK_SURFACE_COMMIT)(void *)GetProcAddress(winemetal, "RuxnKosmMarkSurfaceCommit");
+	kosm_set_surface_commit_notify =
+		(KOSM_SET_SURFACE_COMMIT_NOTIFY)(void *)GetProcAddress(winemetal, "RuxnKosmSetSurfaceCommitNotify");
+	if (kosm_set_surface_commit_notify)
+		kosm_set_surface_commit_notify(surfsync_on_kosm_commit);
 }
 
 static BOOL gpu_sync_identity(unsigned int *ctx, unsigned int *serial,
@@ -283,7 +310,7 @@ static void slot_gpu_unlock(struct surfsync_slot *s)
 }
 
 static BOOL slot_read_tuple(struct surfsync_slot *s, BOOL writer,
-			    ULONG *ctx, ULONG *serial, ULONG *epoch, ULONG64 *commit)
+			    ULONG *ctx, ULONG *queue, ULONG *serial, ULONG *epoch, ULONG64 *commit)
 {
 	for (UINT tries = 0; tries < 8; tries++) {
 		LONG seq1 = __atomic_load_n(&s->gpu_seq, __ATOMIC_ACQUIRE);
@@ -294,11 +321,13 @@ static BOOL slot_read_tuple(struct surfsync_slot *s, BOOL writer,
 		}
 		if (writer) {
 			*ctx = s->write_ctx;
+			*queue = s->write_queue;
 			*serial = s->write_serial;
 			*epoch = s->write_epoch;
 			*commit = s->write_commit;
 		} else {
 			*ctx = s->read_ctx;
+			*queue = s->read_queue;
 			*serial = s->read_serial;
 			*epoch = s->read_epoch;
 			*commit = s->read_commit;
@@ -312,11 +341,12 @@ static BOOL slot_read_tuple(struct surfsync_slot *s, BOOL writer,
 
 static void slot_clear_gpu(struct surfsync_table *t, struct surfsync_slot *s)
 {
+	InterlockedExchange(&s->gpu_pending, 0);
 	if (!slot_gpu_try_lock(t, s))
 		return;
-	s->write_ctx = s->write_serial = s->write_epoch = 0;
+	s->write_ctx = s->write_serial = s->write_epoch = s->write_queue = 0;
 	s->write_commit = 0;
-	s->read_ctx = s->read_serial = s->read_epoch = 0;
+	s->read_ctx = s->read_serial = s->read_epoch = s->read_queue = 0;
 	s->read_commit = 0;
 	slot_gpu_unlock(s);
 }
@@ -362,6 +392,7 @@ static struct surfsync_slot *find_slot(struct surfsync_table *t, ULONG64 token, 
 			if ((ULONG64)InterlockedCompareExchange64(&s->token, 0, 0) == token)
 				return s;
 		} else if (InterlockedCompareExchange(&s->state, 0, 0) == 0 &&
+			   InterlockedCompareExchange(&s->gpu_pending, 0, 0) == 0 &&
 			   s->last_ms != 0 && (DWORD)(now - s->last_ms) >= SURFSYNC_RECLAIM_MS) {
 			if (InterlockedCompareExchange64(&s->token, (LONG64)token, cur) == cur) {
 				slot_clear_gpu(t, s);
@@ -412,14 +443,14 @@ static void wait_pause(LONG64 start, UINT *spins)
 	}
 }
 
-static void dec_readers(struct surfsync_slot *s)
+static void dec_field_readers(volatile LONG *field, struct surfsync_slot *s)
 {
 	for (;;) {
-		LONG cur = InterlockedCompareExchange(&s->state, 0, 0);
+		LONG cur = InterlockedCompareExchange(field, 0, 0);
 
 		if ((cur & SURFSYNC_READ_MASK) == 0)
 			return;
-		if (InterlockedCompareExchange(&s->state, cur - 1, cur) == cur) {
+		if (InterlockedCompareExchange(field, cur - 1, cur) == cur) {
 			DWORD now = GetTickCount();
 
 			s->last_ms = now ? now : 1;
@@ -428,18 +459,86 @@ static void dec_readers(struct surfsync_slot *s)
 	}
 }
 
-static void dec_writers(struct surfsync_slot *s)
+static void dec_field_writers(volatile LONG *field, struct surfsync_slot *s)
 {
 	for (;;) {
-		LONG cur = InterlockedCompareExchange(&s->state, 0, 0);
+		LONG cur = InterlockedCompareExchange(field, 0, 0);
 
 		if ((cur & SURFSYNC_WRITE_MASK) == 0)
 			return;
-		if (InterlockedCompareExchange(&s->state, cur - SURFSYNC_WRITE_ONE, cur) == cur) {
+		if (InterlockedCompareExchange(field, cur - SURFSYNC_WRITE_ONE, cur) == cur) {
 			DWORD now = GetTickCount();
 
 			s->last_ms = now ? now : 1;
 			return;
+		}
+	}
+}
+
+static void dec_readers(struct surfsync_slot *s) { dec_field_readers(&s->state, s); }
+static void dec_writers(struct surfsync_slot *s) { dec_field_writers(&s->state, s); }
+static void dec_pending_readers(struct surfsync_slot *s) { dec_field_readers(&s->gpu_pending, s); }
+static void dec_pending_writers(struct surfsync_slot *s) { dec_field_writers(&s->gpu_pending, s); }
+
+static void publish_tuple(struct surfsync_table *t, struct surfsync_slot *s, BOOL is_write,
+			  ULONG ctx, ULONG queue, ULONG serial, ULONG epoch, ULONG64 cno)
+{
+	if (slot_gpu_try_lock(t, s)) {
+		if (is_write) {
+			s->write_ctx = ctx;
+			s->write_queue = queue;
+			s->write_serial = serial;
+			s->write_epoch = epoch;
+			s->write_commit = cno;
+		} else {
+			s->read_ctx = ctx;
+			s->read_queue = queue;
+			s->read_serial = serial;
+			s->read_epoch = epoch;
+			s->read_commit = cno;
+		}
+		slot_gpu_unlock(s);
+		{
+			DWORD now = GetTickCount();
+
+			s->last_ms = now ? now : 1;
+		}
+	}
+}
+
+static void WINAPI surfsync_on_kosm_commit(unsigned long long token, int is_write,
+					   unsigned int ctx, unsigned int serial,
+					   unsigned int epoch, unsigned int features,
+					   unsigned long long commit_no)
+{
+	struct surfsync_table *t;
+	struct surfsync_slot *s;
+	UINT idx;
+
+	if (!token || !commit_no || !serial || __atomic_load_n(&sync_gpu_disabled, __ATOMIC_ACQUIRE))
+		return;
+	if (!(features & KOSM_FEATURE_QUEUE_WAIT_CTX))
+		return;
+	t = table_get();
+	if (!t)
+		return;
+	s = find_slot(t, token, TRUE);
+	if (!s)
+		return;
+	idx = (UINT)(s - t->slots);
+	publish_tuple(t, s, is_write != 0, ctx, 0, serial, epoch, commit_no);
+	if (is_write && (features & KOSM_FEATURE_SHOW_WAIT) && kosm_mark_surface_commit &&
+	    kosm_mark_surface_commit(token, commit_no))
+		InterlockedIncrement(&t->gpu_show_marks);
+	if (is_write) {
+		if (try_dec_local(&local_gpu_writes[idx])) {
+			dec_pending_writers(s);
+			InterlockedIncrement(&local_gpu_write_committed[idx]);
+		}
+	} else {
+		if (try_dec_local(&local_gpu_reads[idx])) {
+			dec_pending_readers(s);
+			InterlockedIncrement(&local_gpu_read_committed[idx]);
 		}
 	}
 }
@@ -462,14 +561,7 @@ void umd_surfsync_publish_read(ULONG64 token)
 	s = find_slot(t, token, TRUE);
 	if (!s)
 		return;
-	if (slot_gpu_try_lock(t, s)) {
-		s->read_ctx = ctx;
-		s->read_serial = serial;
-		s->read_epoch = epoch;
-		s->read_commit = cno;
-		slot_gpu_unlock(s);
-		s->last_ms = GetTickCount() ? GetTickCount() : 1;
-	}
+	publish_tuple(t, s, FALSE, ctx, 0, serial, epoch, cno);
 }
 
 void umd_surfsync_publish_write(ULONG64 token)
@@ -487,18 +579,94 @@ void umd_surfsync_publish_write(ULONG64 token)
 	t = table_get();
 	if (t) {
 		s = find_slot(t, token, TRUE);
-		if (s && slot_gpu_try_lock(t, s)) {
-			s->write_ctx = ctx;
-			s->write_serial = serial;
-			s->write_epoch = epoch;
-			s->write_commit = cno;
-			slot_gpu_unlock(s);
-			s->last_ms = GetTickCount() ? GetTickCount() : 1;
-		}
+		if (s)
+			publish_tuple(t, s, TRUE, ctx, 0, serial, epoch, cno);
 	}
 	if ((features & KOSM_FEATURE_SHOW_WAIT) && kosm_mark_surface_commit &&
 	    kosm_mark_surface_commit(token, cno) && t)
 		InterlockedIncrement(&t->gpu_show_marks);
+}
+
+// Acquire a reader/writer hold on `field` (either s->gpu_pending or s->state),
+// waiting boundedly for opposite-direction holds from other PIDs to drain.
+// Returns FALSE only if the slot's token changed concurrently (caller retries).
+static BOOL acquire_rw_field(struct surfsync_table *t, struct surfsync_slot *s,
+			     volatile LONG *field, volatile LONG *local_count,
+			     ULONG64 token, BOOL is_write, BOOL *waited_io)
+{
+	LONG64 start = 0;
+	UINT spins = 0;
+	LONG peer_mask = is_write ? SURFSYNC_READ_MASK : SURFSYNC_WRITE_MASK;
+	LONG self_mask = is_write ? SURFSYNC_WRITE_MASK : SURFSYNC_READ_MASK;
+	LONG self_one = is_write ? SURFSYNC_WRITE_ONE : 1;
+
+	for (;;) {
+		LONG cur = InterlockedCompareExchange(field, 0, 0);
+		LONG peers = cur & peer_mask;
+		LONG selfs = cur & self_mask;
+		LONG peer_pid = is_write ? s->read_pid : s->write_pid;
+
+		if (peers == 0 || peer_pid == sync_my_pid) {
+			LONG next = selfs < self_mask ? cur + self_one : cur;
+
+			if (InterlockedCompareExchange(field, next, cur) == cur) {
+				if ((ULONG64)InterlockedCompareExchange64(&s->token, 0, 0) != token) {
+					if (next != cur) {
+						if (is_write)
+							dec_field_writers(field, s);
+						else
+							dec_field_readers(field, s);
+					}
+					return FALSE;
+				}
+				if (next != cur)
+					InterlockedIncrement(local_count);
+				if (is_write) {
+					s->write_pid = sync_my_pid;
+					s->write_ms = GetTickCount();
+				} else {
+					s->read_pid = sync_my_pid;
+					s->read_ms = GetTickCount();
+				}
+				return TRUE;
+			}
+			continue;
+		}
+		if (!*waited_io) {
+			*waited_io = TRUE;
+			start = qpc_now();
+			InterlockedIncrement(is_write ? &t->write_waits : &t->read_waits);
+		}
+		if (qpc_now() - start >= sync_timeout_ticks) {
+			if (process_dead(peer_pid)) {
+				LONG cleared = cur & ~peer_mask;
+
+				if (InterlockedCompareExchange(field, cleared, cur) == cur) {
+					InterlockedIncrement(&t->stale_clears);
+					continue;
+				}
+			}
+			{
+				LONG next = selfs < self_mask ? cur + self_one : cur;
+
+				if (InterlockedCompareExchange(field, next, cur) == cur) {
+					if (next != cur)
+						InterlockedIncrement(local_count);
+					InterlockedIncrement(&t->timeouts);
+					if (is_write) {
+						s->write_pid = sync_my_pid;
+						s->write_ms = GetTickCount();
+					} else {
+						s->read_pid = sync_my_pid;
+						s->read_ms = GetTickCount();
+					}
+					return TRUE;
+				}
+			}
+			continue;
+		}
+		wait_pause(start, &spins);
+	}
 }
 
 void umd_surfsync_read_begin(ULONG64 token)
@@ -506,8 +674,6 @@ void umd_surfsync_read_begin(ULONG64 token)
 	struct surfsync_table *t;
 	struct surfsync_slot *s;
 	unsigned int my_ctx = 0, my_serial = 0, my_epoch = 0, features = 0;
-	LONG64 start = 0;
-	UINT spins = 0;
 	BOOL waited = FALSE;
 
 	if (!token)
@@ -522,84 +688,32 @@ retry_slot:
 	if (!waited)
 		InterlockedIncrement(&t->read_begins);
 	if (gpu_sync_identity(&my_ctx, &my_serial, &my_epoch, &features)) {
-		ULONG wctx = 0, wser = 0, wepoch = 0;
+		UINT idx = (UINT)(s - t->slots);
+		ULONG wctx = 0, wqueue = 0, wser = 0, wepoch = 0;
 		ULONG64 wcno = 0;
 
-		if (slot_read_tuple(s, TRUE, &wctx, &wser, &wepoch, &wcno) && wepoch == my_epoch) {
-			BOOL synced = (wctx == my_ctx && wser == my_serial);
-
-			if (!synced && kosm_queue_wait_ctx(wctx, 0, wser, wcno)) {
+		// Wait only for any in-flight writer CPU encode to commit (not GPU
+		// completion), then queue a GPU-to-GPU wait on the true commit_no.
+		if (!acquire_rw_field(t, s, &s->gpu_pending, &local_gpu_reads[idx],
+				      token, FALSE, &waited))
+			goto retry_slot;
+		if (slot_read_tuple(s, TRUE, &wctx, &wqueue, &wser, &wepoch, &wcno) &&
+		    wepoch == my_epoch && !(wctx == my_ctx && wser == my_serial && wqueue == 0)) {
+			if (kosm_queue_wait_ctx(wctx, wqueue, wser, wcno))
 				InterlockedIncrement(&t->gpu_read_waits);
-				synced = TRUE;
-			}
-			if (synced) {
-				s->read_pid = sync_my_pid;
-				s->read_ms = GetTickCount();
-				return;
-			}
 		}
+		return;
 	}
-	for (;;) {
-		LONG cur = InterlockedCompareExchange(&s->state, 0, 0);
-		LONG writers = cur & SURFSYNC_WRITE_MASK;
-		LONG readers = cur & SURFSYNC_READ_MASK;
-
-		if (writers == 0 || s->write_pid == sync_my_pid) {
-			LONG next = readers < SURFSYNC_READ_MASK ? cur + 1 : cur;
-
-			if (InterlockedCompareExchange(&s->state, next, cur) == cur) {
-				if ((ULONG64)InterlockedCompareExchange64(&s->token, 0, 0) != token) {
-					if (next != cur)
-						dec_readers(s);
-					goto retry_slot;
-				}
-				if (next != cur)
-					InterlockedIncrement(&local_cpu_reads[(UINT)(s - t->slots)]);
-				s->read_pid = sync_my_pid;
-				s->read_ms = GetTickCount();
-				return;
-			}
-			continue;
-		}
-		if (!waited) {
-			waited = TRUE;
-			start = qpc_now();
-			InterlockedIncrement(&t->read_waits);
-		}
-		if (qpc_now() - start >= sync_timeout_ticks) {
-			LONG wpid = s->write_pid;
-
-			if (process_dead(wpid)) {
-				LONG cleared = cur & ~SURFSYNC_WRITE_MASK;
-
-				if (InterlockedCompareExchange(&s->state, cleared, cur) == cur) {
-					InterlockedIncrement(&t->stale_clears);
-					continue;
-				}
-			}
-			// Bounded wait: proceed without altering the live writer's bits.
-			{
-				LONG next = readers < SURFSYNC_READ_MASK ? cur + 1 : cur;
-
-				if (InterlockedCompareExchange(&s->state, next, cur) == cur) {
-					if (next != cur)
-						InterlockedIncrement(&local_cpu_reads[(UINT)(s - t->slots)]);
-					InterlockedIncrement(&t->timeouts);
-					s->read_pid = sync_my_pid;
-					s->read_ms = GetTickCount();
-					return;
-				}
-			}
-			continue;
-		}
-		wait_pause(start, &spins);
-	}
+	if (!acquire_rw_field(t, s, &s->state, &local_cpu_reads[(UINT)(s - t->slots)],
+			      token, FALSE, &waited))
+		goto retry_slot;
 }
 
 void umd_surfsync_read_end(ULONG64 token)
 {
 	struct surfsync_table *t;
 	struct surfsync_slot *s;
+	UINT idx;
 
 	if (!token)
 		return;
@@ -609,8 +723,15 @@ void umd_surfsync_read_end(ULONG64 token)
 	s = find_slot(t, token, FALSE);
 	if (!s)
 		return;
-	if (try_dec_local(&local_cpu_reads[(UINT)(s - t->slots)]))
+	idx = (UINT)(s - t->slots);
+	if (try_dec_local(&local_cpu_reads[idx])) {
 		dec_readers(s);
+		return;
+	}
+	if (try_dec_local(&local_gpu_read_committed[idx]))
+		return;
+	if (try_dec_local(&local_gpu_reads[idx]))
+		dec_pending_readers(s);
 }
 
 void umd_surfsync_write_begin(ULONG64 token)
@@ -618,8 +739,6 @@ void umd_surfsync_write_begin(ULONG64 token)
 	struct surfsync_table *t;
 	struct surfsync_slot *s;
 	unsigned int my_ctx = 0, my_serial = 0, my_epoch = 0, features = 0;
-	LONG64 start = 0;
-	UINT spins = 0;
 	BOOL waited = FALSE;
 
 	if (!token)
@@ -634,76 +753,60 @@ retry_slot:
 	if (!waited)
 		InterlockedIncrement(&t->write_begins);
 	if (gpu_sync_identity(&my_ctx, &my_serial, &my_epoch, &features)) {
-		ULONG rctx = 0, rser = 0, repoch = 0;
+		UINT idx = (UINT)(s - t->slots);
+		ULONG rctx = 0, rqueue = 0, rser = 0, repoch = 0;
 		ULONG64 rcno = 0;
 
-		if (slot_read_tuple(s, FALSE, &rctx, &rser, &repoch, &rcno) && repoch == my_epoch) {
-			BOOL synced = (rctx == my_ctx && rser == my_serial);
-
-			if (!synced && kosm_queue_wait_ctx(rctx, 0, rser, rcno)) {
+		if (!acquire_rw_field(t, s, &s->gpu_pending, &local_gpu_writes[idx],
+				      token, TRUE, &waited))
+			goto retry_slot;
+		if (slot_read_tuple(s, FALSE, &rctx, &rqueue, &rser, &repoch, &rcno) &&
+		    repoch == my_epoch && !(rctx == my_ctx && rser == my_serial && rqueue == 0)) {
+			if (kosm_queue_wait_ctx(rctx, rqueue, rser, rcno))
 				InterlockedIncrement(&t->gpu_write_waits);
-				synced = TRUE;
-			}
-			if (synced) {
-				s->write_pid = sync_my_pid;
-				s->write_ms = GetTickCount();
-				return;
-			}
 		}
+		return;
 	}
+	if (!acquire_rw_field(t, s, &s->state, &local_cpu_writes[(UINT)(s - t->slots)],
+			      token, TRUE, &waited))
+		goto retry_slot;
+}
+
+BOOL umd_surfsync_write_rearm(ULONG64 token)
+{
+	struct surfsync_table *t;
+	struct surfsync_slot *s;
+	unsigned int my_ctx = 0, my_serial = 0, my_epoch = 0, features = 0;
+	UINT idx;
+
+	if (!token || !gpu_sync_identity(&my_ctx, &my_serial, &my_epoch, &features))
+		return FALSE;
+	t = table_get();
+	if (!t)
+		return FALSE;
+	s = find_slot(t, token, TRUE);
+	if (!s)
+		return FALSE;
+	idx = (UINT)(s - t->slots);
 	for (;;) {
-		LONG cur = InterlockedCompareExchange(&s->state, 0, 0);
-		LONG readers = cur & SURFSYNC_READ_MASK;
+		LONG cur = InterlockedCompareExchange(&s->gpu_pending, 0, 0);
 		LONG writers = cur & SURFSYNC_WRITE_MASK;
+		LONG next = writers < SURFSYNC_WRITE_MASK ? cur + SURFSYNC_WRITE_ONE : cur;
 
-		if (readers == 0 || s->read_pid == sync_my_pid) {
-			LONG next = writers < SURFSYNC_WRITE_MASK ? cur + SURFSYNC_WRITE_ONE : cur;
-
-			if (InterlockedCompareExchange(&s->state, next, cur) == cur) {
-				if ((ULONG64)InterlockedCompareExchange64(&s->token, 0, 0) != token) {
-					if (next != cur)
-						dec_writers(s);
-					goto retry_slot;
-				}
+		if (InterlockedCompareExchange(&s->gpu_pending, next, cur) == cur) {
+			if ((ULONG64)InterlockedCompareExchange64(&s->token, 0, 0) != token) {
 				if (next != cur)
-					InterlockedIncrement(&local_cpu_writes[(UINT)(s - t->slots)]);
+					dec_pending_writers(s);
+				return FALSE;
+			}
+			if (next != cur) {
+				InterlockedIncrement(&local_gpu_writes[idx]);
 				s->write_pid = sync_my_pid;
 				s->write_ms = GetTickCount();
-				return;
+				return TRUE;
 			}
-			continue;
+			return FALSE;
 		}
-		if (!waited) {
-			waited = TRUE;
-			start = qpc_now();
-			InterlockedIncrement(&t->write_waits);
-		}
-		if (qpc_now() - start >= sync_timeout_ticks) {
-			LONG rpid = s->read_pid;
-
-			if (process_dead(rpid)) {
-				LONG cleared = cur & ~SURFSYNC_READ_MASK;
-
-				if (InterlockedCompareExchange(&s->state, cleared, cur) == cur) {
-					InterlockedIncrement(&t->stale_clears);
-					continue;
-				}
-			}
-			{
-				LONG next = writers < SURFSYNC_WRITE_MASK ? cur + SURFSYNC_WRITE_ONE : cur;
-
-				if (InterlockedCompareExchange(&s->state, next, cur) == cur) {
-					if (next != cur)
-						InterlockedIncrement(&local_cpu_writes[(UINT)(s - t->slots)]);
-					InterlockedIncrement(&t->timeouts);
-					s->write_pid = sync_my_pid;
-					s->write_ms = GetTickCount();
-					return;
-				}
-			}
-			continue;
-		}
-		wait_pause(start, &spins);
 	}
 }
 
@@ -711,6 +814,7 @@ void umd_surfsync_write_end(ULONG64 token)
 {
 	struct surfsync_table *t;
 	struct surfsync_slot *s;
+	UINT idx;
 
 	if (!token)
 		return;
@@ -720,8 +824,15 @@ void umd_surfsync_write_end(ULONG64 token)
 	s = find_slot(t, token, FALSE);
 	if (!s)
 		return;
-	if (try_dec_local(&local_cpu_writes[(UINT)(s - t->slots)]))
+	idx = (UINT)(s - t->slots);
+	if (try_dec_local(&local_cpu_writes[idx])) {
 		dec_writers(s);
+		return;
+	}
+	if (try_dec_local(&local_gpu_write_committed[idx]))
+		return;
+	if (try_dec_local(&local_gpu_writes[idx]))
+		dec_pending_writers(s);
 }
 
 void umd_surfsync_log_stats(const char *who)
