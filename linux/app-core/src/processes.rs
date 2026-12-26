@@ -237,7 +237,7 @@ impl Qemu {
 
     /// Whether this is the VM of `machine`.
     pub fn runs(&self, machine: &Machine) -> bool {
-        self.words.iter().any(|word| opens_disk(word, machine))
+        words_run_machine(&self.words, machine)
     }
 }
 
@@ -389,11 +389,42 @@ pub fn running_machine(context: &Context, machine: &Machine) -> Option<(u8, Qemu
     running_vms(context).into_iter().find(|(_, qemu)| qemu.runs(machine))
 }
 
+/// Whether a VM in another slot than `slot` has the machine's disk open, be it as an extra one. A lock on the
+/// file says it too, but not every file system has them.
+pub(crate) fn another_has_its_disk(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
+    let opens = |vm: &Qemu| vm.words.iter().any(|word| opens_disk(word, machine));
+    running_vms(context).iter().any(|(number, vm)| slot.map(Slot::number) != Some(*number) && opens(vm))
+}
+
 /// Whether a QEMU seen at an earlier look is still running its VM. One that is ending has no words
 /// left while its memory is given back, which takes a while for a VM's, and its VM has stopped.
 pub fn still_running(context: &Context, qemu: Seen) -> bool {
     let has_words = process_words(context, qemu.pid).is_some_and(|words| !words[0].is_empty());
     has_words && qemu.is_alive(context)
+}
+
+/// Whether a VM started with these words is the machine's. It is by the disk it starts from, as that can be an
+/// extra one of another machine too.
+pub(crate) fn words_run_machine<W: AsRef<[u8]>>(words: &[W], machine: &Machine) -> bool {
+    match native_main_disk(words) {
+        Some(main) => opens_disk(main, machine),
+        None => words.iter().map(AsRef::as_ref).any(|word| opens_disk(word, machine) && !is_extra_node(word)),
+    }
+}
+
+/// The machine's own disk among a native VMM's words, which is the first of them all.
+fn native_main_disk<W: AsRef<[u8]>>(words: &[W]) -> Option<&[u8]> {
+    let mut pairs = words.windows(2);
+    let main = pairs.find(|pair| [&b"--disk"[..], b"--disk-spec"].contains(&pair[0].as_ref()))?;
+    Some(main[1].as_ref())
+}
+
+/// Whether this word is QEMU's node for an extra disk, as `vm_args::drives` names it.
+fn is_extra_node(word: &[u8]) -> bool {
+    let node =
+        word.starts_with(b"{").then(|| serde_json::from_slice::<serde_json::Value>(word).ok()).flatten();
+    let name = node.as_ref().and_then(|node| node["node-name"].as_str()).unwrap_or_default();
+    name.strip_prefix("extra").is_some_and(|number| number.parse::<usize>().is_ok())
 }
 
 /// Whether one of a VM's words opens this machine's disk: as a QEMU `-blockdev` node or `-drive`,
