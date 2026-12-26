@@ -106,6 +106,7 @@ pub unsafe extern "C" fn guesthouse_agent_is_idle(agent: *const Agent) -> bool {
     // SAFETY: as the caller promises.
     unsafe { agent.as_ref() }.is_some_and(|agent| {
         agent.check_for_wake();
+        agent.adopt_external();
         agent.is_idle()
     })
 }

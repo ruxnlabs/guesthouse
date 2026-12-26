@@ -74,6 +74,7 @@ pub fn serve(agent: &Agent, path: &Path) -> Result<(), ServeError> {
             }
         }
         agent.check_for_wake();
+        agent.adopt_external();
         if !agent.is_idle() {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= IDLE_LIMIT {

@@ -3,10 +3,9 @@
 //! `pause`, `continue`, `ssh` / `shell`, `exec`, `screen`, and `app`.
 
 use crate::cli::Problem;
-use crate::cli::ops::{agent_socket, send_via_connection, wait_for_connection_state};
+use crate::cli::xpc::AgentLink;
 use crate::guest_channel::{DEFAULT_EXEC_TIMEOUT, ExecRequest};
 use crate::network::Protocol;
-use crate::server::Connection;
 use crate::store::{self, Machine};
 use crate::{app_windows, guest_channel, local_dns, network, tools, vmm};
 use serde_json::json;
@@ -25,14 +24,10 @@ fn fail(msg: impl Into<String>) -> Problem {
 /// Pauses a running machine (`guesthouse-vm pause MACHINE`).
 pub fn pause(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     let id = &machine.id;
-    let is_default_store = store::default_folder().as_deref() == Some(machines);
-    if is_default_store
-        && let Some(sock) = agent_socket(machines)
-        && let Ok(conn) = Connection::open(&sock)
-    {
+    if let Some(link) = AgentLink::open(machines) {
         let req = json!({ "v": 1, "id": 1, "op": "pause", "machine": id });
-        send_via_connection(&conn, &req, 1)?;
-        wait_for_connection_state(&conn, id, &["paused"], PAUSE_WAIT, out)?;
+        link.send_request(&req, 1)?;
+        link.wait_for_state(id, &["paused"], PAUSE_WAIT, out)?;
         writeln!(out, "Paused {}.", machine.name)?;
         return Ok(());
     }
@@ -50,14 +45,10 @@ pub fn pause(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<
 /// Resumes a paused machine (`guesthouse-vm continue MACHINE`).
 pub fn cont(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     let id = &machine.id;
-    let is_default_store = store::default_folder().as_deref() == Some(machines);
-    if is_default_store
-        && let Some(sock) = agent_socket(machines)
-        && let Ok(conn) = Connection::open(&sock)
-    {
+    if let Some(link) = AgentLink::open(machines) {
         let req = json!({ "v": 1, "id": 1, "op": "continue", "machine": id });
-        send_via_connection(&conn, &req, 1)?;
-        wait_for_connection_state(&conn, id, &["running"], PAUSE_WAIT, out)?;
+        link.send_request(&req, 1)?;
+        link.wait_for_state(id, &["running"], PAUSE_WAIT, out)?;
         writeln!(out, "Continued {}.", machine.name)?;
         return Ok(());
     }

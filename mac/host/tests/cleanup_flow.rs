@@ -14,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -182,6 +183,23 @@ fn start_elsewhere(machine: &Path) -> File {
     folder
 }
 
+/// Waits for a subscribed agent event announcing that the machine reached one of `states`.
+fn wait_for_event(rx: &Receiver<String>, states: &[&str]) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Ok(line) = rx.recv_timeout(left.min(Duration::from_millis(50)))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+            && val["event"] == "state"
+            && val["machine"] == VM
+            && states.contains(&val["state"].as_str().unwrap_or(""))
+        {
+            return;
+        }
+    }
+    panic!("timed out waiting for the app's agent to report {states:?}");
+}
+
 #[test]
 fn a_start_right_after_a_stop_keeps_its_decoder_and_helpers() {
     let support = Support::new();
@@ -189,13 +207,15 @@ fn a_start_right_after_a_stop_keeps_its_decoder_and_helpers() {
     start(&app);
     wait_for("the decoder", || support.run().join("vdec.sock").exists());
     let old: Vec<Pid> = BESIDE.iter().map(|file| support.named(file)).collect();
+    let (tx, rx) = mpsc::channel();
+    let _sub = app.subscribe(tx);
     assert!(op(&app, "shutdown").ok);
     // The VMM is gone and the app's agent waits for the decoder to end.
     wait_for("the VMM to go", || !support.run().join("machine.pid").exists());
 
     let cli = support.agent();
     start(&cli);
-    wait_for("the app's agent to be done with its run", || state_of(&app) == "off");
+    wait_for_event(&rx, &["off"]);
     thread::sleep(Duration::from_millis(300));
     support.assert_whole();
     for pid in old {
@@ -223,13 +243,15 @@ fn a_start_right_after_an_adopted_run_ends_keeps_its_helpers() {
     wait_for("the decoder", || support.run().join("vdec.sock").exists());
 
     let app = support.agent();
+    let (tx, rx) = mpsc::channel();
+    let _sub = app.subscribe(tx);
     vmm.0.kill().unwrap();
     vmm.0.wait().unwrap();
     wait_for("the end to be seen", || !support.run().join("machine.pid").exists());
 
     let cli = support.agent();
     start(&cli);
-    wait_for("the app's agent to be done with its run", || ended(&app));
+    wait_for_event(&rx, &["off", "failed"]);
     thread::sleep(Duration::from_millis(300));
     support.assert_whole();
     wait_for("the first run's decoder to end", || !decoder.runs());
@@ -279,12 +301,14 @@ fn slow_helpers_of_an_adopted_run_leave_the_next_runs_sockets() {
         Sleeper(child)
     });
     let app = support.agent();
+    let (tx, rx) = mpsc::channel();
+    let _sub = app.subscribe(tx);
     vmm.0.kill().unwrap();
     vmm.0.wait().unwrap();
     wait_for("the end to be seen", || !support.run().join("machine.pid").exists());
     let cli = support.agent();
     start(&cli);
-    wait_for("the app's agent to be done with its run", || ended(&app));
+    wait_for_event(&rx, &["off", "failed"]);
     for helper in &mut helpers {
         wait_for("the first run's helpers to end", || !helper.runs());
     }

@@ -30,4 +30,12 @@ struct CodeRequirementTests {
                 == #"(identifier "com.ruxn.guesthouse" or identifier "com.ruxn.guesthouse.screen") and anchor apple generic and certificate leaf[subject.OU] = "AB12CD34EF""#
         )
     }
+
+    @Test func agentPeersIncludeCliIdentifiersWithTeamCheck() {
+        let ids = ["com.ruxn.guesthouse", "com.ruxn.guesthouse.screen", "com.ruxn.guesthouse.vm", "guesthouse-vm"]
+        #expect(
+            codeRequirement(identifiers: ids, team: "AB12CD34EF")
+                == #"(identifier "com.ruxn.guesthouse" or identifier "com.ruxn.guesthouse.screen" or identifier "com.ruxn.guesthouse.vm" or identifier "guesthouse-vm") and anchor apple generic and certificate leaf[subject.OU] = "AB12CD34EF""#
+        )
+    }
 }
