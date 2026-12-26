@@ -239,7 +239,7 @@ impl ManagerRuntime {
                     static LOGGED_LISTENER_ERR: AtomicBool = AtomicBool::new(false);
                     if !LOGGED_LISTENER_ERR.swap(true, Ordering::Relaxed) {
                         eprintln!(
-                            "kosm-audio: default output listener registration failed (OSStatus {status})"
+                            "guesthouse-audio: default output listener registration failed (OSStatus {status})"
                         );
                     }
                     None

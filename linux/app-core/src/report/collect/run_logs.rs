@@ -277,6 +277,8 @@ mod tests {
             "bus-fs.log",
             "bus-usb.log",
             "bus-swtpm.log",
+            // As an earlier version named it.
+            "kosm-net.log",
             "virgl-worker.log",
             "nvfwd-worker.log",
             "vm-gpupv.out.1",

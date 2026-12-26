@@ -167,6 +167,7 @@ mod tests {
             "kosm-net.sock",
             "bus-net.pid",
             "kosm-net.pid",
+            "share-stream.sock",
         ];
         for name in seeded {
             fs::write(dir.join(name), b"stale").unwrap();

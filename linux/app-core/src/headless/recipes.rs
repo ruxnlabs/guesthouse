@@ -3,7 +3,7 @@
 
 use super::args::NewOptions;
 use super::json_out::Output;
-use super::{follow_up, run_task};
+use super::{follow_up, run_short_task};
 use crate::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
 use crate::context::Context;
 use crate::defaults::Sizes;
@@ -162,7 +162,7 @@ pub(super) fn run_again(
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
-    let Some(found) = run_task(context, machine, RECIPE_TASK, wait, out)? else {
+    let Some(found) = run_short_task(context, machine, RECIPE_TASK, wait, out)? else {
         if out.is_json() {
             return out.write_json(&json!({
                 "id": machine.id,
@@ -178,8 +178,11 @@ pub(super) fn run_again(
             chosen.recipe.name
         )?);
     };
+    if found.failed {
+        return Err(follow_up(&found, format!("The steps of {} did not finish.", chosen.recipe.name)));
+    }
     if !found.error.is_empty() {
-        return Err(follow_up(&found, String::new()));
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
     if out.is_json() {
         return out.write_json(&json!({
@@ -210,7 +213,7 @@ pub(super) fn lean_again(
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
-    let Some(found) = run_task(context, machine, LEAN_TASK, wait, out)? else {
+    let Some(found) = run_short_task(context, machine, LEAN_TASK, wait, out)? else {
         if out.is_json() {
             return out.write_json(&json!({
                 "id": machine.id,
@@ -221,8 +224,11 @@ pub(super) fn lean_again(
         }
         return Ok(writeln!(out.plain(), "Making {name} lean again. status shows how far it is.")?);
     };
+    if found.failed {
+        return Err(follow_up(&found, format!("{name} could not be made lean.")));
+    }
     if !found.error.is_empty() {
-        return Err(follow_up(&found, String::new()));
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
     if out.is_json() {
         return out.write_json(&json!({
@@ -247,7 +253,7 @@ pub(super) fn scan_all(context: &Context, machine: &Machine, wait: bool, out: &m
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
-    let Some(found) = run_task(context, machine, SCAN_ALL_TASK, wait, out)? else {
+    let Some(found) = run_short_task(context, machine, SCAN_ALL_TASK, wait, out)? else {
         if out.is_json() {
             return out.write_json(&json!({
                 "id": machine.id,
@@ -261,8 +267,11 @@ pub(super) fn scan_all(context: &Context, machine: &Machine, wait: bool, out: &m
             "Having Defender scan every folder in {name}. status shows how far it is."
         )?);
     };
+    if found.failed {
+        return Err(follow_up(&found, format!("Defender's scanning in {name} did not change.")));
+    }
     if !found.error.is_empty() {
-        return Err(follow_up(&found, String::new()));
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
     if out.is_json() {
         return out.write_json(&json!({

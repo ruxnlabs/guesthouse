@@ -5,10 +5,17 @@
 use super::Task;
 use crate::context::Context;
 use crate::failure::Result;
+use std::time::Duration;
+
+/// Bounded wait at start so a dying VM wrapper or exiting VMM from an immediately preceding install
+/// or restart finishes releasing the slot before leftover helpers and ports are checked. A slot held
+/// by another live VM waits up to this cap before the start check refuses it as busy.
+const START_SLOT_CLEAR_WAIT: Duration = Duration::from_secs(2);
 
 /// Cleans up interrupted state and verified leftover helpers for `task`'s slot before room, port,
 /// and start checks run.
 pub(super) fn prepare_start(task: &Task) -> Result<()> {
+    let _ = crate::processes::wait_slot_clear(task.context, None, START_SLOT_CLEAR_WAIT);
     super::clear_interrupted_setup(task.context, &task.machine)?;
     clear_leftover_helpers(task.context);
     Ok(())
@@ -132,6 +139,7 @@ mod tests {
         // Case A: unrelated program (not a verified slot helper) holding the forwarded port.
         let scratch = Scratch::new();
         let mut context = plain_task_context(&scratch);
+        context.clock = std::sync::Arc::new(crate::clock::RealClock::default());
         context.processes = "/proc".into();
         context.memory_holders = "/proc".into();
         context.make_run_folder(None).unwrap();
@@ -149,11 +157,17 @@ mod tests {
         vm.save(&context).unwrap();
 
         let host = RecordingHost::default();
+        let started = Instant::now();
         let err = run_task(&context, &host, "start", &vm.id, &[]).unwrap_err();
+        let elapsed = started.elapsed();
         let unrelated_alive = unrelated.try_wait().unwrap().is_none();
         kill_and_reap(&mut unrelated);
         assert!(err.0.contains("is in use by another program"), "{err}");
         assert!(unrelated_alive, "start must never terminate an unrelated program holding a port");
+        assert!(
+            elapsed < super::START_SLOT_CLEAR_WAIT,
+            "an unrelated busy port must be reported promptly, took {elapsed:?}"
+        );
 
         // Case B: helper belongs to another install's live VM in the same slot.
         let scratch = Scratch::new();
@@ -205,5 +219,56 @@ mod tests {
         assert!(err.0.contains("is in use by another program"), "{err}");
         assert!(helper_alive, "helper of another install's live VM must stay alive");
         assert!(other_vm_alive, "other install's VM must stay alive");
+    }
+
+    #[test]
+    fn start_waits_briefly_for_an_exiting_vm_in_the_slot_then_clears_its_leftover_helper() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.clock = std::sync::Arc::new(crate::clock::RealClock::default());
+        context.processes = "/proc".into();
+        context.memory_holders = "/proc".into();
+        context.make_run_folder(None).unwrap();
+        let run = context.run_folder(None);
+
+        let (mut helper, port) = spawn_holding_port();
+        let notes = context.notes_folder(None);
+        fs::create_dir_all(&notes).unwrap();
+        let note_path = notes.join(BUS_NET_PID_FILE);
+        fs::write(&note_path, format!("{} {}\n", helper.id(), proc_started(helper.id()))).unwrap();
+
+        // A dying VM process still holding the slot briefly after an install or restart.
+        // `; exit 0` keeps bash from exec-replacing itself with `sleep`, preserving argv.
+        let mut exiting_vm = Command::new("/bin/bash")
+            .arg0(scratch.path("dying/guesthouse-vmm"))
+            .args(["-c", "sleep 0.25; exit 0", "--", "--run-dir", &run.display().to_string()])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(crate::processes::any_vm_in_slot(&context, None), "exiting VM should be visible first");
+
+        let disk = scratch.write("c.raw", "").display().to_string();
+        let vars = scratch.write("c.fd", "").display().to_string();
+        let vm = Machine {
+            kind: Kind::Plain,
+            vmm_backend: VmmBackend::Native,
+            cores: 1,
+            ram_gib: 1,
+            forwards: vec![Forward { protocol: Protocol::Tcp, host: u32::from(port), guest: 22 }],
+            ..Machine::new("clearing", "Clearing VM", &disk, &vars)
+        };
+        vm.save(&context).unwrap();
+
+        let host = RecordingHost::default();
+        let result = run_task(&context, &host, "start", &vm.id, &[]);
+        let helper_ended = wait_exited(&mut helper);
+        kill_and_reap(&mut helper);
+        let _ = exiting_vm.wait();
+
+        assert_eq!(result, Ok(()), "start should wait for the exiting VM and clear the leftover helper");
+        assert!(helper_ended, "leftover helper holding the port should be terminated once the VM exits");
+        assert!(!note_path.exists(), "stale helper note should be removed");
+        assert!(host.said().iter().any(|call| call == "start plain"));
     }
 }

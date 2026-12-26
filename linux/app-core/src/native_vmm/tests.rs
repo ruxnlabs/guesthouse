@@ -62,7 +62,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.args, "--vars"), Some("/vm/OVMF_VARS.fd"));
     assert_eq!(flag_value(&native.args, "--disk"), Some("/vm/ubuntu.raw"));
     assert_eq!(flag_value(&native.args, "--disk-controller"), Some("virtio"));
-    assert_eq!(flag_value(&native.args, "--smm"), Some("auto"));
+    assert_eq!(flag_value(&native.args, "--smm"), Some("on"));
     assert_eq!(flag_value(&native.args, "--vmm-sock"), Some(run.join(VMM_CONTROL_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--frame-sock"), Some(run.join(FRAME_SOCKET).to_str().unwrap()));
     assert_eq!(flag_value(&native.args, "--serial-sock"), Some(run.join(SERIAL_SOCKET).to_str().unwrap()));

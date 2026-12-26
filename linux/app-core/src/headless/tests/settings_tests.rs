@@ -569,7 +569,7 @@ fn what_a_machine_must_be_for_a_setting_is_asked_of_the_file_and_not_of_the_copy
         Ok(())
     })
     .unwrap();
-    assert!(set("sound", "off").contains("only for a Windows machine"));
+    assert!(set("microphone", "on").contains("only for a Windows machine"));
     assert!(!load(&context, "win").unwrap().throwaway);
 }
 

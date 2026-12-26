@@ -33,7 +33,7 @@ use std::path::PathBuf;
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
                                app's Hardware settings under Processor and Memory.";
-const SETTINGS: [&str; 41] = [
+pub(super) const SETTINGS: [&str; 41] = [
     "cores",
     "ram",
     PROFILE,
@@ -145,6 +145,20 @@ fn must_be_pausable(context: &Context, machine: &Machine, pauses: bool) -> Resul
         return Ok(());
     }
     crate::pause::refusal(context, machine).map_or(Ok(()), |why| Err(Failure(why)))
+}
+
+pub(super) fn has_sound(machine: &Machine) -> bool {
+    machine.kind == Kind::Windows
+        || machine.macos()
+        || machine.android()
+        || (machine.kind == Kind::Plain && crate::vmm_backend::runs_native(machine))
+}
+
+pub(super) fn native_plain_net_card(context: &Context) -> &'static str {
+    match crate::vmm_backend::find_native_vmm_binaries(&context.paths) {
+        Some(bins) if bins.bus_helper.is_none() => "Guesthouse-Net (no bus helper)",
+        _ => "virtio",
+    }
 }
 
 fn only_for_windows(machine: &Machine, key: &str) -> Result<()> {
@@ -343,15 +357,27 @@ pub(super) fn set(
     if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
         apply_display(context, &machine, out)?;
     }
-    let note = (matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway)
-        .then_some("It has no effect while Throwaway is on, as a throwaway starts clean each time.");
+    let mut notes = Vec::new();
+    if key == VIRTIO_NET && crate::vmm_backend::runs_native(&machine) {
+        let card = native_plain_net_card(context);
+        notes.push(format!(
+            "Note: virtio-net only selects the network card on QEMU. On the native backend a plain \
+             machine uses {card} (no Intel e1000e); switch to QEMU if the guest needs e1000e."
+        ));
+    }
+    if matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway {
+        notes.push(
+            "It has no effect while Throwaway is on, as a throwaway starts clean each time.".to_owned(),
+        );
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
     if out.is_json() {
-        return write_set_json(out, &machine, key, &done.value, note, &done.extra);
+        return write_set_json(out, &machine, key, &done.value, note.as_deref(), &done.extra);
     }
     let mut plain = out.plain();
     writeln!(plain, "{key} is now {}.", done.plain.as_deref().unwrap_or(&done.value))?;
-    if let Some(note) = note {
-        writeln!(plain, "{note}")?;
+    for line in notes {
+        writeln!(plain, "{line}")?;
     }
     Ok(())
 }
@@ -371,9 +397,7 @@ impl FieldDone {
 fn may_have_backing_files(context: &Context, machine: &Machine) -> Result<()> {
     must_be_off(context, machine)?;
     if DiskFormat::of_main(machine) == DiskFormat::Raw {
-        return Err(Failure::new(
-            "A machine on the native backend has raw disks, which are built on no file.",
-        ));
+        return Err(Failure::new("This machine has raw disks, which are built on no file."));
     }
     Ok(())
 }
@@ -428,7 +452,17 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
             must_be_off(context, machine)?;
             let field = ram_field(context, machine);
             let ram = whole_number(key, value)?;
-            in_range("RAM in GiB", ram, field.lower, field.upper.max(machine.ram_gib.into()))?;
+            let native = crate::vmm_backend::runs_native(machine);
+            let native_max = u64::from(crate::native_limits::MAX_RAM_GIB);
+            if native && ram > crate::native_limits::MAX_RAM_GIB && field.upper >= native_max {
+                crate::native_limits::check_ram(ram)?;
+            }
+            let most = if native {
+                field.upper.max(machine.ram_gib.into()).min(native_max)
+            } else {
+                field.upper.max(machine.ram_gib.into())
+            };
+            in_range("RAM in GiB", ram, field.lower, most)?;
             machine.automatic_ram = false;
             machine.ram_gib = ram;
         }
@@ -461,7 +495,11 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
             machine.vram_gib = cap;
         }
         "sound" => {
-            only_for_windows(machine, key)?;
+            if !has_sound(machine) {
+                return Err(Failure::new(
+                    "sound is only for Windows, macOS, Android, or plain machines on the native backend.",
+                ));
+            }
             must_be_off(context, machine)?;
             machine.sound = on_or_off(key, value)?;
         }
@@ -562,10 +600,20 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
                 return Err(Failure::new("passt is for the NAT network."));
             }
             let wanted = on_or_off(key, value)?;
-            if wanted && !passt_installed() {
-                return Err(Failure::new("passt is not installed."));
+            if crate::vmm_backend::runs_native(machine) {
+                if wanted {
+                    return Err(Failure::new(
+                        "The native backend uses its own network helper for NAT, not passt. Switch to \
+                         QEMU to use passt.",
+                    ));
+                }
+                machine.passt = false;
+            } else {
+                if wanted && !passt_installed() {
+                    return Err(Failure::new("passt is not installed."));
+                }
+                machine.passt = wanted;
             }
-            machine.passt = wanted;
         }
         VIRTIO_NET => {
             not_for_ubuntu(machine)?;

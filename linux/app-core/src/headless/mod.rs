@@ -177,7 +177,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              On x86-64 set GUESTHOUSE_VMM_WINDOWS_INSTALL=direct for an experimental
                              native install with the Hyper-V network card. Older Guesthouse versions
                              can't read this machine's settings, even after a switch to QEMU.
-                             It runs no Ubuntu machines yet
+                             It doesn't run Ubuntu's guided server install yet; use QEMU for it
   new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
   install MACHINE [--no-wait]
@@ -206,30 +206,36 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              have Defender scan the folders it was told to leave out again
 
   show MACHINE               its settings
-  set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
-                             dns, sound, microphone, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
-                             app-windows, remote-view, auto-snapshot, share-read-only, iso,
-                             throwaway, vendor-id, allow-mcp, allow-mcp-exec, allow-mcp-admin,
-                             mcp-cp-max-mib, virtio-net, virtio-disk, backend,
-                             on-close, pause-on-sleep, idle-action, idle-minutes, system-drive
+  set MACHINE SETTING VALUE  cores, ram, profile, vram, screen, refresh, network, passt, bridge,
+                             only-through, dns, sound, microphone, share, window-speed, dlss,
+                             start-unjailed, remote-desktop, ssh,
+                             app-windows, remote-view, stream-clocks, auto-snapshot,
+                             start-snapshots, share-read-only, iso, throwaway, vendor-id,
+                             backing-files, allow-mcp, allow-mcp-exec, allow-mcp-admin,
+                             mcp-cp-max-mib, virtio-net, virtio-disk, backend, on-close,
+                             pause-on-sleep, idle-action, idle-minutes, system-drive
                              allow-mcp-exec lets ruxn-mcp run commands in the guest and
                              allow-mcp-admin lets them ask for administrator rights, both only with
                              allow-mcp on. mcp-cp-max-mib is the largest file it may copy, from 1 to
                              512 MiB, or default for 64
-                             ram takes a size in GiB or auto for installed Windows guests.
+                             ram takes a size in GiB or auto for installed Windows guests. profile
+                             sets cores, RAM and pinning together: light, balanced or gaming.
                              only-through is an interface's name, such as wg0, or off. dns is an
-                             IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
-                             retry: a Windows machine kept on Microsoft's vendor ID has its card
-                             maker's tried again at the next start. on-close is what happens to
-                             the machine when its window or the app closes: default, keep, pause or
-                             shutdown. pause-on-sleep on pauses it while this PC sleeps, if the app
-                             is open. idle-action is what happens to a Windows machine nobody has
-                             used for idle-minutes (5 to 1440): off, pause or shutdown. system-drive
-                             has a Windows machine that is off start from a whole drive of this PC,
-                             by its name in /dev/disk/by-id or a path to it, or none for its image
-                             virtio-disk off has a Windows machine's next start move its disk from
-                             virtio to NVMe, which a change of its backend needs
-                             set MACHINE backend native|qemu also accepts --keep-old
+                             IPv4 address, or auto. iso is an ISO path, or none. stream-clocks holds
+                             an NVIDIA card's memory clock up during remote view: on or off.
+                             start-snapshots takes off or a count of pre-start snapshots to keep.
+                             backing-files records the backing chain of a hand-built qcow2 disk, or
+                             none. vendor-id takes retry: a Windows machine kept on Microsoft's
+                             vendor ID has its card maker's tried again at the next start. on-close
+                             is what happens to the machine when its window or the app closes:
+                             default, keep, pause or shutdown. pause-on-sleep on pauses it while this
+                             PC sleeps, if the app is open. idle-action is what happens to a Windows
+                             machine nobody has used for idle-minutes (5 to 1440): off, pause or
+                             shutdown. system-drive has a Windows machine that is off start from a
+                             whole drive of this PC, by its name in /dev/disk/by-id or a path to it,
+                             or none for its image. virtio-disk off has a Windows machine's next
+                             start move its disk from virtio to NVMe, which a change of its backend
+                             needs. set MACHINE backend native|qemu also accepts --keep-old
   backend MACHINE [native|qemu [--keep-old]]
                              show the backend and disk format, or switch a stopped machine.
                              Raw disks stay in place with all changes. Use --keep-old to keep
@@ -707,6 +713,46 @@ fn run_task_if(
     let mut progress = out.progress();
     follow(context, &mut steps, &mut progress, ended)?;
     Ok(Some(status_after(context, machine, slot)))
+}
+
+/// Starts a short task (`recipe`, `lean`, `scan-all`) that exits once its work finishes, and
+/// checks its own process exit status alongside the slot record so a succeeding follow-up task in
+/// the same slot cannot mask a failure.
+fn run_short_task(
+    context: &Context,
+    machine: &Machine,
+    action: &str,
+    wait: bool,
+    out: &mut Output<'_>,
+) -> Result<Option<Status>> {
+    let mut steps = Steps::from_end(context, action);
+    let (slot, mut task) = launch_if(context, action, machine, &[], None, None, || true)?;
+    if !wait {
+        return Ok(None);
+    }
+    let mut exit = None;
+    let mut progress = out.progress();
+    follow(context, &mut steps, &mut progress, || match task.try_wait() {
+        Ok(Some(status)) => {
+            exit = Some(status);
+            true
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    })?;
+    let exit = match exit {
+        Some(status) => status,
+        None => task.wait()?,
+    };
+    let record = crate::tasks::read_task(context, Some(slot));
+    let mut found = status_after(context, machine, slot);
+    if !exit.success() {
+        found.failed = true;
+        if record.action != action {
+            found.error.clear();
+        }
+    }
+    Ok(Some(found))
 }
 
 /// What a task that ended without a word of its own still owes the person who waited for it.

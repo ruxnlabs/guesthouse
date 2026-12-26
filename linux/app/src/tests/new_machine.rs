@@ -67,7 +67,7 @@ fn new_machine_starts_with_the_kinds_and_reads_the_pc_on_a_job() {
     let model = act(&mut app, nm(NewMachineAction::Pick(0)));
     let details = dialog(&model).details.as_ref().unwrap();
     assert_eq!(details.verdict_title, "Windows");
-    assert!(details.verdict_text.starts_with("Choose a Windows 10 or 11 disc."));
+    assert!(details.verdict_text.starts_with("Choose a Windows 11 Pro or IoT Enterprise LTSC disc"));
     assert_eq!(details.disc.as_ref().unwrap().subtitle, "None chosen yet.");
     assert!(!details.ready && !dialog(&model).can_create);
     assert!(details.account.is_none() && details.access.is_none());

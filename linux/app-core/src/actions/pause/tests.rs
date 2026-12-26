@@ -155,7 +155,7 @@ fn a_stop_qemu_refuses_leaves_no_note_and_the_machine_running() {
     let (context, vm, qemu) = running(&scratch, plain, "running", "stop");
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, PAUSE_TASK, vm.clone());
-    assert_eq!(pause(&mut task).unwrap_err().0, STOP_REFUSED);
+    assert_eq!(pause(&mut task).unwrap_err().0, format!("{STOP_REFUSED} The VM said: no."));
     assert_eq!(qemu.heard()[0], ("stop".to_owned(), true), "the note was there for the stop");
     assert!(!paused_on_purpose(&context, &vm));
     assert_eq!(status(&context, &vm).state, State::Running);
@@ -199,7 +199,7 @@ fn a_cont_qemu_refuses_leaves_the_machine_paused() {
     crate::pause::write_note(&context, &vm).unwrap();
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, CONTINUE_TASK, vm.clone());
-    assert_eq!(go_on(&mut task).unwrap_err().0, CONT_REFUSED);
+    assert_eq!(go_on(&mut task).unwrap_err().0, format!("{CONT_REFUSED} The VM said: no."));
     assert_eq!(qemu.names(), ["cont", "query-status"]);
     assert_eq!(status(&context, &vm).state, State::Paused);
 }
@@ -483,7 +483,7 @@ fn a_gpu_guest_qemu_keeps_held_has_its_daemon_parked_again() {
     let (context, vm, qemu) = paused_gpu_guest(&scratch, "cont");
     let host = RecordingHost::default();
     let refused = go_on(&mut Task::new(&context, &host, CONTINUE_TASK, vm.clone())).unwrap_err();
-    assert_eq!(refused.0, CONT_REFUSED);
+    assert_eq!(refused.0, format!("{CONT_REFUSED} The VM said: no."));
     assert_eq!(qemu.names(), ["unpark", "cont", "query-status", "park"]);
     assert!(parked(&context) && paused_on_purpose(&context, &vm));
 }
@@ -526,9 +526,51 @@ fn a_native_vm_is_held_and_let_go_over_its_own_socket() {
 
     vmm.fail_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let refused = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err();
-    assert_eq!(refused.0, STOP_REFUSED);
+    assert!(refused.0.starts_with(STOP_REFUSED) && refused.0.contains("The VM said:"), "{}", refused.0);
     assert!(!paused_on_purpose(&context, &vm));
     assert_eq!(qemu.names(), [""; 0]);
+}
+
+#[test]
+fn an_unanswered_pause_or_continue_reports_the_reason_and_asks_to_check_status() {
+    let scratch = Scratch::new();
+    let (mut context, vm, _) = running(&scratch, plain, "running", "");
+    context.monitor = Arc::new(crate::monitor::stand_in::RecordingMonitor::answering(None));
+    let host = RecordingHost::default();
+    let pause_err = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err().0;
+    assert!(pause_err.contains("did not answer") && pause_err.contains("Check status"), "{pause_err}");
+
+    crate::pause::write_note(&context, &vm).unwrap();
+    let cont_err = go_on(&mut Task::new(&context, &host, CONTINUE_TASK, vm)).unwrap_err().0;
+    assert!(cont_err.contains("could not be confirmed") && cont_err.contains("Check status"), "{cont_err}");
+}
+
+#[test]
+fn an_unanswered_native_pause_or_continue_omits_internal_prefix_and_duplicate_phrase() {
+    use crate::vmm_control::VMM_CONTROL_SOCKET;
+    use std::os::unix::net::UnixListener;
+
+    let scratch = Scratch::new();
+    let (context, vm, _) = running(&scratch, plain, "running", "");
+    let sock = context.run_folder(None).join(VMM_CONTROL_SOCKET);
+    // Bind and drop the listener so the native control socket path exists with nobody listening.
+    let listener = UnixListener::bind(&sock).unwrap();
+    drop(listener);
+    let host = RecordingHost::default();
+
+    let pause_err = pause(&mut Task::new(&context, &host, PAUSE_TASK, vm.clone())).unwrap_err().0;
+    assert!(
+        pause_err.contains("The VM did not answer when asked to pause:")
+            && pause_err.contains("Check status"),
+        "{pause_err}"
+    );
+    assert!(!pause_err.contains("guesthouse-vmm"), "{pause_err}");
+    assert_eq!(pause_err.matches("did not answer").count(), 1, "{pause_err}");
+
+    crate::pause::write_note(&context, &vm).unwrap();
+    let cont_err = go_on(&mut Task::new(&context, &host, CONTINUE_TASK, vm)).unwrap_err().0;
+    assert!(cont_err.contains("could not be confirmed") && cont_err.contains("Check status"), "{cont_err}");
+    assert!(!cont_err.contains("guesthouse-vmm") && !cont_err.contains("did not answer"), "{cont_err}");
 }
 
 #[test]

@@ -287,9 +287,9 @@ Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Ext
 | Setting | Value | Machines |
 |---|---|---|
 | `cores` | a whole number, within what this PC allows. While [Use the entire CPU](guest-cpu-placement.md) is on, the cores follow this PC and `set` refuses `cores`, and `show` says so with the count kept for when it's off | all |
-| `ram` | whole GiB within what this PC allows, or `auto` for installed Windows VMs | all |
+| `ram` | whole GiB within what this PC allows (at most 255 GiB on the native backend), or `auto` for installed Windows VMs | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
-| `sound` | on or off | Windows |
+| `sound` | on or off (PipeWire audio; on native plain/OwnLinux machines this toggles the audio helper) | Windows, macOS, Android, native plain |
 | `microphone` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
 | `dlss` | on or off: whether Guesthouse's NVAPI wrapper, which DLSS needs, is in System32 in place of NVIDIA's. Off for a game whose anti-cheat refuses the unsigned wrapper | Windows on an NVIDIA card |
@@ -298,8 +298,8 @@ Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Ext
 | `screen` | 1920x1080, 2560x1440 or 3840x2160 | Windows or a powered-off [macOS machine](macos.md#screen-size-and-refresh-rate) with a compatible part |
 | `refresh` | 30 to 360 Hz on Windows, [presets by screen size on macOS](macos.md#screen-size-and-refresh-rate) | Windows or a powered-off macOS machine with a compatible part |
 | `network` | nat, none or bridged | not Ubuntu |
-| `passt` | on or off, with NAT | not Ubuntu |
-| `virtio-net` | on or off: on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. It's faster and costs the host less, and the guest needs the driver, which every Linux has. Only while it's off | plain |
+| `passt` | on or off, with NAT on QEMU (the native backend uses its own network helper instead of passt and refuses turning passt on) | not Ubuntu (QEMU) |
+| `virtio-net` | on or off: on QEMU, on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. It's faster and costs the host less, and the guest needs the driver, which every Linux has. On the native backend a plain machine always uses virtio (or Guesthouse-Net without the bus helper) with no e1000e. Only while it's off | plain |
 | `bridge` | the bridge's name | not Ubuntu |
 | `only-through` | an interface's name such as wg0, or off, with NAT | not Ubuntu |
 | `dns` | an IPv4 address, or auto | not Ubuntu |

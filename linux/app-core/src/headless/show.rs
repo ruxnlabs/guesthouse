@@ -2,7 +2,7 @@
 
 use super::change::{
     ALLOW_MCP_ADMIN, ALLOW_MCP_EXEC, MCP_CP_MAX_MIB, PROFILE, START_SNAPSHOTS, STREAM_CLOCKS, VIRTIO_DISK,
-    VIRTIO_NET, must_be_off, switch,
+    VIRTIO_NET, has_sound, must_be_off, native_plain_net_card, switch,
 };
 use super::json_out::{Output, non_empty};
 use super::{backend, drive, kind_word, mcp_folder};
@@ -156,6 +156,8 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
         };
         line(out, "lean", &done_to_windows(&lean))?;
         line(out, "defender", &done_to_windows(&crate::scan_exclusions::show_text(context, machine)))?;
+    } else if has_sound(machine) {
+        line(out, "sound", &switch(machine.sound))?;
     }
     line(out, "start-unjailed", &switch(machine.start_without_jail))?;
     line(out, "allow-mcp", &switch(machine.allow_mcp))?;
@@ -171,12 +173,29 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
     line(out, "idle-minutes", &pause_settings.idle_minutes)?;
     line(out, "throwaway", &switch(machine.throwaway))?;
     if machine.kind == Kind::Plain {
-        line(out, VIRTIO_NET, &switch(machine.virtio_net))?;
+        if crate::vmm_backend::runs_native(machine) {
+            let card = native_plain_net_card(context);
+            line(
+                out,
+                VIRTIO_NET,
+                &format!("{} (QEMU setting; native uses {card})", switch(machine.virtio_net)),
+            )?;
+        } else {
+            line(out, VIRTIO_NET, &switch(machine.virtio_net))?;
+        }
     }
     if machine.kind != Kind::Linux {
         line(out, "network", &machine.network_mode.name())?;
         if machine.network_mode == Mode::Nat {
-            line(out, "passt", &switch(machine.passt))?;
+            if crate::vmm_backend::runs_native(machine) {
+                line(
+                    out,
+                    "passt",
+                    &format!("{} (QEMU setting; native uses its network helper)", switch(machine.passt)),
+                )?;
+            } else {
+                line(out, "passt", &switch(machine.passt))?;
+            }
             let through = if machine.only_through.is_empty() { "off" } else { &machine.only_through };
             line(out, "only-through", &through)?;
             let dns = if machine.dns.is_empty() { "auto" } else { &machine.dns };
@@ -328,6 +347,8 @@ fn show_json(context: &Context, machine: &Machine) -> Result<Value> {
             "defender",
             json!((!from_drive).then(|| crate::scan_exclusions::show_text(context, machine))),
         );
+    } else if has_sound(machine) {
+        put(&mut map, "sound", json!(machine.sound));
     }
     put(&mut map, "start_unjailed", json!(machine.start_without_jail));
     put(&mut map, "allow_mcp", json!(machine.allow_mcp));

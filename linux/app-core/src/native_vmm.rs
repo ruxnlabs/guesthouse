@@ -11,6 +11,7 @@
 use crate::daemon;
 use crate::disk_image::header::looks_like_qcow2;
 use crate::failure::{Failure, Result};
+use crate::firmware::raw_code::MadeCode;
 use crate::gpu_identity::PciIdentity;
 use crate::gpu_maker::GpuMaker;
 use crate::input::INPUT_SOCKET;
@@ -35,10 +36,11 @@ use std::fs;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod bwrap;
 mod disks;
-mod firmware;
+pub(crate) mod firmware;
 mod net;
 mod ports;
 mod reach;
@@ -50,8 +52,10 @@ mod workers;
 pub(crate) use bwrap::NamespaceHost;
 pub(crate) use disks::has_host_drive;
 use disks::{disk_arguments, is_qcow2_extension, resolve_raw_extra_disk, validate_raw_disks};
-use firmware::{build_native_tpm, resolve_fw_cfg_file};
-pub(crate) use firmware::{resolve_native_firmware_path, validate_and_resolve_firmware};
+use firmware::{NativeFirmware, build_native_tpm, resolve_fw_cfg_file};
+pub(crate) use firmware::{
+    firmware_there, native_code, no_own_keys, resolve_native_firmware_path, validate_and_resolve_firmware,
+};
 use net::Card;
 pub(crate) use net::card_problem;
 use ports::allocate_native_forwards;
@@ -362,7 +366,8 @@ pub struct GpupvLaunchConfig {
     pub vmbus_mmio_size: u64,
 }
 
-/// Complete, pure launch plan for starting a native `guesthouse-vmm` VM and its companion helpers.
+/// Complete launch plan for starting a native `guesthouse-vmm` VM and its companion helpers. Making it starts
+/// nothing, and writes at most the firmware code that a distribution has only as a qcow2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeVmmLaunchPlan {
     pub program: PathBuf,
@@ -382,6 +387,8 @@ pub struct NativeVmmLaunchPlan {
     /// Nothing of the machine is jailed, as its settings allow that and this kernel can't jail it.
     pub jail_off: bool,
     pub jail_note: String,
+    /// The firmware code that was made for this start. It goes with the last copy of the plan.
+    pub(crate) made_code: Option<Arc<MadeCode>>,
 }
 
 /// The first Landlock that keeps a process's signals among its own.
@@ -628,6 +635,7 @@ impl NativeVmmLaunchPlan {
         push("--memory-mb", memory_mb(plan, machine).to_string());
 
         // Firmware or direct Linux kernel boot + SMM policy.
+        let mut made_code = None;
         match &plan.boot {
             Boot::UbuntuInstall(install) => {
                 push("--kernel", install.kernel.display().to_string());
@@ -636,26 +644,14 @@ impl NativeVmmLaunchPlan {
                 push("--smm", "off".to_owned());
             }
             _ => {
-                if let Some((code, vars)) = resolved_firmware {
+                if let Some(NativeFirmware { code, vars, smm, made }) = resolved_firmware {
+                    made_code = made;
                     push("--code", code.display().to_string());
                     if let Some(vars_path) = vars {
                         push("--vars", vars_path.display().to_string());
                     }
+                    push("--smm", smm.to_owned());
                 }
-                // Out-of-process Linux GPU workers (`nvfwd-worker` / `virgl-worker`) map the
-                // shared guest RAM `memfd` directly for zero-copy DMA and do not execute inside
-                // the VMM's dynamic SMRAM exclusion barrier, so force `--smm off`. Windows + TPM
-                // (including GPU-PV, where VMBus reads guest RAM in-process through
-                // `GuestMemory::checked_offset` + `begin_dma()`) stays strictly `--smm on`.
-                let has_linux_gpu_worker = nvfwd_sock.is_some() || virgl_sock.is_some();
-                let smm = if is_windows && plan.tpm.is_some() {
-                    "on"
-                } else if has_linux_gpu_worker {
-                    "off"
-                } else {
-                    "auto"
-                };
-                push("--smm", smm.to_owned());
             }
         }
 
@@ -857,6 +853,7 @@ impl NativeVmmLaunchPlan {
             require_sandbox,
             jail_off,
             jail_note,
+            made_code,
         };
         if jailed {
             if host.direct_namespaces {

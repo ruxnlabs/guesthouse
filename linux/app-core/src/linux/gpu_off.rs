@@ -15,6 +15,7 @@ pub const GUEST_NO_AMD_CARD: &str = "The host doesn't have the AMD card chosen f
 pub const GUEST_NO_XE_CARD: &str =
     "The host doesn't have the Intel card chosen for this machine, or the card isn't on the xe driver.";
 pub const GUEST_NO_GL: &str = "This QEMU can't give the guest a GPU on an AMD card.";
+pub const GUEST_NO_FIRMWARE: &str = "The host has no firmware that starts this machine with a GPU.";
 /// Added when there's more to say, so someone in the guest knows where to look.
 const SEE_THE_HOST: &str = "The app on the host says why.";
 

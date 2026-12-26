@@ -85,7 +85,7 @@ pub(super) fn wait_for_shutdown(task: &Task) -> Result<()> {
         }
         task.sleep(if extended { steps::SETUP_POLL } else { KEY_POLL });
     }
-    crate::stopped::check_install_end(task.context, task.context.slot.number())
+    crate::stopped::check_install_end(task.context, task.context.slot.number(), Some(&task.machine))
 }
 
 // A task killed by Force Off never gets to run failed(). The note names no paths and

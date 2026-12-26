@@ -260,3 +260,100 @@ fn imported_native_windows_can_boot_and_switch_back_even_from_before_the_hyper_v
         assert!(network_start_problems(&to, &back, &[]).is_empty());
     }
 }
+
+#[test]
+fn imported_native_windows_on_virtio_or_trial_without_vmm_does_not_suggest_switching_to_qemu() {
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+
+    // Case 1: Windows on native virtio_disk imported where guesthouse-vmm is absent.
+    let virtio_vm = Machine { nvme: true, virtio_disk: true, ..native(&from) };
+    virtio_vm.save(&from).unwrap();
+    let file = here.path("win-virtio.guesthouse");
+    exported(&from, &virtio_vm, &file).unwrap();
+    let made = import(&to, &file, None, &mut |_| {}).unwrap();
+    let note = made.notes.iter().find(|n| n.contains("can't start on it here")).unwrap();
+    assert!(!note.contains("backend qemu"), "set backend qemu would fail here: {note}");
+    assert!(
+        note.contains("virtio-disk off") && note.contains("source PC") && note.contains("native backend"),
+        "{note}"
+    );
+
+    // Case 2: Windows with a pending controller trial imported where guesthouse-vmm is absent.
+    let trial_vm = Machine { nvme: true, virtio_disk: false, ..native(&from) };
+    trial_vm.save(&from).unwrap();
+    let [nvme_trial, _] = crate::actions::nvme_state_files(&from, &trial_vm);
+    fs::write(nvme_trial, "").unwrap();
+    let trial_file = here.path("win-trial.guesthouse");
+    exported(&from, &trial_vm, &trial_file).unwrap();
+    let made = import(&to, &trial_file, Some("Trial"), &mut |_| {}).unwrap();
+    let note = made.notes.iter().find(|n| n.contains("can't start on it here")).unwrap();
+    assert!(!note.contains("backend qemu"), "pending trial blocks switching to QEMU: {note}");
+    assert!(note.contains("unfinished disk controller move") && note.contains("source PC"), "{note}");
+}
+
+#[test]
+fn imported_native_windows_on_virtio_or_trial_with_native_backend_present_keeps_actionable_fix() {
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let from = roomy_pc(&here);
+    let mut to = roomy_pc(&there);
+    to.cpus = crate::host::stand_in::fake_cpus(&there, "cpus", &[32768; 192]);
+    with_native_backend(&there, &to);
+    there.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+
+    // Case 1: 80 cores on a 128-core host with native backend installed and virtio_disk=true.
+    let virtio_vm = Machine { nvme: true, virtio_disk: true, cores: 80, ..native(&from) };
+    virtio_vm.save(&from).unwrap();
+    let file = here.path("win-virtio-80c.guesthouse");
+    exported(&from, &virtio_vm, &file).unwrap();
+    let made = import(&to, &file, None, &mut |_| {}).unwrap();
+    let note = made.notes.iter().find(|n| n.contains("can't start on it here")).unwrap();
+    assert!(
+        note.contains("Lower its cores to 64 or fewer.")
+            && note.contains("can't switch to QEMU before moving back to NVMe"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("provide the native backend")
+            && !note.contains("or use the QEMU backend")
+            && !note.contains("backend qemu"),
+        "must not contradict itself when native backend is present: {note}"
+    );
+
+    // Case 2: Pending controller trial with >255 GiB RAM on a 512 GiB host and native backend installed.
+    to.ram_limit = None;
+    to.meminfo = there.write("meminfo-512g", "MemTotal: 536870912 kB\nMemAvailable: 500000000 kB\n");
+    let trial_vm = Machine { nvme: true, virtio_disk: false, ram_gib: 300, ..native(&from) };
+    trial_vm.save(&from).unwrap();
+    let [nvme_trial, _] = crate::actions::nvme_state_files(&from, &trial_vm);
+    fs::write(nvme_trial, "").unwrap();
+    let trial_file = here.path("win-trial-300g.guesthouse");
+    exported(&from, &trial_vm, &trial_file).unwrap();
+    let made = import(&to, &trial_file, Some("TrialBig"), &mut |_| {}).unwrap();
+    let note = made.notes.iter().find(|n| n.contains("can't start on it here")).unwrap();
+    assert!(
+        note.contains("Lower its RAM to 255 GiB or less.")
+            && note.contains("unfinished disk controller move")
+            && note.contains("can't switch to QEMU before finishing it on the native backend"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("provide the native backend")
+            && !note.contains("or use the QEMU backend")
+            && !note.contains("backend qemu"),
+        "must not contradict itself when native backend is present: {note}"
+    );
+
+    // Case 3: Firmware that this PC has only as something the native backend can't take.
+    let odd = there.write("firmware/odd.qcow2", "nothing");
+    to.paths.firmware.code = odd.clone();
+    to.paths.firmware.code_secure = odd;
+    let small = Machine { nvme: true, virtio_disk: true, ..native(&from) };
+    small.save(&from).unwrap();
+    let small_file = here.path("win-firmware.guesthouse");
+    exported(&from, &small, &small_file).unwrap();
+    let made = import(&to, &small_file, Some("Firmware"), &mut |_| {}).unwrap();
+    let note = made.notes.iter().find(|n| n.contains("can't start on it here")).unwrap();
+    assert!(note.contains("odd.qcow2") && note.contains("can't switch to QEMU"), "{note}");
+    assert!(!note.contains("the QEMU backend"), "must not offer what it rules out: {note}");
+}

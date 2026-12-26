@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
-/* macOS SCDynamicStore live DNS and split-DNS watcher for Kosm-Net.
+/* macOS SCDynamicStore live DNS and split-DNS watcher for Guesthouse-Net.
  * Resolves SystemConfiguration symbols via dlopen so existing C consumers of
- * libkosm_bus_host.a require no additional linker flags. */
+ * libguesthouse_bus_host.a require no additional linker flags. */
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>

@@ -15,6 +15,8 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod raw_code;
+
 const FEDORA_FOLDER: &str = "/usr/share/edk2/ovmf";
 /// Where QEMU looks for descriptors, as its firmware.json says. A file in `/etc` stands in for one of
 /// the same name in `/usr`, which is how an administrator adds their own. NixOS has nothing in
@@ -36,6 +38,10 @@ pub struct Firmware {
     pub code: PathBuf,
     /// Goes with `code`.
     pub vars: PathBuf,
+    /// The build of `code` with neither SMM nor Secure Boot, if there is one. It goes with `vars` too, so a
+    /// machine can go from one to the other and keep its settings. The other two need SMM: without it they
+    /// hang before they show anything, and with it this one can't save its settings.
+    pub code_without_smm: Option<PathBuf>,
     /// The one with TPM drivers.
     pub code_secure: PathBuf,
     /// With Microsoft's keys, so Secure Boot is on. It goes with `code_secure`.
@@ -104,9 +110,20 @@ fn begins_as_a_volume(file: &Path) -> bool {
     read.is_ok() && start[VOLUME_MARK_AT..] == VOLUME_MARK && !looks_like_qcow2(file)
 }
 
-/// The code and settings files of a descriptor, if it's split firmware for this kind of PC, with the
-/// SMM the app's machines run with, and with or without Microsoft's keys as asked.
-fn files_of(descriptor: &Value, with_keys: bool) -> Option<(PathBuf, PathBuf)> {
+/// Which of a distribution's firmware is looked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Build {
+    /// With Secure Boot and SMM, and without any keys.
+    Secure,
+    /// The same with Microsoft's keys.
+    WithKeys,
+    /// With neither Secure Boot nor SMM.
+    WithoutSmm,
+}
+
+/// The code and settings files of a descriptor, if it's split firmware for this kind of PC and the `build`
+/// asked for.
+fn files_of(descriptor: &Value, build: Build) -> Option<(PathBuf, PathBuf)> {
     let has = |list: &Value, word: &str| {
         list.as_array().is_some_and(|words| words.iter().any(|found| found == word))
     };
@@ -115,15 +132,40 @@ fn files_of(descriptor: &Value, with_keys: bool) -> Option<(PathBuf, PathBuf)> {
         .as_array()?
         .iter()
         .any(|target| target["architecture"] == "x86_64" && target["machines"].to_string().contains("q35"));
+    let secure = build != Build::WithoutSmm;
     let wanted = has(&descriptor["interface-types"], "uefi")
         && suits_this_pc
         && descriptor["mapping"]["device"] == "flash"
-        && has(features, SECURE_BOOT)
-        && has(features, NEEDS_SMM)
-        && has(features, ENROLLED_KEYS) == with_keys;
+        && has(features, SECURE_BOOT) == secure
+        && has(features, NEEDS_SMM) == secure
+        && has(features, ENROLLED_KEYS) == (build == Build::WithKeys);
     let mapping = &descriptor["mapping"];
     let file = |part: &str| mapping[part]["filename"].as_str().map(PathBuf::from);
     wanted.then(|| Some((file("executable")?, file("nvram-template")?))).flatten()
+}
+
+/// Whether two templates are for the same kind of settings file, so that firmware made with either can go on
+/// with a file from the other. A distribution can keep one under two names, or a copy for each build.
+///
+/// The template of a raw settings file is a firmware volume, and says itself how large it is, where the
+/// variables and the block for unfinished writes are, and in which format. It comes from the build of the
+/// firmware it goes with. Equal ones thus were made for the same layout. A file that is no volume, such as an
+/// empty or a qcow2 one, doesn't say that, and has to be the same file.
+fn same_settings(one: &Path, other: &Path) -> bool {
+    let real = |file: &Path| fs::canonicalize(file).ok();
+    one == other
+        || real(one).is_some_and(|found| real(other) == Some(found))
+        || volume_in(one).is_some_and(|volume| volume_in(other) == Some(volume))
+}
+
+/// What a raw settings file holds, unless it is no such file or larger than any.
+fn volume_in(file: &Path) -> Option<Vec<u8>> {
+    if !fs::metadata(file).is_ok_and(|found| found.is_file()) || !begins_as_a_volume(file) {
+        return None;
+    }
+    let mut volume = Vec::new();
+    File::open(file).ok()?.take(MOST_SETTINGS_BYTES + 1).read_to_end(&mut volume).ok()?;
+    (volume.len() as u64 <= MOST_SETTINGS_BYTES).then_some(volume)
 }
 
 /// What the descriptors in `folders` say, a later folder's file standing in for an earlier one of the
@@ -137,12 +179,15 @@ fn from_descriptors(folders: &[&Path]) -> Option<Firmware> {
     }
     let descriptors: Vec<Value> =
         by_name.values().filter_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok()).collect();
-    let first = |with_keys| descriptors.iter().find_map(|found| files_of(found, with_keys));
-    let (code, vars) = first(false)?;
+    let all = |build| descriptors.iter().filter_map(move |found| files_of(found, build));
+    let (code, vars) = all(Build::Secure).next()?;
+    let code_without_smm =
+        all(Build::WithoutSmm).find(|(_, its_vars)| same_settings(its_vars, &vars)).map(|(code, _)| code);
     // Arch ships no firmware with keys. A VM with no TPM never uses it, and one with a TPM gets
     // Secure Boot off.
-    let (code_secure, vars_secure) = first(true).unwrap_or_else(|| (code.clone(), vars.clone()));
-    Some(Firmware { code, vars, code_secure, vars_secure })
+    let (code_secure, vars_secure) =
+        all(Build::WithKeys).next().unwrap_or_else(|| (code.clone(), vars.clone()));
+    Some(Firmware { code, vars, code_without_smm, code_secure, vars_secure })
 }
 
 impl Firmware {
@@ -151,6 +196,7 @@ impl Firmware {
         Self {
             code: file("OVMF_CODE.secboot.fd"),
             vars: file("OVMF_VARS.fd"),
+            code_without_smm: Some(file("OVMF_CODE.fd")),
             code_secure: file("OVMF_CODE_4M.secboot.qcow2"),
             vars_secure: file("OVMF_VARS_4M.secboot.qcow2"),
         }
@@ -204,6 +250,62 @@ mod tests {
         assert_eq!(found.code, Path::new("/o/CODE.secboot.fd"));
         assert_eq!(found.vars, Path::new("/o/VARS.fd"));
         assert_eq!(found.vars_secure, Path::new("/o/VARS.ms.fd"));
+        assert_eq!(
+            found.code_without_smm, None,
+            "the plain build keeps its settings in another kind of file"
+        );
+    }
+
+    #[test]
+    fn the_firmware_without_smm_is_the_one_that_shares_the_settings_file() {
+        let scratch = Scratch::new();
+        let secure = r#""requires-smm", "secure-boot""#;
+        scratch.write("firmware/50-secure.json", descriptor("/o/CODE.secboot.fd", "/o/VARS.fd", secure));
+        scratch.write("firmware/51-small.json", descriptor("/o/CODE_2M.fd", "/o/VARS_2M.fd", ""));
+        // Neither of these is one: the first does without SMM and still has Secure Boot.
+        scratch.write("firmware/52-half.json", descriptor("/o/HALF.fd", "/o/VARS.fd", r#""secure-boot""#));
+        scratch.write("firmware/53-half.json", descriptor("/o/HALF.fd", "/o/VARS.fd", r#""requires-smm""#));
+        scratch.write("firmware/60-plain.json", descriptor("/o/CODE.fd", "/o/VARS.fd", r#""acpi-s3""#));
+        let found = from_descriptors(&[&scratch.path("firmware")]).unwrap();
+        assert_eq!((found.code, found.vars), ("/o/CODE.secboot.fd".into(), "/o/VARS.fd".into()));
+        assert_eq!(found.code_without_smm, Some("/o/CODE.fd".into()));
+    }
+
+    #[test]
+    fn templates_go_together_by_the_file_they_are_or_the_layout_they_hold() {
+        let scratch = Scratch::new();
+        let secure = scratch.write("secure/VARS.fd", volume());
+        let write = |name: &str, bytes: Vec<u8>| scratch.write(name, bytes);
+        std::os::unix::fs::symlink(&secure, scratch.path("LINK.fd")).unwrap();
+        let mut other = volume();
+        other[60] ^= 1;
+        let mut longer = volume();
+        longer.push(0);
+        let large = write("large.fd", volume());
+        File::options().write(true).open(&large).unwrap().set_len(MOST_SETTINGS_BYTES + 1).unwrap();
+        fs::copy(&large, scratch.path("large-copy.fd")).unwrap();
+        let blank = write("blank.fd", vec![0xff; 4096]);
+        write("blank-copy.fd", vec![0xff; 4096]);
+        let found_for = |of: &Path, plain: PathBuf| {
+            let words = r#""requires-smm", "secure-boot""#;
+            scratch.write("d/50.json", descriptor("/o/SECURE", of.to_str().unwrap(), words));
+            scratch.write("d/60.json", descriptor("/o/PLAIN", plain.to_str().unwrap(), ""));
+            from_descriptors(&[&scratch.path("d")]).unwrap().code_without_smm.is_some()
+        };
+        for (of, plain, together) in [
+            (&secure, secure.clone(), true),
+            (&secure, scratch.path("LINK.fd"), true),
+            (&secure, write("plain/VARS.fd", volume()), true),
+            (&secure, write("other.fd", other), false),
+            (&secure, write("longer.fd", longer), false),
+            (&secure, scratch.path("not-there.fd"), false),
+            (&secure, scratch.path("secure"), false),
+            (&blank, scratch.path("blank-copy.fd"), false),
+            (&blank, blank.clone(), true),
+            (&large, scratch.path("large-copy.fd"), false),
+        ] {
+            assert_eq!(found_for(of, plain.clone()), together, "{} and {}", of.display(), plain.display());
+        }
     }
 
     #[test]

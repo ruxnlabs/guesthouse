@@ -10,16 +10,13 @@ use crate::gpu_maker::GpuMaker;
 use crate::iso::kernel_package;
 use crate::jailing::choose;
 use crate::library::make_disk;
-use crate::linux::amd::{AmdCard, AmdMode, amd_mode, linux_card, linux_maker};
+use crate::linux::amd::{AmdCard, AmdMode, amd_mode};
 use crate::linux::amd_image::amd_setup_image;
-use crate::linux::card::forwarded_card;
+use crate::linux::card::ForwardedCard;
 use crate::linux::driver_host::LoaderHost;
 use crate::linux::driver_image::{Outcome, prepare};
-use crate::linux::forwarding::{amd_problem, forwarding_problem};
-use crate::linux::gpu_off::{
-    GUEST_NO_ALLOW_LIST, GUEST_NO_AMD_CARD, GUEST_NO_CARD, GUEST_NO_DEVICE, GUEST_NO_GL, GUEST_NO_IMAGE,
-    GUEST_NO_XE_CARD, GUEST_TURNED_OFF, GpuOff,
-};
+use crate::linux::gpu_choice::{LinuxGpu, RunsOn, linux_gpu};
+use crate::linux::gpu_off::{GUEST_NO_CARD, GUEST_NO_GL, GUEST_NO_IMAGE, GUEST_TURNED_OFF, GpuOff};
 use crate::linux::layout::ALLOW_LIST;
 use crate::linux::seed::make_seed;
 use crate::linux::{exec_agent, guest_sources, sensor_daemon};
@@ -76,40 +73,58 @@ pub fn install(task: &mut Task) -> Result<()> {
     if let Some(problem) = found.into_iter().next() {
         return Err(Failure(problem));
     }
-    super::room::check_without_gpu(task)?;
-    task.step(steps::PREPARING);
-    super::recipe::reset(task);
-    // A new install is a new guest, with host keys of its own.
-    task.machine.forget_guest_host_key(context);
-    super::copy_identity::forget(context, &task.machine);
-    let iso = task.machine.iso.clone();
-    let listing = isoinfo_files(&iso)?;
-    let package = listing.lines().find_map(kernel_package).map(str::to_owned);
-    let package = package.ok_or_else(|| Failure(steps::no_generic_kernel(&iso)))?;
-    let seed = make_seed(context, &task.machine, &package)?;
-    let boot = task.machine.folder(context).join("boot");
-    fs::create_dir_all(&boot)?;
-    let (kernel, initrd) = (boot.join("vmlinuz"), boot.join("initrd"));
-    extract(&iso, "/casper/vmlinuz", &kernel)?;
-    extract(&iso, "/casper/initrd", &initrd)?;
-    let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
-    make_disk(context, &task.machine, size)?;
-    task.step("Installing Ubuntu");
-    let install = UbuntuInstall { iso, seed, kernel, initrd };
-    let plan = plan_for(context, &task.machine, Boot::UbuntuInstall(install));
-    task.host.start(&plan, &task.machine)?;
-    wait_for_poweroff(task)?;
-    let serial = fs::read(task.run_file(INSTALL_LOG)).unwrap_or_default();
-    if !installed(&serial) {
-        return Err(Failure(format!(
-            "The install failed. See the end of {}",
-            task.run_file(INSTALL_LOG).display()
-        )));
+    let tight = super::room::check_without_gpu(task)?;
+    if let Some(note) = &tight {
+        task.error = [task.error.as_str(), note.as_str()].join(" ").trim().to_owned();
     }
-    let _ = fs::remove_dir_all(boot);
-    fs::write(task.machine.network_by_name_marker(context), "")?;
-    note_installed(task)?;
-    crate::throwaway::installed(task.context, &task.machine)?;
+    let ran = (|| -> Result<()> {
+        task.step(steps::PREPARING);
+        super::recipe::reset(task);
+        // A new install is a new guest, with host keys of its own.
+        task.machine.forget_guest_host_key(context);
+        super::copy_identity::forget(context, &task.machine);
+        let iso = task.machine.iso.clone();
+        let listing = isoinfo_files(&iso)?;
+        let package = listing.lines().find_map(kernel_package).map(str::to_owned);
+        let package = package.ok_or_else(|| Failure(steps::no_generic_kernel(&iso)))?;
+        let seed = make_seed(context, &task.machine, &package)?;
+        let boot = task.machine.folder(context).join("boot");
+        fs::create_dir_all(&boot)?;
+        let (kernel, initrd) = (boot.join("vmlinuz"), boot.join("initrd"));
+        extract(&iso, "/casper/vmlinuz", &kernel)?;
+        extract(&iso, "/casper/initrd", &initrd)?;
+        let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
+        make_disk(context, &task.machine, size)?;
+        task.step("Installing Ubuntu");
+        let install = UbuntuInstall { iso, seed, kernel, initrd };
+        let plan = plan_for(context, &task.machine, Boot::UbuntuInstall(install));
+        task.host.start(&plan, &task.machine)?;
+        wait_for_poweroff(task)?;
+        let serial = fs::read(task.run_file(INSTALL_LOG)).unwrap_or_default();
+        if !installed(&serial) {
+            return Err(Failure(format!(
+                "The install failed. See the end of {}",
+                task.run_file(INSTALL_LOG).display()
+            )));
+        }
+        let _ = fs::remove_dir_all(boot);
+        fs::write(task.machine.network_by_name_marker(context), "")?;
+        note_installed(task)?;
+        crate::throwaway::installed(task.context, &task.machine)?;
+        Ok(())
+    })();
+    if let Err(Failure(why)) = ran {
+        let combined = match &tight {
+            Some(note) if !why.contains(note.as_str()) => format!("{why} {note}"),
+            _ => why,
+        };
+        return Err(Failure(combined));
+    }
+    // `start_if_there_is_room` checks free RAM afresh for the installed boot; avoid duplicating the
+    // install-time note if it is still the only message in `task.error`.
+    if tight.as_deref() == Some(task.error.as_str()) {
+        task.error.clear();
+    }
     start_if_there_is_room(task, "Ubuntu")?;
     // Last, and after all of it has succeeded: what a recipe's steps do can't undo the install.
     super::recipe::after_install(task);
@@ -148,49 +163,40 @@ pub(super) fn refused(task: &Task, off: &GpuOff) -> Result<UbuntuBoot> {
 /// The GPU if the host can offer it, for Ubuntu and for a Linux the user installed alike.
 pub(super) fn gpu_boot(task: &mut Task) -> Result<UbuntuBoot> {
     let context = task.context;
-    let refused = |task: &mut Task, off: GpuOff| refused(task, &off);
-    if !task.machine.gpu_preview {
-        return refused(task, GpuOff::new(GUEST_TURNED_OFF, GUEST_TURNED_OFF));
-    }
-    if let Some(pci) = task.machine.amd_card().map(str::to_owned) {
-        return match amd_boot(task, &pci) {
-            Ok(amd) => Ok(UbuntuBoot::Amd(amd)),
-            Err(off) => {
-                task.error = format!("Starting without the GPU: {}", off.detail);
-                refused(task, off)
-            }
-        };
-    }
-    let sources = guest_sources(context);
-    let allow_list = sources.join(ALLOW_LIST);
-    let problem = if runs_native(&task.machine) {
-        native_forwarding_problem(context, &allow_list)
-    } else {
-        forwarding_problem(&context.paths.qemu, &allow_list)
+    let native = find_native_vmm_binaries(&context.paths);
+    let runs_on = match runs_native(&task.machine) {
+        true => RunsOn::Native(native.as_ref()),
+        false => RunsOn::Qemu(&context.paths.qemu),
     };
-    if let Some(off) = problem {
+    let offered = match linux_gpu(context, &task.machine, runs_on) {
+        LinuxGpu::Off { why, .. } if why.for_guest == GUEST_TURNED_OFF => return refused(task, &why),
+        LinuxGpu::Off { why, .. } => Err(why),
+        LinuxGpu::Render { maker, card, worker } => {
+            amd_boot(task, maker, card, worker.as_deref()).map(UbuntuBoot::Amd)
+        }
+        LinuxGpu::Nvidia(card) => nvidia_boot(task, card),
+    };
+    offered.or_else(|off| {
         task.error = format!("Starting without the GPU: {}", off.detail);
-        return refused(task, off);
-    }
-    // It's fine if this isn't there: the device goes on without sensors, and logs why.
-    let sensor_daemon = sensor_daemon(context);
+        refused(task, &off)
+    })
+}
+
+fn nvidia_boot(task: &mut Task, card: Option<ForwardedCard>) -> std::result::Result<UbuntuBoot, GpuOff> {
+    let context = task.context;
+    let sources = guest_sources(context);
     task.step("Getting the driver image ready");
     let store = &context.paths.store;
     let tree = env_folder("NVIDIA_SOURCE").unwrap_or_else(|| store.join("src/open-gpu-kernel-modules"));
     let host = LoaderHost::of_this_pc(context.driver_version_file.clone());
     let agent = exec_agent::program(context);
     match or_refused(prepare(&host, &sources, &tree, &store.join("linux-driver"), agent.as_deref())) {
-        Outcome::Refused(off) => {
-            task.error = format!("Starting without the GPU: {}", off.detail);
-            refused(task, off)
-        }
+        Outcome::Refused(off) => Err(off),
         Outcome::Ready { image, warning } => {
-            let Some(card) = forwarded_card(context) else {
-                let off = GpuOff::new(GUEST_NO_CARD, NO_CARD_DETAIL);
-                task.error = format!("Starting without the GPU: {}", off.detail);
-                return refused(task, off);
-            };
+            let card = card.ok_or_else(|| GpuOff::new(GUEST_NO_CARD, NO_CARD_DETAIL))?;
             task.error = warning.unwrap_or_default();
+            // It's fine if the sensors aren't there: the device goes on without them, and logs why.
+            let (allow_list, sensor_daemon) = (sources.join(ALLOW_LIST), sensor_daemon(context));
             Ok(UbuntuBoot::WithGpu { image, allow_list, sensor_daemon, card })
         }
     }
@@ -198,41 +204,16 @@ pub(super) fn gpu_boot(task: &mut Task) -> Result<UbuntuBoot> {
 
 /// The AMD card chosen for the machine, or the Intel card on xe, on native context unless the guest
 /// said that failed. A Linux the user installed gets the scripts it sets itself up from.
-fn amd_boot(task: &Task, pci: &str) -> std::result::Result<AmdBoot, GpuOff> {
+fn amd_boot(
+    task: &Task,
+    maker: GpuMaker,
+    card: AmdCard,
+    native_worker: Option<&Path>,
+) -> std::result::Result<AmdBoot, GpuOff> {
     let context = task.context;
-    let native_worker = if runs_native(&task.machine) {
-        Some(find_native_vmm_binaries(&context.paths).and_then(|bins| bins.virgl_worker).ok_or_else(|| {
-            GpuOff::new(
-                GUEST_NO_GL,
-                "guesthouse-virgl-worker was not found beside guesthouse-vmm, so this machine has no Linux GPU on the native backend.",
-            )
-        })?)
-    } else {
-        if let Some(off) = amd_problem(&context.paths.qemu) {
-            return Err(off);
-        }
-        None
-    };
-    let Some((maker, card)) = linux_card(context, pci) else {
-        return Err(match linux_maker(context, pci) {
-            GpuMaker::Intel => GpuOff::new(
-                GUEST_NO_XE_CARD,
-                format!(
-                    "The Intel card at {pci} isn't on the xe driver now, which a Linux guest's GPU needs. \
-                     Choose the GPU again in the machine's settings."
-                ),
-            ),
-            _ => GpuOff::new(
-                GUEST_NO_AMD_CARD,
-                format!(
-                    "The AMD card at {pci} isn't in this PC now. Choose the GPU again in the machine's settings."
-                ),
-            ),
-        });
-    };
     let mode = amd_mode(context, &task.machine);
     if let Some(worker_bin) = native_worker
-        && let Some(off) = native_virgl_probe(context, &worker_bin, maker, &card, mode)
+        && let Some(off) = native_virgl_probe(context, worker_bin, maker, &card, mode)
     {
         return Err(off);
     }
@@ -373,22 +354,6 @@ fn native_virgl_probe(
     }
 }
 
-fn native_forwarding_problem(context: &crate::context::Context, allow_list: &Path) -> Option<GpuOff> {
-    let has_worker = find_native_vmm_binaries(&context.paths).is_some_and(|bins| bins.nvfwd_worker.is_some());
-    if !has_worker {
-        return Some(GpuOff::new(
-            GUEST_NO_DEVICE,
-            "guesthouse-nvfwd-worker was not found beside guesthouse-vmm, so this machine has no NVIDIA GPU on the native backend.",
-        ));
-    }
-    (!allow_list.exists()).then(|| {
-        GpuOff::new(
-            GUEST_NO_ALLOW_LIST,
-            format!("{} is missing, so no call could reach the host.", allow_list.display()),
-        )
-    })
-}
-
 fn setup_image(context: &crate::context::Context) -> Result<PathBuf> {
     let folder = context.paths.store.join("linux-driver");
     fs::create_dir_all(&folder)?;
@@ -468,7 +433,6 @@ mod install_pins;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linux::card::ForwardedCard;
     use crate::machine::{Kind, Machine};
     use crate::testing::{Scratch, scratch_context};
     use crate::vm_host::stand_in::RecordingHost;
@@ -686,6 +650,39 @@ mod tests {
         let host = RecordingHost::default();
         let mut task = Task::new(&context, &host, "install", vm);
         assert!(install(&mut task).unwrap_err().0.contains("not an Ubuntu server ISO"));
+    }
+
+    #[test]
+    fn an_ubuntu_install_keeps_the_tight_ram_note_when_memory_is_low() {
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.ram_limit = None;
+        context.cpus = crate::host::stand_in::fake_cpus(&scratch, "cpus", &[32768; 8]);
+        // 2 GiB machine with 2 GiB free (< 2 + 1 GiB) -> PlainRoom::Tight.
+        context.meminfo =
+            scratch.write("meminfo", "MemTotal: 16777216 kB\nMemAvailable: 2097152 kB\nSwapFree: 0 kB\n");
+        let iso = crate::iso::stand_in::make_iso(&scratch, "other", &[("boot/grub.cfg", b"linux")]);
+        let vm = Machine { installing: true, iso, ..ubuntu(&context) };
+        vm.save(&context).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "install", vm.clone());
+        let err = install(&mut task).unwrap_err().0;
+        assert!(
+            task.error.contains("It has 2 GiB of RAM") && task.error.contains("free as it started"),
+            "{}",
+            task.error
+        );
+        assert!(err.contains("It has 2 GiB of RAM") && err.contains("free as it started"), "{err}");
+        let recorded = crate::tasks::read_task(&context, None);
+        assert_eq!(recorded.error, task.error);
+
+        let via_runner = super::super::run_task(&context, &host, "install", &vm.id, &[]).unwrap_err().0;
+        assert!(
+            via_runner.contains("It has 2 GiB of RAM") && via_runner.contains("free as it started"),
+            "{via_runner}"
+        );
+        let final_record = crate::tasks::read_task(&context, None);
+        assert_eq!(final_record.error, via_runner);
     }
 
     #[test]

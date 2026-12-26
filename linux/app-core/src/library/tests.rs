@@ -526,8 +526,75 @@ fn eject_reaches_a_running_vm_and_a_refusal_changes_nothing() {
     machine.iso = iso.clone();
     machine.save(&context).unwrap();
     monitor.set_answer(Some(json!({"error": {"desc": "locked"}})));
-    assert!(eject(&context, &mut machine).unwrap_err().0.contains("would not eject"));
+    let refusal = eject(&context, &mut machine).unwrap_err().0;
+    assert!(refusal.contains("would not eject") && refusal.contains("locked"), "{refusal}");
+    assert!(!refusal.contains("QEMU"), "{refusal}");
     assert_eq!(load(&context, &machine.id).unwrap().iso, iso, "a failed eject changes nothing");
+}
+
+#[test]
+fn eject_is_refused_while_paused_without_clearing_the_iso() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let monitor = Arc::new(RecordingMonitor::answering(Some(json!({"return": {}}))));
+    context.monitor = monitor.clone();
+    let iso = plain(&scratch, "PausedEject", None).iso.clone();
+    let mut machine = create(&context, &plain(&scratch, "PausedEject", None)).unwrap();
+    run(&context, &machine);
+    crate::pause::write_note(&context, &machine).unwrap();
+    assert_eq!(status(&context, &machine).state, State::Paused);
+    let refusal = eject(&context, &mut machine).unwrap_err().0;
+    assert!(refusal.contains("paused") && refusal.contains("Continue"), "{refusal}");
+    assert!(monitor.asked().is_empty(), "a paused VM must not be asked to eject");
+    assert_eq!(machine.iso, iso);
+    assert_eq!(load(&context, &machine.id).unwrap().iso, iso);
+}
+
+#[test]
+fn native_eject_keeps_the_vmms_refusal_reason_without_blaming_qemu() {
+    use crate::vmm_control::VMM_CONTROL_SOCKET;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    for (vmm_error, expected) in [
+        ("tray is locked", "guest has locked the disc"),
+        ("no optical drive attached", "no optical drive attached"),
+    ] {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let iso = plain(&scratch, "NativeEject", None).iso.clone();
+        let mut machine = create(&context, &plain(&scratch, "NativeEject", None)).unwrap();
+        machine.vmm_backend = VmmBackend::Native;
+        machine.save(&context).unwrap();
+        context.make_run_folder(None).unwrap();
+        let sock = context.run_folder(None).join(VMM_CONTROL_SOCKET);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let error_text = vmm_error.to_owned();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let reply = json!({"ok": false, "error": error_text});
+                    let _ = writeln!(writer, "{reply}");
+                }
+            }
+        });
+        crate::processes::stand_in::fake_process(
+            &context,
+            40,
+            &["/bin/guesthouse-vmm", "--vmm-sock", &sock.display().to_string(), "--disk", &machine.disk],
+            &[],
+            "",
+        );
+        let refusal = eject(&context, &mut machine).unwrap_err().0;
+        server.join().unwrap();
+        assert!(refusal.contains("would not eject") && refusal.contains(expected), "{refusal}");
+        assert!(!refusal.contains("QEMU"), "{refusal}");
+        assert_eq!(machine.iso, iso);
+        assert_eq!(load(&context, &machine.id).unwrap().iso, iso);
+    }
 }
 
 #[test]

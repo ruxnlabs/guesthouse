@@ -6,28 +6,26 @@ use crate::context::Context;
 use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::linux::amd::default_linux_gpu;
-use crate::linux::card::forwarded_card;
+use crate::linux::gpu_choice::{LinuxGpu, RunsOn, linux_gpu};
 use crate::machine::{Kind, Machine};
-use crate::native_vmm::resolve_native_firmware_path;
-use crate::vmm_backend::{
-    NativeVmmBinaries, VMM_BACKEND_ENV, VmmBackend, find_native_vmm_binaries, runs_native,
-};
+use crate::native_vmm::{firmware_there, native_code};
+use crate::vmm_backend::{VMM_BACKEND_ENV, VmmBackend, find_native_vmm_binaries, runs_native};
 use std::path::Path;
 
 /// The native VMM's per-machine vCPU limit (`shared/vmm/src/machine/validate.rs`).
 pub const MAX_VCPUS: u32 = 64;
+/// The native VMM's per-machine whole-GiB RAM limit (`shared/vmm/src/layout.rs`: 255.25 GiB ceiling).
+pub const MAX_RAM_GIB: u32 = 255;
 
 pub const NO_SNAPSHOTS: &str = "This disk can't hold snapshots, as it is not a file.";
 pub const NO_GROWING: &str = "This disk can't be made larger here, as it is not a file.";
 const NOT_THIS_KIND: &str = "The native backend runs no macOS or Android machines.";
-pub(crate) const NO_UBUNTU: &str = "The native backend doesn't run Ubuntu machines yet.";
+pub(crate) const NO_UBUNTU: &str =
+    "The native backend doesn't run Ubuntu's guided server install yet. Use QEMU for it.";
 const NO_NEW_WINDOWS: &str = "GUESTHOUSE_VMM_BACKEND keeps Windows Setup from running on QEMU. Make and \
     install the machine without that variable, with --backend native.";
 pub(crate) const QEMU_SETUP: &str = "To make it on QEMU instead, unset GUESTHOUSE_VMM_WINDOWS_INSTALL and \
     GUESTHOUSE_VMM_BACKEND, and use --backend qemu.";
-const NO_NVIDIA_LINUX: &str = "The native backend can't give a Linux machine an NVIDIA card yet.";
-const NO_AMD_LINUX: &str = "The native backend can't give a Linux machine its GPU in this build of Guesthouse: \
-    guesthouse-virgl-worker was not found.";
 const NOT_FROM_DRIVE: &str = "The native backend starts a machine from its disk image only, and not from a \
     drive of this PC. guesthouse-vm set NAME system-drive none has it start from its image.";
 const NO_PROGRAM: &str =
@@ -56,39 +54,24 @@ pub fn direct_windows_install() -> bool {
     cfg!(target_arch = "x86_64") && std::env::var("GUESTHOUSE_VMM_WINDOWS_INSTALL").as_deref() == Ok("direct")
 }
 
-/// Don't save a choice the current environment would immediately override at install time.
-pub(crate) fn check_new(kind: Kind) -> Result<()> {
-    if kind != Kind::Windows {
-        return Ok(());
+/// Don't save a choice the current environment would override at install or first start.
+pub fn check_new(kind: Kind, native: bool) -> Result<()> {
+    let Some(forced) = VmmBackend::from_env() else { return Ok(()) };
+    if kind == Kind::Windows && native && !direct_windows_install() && forced == VmmBackend::Native {
+        return Err(Failure::new(NO_NEW_WINDOWS));
     }
-    match (direct_windows_install(), VmmBackend::from_env()) {
-        (false, Some(VmmBackend::Native)) => Err(Failure::new(NO_NEW_WINDOWS)),
-        (true, Some(VmmBackend::Qemu | VmmBackend::Auto)) => Err(Failure::new(
-            "Unset GUESTHOUSE_VMM_BACKEND to install Windows directly on the native backend.",
-        )),
-        _ => Ok(()),
+    if native != (forced == VmmBackend::Native) {
+        let action = match kind {
+            Kind::Windows if native && direct_windows_install() => "install Windows directly",
+            _ => "start this machine",
+        };
+        let backend = if native { "the native backend" } else { "QEMU" };
+        return Err(Failure(format!("Unset {VMM_BACKEND_ENV} to {action} on {backend}.")));
     }
+    Ok(())
 }
 
-/// Why a Linux machine would not start there with the GPU it is to have. Its start fails then, and does not
-/// go on without one, so this is asked before the machine is made or moved.
-fn linux_gpu_problem(
-    context: &Context,
-    machine: &Machine,
-    native: &NativeVmmBinaries,
-) -> Option<&'static str> {
-    let wants_gpu = machine.own_linux_gpu() || (machine.kind == Kind::Linux && machine.gpu_preview);
-    if !wants_gpu {
-        return None;
-    }
-    if !machine.amd_gpu.is_empty() {
-        return native.virgl_worker.is_none().then_some(NO_AMD_LINUX);
-    }
-    // Without a card it starts, and has no GPU.
-    (native.nvfwd_worker.is_none() && forwarded_card(context).is_some()).then_some(NO_NVIDIA_LINUX)
-}
-
-/// Why Ubuntu can't be made for the native backend on this PC, if it can't.
+/// What this PC lacks for native Ubuntu. The selected backend is checked separately by `check_new`.
 pub fn new_ubuntu_problem(context: &Context) -> Option<String> {
     let ubuntu = Machine {
         kind: Kind::Linux,
@@ -121,6 +104,27 @@ pub fn vcpu_problem(machine: &Machine) -> Option<String> {
     check_vcpus(machine.cores).err().map(|refused| refused.0)
 }
 
+/// Refuses a RAM size above what the native VMM supports before spawning helpers or the VMM.
+pub(crate) fn check_ram(ram_gib: u32) -> Result<()> {
+    if ram_gib > MAX_RAM_GIB {
+        Err(Failure(format!(
+            "The native backend runs at most {MAX_RAM_GIB} GiB of RAM, and this machine asks for \
+             {ram_gib} GiB. Lower its RAM to {MAX_RAM_GIB} GiB or less, or use the QEMU backend."
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Why the machine's configured RAM size can't start on the native backend. When `uses_startup_ram` is
+/// on, the start chooses a size from the host budget (capped at 16 GiB).
+pub fn ram_problem(machine: &Machine) -> Option<String> {
+    if !runs_native(machine) || machine.uses_startup_ram() {
+        return None;
+    }
+    check_ram(machine.ram_gib).err().map(|refused| refused.0)
+}
+
 /// Refuses a machine set to start from a drive of this PC, whose image must not start in its place.
 pub(crate) fn check_start_disk(machine: &Machine) -> Result<()> {
     if machine.starts_from_drive() { Err(Failure::new(NOT_FROM_DRIVE)) } else { Ok(()) }
@@ -138,16 +142,20 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
     if !machine.entire_cpu() {
         check_vcpus(machine.cores)?;
     }
+    if !machine.uses_startup_ram() {
+        check_ram(machine.ram_gib)?;
+    }
     let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
     if machine.netvsp && !machine.virtio_net && native.bus_helper.is_none() {
         return Err(Failure::new(NO_NETVSP_HELPER));
     }
-    if let Some(problem) = linux_gpu_problem(context, machine, &native) {
-        return Err(Failure::new(problem));
+    // Any start can end up without the GPU, and then takes this one.
+    firmware_there(native_code(&context.paths.firmware, machine.tpm, false)?)?;
+    // A machine doesn't lose its GPU by a move. One that has none here on QEMU either starts there as well.
+    match linux_gpu(context, machine, RunsOn::Native(Some(&native))) {
+        LinuxGpu::Off { why, card_is_here: true } => Err(Failure(why.detail)),
+        _ => Ok(()),
     }
-    let firmware = &context.paths.firmware;
-    let code = if machine.tpm { &firmware.code_secure } else { &firmware.code };
-    resolve_native_firmware_path(code, "UEFI firmware code", true).map(drop)
 }
 
 /// An install writes over the disk, so whether it can start at all is asked first.
@@ -251,6 +259,18 @@ mod tests {
     }
 
     #[test]
+    fn native_ubuntu_refusal_only_suggests_qemu_and_not_desktop_plain_workaround() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let ubuntu = Machine { kind: Kind::Linux, ..native("/m/disk.raw") };
+        let why = check_native(&context, &ubuntu).unwrap_err().0;
+        assert_eq!(why, NO_UBUNTU);
+        assert!(why.contains("doesn't run Ubuntu") && why.contains("Use QEMU for it."), "{why}");
+        let lower = why.to_lowercase();
+        assert!(!lower.contains("desktop iso") && !lower.contains("plain vm"), "{why}");
+    }
+
+    #[test]
     fn the_native_backend_is_offered_where_it_can_start_the_machine() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
@@ -274,6 +294,16 @@ mod tests {
         full_cpu.cpu_placement.entire_cpu = true;
         check_native(&context, &full_cpu).unwrap();
         assert_eq!(vcpu_problem(&full_cpu), None);
+        let too_much_ram = Machine { ram_gib: MAX_RAM_GIB + 1, ..machine.clone() };
+        let ram_refused = check_native(&context, &too_much_ram).unwrap_err().0;
+        assert!(ram_refused.contains("at most 255 GiB") && ram_refused.contains("QEMU"), "{ram_refused}");
+        assert!(ram_problem(&too_much_ram).is_some());
+        let at_ram_cap = Machine { ram_gib: MAX_RAM_GIB, ..machine.clone() };
+        check_native(&context, &at_ram_cap).unwrap();
+        assert_eq!(ram_problem(&at_ram_cap), None);
+        let mut auto_ram = Machine { kind: Kind::Windows, automatic_ram: true, ..too_much_ram };
+        auto_ram.installing = false;
+        assert_eq!(ram_problem(&auto_ram), None);
         let mut fedora = context.clone();
         fedora.paths.firmware.code = scratch.write("firmware/CODE.qcow2", b"QFI\xfb");
         assert!(check_native(&fedora, &machine).unwrap_err().0.contains("raw .fd"));

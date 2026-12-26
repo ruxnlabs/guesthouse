@@ -334,7 +334,7 @@ pub struct Extras {
 impl Extras {
     /// Refuses a kind of machine that can't be made for what is to run it.
     pub fn check_backend(&self, kind: Kind) -> Result<()> {
-        if self.is_native() { crate::native_limits::check_new(kind) } else { Ok(()) }
+        crate::native_limits::check_new(kind, self.is_native())
     }
 
     fn is_native(&self) -> bool {
@@ -836,15 +836,43 @@ fn take_out_installer(context: &Context, machine: &mut Machine) -> Result<()> {
     Ok(())
 }
 
+/// Formats why the running VM refused to eject the ISO, without attributing native failures to QEMU.
+fn eject_failure(why: &str) -> String {
+    let detail = why.trim().trim_end_matches('.');
+    if detail.is_empty() {
+        "The VM would not eject the ISO.".to_owned()
+    } else if detail == guesthouse_vm_control_core::DISC_LOCKED.trim_end_matches('.') {
+        "The VM would not eject the ISO: the guest has locked the disc. Unmount it in the guest or shut \
+         the machine down first."
+            .to_owned()
+    } else {
+        format!("The VM would not eject the ISO: {detail}.")
+    }
+}
+
 /// Takes the ISO out, at once if the VM is running, so that it boots from its disk.
 pub fn eject(context: &Context, machine: &mut Machine) -> Result<()> {
     if machine.macos() {
         return take_out_installer(context, machine);
     }
-    if status(context, machine).state == State::Running {
-        vm_in_slot(context, slot_of(context, machine))
-            .change_disc(None, true)
-            .map_err(|_| Failure::new("QEMU would not eject the ISO."))?;
+    match status(context, machine).state {
+        State::Paused => {
+            return Err(Failure::new(
+                "The machine is paused, so the ISO cannot be ejected now. Continue it first, or shut it down.",
+            ));
+        }
+        State::Running => {
+            vm_in_slot(context, slot_of(context, machine))
+                .change_disc(None, true)
+                .map_err(|why| Failure(eject_failure(&why)))?;
+        }
+        State::Off => {}
+        state => {
+            return Err(Failure(format!(
+                "The machine is {}, so the ISO cannot be ejected now.",
+                state.name().to_lowercase()
+            )));
+        }
     }
     machine.change(context, |machine| {
         machine.iso.clear();

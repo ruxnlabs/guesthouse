@@ -272,12 +272,15 @@ fn read_buffer(buffer: &Buffer) -> Result<Vec<u8>, String> {
 /// `from` is `size` readable bytes, aligned to a page.
 unsafe fn copy_out(from: *const u8, size: usize) -> Vec<u8> {
     let mut out = vec![0u8; size];
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("sse4.1") {
+    let done = if std::arch::is_x86_feature_detected!("sse4.1") {
         // SAFETY: the caller's promise covers every read, and `out` is `size` bytes.
-        done = unsafe { stream_out(from, &mut out) };
-    }
+        unsafe { stream_out(from, &mut out) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     // SAFETY: what is left is inside both, and they don't overlap.
     unsafe { ptr::copy_nonoverlapping(from.add(done), out.as_mut_ptr().add(done), size - done) };
     out

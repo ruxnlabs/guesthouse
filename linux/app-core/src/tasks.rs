@@ -241,7 +241,7 @@ fn status_with(
     if found.state == State::Running
         && let Some(note) = folder.as_ref().and_then(|folder| read_note(folder))
     {
-        found.error = note;
+        found.error = format!("{note} {}", found.error).trim_end().to_owned();
     }
     if found.state == State::Running && machine.amd_card().is_some() {
         // A guest on an AMD card shows its desktop on QEMU's display, whatever its GPU does.
@@ -310,7 +310,7 @@ fn task_died(context: &Context, number: u8, read: &TaskRecord) -> bool {
 fn how_it_ended(context: &Context, state: State, number: u8, task: &TaskRecord) -> (String, bool) {
     let died = if task_died(context, number, task) { TASK_DIED } else { "" };
     let error = if state == State::Off
-        && let Some(result) = crate::stopped::late_install_end(context, number, task)
+        && let Some(result) = crate::stopped::late_install_end(context, number, task, None)
     {
         result
     } else if task.error.is_empty() {

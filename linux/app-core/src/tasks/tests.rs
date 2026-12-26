@@ -176,6 +176,62 @@ fn a_vm_whose_gpu_has_stopped_says_so_on_its_row() {
     let found = status(&context, &vm);
     assert_eq!(found.state, State::Running);
     assert!(found.error.contains("GPU has stopped"), "{found:?}");
+    assert!(!found.failed);
+
+    // A task failure on that running VM stays alongside the GPU-stopped note.
+    let failed = TaskRecord { failed: true, ..record("sample", 0, "The recipe stopped.") };
+    write_task(&context, None, &failed).unwrap();
+    let found = status(&context, &vm);
+    assert!(found.failed);
+    assert!(
+        found.error.contains("GPU has stopped") && found.error.contains("The recipe stopped."),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_persistent_flush_warning_keeps_a_succeeded_task_from_looking_failed() {
+    use crate::vmm_control::{VMM_CONTROL_SOCKET, stand_in::MockVmmServer};
+    use std::sync::atomic::Ordering;
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    context.make_run_folder(None).unwrap();
+    let vm = machine();
+    let sock = context.run_folder(None).join(VMM_CONTROL_SOCKET);
+    let server = MockVmmServer::start(sock.clone());
+    server.failed_flush.store(true, Ordering::SeqCst);
+    fake_process(
+        &context,
+        std::process::id(),
+        &[
+            "/bin/guesthouse-vmm",
+            "--vmm-sock",
+            &sock.display().to_string(),
+            "--disk",
+            &vm.disk,
+            "--on-disk-full",
+            "pause",
+        ],
+        &[],
+        "",
+    );
+
+    let ok = record("sample", 0, "");
+    write_task(&context, None, &ok).unwrap();
+    let found = status(&context, &vm);
+    assert_eq!(found.state, State::Running);
+    assert!(!found.failed);
+    assert!(found.error.contains("Earlier writes may be lost"), "{found:?}");
+
+    let failed = TaskRecord { failed: true, ..record("sample", 0, "Step failed.") };
+    write_task(&context, None, &failed).unwrap();
+    let found = status(&context, &vm);
+    assert!(found.failed);
+    assert!(
+        found.error.contains("Earlier writes may be lost") && found.error.contains("Step failed."),
+        "{found:?}"
+    );
 }
 
 #[test]

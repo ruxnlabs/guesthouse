@@ -191,6 +191,138 @@ fn running_a_recipe_again_needs_one_and_a_running_machine() {
 }
 
 #[test]
+fn recipe_lean_and_scan_all_succeed_with_a_persistent_flush_warning_and_fail_on_task_error() {
+    use crate::vmm_control::{VMM_CONTROL_SOCKET, stand_in::MockVmmServer};
+    use std::sync::atomic::Ordering;
+
+    let scratch = Scratch::new();
+    let context = with_recipes(&scratch);
+    let vm = make(&context, "win", "Win", Kind::Windows);
+    let chosen = crate::recipe::Chosen {
+        source: crate::recipe::Source::App,
+        file: String::new(),
+        recipe: crate::recipe::Recipe::parse(GAMES).unwrap(),
+    };
+    crate::recipe::write_chosen(&context, &vm, &chosen).unwrap();
+    crate::lean::write_lean(&context, &vm, true).unwrap();
+    crate::scan_exclusions::write_exclusions(&context, &vm, &[r"D:\Games".into()]).unwrap();
+
+    context.make_run_folder(None).unwrap();
+    let sock = context.run_folder(None).join(VMM_CONTROL_SOCKET);
+    let server = MockVmmServer::start(sock.clone());
+    server.failed_flush.store(true, Ordering::SeqCst);
+    fake_process(
+        &context,
+        std::process::id(),
+        &[
+            "/bin/guesthouse-vmm",
+            "--vmm-sock",
+            &sock.display().to_string(),
+            "--disk",
+            &vm.disk,
+            "--on-disk-full",
+            "pause",
+        ],
+        &[],
+        "",
+    );
+
+    let cases = [
+        (
+            "recipe win",
+            crate::actions::RECIPE_TASK,
+            "The steps of Games ran.",
+            "The steps of Games did not finish.",
+        ),
+        ("lean win", crate::actions::LEAN_TASK, "Win is lean again.", "Win could not be made lean."),
+        (
+            "scan-all win",
+            crate::actions::SCAN_ALL_TASK,
+            "Defender scans every folder in Win again.",
+            "Defender's scanning in Win did not change.",
+        ),
+    ];
+
+    for (command, action, done_line, _) in cases {
+        let ok = TaskRecord { action: action.into(), machine: vm.id.clone(), ..Default::default() };
+        let ended = scratch.write("record.json", serde_json::to_string(&ok).unwrap());
+        let script = format!(
+            "#!/bin/sh\nflock '{}' sh -c \"cat '{}' > '{}'\"\n",
+            context.paths.runtime.display(),
+            ended.display(),
+            crate::tasks::task_path(&context, None).display()
+        );
+        scratch.program("program/guesthouse-task", &script);
+
+        let (out, result) = said(&context, command);
+        assert_eq!(result, Ok(()), "{command}: {out}");
+        assert!(out.contains("Note: The host ran out of space while saving a disk."), "{command}: {out}");
+        assert!(out.contains(done_line), "{command}: {out}");
+    }
+
+    // A genuine task failure still fails and carries the task's own error alongside the warning.
+    for (command, action, _, _) in cases {
+        let bad = TaskRecord {
+            action: action.into(),
+            machine: vm.id.clone(),
+            error: "Guest refused the step.".into(),
+            failed: true,
+            ..Default::default()
+        };
+        let ended = scratch.write("record-bad.json", serde_json::to_string(&bad).unwrap());
+        let script = format!(
+            "#!/bin/sh\nflock '{}' sh -c \"cat '{}' > '{}'\"\nexit 1\n",
+            context.paths.runtime.display(),
+            ended.display(),
+            crate::tasks::task_path(&context, None).display()
+        );
+        scratch.program("program/guesthouse-task", &script);
+
+        let why = failure_of(said(&context, command).1);
+        assert!(
+            why.contains("Earlier writes may be lost") && why.contains("Guest refused the step."),
+            "{command}: {why}"
+        );
+    }
+
+    // A succeeding follow-up task in the same slot (e.g. apply_display) cannot mask a failed
+    // recipe/lean/scan-all child process even while a persistent flush warning is active.
+    for (command, _, done_line, fallback) in cases {
+        let successor =
+            TaskRecord { action: "apply_display".into(), machine: vm.id.clone(), ..Default::default() };
+        let replaced = scratch.write("record-successor.json", serde_json::to_string(&successor).unwrap());
+        let script = format!(
+            "#!/bin/sh\nflock '{}' sh -c \"cat '{}' > '{}'\"\nexit 1\n",
+            context.paths.runtime.display(),
+            replaced.display(),
+            crate::tasks::task_path(&context, None).display()
+        );
+        scratch.program("program/guesthouse-task", &script);
+
+        let (out, result) = said(&context, command);
+        assert!(!out.contains(done_line), "{command}: must not report success: {out}");
+        assert_eq!(failure_of(result), fallback, "{command}");
+    }
+
+    // Without a warning and with an empty task error on failure, the fallback message is used.
+    server.failed_flush.store(false, Ordering::SeqCst);
+    for (command, action, _, fallback) in cases {
+        let silent =
+            TaskRecord { action: action.into(), machine: vm.id.clone(), failed: true, ..Default::default() };
+        let ended = scratch.write("record-silent.json", serde_json::to_string(&silent).unwrap());
+        let script = format!(
+            "#!/bin/sh\nflock '{}' sh -c \"cat '{}' > '{}'\"\nexit 1\n",
+            context.paths.runtime.display(),
+            ended.display(),
+            crate::tasks::task_path(&context, None).display()
+        );
+        scratch.program("program/guesthouse-task", &script);
+
+        assert_eq!(failure_of(said(&context, command).1), fallback, "{command}");
+    }
+}
+
+#[test]
 fn lean_windows_is_off_unless_asked_and_is_shown_in_full_first() {
     let scratch = Scratch::new();
     let context = with_recipes(&scratch);

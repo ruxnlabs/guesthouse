@@ -55,8 +55,9 @@ which a machine on an AMD card needs, to whoever is logged in.
 - Puts Guesthouse's clock helper at `/run/wrappers/bin/guesthouse-clock-helper`, setuid root. It holds an NVIDIA
   card's memory clock up while another device views a machine, and does nothing else. [NVIDIA Caveats](card-support.md#nvidia-caveats)
 - Turns on `hardware.graphics`, unless you set it yourself. QEMU loads the host's OpenGL libraries.
-- Writes two firmware descriptors to `/etc/qemu/firmware`, from nixpkgs' OVMF. Both have Secure Boot. One has
-  Microsoft's keys enrolled, which Windows 11 wants.
+- Writes three firmware descriptors to `/etc/qemu/firmware`, from nixpkgs' OVMF. Two have Secure Boot. One of them
+  has Microsoft's keys enrolled, which Windows 11 wants. The third is for a Linux machine that has the GPU on the
+  native backend, which can't have Secure Boot.
 
 ## NVIDIA
 

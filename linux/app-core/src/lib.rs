@@ -146,6 +146,7 @@ pub mod testing;
 pub mod text;
 pub mod throwaway;
 pub mod token_change;
+mod trusted_program;
 pub mod updates;
 pub mod usb;
 mod vcpu_control;

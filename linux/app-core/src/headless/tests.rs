@@ -83,10 +83,42 @@ fn the_words_typed_are_checked_before_anything_is_touched() {
 fn help_is_not_a_mistake() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
+    let expected = format!("{USAGE}\n");
     for word in ["--help", "-h", "help"] {
         let (out, result) = said(&context, word);
-        assert_eq!((out, result), (format!("{USAGE}\n"), Ok(())));
+        assert_eq!((out, result), (expected.clone(), Ok(())));
     }
+}
+
+#[test]
+fn usage_lists_every_setting_supported_by_set_and_no_others() {
+    use std::collections::BTreeSet;
+    let marker = "set MACHINE SETTING VALUE  ";
+    let start = USAGE.find(marker).expect("set line in USAGE") + marker.len();
+    let mut keys = Vec::new();
+    for line in USAGE[start..].lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ram takes ") {
+            break;
+        }
+        for part in trimmed.split(',') {
+            let word = part.trim();
+            if !word.is_empty() {
+                keys.push(word);
+            }
+        }
+    }
+    let listed: BTreeSet<&str> = keys.iter().copied().collect();
+    assert_eq!(listed.len(), keys.len(), "duplicate key in USAGE: {keys:?}");
+    let supported: BTreeSet<&str> = change::SETTINGS.iter().copied().collect();
+    assert_eq!(listed, supported);
+}
+
+#[test]
+fn usage_does_not_recommend_ubuntu_desktop_iso_as_plain_vm() {
+    assert!(USAGE.contains("doesn't run Ubuntu's guided server install yet; use QEMU for it"));
+    let lower = USAGE.to_lowercase();
+    assert!(!lower.contains("desktop iso") && !lower.contains("as a plain vm"), "{USAGE}");
 }
 
 #[test]
@@ -527,6 +559,7 @@ mod mcp_screen_tests;
 mod mcp_settings_tests;
 mod mcp_tries_tests;
 mod modes_tests;
+mod native_settings_tests;
 mod open_tests;
 mod pause_tests;
 mod plugins_tests;

@@ -14,6 +14,7 @@ use guesthouse_app_core::setup::amd_driver::AMD_RELEASE;
 use guesthouse_app_core::setup::checks::{Check, CheckState, gpu_verdict};
 use guesthouse_app_core::setup::driver::WINDOWS_DRIVER;
 use guesthouse_app_core::setup::intel_driver::INTEL_WINDOWS_DRIVER;
+use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::areas::new_machine::{
     AccessVm, AccountVm, CheckMark, CheckRowVm, DetailsVm, DriverRowVm, DriverStepVm, KindVm, NewBackendVm,
     NewMachineArea, NewMachineDialogVm, NumberVm, RecipeViewerVm, RecipesVm, Secret, SetupVm, SourceRowVm,
@@ -139,7 +140,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         show_all_settings: true,
         cards,
         driver: driver_row(dialog),
-        backend: dialog.has_backends().then(|| backend(dialog, windows)),
+        backend: dialog.backend().map(|choice| backend(dialog, windows, choice)),
         account: kind.filter(|kind| *kind != Kind::Plain).map(|kind| AccountVm {
             note: if kind == Kind::Windows { WINDOWS_ACCOUNT_NOTE } else { LINUX_ACCOUNT_NOTE }.to_owned(),
             user: dialog.user.clone(),
@@ -185,9 +186,16 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
 }
 
 /// What runs the machine, with what the native backend lacks, or why it can't run this one.
-fn backend(dialog: &Dialog, windows: bool) -> NewBackendVm {
+fn backend(dialog: &Dialog, windows: bool, choice: VmmBackend) -> NewBackendVm {
     let problem = dialog.native_problem();
-    let native = dialog.on_native();
+    let native = choice == VmmBackend::Native;
+    if let Some(conflict) = dialog.backend_conflict() {
+        let note = match problem {
+            Some(problem) => format!("{problem} {conflict}"),
+            None => conflict,
+        };
+        return NewBackendVm { native, can_choose: problem.is_none(), note };
+    }
     let note = match problem {
         Some(problem) => format!("{problem} This one runs on QEMU."),
         None if native && windows && guesthouse_app_core::native_limits::direct_windows_install() => {

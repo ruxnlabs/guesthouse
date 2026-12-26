@@ -102,6 +102,42 @@ pub fn left_paused(context: &Context, machine: &Machine, slot: Option<Slot>) -> 
     context.run_state(slot).is_some_and(|state| is_paused(&state)) && !on_purpose(context, machine, slot)
 }
 
+/// The GPU maker attached to a currently running Linux VM, read from its live process arguments
+/// rather than probing on-disk binaries or workers that may have changed since the VM booted.
+fn running_linux_gpu_maker(
+    context: &Context,
+    machine: &Machine,
+    words: &[Vec<u8>],
+) -> Option<Result<GpuMaker, ()>> {
+    let has_word = |needle: &[u8]| words.iter().any(|word| word == needle);
+    let has_prefix = |prefix: &[u8]| words.iter().any(|word| word.starts_with(prefix));
+    let has_sub =
+        |needle: &[u8]| words.iter().any(|word| word.windows(needle.len()).any(|chunk| chunk == needle));
+    if has_sub(b"virtio-vga-gl") || has_word(b"--virgl-sock") || has_prefix(b"--virgl-sock=") {
+        let told_intel = words.iter().any(|word| {
+            word.windows(b"opt/guesthouse/gpu-maker".len()).any(|chunk| chunk == b"opt/guesthouse/gpu-maker")
+                && word.windows(b"intel".len()).any(|chunk| chunk == b"intel")
+        });
+        if told_intel {
+            return Some(Ok(GpuMaker::Intel));
+        }
+        return Some(match machine.amd_card() {
+            Some(pci) => Ok(crate::linux::amd::linux_card(context, pci)
+                .map(|(maker, _)| maker)
+                .unwrap_or_else(|| crate::linux::amd::linux_maker(context, pci))),
+            None => Err(()),
+        });
+    }
+    if has_prefix(b"nvfwd,")
+        || has_word(b"nvfwd")
+        || has_word(b"--nvfwd-sock")
+        || has_prefix(b"--nvfwd-sock=")
+    {
+        return Some(Ok(GpuMaker::Nvidia));
+    }
+    None
+}
+
 /// The maker of the card this machine's GPU runs on, if it has one. `Err` for one whose card can't
 /// be found now.
 fn card_maker(context: &Context, machine: &Machine) -> Option<Result<GpuMaker, ()>> {
@@ -117,12 +153,21 @@ fn card_maker(context: &Context, machine: &Machine) -> Option<Result<GpuMaker, (
     if machine.has_gpu() {
         return machine.windows_maker().map(Ok);
     }
+    if let Some((_, running)) = crate::processes::running_machine(context, machine) {
+        return running_linux_gpu_maker(context, machine, &running.words);
+    }
     if machine.wants_forwarded_gpu() || machine.own_linux_gpu() {
-        return Some(Ok(match machine.amd_card() {
-            Some(pci) => crate::linux::amd::linux_maker(context, pci),
-            // Without a card of its own it gets NVIDIA's forwarded GPU.
-            None => GpuMaker::Nvidia,
-        }));
+        let native = crate::vmm_backend::find_native_vmm_binaries(&context.paths);
+        let runs_on = if crate::vmm_backend::runs_native(machine) {
+            crate::linux::gpu_choice::RunsOn::Native(native.as_ref())
+        } else {
+            crate::linux::gpu_choice::RunsOn::Qemu(&context.paths.qemu)
+        };
+        return match crate::linux::gpu_choice::linux_gpu(context, machine, runs_on) {
+            crate::linux::gpu_choice::LinuxGpu::Off { .. } => None,
+            crate::linux::gpu_choice::LinuxGpu::Nvidia(_) => Some(Ok(GpuMaker::Nvidia)),
+            crate::linux::gpu_choice::LinuxGpu::Render { maker, .. } => Some(Ok(maker)),
+        };
     }
     None
 }

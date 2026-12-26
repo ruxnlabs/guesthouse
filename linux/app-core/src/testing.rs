@@ -107,6 +107,7 @@ pub fn scratch_paths(scratch: &Scratch) -> Paths {
     paths.firmware = Firmware {
         code: scratch.path("firmware/code"),
         vars: scratch.write("firmware/vars", "blank firmware settings"),
+        code_without_smm: Some(scratch.path("firmware/code-without-smm")),
         code_secure: scratch.path("firmware/code-secure.qcow2"),
         vars_secure: scratch.write("firmware/vars-secure", "firmware settings with keys"),
     };
@@ -117,7 +118,9 @@ pub fn scratch_paths(scratch: &Scratch) -> Paths {
 /// A `guesthouse-vmm` in the context's program folder, which only has to be there, and the raw firmware its
 /// backend takes beside the qcow2 one.
 pub fn with_native_backend(scratch: &Scratch, context: &Context) -> PathBuf {
-    scratch.write("firmware/code-secure.fd", "firmware");
+    for code in ["code", "code-without-smm", "code-secure.fd"] {
+        scratch.write(&format!("firmware/{code}"), "firmware");
+    }
     let name = context.paths.binaries.join(crate::vmm_backend::NATIVE_VMM_BINARY);
     let program = scratch.program("native/guesthouse-vmm", "#!/bin/sh\nexit 1\n");
     fs::create_dir_all(&context.paths.binaries).unwrap();
