@@ -136,6 +136,8 @@ pub(crate) struct Q35Builder<'a> {
     nvme_extras: Vec<Arc<NvmePci>>,
     blk_devices: Vec<Arc<VirtioBlkDevice>>,
     sata_disks: Vec<Arc<AhciPci>>,
+    #[cfg(target_os = "linux")]
+    disk_errors: crate::storage::write_errors::DiskErrors,
     xhci: Option<Arc<XhciPci>>,
     ahci: Option<Arc<AhciPci>>,
     /// The firmware's variables, if this process keeps them.
@@ -179,6 +181,8 @@ pub(crate) struct Q35Board {
     pub(crate) blk_devices: Vec<Arc<VirtioBlkDevice>>,
     /// Each SATA disk's controller.
     pub(crate) sata_disks: Vec<Arc<AhciPci>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) disk_errors: crate::storage::write_errors::DiskErrors,
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) xhci: Option<Arc<XhciPci>>,
     #[cfg_attr(windows, allow(dead_code))]
@@ -280,6 +284,8 @@ impl<'a> Q35Builder<'a> {
         let mut nvme_extras: Vec<Arc<NvmePci>> = Vec::new();
         let mut blk_devices: Vec<Arc<VirtioBlkDevice>> = Vec::new();
         let mut sata_disks: Vec<Arc<AhciPci>> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let disk_errors = crate::storage::write_errors::DiskErrors::for_machine(cfg.pause_on_disk_full);
         for (idx, disk) in cfg.disks.iter().enumerate() {
             let controller = disk.effective_controller(cfg.disk_controller);
             let (bdf, serial) = if idx == 0 {
@@ -294,6 +300,8 @@ impl<'a> Q35Builder<'a> {
                 )
             };
             let backend = open_machine_disk(cfg, disk, serial.clone())?;
+            #[cfg(target_os = "linux")]
+            let backend = disk_errors.watch(idx, backend);
             match controller {
                 DiskController::Nvme => {
                     let intx_intid = GSI_PCIE_INTA + (u32::from(bdf.dev) % 4);
@@ -434,6 +442,8 @@ impl<'a> Q35Builder<'a> {
             nvme_extras,
             blk_devices,
             sata_disks,
+            #[cfg(target_os = "linux")]
+            disk_errors,
             xhci,
             ahci,
             #[cfg(windows)]
@@ -652,6 +662,8 @@ impl<'a> Q35Builder<'a> {
             nvme_extras: self.nvme_extras,
             blk_devices: self.blk_devices,
             sata_disks: self.sata_disks,
+            #[cfg(target_os = "linux")]
+            disk_errors: self.disk_errors,
             xhci: self.xhci,
             ahci: self.ahci,
             acpi_cfg,

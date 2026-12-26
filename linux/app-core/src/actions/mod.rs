@@ -726,8 +726,7 @@ fn reason(error: &std::io::Error) -> String {
 /// For a guest left paused.
 fn resume(task: &mut Task) -> Result<()> {
     task.step("Resuming the VM");
-    let vm = vm_in_slot(task.context, None);
-    let asked = vm.cont();
+    let (vm, asked) = crate::vm_control::resume(task.context, true);
     task.error = match (vm.is_running(), asked) {
         (Ok(Some(true)), _) => "The VM had been left paused. It is running again.".to_owned(),
         (_, Ok(())) => "The VM is paused and would not resume.".to_owned(),
@@ -801,7 +800,7 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
             if first != Some(KEEP_WORD) {
                 crate::app_windows::rest::forget(task.context, None);
             }
-            pause::go_on(task)
+            if first == Some(KEEP_WORD) { pause::go_on_automatically(task) } else { pause::go_on(task) }
         }
         "start" => {
             crate::app_windows::rest::forget(task.context, None);

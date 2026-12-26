@@ -589,3 +589,23 @@ fn a_pause_that_waits_for_a_disk_ends_with_the_machine() {
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
     assert_eq!(disk.asked(), ["read 0", "flush"]);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disk_full_keeps_the_sata_slot_and_its_fua_until_continue() {
+    let full = crate::storage::write_errors::space_tests::FullDisk::new();
+    let h = AhciHarness::with_disk(full.disk.clone());
+    let _hold = full.hold();
+    h.start_port(0, true);
+    h.mem.write_bytes(DATA_BASE_P0, &[0xaa; 512]).unwrap();
+    h.submit_cmd_nowait(0, 0, &command(WRITE_DMA_FUA_EXT, 0, 1), None, &[(DATA_BASE_P0, 512, false)]);
+    full.still_full();
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_CI)) & 1, 1);
+    assert!(h.ahci.wait_quiet(Duration::ZERO).is_err());
+    h.mem.write_bytes(DATA_BASE_P0, &[0xbb; 512]).unwrap();
+    full.resume(|| h.ahci.sync_disk(Duration::from_secs(2)).map_err(|e| e.to_string()));
+    h.wait_slot_done(0, 0);
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_IS)) & PXIS_TFES, 0);
+    full.inner.check(512, 0xaa);
+    assert!(full.inner.flushes() >= 2);
+}

@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// Hold the turn through the device work, without holding the vCPUs' pause lock.
+pub(crate) struct ControlTurn<'a>(&'a KvmVmCoordinator);
+
+impl Drop for ControlTurn<'_> {
+    fn drop(&mut self) {
+        self.0.pause.lock().unwrap_or_else(|e| e.into_inner()).control = Control::Idle;
+        self.0.parked_cvar.notify_all();
+    }
+}
+
 impl KvmVmCoordinator {
     pub fn new(num_vcpus: u32, clock: Arc<dyn VmClock>) -> Self {
         Self::from_config(&KvmVcpuConfig { num_vcpus, ..Default::default() }, clock)
@@ -24,6 +34,7 @@ impl KvmVmCoordinator {
             exit_reason: Mutex::new(None),
             last_saves: OnceLock::new(),
             pause: Mutex::new(KvmPauseState {
+                control: Control::Idle,
                 paused: false,
                 peer_quiesced: false,
                 quiesce_caller: None,
@@ -31,6 +42,7 @@ impl KvmVmCoordinator {
                 parked: vec![true; n],
                 exited: vec![false; n],
                 reset: None,
+                reset_waiting_for: None,
                 reload: vec![false; n],
                 reload_error: None,
             }),
@@ -382,6 +394,38 @@ impl KvmVmCoordinator {
         Ok(())
     }
 
+    /// Reserve the next turn if a reset has already been requested. The machine thread
+    /// hands it over before it lets any vCPU run or starts another reset.
+    fn control_turn(&self, stop: bool, timeout: Duration) -> Result<ControlTurn<'_>, VmmError> {
+        let deadline = Instant::now() + timeout;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let st = self.pause.lock().unwrap();
+        let (mut st, _) = self
+            .parked_cvar
+            .wait_timeout_while(st, left(), |st| st.control != Control::Idle && !self.is_shutting_down())
+            .unwrap();
+        if self.is_shutting_down() || st.control != Control::Idle {
+            return Err(VmmError::Busy);
+        }
+        // A held write needs this very turn to park or retry before the reset can run.
+        if st.reset.is_some() && st.reset_waiting_for.is_none() {
+            let waiting = Control::AfterReset { stop };
+            st.control = waiting;
+            (st, _) = self
+                .parked_cvar
+                .wait_timeout_while(st, left(), |st| st.control == waiting && !self.is_shutting_down())
+                .unwrap();
+            if st.control == waiting || self.is_shutting_down() {
+                st.control = Control::Idle;
+                self.parked_cvar.notify_all();
+                return Err(VmmError::Busy);
+            }
+        } else {
+            st.control = Control::Active;
+        }
+        Ok(ControlTurn(self))
+    }
+
     /// Synchronously pause all vCPUs within [`DEFAULT_STOP_TIMEOUT`] and freeze [`VmClock`].
     pub fn stop(&self) -> Result<(), VmmError> {
         self.stop_with_timeout(DEFAULT_STOP_TIMEOUT)
@@ -393,16 +437,29 @@ impl KvmVmCoordinator {
     }
 
     /// Testable core of [`Self::stop_with_timeout`] with an injectable kick callback.
-    pub fn stop_with_kick<F>(&self, timeout: Duration, mut kick: F) -> Result<(), VmmError>
+    pub fn stop_with_kick<F>(&self, timeout: Duration, kick: F) -> Result<(), VmmError>
     where
         F: FnMut(),
     {
-        if self.is_shutting_down() {
-            return Err(VmmError::Busy);
-        }
+        let start = Instant::now();
+        let _turn = self.control_turn(true, timeout)?;
+        self.park_cpus(timeout.saturating_sub(start.elapsed()), kick)
+    }
 
+    /// The caller lets go once the devices are paused too.
+    pub(crate) fn stop_for_devices(&self) -> Result<ControlTurn<'_>, VmmError> {
+        // Of the app's 30 seconds, leave two for parking, twenty for disks and two for the reply.
+        let turn = self.control_turn(true, Duration::from_secs(6))?;
+        self.park_cpus(DEFAULT_STOP_TIMEOUT, || self.kick_all_vcpus())?;
+        Ok(turn)
+    }
+
+    fn park_cpus(&self, timeout: Duration, mut kick: impl FnMut()) -> Result<(), VmmError> {
         {
             let mut st = self.pause.lock().unwrap();
+            if self.is_shutting_down() {
+                return Err(VmmError::Busy);
+            }
             if st.paused {
                 let all_parked = (0..self.num_vcpus as usize).all(|i| st.parked[i] || st.exited[i]);
                 if all_parked && st.paused_clock_ns.is_some() {
@@ -478,9 +535,19 @@ impl KvmVmCoordinator {
 
     /// Restore [`VmClock`] from the paused timestamp and resume all parked vCPUs.
     pub fn cont(&self) -> Result<(), VmmError> {
+        self.cont_for_devices().map(drop)
+    }
+
+    /// Whether this resumes a stopped guest, with the reset held until its devices have caught up.
+    pub(crate) fn cont_for_devices(&self) -> Result<(ControlTurn<'_>, bool), VmmError> {
+        // Leave time for the devices and the reply within the app's two seconds.
+        let turn = self.control_turn(false, Duration::from_millis(1500))?;
         let mut st = self.pause.lock().unwrap();
+        if self.is_shutting_down() {
+            return Err(VmmError::Busy);
+        }
         if !st.paused {
-            return Ok(());
+            return Ok((turn, false));
         }
         if let Some(paused_at) = st.paused_clock_ns {
             self.clock.resume_clock(paused_at)?;
@@ -489,7 +556,7 @@ impl KvmVmCoordinator {
         st.paused = false;
         self.pause_requested.store(st.any_barrier(), Ordering::Release);
         self.resume_cvar.notify_all();
-        Ok(())
+        Ok((turn, true))
     }
 
     /// Join all vCPU thread handles, propagating any panic or unexpected exit as [`ExitReason::Fatal`].

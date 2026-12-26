@@ -364,7 +364,8 @@ fn uring_flush_coalesces_retains_late_writes_and_never_forgets_a_failure() {
         b.flush().unwrap();
         assert_eq!(calls(), 2);
         b.discard(8192, 4096).unwrap();
-        assert!(b.flush_with_sync(|| Err(io::Error::other("sync failed"))).is_err());
+        let error = b.flush_with_sync(|| Err(io::Error::from_raw_os_error(libc::ENOSPC))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
         // The sync succeeds now, and what the kernel has dropped would be taken for saved.
         assert!(b.flush().is_err());
         assert_eq!(calls(), 3);
@@ -673,7 +674,8 @@ fn cow_flush_never_forgets_a_failure() {
     let b = overlay(&path);
     write(&b, 0, &[2; 512]);
     b.flush().unwrap();
-    assert!(b.flush_with_sync(|_| Err(io::Error::other("sync failed"))).is_err());
+    let full = io::Error::from(io::ErrorKind::StorageFull);
+    assert_eq!(b.flush_with_sync(|_| Err(full)).unwrap_err().kind(), io::ErrorKind::StorageFull);
     // As with a raw disk. See there for macOS.
     assert_eq!(b.flush().is_err(), !cfg!(target_os = "macos"));
     assert_eq!(read(&b, 0, 512), [2; 512]);

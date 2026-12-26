@@ -155,6 +155,9 @@ pub(super) fn disk_arguments(
 ) -> Vec<(&'static str, String)> {
     let controller = controller(plan);
     let mut words = Vec::new();
+    if std::env::var("GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK").as_deref() == Ok("1") {
+        words.push(("--on-disk-full", "pause".to_owned()));
+    }
     let own_disk = plan.throwaway.as_deref().unwrap_or(&plan.disk);
     if !own_disk.is_empty() {
         // Said of this disk alone: what a guest writes to its extra disks and drives stays, as with QEMU.

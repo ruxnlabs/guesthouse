@@ -46,6 +46,11 @@ fn note_file(context: &Context, slot: Option<Slot>) -> PathBuf {
 
 /// Whether this machine was paused on purpose in this slot, or in this process's own.
 pub fn on_purpose(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
+    noted(context, machine, slot)
+        || crate::vm_control::disk_full::message(context, machine, slot, None).is_some()
+}
+
+pub(crate) fn noted(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
     let noted = fs::read_to_string(note_file(context, slot)).unwrap_or_default();
     noted.lines().next().is_some_and(|id| id.trim() == machine.id)
 }
@@ -54,7 +59,9 @@ pub fn on_purpose(context: &Context, machine: &Machine, slot: Option<Slot>) -> b
 /// whenever it came.
 pub fn for_sleep(context: &Context, machine: &Machine, slot: Option<Slot>) -> bool {
     let noted = fs::read_to_string(note_file(context, slot)).unwrap_or_default();
-    on_purpose(context, machine, slot) && noted.lines().nth(1) == Some(FOR_SLEEP)
+    noted.lines().nth(1) == Some(FOR_SLEEP)
+        && noted.lines().next().is_some_and(|id| id.trim() == machine.id)
+        && crate::vm_control::disk_full::message(context, machine, slot, None).is_none()
 }
 
 /// Notes that the machine in this process's slot is being paused on purpose.

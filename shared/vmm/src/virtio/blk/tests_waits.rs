@@ -84,3 +84,23 @@ fn a_pause_does_not_wait_for_a_ring_with_an_entry_that_cannot_be_read() {
     h.kick();
     h.wait_used_delta(1);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disk_full_keeps_the_virtio_request_out_of_the_used_ring_until_continue() {
+    use super::tests_perf::Q0_USED;
+    use crate::virtio::queue::read_u16_le;
+    let full = crate::storage::write_errors::space_tests::FullDisk::new();
+    let mut h = BlkTestHarness::new(full.disk.clone());
+    let _hold = full.hold();
+    h.mem.write_bytes(DATA_BASE, &[0x33; 4096]).unwrap();
+    h.queue_req(VIRTIO_BLK_T_OUT, 0, A_WRITE);
+    h.kick();
+    full.still_full();
+    assert_eq!(read_u16_le(&h.mem, Q0_USED + 2).unwrap(), 0);
+    assert!(h.blk.flush_sync(Duration::ZERO).is_err());
+    h.mem.write_bytes(DATA_BASE, &[0xcc; 4096]).unwrap();
+    full.resume(|| h.blk.flush_sync(SOON).map_err(|e| e.to_string()));
+    assert_eq!(h.wait_used_delta(1), [0]);
+    full.inner.check(4096, 0x33);
+}

@@ -27,6 +27,10 @@ pub(super) struct OpRequest {
 /// The control loop's end of the worker.
 pub(super) struct OpSender {
     requests: mpsc::SyncSender<OpRequest>,
+    #[cfg(target_os = "linux")]
+    disk_errors: Option<crate::storage::write_errors::DiskErrors>,
+    #[cfg(target_os = "linux")]
+    _disk_watch: Option<crate::storage::write_errors::Watch>,
     /// The worker is at a `stop` of a guest that ran.
     stopping: Arc<AtomicBool>,
 }
@@ -45,9 +49,28 @@ impl OpSender {
         attached_fd: Option<OwnedObject>,
         target: &dyn VmControlTarget,
     ) -> (Value, bool) {
+        #[cfg(target_os = "linux")]
+        if matches!(req["op"].as_str(), Some("reset" | "powerdown"))
+            && self.disk_errors.as_ref().and_then(|e| e.space.as_ref()).is_some_and(|s| s.reason().is_some())
+        {
+            return (serde_json::json!({"ok": false, "error": crate::storage::write_errors::FULL}), false);
+        }
         let (mut reply, quit) = dispatch_rpc_with_fd(req, attached_fd, target);
         if req["op"] == "status" && reply["paused"] == true && self.stopping.load(Ordering::Acquire) {
             (reply["running"], reply["paused"]) = (Value::Null, Value::Null);
+        }
+        #[cfg(target_os = "linux")]
+        if req["op"] == "status"
+            && reply["ok"] == true
+            && let Some(errors) = &self.disk_errors
+        {
+            if let Some(reason) = errors.space.as_ref().and_then(|s| s.reason()) {
+                reply["pause_reason"] = reason;
+            }
+            let failed = errors.snapshot();
+            if !failed.is_empty() {
+                reply["disk_errors"] = serde_json::json!(failed);
+            }
         }
         (reply, quit)
     }
@@ -91,18 +114,40 @@ pub(super) fn spawn_op_worker(
     target: Arc<dyn VmControlTarget>,
     stop: Arc<AtomicBool>,
     pending_replies: Arc<Mutex<Vec<PendingReply>>>,
+    #[cfg(target_os = "linux")] disk_errors: Option<crate::storage::write_errors::DiskErrors>,
     wake: impl Fn() + Send + 'static,
 ) -> io::Result<(OpSender, JoinHandle<()>)> {
     let (requests, op_rx) = mpsc::sync_channel::<OpRequest>(MAX_CLIENTS);
     let stopping = Arc::new(AtomicBool::new(false));
-    let op_tx = OpSender { requests, stopping: Arc::clone(&stopping) };
+    #[cfg(target_os = "linux")]
+    let space = disk_errors.as_ref().and_then(|e| e.space.clone());
+    let op_tx = OpSender {
+        requests,
+        stopping: Arc::clone(&stopping),
+        #[cfg(target_os = "linux")]
+        _disk_watch: disk_errors.as_ref().map(|e| e.start(target.clone())).transpose()?.flatten(),
+        #[cfg(target_os = "linux")]
+        disk_errors,
+    };
     let handle = thread::Builder::new().name("vmm-control-op".into()).spawn(move || {
         while let Ok(item) = op_rx.recv() {
             if stop.load(Ordering::Acquire) {
                 break;
             }
             stopping.store(item.req["op"] == "stop" && !target.status().paused, Ordering::Release);
-            let (reply, _) = dispatch_rpc_with_fd(&item.req, item.attached_fd, target.as_ref());
+            let dispatch = || dispatch_rpc_with_fd(&item.req, item.attached_fd, target.as_ref()).0;
+            #[cfg(target_os = "linux")]
+            let reply = if item.req["op"] == "cont"
+                && let Some(space) = &space
+            {
+                space
+                    .continue_with(item.req["automatic"] == true, || target.stop(), dispatch)
+                    .unwrap_or_else(|why| serde_json::json!({"ok": false, "error": why}))
+            } else {
+                dispatch()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let reply = dispatch();
             stopping.store(false, Ordering::Release);
             let mut bytes = reply.to_string().into_bytes();
             bytes.push(b'\n');

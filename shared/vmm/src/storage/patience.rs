@@ -53,14 +53,7 @@ struct Unfinished {
 impl Aside {
     /// Returns once `work` is done, or after `patience`.
     pub(crate) fn run(&self, name: &str, patience: Duration, work: impl FnOnce() + Send + 'static) {
-        *self.count() += 1;
-        let unfinished = Arc::clone(&self.0);
-        let whole = move || {
-            work();
-            // Not reached by work that panics. Nobody knows what that has left behind.
-            *unfinished.count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-            unfinished.less.notify_all();
-        };
+        let whole = self.counted(work);
         let shared = Arc::new(Mutex::new(Some(whole)));
         let theirs = Arc::clone(&shared);
         let begun = thread::Builder::new().name(name.into()).spawn(move || run_once(&theirs));
@@ -69,6 +62,26 @@ impl Aside {
             run_once(&shared);
         }
         self.wait(patience);
+    }
+
+    /// Unlike a device reset, a pause can report failure and leave the work for the next attempt.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_run(&self, name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        thread::Builder::new().name(name.into()).spawn(self.counted(work)).map(drop).inspect_err(|_| {
+            *self.count() -= 1;
+            self.0.less.notify_all();
+        })
+    }
+
+    fn counted(&self, work: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+        *self.count() += 1;
+        let unfinished = Arc::clone(&self.0);
+        move || {
+            work();
+            // Not reached by work that panics. Nobody knows what that has left behind.
+            *unfinished.count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            unfinished.less.notify_all();
+        }
     }
 
     /// Whether everything is done, after `patience` at the latest.

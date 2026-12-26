@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! SIGTERM and SIGINT of an ARM64 machine.
+//! SIGTERM, SIGINT and SIGHUP of an ARM64 machine.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -10,7 +10,7 @@ use crate::hypervisor::kvm::aarch64::Arm64KvmCoordinator;
 use crate::psci::ExitReason;
 
 /// Block termination signals while still single threaded. Every later thread
-/// inherits the mask, so signalfd can service SIGINT/SIGTERM without installing
+/// inherits the mask, so signalfd can service them without installing
 /// a process-global signal handler or racing the closure of a self-pipe.
 pub struct Arm64TerminationSignals {
     previous: libc::sigset_t,
@@ -21,14 +21,16 @@ pub struct Arm64TerminationSignals {
 
 impl Arm64TerminationSignals {
     pub fn block() -> io::Result<Self> {
-        // SAFETY: sigemptyset initializes the signal set, the two signal numbers
+        let signals = crate::os::ending_signals();
+        // SAFETY: sigemptyset initializes the signal set, the signal numbers
         // are valid and pthread_sigmask writes the complete previous mask.
         unsafe {
             let mut mask: libc::sigset_t = std::mem::zeroed();
             let mut previous: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut mask);
-            libc::sigaddset(&mut mask, libc::SIGINT);
-            libc::sigaddset(&mut mask, libc::SIGTERM);
+            for signal in signals {
+                libc::sigaddset(&mut mask, signal);
+            }
             let err = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut previous);
             if err != 0 {
                 return Err(io::Error::from_raw_os_error(err));
@@ -77,6 +79,26 @@ impl Drop for Arm64TerminationSignals {
         // SAFETY: previous was initialized by pthread_sigmask on this same thread.
         unsafe {
             libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_signal_that_asks_for_the_end_waits_for_the_watcher() {
+        let _signals = Arm64TerminationSignals::block().unwrap();
+        // SAFETY: with no new mask this only reads this thread's mask into zeroed memory.
+        let mask = unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask), 0);
+            mask
+        };
+        for signal in crate::os::ending_signals() {
+            // SAFETY: the mask is initialized and the signal a valid one.
+            assert_eq!(unsafe { libc::sigismember(&mask, signal) }, 1, "signal {signal}");
         }
     }
 }

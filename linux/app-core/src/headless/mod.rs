@@ -434,7 +434,7 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         Command::ScanAll { name, wait } => recipes::scan_all(context, &find(context, name)?, wait, out)?,
         Command::Stop(name) => stop(context, &find(context, name)?, "stop", out)?,
         Command::Pause(name) => pause::pause(context, &find(context, name)?, out)?,
-        Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
+        Command::Continue(name) => pause::go_on(context, &find(context, name)?, out, false)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
         Command::Off { name, lease: None } => stop(context, &find(context, name)?, "force", out)?,
         Command::Off { name, lease: Some(lease) } => copies::off(context, name, lease, out)?,

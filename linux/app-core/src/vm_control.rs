@@ -5,6 +5,7 @@
 //! QEMU's has no `quit`: a QEMU that has to go is sent a signal ([`crate::vm_host`]), which works when
 //! its monitor doesn't.
 
+pub(crate) mod disk_full;
 mod native;
 
 use crate::context::Context;
@@ -25,6 +26,21 @@ pub fn vm_in_slot<'a>(context: &'a Context, slot: Option<Slot>) -> Box<dyn VmmCo
     match native_vm(context, slot) {
         Some(vm) => Box::new(vm),
         None => Box::new(QmpControl { context, slot }),
+    }
+}
+
+/// A pause may start between the last look and the request. The VMM makes the final decision.
+pub(crate) fn resume(context: &Context, automatic: bool) -> (Box<dyn VmmControl + '_>, io::Result<()>) {
+    match native_vm(context, None) {
+        Some(vm) => {
+            let asked = if automatic { vm.automatic_resume() } else { vm.cont() };
+            (Box::new(vm), asked)
+        }
+        None => {
+            let vm = QmpControl { context, slot: None };
+            let asked = vm.cont();
+            (Box::new(vm), asked)
+        }
     }
 }
 

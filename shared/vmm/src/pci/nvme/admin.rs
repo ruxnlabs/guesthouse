@@ -95,7 +95,7 @@ impl NvmeCore {
         }
     }
 
-    fn build_identify_controller(&self) -> [u8; 4096] {
+    pub(super) fn build_identify_controller(&self) -> [u8; 4096] {
         let mut id = [0u8; 4096];
         id[0..2].copy_from_slice(&PCI_VENDOR_REDHAT.to_le_bytes());
         id[2..4].copy_from_slice(&PCI_SUBSYS_VENDOR_VIRTIO.to_le_bytes());
@@ -109,6 +109,9 @@ impl NvmeCore {
         let cntlid = u16::from(self.bdf.dev).max(1);
         id[78..80].copy_from_slice(&cntlid.to_le_bytes()); // CNTLID
         id[80..84].copy_from_slice(&NVME_SPEC_VER_1_4.to_le_bytes()); // VER = 1.4.0
+        // RTD3E in microseconds: how long a guest waits for the flush of a shutdown. Without one Linux and
+        // Windows give up after five seconds and power off with it under way. Linux takes a minute at most.
+        id[88..92].copy_from_slice(&NVME_RTD3E_US.to_le_bytes());
         id[111] = 1; // CNTRLTYPE = I/O Controller
         let oacs = if Self::offers_shadow_doorbells() { OACS_DOORBELL_BUFFER_CONFIG } else { 0 };
         id[256..258].copy_from_slice(&oacs.to_le_bytes());

@@ -727,3 +727,55 @@ fn a_failed_pause_lets_no_other_vm_go_than_the_one_it_held() {
     assert_eq!(asked.iter().filter(|name| *name == "cont").count(), 1, "{asked:?}");
     assert_eq!(fs::read_to_string(&qemu.note).unwrap(), "another VM's");
 }
+
+#[test]
+fn disk_full_is_shown_without_a_note_and_waking_or_automatic_resume_cannot_clear_it() {
+    use crate::vmm_control::{VMM_CONTROL_SOCKET, stand_in::MockVmmServer};
+    use std::sync::atomic::Ordering;
+    let scratch = Scratch::new();
+    let context = plain_task_context(&scratch);
+    let vm = plain(&context);
+    context.make_run_folder(None).unwrap();
+    let dir = context.run_folder(None);
+    let vmm = MockVmmServer::start(dir.join(VMM_CONTROL_SOCKET));
+    fake_process(
+        &context,
+        std::process::id(),
+        &[
+            "guesthouse-vmm",
+            "--run-dir",
+            dir.to_str().unwrap(),
+            "--disk",
+            &vm.disk,
+            "--on-disk-full",
+            "pause",
+        ],
+        &[],
+        "",
+    );
+    vmm.disk_full.store(true, Ordering::SeqCst);
+    let host = RecordingHost::default();
+    let install = Task::new(&context, &host, "install", vm.clone());
+    install.step("Installing");
+    let installing = status(&context, &vm);
+    assert_eq!(installing.state, State::Installing);
+    assert!(installing.error.contains(&vm.disk), "an install hid the full disk");
+    install.finish();
+    let found = status(&context, &vm);
+    assert_eq!(found.state, State::Paused);
+    assert!(found.error.contains(&vm.disk) && found.error.contains("Free space on the host"));
+    assert!(!pause::left_paused(&context, &vm, None));
+    let reason = before_shutdown(&mut Task::new(&context, &host, "stop", vm.clone())).unwrap_err().0;
+    assert!(reason.contains(&vm.disk) && reason.contains("continue"), "{reason}");
+    assert!(reason.contains("shut it down") && !reason.contains("Force Off"), "{reason}");
+    pause::write_sleep_note(&context, &vm).unwrap();
+    assert!(!pause::for_sleep(&context, &vm, None));
+    let mut task = Task::new(&context, &host, CONTINUE_TASK, vm.clone());
+    go_on_after_sleep(&mut task).unwrap();
+    assert!(vmm.recorded().iter().all(|op| op["op"] != "cont"));
+    assert!(go_on_automatically(&mut task).is_err());
+    assert!(vmm.disk_full.load(Ordering::SeqCst));
+    pause::remove_note(&context).unwrap();
+    go_on(&mut task).unwrap();
+    assert_eq!(status(&context, &vm).state, State::Running);
+}

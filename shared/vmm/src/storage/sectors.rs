@@ -22,6 +22,7 @@ pub(super) trait SectorIo {
 }
 
 /// Zeroed bytes that start on a page.
+#[derive(Default)]
 pub(super) struct Bounce {
     storage: Vec<u8>,
     start: usize,
@@ -105,7 +106,23 @@ pub(super) unsafe fn write_bounced(
     spans: &[(*const u8, usize)],
     total: u64,
 ) -> io::Result<()> {
-    let mut bounce = Bounce::new(total.min(BOUNCE_BYTES as u64) as usize);
+    // SAFETY: the same spans and length are passed through.
+    unsafe { write_bounced_in(io, offset, spans, total, &mut Bounce::default()) }
+}
+
+/// # Safety
+/// Each span must be readable for its length.
+pub(super) unsafe fn write_bounced_in(
+    io: &impl SectorIo,
+    offset: u64,
+    spans: &[(*const u8, usize)],
+    total: u64,
+    bounce: &mut Bounce,
+) -> io::Result<()> {
+    let needed = total.min(BOUNCE_BYTES as u64) as usize;
+    if bounce.len < needed {
+        *bounce = Bounce::new(needed);
+    }
     let mut place = Place::default();
     let mut done = 0;
     while done < total {
@@ -494,6 +511,27 @@ mod tests {
         });
         assert!(ended.join().is_err());
         drop(locks.hold(0, 4096, true));
+    }
+
+    #[test]
+    fn smaller_writes_reuse_the_same_bounded_copy_without_old_bytes() {
+        let drive = Slow::new(Duration::ZERO);
+        let mut copy = Bounce::default();
+        let mut write = |len, byte| {
+            let bytes = vec![byte; len];
+            let spans = [(bytes.as_ptr(), len)];
+            // SAFETY: the source stays readable throughout the call.
+            unsafe { write_bounced_in(&drive, 0, &spans, len as u64, &mut copy) }.unwrap();
+            assert!((len.min(BOUNCE_BYTES)..=BOUNCE_BYTES).contains(&copy.len));
+            assert_eq!(&drive.bytes.lock().unwrap()[..len], bytes);
+            copy.storage.as_ptr()
+        };
+        write(4096, 1);
+        let large = write(BOUNCE_BYTES + 4096, 2);
+        assert_eq!(write(4096, 3), large);
+        assert_eq!(write(8192, 4), large);
+        let data = drive.bytes.lock().unwrap();
+        assert_eq!(&data[8192..12288], &[2; 4096]);
     }
 
     #[test]

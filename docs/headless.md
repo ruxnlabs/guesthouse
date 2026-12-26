@@ -92,6 +92,18 @@ Run `enable` first without confirmation. After reviewing the permissions, repeat
 - A Windows machine with `auto-snapshot` on takes a snapshot first at a start when a change that can leave Windows unable to come up is due, as the app's Start does. See [A snapshot before a risky start](#a-snapshot-before-a-risky-start).
 - `log` says where the log is and shows the end of it. The log is one file for every machine, so the lines aren't sorted by machine.
 
+### Pausing on a full host disk
+
+On Linux with the native VMM, set `GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1` for one start. The default is off, and the guest then gets a write error when the host has no space left.
+
+```sh
+GUESTHOUSE_VMM_PAUSE_ON_FULL_DISK=1 guesthouse-vm start NAME
+```
+
+The VM pauses instead and holds the write back. `status` and the app name the disk. Free space on the host, then continue the machine, and the write is tried again. Turning the VM off instead loses the write.
+
+If the host only finds out at a flush that there is no space, the guest still gets an error, and the app reports what could not be saved when the VM ends. Writes are slower with this on: about a third in a test of the disk code alone.
+
 ### Trying Hyper-V sockets on Linux
 
 For a Windows machine using the native x86_64 VMM, set `GUESTHOUSE_VMM_HVSOCK=1` for one start. The default is off. This enables the transport for testing. The app still reaches the agent, clipboard and shared folder as before.

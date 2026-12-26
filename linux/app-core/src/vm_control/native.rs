@@ -30,6 +30,10 @@ impl NativeControl {
         self.client.status().ok().map(|status| status.qmp_status().to_owned())
     }
 
+    pub(super) fn automatic_resume(&self) -> io::Result<()> {
+        self.ask(&json!({"op":"cont", "automatic":true})).map(drop)
+    }
+
     fn ask(&self, request: &Value) -> io::Result<Value> {
         self.ask_within(request, self.client.timeout())
     }

@@ -417,3 +417,21 @@ impl BlockBackend for CowOverlayBackend {
         self.zero_range(offset, len, unmap, false)
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_failed_flush_stays_lost_on_an_overlay() {
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(4096).unwrap();
+    let base =
+        super::FileBlockBackend::from_file(file, "base".into(), BlockFlushMode::None, false, true).unwrap();
+    let base: Arc<dyn BlockBackend> = Arc::new(base);
+    for mode in [BlockFlushMode::Barrier, BlockFlushMode::Full] {
+        let mut disk = CowOverlayBackend::new(base.clone(), tempfile::tempfile().unwrap(), mode).unwrap();
+        let delta = std::mem::replace(&mut disk.delta, File::open("/dev/null").unwrap());
+        assert!(disk.flush().is_err());
+        disk.delta = delta;
+        disk.delta.sync_all().unwrap();
+        assert!(disk.flush().is_err());
+    }
+}

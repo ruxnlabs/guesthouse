@@ -37,6 +37,7 @@ impl KvmVmCoordinator {
             st.peer_quiesced = false;
             st.quiesce_caller = None;
             st.reset = None;
+            st.reset_waiting_for = None;
             self.pause_requested.store(false, Ordering::Release);
             self.resume_cvar.notify_all();
             self.parked_cvar.notify_all();

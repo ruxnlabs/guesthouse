@@ -225,6 +225,37 @@ fn rpc(sock: &Path, req: Value) -> Value {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn status_reports_the_last_write_failure_and_count_for_each_affected_disk() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let errors = crate::storage::write_errors::DiskErrors::default();
+    let mut server = ControlServer::bind(sock.clone())
+        .unwrap()
+        .with_disk_errors(errors.clone())
+        .start(Arc::new(FakeTarget::new()))
+        .unwrap();
+    let status = || rpc(&sock, json!({"op": "status"}));
+    errors.record(0, "data", "write", &io::Error::from_raw_os_error(libc::EINVAL));
+    assert!(status().get("disk_errors").is_none());
+    let full = io::Error::from_raw_os_error(libc::ENOSPC);
+    errors.record(2, "data", "write", &full);
+    errors.record(0, "data", "write", &full);
+    errors.record(2, "data", "write_zeroes", &full);
+    errors.record(2, "data", "discard", &io::Error::from_raw_os_error(libc::EIO));
+    let reply = status();
+    assert_eq!(reply["running"], true);
+    assert_eq!(
+        reply["disk_errors"],
+        json!([
+            {"disk": 0, "serial": "data", "operation": "write", "error": "ENOSPC", "count": 1},
+            {"disk": 2, "serial": "data", "operation": "discard", "error": "EIO", "count": 3}
+        ])
+    );
+    server.shutdown();
+}
+
+#[test]
 fn control_server_handles_full_native_control_rpc_over_unix_socket() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let sock = dir.path().join("vmm.sock");
@@ -901,5 +932,44 @@ fn half_closed_client_with_in_flight_offloaded_op_receives_reply_without_starvin
     let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
     assert_eq!(reply["ok"], true, "expected ok reply for half-closed offloaded stop: {reply}");
 
+    server.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+mod teardown;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disk_full_is_visible_and_only_an_explicit_continue_retries_the_write() {
+    use crate::storage::held_disk::until;
+    use crate::storage::write_errors::DiskErrors;
+    use crate::storage::write_errors::space_tests::{ShortDisk, write};
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let errors = DiskErrors::for_machine(true);
+    let mut server = ControlServer::bind(sock.clone())
+        .unwrap()
+        .with_disk_errors(errors.clone())
+        .start(Arc::new(FakeTarget::new()))
+        .unwrap();
+    let inner = Arc::new(ShortDisk::default());
+    let disk = errors.watch(3, inner.clone());
+    let writing = thread::spawn(move || write(disk.as_ref(), 9));
+    until("park", || errors.space.as_ref().unwrap().parked());
+    let ask = |op| rpc(&sock, json!({"op": op}));
+    let status = ask("status");
+    assert_eq!(status["paused"], true);
+    assert_eq!(status["pause_reason"], json!({"kind":"disk_full","disks":[{"disk":3,"serial":"data"}]}));
+    for op in ["powerdown", "reset", "cont"] {
+        assert_eq!(ask(op)["ok"], false);
+    }
+    inner.make_room();
+    assert_eq!(rpc(&sock, json!({"op":"cont", "automatic":true}))["ok"], false);
+    assert!(!writing.is_finished());
+    assert_eq!(ask("cont")["ok"], true);
+    writing.join().unwrap().unwrap();
+    let status = ask("status");
+    assert!(status.get("pause_reason").is_none());
+    assert_eq!(status["running"], true);
     server.shutdown();
 }

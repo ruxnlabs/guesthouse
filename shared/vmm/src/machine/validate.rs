@@ -605,6 +605,10 @@ impl MachineConfig {
             }
         }
         let _ = PciSlotPlan::from_config(self)?;
+        #[cfg(target_os = "linux")]
+        if self.pause_on_disk_full && self.resolved_vmm_sock().is_none() {
+            return Err("--on-disk-full pause needs --vmm-sock or --run-dir for continue".into());
+        }
         if self.disk_queues == 0 || self.disk_queues > 8 {
             return Err(format!("--disk-queues {} must be in 1..=8", self.disk_queues));
         }

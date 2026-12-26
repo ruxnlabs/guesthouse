@@ -102,7 +102,7 @@ impl VmControlTarget for MachineControlTarget {
         let nvram = Arc::clone(&self.pflash1);
         let errors = flush_for_pause(
             PAUSE_PATIENCE,
-            |patience| flush_disks(patience, nvme, &self.blk_devices, &[], stick),
+            |patience| flush_disks(patience, nvme, &self.blk_devices, &[], stick, None, &|| None),
             move || nvram.sync(),
         );
         // 3. Notify Guesthouse-Bus and pvg-fwd that the VM is paused.

@@ -704,17 +704,6 @@ fn a_failed_flush_keeps_the_cache_enabled_and_can_be_retried() {
 }
 
 #[test]
-fn a_failed_shutdown_flush_ends_the_wait_with_a_controller_error() {
-    let disk = Arc::new(RecordingBackend::new(true));
-    let mut h = NvmeTestHarness::with_backend(1, disk.clone());
-    h.enable_controller(0);
-    disk.fail_flush.store(true, Ordering::Release);
-    h.reg_write(REG_CC, 4, h.reg_read(REG_CC, 4) | (1 << CC_SHN_SHIFT));
-    assert_eq!(h.reg_read(REG_CSTS, 4), u64::from(CSTS_RDY | CSTS_SHST_COMPLETE | CSTS_CFS));
-    assert!(!h.nvme.shutdown());
-}
-
-#[test]
 fn perf_15_nvme_dsm_coalescing_4k_geometry_and_vwc_feature() {
     // Pure unit check of `coalesce_lba_ranges`.
     let mut intervals = [(24, 32), (8, 16), (16, 24), (100, 108), (104, 120), (8, 12)];

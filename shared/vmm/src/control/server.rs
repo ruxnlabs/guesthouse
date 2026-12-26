@@ -40,6 +40,8 @@ type ClientConn = client::ClientConn<UnixStream>;
 /// Pre-bound `<run_dir>/vmm.sock` listener and event poller created while single-threaded
 /// (prior to entering strict Linux Landlock/seccomp confinement) and started afterwards.
 pub struct BoundControlServer {
+    #[cfg(target_os = "linux")]
+    disk_errors: Option<crate::storage::write_errors::DiskErrors>,
     socket_path: PathBuf,
     inode: u64,
     listener: Option<UnixListener>,
@@ -49,6 +51,12 @@ pub struct BoundControlServer {
 }
 
 impl BoundControlServer {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_disk_errors(mut self, errors: crate::storage::write_errors::DiskErrors) -> Self {
+        self.disk_errors = Some(errors);
+        self
+    }
+
     /// Path of the bound Unix control socket.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
@@ -78,6 +86,8 @@ impl BoundControlServer {
             Arc::clone(&target),
             Arc::clone(&stop),
             Arc::clone(&pending_replies),
+            #[cfg(target_os = "linux")]
+            self.disk_errors.take(),
             move || wake_pipe(&wake),
         )
         .inspect_err(|_| {
@@ -150,6 +160,8 @@ impl ControlServer {
         };
 
         Ok(BoundControlServer {
+            #[cfg(target_os = "linux")]
+            disk_errors: None,
             socket_path,
             inode,
             listener: Some(listener),

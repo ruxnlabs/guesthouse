@@ -102,18 +102,26 @@ fn pause_with(task: &mut Task, plain: &[Step], parked: &[Step]) -> Result<()> {
         return Ok(());
     }
     task.step("Pausing the machine");
-    take(task, steps(task, plain, parked))
+    take(task, steps(task, plain, parked), false)
 }
 
 /// Lets a machine go on that the PC's sleep paused. Asked here, where no other task of the machine runs, as
 /// the user can have continued it since the wake, and paused it again.
 pub(super) fn go_on_after_sleep(task: &mut Task) -> Result<()> {
-    if pause::for_sleep(task.context, &task.machine, None) { go_on(task) } else { Ok(()) }
+    if pause::for_sleep(task.context, &task.machine, None) { go_on_automatically(task) } else { Ok(()) }
 }
 
 /// Lets a machine paused on purpose go on, and sets its guest's clock. One that isn't paused is left
 /// as it is. This is never turned off, so a machine paused before still goes on.
 pub(super) fn go_on(task: &mut Task) -> Result<()> {
+    continue_vm(task, false)
+}
+
+pub(super) fn go_on_automatically(task: &mut Task) -> Result<()> {
+    continue_vm(task, true)
+}
+
+fn continue_vm(task: &mut Task, automatic: bool) -> Result<()> {
     if !pause::on_purpose(task.context, &task.machine, None) {
         return Ok(());
     }
@@ -123,23 +131,31 @@ pub(super) fn go_on(task: &mut Task) -> Result<()> {
         return Err(Failure::new(NOT_RUNNING));
     }
     task.step("Continuing the machine");
-    take(task, steps(task, &CONTINUE, &CONTINUE_PARKED))
+    take(task, steps(task, &CONTINUE, &CONTINUE_PARKED), automatic)
+}
+
+fn held_write(task: &Task) -> Option<Failure> {
+    crate::vm_control::disk_full::message(task.context, &task.machine, None, None)
+        .map(|why| Failure(format!("{why} Once it is running again, shut it down.")))
 }
 
 /// A machine paused on purpose goes on before it is asked to shut down, so its guest hears it.
 pub(super) fn before_shutdown(task: &mut Task) -> Result<()> {
-    if !pause::on_purpose(task.context, &task.machine, None) || task.pid().is_none() {
+    if let Some(why) = held_write(task) {
+        return Err(why);
+    }
+    if !pause::noted(task.context, &task.machine, None) || task.pid().is_none() {
         return Ok(());
     }
     task.step("Continuing the machine, so it can shut down");
-    take(task, steps(task, &BEFORE_SHUTDOWN, &BEFORE_SHUTDOWN_PARKED))
-        .map_err(|_| Failure::new(NOT_SHUT_DOWN))
+    take(task, steps(task, &BEFORE_SHUTDOWN, &BEFORE_SHUTDOWN_PARKED), true)
+        .map_err(|_| held_write(task).unwrap_or_else(|| Failure::new(NOT_SHUT_DOWN)))
 }
 
-fn take(task: &mut Task, steps: &[Step]) -> Result<()> {
+fn take(task: &mut Task, steps: &[Step], automatic: bool) -> Result<()> {
     let vm = task.pid().and_then(|pid| Seen::now(task.context, pid));
     for (at, step) in steps.iter().enumerate() {
-        if let Err(failure) = one(task, *step) {
+        if let Err(failure) = one(task, *step, automatic) {
             for done in steps[..at].iter().rev() {
                 // A guest that stays held keeps its note, so that it counts as paused and can be continued.
                 if let Err(held) = undo(task, *done, vm) {
@@ -153,7 +169,7 @@ fn take(task: &mut Task, steps: &[Step]) -> Result<()> {
     Ok(())
 }
 
-fn one(task: &mut Task, step: Step) -> Result<()> {
+fn one(task: &mut Task, step: Step, automatic: bool) -> Result<()> {
     match step {
         Step::Note => Ok(pause::write_note(task.context, &task.machine)?),
         Step::SleepNote => Ok(pause::write_sleep_note(task.context, &task.machine)?),
@@ -163,7 +179,7 @@ fn one(task: &mut Task, step: Step) -> Result<()> {
             unpark(task);
             Ok(())
         }
-        Step::Release => release(task),
+        Step::Release => release(task, automatic),
         Step::Unnote => Ok(pause::remove_note(task.context)?),
         Step::Clock => {
             set_clock(task);
@@ -206,8 +222,8 @@ fn let_go(task: &Task, held: Option<Seen>) -> Result<()> {
         if !held.is_some_and(|vm| still_running(task.context, vm)) {
             return Ok(());
         }
-        let vm = vm(task);
-        let Err(why) = vm.cont() else { return Ok(()) };
+        let (vm, asked) = crate::vm_control::resume(task.context, true);
+        let Err(why) = asked else { return Ok(()) };
         if matches!(vm.is_running(), Ok(Some(true))) {
             return Ok(());
         }
@@ -289,9 +305,8 @@ fn vm<'a>(task: &Task<'a>) -> Box<dyn VmmControl + 'a> {
 
 /// Lets the guest go, then asks the VM where it stands. A busy monitor that answered the command is
 /// taken at its word, as it is for a stop.
-fn release(task: &Task) -> Result<()> {
-    let vm = vm(task);
-    let answered = vm.cont();
+fn release(task: &Task, automatic: bool) -> Result<()> {
+    let (vm, answered) = crate::vm_control::resume(task.context, automatic);
     match vm.is_running() {
         Ok(Some(true)) => Ok(()),
         Ok(None) | Err(_) if answered.is_ok() => Ok(()),

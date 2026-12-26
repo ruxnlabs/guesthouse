@@ -27,25 +27,76 @@ mod linux {
     use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
     use std::process::ExitCode;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// The partitions, open past the system's cache.
-    struct Parts(Vec<File>);
+    struct Parts {
+        files: Vec<File>,
+        /// A flush has failed. The kernel tells of a write it could not put on the drive once, and may have
+        /// dropped it by then. So what comes later is still synced, and every flush goes on to say that not
+        /// all is saved, as QEMU does of its own files: the guest and the end of the machine would take it
+        /// for saved.
+        lost: AtomicBool,
+        failed: Count,
+    }
 
-    impl PartIo for Parts {
-        fn read(&self, index: usize, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
-            self.0[index].read_exact_at(buffer, offset)
-        }
+    /// How often something happened that the guest can bring about as often as it likes.
+    #[derive(Default)]
+    struct Count(AtomicU64);
 
-        fn write(&self, index: usize, offset: u64, buffer: &[u8]) -> std::io::Result<()> {
-            self.0[index].write_all_at(buffer, offset)
-        }
-
-        fn flush(&self) -> std::io::Result<()> {
-            self.0.iter().try_for_each(File::sync_data)
+    impl Count {
+        /// Counts it, and gives the count if this one is to be said: the 1st, 2nd, 4th, 8th and so on, so the
+        /// log stays small however many there are.
+        fn next(&self) -> Option<u64> {
+            let count = self.0.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            count.is_power_of_two().then_some(count)
         }
     }
 
-    struct Served(LayoutDevice<Parts>);
+    impl Parts {
+        fn new(files: Vec<File>) -> Self {
+            Self { files, lost: AtomicBool::new(false), failed: Count::default() }
+        }
+
+        /// Syncs every partition, also after one that failed.
+        fn flush_with(&self, sync: impl Fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+            let failed = self.files.iter().filter_map(|file| sync(file).err()).reduce(|first, _| first);
+            if let Some(error) = failed {
+                self.lost.store(true, Ordering::Relaxed);
+                if let Some(count) = self.failed.next() {
+                    eprintln!(
+                        "guesthouse-partitions: a partition could not be flushed: {error} (failed flushes: {count})"
+                    );
+                }
+                return Err(error);
+            }
+            if self.lost.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other(
+                    "an earlier flush failed, and what was written before it may be lost",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl PartIo for Parts {
+        fn read(&self, index: usize, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            self.files[index].read_exact_at(buffer, offset)
+        }
+
+        fn write(&self, index: usize, offset: u64, buffer: &[u8]) -> std::io::Result<()> {
+            self.files[index].write_all_at(buffer, offset)
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            self.flush_with(File::sync_data)
+        }
+    }
+
+    struct Served {
+        disk: LayoutDevice<Parts>,
+        refused: Count,
+    }
 
     fn block_error(error: DeviceError) -> BlockError {
         match error {
@@ -57,27 +108,32 @@ mod linux {
 
     impl BlockDevice for Served {
         fn block_size(&self) -> u32 {
-            self.0.layout().block_size()
+            self.disk.layout().block_size()
         }
 
         fn blocks(&self) -> u64 {
-            self.0.layout().blocks()
+            self.disk.layout().blocks()
         }
 
         fn read(&self, lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
-            self.0.read(lba, buffer).map_err(block_error)
+            self.disk.read(lba, buffer).map_err(block_error)
         }
 
         fn write(&self, lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
-            let written = self.0.write(lba, buffer).map_err(block_error);
-            if written == Err(BlockError::Refused) {
-                eprintln!("guesthouse-partitions: refused a write to block {lba}, which isn't a partition's");
+            let written = self.disk.write(lba, buffer).map_err(block_error);
+            if written == Err(BlockError::Refused)
+                && let Some(count) = self.refused.next()
+            {
+                eprintln!(
+                    "guesthouse-partitions: refused a write to block {lba}, which isn't a partition's (refused \
+                     writes: {count})"
+                );
             }
             written
         }
 
         fn flush(&self) -> Result<(), BlockError> {
-            self.0.flush().map_err(block_error)
+            self.disk.flush().map_err(block_error)
         }
     }
 
@@ -104,7 +160,7 @@ mod linux {
         let stream = unsafe { UnixStream::from_raw_fd(SOCKET_FD) };
         let count = made.partitions.len() as RawFd;
         let parts = (FIRST_PART_FD..FIRST_PART_FD + count).map(|fd| unsafe { File::from_raw_fd(fd) });
-        let parts = Parts(parts.collect());
+        let parts = Parts::new(parts.collect());
         // Nothing more is opened from here on.
         if let Err(error) = guesthouse_jail::landlock::apply(&guesthouse_jail::Plan::default()) {
             eprintln!("guesthouse-partitions: serving without Landlock: {error}");
@@ -115,9 +171,41 @@ mod linux {
             Ok(reader) => reader,
             Err(error) => return fail(format!("the socket: {error}")),
         };
-        match serve(reader, stream, &Served(device)) {
+        match serve(reader, stream, &Served { disk: device, refused: Count::default() }) {
             Ok(Ended::Done | Ended::Closed) => ExitCode::SUCCESS,
             Err(error) => fail(error),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+        use std::io::{Error, Result};
+
+        /// The log is in the run folder, and a guest that keeps at it would fill that.
+        #[test]
+        fn what_a_guest_repeats_is_said_ever_more_rarely() {
+            let count = Count::default();
+            let said: Vec<u64> = (0..10_000).filter_map(|_| count.next()).collect();
+            assert_eq!(said, (0..14).map(|power| 1 << power).collect::<Vec<u64>>());
+        }
+
+        #[test]
+        fn a_flush_that_failed_once_is_never_forgotten_and_every_partition_is_still_synced() {
+            let parts = Parts::new((0..3).map(|_| File::open("/dev/null").unwrap()).collect());
+            let answers = RefCell::new(Vec::new());
+            let flush = |each: [Result<()>; 3]| {
+                *answers.borrow_mut() = each.into();
+                let said = parts.flush_with(|_| answers.borrow_mut().remove(0));
+                assert!(answers.borrow().is_empty(), "a partition was left out");
+                said.map_err(|error| error.to_string())
+            };
+            assert_eq!(flush([Ok(()), Ok(()), Ok(())]), Ok(()));
+            let failed = flush([Ok(()), Err(Error::other("the drive went")), Err(Error::other("again"))]);
+            assert_eq!(failed, Err("the drive went".to_owned()));
+            // The kernel has told of it, and has nothing more to say.
+            assert!(flush([Ok(()), Ok(()), Ok(())]).unwrap_err().contains("may be lost"));
         }
     }
 }
