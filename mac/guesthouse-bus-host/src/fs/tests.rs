@@ -713,6 +713,23 @@ fn mock_fsd_req_rep_notify_msix8_fsevents_and_crash_recovery() {
     assert_eq!(reset_rep.token, 0x4004);
     assert_eq!(reset_rep.error, 0);
     assert_eq!(view.slot_bytes(5, FUSE_OUT_HEADER_LEN as usize, b"post-reset-ok".len()), b"post-reset-ok");
+
+    // 8. Whatever the last guest left in the rings, the next one gets answers after a machine reset.
+    let (req, rep) = (view.ring_hdr(GH_FS_REQ_RING_OFF), view.ring_hdr(GH_FS_REP_RING_OFF));
+    let started_at = req.tail.load(Ordering::Acquire);
+    req.head.store(started_at.wrapping_sub(1), Ordering::Release);
+    rep.tail.store(u64::MAX / 3, Ordering::Release);
+    svc.reset_machine();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rep.tail.load(Ordering::Acquire) != rep.head.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the reply ring stays unusable");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(req.head.load(Ordering::Acquire), started_at);
+    view.push_req(6, 0x5005, 1, b"next-guest-ok");
+    svc.kick_doorbell(GH_FS_QUEUE_REQ);
+    let next_rep = view.pop_rep(Duration::from_secs(3)).expect("the next guest's REP");
+    assert_eq!((next_rep.token, next_rep.error), (0x5005, 0));
 }
 
 #[test]

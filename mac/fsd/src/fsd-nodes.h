@@ -702,6 +702,24 @@ static bool same_file(Node *n, int fd)
     return !fstat(fd, &st) && S_ISREG(st.st_mode) && allowed(&st) && st.st_ino == n->ino;
 }
 
+/* Whether an open handle still writes to the file it was opened for: one in
+ * the share, or one deleted since, as programs do with temporary files. A
+ * deleted file has no name left, so nobody else gets to see what is written.
+ * Its last place still counts where the system says it. macOS may not. */
+static bool handle_file(Node *n, int fd)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_dev != device ||
+        st.st_uid != owner || st.st_ino != n->ino) {
+        return false;
+    }
+    if (!st.st_nlink && !fd_path(n->fd, path)) {
+        return true;
+    }
+    return st.st_nlink <= 1 && current_path(n, path);
+}
+
 static bool valid_stat(Node *n, const struct stat *st)
 {
     char path[PATH_MAX];
@@ -755,11 +773,10 @@ static int open_writer(Node *n)
 
 static int resize_file(Node *node, int fd, uint64_t size)
 {
-    char path[PATH_MAX];
     if (size > INT64_MAX) {
         return -27;
     }
-    if (!current_path(node, path) || !same_file(node, fd)) {
+    if (!handle_file(node, fd)) {
         return -13;
     }
     return ftruncate(fd, size) ? file_error() : 0;

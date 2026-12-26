@@ -249,9 +249,17 @@ def read_write(fs, root, old, reader, visible):
     assert fs("READ", ino, io(fresh, 0, MAX_WRITE)) == expected
     fs.release(ino, fresh, RDONLY)
     fs("UNLINK", ROOT, published + b"\0")
-    fs("WRITE", ino, io(fh, 0, 1) + b"x", error=None)
+    # Whoever has a deleted file open goes on with it, as programs do with temporary files.
+    fs.write(ino, fh, 0, b"deleted")
+    expected = b"deleted" + expected[7:]
     assert fs("READ", ino, io(fh, 0, MAX_WRITE, RDWR)) == expected
+    result = fs("SETATTR", ino, truncate(fh, 100))
+    assert unpack_from("=Q", result, 24) == (100,)
+    assert fs("READ", ino, io(fh, 0, MAX_WRITE, RDWR)) == expected[:100]
+    fs("OPEN", ino, pack("=II", RDWR, 0), error=None)
+    fs("SETATTR", ino, setattr_in(SIZE, size=0), error=None)
     fs.release(ino, fh, RDWR)
+    fs("WRITE", ino, io(fh, 0, 1) + b"x", error=None)
     fs("RMDIR", ROOT, b"work\0")
     assert fs.listing(ROOT) == visible
 
@@ -309,6 +317,17 @@ def moved_entries(fs, root):
         assert item.read_bytes() == b"new"
         fs("SETATTR", ino, setattr_in(SIZE, size=2))
         assert item.read_bytes() == b"ne"
+        # One the host moved out and then deleted is not the share's any more. macOS may not say where it was.
+        if sys.platform != "darwin":
+            gone = folder / "gone"
+            gone.write_bytes(b"keep")
+            ino = node(fs("LOOKUP", directory, b"gone\0"))
+            fh = fs.open(ino, RDWR)
+            gone.rename(outside)
+            outside.unlink()
+            fs("WRITE", ino, io(fh, 0, 1, RDWR) + b"x", error=-13)
+            fs("SETATTR", ino, truncate(fh, 0), error=-13)
+            fs.release(ino, fh, RDWR)
     item.unlink()
     folder.rmdir()
 

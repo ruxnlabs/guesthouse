@@ -255,9 +255,8 @@ static int write_file(Node *node, const struct fuse_write_in *in, size_t len,
     if (write_off > (uint64_t)INT64_MAX - write_size) {
         return -27;
     }
-    char path[PATH_MAX];
     int fd = handle_fd(node, f);
-    if (!current_path(node, path) || !same_file(node, fd)) {
+    if (!handle_file(node, fd)) {
         return -13;
     }
     const uint8_t *data = (const void *)(in + 1);
