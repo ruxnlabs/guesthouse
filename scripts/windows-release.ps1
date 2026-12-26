@@ -13,8 +13,8 @@
 #    folder; when omitted, shared\mcp\mcp.json's pinned Windows binary is fetched and checked.
 #    -Firmware FOLDER and -TpmLibrary FOLDER are forwarded too, for Guesthouse's own VMM:
 #    scripts\windows-parts.ps1 fetch gets both. Once the service starts machines on it (MAY_START in
-#    windows\host\src\windows\native_vmm.rs), or windows\own-vmm-parts.json pins them, a release
-#    without them is refused;
+#    windows\host\src\windows\native_vmm\available.rs), or windows\own-vmm-parts.json pins them,
+#    a release without them is refused;
 # 3. writes guesthouse-windows-latest.json beside them, which the app reads to offer the update, and
 #    signs it with the release key from GUESTHOUSE_RELEASE_KEY (the key's private half, in hex),
 #    which the app checks against the public halves built into it before it offers anything;

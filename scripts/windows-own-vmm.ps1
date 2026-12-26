@@ -25,8 +25,8 @@ function Get-Edk2Commit {
 # Whether the service starts the app's machines on the own VMM. That is one line of its source, and from then on an
 # installer without these parts would have a switch that doesn't work.
 function Test-OwnVmmOn {
-    $file = Join-Path $PSScriptRoot '..\windows\host\src\windows\native_vmm.rs'
-    $found = [regex]::Matches((Get-Content -Raw -LiteralPath $file), '(?m)^const MAY_START: bool = (true|false);')
+    $file = Join-Path $PSScriptRoot '..\windows\host\src\windows\native_vmm\available.rs'
+    $found = [regex]::Matches((Get-Content -Raw -LiteralPath $file), '(?m)^(?:pub(?:\([a-z]+\))? )?const MAY_START: bool = (true|false);')
     if ($found.Count -ne 1) { throw "$file doesn't say once whether MAY_START is on." }
     $found[0].Groups[1].Value -eq 'true'
 }

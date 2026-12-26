@@ -76,6 +76,8 @@ try {
     $pin = Read-PartsPin $made.Pin
     $script:serves = $made.File
 
+    # On the source itself, as the line may move to another file.
+    Test-That "the service's source says whether machines start on the own VMM" { (Test-OwnVmmOn) -is [bool] }
     Test-That 'two builds alike give the same file' {
         $again = New-PartsFile (New-Firmware 'firmware2') (New-Library 'library2') (New-Folder 'made2')
         $again.Sha256 -eq $made.Sha256 -and (Get-Sha256 $again.File) -eq $pin.sha256
