@@ -8,7 +8,7 @@ use crate::disk_image::whole::{is_plain_file, put_in_new_place};
 use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine, load};
 use crate::machine_save::Held;
-use crate::native_limits::QEMU_SETUP;
+use crate::native_limits::ON_QEMU;
 use crate::own_files::{self, FileId};
 use crate::vmm_backend::VmmBackend;
 use std::fs;
@@ -230,7 +230,7 @@ impl Attempt {
                 }
             }
         }
-        errors.push(QEMU_SETUP.into());
+        errors.push(ON_QEMU.into());
         Failure(errors.join(" "))
     }
 }

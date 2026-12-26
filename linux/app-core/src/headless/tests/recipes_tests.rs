@@ -38,7 +38,7 @@ fn windows_made_for_the_native_backend_is_said_to_install_on_qemu() {
     let (out, result) = said(&context, &words);
     assert_eq!(result, Ok(()), "{out}");
     assert!(
-        out.contains("Windows installs on QEMU and then uses the same raw disk on the native backend"),
+        out.contains("Windows installs on QEMU and then tries the native backend with the same raw disk"),
         "{out}"
     );
     assert!(said(&context, "show win").0.contains("qemu, and native once it is installed"));
@@ -431,7 +431,6 @@ fn new_on_the_native_backend_says_when_windows_installs_there_directly() {
     let scratch = Scratch::new();
     let context = with_recipes(&scratch);
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     let words = format!("{} --backend native", windows_words(&scratch, "Win"));
     let (out, result) = said(&context, &words);
     assert_eq!(result, Ok(()), "{out}");

@@ -47,6 +47,7 @@ mod reach;
 mod serial;
 pub(crate) mod serial_ports;
 pub(crate) mod share;
+mod without_helper;
 mod workers;
 
 pub(crate) use bwrap::NamespaceHost;
@@ -58,9 +59,12 @@ pub(crate) use firmware::{
 };
 use net::Card;
 pub(crate) use net::card_problem;
+pub use net::saved_card;
 use ports::allocate_native_forwards;
 use reach::{GuestReach, build_bridge_helper, build_net_helper};
 use serial::serial_log;
+use without_helper::Wants;
+pub(crate) use without_helper::{WithoutHelper, without_helper};
 pub(crate) use workers::virgl_worker_env;
 use workers::{
     build_audio_helper, build_fs_helper, build_nvfwd_worker, build_usb_helper, build_virgl_worker,
@@ -495,16 +499,6 @@ impl NativeVmmLaunchPlan {
         let is_bridged = guest_reach == GuestReach::Bridge;
         let card = Card::of(machine, binaries.bus_helper.is_some())?;
         let forwards = allocate_native_forwards(plan, is_windows)?;
-        // The VMM's own NAT lets a guest go anywhere, so without the helper it would break the
-        // machine's network settings and not only its isolation. A guest that's to reach nothing
-        // and isn't reached either can do without a card.
-        let net_enabled = binaries.bus_helper.is_some() || guest_reach == GuestReach::Anywhere;
-        if !net_enabled && !(guest_reach == GuestReach::HostOnly && forwards.is_empty()) {
-            return Err(Failure(format!(
-                "guesthouse-bus-helper was not found beside guesthouse-vmm; {} can't be kept without it.",
-                guest_reach.setting()
-            )));
-        }
         let audio_enabled = machine.sound;
         // The folder is served over WebDAV. Guesthouse-FS is an extra, whose supervisor needs
         // Landlock signal scoping for the processes it starts. Never move it into the VMM.
@@ -514,12 +508,15 @@ impl NativeVmmLaunchPlan {
         let usb_enabled = binaries.bus_helper.is_some()
             && (is_windows || matches!(plan.boot, Boot::Plain { .. } | Boot::OwnLinux { .. }));
 
-        let needs_mandatory_helper = net_enabled || audio_enabled || fs_enabled;
-        if needs_mandatory_helper && binaries.bus_helper.is_none() && !machine.start_without_jail {
-            return Err(Failure::new(
-                "guesthouse-bus-helper was not found beside guesthouse-vmm; refusing to start without helper isolation unless Start without a jail is enabled.",
-            ));
-        }
+        let through = plan.network.only_through.as_ref();
+        let wants = Wants {
+            mode: plan.network.mode,
+            only_through: through.map_or("", |through| through.interface.as_str()),
+            is_reached: !forwards.is_empty(),
+            more: audio_enabled || fs_enabled,
+            unjailed: machine.start_without_jail,
+        };
+        let net_enabled = binaries.bus_helper.is_some() || wants.without_helper()? == WithoutHelper::OwnNat;
 
         let share_problem = share::problem(plan, binaries.bus_helper.is_some());
         // Windows' agent says itself that the folder didn't come, and an install needs none.

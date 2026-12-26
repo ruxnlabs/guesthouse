@@ -79,21 +79,10 @@ mod tests {
     use crate::machine::Kind;
     use crate::slots;
     use crate::testing::{Scratch, scratch_context};
-    use guesthouse_plugins_core::{MachinePlugins, folder_sha256};
-
-    const MANIFEST: &str = "api = 1\nid = \"echo\"\nname = \"Echo\"\nversion = \"1.0.0\"\nrun = \"external\"\n\
-        capabilities = [\"guest-port\"]\n\
-        [[guest_port]]\nname = \"control\"\nkind = \"serial\"\n\
-        [[guest_port]]\nname = \"bulk\"\nkind = \"tcp\"\nguest = 43241\n";
 
     fn with_plugin(scratch: &Scratch, machine: &Machine) -> Context {
         let context = scratch_context(scratch);
-        machine.save(&context).unwrap();
-        scratch.write("download/plugin.toml", MANIFEST);
-        let entry = crate::plugins::install(&context, &scratch.path("download")).unwrap();
-        let mut record = MachinePlugins::read(&machine.folder(&context));
-        record.agree(&entry.manifest, &folder_sha256(&entry.folder).unwrap());
-        record.write(&machine.folder(&context)).unwrap();
+        crate::testing::with_guest_port_plugin(scratch, &context, machine);
         context
     }
 

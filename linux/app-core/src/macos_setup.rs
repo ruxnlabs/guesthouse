@@ -77,6 +77,8 @@ fn planned(context: &Context, new: &NewMac) -> Machine {
 /// anything is downloaded.
 pub fn create_problems(context: &Context, new: &NewMac, machine: &Machine) -> Vec<String> {
     let mut found = machine.problems(crate::settings::max_vram_gib(context));
+    // Only QEMU runs it.
+    found.extend(crate::native_limits::check_new(Kind::Plain, false).err().map(|why| why.0));
     if new.name.trim().is_empty() {
         found.push("The machine needs a name.".to_owned());
     }
@@ -146,5 +148,18 @@ mod tests {
         assert!(problems.iter().any(|problem| problem.starts_with("The disk must be between 64")));
         assert!(create_macos(&context, &new_mac()).is_err());
         assert!(!context.paths.machines.join("my-mac").exists(), "nothing is left of one that wasn't made");
+    }
+
+    #[test]
+    fn it_is_not_made_where_the_environment_has_its_start_refused() {
+        crate::testing::with_backend_overrides(|forced| {
+            let scratch = Scratch::new();
+            let context = scratch_context(&scratch);
+            let new = new_mac();
+            let is_said = |problem: &String| problem.contains("Unset GUESTHOUSE_VMM_BACKEND");
+            let problems = create_problems(&context, &new, &planned(&context, &new));
+            let native = forced == crate::vmm_backend::VmmBackend::Native;
+            assert_eq!(problems.iter().any(is_said), native, "{problems:?}");
+        });
     }
 }

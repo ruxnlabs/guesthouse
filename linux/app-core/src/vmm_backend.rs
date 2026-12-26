@@ -71,11 +71,6 @@ impl VmmBackend {
         Self::parse(&value)
     }
 
-    /// Whether a start of a machine with this setting runs `guesthouse-vmm` and not QEMU.
-    pub fn starts_native(machine_setting: Self) -> bool {
-        Self::from_env().unwrap_or(machine_setting) == Self::Native
-    }
-
     /// Canonical lowercase name matching `machine.json` and [`VMM_BACKEND_ENV`].
     pub fn as_str(self) -> &'static str {
         match self {
@@ -113,9 +108,12 @@ impl VmmBackend {
     }
 }
 
-/// Whether a start of this machine goes to the native backend, whose program may still be missing.
+/// Whether the machine is on the native backend, whose program may still be missing. Only its settings say so,
+/// and never [`VMM_BACKEND_ENV`], which is one program's and can be gone by the next start. A start that the
+/// variable would send elsewhere is refused ([`crate::native_limits::disk_problem`]), so one that goes ahead
+/// is on this backend too.
 pub fn runs_native(machine: &Machine) -> bool {
-    VmmBackend::from_env().unwrap_or(machine.vmm_backend) == VmmBackend::Native
+    machine.vmm_backend == VmmBackend::Native
 }
 
 /// Discovered executables required to run a native `guesthouse-vmm` VM.

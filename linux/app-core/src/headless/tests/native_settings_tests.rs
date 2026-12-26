@@ -35,6 +35,7 @@ fn native_plain_virtio_net_explains_the_actual_native_card() {
     // When guesthouse-vmm exists without guesthouse-bus-helper, show and notes reflect the actual
     // launch rules (jail/mode), never promising Guesthouse-Net unless it can actually run.
     crate::testing::with_native_backend(&scratch, &context);
+    crate::testing::without_bus_helper(&scratch);
     let jailed = said(&context, "show work").0;
     assert!(
         jailed.contains("virtio-net off (QEMU setting; native uses unavailable (bus helper missing))\n"),
@@ -218,6 +219,10 @@ fn native_passt_on_is_refused_without_blaming_missing_passt_while_off_stays_allo
 
 #[test]
 fn native_ram_cap_is_enforced_in_cli_even_for_existing_machines_above_255_gib() {
+    crate::testing::whatever_the_backend_override(|_| native_ram_cap());
+}
+
+fn native_ram_cap() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
     context.ram_limit = None;
@@ -341,7 +346,6 @@ fn windows_virtio_net_retry_clears_recorded_refusal_and_guards_invalid_states() 
     // On native backend, retry checks switchability: ready -> backend qemu; virtio_disk -> move off
     // virtio-disk first (and enable netvsp first if needed on x86-64 with helper).
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     let mut native = load(&context, "win").unwrap();
     native.vmm_backend = VmmBackend::Native;
     native.disk_format = Some(DiskFormat::Raw);
@@ -430,6 +434,7 @@ fn windows_netvsp_setting_validates_helper_and_unblocks_native_switch() {
 
     // With guesthouse-vmm but without guesthouse-bus-helper, turning netvsp on is refused.
     crate::testing::with_native_backend(&scratch, &context);
+    crate::testing::without_bus_helper(&scratch);
     assert!(refused(&context, "set win netvsp on").contains("guesthouse-bus-helper"));
     assert!(!load(&context, "win").unwrap().netvsp);
 
@@ -524,7 +529,6 @@ fn netvsp_off_notes_honestly_when_single_start_env_override_is_active() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
 
     let mut win = make(&context, "win", "Win", Kind::Windows);
     win.vmm_backend = VmmBackend::Native;
@@ -546,7 +550,6 @@ fn plain_netvsp_setting_enables_hyper_v_card_and_rejects_incompatible_machines()
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
 
     let mut plain = make(&context, "winplain", "Plain Windows", Kind::Plain);
     plain.vmm_backend = VmmBackend::Native;
@@ -603,4 +606,36 @@ fn plain_netvsp_setting_enables_hyper_v_card_and_rejects_incompatible_machines()
 
     running(&context, &plain, 56);
     assert_eq!(refused(&context, "set winplain netvsp on"), "The VM must be off to change this.");
+}
+
+/// The install goes by the saved card, and would take the machine for one that installs through QEMU.
+#[test]
+fn a_direct_windows_install_keeps_its_network_card_whatever_the_environment_says() {
+    crate::testing::whatever_the_backend_override(|_| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let win = make(&context, "win", "Win", Kind::Windows);
+        let native = VmmBackend::Native;
+        Machine { vmm_backend: native, installing: true, netvsp: true, ..win }.save(&context).unwrap();
+        assert!(refused(&context, "set win netvsp off").contains("direct Windows install finishes"));
+        assert!(load(&context, "win").unwrap().netvsp);
+    });
+}
+
+#[test]
+fn settings_go_by_the_saved_backend_whatever_the_environment_says() {
+    crate::testing::whatever_the_backend_override(|_| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let on_qemu = make(&context, "old", "Old", Kind::Plain);
+        let native = Machine { vmm_backend: VmmBackend::Native, ..make(&context, "new", "New", Kind::Plain) };
+        native.save(&context).unwrap();
+        assert!(refused(&context, "set old sound off").contains("plain machines on the native backend"));
+        assert_eq!(said(&context, "set new sound off").1, Ok(()));
+        assert!(refused(&context, "set new passt on").contains("own network helper"));
+        assert!(!said(&context, "show old").0.contains("native uses"));
+        assert!(said(&context, "show new").0.contains("native uses"));
+        let most = |machine: &Machine| crate::limits::cores_range(&context, machine).1;
+        assert!(most(&native) <= crate::native_limits::MAX_VCPUS && most(&on_qemu) >= most(&native));
+    });
 }

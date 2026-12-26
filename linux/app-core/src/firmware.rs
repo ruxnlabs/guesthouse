@@ -71,7 +71,9 @@ pub fn make_settings(template: &Path, to: &Path, raw: bool) -> Result<()> {
     if raw && format_of(template) == QCOW2 {
         return settings_as_raw(template, to);
     }
-    fs::copy(template, to)?;
+    if fs::copy(template, to)? == 0 {
+        return Err(Failure(format!("{} is empty.", template.display())));
+    }
     let_owner_write(to)
 }
 

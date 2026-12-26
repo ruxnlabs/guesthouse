@@ -7,7 +7,7 @@ use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine};
 use crate::native_vmm::net::netvsp_helper_problem;
-use crate::network::Mode;
+use crate::native_vmm::{WithoutHelper, without_helper};
 use crate::tasks::{State, status};
 use crate::vmm_backend::{find_native_vmm_binaries, runs_native};
 use std::io::Write;
@@ -16,33 +16,6 @@ pub(super) const VIRTIO_NET: &str = "virtio-net";
 pub(super) const NETVSP: &str = "netvsp";
 const VIRTIO_NET_IS_PLAIN: &str = "virtio-net is for a plain machine, whose guest has the driver. \
     Windows has none built in. On Windows, virtio-net only takes retry.";
-
-/// How a plain machine without `guesthouse-bus-helper` behaves under `native_vmm.rs`'s launch rules.
-enum PlainWithoutHelper {
-    /// Unjailed NAT without `only_through` uses in-process Guesthouse-Net.
-    GuesthouseNet,
-    /// Isolated guest with no forwards (and unjailed, or neither audio nor share) runs `--no-net 1`.
-    NoNetCard,
-    /// Bridged, `only_through`, forwards under `Mode::None`, or mandatory helper under jail fails.
-    Refused,
-}
-
-fn plain_without_helper(machine: &Machine) -> PlainWithoutHelper {
-    if machine.network_mode == Mode::Nat && machine.only_through.trim().is_empty() {
-        if machine.start_without_jail {
-            PlainWithoutHelper::GuesthouseNet
-        } else {
-            PlainWithoutHelper::Refused
-        }
-    } else if machine.network_mode == Mode::None
-        && machine.forwards.is_empty()
-        && (machine.start_without_jail || (!machine.sound && machine.share.is_empty()))
-    {
-        PlainWithoutHelper::NoNetCard
-    } else {
-        PlainWithoutHelper::Refused
-    }
-}
 
 pub(super) fn native_plain_net_card(context: &Context, machine: &Machine) -> &'static str {
     if machine.netvsp {
@@ -55,10 +28,10 @@ pub(super) fn native_plain_net_card(context: &Context, machine: &Machine) -> &'s
         };
     }
     match find_native_vmm_binaries(&context.paths) {
-        Some(bins) if bins.bus_helper.is_none() => match plain_without_helper(machine) {
-            PlainWithoutHelper::GuesthouseNet => "Guesthouse-Net (no bus helper)",
-            PlainWithoutHelper::NoNetCard => "no network card (no bus helper)",
-            PlainWithoutHelper::Refused => "unavailable (bus helper missing)",
+        Some(bins) if bins.bus_helper.is_none() => match without_helper(context, machine) {
+            Ok(WithoutHelper::OwnNat) => "Guesthouse-Net (no bus helper)",
+            Ok(WithoutHelper::NoCard) => "no network card (no bus helper)",
+            Err(_) => "unavailable (bus helper missing)",
         },
         _ => "virtio",
     }
@@ -217,17 +190,17 @@ pub(super) fn note_after_set(
             }
         } else if machine.kind == Kind::Plain && runs_native(machine) {
             if find_native_vmm_binaries(&context.paths).is_some_and(|bins| bins.bus_helper.is_none()) {
-                match plain_without_helper(machine) {
-                    PlainWithoutHelper::GuesthouseNet => writeln!(
+                match without_helper(context, machine) {
+                    Ok(WithoutHelper::OwnNat) => writeln!(
                         out,
                         "Note: On the native backend this plain machine now uses Guesthouse-Net (no bus helper)."
                     )?,
-                    PlainWithoutHelper::NoNetCard => writeln!(
+                    Ok(WithoutHelper::NoCard) => writeln!(
                         out,
                         "Note: On the native backend this plain machine starts without a network card while \
                          guesthouse-bus-helper is missing."
                     )?,
-                    PlainWithoutHelper::Refused => writeln!(
+                    Err(_) => writeln!(
                         out,
                         "Note: Without guesthouse-bus-helper, starting this plain machine on the native \
                          backend will be refused with its current network and jail settings."

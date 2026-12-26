@@ -37,11 +37,11 @@ const RECIPE_NOTE: &str = "A recipe sets a few of the machine's settings and giv
 const NO_RECIPE: &str = "Nothing extra";
 const CARD_NOTE: &str = "Windows is installed for this card's maker. It can move to another card of the same maker \
                          later, but not to another maker's.";
-const QEMU_NOTE: &str = "QEMU has everything Guesthouse offers. The native backend is Guesthouse's own VMM, which is \
-                         new and has run on few PCs.";
+const QEMU_NOTE: &str = "QEMU is the usual choice. The native backend is Guesthouse's own VMM, which is new and has \
+                         run on few PCs.";
 const NATIVE_NOTE: &str = "Guesthouse's own VMM runs the machine. It is new and has run on few PCs.";
-const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and then starts on the native backend using the \
-                                   same raw disk. Switching back keeps later changes.";
+const NATIVE_WINDOWS_NOTE: &str = "Windows installs on QEMU and then tries the native backend with the same \
+                                   raw disk. If that start fails, Guesthouse tries to go back to QEMU.";
 const PERCENT: f32 = 100.0;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {
@@ -55,14 +55,19 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     area.dialog = state.dialog.as_ref().map(|dialog| NewMachineDialogVm {
         kinds: dialog.pick.is_none().then(kinds),
         details: dialog.pick.map(|pick| details(dialog, pick)),
-        note: (app.vm_running && dialog.pick.is_some()).then(|| match &app.no_slot {
-            Some(no_slot) if no_slot.has_running_vm => format!("{} Shut one down first.", no_slot.text),
-            Some(no_slot) => no_slot.text.clone(),
-            None => {
-                let no_slot = dialog.facts.as_ref().map(|facts| facts.no_slot.as_str()).unwrap_or("");
-                format!("{no_slot} Shut one down first.").trim().to_owned()
-            }
-        }),
+        note: if app.vm_running && dialog.pick.is_some() {
+            Some(match &app.no_slot {
+                Some(no_slot) if no_slot.has_running_vm => format!("{} Shut one down first.", no_slot.text),
+                Some(no_slot) => no_slot.text.clone(),
+                None => {
+                    let no_slot = dialog.facts.as_ref().map(|facts| facts.no_slot.as_str()).unwrap_or("");
+                    format!("{no_slot} Shut one down first.").trim().to_owned()
+                }
+            })
+        } else {
+            // The switch's own row says it where there is one.
+            dialog.backend_conflict().filter(|_| dialog.backend().is_none())
+        },
         can_create: ready(app, dialog),
         creating: dialog.creating,
     });
@@ -92,7 +97,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
     });
     let image = (pick == Pick::Android).then(|| SourceRowVm {
         subtitle: step.filter(|said| !said.is_empty()).unwrap_or_else(|| dialog.image_line.clone()),
-        can_download: true,
+        can_download: dialog.backend_conflict().is_none(),
         can_choose: !busy,
     });
     let cores_least = plan.map_or(1, |plan| plan.cores_least);

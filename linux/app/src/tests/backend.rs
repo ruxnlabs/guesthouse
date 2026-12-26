@@ -21,6 +21,7 @@ fn on_the_card(scratch: &Scratch, has_native: bool) -> App {
     let mut all = machines(scratch);
     all[0].nvme = true;
     all[0].virtio_net = true;
+    all[0].tpm = true;
     let disk = all[0].disk.clone();
     std::fs::create_dir_all(std::path::Path::new(&disk).parent().unwrap()).unwrap();
     let made = Command::new("qemu-img").args(["create", "-q", "-f", "qcow2", &disk, "1G"]).status().unwrap();
@@ -136,6 +137,7 @@ fn what_a_switch_kept_can_be_gone_back_to_and_forgotten() {
     };
     assert_eq!(disk, before.disk);
     assert!(body.contains("What was done on it since is not in there."), "{body}");
+    assert!(body.contains(guesthouse_app_core::backend_offer::BITLOCKER), "{body}");
     storage(&mut app, StorageAction::Confirm);
     assert!(app.jobs.whats().contains(&"put_old_disk_back w11".to_owned()));
     app.jobs.take();

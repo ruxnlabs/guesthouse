@@ -284,13 +284,20 @@ guesthouse-vm stop work
 guesthouse-vm backend work native
 ```
 
-Changes made in either guest run stay on the disks. Switching back does not undo them. `set NAME backend qemu` and `set NAME backend native` do the same thing. If a switch is interrupted, check `backend NAME` before deciding whether to repeat it. Unset `GUESTHOUSE_VMM_BACKEND` if it disagrees with the saved backend.
+Changes made in either guest run stay on the disks. Switching back does not undo them. `set NAME backend qemu` and `set NAME backend native` do the same thing. If a switch is interrupted, check `backend NAME` before deciding whether to repeat it. If `GUESTHOUSE_VMM_BACKEND` disagrees with the saved backend, a start is refused until you unset it. A switch still goes through and says so.
 
 A machine made with `new --backend native` gets raw disks from the start, including when Windows Setup runs on QEMU. After the first Windows start, Guesthouse shuts it down and tries the native backend. If the first native start fails and the VM is safely off, Guesthouse can start the same installation on QEMU. A new QEMU machine normally gets qcow2 disks. Earlier Guesthouse versions cannot open the new settings, even after a return to the original backend.
 
 To keep the previous state separately, choose **Switch and Keep Old Disks** or add `--keep-old`. For example, `guesthouse-vm backend work native --keep-old` makes a raw copy of each disk and preserves the previous disks, firmware settings and TPM state. This works without the experimental qcow2 helper. It needs space for the copies and requires disks without snapshots. `old-disk NAME` lists the previous disks. `old-disk NAME go-back --yes` returns to that state and keeps the newer disks in its place. `old-disk NAME forget --yes` drops the link to the previous state and leaves the disk files for you to delete. Resolve any previous pair before switching again.
 
 For Windows on virtio, first run `guesthouse-vm set NAME virtio-disk off`, start Windows once on its current backend and shut it down. The next switch uses NVMe. If a Windows snapshot boots from virtio, restore it on the backend that created it. A machine on the native backend does not go back to a snapshot whose Windows has no driver yet for a network card there. Switch it to QEMU first. Guesthouse treats older raw snapshots as native and older qcow2 snapshots as QEMU.
+
+If BitLocker is on in the guest, have its recovery key at hand before you switch. Guesthouse reminds you, but can't see how BitLocker is set up. The TPM and the firmware settings stay the machine's. `manage-bde -protectors -get C:` in the guest shows what BitLocker is bound to. Bound to Secure Boot, which shows as PCR 7 and 11, it has started on the other backend without asking. Bound to PCR 0, 2, 4 and 11, it can ask for the key at the first start after a switch, in either direction, and after going back to kept disks or to a snapshot from the other backend. On the native backend, a recovery screen nobody answers can turn the machine off after about a minute. To avoid the question, suspend BitLocker in the guest with the first of these as an administrator, shut it down and switch. Turn it on again with the second once Windows is up on the other backend:
+
+```powershell
+manage-bde -protectors -disable C: -RebootCount 1
+manage-bde -protectors -enable C:
+```
 
 Raw snapshots keep a copy of the main disk, firmware settings and TPM state. Extra disks are separate. On ext4, each copy needs about as much space as the main disk currently uses. The app and `take-snapshot` show the estimate before copying. A direct switch keeps existing snapshots. When `--keep-old` leaves two raw disk sets, subsequent snapshots belong to the active one. Save any you need in an export and remove them before going back to the other set.
 
@@ -332,7 +339,7 @@ With [Throwaway](copies.md) on, the helper opens the main disk read-only. The na
 | `refresh` | 30 to 360 Hz on Windows, [presets by screen size on macOS](macos.md#screen-size-and-refresh-rate) | Windows or a powered-off macOS machine with a compatible part |
 | `network` | nat, none or bridged | not Ubuntu |
 | `passt` | on or off, with NAT on QEMU (the native backend uses its own network helper instead of passt and refuses turning passt on) | not Ubuntu (QEMU) |
-| `virtio-net` | on or off on plain machines: on QEMU, on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. On the native backend a plain machine uses virtio (or Hyper-V NetVSP when `netvsp` is on, or Guesthouse-Net without the bus helper) with no e1000e. On Windows, takes `retry` to clear a failed virtio-net trial so the next QEMU start tries again. Only while it's off | plain, Windows (`retry`) |
+| `virtio-net` | on or off on plain machines: on QEMU, on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. On the native backend a plain machine uses virtio, or Hyper-V NetVSP when `netvsp` is on, with no e1000e. Without `guesthouse-bus-helper` it uses Guesthouse-Net on plain NAT if `start-unjailed` is on, has no card if `network` is none and it has no port forwards, sound or shared folder, and otherwise the start can be refused. On Windows, takes `retry` to clear a failed virtio-net trial so the next QEMU start tries again. Only while it's off | plain, Windows (`retry`) |
 | `netvsp` | on or off: on x86-64, uses the Hyper-V network card and Hyper-V settings on the native backend. Windows includes the driver (both for GPU-PV machines without NetKVM and for plain Windows VMs without GPU-PV); other guests need a Hyper-V NetVSP driver (such as Linux `hv_netvsc`). Requires `guesthouse-bus-helper`. Not for Ubuntu, macOS, Android, or Linux GPU machines. Older versions of Guesthouse can't open the machine while this is on, so turn it off before going back to one. Only while it's off | Windows, plain |
 | `bridge` | the bridge's name | not Ubuntu |
 | `only-through` | an interface's name such as wg0, or off, with NAT | not Ubuntu |

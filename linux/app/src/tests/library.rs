@@ -190,6 +190,22 @@ fn the_network_s_detail_says_what_is_set() {
     // Ubuntu's network is fixed.
     assert_eq!(model.machines[1].network_detail, "virtio network card");
 
+    // The native backend has no Intel one.
+    let mut native = made.clone();
+    native[0].vmm_backend = guesthouse_app_core::vmm_backend::VmmBackend::Native;
+    let detail = |machines: &Vec<_>| {
+        crate::view_model::build(&app_with(&scratch, machines.clone())).machines[0].network_detail.clone()
+    };
+    assert_eq!(detail(&native), "", "a Windows without a driver has no card there");
+    native[0].kind = guesthouse_app_core::machine::Kind::Plain;
+    assert_eq!(detail(&native), "virtio network card");
+    if cfg!(target_arch = "x86_64") {
+        native[0].netvsp = true;
+        assert_eq!(detail(&native), "Hyper-V network card");
+    }
+    native[0].start_without_jail = true;
+    assert_eq!(detail(&native), "", "which one takes a look at the PC");
+
     made[0].forwards = vec![Forward::new(Protocol::ALL[0], 8080, 80)];
     let app = app_with(&scratch, made.clone());
     let model = crate::view_model::build(&app);

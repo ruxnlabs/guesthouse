@@ -19,7 +19,6 @@ fn ready(scratch: &Scratch) -> (Context, Machine) {
     context.cpus = crate::host::stand_in::fake_cpus(scratch, "cpus", &[32768; 8]);
     context.meminfo = scratch.write("meminfo", "MemTotal: 33554432 kB\nMemAvailable: 31457280 kB\n");
     with_native_backend(scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     crate::linux::seed::tests::with_sources(scratch);
     let iso = make_iso(
         scratch,

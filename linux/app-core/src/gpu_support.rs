@@ -206,7 +206,6 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         crate::testing::with_native_backend(&scratch, &context);
-        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
         let note = ubuntu_note(&context);
         assert!(
             note.contains("preview") && note.contains("plain screen") && !note.contains("QEMU"),

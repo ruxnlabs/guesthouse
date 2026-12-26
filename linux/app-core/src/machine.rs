@@ -607,6 +607,20 @@ impl Machine {
         self.kind == Kind::Plain && self.linux_gpu
     }
 
+    /// The native backend has no Hyper-V network card for a guest with a Linux GPU, so it isn't turned on
+    /// beside one, as `netvsp` isn't beside it.
+    pub fn set_linux_gpu(&mut self, on: bool) -> Result<()> {
+        if on && self.netvsp {
+            return Err(Failure(format!(
+                "A Linux GPU can't be used together with the Hyper-V network card. Turn the card off first \
+                 with guesthouse-vm set {} netvsp off.",
+                self.id
+            )));
+        }
+        self.linux_gpu = on;
+        Ok(())
+    }
+
     /// Whether this plain machine holds Android.
     pub fn android(&self) -> bool {
         self.kind == Kind::Plain && !self.android_data.is_empty()

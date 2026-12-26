@@ -12,6 +12,7 @@ use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::host::GIB;
 use crate::machine::{Kind, Machine};
+use crate::native_limits::override_note;
 use crate::old_disk::{going_to, old_disk};
 use crate::vmm_backend::{VmmBackend, find_native_vmm_binaries};
 
@@ -20,6 +21,15 @@ const FIRST_START_DUE: &str = "Windows' disk was moved to another controller, an
 const THROWAWAY_ON_VIRTIO: &str = "Windows starts from a virtio disk here, which the other backend's is \
                                    another device to, and a throwaway's disk stays where it is. Turn Throwaway \
                                    off first.";
+
+/// The firmware's program is another one there, which a BitLocker bound to more than Secure Boot notices.
+pub const BITLOCKER: &str =
+    "If BitLocker is on in Windows, have its recovery key at hand, as the first start there may ask for it.";
+
+/// What to say of BitLocker before a switch, for a machine with the TPM it needs.
+pub fn bitlocker_note(machine: &Machine) -> Option<&'static str> {
+    machine.tpm.then_some(BITLOCKER)
+}
 
 /// How a machine that is off stands to a switch to the backend it isn't on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +166,12 @@ pub fn plan(context: &Context, machine: &Machine, keep_old: bool) -> Result<Stri
         words.push_str(
             " Windows sees a new network card there, so an address set by hand has to be set again.",
         );
+    }
+    if let Some(note) = override_note(to) {
+        words = format!("{words} {note}");
+    }
+    if let Some(note) = bitlocker_note(machine) {
+        words = format!("{words} {note}");
     }
     if let Some(without) = without {
         words = format!("{words} {without}");

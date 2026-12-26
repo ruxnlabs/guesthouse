@@ -266,6 +266,9 @@ const CASES: &[Case] = &[
     ("serving_with_memory_files", serving_with_memory_files),
 ];
 
+#[path = "../../../../shared/vmm/src/skipped.rs"]
+mod skipped;
+
 pub fn main() {
     if let (Ok(case), Some(folder)) = (env::var(CASE_VARIABLE), env::var_os(FOLDER_VARIABLE)) {
         let (_, run) = CASES.iter().find(|(name, _)| *name == case).unwrap();
@@ -273,7 +276,7 @@ pub fn main() {
         return;
     }
     if let Some(refusal) = Support::probe().refusal() {
-        println!("skipped: {refusal}");
+        skipped::skipped(refusal);
         return;
     }
     let mut failed = Vec::new();

@@ -107,6 +107,12 @@ fn what_is_kept_after_a_switch_can_be_gone_back_to_or_forgotten() {
     let machine = made(&scratch, &context, Kind::Windows);
     let words = plan(&context, &machine, true).unwrap();
     assert!(words.starts_with("Its disk is written again") && words.contains("new network card"), "{words}");
+    assert!(!words.contains("BitLocker"), "without a TPM nothing asks: {words}");
+    let with_tpm = Machine { tpm: true, ..machine.clone() };
+    with_tpm.save_whole(&context).unwrap();
+    let words = plan(&context, &with_tpm, true).unwrap();
+    assert!(words.contains(BITLOCKER), "{words}");
+    machine.save_whole(&context).unwrap();
     let host = RecordingHost::default();
     let task = |action: &str| Task::new(&context, &host, action, load(&context, "vm").unwrap());
     crate::backend_switch::switch_keeping(&mut task(SWITCH_TASK), other(&machine)).unwrap();
@@ -125,4 +131,24 @@ fn what_is_kept_after_a_switch_can_be_gone_back_to_or_forgotten() {
     forget_old(&mut task(FORGET_TASK), &kept.asked).unwrap();
     assert_eq!(offer(&context, &back).unwrap().kept, None);
     assert!(std::path::Path::new(&native.disk).exists(), "nothing is deleted");
+}
+
+/// Going back can be the only way to a machine that starts, so the environment never stands in its way.
+#[test]
+fn a_switch_and_the_way_back_go_through_whatever_the_environment_says() {
+    crate::testing::whatever_the_backend_override(|forced| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        with_native_backend(&scratch, &context);
+        let machine = made(&scratch, &context, Kind::Windows);
+        let host = RecordingHost::default();
+        let task = |action: &str| Task::new(&context, &host, action, load(&context, "vm").unwrap());
+        let warned = |words: &str| words.contains("Unset it first");
+        let words = plan(&context, &machine, true).unwrap();
+        assert_eq!(warned(&words), forced.is_some_and(|forced| forced != VmmBackend::Native), "{words}");
+        crate::backend_switch::switch_keeping(&mut task(SWITCH_TASK), VmmBackend::Native).unwrap();
+        assert_eq!(load(&context, "vm").unwrap().vmm_backend, VmmBackend::Native);
+        put_back(&mut task(PUT_BACK_TASK), &machine.disk).unwrap();
+        assert_eq!(load(&context, "vm").unwrap().vmm_backend, VmmBackend::Qemu);
+    });
 }

@@ -203,7 +203,8 @@ fn extras(
 /// image, checked against the SHA-256 the app knows. One fetched before is used as it is.
 pub fn download(app: &mut App, android: bool) {
     let Some(dialog) = app.areas.new_machine.dialog.as_mut() else { return };
-    if dialog.downloading.is_some() {
+    // Only QEMU runs Android, while Ubuntu's disc is of use on either backend.
+    if dialog.downloading.is_some() || (android && dialog.backend_conflict().is_some()) {
         return;
     }
     let step = Arc::new(Mutex::new(String::new()));

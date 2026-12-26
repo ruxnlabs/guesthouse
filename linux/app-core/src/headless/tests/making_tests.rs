@@ -424,7 +424,6 @@ fn ubuntu_refuses_an_overridden_backend_before_making_any_files() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         crate::testing::with_native_backend(&scratch, &context);
-        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
         scratch.write("program/linux/setup/seed/user-data.template", "template");
         let disc = make_iso(
             &scratch,
@@ -448,5 +447,17 @@ fn ubuntu_refuses_an_overridden_backend_before_making_any_files() {
         let made = load(&context, "desk").unwrap();
         assert_eq!(made.vmm_backend == VmmBackend::Native, native);
         assert_eq!(made.vars.is_empty(), !native);
+    });
+}
+
+#[test]
+fn android_is_refused_before_its_image_is_downloaded() {
+    crate::testing::with_backend_overrides(|forced| {
+        if forced == crate::vmm_backend::VmmBackend::Native {
+            let scratch = Scratch::new();
+            let context = scratch_context(&scratch);
+            let why = failure_of(said(&context, "new Phone --kind android").1);
+            assert_eq!(why, "Unset GUESTHOUSE_VMM_BACKEND to start this machine on QEMU.");
+        }
     });
 }

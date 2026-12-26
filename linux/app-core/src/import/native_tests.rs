@@ -10,7 +10,7 @@ use crate::export::tests::exported;
 use crate::machine::load;
 use crate::snapshots::raw::tests::{live_on, native, time_of};
 use crate::snapshots::{go_back, list_snapshots, take_snapshot};
-use crate::testing::{Scratch, with_native_backend};
+use crate::testing::{Scratch, with_native_backend, without_bus_helper};
 use crate::vm_host::stand_in::RecordingHost;
 use std::io::Read;
 use std::process::Command;
@@ -58,7 +58,6 @@ fn a_native_machine_is_whole_on_another_pc_with_its_snapshots_and_says_what_runs
     let said = &made.notes[0];
     assert!(said.contains("can't start on it here") && said.contains("set raw backend qemu"), "{said}");
     with_native_backend(&there, &to);
-    there.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     let again = import(&to, &file, Some("Second"), &mut |_| {}).unwrap();
     assert_eq!(again.notes, ["It runs on the native backend, as it did there."]);
     assert!(copy.disk.ends_with("/raw/disk.raw") && copy.owns_files(&to));
@@ -228,6 +227,7 @@ fn imported_native_windows_can_boot_and_switch_back_even_from_before_the_hyper_v
         let mut reader = Reader::new(BufReader::new(File::open(&file).unwrap())).unwrap();
         assert_eq!(read_settings(&mut reader).unwrap().netvsp, netvsp);
         with_native_backend(&there, &to);
+        without_bus_helper(&there);
         let made = import(&to, &file, None, &mut |_| {}).unwrap();
         let copy = load(&to, &made.machine.id).unwrap();
         assert!(copy.netvsp && !copy.virtio_net && copy.virtio_disk);
@@ -297,7 +297,6 @@ fn imported_native_windows_on_virtio_or_trial_with_native_backend_present_keeps_
     let mut to = roomy_pc(&there);
     to.cpus = crate::host::stand_in::fake_cpus(&there, "cpus", &[32768; 192]);
     with_native_backend(&there, &to);
-    there.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
 
     // Case 1: 80 cores on a 128-core host with native backend installed and virtio_disk=true.
     let virtio_vm = Machine { nvme: true, virtio_disk: true, cores: 80, ..native(&from) };
@@ -375,6 +374,7 @@ fn imported_netvsp_choice_is_preserved_across_backends_and_explains_incompatible
     assert!(read_settings(&mut reader).unwrap().netvsp);
 
     with_native_backend(&there, &to);
+    without_bus_helper(&there);
     let no_helper = import(&to, &plain_file, Some("PlainNoHelper"), &mut |_| {}).unwrap();
     let copy_no_helper = load(&to, &no_helper.machine.id).unwrap();
     assert!(copy_no_helper.netvsp && copy_no_helper.vmm_backend == VmmBackend::Native);
@@ -433,6 +433,7 @@ fn imported_netvsp_choice_is_preserved_across_backends_and_explains_incompatible
         );
 
         with_native_backend(&bare_scratch, &bare);
+        without_bus_helper(&bare_scratch);
         let imported_no_helper =
             import(&bare, &file, Some(&format!("{label}NoHelper")), &mut |_| {}).unwrap();
         assert!(imported_no_helper.machine.netvsp);

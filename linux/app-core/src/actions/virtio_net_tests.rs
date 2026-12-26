@@ -6,6 +6,7 @@ use crate::agent::GuestAgent;
 use crate::machine::load;
 use crate::testing::Scratch;
 use crate::vm_host::stand_in::RecordingHost;
+use crate::vmm_backend::VmmBackend;
 use std::sync::{Arc, Mutex};
 
 const LOOK: &str = "the virtio card's script";

@@ -170,8 +170,9 @@ impl Dialog {
 
     /// Why the native backend can't run what the disc makes, if it can't.
     pub fn native_problem(&self) -> Option<&str> {
-        let facts = self.facts.as_ref().filter(|_| self.kind() == Some(Kind::Linux))?;
-        facts.no_native_ubuntu.as_deref()
+        let facts = self.facts.as_ref()?;
+        let problem = if self.kind()? == Kind::Linux { &facts.no_native_ubuntu } else { &facts.no_native };
+        problem.as_deref()
     }
 
     /// The backend shown in the dialog. An unchecked switch is an explicit choice of QEMU.
@@ -192,9 +193,18 @@ impl Dialog {
         })
     }
 
+    /// Why the environment keeps this machine from being made. What has no switch, as only QEMU runs it or
+    /// this build has nothing else, is QEMU's.
     pub fn backend_conflict(&self) -> Option<String> {
-        let native = self.backend()? == VmmBackend::Native;
-        guesthouse_app_core::native_limits::check_new(self.kind()?, native).err().map(|why| why.0)
+        let (kind, native) = match self.pick? {
+            // This needs nothing of the PC, and Android's image can be asked for before that is read.
+            Pick::Android | Pick::Macos => (Kind::Plain, false),
+            _ => {
+                self.facts.as_ref()?;
+                (self.kind()?, self.backend() == Some(VmmBackend::Native))
+            }
+        };
+        guesthouse_app_core::native_limits::check_new(kind, native).err().map(|why| why.0)
     }
 
     pub fn chosen_recipe(&self) -> Option<&Entry> {

@@ -126,6 +126,17 @@ pub(crate) fn check_selected_card(machine: &Machine, has_helper: bool) -> Result
     select_card(machine, has_helper, false).map(|_| ())
 }
 
+/// The card a native machine's guest sees, by its settings alone. None where that takes a look at this PC, as
+/// one that may start unjailed also starts without the helper, and for a Windows that has no card there.
+pub fn saved_card(machine: &Machine) -> Option<&'static str> {
+    match select_card(machine, true, false) {
+        _ if machine.start_without_jail => None,
+        Ok(Card::Virtio) => Some("virtio network card"),
+        Ok(Card::NetVsp) => Some("Hyper-V network card"),
+        Ok(Card::BusNet) | Err(_) => None,
+    }
+}
+
 impl Card {
     /// A Windows machine's `virtio_net` says that its Windows has the driver. A plain machine's says which
     /// card QEMU gives it, and the other one there is Intel's, which `guesthouse-vmm` hasn't got.
@@ -424,7 +435,6 @@ mod tests {
 
         // Without NetKVM driver files, retry must not be suggested.
         crate::testing::with_native_backend(&scratch, &context);
-        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
         let why_no_driver = card_problem(&context, &windows, false).unwrap();
         assert!(why_no_driver.contains("no IPv4 address"), "{why_no_driver}");
         assert!(why_no_driver.contains("no virtio network driver files"), "{why_no_driver}");
@@ -462,7 +472,7 @@ mod tests {
         assert!(why_vdisk.contains("can't switch directly to QEMU"), "{why_vdisk}");
 
         // Without guesthouse-bus-helper, netvsp on must not be offered as a workaround.
-        std::fs::remove_file(scratch.path("program/guesthouse-bus-helper")).unwrap();
+        crate::testing::without_bus_helper(&scratch);
         let why_no_helper = card_problem(&context, &windows, false).unwrap();
         assert!(why_no_helper.contains("guesthouse-vm set m virtio-net retry"), "{why_no_helper}");
         assert!(!why_no_helper.contains("netvsp on"), "{why_no_helper}");
@@ -474,7 +484,6 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         crate::testing::with_native_backend(&scratch, &context);
-        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
         let secure = scratch.write("firmware/code-secure.fd", "secure firmware");
         let bins = fake_binaries(&scratch);
         let mut windows = Machine {
@@ -543,6 +552,7 @@ mod tests {
         assert_eq!(card_problem(&context, &windows, true).as_deref(), Some(NO_NATIVE_BACKEND));
         // Missing bus-helper refuses even the single-run env override.
         crate::testing::with_native_backend(&scratch, &context);
+        crate::testing::without_bus_helper(&scratch);
         assert!(card_problem(&context, &windows, true).unwrap().contains("guesthouse-bus-helper"));
         scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
         assert_eq!(card_problem(&context, &windows, true), None);
@@ -635,7 +645,6 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         crate::testing::with_native_backend(&scratch, &context);
-        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
         let bins = fake_binaries(&scratch);
         let plain_boot = Boot::Plain { iso: String::new() };
 
@@ -684,10 +693,17 @@ mod tests {
         // Plain + netvsp + Linux GPU is refused by both card_problem and Card::of.
         let gpu_plain = Machine { netvsp: true, linux_gpu: true, ..machine(Kind::Plain, false) };
         assert!(card_problem(&context, &gpu_plain, false).unwrap().contains("Linux GPU"));
+        // Neither is turned on beside the other.
+        let mut with_card = Machine { linux_gpu: false, ..gpu_plain.clone() };
+        assert!(with_card.set_linux_gpu(true).unwrap_err().0.contains("netvsp off"));
+        assert!(!with_card.linux_gpu);
+        with_card.netvsp = false;
+        with_card.set_linux_gpu(true).unwrap();
+        assert!(with_card.linux_gpu);
         assert!(Card::of(&gpu_plain, true).unwrap_err().0.contains("Linux GPU"));
 
         // Plain + netvsp without guesthouse-bus-helper is refused consistently across every check.
-        std::fs::remove_file(scratch.path("program/guesthouse-bus-helper")).unwrap();
+        crate::testing::without_bus_helper(&scratch);
         let plain_netvsp = Machine { netvsp: true, ..machine(Kind::Plain, true) };
         assert!(card_problem(&context, &plain_netvsp, false).unwrap().contains("guesthouse-bus-helper"));
         assert!(Card::of(&plain_netvsp, false).unwrap_err().0.contains("guesthouse-bus-helper"));

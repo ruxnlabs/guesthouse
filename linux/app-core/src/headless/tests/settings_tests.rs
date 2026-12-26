@@ -790,7 +790,7 @@ fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten
     fs::create_dir_all(&folder).unwrap();
     let vars = scratch.write("work.fd", "firmware").display().to_string();
     let disk = folder.join("disk.qcow2").display().to_string();
-    let machine = Machine { kind: Kind::Plain, ..Machine::new("work", "Office PC", &disk, &vars) };
+    let machine = Machine { kind: Kind::Plain, tpm: true, ..Machine::new("work", "Office PC", &disk, &vars) };
     machine.save(&context).unwrap();
     crate::library::make_disk(&context, &machine, 1).unwrap();
     assert!(said(&context, "show work").0.contains("\nbackend   qemu\n"));
@@ -802,6 +802,10 @@ fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten
     running(&context, &machine, 40);
     assert_eq!(refused(&context, "set work backend native"), "The VM must be off to change this.");
     fs::remove_dir_all(context.processes.join("40")).unwrap();
+    // Said before the work, which this task program doesn't do.
+    let warned = |words: &str| said(&context, words).0.starts_with(crate::backend_offer::BITLOCKER);
+    assert!(warned("set work backend native"));
+    assert_eq!(load(&context, "work").unwrap().vmm_backend, VmmBackend::Qemu);
     let host = crate::vm_host::stand_in::RecordingHost::default();
     let mut task = Task::new(&context, &host, SWITCH_TASK, machine);
     switch(&mut task, VmmBackend::Native).unwrap();
@@ -812,6 +816,7 @@ fn a_machines_backend_is_switched_by_a_task_and_its_old_disk_shown_and_forgotten
     assert_eq!(old, format!("Office PC ran on QEMU before, and what it had there is kept: {disk}.\n"));
     let back = refused(&context, "old-disk work go-back");
     assert!(back.contains(&disk) && back.ends_with("Run it again with --yes to go on."), "{back}");
+    assert!(warned("old-disk work go-back") && warned("old-disk work go-back --yes"));
     let (listed, forgotten) = said(&context, "old-disk work forget");
     assert!(listed.contains(&format!("  {disk} (0.0 GiB)\n")), "{listed}");
     let why = forgotten.unwrap_err().to_string();

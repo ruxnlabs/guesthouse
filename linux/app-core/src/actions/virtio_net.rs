@@ -21,7 +21,7 @@ use crate::failure::Result;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use crate::text::base64_encode;
-use crate::vmm_backend::VmmBackend;
+use crate::vmm_backend::runs_native;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -119,7 +119,7 @@ fn due(context: &Context, machine: &Machine) -> bool {
         && !machine.virtio_net
         && !machine.installing
         && !machine.throwaway
-        && !VmmBackend::starts_native(machine.vmm_backend)
+        && !runs_native(machine)
         && !refused_file(context, machine).exists()
 }
 
@@ -127,7 +127,7 @@ fn due(context: &Context, machine: &Machine) -> bool {
 fn on_trial(context: &Context, machine: &Machine) -> bool {
     machine.kind == Kind::Windows
         && machine.virtio_net
-        && !VmmBackend::starts_native(machine.vmm_backend)
+        && !runs_native(machine)
         && trial_file(context, machine).is_file()
 }
 

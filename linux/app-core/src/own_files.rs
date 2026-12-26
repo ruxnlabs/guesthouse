@@ -140,6 +140,17 @@ impl Unfinished {
         Ok(note.sync_all()?)
     }
 
+    /// Gives a file that is whole the name `to`, in place of any there is.
+    pub(crate) fn take_place(self, to: &Path) -> Result<()> {
+        let done = cut::io().and_then(|()| put_in_place(&self.file.path, to));
+        if done.is_ok() {
+            self.end()
+        } else {
+            self.give_up()
+        }
+        Ok(done?)
+    }
+
     /// Deletes a file that will not be finished.
     pub(crate) fn give_up(&self) {
         self.file.remove();
@@ -177,6 +188,22 @@ pub(crate) fn begin(context: &Context, machine: &Machine, file: &Path, suffix: &
     Ok(Unfinished { file: KnownFile { path, id }, note })
 }
 
+/// Has `fill` write a new file whole beside `to`, for [`Unfinished::take_place`].
+pub(crate) fn write_beside(
+    context: &Context,
+    machine: &Machine,
+    to: &Path,
+    fill: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Unfinished> {
+    let new = begin(context, machine, to, ".new")?;
+    let done = fill(&new.file.path).and_then(|()| {
+        cut::io()?;
+        Ok(File::open(&new.file.path)?.sync_all()?)
+    });
+    done.inspect_err(|_| new.give_up())?;
+    Ok(new)
+}
+
 /// Has `fill` write a new file whole, which then takes the name `to` in one step, in place of any there is. A
 /// crash leaves the old one or the new one.
 pub(crate) fn replace(
@@ -185,19 +212,7 @@ pub(crate) fn replace(
     to: &Path,
     fill: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let new = begin(context, machine, to, ".new")?;
-    let done = fill(&new.file.path).and_then(|()| {
-        cut::io()?;
-        File::open(&new.file.path)?.sync_all()?;
-        cut::io()?;
-        Ok(put_in_place(&new.file.path, to)?)
-    });
-    if done.is_ok() {
-        new.end()
-    } else {
-        new.give_up()
-    }
-    done
+    write_beside(context, machine, to, fill)?.take_place(to)
 }
 
 /// The name a file gets in the settings of its machine, and which file those were before that.

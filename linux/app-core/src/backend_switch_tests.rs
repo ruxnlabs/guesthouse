@@ -353,8 +353,12 @@ fn what_would_be_lost_or_not_start_is_refused_and_nothing_changes() {
     }
     // A guest that starts only with its folder, where the backend has no helper to bring it there.
     let share = scratch.path("shared").display().to_string();
-    Machine { kind: Kind::Plain, share: share.clone(), ..machine.clone() }.save(&context).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    refused("only if Start without a jail is on");
+    let unjailed = Machine { start_without_jail: true, ..machine.clone() };
+    Machine { kind: Kind::Plain, share, ..unjailed }.save(&context).unwrap();
     refused("can't give this guest its shared folder");
+    with_native_backend(&scratch, &context);
     // Its first start on QEMU moves its card, and the native backend has none it knows before.
     crate::actions::install_test_virtio_net_driver(&context);
     Machine { virtio_net: false, ..machine.clone() }.save_whole(&context).unwrap();
@@ -630,7 +634,10 @@ fn a_windows_that_goes_without_its_shared_folder_is_told_so_at_the_switch() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = on_qemu(&scratch, &context);
-    Machine { share: scratch.path("shared").display().to_string(), ..machine }.save(&context).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    let share = scratch.path("shared").display().to_string();
+    // Only an unjailed one starts without the helper at all.
+    Machine { share, start_without_jail: true, ..machine }.save(&context).unwrap();
     let mut task = task(&context, SWITCH_TASK);
     switch_keeping(&mut task, VmmBackend::Native).unwrap();
     assert!(task.error.contains("can't give this guest its shared folder"), "{}", task.error);
@@ -847,7 +854,6 @@ fn going_back_to_a_kept_native_disk_checks_the_target_card_before_changing_anyth
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let base = on_qemu(&scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
 
     // Start from a native raw Windows machine with NetVSP and no NetKVM driver.
     let raw_disk = base.folder(&context).join(RAW_DISK_FILE);
@@ -880,7 +886,7 @@ fn going_back_to_a_kept_native_disk_checks_the_target_card_before_changing_anyth
     assert_eq!(old_disk(&context, &on_qemu_now).unwrap().kept.disk, native.disk);
 
     // Without guesthouse-bus-helper, going back neither suggests netvsp on nor succeeds with it on.
-    fs::remove_file(scratch.path("program/guesthouse-bus-helper")).unwrap();
+    crate::testing::without_bus_helper(&scratch);
     let refused_no_helper = gone_back(&context).unwrap_err().0;
     assert!(!refused_no_helper.contains("netvsp on"), "{refused_no_helper}");
     on_qemu_now.netvsp = true;

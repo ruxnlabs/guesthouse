@@ -804,7 +804,6 @@ fn guided_ubuntu_only_gets_a_raw_disk_and_uefi_when_native_was_chosen() {
     let mut context = scratch_context(&scratch);
     context.pci_devices = scratch.path("pci");
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
     let new = |name: &str| NewMachine { kind: Kind::Linux, ..plain(&scratch, name, None) };
     // A card without a worker here doesn't keep the installer, which uses no GPU, from starting.
@@ -861,11 +860,30 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
     assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
     drop(vm);
+    // Nor does it go for firmware settings that can't be made.
+    let kept = || {
+        assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 16, "a new one is far larger");
+        assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
+        assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
+        assert_eq!(sorted_names(&machine.folder(&context)), ["disk.raw", "machine.json", "vars.fd"]);
+    };
+    for (name, holds) in [("no.qcow2", "no qcow2"), ("empty.qcow2", ""), ("empty.fd", "")] {
+        let mut broken = context.clone();
+        broken.paths.firmware.vars_secure = scratch.write(&format!("firmware/{name}"), holds);
+        let why = make_disk(&broken, &machine, 1).unwrap_err().0;
+        assert!(why.starts_with("The firmware settings could not be made"), "{name}: {why}");
+        kept();
+    }
     make_disk(&context, &machine, 1).unwrap();
     assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 1 << 30);
     assert_eq!(fs::read(&machine.vars).unwrap(), fs::read(&raw).unwrap());
     let left = sorted_names(&machine.folder(&context));
     assert_eq!(left, ["disk.raw", "machine.json", "vars.fd"]);
+    // Nor do new settings stay beside the old ones where the disk can't be made.
+    let gone = Machine { disk: scratch.path("gone/disk.raw").display().to_string(), ..machine.clone() };
+    assert!(make_disk(&context, &gone, 1).unwrap_err().0.starts_with("The disk could not be made"));
+    let left = sorted_names(&machine.folder(&context));
+    assert_eq!(left.iter().filter(|name| name.starts_with("vars")).count(), 1, "{left:?}");
 }
 
 /// Its automatic snapshots go first, which takes as long as the disk's drive does.
@@ -885,4 +903,30 @@ fn nobody_waits_for_the_settings_of_a_machine_whose_removal_takes_long() {
     drop(reserved);
     change().unwrap();
     delete(&context, &agreed).unwrap();
+}
+
+/// Unpacking a driver takes the place of the one before, so nothing else may be left to refuse after it.
+#[test]
+fn what_the_chosen_backend_lacks_is_said_before_a_driver_is_unpacked() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.install_room = Some(0);
+    let native = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = NewMachine {
+        kind: Kind::Windows,
+        windows_disc: true,
+        cores: 2,
+        ram_gib: 4,
+        disk_gib: 64,
+        ..plain(&scratch, "Win", None)
+    };
+    refuse_before_its_driver(&context, &new, &Extras::default()).unwrap();
+    let why = |context: &Context| refuse_before_its_driver(context, &new, &native).unwrap_err().0;
+    assert!(why(&context).contains("guesthouse-vmm was not found"));
+    crate::testing::with_native_backend(&scratch, &context);
+    refuse_before_its_driver(&context, &new, &native).unwrap();
+    crate::testing::without_bus_helper(&scratch);
+    assert!(why(&context).contains("guesthouse-bus-helper"));
+    let missing = create_with(&context, &new, &Extras::default()).unwrap_err().0;
+    assert!(missing.contains("driver"), "only the driver was left to come: {missing}");
 }

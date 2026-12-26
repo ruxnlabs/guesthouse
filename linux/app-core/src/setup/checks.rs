@@ -351,18 +351,24 @@ fn check_host_driver(context: &Context) -> Check {
     )
 }
 
-fn check_kvm(context: &Context) -> Check {
-    const TITLE: &str = "Virtualization";
+/// Why no VM starts here, with what to do about it.
+pub(crate) fn kvm_problem(context: &Context) -> Option<(String, &'static str)> {
     let kvm = context.kvm.display();
     if !context.kvm.exists() {
         let fix = "Turn on SVM or VT-x in this PC's firmware settings.";
-        return Check::new(TITLE, CheckState::Failed, format!("{kvm} does not exist."), fix);
+        return Some((format!("{kvm} does not exist."), fix));
     }
-    if access(&context.kvm, Access::READ_OK | Access::WRITE_OK).is_err() {
-        let fix = "Run sudo usermod -aG kvm $USER, then log in again.";
-        return Check::new(TITLE, CheckState::Failed, format!("This user cannot open {kvm}."), fix);
+    let opened = std::fs::File::options().read(true).write(true).open(&context.kvm);
+    let fix = "Run sudo usermod -aG kvm $USER, then log in again.";
+    opened.is_err().then(|| (format!("This user cannot open {kvm}."), fix))
+}
+
+fn check_kvm(context: &Context) -> Check {
+    const TITLE: &str = "Virtualization";
+    match kvm_problem(context) {
+        Some((problem, fix)) => Check::new(TITLE, CheckState::Failed, problem, fix),
+        None => Check::ok(TITLE, format!("{} can be opened.", context.kvm.display())),
     }
-    Check::ok(TITLE, format!("{kvm} can be opened."))
 }
 
 /// The daemon hands a guest's memory to an AMD card through this device, pinned once. Without it the

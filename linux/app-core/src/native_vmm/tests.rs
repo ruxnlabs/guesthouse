@@ -374,6 +374,45 @@ fn missing_bus_helper_fails_closed_unless_start_without_jail_is_set() {
     assert!(native.helpers.is_empty());
 }
 
+/// What is asked before a machine is made or switched must say no to the same ones the start does.
+#[test]
+fn without_the_bus_helper_the_settings_and_the_start_agree() {
+    let count = |has_plugin: bool| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let bins = NativeVmmBinaries { bus_helper: None, ..fake_binaries(&scratch) };
+        let vm = Machine { kind: Kind::Plain, ..Machine::new("vm", "VM", "/vm/d.raw", "/vm/v.fd") };
+        if has_plugin {
+            crate::testing::with_guest_port_plugin(&scratch, &context, &vm);
+        }
+        let mut starts = 0;
+        for (network_mode, bits) in
+            Mode::ALL.into_iter().flat_map(|mode| (0..8).map(move |bits| (mode, bits)))
+        {
+            let forwards = if bits & 1 == 0 { vec![] } else { vec![Forward::new(Protocol::Tcp, 2222, 22)] };
+            let machine = Machine {
+                network_mode,
+                forwards,
+                sound: bits & 2 != 0,
+                start_without_jail: bits & 4 != 0,
+                bridge: "br0".into(),
+                ..vm.clone()
+            };
+            let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
+            let started = NativeVmmLaunchPlan::build(&plan, &machine, &bins);
+            assert_eq!(
+                started.as_ref().err(),
+                without_helper(&context, &machine).as_ref().err(),
+                "{network_mode:?} {bits:03b} {has_plugin}"
+            );
+            starts += usize::from(started.is_ok());
+        }
+        starts
+    };
+    assert_eq!(count(false), 7, "unjailed NAT, and no internet with nothing for the helper to do");
+    assert_eq!(count(true), 4, "only unjailed NAT, as the plugin's port is one of the host's");
+}
+
 #[test]
 fn rejects_qcow2_primary_extra_and_throwaway_disks_without_touching_headers() {
     let scratch = Scratch::new();

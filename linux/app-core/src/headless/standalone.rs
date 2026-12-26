@@ -8,6 +8,7 @@ use crate::daemon::{self, DaemonStart};
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::machine::{Kind, Machine};
+use crate::native_limits::override_note;
 use crate::network::Mode;
 use crate::setup::checks::machine_gpu_warning;
 use crate::start_checks::start_problems;
@@ -25,10 +26,14 @@ const SOCKET_WAIT: &str = "0.2";
 fn plan(context: &Context, machine: &Machine) -> Result<VmPlan> {
     let name = &machine.name;
     if runs_native(machine) {
-        return Err(Failure(format!(
+        let mut why = format!(
             "{name} runs on the native backend, and command only writes out what QEMU would be started with. \
              Start it with Guesthouse."
-        )));
+        );
+        if let Some(note) = override_note(machine.vmm_backend) {
+            why.push_str(&format!(" {note}"));
+        }
+        return Err(Failure(why));
     }
     if machine.uses_startup_ram() {
         return Err(Failure::new("Choose a fixed RAM size before exporting a standalone command."));

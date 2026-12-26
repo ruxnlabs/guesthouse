@@ -44,16 +44,6 @@ impl GuestReach {
         };
         Ok(Self::OnlyThrough { interface: through.interface.clone(), ipv6: through.ipv6, dns })
     }
-
-    /// The setting, for a sentence that says it can't be kept.
-    pub(super) fn setting(&self) -> String {
-        match self {
-            Self::Anywhere => "NAT".to_owned(),
-            Self::OnlyThrough { interface, .. } => format!("{interface} as the only way out"),
-            Self::HostOnly => "no internet".to_owned(),
-            Self::Bridge => "the bridge".to_owned(),
-        }
-    }
 }
 
 fn net_helper_spec(

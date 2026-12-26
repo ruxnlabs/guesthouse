@@ -9,7 +9,7 @@ use crate::actions::new_machine::setup::{SetupMsg, Step};
 use crate::app::{App, Message};
 use guesthouse_app_core::iso::iso_maker;
 use guesthouse_app_core::machine::Kind;
-use guesthouse_app_core::testing::{Scratch, with_native_backend};
+use guesthouse_app_core::testing::{Scratch, with_native_backend, without_bus_helper};
 use guesthouse_app_core::vmm_backend::VmmBackend;
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineDialogVm, NewMachineField, SetupVm};
 use guesthouse_ui::{AppModel, TabId, TextFieldId, UiAction};
@@ -193,7 +193,7 @@ fn what_runs_the_machine_is_chosen_where_the_native_backend_is_there() {
     scratch.write("firmware/code.fd", "firmware");
     let backend = backend_of_disc(&mut app).unwrap();
     assert!(
-        !backend.native && backend.can_choose && backend.note.contains("QEMU has everything"),
+        !backend.native && backend.can_choose && backend.note.contains("QEMU is the usual choice"),
         "{backend:?}"
     );
     let backend =
@@ -201,23 +201,27 @@ fn what_runs_the_machine_is_chosen_where_the_native_backend_is_there() {
     act(&mut app, nm(NewMachineAction::ChooseNative(true)));
     assert!(backend(&app).native && !backend(&app).note.contains("Windows"), "{:?}", backend(&app));
 
-    // Windows can switch after setup. This build has no network helper for Ubuntu.
+    // Windows can switch after setup. Without the network helper Ubuntu has no native backend, nor has
+    // anything else.
+    let facts = |app: &mut App, ubuntu: Option<&str>, any: Option<&str>| {
+        let facts = app.areas.new_machine.dialog.as_mut().unwrap().facts.as_mut().unwrap();
+        (facts.no_native_ubuntu, facts.no_native) = (ubuntu.map(str::to_owned), any.map(str::to_owned));
+    };
     let kind = |app: &mut App, kind| {
         app.areas.new_machine.dialog.as_mut().unwrap().plan.as_mut().unwrap().iso.kind = kind;
     };
     kind(&mut app, Kind::Windows);
     assert!(backend(&app).native && backend(&app).note.contains("Windows installs on QEMU"));
-    kind(&mut app, Kind::Linux);
-    let refused = backend(&app);
-    assert!(
-        !refused.native
-            && !refused.can_choose
-            && (refused.note.contains("guesthouse-bus-helper") || refused.note.contains("x86-64"))
-            && refused.note.contains("This one runs on QEMU."),
-        "{refused:?}"
-    );
-
-    kind(&mut app, Kind::Plain);
+    for (refused_kind, ubuntu, any) in
+        [(Kind::Linux, Some("No helper."), None), (Kind::Plain, None, Some("No helper."))]
+    {
+        kind(&mut app, refused_kind);
+        facts(&mut app, ubuntu, any);
+        let refused = backend(&app);
+        assert!(!refused.native && !refused.can_choose, "{refused:?}");
+        assert_eq!(refused.note, "No helper. This one runs on QEMU.");
+    }
+    facts(&mut app, None, None);
     act(&mut app, nm(NewMachineAction::Create));
     run(&mut app, "create tiny");
     assert_eq!(app.toast, None);
@@ -228,8 +232,8 @@ fn what_runs_the_machine_is_chosen_where_the_native_backend_is_there() {
 fn ubuntu_dialog(scratch: &Scratch, helper: bool) -> App {
     let mut app = app_with(scratch, machines(scratch));
     with_native_backend(scratch, &app.context);
-    if helper {
-        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+    if !helper {
+        without_bus_helper(scratch);
     }
     scratch.write("program/linux/setup/seed/user-data.template", "template");
     scratch.write("server/casper/vmlinuz", "kernel");
@@ -482,4 +486,45 @@ fn no_slot_note_adds_shut_down_hint_only_when_shutting_a_vm_down_helps() {
         app.no_slot = Some(NoSlot { text: text.to_owned(), has_running_vm: false });
         assert_eq!(dialog(&crate::view_model::build(&app)).note.as_deref(), Some(text));
     }
+}
+
+/// Neither has a switch for the backend, so Create says it.
+#[test]
+fn what_only_qemu_can_run_is_not_made_where_the_environment_has_it_refused() {
+    guesthouse_app_core::testing::with_backend_overrides(|forced| {
+        let native = forced == VmmBackend::Native;
+        let scratch = Scratch::new();
+        let mut app = app_with(&scratch, machines(&scratch));
+        act(&mut app, UiAction::OpenNewMachine);
+        let is_said = |model: &AppModel| {
+            dialog(model).note.as_ref().is_some_and(|note| note.contains("Unset GUESTHOUSE_VMM_BACKEND"))
+        };
+        let model = act(&mut app, nm(NewMachineAction::Pick(2)));
+        assert_eq!(is_said(&model), native, "Android, before its image is downloaded and the PC is read");
+        assert_eq!(dialog(&model).details.as_ref().unwrap().image.as_ref().unwrap().can_download, !native);
+        act(&mut app, nm(NewMachineAction::DownloadImage));
+        let asked =
+            if native { &["new machine facts"][..] } else { &["new machine facts", "download android"] };
+        assert_eq!(app.jobs.whats(), asked);
+        // Nothing is fetched here, and the PC is read as usual.
+        app.areas.new_machine.dialog.as_mut().unwrap().downloading = None;
+        run(&mut app, "new machine facts");
+        app.jobs.take();
+        act(&mut app, nm(NewMachineAction::Back));
+        act(&mut app, nm(NewMachineAction::Pick(3)));
+        run(&mut app, "plan new machine");
+        let model = crate::view_model::build(&app);
+        assert_eq!((is_said(&model), dialog(&model).can_create), (native, !native));
+
+        // This build has no native backend, so a disc's machine has no switch either.
+        let Some(iso) = tiny_iso(&scratch) else { return };
+        act(&mut app, nm(NewMachineAction::Back));
+        act(&mut app, nm(NewMachineAction::Pick(4)));
+        act(&mut app, nm(NewMachineAction::ChooseDisc));
+        choose(&mut app, iso);
+        run(&mut app, "plan new machine");
+        let model = crate::view_model::build(&app);
+        assert!(dialog(&model).details.as_ref().unwrap().backend.is_none());
+        assert_eq!((is_said(&model), dialog(&model).can_create), (native, !native));
+    });
 }

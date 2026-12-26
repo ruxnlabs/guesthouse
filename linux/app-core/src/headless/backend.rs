@@ -4,11 +4,13 @@
 use super::json_out::{Output, non_empty};
 use super::make::read_backend;
 use super::run_task_with;
+use crate::backend_offer::bitlocker_note;
 use crate::backend_switch::{COPY_TASK, FORGET_TASK, INCOMPLETE, PUT_BACK_TASK, SWITCH_TASK};
 use crate::context::Context;
 use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::machine::{Machine, load};
+use crate::native_limits::override_note;
 use crate::old_disk::{NONE_KEPT, Setup, going_to, old_disk};
 use crate::vmm_backend::VmmBackend;
 use serde_json::{Map, Value, json};
@@ -26,6 +28,14 @@ pub(super) enum OldDiskChange {
 
 fn name_of(backend: VmmBackend) -> &'static str {
     if backend == VmmBackend::Native { "the native backend" } else { "QEMU" }
+}
+
+/// What a switch came to. The variable is one program's, so the switch itself never waits for it.
+fn switched(name: &str, to: VmmBackend) -> String {
+    match override_note(to) {
+        Some(note) => format!("{name} is on {} now. {note}", name_of(to)),
+        None => format!("{name} runs on {} from its next start.", name_of(to)),
+    }
 }
 
 /// Runs the task to its end and says any note it left. A note and a failure come the same way, and `did` tells
@@ -69,6 +79,7 @@ pub(super) fn set(
     super::change::must_be_off(context, machine)?;
     let to = read_backend(SETTING, word)?;
     let action = if keep_old { COPY_TASK } else { SWITCH_TASK };
+    say_bitlocker(machine, &mut out.progress())?;
     let (after, note) = run(
         context,
         machine,
@@ -91,7 +102,7 @@ pub(super) fn set(
         }));
     }
     let mut plain = out.plain();
-    writeln!(plain, "{} runs on {} from its next start.", machine.name, name_of(to))?;
+    writeln!(plain, "{}", switched(&machine.name, to))?;
     if !keep_old {
         writeln!(plain, "The same disks stay in use. No copy was made.")?;
     }
@@ -101,6 +112,11 @@ pub(super) fn set(
 /// The disks a switch kept, or `None` if there was no switch.
 fn kept_disks(context: &Context, machine: &Machine) -> Option<Vec<String>> {
     old_disk(context, machine).map(|old| old.kept.disks().map(str::to_owned).collect())
+}
+
+/// Before the work, while the guest can still be started where it was to look for its key.
+fn say_bitlocker(machine: &Machine, out: &mut dyn Write) -> Result<()> {
+    Ok(bitlocker_note(machine).map_or(Ok(()), |note| writeln!(out, "{note}"))?)
 }
 
 /// What the machine keeps from before a switch, if it does.
@@ -156,6 +172,7 @@ pub(super) fn old(
                     )
                 }
             };
+            say_bitlocker(machine, &mut out.progress())?;
             let message = format!(
                 "{name} goes back to {runs} and to {disks}, as they were before the switch. What was done on \
                  it since is not in there. It stays in {}, which is kept in its place.{left} {ASK_AGAIN}",
@@ -171,6 +188,7 @@ pub(super) fn old(
             out.confirm(fields, message)
         }
         OldDiskChange::GoBack => {
+            say_bitlocker(machine, &mut out.progress())?;
             let (after, note) =
                 run(context, machine, (PUT_BACK_TASK, &[&to.disk]), |_, after| after.disk == to.disk, out)?;
             let kept_list = kept_disks(context, &after).unwrap_or_default();
@@ -185,6 +203,9 @@ pub(super) fn old(
             }
             let mut plain = out.plain();
             writeln!(plain, "{name} is back on {runs}.")?;
+            if let Some(note) = override_note(after.vmm_backend) {
+                writeln!(plain, "{note}")?;
+            }
             Ok(writeln!(plain, "What it had meanwhile is kept: {}.", kept_list.join(", "))?)
         }
         OldDiskChange::Forget => {
@@ -235,4 +256,23 @@ pub(super) fn old(
             Ok(writeln!(out.plain(), "{name} has forgotten them. They stay until you delete them.")?)
         }
     }
+}
+
+#[test]
+fn a_switch_promises_no_start_that_the_environment_has_refused() {
+    crate::testing::whatever_the_backend_override(|forced| {
+        for to in [VmmBackend::Native, VmmBackend::Qemu] {
+            let refused =
+                forced.is_some_and(|forced| (forced == VmmBackend::Native) != (to == VmmBackend::Native));
+            let text = switched("Work", to);
+            assert_eq!(text.contains("Unset it first"), refused, "{text}");
+            assert_eq!(text.contains("from its next start"), !refused, "{text}");
+            let saved = Machine {
+                vmm_backend: to,
+                disk_format: Some(DiskFormat::Raw),
+                ..Machine::new("work", "Work", "/d", "/v")
+            };
+            assert_eq!(crate::native_limits::disk_problem(&saved).is_some(), refused, "as a start would say");
+        }
+    });
 }

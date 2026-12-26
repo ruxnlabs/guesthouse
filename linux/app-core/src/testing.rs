@@ -115,8 +115,8 @@ pub fn scratch_paths(scratch: &Scratch) -> Paths {
     paths
 }
 
-/// A `guesthouse-vmm` in the context's program folder, which only has to be there, and the raw firmware its
-/// backend takes beside the qcow2 one.
+/// A `guesthouse-vmm` in the context's program folder and its helper, which only have to be there, and the
+/// raw firmware its backend takes beside the qcow2 one.
 pub fn with_native_backend(scratch: &Scratch, context: &Context) -> PathBuf {
     for code in ["code", "code-without-smm", "code-secure.fd"] {
         scratch.write(&format!("firmware/{code}"), "firmware");
@@ -125,17 +125,50 @@ pub fn with_native_backend(scratch: &Scratch, context: &Context) -> PathBuf {
     let program = scratch.program("native/guesthouse-vmm", "#!/bin/sh\nexit 1\n");
     fs::create_dir_all(&context.paths.binaries).unwrap();
     fs::rename(program, &name).unwrap();
+    scratch.program(TEST_BUS_HELPER, "#!/bin/sh\nexit 1\n");
     name
+}
+
+const TEST_BUS_HELPER: &str = "program/guesthouse-bus-helper";
+
+/// [`with_native_backend`] in a build that lacks the helper.
+pub fn without_bus_helper(scratch: &Scratch) {
+    fs::remove_file(scratch.path(TEST_BUS_HELPER)).unwrap();
+}
+
+/// Has the machine, which is saved with this, run a plugin with a serial port and TCP port 43241 in the guest.
+pub fn with_guest_port_plugin(scratch: &Scratch, context: &Context, machine: &crate::machine::Machine) {
+    const MANIFEST: &str = "api = 1\nid = \"echo\"\nname = \"Echo\"\nversion = \"1.0.0\"\nrun = \"external\"\n\
+        capabilities = [\"guest-port\"]\n\
+        [[guest_port]]\nname = \"control\"\nkind = \"serial\"\n\
+        [[guest_port]]\nname = \"bulk\"\nkind = \"tcp\"\nguest = 43241\n";
+    use guesthouse_plugins_core::{MachinePlugins, folder_sha256};
+
+    machine.save(context).unwrap();
+    scratch.write("download/plugin.toml", MANIFEST);
+    let entry = crate::plugins::install(context, &scratch.path("download")).unwrap();
+    let mut record = MachinePlugins::read(&machine.folder(context));
+    record.agree(&entry.manifest, &folder_sha256(&entry.folder).unwrap());
+    record.write(&machine.folder(context)).unwrap();
 }
 
 /// Run each choice in a process of its own so parallel tests keep their usual backend.
 pub fn with_backend_overrides(check: impl FnOnce(crate::vmm_backend::VmmBackend)) {
+    in_backend_environments(&["native", "qemu", "auto"], |forced| check(forced.unwrap()));
+}
+
+/// [`with_backend_overrides`], and without one as well: for what must not go by the environment.
+pub fn whatever_the_backend_override(check: impl FnOnce(Option<crate::vmm_backend::VmmBackend>)) {
+    in_backend_environments(&["", "native", "qemu", "auto"], check);
+}
+
+fn in_backend_environments(backends: &[&str], check: impl FnOnce(Option<crate::vmm_backend::VmmBackend>)) {
     use crate::vmm_backend::{VMM_BACKEND_ENV, VmmBackend};
 
     if std::env::var_os("GUESTHOUSE_TEST_BACKEND").is_some() {
-        return check(VmmBackend::from_env().unwrap());
+        return check(VmmBackend::from_env());
     }
-    for backend in ["native", "qemu", "auto"] {
+    for backend in backends {
         let run = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("GUESTHOUSE_TEST_BACKEND", "1")
@@ -143,7 +176,7 @@ pub fn with_backend_overrides(check: impl FnOnce(crate::vmm_backend::VmmBackend)
             .output()
             .unwrap();
         let output = String::from_utf8_lossy(&run.stdout);
-        assert!(run.status.success() && output.contains("1 passed"), "{backend}: {output}");
+        assert!(run.status.success() && output.contains("1 passed"), "{backend:?}: {output}");
     }
 }
 
@@ -171,6 +204,7 @@ pub const PRETEND_KEEPER: &str = "#!/bin/sh\n[ \"$1\" = keep-log ] && exec cat >
 pub fn scratch_context(scratch: &Scratch) -> Context {
     let mut context = Context::new(scratch_paths(scratch), crate::slots::first());
     context.processes = scratch.path("proc");
+    context.kvm = scratch.write("kvm", "");
     // What keeps QEMU's output and serial port in the run folder: the task program's keep-log.
     scratch.program("program/guesthouse-task", PRETEND_KEEPER);
     context.memory_holders = context.processes.clone();

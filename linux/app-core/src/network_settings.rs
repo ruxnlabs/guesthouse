@@ -13,7 +13,7 @@ use crate::only_through;
 use crate::processes::running_vms;
 use crate::slots;
 use crate::vm_args::passt_installed;
-use crate::vmm_backend::VmmBackend;
+use crate::vmm_backend::runs_native;
 use guesthouse_jail::launch::CUT_FILE;
 use std::collections::BTreeMap;
 
@@ -193,7 +193,7 @@ pub fn network_start_problems(context: &Context, machine: &Machine, others: &[Ma
     }
     // The native backend's own net helper is its NAT and holds a machine to an interface, so it
     // needs no passt for either.
-    let native = VmmBackend::from_env().unwrap_or(machine.vmm_backend) == VmmBackend::Native;
+    let native = runs_native(machine);
     found.extend(only_through_problems(
         machine,
         native || passt_installed(),
@@ -277,6 +277,7 @@ mod tests {
     use super::*;
     use crate::machine::load;
     use crate::testing::{Scratch, scratch_context};
+    use crate::vmm_backend::VmmBackend;
     use std::net::TcpListener;
 
     fn saved(context: &Context) -> Machine {
@@ -480,6 +481,7 @@ mod tests {
         assert!(network_start_problems(&context, &both, &[]).is_empty());
         // Saved Windows NetVSP without guesthouse-bus-helper is refused before launch.
         crate::testing::with_native_backend(&scratch, &context);
+        crate::testing::without_bus_helper(&scratch);
         let with_netvsp = Machine { netvsp: true, ..windows.clone() };
         let missing_helper = network_start_problems(&context, &with_netvsp, &[]);
         assert!(

@@ -99,6 +99,7 @@ fn facts() -> Facts {
         default_card: 0,
         native: true,
         no_native_ubuntu: None,
+        no_native: None,
         ssh_problem: None,
         no_slot: "2 VMs are running, which is as many as Guesthouse runs at once.".into(),
         place: "With the machine, 1418 GiB free".into(),

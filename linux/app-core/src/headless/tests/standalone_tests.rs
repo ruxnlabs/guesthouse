@@ -260,12 +260,26 @@ fn partitions_are_only_for_a_qemu_the_app_starts() {
 
 #[test]
 fn a_native_machine_gets_no_qemu_line() {
-    let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    let native = crate::vmm_backend::VmmBackend::Native;
-    for (id, kind) in [("win", Kind::Windows), ("work", Kind::Plain)] {
-        Machine { vmm_backend: native, ..make(&context, id, "Native", kind) }.save(&context).unwrap();
-        assert!(refused(&context, &format!("command {id}")).starts_with("Native runs on the native backend"));
-        assert_eq!(said(&context, &format!("command {id}")).0, "", "nothing is printed");
-    }
+    use crate::vmm_backend::VmmBackend;
+
+    crate::testing::whatever_the_backend_override(|forced| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let native = VmmBackend::Native;
+        for (id, kind) in [("win", Kind::Windows), ("work", Kind::Plain)] {
+            let disk = scratch.write(&format!("{id}.raw"), vec![0; 4096]).display().to_string();
+            let machine = make(&context, id, "Native", kind);
+            Machine { vmm_backend: native, disk, ..machine }.save(&context).unwrap();
+            let why = refused(&context, &format!("command {id}"));
+            assert!(why.starts_with("Native runs on the native backend"), "{why}");
+            let is_other = matches!(forced, Some(VmmBackend::Qemu | VmmBackend::Auto));
+            assert_eq!(why.contains("GUESTHOUSE_VMM_BACKEND"), is_other, "{why}");
+            assert_eq!(said(&context, &format!("command {id}")).0, "", "nothing is printed");
+        }
+        // One of QEMU's still gets its line, as that is what it runs on.
+        make(&context, "old", "Old", Kind::Plain);
+        let (out, result) = said(&context, "command old");
+        assert_eq!(result, Ok(()));
+        assert!(out.contains("qemu-system-x86_64"), "{out}");
+    });
 }

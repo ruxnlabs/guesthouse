@@ -265,7 +265,11 @@ fn network_detail(machine: &Machine) -> String {
         1 => parts.push("1 port forward".to_owned()),
         many => parts.push(format!("{many} port forwards")),
     }
-    if parts.is_empty() {
+    if guesthouse_app_core::vmm_backend::runs_native(machine) && machine.kind != Kind::Linux {
+        if parts.is_empty() {
+            parts.extend(guesthouse_app_core::native_vmm::saved_card(machine).map(str::to_owned));
+        }
+    } else if parts.is_empty() {
         let virtio = machine.virtio_net || machine.kind == Kind::Linux || machine.macos();
         parts.push(if virtio { "virtio network card" } else { "Intel network card" }.to_owned());
     }

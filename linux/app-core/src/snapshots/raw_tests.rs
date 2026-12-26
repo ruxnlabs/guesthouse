@@ -327,6 +327,10 @@ fn windows_goes_back_to_a_virtio_snapshot_only_on_its_own_backend() {
 /// Its next start would be refused, as Windows had no driver then for a card the backend has.
 #[test]
 fn a_native_machine_goes_back_to_no_windows_that_has_no_network_card_there() {
+    crate::testing::whatever_the_backend_override(|_| goes_back_to_no_windows_without_a_card());
+}
+
+fn goes_back_to_no_windows_without_a_card() {
     for old_note in [false, true] {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
@@ -357,6 +361,7 @@ fn a_native_machine_goes_back_to_no_windows_that_has_no_network_card_there() {
         // and restoring even with netvsp=true is refused because the restored snapshot would need
         // NetVSP without a helper.
         crate::testing::with_native_backend(&scratch, &context);
+        crate::testing::without_bus_helper(&scratch);
         let refused_no_helper = go_back(&mut task, &tag).unwrap_err().0;
         assert!(!refused_no_helper.contains("netvsp on"), "{refused_no_helper}");
         let with_netvsp = Machine { netvsp: true, ..now.clone() };
