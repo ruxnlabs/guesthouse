@@ -65,10 +65,8 @@ static int nvf_open_kind(struct file *file, int kind)
 		    !xa_err(xa_store_irq(&wake_files, nf->fdid, nf, GFP_KERNEL));
 	file->private_data = nf;
 	if (kind == NVFWD_DEV_UVM) {
-		nf->uvm_process = uvm_process_join();
-		if (nf->uvm_process < 0) {
-			rc = nf->uvm_process;
-			nf->kind = NVFWD_DEV_CTL;
+		rc = uvm_file_opened(nf);
+		if (rc) {
 			nvf_release(NULL, file);
 			return rc;
 		}
@@ -163,8 +161,7 @@ static int nvf_release(struct inode *inode, struct file *file)
 	slot_put(slot);
 	pins_check();
 	show_file_closed(nf);
-	if (nf->kind == NVFWD_DEV_UVM)
-		uvm_process_leave(nf->uvm_process);
+	uvm_file_closed(nf);
 	kfree(nf);
 	return 0;
 }
@@ -268,15 +265,11 @@ static void map_open(struct vm_area_struct *vma)
 	refcount_inc(&m->refs);
 }
 
-static void map_close(struct vm_area_struct *vma)
+int map_unmap(struct nvf_map *m)
 {
-	struct nvf_map *m = vma->vm_private_data;
+	int slot = slot_get(), rc;
 	struct nvfwd_req *r;
-	int slot;
 
-	if (!refcount_dec_and_test(&m->refs))
-		return;
-	slot = slot_get();
 	r = slot_req(slot);
 	r->op = NVFWD_OP_MUNMAP;
 	r->a0 = m->off;
@@ -284,7 +277,24 @@ static void map_close(struct vm_area_struct *vma)
 	r->a2 = m->uvm;
 	r->a3 = m->addr;
 	kick(slot);
+	rc = r->ret;
 	slot_put(slot);
+	return rc;
+}
+
+static void map_close(struct vm_area_struct *vma)
+{
+	struct nvf_map *m = vma->vm_private_data;
+
+	if (!refcount_dec_and_test(&m->refs))
+		return;
+	if (m->uvm) {
+		uvm_map_closed(vma, m);
+		return;
+	}
+	/* One the host refuses to unmap keeps its part of the window there, so no other can get it. */
+	if (map_unmap(m))
+		pr_warn_ratelimited("nvfwd: the host kept a mapping of the card's at %llx\n", m->off);
 	kfree(m);
 }
 
@@ -313,9 +323,11 @@ static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 	u64 host_caching;
 	pgprot_t prot;
 
-	m = kmalloc(sizeof(*m), GFP_KERNEL);
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
+	if (nf->kind == NVFWD_DEV_UVM)
+		uvm_addresses_take(vma->vm_start, len);
 	slot = slot_get();
 	r = slot_req(slot);
 	r->op = NVFWD_OP_MMAP;
@@ -330,6 +342,8 @@ static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 	host_caching = r->a2;
 	slot_put(slot);
 	if (rc) {
+		if (nf->kind == NVFWD_DEV_UVM)
+			uvm_addresses_give(vma->vm_start, len);
 		kfree(m);
 		return rc;
 	}

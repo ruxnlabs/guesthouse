@@ -15,6 +15,8 @@ The app does the host's side of this: the install, the driver image, the QEMU ar
 - **`cast/`** carries the viewer's keys and pointer into the session, and text for its clipboard from a program on the host that asks (`fwdcast_clipboard.c`), and has a GLX vendor and the Xwayland wrapper for X11 clients, and for a Linux installed by hand an EGL vendor that does the wrapper's job. `session_manager.c` answers for gnome-session, which Ubuntu's desktop here doesn't run, so the shell's menu has Power Off and Restart.
 - **`setup/`** is the guest's side of the install: the seed, first boot, and `gpu-up.sh`, which brings the GPU up on each boot or turns it off and says why.
 
+A program that ends has its memory unmapped before its files are closed, and the card may still be at work for it. So the guest's module keeps UVM's memory mapped on the host until the control files are closed whose clients registered channels with it, which ends that work. Another process can have been left one, so a program's place among UVM's addresses is the next one's only once nothing is mapped there. Otherwise the work runs into memory that is gone, and the host logs Xid 31.
+
 The card's sensor readings go through `nvfwd-sensord`, a separate program. It keeps the driver's sensor page and copies the parts a guest may see into a page of its own, so `nvidia-smi` shows real readings and QEMU holds no host client while the guest runs. If the daemon can't start, or doesn't know the driver, or dies, the guest keeps the GPU and `nvidia-smi` shows N/A. The VM's `calls.log` says why.
 
 ## Which card
@@ -182,6 +184,6 @@ QEMU still opens `/dev/nvidia*` itself, and its filter doesn't look at ioctl num
 
 `python3 -m unittest discover -s guest/linux/setup/tests -p 'test_*.py'` needs Python and bash.
 
-`make -C guest/linux/tests/device QEMU=/path/to/patched/qemu BUILD=/somewhere` runs the device's checks with no GPU and no VM, under ASan and UBSan. It needs `libasan`, `libubsan` and glib's headers.
+`make -C guest/linux/tests/device QEMU=/path/to/patched/qemu BUILD=/somewhere` runs the device's checks with no GPU and no VM, under ASan and UBSan. It needs `libasan`, `libubsan` and glib's headers. `make -C guest/linux/tests/module BUILD=/somewhere check` does the same for the guest module's bookkeeping of UVM's addresses, and needs no headers.
 
 `tests/` has small programs for CUDA, Vulkan and OpenGL, and `sensorrate`, which shows that sensor calls wait for the call rate. The CUDA and Vulkan ones count wrong values, and `glbench` writes an image to compare with a run on the host. `cudavec` goes through CUDA's driver API and `cudartcheck` through the CUDA runtime, which is what a program built with `nvcc` uses and which asks the driver for more as it starts. The runtime comes with a CUDA toolkit, not the driver, so on a guest without one `nvfwd-check` skips it and says so.
