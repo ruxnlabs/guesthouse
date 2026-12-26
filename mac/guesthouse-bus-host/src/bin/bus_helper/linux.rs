@@ -782,22 +782,6 @@ fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
     super::sound::run(&listener, lines, args.one_session).map_err(|e| format!("run sound-helper: {e}"))
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn build_usb_helper_landlock_plan(usb_bus_root: &Path) -> guesthouse_jail::Plan {
-    use guesthouse_jail::{Grant, Network, Plan};
-
-    let mut plan = Plan { paths: Vec::new(), network: Network::none() };
-    if let Ok(real_usb) = std::fs::canonicalize(usb_bus_root)
-        && real_usb.is_dir()
-    {
-        // Confine filesystem access exclusively to `/dev/bus/usb` device nodes (`READ_FILE`,
-        // `WRITE_FILE`, and on Landlock ABI >= 5 `IOCTL_DEV`); no directory listing (`Grant::List`)
-        // and zero access to `run_dir` or any other host path.
-        plan.grant(Grant::Device, &real_usb);
-    }
-    plan
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum UsbHelperArgs {
     Help,
@@ -855,7 +839,7 @@ fn run_usb_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), Stri
     if should_jail("usb-helper", require_sandbox, 4) {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            let plan = build_usb_helper_landlock_plan(Path::new("/dev/bus/usb"));
+            let plan = guesthouse_jail::Plan::default();
             let filter = guesthouse_jail::filters::bus_usb_helper();
             apply_landlock_and_seccomp("usb-helper", 4, &plan, &filter)?;
         }

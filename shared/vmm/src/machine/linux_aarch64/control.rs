@@ -160,11 +160,17 @@ impl VmControlTarget for Arm64LinuxControlTarget {
         self.platform.xhci.as_ref().map(|x| x.usb_list()).unwrap_or_default()
     }
 
-    fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> Result<(), String> {
+    fn usb_attach(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: OwnedFd,
+    ) -> Result<(), String> {
         let (Some(xhci), Some(client)) = (self.platform.xhci.as_ref(), self.usb_helper.as_ref()) else {
             return Err("USB passthrough is not enabled on this machine.".to_string());
         };
-        xhci.attach_passthrough(client, device_id, vendor_id, product_id).map(|_| ())
+        xhci.attach_passthrough_with_fd(client, device_id, vendor_id, product_id, Some(device)).map(|_| ())
     }
 
     fn usb_detach(&self, device_id: &str) -> Result<(), String> {

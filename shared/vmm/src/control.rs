@@ -24,6 +24,8 @@ pub use input::{MAX_INPUT_EVENTS_PER_RPC, parse_gamepad_state, parse_send_input_
 pub use ops::{dispatch_rpc, dispatch_rpc_with_fd};
 #[cfg(windows)]
 pub use pipe_server::{BoundControlServer, ControlServer};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use scm::send_with_fds;
 #[cfg(unix)]
 pub use server::{BoundControlServer, ControlServer};
 #[cfg(target_os = "linux")]

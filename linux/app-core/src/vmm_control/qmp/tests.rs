@@ -226,7 +226,7 @@ fn info_usernet_reads_native_forwards_json_and_refuses_symlinks() {
 }
 
 #[test]
-fn native_usb_device_add_uses_host_address_instead_of_qmp_id() {
+fn native_usb_needs_the_device_even_when_the_address_and_ids_are_known() {
     let scratch = Scratch::new();
     let sock = scratch.path(VMM_CONTROL_SOCKET);
     let server = MockVmmServer::start(sock.clone());
@@ -237,11 +237,37 @@ fn native_usb_device_add_uses_host_address_instead_of_qmp_id() {
             "vendorid": 0x1234, "productid": 0x5678,
         }),
     );
-    assert!(!failed(&QmpMonitor::default().ask(&sock, &attach)));
-    assert_eq!(
-        server.recorded(),
-        [json!({"op": "usb_attach", "device_id": "2:9", "vendor_id": 0x1234, "product_id": 0x5678})]
+    assert!(failed(&QmpMonitor::default().ask(&sock, &attach)));
+    assert!(server.recorded().is_empty());
+}
+
+#[test]
+fn the_usb_device_itself_goes_to_the_native_monitor() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    let scratch = Scratch::new();
+    let socket = scratch.path(VMM_CONTROL_SOCKET);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let path = scratch.write("chosen", [18, 1, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let file = std::fs::File::open(&path).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let received = crate::monitor::tests::receive(&stream);
+        stream.write_all(b"{\"ok\":true}\n").unwrap();
+        received
+    });
+    let command = Qmp::new(
+        "device_add",
+        json!({
+            "driver": "usb-host", "id": "custom-name", "hostbus": 2, "hostaddr": 9
+        }),
     );
+    let answers = QmpMonitor::default().ask_handing(&socket, file.as_fd(), &[command]);
+    assert!(!failed(&answers.first().cloned()), "{answers:?}");
+    let (line, files) = server.join().unwrap();
+    assert_eq!(files, [path]);
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["device_id"], "2:9");
 }
 
 #[test]
@@ -277,6 +303,7 @@ fn native_usb_handing_wires_attach_detach_list_and_rejects_unsupported_fd_handov
     assert!(server.recorded().iter().any(|r| {
         r == &json!({
             "op": "usb_attach",
+            "use_fd": true,
             "device_id": "2:9",
             "vendor_id": 0x1234,
             "product_id": 0x5678,
@@ -300,4 +327,49 @@ fn native_usb_handing_wires_attach_detach_list_and_rejects_unsupported_fd_handov
     assert_eq!(err_answers.len(), 1);
     assert!(failed(&err_answers.first().cloned()));
     assert!(err_answers[0]["error"]["desc"].as_str().unwrap().contains("not supported"), "{err_answers:?}");
+}
+
+#[test]
+fn native_usb_handing_accepts_zero_vendor_id() {
+    let scratch = Scratch::new();
+    let run = scratch.path("run-usb-zero");
+    std::fs::create_dir_all(&run).unwrap();
+    let sock = run.join(VMM_CONTROL_SOCKET);
+    let server = MockVmmServer::start(sock.clone());
+    let qmp_path = run.join(MAIN_SOCKET);
+    let monitor = QmpMonitor;
+
+    let mut desc = [0u8; 18];
+    desc[0] = 18;
+    desc[1] = 0x01;
+    desc[10..12].copy_from_slice(&0x0001u16.to_le_bytes());
+    let dev_node = scratch.write("usb-zero-vid", desc);
+    let file = std::fs::File::open(&dev_node).unwrap();
+
+    let attach_cmds = [
+        Qmp::new("add-fd", json!({"fdset-id": 2010})),
+        Qmp::new(
+            "device_add",
+            json!({"driver": "usb-host", "id": "usb-1-4", "bus": "xhci.0", "hostbus": 1, "hostaddr": 4}),
+        ),
+        Qmp::new("remove-fd", json!({"fdset-id": 2010})),
+    ];
+    let answers = monitor.ask_handing(&qmp_path, file.as_fd(), &attach_cmds);
+    assert_eq!(answers.len(), 3);
+    assert!(!failed(&answers.get(1).cloned()), "{answers:?}");
+    assert!(server.recorded().iter().any(|r| {
+        r == &json!({
+            "op": "usb_attach",
+            "use_fd": true,
+            "device_id": "1:4",
+            "vendor_id": 0,
+            "product_id": 1,
+        })
+    }));
+
+    // An all-zero non-descriptor is still rejected by the length and type check.
+    let invalid_node = scratch.write("usb-invalid", [0u8; 18]);
+    let invalid_file = std::fs::File::open(&invalid_node).unwrap();
+    let bad = monitor.ask_handing(&qmp_path, invalid_file.as_fd(), &attach_cmds);
+    assert!(failed(&bad.get(1).cloned()), "{bad:?}");
 }

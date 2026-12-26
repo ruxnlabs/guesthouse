@@ -34,13 +34,29 @@ impl XhciPci {
         vendor_id: u16,
         product_id: u16,
     ) -> Result<u8, String> {
+        self.attach_passthrough_with_fd(client, device_id, vendor_id, product_id, None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn attach_passthrough_with_fd(
+        &self,
+        client: &Arc<guesthouse_bus_host::UsbHelperClient>,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: Option<std::os::fd::OwnedFd>,
+    ) -> Result<u8, String> {
         {
             let st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.passthrough.iter().flatten().any(|d| d.info.device_id == device_id) {
                 return Err(format!("USB device {device_id} is already attached."));
             }
         }
-        let (handle, speed) = client.open(device_id, vendor_id, product_id)?;
+        let (handle, speed) = match device {
+            #[cfg(target_os = "linux")]
+            Some(fd) => client.open_fd(device_id, vendor_id, product_id, fd)?,
+            _ => client.open(device_id, vendor_id, product_id)?,
+        };
         let xhci_speed = speed.xhci_speed_id();
         let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
         // Recheck identity after open, which ran without the controller lock.

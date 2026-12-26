@@ -277,11 +277,17 @@ impl VmControlTarget for LinuxControlTarget {
         self.xhci.as_ref().map(|x| x.usb_list()).unwrap_or_default()
     }
 
-    fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> Result<(), String> {
+    fn usb_attach(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: OwnedFd,
+    ) -> Result<(), String> {
         let (Some(xhci), Some(client)) = (self.xhci.as_ref(), self.usb_helper.as_ref()) else {
             return Err("USB passthrough is not enabled on this machine.".to_string());
         };
-        xhci.attach_passthrough(client, device_id, vendor_id, product_id).map(|_| ())
+        xhci.attach_passthrough_with_fd(client, device_id, vendor_id, product_id, Some(device)).map(|_| ())
     }
 
     fn usb_detach(&self, device_id: &str) -> Result<(), String> {
@@ -762,7 +768,20 @@ mod tests {
         struct MockUsbBackend(Mutex<Vec<u32>>);
 
         impl UsbHostBackend for MockUsbBackend {
-            fn open(&self, _id: &str, vid: u16, pid: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+            fn open(&self, _: &str, _: u16, _: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+                Err("missing descriptor".into())
+            }
+
+            fn open_fd(
+                &self,
+                _id: &str,
+                vid: u16,
+                pid: u16,
+                fd: OwnedFd,
+            ) -> Result<(u32, UsbDeviceSpeed), String> {
+                use std::os::unix::fs::MetadataExt;
+                let handed = std::fs::File::from(fd).metadata().unwrap();
+                assert_eq!(handed.rdev(), std::fs::metadata("/dev/null").unwrap().rdev());
                 assert_eq!((vid, pid), (0x1050, 0x0407));
                 Ok((7, UsbDeviceSpeed::High))
             }
@@ -855,28 +874,49 @@ mod tests {
         let (list0, _) = dispatch_rpc(&json!({"op": "usb_list"}), &target);
         assert_eq!(list0, json!({"ok": true, "devices": []}));
 
-        // Attach via JSON RPC.
-        let (attach_rep, _) = dispatch_rpc(
-            &json!({"op": "usb_attach", "device_id": "usb-1-2", "vendor_id": 0x1050, "product_id": 0x0407}),
-            &target,
-        );
-        assert_eq!(attach_rep["ok"], true);
+        let request = json!({
+            "op": "usb_attach", "device_id": "usb-1-2", "vendor_id": 0x1050, "product_id": 0x0407,
+            "use_fd": true
+        });
+        assert_eq!(dispatch_rpc(&request, &target).0["ok"], false, "an address is no device");
+        assert!(target.usb_list().is_empty());
+        // Include both socket hops and the worker queue between them.
+        let control = dir.path().join("vmm.sock");
+        let target = Arc::new(target);
+        let mut server = crate::control::ControlServer::start(control.clone(), target.clone()).unwrap();
+        let mut socket = std::os::unix::net::UnixStream::connect(&control).unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let chosen = std::fs::File::open("/dev/null").unwrap();
+        crate::control::send_with_fds(
+            socket.as_raw_fd(),
+            format!("{request}\n").as_bytes(),
+            &[chosen.as_raw_fd()],
+        )
+        .unwrap();
+        drop(chosen);
+        let mut reply = [0; 12];
+        std::io::Read::read_exact(&mut socket, &mut reply).unwrap();
+        assert_eq!(&reply, b"{\"ok\":true}\n");
+        server.shutdown();
         assert_eq!(target.usb_list(), vec!["usb-1-2"]);
 
-        let (list1, _) = dispatch_rpc(&json!({"op": "usb_list"}), &target);
+        let (list1, _) = dispatch_rpc(&json!({"op": "usb_list"}), target.as_ref());
         assert_eq!(list1, json!({"ok": true, "devices": ["usb-1-2"]}));
 
         // Duplicate attach fails cleanly.
-        assert!(target.usb_attach("usb-1-2", 0x1050, 0x0407).is_err());
+        let other = std::fs::File::open("/dev/null").unwrap();
+        assert!(target.usb_attach("usb-1-2", 0x1050, 0x0407, other.into()).is_err());
 
         // Detach via JSON RPC closes backend handle.
-        let (detach_rep, _) = dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-1-2"}), &target);
+        let (detach_rep, _) =
+            dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-1-2"}), target.as_ref());
         assert_eq!(detach_rep["ok"], true);
         assert!(target.usb_list().is_empty());
         assert_eq!(*backend.0.lock().unwrap(), vec![7]);
 
         // Detaching unknown device fails cleanly.
-        let (detach_err, _) = dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-missing"}), &target);
+        let (detach_err, _) =
+            dispatch_rpc(&json!({"op": "usb_detach", "device_id": "usb-missing"}), target.as_ref());
         assert_eq!(detach_err["ok"], false);
 
         // stop() flushes X86PFlash cleanly.

@@ -99,6 +99,17 @@ pub enum UsbEvent {
 pub trait UsbHostBackend: Send + Sync {
     fn open(&self, device_id: &str, vendor_id: u16, product_id: u16)
     -> Result<(u32, UsbDeviceSpeed), String>;
+    /// Linux passes the device that the app already opened. Never retry by name.
+    #[cfg(target_os = "linux")]
+    fn open_fd(
+        &self,
+        _id: &str,
+        _vendor_id: u16,
+        _product_id: u16,
+        _device: std::os::fd::OwnedFd,
+    ) -> Result<(u32, UsbDeviceSpeed), String> {
+        Err("this backend does not accept a USB descriptor".into())
+    }
     fn close(&self, handle: u32);
     fn reset(&self, handle: u32) -> Result<(), String>;
     fn control(&self, handle: u32, setup: [u8; 8], data_out: &[u8]) -> Result<UsbControlReply, String>;

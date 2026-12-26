@@ -8,6 +8,7 @@ the far end of both, answers on both, and is also 9.9.9.9, an address on the int
 stdin, and each is answered with a line that starts with `did`.
 """
 
+import collections
 import ctypes
 import fcntl
 import os
@@ -171,7 +172,41 @@ def far_end(orders, done):
     os._exit(0)
 
 
+def offer_share_pair(srv):
+    here, there = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    cmsg = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", there.fileno()))]
+    srv.sendmsg([b"+"], cmsg)
+    there.close()
+    return here
+
+
+def serve_share(srv, waiting):
+    while True:
+        try:
+            ack = srv.recv(1)
+        except OSError:
+            return
+        if not ack:
+            return
+        conn = waiting.popleft()
+        try:
+            conn.sendall(b"shared-folder-only")
+        except OSError:
+            pass
+        conn.close()
+        try:
+            waiting.append(offer_share_pair(srv))
+        except OSError:
+            return
+
+
 def main():
+    share_addr = None
+    helper_cmd = sys.argv[1:]
+    if len(helper_cmd) >= 2 and helper_cmd[0] == "--share-channel":
+        share_addr = helper_cmd[1]
+        helper_cmd = helper_cmd[2:]
+
     orders, orders_there = socket.socketpair()
     done, done_there = socket.socketpair()
     peer = os.fork()
@@ -200,7 +235,20 @@ def main():
     except OSError as error:
         say(f"unavailable {error}")
         return
-    helper = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=2)
+    pass_fds = ()
+    net_end = None
+    if share_addr is not None:
+        # Host-side services that a restricted guest with a share channel must never reach.
+        for port in (80, 81, 7777):
+            in_thread(answer_tcp, port)
+        net_end, srv_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        waiting = collections.deque(offer_share_pair(srv_end) for _ in range(8))
+        in_thread(serve_share, srv_end, waiting)
+        helper_cmd = [*helper_cmd, "--share-channel", f"{share_addr}:{net_end.fileno()}"]
+        pass_fds = (net_end.fileno(),)
+    helper = subprocess.Popen(helper_cmd, stdin=subprocess.DEVNULL, stdout=2, pass_fds=pass_fds)
+    if net_end is not None:
+        net_end.close()
     say("ready")
     probe = None
     for line in sys.stdin:

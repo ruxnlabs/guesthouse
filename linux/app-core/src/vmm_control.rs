@@ -169,16 +169,24 @@ impl VmmControlClient {
             .unwrap_or_default())
     }
 
-    /// Attaches a host USB device (`{"op": "usb_attach", ...}`).
-    pub fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> io::Result<()> {
+    /// The device the user chose goes with the request. Its address can be reused after unplug.
+    pub fn usb_attach(
+        &self,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+        device: BorrowedFd<'_>,
+    ) -> io::Result<()> {
         let req = json!({
             "op": "usb_attach",
+            "use_fd": true,
             "device_id": device_id,
             "vendor_id": vendor_id,
             "product_id": product_id,
         });
         let timeout = self.timeout.max(STOP_TIMEOUT);
-        self.exchange_ok(&req, timeout).map(|_| ()).map_err(io::Error::from)
+        parse_ok(self.session(timeout)?.exchange_handing(&req, device)?)?;
+        Ok(())
     }
 
     /// Detaches a host USB device (`{"op": "usb_detach", "device_id": ...}`).

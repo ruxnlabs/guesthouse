@@ -328,7 +328,13 @@ pub trait VmControlTarget: Send + Sync {
     }
 
     /// Hot-plug a host USB device via `usb-helper` (`usb_attach` RPC).
-    fn usb_attach(&self, _device_id: &str, _vendor_id: u16, _product_id: u16) -> Result<(), String> {
+    fn usb_attach(
+        &self,
+        _device_id: &str,
+        _vendor_id: u16,
+        _product_id: u16,
+        #[cfg(target_os = "linux")] _device: std::os::fd::OwnedFd,
+    ) -> Result<(), String> {
         Err("USB passthrough is not enabled on this machine.".to_string())
     }
 

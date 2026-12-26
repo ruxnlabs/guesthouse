@@ -134,7 +134,12 @@ impl BoundUsbHelper {
             }
             // One VMM session at a time. A queued connection must not keep the poller awake.
             self.listener.pause(&self.poller);
-            let mut client = ClientStream { stream: UnixStream::from(peer), poller: &self.poller };
+            let mut client = ClientStream {
+                stream: UnixStream::from(peer),
+                poller: &self.poller,
+                #[cfg(target_os = "linux")]
+                device: None,
+            };
             let served = serve_client(&mut client, self.backend.as_ref());
             if one_session && (cfg!(target_os = "linux") || served) {
                 break;
@@ -200,12 +205,18 @@ fn wait_for_socket(poller: &Poller) -> io::Result<bool> {
 struct ClientStream<'a> {
     stream: UnixStream,
     poller: &'a Poller,
+    #[cfg(target_os = "linux")]
+    device: Option<std::os::fd::OwnedFd>,
 }
 
 impl Read for ClientStream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while wait_for_socket(self.poller)? {
-            match self.stream.read(buf) {
+            #[cfg(target_os = "linux")]
+            let read = crate::descriptor::receive(&self.stream, buf, &mut self.device);
+            #[cfg(not(target_os = "linux"))]
+            let read = self.stream.read(buf);
+            match read {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 result => return result,
             }
@@ -290,6 +301,12 @@ fn serve_client(stream: &mut ClientStream<'_>, backend: &dyn UsbHostBackend) -> 
                 break;
             }
         };
+        #[cfg(target_os = "linux")]
+        let device = stream.device.take();
+        #[cfg(target_os = "linux")]
+        if device.is_some() && !matches!(req, UsbRequest::Open { .. }) {
+            break;
+        }
         served = true;
         let resp = match req {
             UsbRequest::Open { device_id, vendor_id, product_id } => {
@@ -299,7 +316,14 @@ fn serve_client(stream: &mut ClientStream<'_>, backend: &dyn UsbHostBackend) -> 
                 } else if open_handles.len() >= MAX_OPEN_USB_HANDLES {
                     UsbResponse::Err("USB session handle limit reached".to_owned())
                 } else {
-                    match backend.open(&key.0, vendor_id, product_id) {
+                    #[cfg(target_os = "linux")]
+                    let opened = match device {
+                        Some(fd) => backend.open_fd(&key.0, vendor_id, product_id, fd),
+                        None => backend.open(&key.0, vendor_id, product_id),
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let opened = backend.open(&key.0, vendor_id, product_id);
+                    match opened {
                         Ok((handle, speed)) => {
                             open_handles.push((handle, key));
                             UsbResponse::Opened { handle, speed }

@@ -55,6 +55,7 @@ fn the_guests_reach_is_read_and_contradictions_are_refused() {
     assert_eq!(parse(""), Ok(ReachArgs::Anywhere));
     assert_eq!(parse("--restrict 0"), Ok(ReachArgs::Anywhere));
     assert_eq!(parse("--share-channel 10.0.2.4:80:3"), Ok(ReachArgs::Anywhere));
+    assert_eq!(parse("--share-channel 10.0.2.4:80:3 --restrict 1"), Ok(ReachArgs::HostOnly));
     assert_eq!(parse("--restrict 1 --hostfwd tcp:1:2"), Ok(ReachArgs::HostOnly));
     let held =
         |ipv6| ReachArgs::OnlyThrough { interface: "wg0".into(), ipv6, dns: IpAddr::from([10, 64, 0, 1]) };
@@ -62,7 +63,6 @@ fn the_guests_reach_is_read_and_contradictions_are_refused() {
     assert_eq!(parse("--only-through wg0 --dns 10.64.0.1 --ipv6 1"), Ok(held(true)));
 
     for refused in [
-        "--share-channel 10.0.2.4:80:3 --restrict 1",
         "--share-channel 10.0.2.4:80:3 --tap-fd 3",
         "--share-channel 10.0.2.4:80:3 --bridge br0",
         "--share-channel 10.0.2.4:80:3 --guestfwd 10.0.2.4:80:/run/share.sock",
@@ -108,29 +108,6 @@ fn validate_guestfwd_socket_requires_existing_non_symlink_socket() {
     let link = dir.join("link.sock");
     std::os::unix::fs::symlink(&sock, &link).unwrap();
     assert!(validate_guestfwd_socket(&link).is_err());
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn usb_helper_landlock_plan_grants_only_usb_bus_when_present() {
-    use guesthouse_jail::{Grant, Network};
-
-    let dir = std::env::temp_dir().join(format!("gh-usb-plan-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let missing = build_usb_helper_landlock_plan(&dir.join("no-usb-bus"));
-    assert!(missing.paths.is_empty());
-    assert_eq!(missing.network, Network::none());
-
-    let usb_root = dir.join("usb");
-    std::fs::create_dir_all(&usb_root).unwrap();
-    let real_usb = std::fs::canonicalize(&usb_root).unwrap();
-    let present = build_usb_helper_landlock_plan(&usb_root);
-    assert_eq!(present.network, Network::none());
-    assert_eq!(present.paths, [(Grant::Device, real_usb)]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

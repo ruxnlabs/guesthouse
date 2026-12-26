@@ -18,7 +18,7 @@ pub(super) enum GuestReach {
     Anywhere,
     /// The NAT through one interface, with the names asked of a server there.
     OnlyThrough { interface: String, ipv6: bool, dns: IpAddr },
-    /// No internet: the guest answers the host's forwards and that's all.
+    /// No internet: the guest answers the host's forwards and, if set, reaches its shared folder.
     HostOnly,
     /// The host's bridge, and beside it a private link that's as [`Self::HostOnly`].
     Bridge,

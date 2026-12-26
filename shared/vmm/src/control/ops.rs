@@ -19,10 +19,13 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
     dispatch_rpc_with_fd(req, None, target)
 }
 
+/// Only keep a descriptor in the worker queue if the operation will take it.
+pub(super) fn takes_fd(req: &Value) -> bool {
+    req["use_fd"] == true
+        && (req["op"] == "disc_change" || (cfg!(target_os = "linux") && req["op"] == "usb_attach"))
+}
+
 /// Dispatch one parsed JSON-RPC object with an optional accompanying `SCM_RIGHTS` descriptor.
-///
-/// Any unexpected FD attached to an RPC other than `disc_change` with `use_fd: true` is closed
-/// immediately before executing the command.
 pub fn dispatch_rpc_with_fd(
     req: &Value,
     attached_fd: Option<OwnedObject>,
@@ -35,7 +38,8 @@ pub fn dispatch_rpc_with_fd(
     if let Some(why) = target.refuses(req) {
         return (json!({"ok": false, "error": why}), false);
     }
-    if op == "disc_change" && req["use_fd"].as_bool() == Some(true) {
+    let attached_fd = attached_fd.filter(|_| takes_fd(req));
+    if op == "disc_change" && takes_fd(req) {
         let force = req["force"].as_bool().unwrap_or(false);
         return match attached_fd {
             Some(fd) => ok_or_err(target.change_disc_fd(fd, force).map_err(|e| e.to_string())),
@@ -45,8 +49,6 @@ pub fn dispatch_rpc_with_fd(
             ),
         };
     }
-    // Close any unexpected FD immediately on all non-FD-passing RPCs.
-    drop(attached_fd);
 
     match op {
         "status" => {
@@ -159,6 +161,12 @@ pub fn dispatch_rpc_with_fd(
             ) else {
                 return (json!({"ok": false, "error": "invalid 'vendor_id' or 'product_id'"}), false);
             };
+            #[cfg(target_os = "linux")]
+            match attached_fd {
+                Some(device) => ok_or_err(target.usb_attach(device_id, vid, pid, device)),
+                None => ok_or_err(Err("usb_attach requires the open USB device via SCM_RIGHTS".into())),
+            }
+            #[cfg(not(target_os = "linux"))]
             ok_or_err(target.usb_attach(device_id, vid, pid))
         }
         "usb_detach" => match req["device_id"].as_str() {

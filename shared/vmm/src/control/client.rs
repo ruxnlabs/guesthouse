@@ -145,13 +145,7 @@ pub(super) fn process_buffered_lines<S>(
         };
 
         if is_offloaded_op(&req) {
-            let op_fd = if req["op"].as_str() == Some("disc_change") && req["use_fd"].as_bool() == Some(true)
-            {
-                attached_fd
-            } else {
-                drop(attached_fd);
-                None
-            };
+            let op_fd = attached_fd.filter(|_| super::ops::takes_fd(&req));
             match op_tx.try_send(OpRequest { client_id: client.id, fd, req, attached_fd: op_fd }) {
                 Ok(()) => {
                     client.in_flight = true;

@@ -46,7 +46,7 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     };
     let boot = Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: "/r/reason".into() });
     let plan = VmPlan::new(&context, &machine, boot, slots::first(), 0);
-    let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+    let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, 6).unwrap();
     let run = &plan.run_folder;
 
     assert_eq!(native.program, bins.vmm);
@@ -166,7 +166,7 @@ fn windows_11_gpupv_launch_plan_wires_tpm_smm_fds_identity_and_all_helpers() {
     .unwrap();
 
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::number(1), 8);
-    let native = NativeVmmLaunchPlan::build(&plan, &machine, &bins).unwrap();
+    let native = NativeVmmLaunchPlan::build_for_abi(&plan, &machine, &bins, 6).unwrap();
     let run = &plan.run_folder;
 
     // Guest, firmware, TPM, and SMM.

@@ -158,8 +158,8 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
     let mut net = NetConfig::default();
     let mut bridge_interface: Option<String> = None;
     let mut tap_fd_num: Option<RawFd> = None;
-    let mut cut_fd_num: Option<RawFd> = None;
     let mut share = None;
+    let mut cut_fd_num: Option<RawFd> = None;
     let mut bridge_helper: Option<PathBuf> = None;
     let mut restrict = false;
     let mut only_through: Option<String> = None;
@@ -256,10 +256,8 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
                 .to_owned(),
         );
     }
-    if share.is_some()
-        && (restrict || tap_fd_num.is_some() || bridge_interface.is_some() || !net.guest_fwds.is_empty())
-    {
-        return Err("net-helper: --share-channel requires NAT without other guest forwards".into());
+    if share.is_some() && (tap_fd_num.is_some() || bridge_interface.is_some() || !net.guest_fwds.is_empty()) {
+        return Err("net-helper: --share-channel does not go with a bridge or --guestfwd".into());
     }
     if restrict && !net.guest_fwds.is_empty() {
         // Its jail has no `connect`, which is what makes the promise hold.
@@ -391,9 +389,10 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
                     guesthouse_jail::filters::bus_net_helper_bridged(),
                 )
             } else if jailed_reach == Reach::HostOnly {
-                // Every forward is accepted on a listener that's bound already, so this one can
-                // open and connect no socket at all, like a bridged one. Only an answer to a UDP
-                // forward names its address when it's sent.
+                // Every forward is accepted on a listener that's bound already, and `--share-channel`
+                // only receives pre-connected sockets over an inherited descriptor, so this helper
+                // can open and connect no socket at all, like a bridged one. Only an answer to a
+                // UDP forward names its address when it's sent.
                 let udp_send = if has_udp_hostfwd { Ports::Any } else { Ports::none() };
                 (
                     Plan { paths: Vec::new(), network: Network { udp_send, ..Network::none() } },
