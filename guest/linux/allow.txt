@@ -200,6 +200,7 @@ ctrl 0x13a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX read only
 ctrl 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO read only
 ctrl 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS read only
 emuctrl 0x20800145 CUDA needs a success here, answered here
+emuctrl 0x20801702 NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS answered here. CUDA asks once it has waited a second, and takes a refusal for the end of the wait: work still running counted as done
 ctrl 0x80170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST
 ctrl 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE
 emuctrl 0x20800146 CUDA needs a success here, answered here
