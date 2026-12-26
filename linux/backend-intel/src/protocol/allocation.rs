@@ -266,19 +266,26 @@ impl Resource {
     /// the one page that data saying nothing usable gets.
     pub fn shape(&self) -> AllocationShape {
         let exact = if self.size_is_sane() { self.bytes().max(SMALLEST) } else { SMALLEST };
-        let render_or_depth =
-            self.gpu_flags & (gpu_flag::RENDER_TARGET | gpu_flag::DEPTH | gpu_flag::HIZ | gpu_flag::MCS) != 0;
-        let compress = !self.linear()
-            && (self.compressed() || (self.info_flags & info_flag::NOT_LOCKABLE != 0 && render_or_depth));
         let cpu_cached_or_sysmem = self.info_flags & (info_flag::CACHEABLE | info_flag::EXISTING_SYS_MEM)
             != 0
             || (self.info_flags & info_flag::GTT_MAP_TYPE_MASK) == info_flag::GTT_MAP_CACHED;
+        let render_or_depth =
+            self.gpu_flags & (gpu_flag::RENDER_TARGET | gpu_flag::DEPTH | gpu_flag::HIZ | gpu_flag::MCS) != 0;
+        let non_lockable = self.info_flags & info_flag::NOT_LOCKABLE != 0;
+        // DirectX 12 allocates GPU-only heaps as linear RESOURCE_BUFFER blocks with CCS set;
+        // placed tiled render targets and depth surfaces inside them rely on PAT 9 on Xe2+.
+        let compressed_buffer = self.resource_type == RESOURCE_BUFFER
+            && self.compressed()
+            && non_lockable
+            && !cpu_cached_or_sysmem;
+        let compress =
+            (!self.linear() && (self.compressed() || (non_lockable && render_or_depth))) || compressed_buffer;
         let scanout = !compress
             && self.linear()
             && !cpu_cached_or_sysmem
             && self.resource_type == RESOURCE_BUFFER
             && self.gpu_flags == gpu_flag::NO_RESTRICTION
-            && self.info_flags & info_flag::NOT_LOCKABLE != 0
+            && non_lockable
             && self.size_is_sane()
             && self.bytes() >= MIN_SCANOUT_BUFFER_BYTES;
         let mut kind_bits = self.usage & !(COMPRESSED_KIND_BIT | SCANOUT_KIND_BIT);
@@ -599,6 +606,40 @@ pub(crate) mod tests {
         ] {
             let kind = make(ty, gpu, info, size, SCANOUT_KIND_BIT | 0x4E);
             assert_eq!(kind & SCANOUT_KIND_BIT, 0, "{label}");
+        }
+    }
+
+    #[test]
+    fn non_lockable_compressed_buffers_mark_compressed_kind_bit() {
+        let make = |gpu_flags, info_flags, usage| {
+            let mut data = vec![0u8; OBJECT_SIZE];
+            put_dword(&mut data, at::SURFACE, RESOURCE_BUFFER);
+            put_qword(&mut data, at::GPU_FLAGS, gpu_flags);
+            put_qword(&mut data, at::INFO_FLAGS, info_flags);
+            put_qword(&mut data, at::SIZE, 0x00c0_0000);
+            put_dword(&mut data, at::USAGE, usage);
+            Resource::parse(&data).unwrap().shape()
+        };
+        let heap_gpu = 0x4_0084_0002;
+        let heap_info = 0x0080_0000_0168_0100;
+        let heap = make(heap_gpu, heap_info, 0);
+        assert_ne!(heap.kind.0 & COMPRESSED_KIND_BIT, 0);
+        assert!(!heap.cpu_in_video);
+
+        for (label, gpu, info) in [
+            ("lockable", heap_gpu, heap_info & !info_flag::NOT_LOCKABLE),
+            ("uncompressed render target", 0x4_0084_0000, heap_info),
+            ("no restriction only", 0x4_0000, heap_info),
+            ("cacheable", heap_gpu, heap_info | info_flag::CACHEABLE),
+            ("existing sysmem", heap_gpu, heap_info | info_flag::EXISTING_SYS_MEM),
+            (
+                "gtt map cached",
+                heap_gpu,
+                (heap_info & !info_flag::GTT_MAP_TYPE_MASK) | info_flag::GTT_MAP_CACHED,
+            ),
+        ] {
+            let shape = make(gpu, info, COMPRESSED_KIND_BIT);
+            assert_eq!(shape.kind.0 & COMPRESSED_KIND_BIT, 0, "{label}");
         }
     }
 }
