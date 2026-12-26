@@ -46,7 +46,9 @@ pub const ENV_STATS_MS: &str = "GUESTHOUSE_KOSM_STATS_MS";
 
 const ABI: u32 = 2;
 const KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16: u64 = 1 << 0;
+const KOSM_HOST_OWNED_SCANOUT_HDR10: u64 = 1 << 1;
 const KOSM_HOST_OWNED_SCANOUT_ZERO_COPY: u64 = 1 << 2;
+const KOSM_HOST_OWNED_SCANOUT_HDR10_V2: u64 = 1 << 3;
 const HOST_PAGE: u64 = 16384;
 const REGION_GUEST: u32 = 1;
 const REGION_WINDOW: u32 = 2;
@@ -407,15 +409,20 @@ unsafe extern "C" fn raise_irq(user: *mut c_void) {
     (shared.raise)();
 }
 
-/// Whether packed 10-bit HDR10 (`KOSM_FEATURE_SURFACE_HDR10`) is advertised to the guest.
-///
-/// Enabled by default; set `GUESTHOUSE_KOSM_HDR10=0` (or `false`/`off`) to disable.
-fn hdr10_enabled() -> bool {
-    hdr10_from_env(guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref())
+/// Computes the HDR10 bits for `owned_scanout_flags` from `GUESTHOUSE_KOSM_HDR10`:
+/// - unset/other: `HDR10_V2` (default-on for 0.4.6.0+, safe SDR for 0.4.5.0 and older)
+/// - `1`/`true`/`on`: `HDR10 | HDR10_V2` (explicit legacy bit 17 opt-in)
+/// - `0`/`false`/`off`: `0` (explicit kill-switch)
+fn hdr10_flags() -> u64 {
+    hdr10_flags_from_env(guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref())
 }
 
-fn hdr10_from_env(val: Option<&str>) -> bool {
-    !matches!(val.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "false" | "off"))
+fn hdr10_flags_from_env(val: Option<&str>) -> u64 {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "off") => 0,
+        Some("1" | "true" | "on") => KOSM_HOST_OWNED_SCANOUT_HDR10 | KOSM_HOST_OWNED_SCANOUT_HDR10_V2,
+        _ => KOSM_HOST_OWNED_SCANOUT_HDR10_V2,
+    }
 }
 
 /// Maps a known Metal format to its matching export slot. RGhA carries linear scRGB.
@@ -905,10 +912,10 @@ pub fn start(
         display: modes.map(|_| display as DisplayFn),
         // The exporter owns its slots.
         owned_scanout_flags: if shows && own_texture.is_some() {
-            let hdr10 = hdr10_enabled();
+            let hdr10 = hdr10_flags();
             let zero_copy = own_iosurface.is_some() && crate::export::zero_copy_scanout_enabled();
             KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16
-                | (u64::from(hdr10) << 1)
+                | hdr10
                 | if zero_copy { KOSM_HOST_OWNED_SCANOUT_ZERO_COPY } else { 0 }
         } else {
             0
