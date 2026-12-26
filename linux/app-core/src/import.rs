@@ -155,6 +155,11 @@ fn machine_from(
         // Where a start moved a Windows machine's disk and card: its Windows boots from there.
         virtio_disk: carried.kind == Kind::Windows && carried.virtio_disk,
         virtio_net: carried.kind == Kind::Windows && carried.virtio_net,
+        // Older exports have no Hyper-V setting. Without NetKVM this is the one native
+        // adapter Windows can use, including for the start needed to leave a virtio disk.
+        netvsp: native
+            && carried.kind == Kind::Windows
+            && (carried.netvsp || (cfg!(target_arch = "x86_64") && !carried.virtio_net)),
         opencore,
         android_data,
         android_play: carried.android_play,

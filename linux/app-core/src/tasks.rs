@@ -203,6 +203,13 @@ pub fn status_looking(
     learn: bool,
 ) -> Status {
     let mut found = what_is_running(context, machine, before);
+    if learn
+        && found.state == State::Off
+        && !found.busy
+        && let Err(why) = crate::actions::clear_interrupted_setup(context, machine)
+    {
+        found.error = format!("{} {}", found.error, why.0).trim().to_owned();
+    }
     let folder = found.slot.map(|number| context.run_folder(Some(slots::number(number))));
     if found.state == State::Running
         && let Some(note) = folder.as_ref().and_then(|folder| read_note(folder))
@@ -285,7 +292,15 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
     let task = &tasks[&number];
     if !task_alive(context, task) {
         let died = if task_died(context, number, task) { TASK_DIED } else { "" };
-        let error = if task.error.is_empty() { died.to_owned() } else { task.error.clone() };
+        let error = if state == State::Off
+            && let Some(result) = crate::stopped::late_install_end(context, number, task)
+        {
+            result
+        } else if task.error.is_empty() {
+            died.to_owned()
+        } else {
+            task.error.clone()
+        };
         return Status { state, error, slot, qemu, ..Status::default() };
     }
     let state = match task.action.as_str() {

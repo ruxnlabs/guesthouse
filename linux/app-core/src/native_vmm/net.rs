@@ -3,41 +3,59 @@
 //! Windows keeps asking about.
 
 use super::{NativeForward, bool01, effective_mac};
+use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine};
 use crate::network::CONTROL_MAC;
 use crate::vm_args::VmPlan;
 use std::path::PathBuf;
 
-/// The make of a guest's network cards. Both go through the same net helper, so a guest may reach the
-/// same with either.
+/// The helper enforces the same network settings for all three cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Card {
     /// virtio's, which every Linux has a driver for, and a Windows that QEMU moved to it.
     Virtio,
     /// Our own on the Guesthouse-Bus, for a guest with our driver.
     BusNet,
+    /// Hyper-V's on the VMBus, with a driver in both Windows Setup and Windows itself.
+    NetVsp,
 }
 
+const NET_CARD_ENV: &str = "GUESTHOUSE_VMM_NET_CARD";
 const BUS_NET_QUEUES: u16 = 2;
 const BUS_NET_MTU: u16 = 32_768;
 /// A bridge's, and what a guest takes a virtio card for that names none.
 const USUAL_MTU: u16 = 1500;
 
+// The one-run override is only for installed guests. The adapter chosen for a new native
+// install must survive both a separate install task and later starts without that environment.
+fn wants_netvsp(machine: &Machine) -> bool {
+    cfg!(target_arch = "x86_64")
+        && machine.kind == Kind::Windows
+        && !machine.virtio_net
+        && (machine.netvsp || (!machine.installing && std::env::var(NET_CARD_ENV).as_deref() == Ok("netvsp")))
+}
+
 impl Card {
     /// A Windows machine's `virtio_net` says that its Windows has the driver. A plain machine's says which
     /// card QEMU gives it, and the other one there is Intel's, which `guesthouse-vmm` hasn't got.
-    pub(super) fn of(machine: &Machine, has_helper: bool) -> Self {
+    pub(super) fn of(machine: &Machine, has_helper: bool) -> Result<Self> {
+        if wants_netvsp(machine) {
+            if !has_helper {
+                return Err(Failure::new(crate::native_limits::NO_NETVSP_HELPER));
+            }
+            return Ok(Self::NetVsp);
+        }
         let no_driver = machine.kind == Kind::Windows && !machine.virtio_net;
-        // A virtio card has no network without the helper. Guesthouse-Net has one in `guesthouse-vmm` itself,
-        // for a machine started without a jail.
-        if no_driver || !has_helper { Self::BusNet } else { Self::Virtio }
+        // A virtio card has no network without the helper. Guesthouse-Net has one in `guesthouse-vmm` itself, for
+        // a machine started without a jail.
+        Ok(if no_driver || !has_helper { Self::BusNet } else { Self::Virtio })
     }
 
     /// The queue pairs and the MTU.
     pub(super) fn shape(self, bridged: bool) -> (u16, u16) {
         match self {
             Self::BusNet if !bridged => (BUS_NET_QUEUES, BUS_NET_MTU),
-            Self::BusNet | Self::Virtio => (1, USUAL_MTU),
+            Self::BusNet | Self::Virtio | Self::NetVsp => (1, USUAL_MTU),
         }
     }
 }
@@ -66,17 +84,18 @@ pub(super) fn arguments(
         words.push(("--link-net-helper-sock", sock.display().to_string()));
         words.push(("--link-net-mac", CONTROL_MAC.to_owned()));
     }
-    if card == Card::BusNet {
-        words.push(("--net-queues", queues.to_string()));
+    match card {
+        Card::BusNet => words.push(("--net-queues", queues.to_string())),
+        Card::NetVsp => words.push(("--net-card", "netvsp".to_owned())),
+        Card::Virtio => {}
     }
     words.push(("--net-host-loopback", bool01(false)));
     words
 }
 
-/// Why this machine would have no network on the native backend, if it wouldn't. Windows brings a driver
-/// for neither card, and without its network the start would wait for an agent it can't reach.
+/// Without a driver for the selected card the start would wait for an agent it can't reach.
 pub(crate) fn card_problem(machine: &Machine) -> Option<String> {
-    if machine.kind != Kind::Windows || machine.virtio_net {
+    if machine.kind != Kind::Windows || machine.virtio_net || wants_netvsp(machine) {
         return None;
     }
     let fix = if machine.installing {
@@ -85,7 +104,7 @@ pub(crate) fn card_problem(machine: &Machine) -> Option<String> {
         "Start this machine on the QEMU backend, which moves it to the virtio network card"
     };
     Some(format!(
-        "Windows has no driver for a network card of the native backend. {fix}, and then switch back."
+        "Windows has no driver for a network card enabled by default on the native backend. {fix}, and then switch back."
     ))
 }
 
@@ -159,11 +178,108 @@ mod tests {
         assert!(card_problem(&new).unwrap().contains("Install Windows on the QEMU"));
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn setup_and_the_first_boot_share_the_nvme_disk_tpm_and_hyper_v_card() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let secure = scratch.write("firmware/code-secure.fd", "secure firmware");
+        let bins = fake_binaries(&scratch);
+        let mut windows = Machine {
+            vmm_backend: crate::vmm_backend::VmmBackend::Native,
+            nvme: true,
+            tpm: true,
+            netvsp: true,
+            mac: "52:54:00:ab:cd:ef".into(),
+            ..machine(Kind::Windows, false)
+        };
+        let setup = Boot::Install { iso: "/w.iso".into(), answer: "/vm/answer.iso".into() };
+        for boot in [setup, Boot::Gpu] {
+            windows.installing = matches!(boot, Boot::Install { .. });
+            let plan = VmPlan::new(&context, &windows, boot, slots::first(), 0);
+            assert_eq!(card_problem(&windows), None);
+            assert!(Card::of(&windows, false).is_err());
+            let native = NativeVmmLaunchPlan::build(&plan, &windows, &bins).unwrap();
+            let args = &native.args;
+            assert_eq!(flag_value(args, "--guest"), Some("windows"));
+            assert_eq!(flag_values(args, "--disk"), ["/vm/disk.raw"]);
+            assert_eq!(flag_value(args, "--disk-controller"), Some("nvme"));
+            assert_eq!(flag_value(args, "--smm"), Some("on"));
+            assert_eq!(flag_value(args, "--code"), secure.to_str());
+            assert_eq!(flag_value(args, "--vars"), Some("/vm/vars.fd"));
+            assert!(flag_value(args, "--tpm-socket").is_some());
+            assert_eq!(flag_values(args, "--net-card"), ["netvsp"]);
+            assert_eq!(flag_value(args, "--mac"), Some(windows.mac.as_str()));
+            assert_eq!(flag_values(args, "--net-helper-sock").len(), 1);
+            assert!(native.forwards.iter().any(|f| f.guest_port == crate::network::GUEST_AGENT_PORT));
+            assert_eq!(native.gpupv.is_none(), windows.installing);
+            if windows.installing {
+                assert_eq!(flag_value(args, "--boot-order"), Some("hd,cd"));
+                assert_eq!(flag_values(args, "--cdrom"), ["/w.iso"]);
+                assert_eq!(flag_values(args, "--answer-disc"), ["/vm/answer.iso"]);
+            } else {
+                assert_eq!(flag_value(args, "--boot-order"), None);
+                assert_eq!(flag_value(args, "--cdrom"), None);
+                assert_eq!(flag_value(args, "--answer-disc"), None);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn netvsp_is_an_opt_in_only_for_installed_windows_without_virtio() {
+        // Change just the child process's environment. Other tests rely on the defaults.
+        if std::env::var(NET_CARD_ENV).as_deref() != Ok("netvsp") {
+            let test = std::thread::current();
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap()])
+                .env(NET_CARD_ENV, "netvsp")
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && output.contains("1 passed"), "{output}");
+            return;
+        }
+
+        let windows = machine(Kind::Windows, false);
+        assert_eq!(card_problem(&windows), None);
+        assert!(Card::of(&windows, false).unwrap_err().0.contains("guesthouse-bus-helper"));
+        let setup = Machine { installing: true, ..windows.clone() };
+        assert!(card_problem(&setup).unwrap().contains("Install Windows on the QEMU"));
+        assert_eq!(Card::of(&setup, true).unwrap(), Card::BusNet);
+        for other in [machine(Kind::Windows, true), machine(Kind::Linux, false), machine(Kind::Plain, false)]
+        {
+            assert_eq!(Card::of(&other, true).unwrap(), Card::Virtio);
+        }
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let bins = fake_binaries(&scratch);
+        for mode in [Mode::Nat, Mode::None, Mode::Bridged] {
+            let guest = Machine { network_mode: mode, ..windows.clone() };
+            let plan = VmPlan::new(&context, &guest, Boot::Gpu, slots::first(), 0);
+            let native = NativeVmmLaunchPlan::build(&plan, &guest, &bins).unwrap();
+            assert_eq!(flag_values(&native.args, "--net-card"), ["netvsp"]);
+            assert_eq!(flag_value(&native.args, "--mtu"), Some("1500"));
+            assert_eq!(flag_value(&native.args, "--net-queues"), None);
+            let bus = flag_value(&native.args, "--guesthouse-bus").unwrap();
+            assert!(!bus.split('+').any(|service| service == "net"));
+            assert_eq!(flag_values(&native.args, "--net-helper-sock").len(), 1);
+            let bridge = mode == Mode::Bridged;
+            assert_eq!(flag_value(&native.args, "--link-net-helper-sock").is_some(), bridge);
+            for helper in &native.helpers {
+                if matches!(helper.kind, NativeHelperKind::Net | NativeHelperKind::Bridge) {
+                    assert_eq!(flag_value(&helper.args, "--queues"), Some("1"));
+                }
+            }
+        }
+    }
+
     /// The card's network is the helper's, so without one it would be a card with a dead end.
     #[test]
     fn no_virtio_card_is_given_without_the_helper() {
         for kind in [Kind::Plain, Kind::Linux, Kind::Windows] {
-            assert_eq!(Card::of(&machine(kind, true), false), Card::BusNet);
+            assert_eq!(Card::of(&machine(kind, true), false).unwrap(), Card::BusNet);
         }
     }
 }

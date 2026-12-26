@@ -125,6 +125,24 @@ pub fn with_native_backend(scratch: &Scratch, context: &Context) -> PathBuf {
     name
 }
 
+/// Keep the environment of every other test unchanged, including those for the QEMU default.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn opted_in_to_native_windows() -> bool {
+    if std::env::var("GUESTHOUSE_VMM_WINDOWS_INSTALL").as_deref() == Ok("direct") {
+        assert!(crate::native_limits::direct_windows_install());
+        return true;
+    }
+    let run = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("GUESTHOUSE_VMM_WINDOWS_INSTALL", "direct")
+        .env_remove("GUESTHOUSE_VMM_BACKEND")
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && output.contains("1 passed"), "{output}");
+    false
+}
+
 /// A task program that does only `keep-log`, as a file without its size limit.
 pub const PRETEND_KEEPER: &str = "#!/bin/sh\n[ \"$1\" = keep-log ] && exec cat >> \"$2\"\nexit 1\n";
 

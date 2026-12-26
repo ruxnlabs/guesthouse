@@ -94,6 +94,7 @@ use identity::set_up_identity;
 pub(crate) use identity::will_stage;
 use identity_restart::restart_after_switch;
 use identity_switch::{new_vm_needed, stop_for_new_identity};
+pub(crate) use install::clear_interrupted_setup;
 pub use install::{
     INSTALL_STEPS, answer_disc_path, answer_file, install, install_step, make_answer_disc, wait_for_setup,
 };
@@ -289,6 +290,7 @@ fn wait_for_memory(task: &Task) {
 }
 
 pub fn start(task: &mut Task) -> Result<()> {
+    clear_interrupted_setup(task.context, &task.machine)?;
     if task.machine.kind == Kind::Linux {
         return ubuntu::start(task);
     }

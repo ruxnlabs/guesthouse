@@ -76,6 +76,17 @@ fn a_guest_that_takes_the_package_is_shown_nvidias_number_from_the_next_start() 
 }
 
 #[test]
+fn native_windows_can_prepare_the_render_adapter_even_when_qemu_cannot() {
+    let scratch = Scratch::new();
+    let mut rig = Rig::new(&scratch, false, &[STAGED]);
+    rig.machine.vmm_backend = crate::vmm_backend::VmmBackend::Native;
+    assert!(will_stage(&rig.context, &rig.machine).is_some());
+    assert_eq!(rig.boot(), "");
+    assert_eq!(rig.asked().len(), 1);
+    assert_eq!(shown_identity(&rig.context, &rig.machine), NVIDIA_RENDER);
+}
+
+#[test]
 fn an_amd_machine_gets_the_package_for_amds_number() {
     let scratch = Scratch::new();
     let rig = Rig::on_amd(&scratch, &["identity staged\r\n"]);

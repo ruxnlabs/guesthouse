@@ -470,7 +470,7 @@ impl NativeVmmLaunchPlan {
         };
 
         let is_bridged = guest_reach == GuestReach::Bridge;
-        let card = Card::of(machine, binaries.bus_helper.is_some());
+        let card = Card::of(machine, binaries.bus_helper.is_some())?;
         let forwards = allocate_native_forwards(plan, is_windows)?;
         // The VMM's own NAT lets a guest go anywhere, so without the helper it would break the
         // machine's network settings and not only its isolation. A guest that's to reach nothing
@@ -548,8 +548,7 @@ impl NativeVmmLaunchPlan {
             && (!audio_enabled || audio_sock.is_some())
             && (!fs_enabled || fs_sock.is_some());
         // "Start without a jail" is for a kernel that can't jail the machine. On any other it is jailed all
-        // the same, as with QEMU: each program then goes by what the kernel can do. Only the network helper
-        // may go without where there is a shared folder, and the row says so.
+        // the same, as with QEMU: each program then goes by what the kernel can do.
         let jail_off = machine.start_without_jail && (host.landlock_abi < JAIL_ABI || !host.seccomp);
         let jailed = helpers_cover_all && !jail_off;
         let require_sandbox = jailed && !machine.start_without_jail;
@@ -674,7 +673,9 @@ impl NativeVmmLaunchPlan {
             Boot::Install { iso, answer } => {
                 if !iso.is_empty() {
                     push("--cdrom", iso.clone());
-                    push("--boot-order", "cd,hd".to_owned());
+                    // The disk starts empty, so firmware falls through to the CD once. Setup
+                    // reboots in the same VMM, with the same boot order and a bootable disk.
+                    push("--boot-order", "hd,cd".to_owned());
                 }
                 push("--answer-disc", answer.display().to_string());
             }

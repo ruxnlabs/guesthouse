@@ -191,6 +191,9 @@ fn backend(dialog: &Dialog, windows: bool) -> NewBackendVm {
     let native = dialog.on_native();
     let note = match problem {
         Some(problem) => format!("{problem} This one runs on QEMU."),
+        None if native && windows && guesthouse_app_core::native_limits::direct_windows_install() => {
+            format!("{NATIVE_NOTE} Windows installs directly on it with the Hyper-V network card.")
+        }
         None if native && windows => format!("{NATIVE_NOTE} {NATIVE_WINDOWS_NOTE}"),
         None => if native { NATIVE_NOTE } else { QEMU_NOTE }.to_owned(),
     };

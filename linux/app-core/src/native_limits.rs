@@ -21,9 +21,10 @@ pub const NO_SNAPSHOTS: &str = "This disk can't hold snapshots, as it is not a f
 pub const NO_GROWING: &str = "This disk can't be made larger here, as it is not a file.";
 const NOT_THIS_KIND: &str = "The native backend runs no macOS or Android machines.";
 pub(crate) const NO_UBUNTU: &str = "The native backend doesn't run Ubuntu machines yet.";
-const NO_NEW_WINDOWS: &str = "Windows can't be installed on the native backend, as its setup has no driver \
-    for a network card there, and GUESTHOUSE_VMM_BACKEND keeps the install from running on QEMU. Make and \
-    install it without that, with --backend native.";
+const NO_NEW_WINDOWS: &str = "GUESTHOUSE_VMM_BACKEND keeps Windows Setup from running on QEMU. Make and \
+    install the machine without that variable, with --backend native.";
+pub(crate) const QEMU_SETUP: &str = "To make it on QEMU instead, unset GUESTHOUSE_VMM_WINDOWS_INSTALL and \
+    GUESTHOUSE_VMM_BACKEND, and use --backend qemu.";
 const NO_NVIDIA_LINUX: &str = "The native backend can't give a Linux machine an NVIDIA card yet.";
 const NO_AMD_LINUX: &str = "The native backend can't give a Linux machine its GPU in this build of Guesthouse: \
     guesthouse-virgl-worker was not found.";
@@ -31,6 +32,7 @@ const NOT_FROM_DRIVE: &str = "The native backend starts a machine from its disk 
     drive of this PC. guesthouse-vm set NAME system-drive none has it start from its image.";
 const NO_PROGRAM: &str =
     "The native backend is not in this build of Guesthouse: guesthouse-vmm was not found.";
+pub(crate) const NO_NETVSP_HELPER: &str = "The Hyper-V network card needs guesthouse-bus-helper.";
 
 /// Whether `disk`, one of the machine's, is raw and something else than a file, such as a drive of this
 /// PC's somebody wrote into the settings. One that is missing is somebody else's to say.
@@ -48,12 +50,24 @@ pub fn check_growing(machine: &Machine, disk: &str) -> Result<()> {
     if is_no_file(machine, disk) { Err(Failure::new(NO_GROWING)) } else { Ok(()) }
 }
 
-/// Whether a new machine of this kind can be made for the native backend. Windows' setup brings a driver for
-/// none of the backend's network cards, and a machine without its network never finishes one. So its install
-/// runs on QEMU, which it can't where the environment sends every start to the native backend.
+/// Only consulted when making a machine. The install task and later starts use the saved adapter,
+/// even if they were launched from a different environment.
+pub fn direct_windows_install() -> bool {
+    cfg!(target_arch = "x86_64") && std::env::var("GUESTHOUSE_VMM_WINDOWS_INSTALL").as_deref() == Ok("direct")
+}
+
+/// The default Windows install needs to start on QEMU before it can move.
 pub(crate) fn check_new(kind: Kind) -> Result<()> {
-    let only_native = VmmBackend::from_env() == Some(VmmBackend::Native);
-    if kind == Kind::Windows && only_native { Err(Failure::new(NO_NEW_WINDOWS)) } else { Ok(()) }
+    if kind != Kind::Windows {
+        return Ok(());
+    }
+    match (direct_windows_install(), VmmBackend::from_env()) {
+        (false, Some(VmmBackend::Native)) => Err(Failure::new(NO_NEW_WINDOWS)),
+        (true, Some(VmmBackend::Qemu | VmmBackend::Auto)) => Err(Failure::new(
+            "Unset GUESTHOUSE_VMM_BACKEND to install Windows directly on the native backend.",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Why a Linux machine would not start there with the GPU it is to have. Its start fails then, and does not
@@ -125,6 +139,9 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
         check_vcpus(machine.cores)?;
     }
     let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
+    if machine.netvsp && !machine.virtio_net && native.bus_helper.is_none() {
+        return Err(Failure::new(NO_NETVSP_HELPER));
+    }
     if let Some(problem) = linux_gpu_problem(context, machine, &native) {
         return Err(Failure::new(problem));
     }

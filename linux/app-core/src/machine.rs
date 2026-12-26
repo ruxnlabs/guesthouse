@@ -239,6 +239,10 @@ pub struct Machine {
     /// it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub virtio_net: bool,
+    /// Keep the native Hyper-V adapter available even across a switch to QEMU. Older builds
+    /// cannot read a machine with this setting, so only write it when needed.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub netvsp: bool,
     /// The first NIC's. Empty is QEMU's default, which older machines keep until told otherwise.
     #[serde(default)]
     pub mac: String,
@@ -452,6 +456,7 @@ impl Machine {
             network_mode: Mode::Nat,
             passt: false,
             virtio_net: false,
+            netvsp: false,
             mac: String::new(),
             bridge: default_bridge(),
             only_through: String::new(),
@@ -828,12 +833,13 @@ pub(crate) fn names_in(folder: &Path) -> std::io::Result<Vec<String>> {
 }
 
 /// Fields a machine has from how it's made, which settings chosen before it's made don't replace.
-const MADE_FIELDS: [&str; 11] = [
+const MADE_FIELDS: [&str; 12] = [
     "name",
     "disk",
     "vars",
     "iso",
     "installing",
+    "netvsp",
     "windows_server",
     "kind",
     "opencore",

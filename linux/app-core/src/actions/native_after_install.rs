@@ -1,5 +1,5 @@
-//! The end of an install of Windows made for the native backend. Setup has no driver for a network card
-//! there, and nor has the Windows it leaves. The first start on QEMU puts the driver in. So the install runs
+//! The end of a QEMU install of Windows made for the native backend. Setup has no virtio network
+//! driver. The first start on QEMU puts the driver in. So the default install runs
 //! on QEMU up to and with that start, with the disk on NVMe, which both backends have, and then this shuts
 //! Windows down, writes its disk again and starts it on the native backend.
 //!

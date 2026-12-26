@@ -317,7 +317,7 @@ pub struct Extras {
     /// Folders Defender's real-time scanning leaves out, which the user turned on. Windows only.
     pub scan_exclusions: Vec<String>,
     /// What runs it. None is QEMU, unless `GUESTHOUSE_VMM_BACKEND` says that this program's machines are
-    /// the native backend's. Windows is installed on QEMU whatever this says, and moves at the install's end.
+    /// the native backend's. By default Windows moves there at the end of its QEMU install.
     pub backend: Option<VmmBackend>,
 }
 
@@ -361,15 +361,20 @@ pub fn create_with(context: &Context, new: &NewMachine, extras: &Extras) -> Resu
         return Err(Failure(problem));
     }
     extras.check_backend(new.kind)?;
+    let direct =
+        extras.is_native() && new.kind == Kind::Windows && crate::native_limits::direct_windows_install();
     let machine = Machine {
+        netvsp: direct,
         vram_gib: extras.vram_gib,
         windows_server: extras.windows_server.clone(),
         ..planned(context, new)
     };
     if extras.is_native() {
-        crate::native_limits::check_native(context, &machine)?;
+        crate::native_limits::check_native(context, &machine).map_err(|why| {
+            if direct { Failure(format!("{} {}", why.0, crate::native_limits::QEMU_SETUP)) } else { why }
+        })?;
     }
-    let native_now = extras.is_native() && new.kind != Kind::Windows;
+    let native_now = extras.is_native() && (new.kind != Kind::Windows || direct);
     let machine = if native_now { on_native(machine) } else { machine };
     let folder = context.paths.machines.join(&machine.id);
     if let Some(problem) = create_problems(context, new, &machine)?.into_iter().next() {
@@ -409,7 +414,7 @@ fn make_files(context: &Context, new: &NewMachine, machine: &Machine, extras: &E
     if machine.kind == Kind::Windows {
         write_access(context, machine, &new.access)?;
         crate::lean::write_lean(context, machine, extras.lean)?;
-        if extras.is_native() {
+        if extras.is_native() && !machine.netvsp {
             crate::made_for_native::keep(context, machine)?;
         }
         crate::scan_exclusions::write_exclusions(context, machine, &extras.scan_exclusions)?;

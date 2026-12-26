@@ -16,6 +16,7 @@ use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::qemu_sets_identity;
 use crate::log::write_log;
 use crate::machine::Machine;
+use crate::vmm_backend::runs_native;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -59,6 +60,11 @@ fn script_id(script: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// The native launch plan always takes the render adapter's vendor and device IDs.
+fn can_set_identity(context: &Context, machine: &Machine) -> bool {
+    runs_native(machine) || qemu_sets_identity(&context.paths.qemu)
+}
+
 /// Whether this machine's next boot will ask Windows to write the package for its maker's number,
 /// from what the state files and the scripts say now. The same checks `set_up` makes, in the same
 /// order, and the cheap ones first as this is asked at every start: the QEMU is only asked about a
@@ -71,7 +77,7 @@ pub(crate) fn will_stage(context: &Context, machine: &Machine) -> Option<String>
         return None;
     }
     let id = script_id(&guest_script(context, SCRIPT).ok()?);
-    if state.failed_script == id || !qemu_sets_identity(&context.paths.qemu) {
+    if state.failed_script == id || !can_set_identity(context, machine) {
         return None;
     }
     Some(if state.failed_checks == 0 { id } else { format!("{id}:try-{}", state.failed_checks + 1) })
@@ -117,7 +123,7 @@ fn set_up(task: &Task) -> Result<()> {
     }
     let maker = maker_name(&task.machine);
     task.step(&format!("Preparing {maker}'s vendor ID"));
-    if !qemu_sets_identity(&task.context.paths.qemu) {
+    if !can_set_identity(task.context, &task.machine) {
         state.reason = qemu_without(maker);
         return write_state(task.context, &task.machine, &state);
     }
