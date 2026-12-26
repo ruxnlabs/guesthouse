@@ -445,16 +445,16 @@ static uint32_t render_stage_mask(void)
 		: (KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT);
 }
 
-static bool pass_barriers_forced(void)
+static bool pass_barriers_disabled(void)
 {
-	static int on = -1;
+	static int off = -1;
 
-	if (on < 0) {
+	if (off < 0) {
 		char v[4];
 
-		on = (GetEnvironmentVariableA("RUXN_KOSM_PASS_BARRIERS", v, sizeof(v)) == 1 && v[0] == '1');
+		off = (GetEnvironmentVariableA("RUXN_KOSM_PASS_BARRIERS", v, sizeof(v)) == 1 && v[0] == '0');
 	}
-	return on != 0;
+	return off != 0;
 }
 
 static const uint32_t k_compute_stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT;
@@ -710,11 +710,11 @@ static void end_encoding_cb_locked(struct wm_kosm_cb *cb, struct wm_kosm_enc *e,
 	e->ended = true;
 	if (cb->open_encoder == encoder)
 		cb->open_encoder = 0;
-	// Intra-CB inter-encoder dependencies are tracked by DXMT's MTLFence
-	// updateFence/waitForFence (both D3D11 FenceSet and D3D12 command queue).
-	// Emitting blanket KOSM_BARRIER_QUEUE_STAGES on every pass drains Apple
-	// Silicon TBDR and disables host rp_merge; keep opt-in for diagnostics.
-	if (pass_barriers_forced()) {
+	// Keep intra-CB inter-encoder barriers enabled by default: ruxnd3d12
+	// relies on Metal's tracked hazards across compute/blit/render encoders
+	// without emitting MTLFence on every D3D12 barrier. Allow opt-out via
+	// RUXN_KOSM_PASS_BARRIERS=0 for diagnostics.
+	if (!pass_barriers_disabled()) {
 		if (e->kind == 0) {
 			uint32_t rs = render_stage_mask();
 			cb->pending_for_render |= rs;

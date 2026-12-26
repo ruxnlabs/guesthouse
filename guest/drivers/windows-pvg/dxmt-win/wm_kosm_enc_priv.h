@@ -13,7 +13,6 @@
 #define MAX_INLINE_RECS_INIT     32u
 #define MAX_SYNC_RECS_INIT       16u
 #define WM_KOSM_CB_MAX_SURFACES  16u
-#define WM_KOSM_BLIT_TRACK_MAX   16u
 
 struct kosm_stream_chunk {
 	uint32_t region;
@@ -92,9 +91,6 @@ struct wm_kosm_enc {
 	uint32_t op_count;
 	uint32_t sub_ops;
 	uint32_t multi_ops;	// prepares among them, which need no order
-	uint32_t blit_written[WM_KOSM_BLIT_TRACK_MAX];
-	uint8_t blit_written_count;
-	bool blit_written_overflow;
 	bool compute_had_barrier;
 
 	uint32_t rt_formats[KOSM_MAX_COLOR];

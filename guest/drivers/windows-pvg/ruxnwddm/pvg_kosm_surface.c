@@ -36,7 +36,7 @@ BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a)
 BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a)
 {
 	return kosm_fp16_scanout(a) && a->kosm->helper_version >= ((1u << 16) | 12u) &&
-	       (a->kosm->dev->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+	       (a->kosm->dev->caps.features & (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2));
 }
 
 ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a)

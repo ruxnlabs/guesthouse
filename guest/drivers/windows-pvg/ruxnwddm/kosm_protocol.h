@@ -375,6 +375,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * pixels arg zero is SDR (G22 P709); arg one is ST 2084 with BT.2020 RGB.
  * BGRA8 SDR and FP16 linear scRGB retain the original arg zero. */
 #define KOSM_FEATURE_SURFACE_HDR10     (1u << 17)
+#define KOSM_FEATURE_SURFACE_HDR10_V2  (1u << 28)
 #define KOSM_SHOW_PQ                   (1u << 0)
 /* K_SHOW arg bit 1: record is struct kosm_k_show_wait, carrying a producer
  * queue commit that the display export waits for on the GPU. */

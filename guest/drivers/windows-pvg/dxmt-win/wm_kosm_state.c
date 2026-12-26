@@ -106,10 +106,7 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 		if (wm_kosm_ring_write(&cm, sizeof(cm))) {
 			wm_kosm_publish();
 			done_cno = cno;
-			// Uploads already copied CPU bytes into the staging slab/region
-			// and defer retirement until done_cno; only readbacks must wait.
-			if (!to_texture)
-				wm_kosm_wait_queue(cno, 10000000000ULL);
+			wm_kosm_wait_queue(cno, 10000000000ULL);
 		}
 		wm_kosm_stream_chunk_retire(sreg, soff, scap, done_cno);
 	}
@@ -530,7 +527,6 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 	}
 	if (ordered_views_refused(fs, info->raster_sample_count, err_out))
 		return 0;
-	wm_kosm_note_mesh_used();
 	uint32_t arg = KOSM_PL_WRITE_MASK;
 	if (info->logic_operation_enabled && info->alpha_to_coverage_enabled)
 		arg |= KOSM_PL_ALPHA_TO_COVERAGE;

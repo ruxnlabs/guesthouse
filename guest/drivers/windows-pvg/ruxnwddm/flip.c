@@ -424,11 +424,16 @@ static void notify_modes_changed(RUXNWDDM_ADAPTER *a)
 	a->flip.resize_height = requested.height;
 	a->flip.resize_hz = requested.refresh_hz;
 	InterlockedExchange(&a->flip.monitor_pending, 1);
-	RtlZeroMemory(&child_status, sizeof(child_status));
-	child_status.Type = StatusConnection;
-	child_status.ChildUid = RUXNWDDM_TARGET_ID;
-	child_status.HotPlug.Connected = TRUE;
-	a->dxgk.DxgkCbIndicateChildStatus(a->dxgk.DeviceHandle, &child_status);
+	if (ruxnwddm_hdr_timings && a->dxgk.DxgkCbIndicateConnectorChange) {
+		ruxnwddm_queue_connection_change(a, 8, FALSE);
+		ruxnwddm_queue_connection_change(a, 10, TRUE);
+	} else {
+		RtlZeroMemory(&child_status, sizeof(child_status));
+		child_status.Type = StatusConnection;
+		child_status.ChildUid = RUXNWDDM_TARGET_ID;
+		child_status.HotPlug.Connected = TRUE;
+		a->dxgk.DxgkCbIndicateChildStatus(a->dxgk.DeviceHandle, &child_status);
+	}
 	ruxnwddm_record_mode(&requested);
 }
 

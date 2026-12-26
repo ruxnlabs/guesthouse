@@ -117,7 +117,8 @@ __declspec(dllexport) BOOL WINAPI RuxnSurfaceHdr10(void)
 {
 	const struct kosm_device_page *dp = wm_kosm_device_page();
 
-	return dp && wm_kosm_version() >= 0x1000cu && (dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+	return dp && wm_kosm_version() >= 0x1000cu &&
+	       (dp->caps.features & (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2));
 }
 
 static ULONG storage_flag(uint32_t format)

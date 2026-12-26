@@ -270,6 +270,11 @@ static HRESULT answer_caps12(const UMD12_ADAPTER *adapter, const D3D12DDIARG_GET
 		break;
 	}
 	case D3D12DDICAPS_TYPE_SHADER: {
+		if (args->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0084)) {
+			D3D12DDI_SHADER_CAPS_0084 *c = args->pData;
+
+			c->AtomicInt64OnDescriptorHeapResource = atomic64_reported();
+		}
 		if (args->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0082)) {
 			D3D12DDI_SHADER_CAPS_0082 *c = args->pData;
 

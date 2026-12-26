@@ -226,6 +226,8 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 	InterlockedExchange(&a->hotplug_connected, 1);
 	InterlockedExchange(&a->modes_dirty, 0);
 	InterlockedExchange(&a->adopt_preferred, 0);
+	a->conn_head = a->conn_tail = a->conn_reported = 0;
+	a->hpd_enabled = FALSE;
 	KeInitializeSpinLock(&a->va_map.lock);
 	ruxnwddm_fence_init(a);
 	status = pvg_start(a->pvg);

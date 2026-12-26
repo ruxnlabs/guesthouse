@@ -82,37 +82,15 @@ static const struct wmtcmd_base *copy_run(const struct wmtcmd_base *cmd, struct 
 	return cmd;
 }
 
-static bool blit_was_written(const struct wm_kosm_enc *e, uint32_t id)
-{
-	if (!id)
-		return false;
-	if (e->blit_written_overflow)
-		return true;
-	for (unsigned i = 0; i < e->blit_written_count; i++) {
-		if (e->blit_written[i] == id)
-			return true;
-	}
-	return false;
-}
-
 static void blit_hazard_sync(struct wm_kosm_enc *e, uint32_t r0, uint32_t w0)
 {
-	if (e->sub_ops > 0 && (blit_was_written(e, r0) || blit_was_written(e, w0))) {
+	(void)r0;
+	(void)w0;
+	// Placed D3D12 resources can alias the same heap under distinct handles,
+	// and consecutive blits can form WAR hazards; keep encoder-stage sync.
+	if (e->sub_ops > 0)
 		wm_kosm_emit_barrier(e->cb, KOSM_BARRIER_ENCODER_STAGES,
 				     KOSM_MTL_STAGE_BLIT, KOSM_MTL_STAGE_BLIT);
-		e->blit_written_count = 0;
-		e->blit_written_overflow = false;
-	}
-	if (!w0)
-		return;
-	for (unsigned i = 0; i < e->blit_written_count; i++) {
-		if (e->blit_written[i] == w0)
-			return;
-	}
-	if (e->blit_written_count < WM_KOSM_BLIT_TRACK_MAX)
-		e->blit_written[e->blit_written_count++] = w0;
-	else
-		e->blit_written_overflow = true;
 }
 
 static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
@@ -385,8 +363,6 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		e->cs_dirty = true;
 		e->has_pipeline = false;
 		e->sub_ops = 0;
-		e->blit_written_count = 0;
-		e->blit_written_overflow = false;
 		break;
 	}
 	case WMTBlitCommandResolveCounters: {
@@ -434,8 +410,6 @@ static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const st
 		e->cs_dirty = true;
 		e->has_pipeline = false;
 		e->sub_ops++;
-		e->blit_written_count = 0;
-		e->blit_written_overflow = false;
 		break;
 	}
 	default:
