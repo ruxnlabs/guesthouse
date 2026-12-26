@@ -11,6 +11,7 @@
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
+#include <linux/list.h>
 #include <linux/pci.h>
 #include <linux/semaphore.h>
 #include <linux/wait.h>
@@ -43,12 +44,15 @@ struct nvf_file {
 	bool armed;
 	unsigned int armed_at;
 	bool arm_refused; /* the device doesn't watch this file: POLL and the timer, see nvf_poll() */
+	struct uvm_space *space; /* of a file of UVM's */
 };
 
 struct nvf_map {
 	refcount_t refs;
 	u64 off, len, addr;
 	int uvm;
+	struct list_head kept; /* and tries: see uvm_unmap() */
+	int tries;
 };
 
 struct nvf_state {
@@ -118,8 +122,12 @@ long rm_ioctl(struct nvf_file *nf, unsigned int cmd, unsigned long arg);
 
 /* uvm.c */
 long uvm_ioctl(struct nvf_file *nf, unsigned int cmd, unsigned long arg);
-int uvm_process_join(void);
-void uvm_process_leave(int place);
+int uvm_process_join(struct nvf_file *nf);
+void uvm_addresses_take(u64 at, u64 len);
+void uvm_addresses_give(u64 at, u64 len);
+void uvm_map_closed(struct vm_area_struct *vma, struct nvf_map *m);
+int uvm_file_opened(struct nvf_file *nf);
+void uvm_file_closed(struct nvf_file *nf);
 
 /* show.c */
 long show_ioctl(struct nvf_file *nf, unsigned int cmd, unsigned long arg);
@@ -127,6 +135,7 @@ void show_file_closed(struct nvf_file *nf);
 void show_kernel_claim(void);
 
 /* files.c */
+int map_unmap(struct nvf_map *m);
 extern const struct file_operations nvf_fops;
 enum hrtimer_restart poll_tick(struct hrtimer *t);
 irqreturn_t nvf_wake_irq(int irq, void *unused);
