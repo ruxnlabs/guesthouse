@@ -134,7 +134,7 @@ impl PciSlotPlan {
             None
         };
 
-        let link_net_bdf = if cfg.link_net_helper_sock.is_some() {
+        let link_net_bdf = if cfg.link_net_helper_sock.is_some() && on_pci {
             Some(alloc_preferred(&mut used_mask, LINK_NET_SLOT)?)
         } else {
             None

@@ -17,7 +17,9 @@ pub mod gpupv;
 pub mod gpupv_ids;
 #[cfg(windows)]
 pub mod gpupv_windows;
+pub mod hvsock;
 pub mod log_writer;
+pub mod netvsp;
 pub mod pl011;
 pub mod pl031;
 pub mod ramfb;

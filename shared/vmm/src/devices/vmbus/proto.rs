@@ -7,7 +7,7 @@ use super::gpadl::read_words;
 use super::ring::Rings;
 use super::synic::*;
 use super::{
-    Binding, Bus, VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE, VMBUS_CHANNEL_NAMED_PIPE_MODE, VmbusBridge,
+    Binding, Bus, VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE, VMBUS_SOCKET_FLAGS, VmbusBridge,
     VmbusChannelConfig, VmbusGuid, VmmError,
 };
 
@@ -106,10 +106,13 @@ pub(super) fn called_offer(relid: u32, endpoint: VmbusGuid, cfg: VmbusChannelCon
     offer_socket(relid, endpoint, cfg, user_data)
 }
 
-fn offer_socket(relid: u32, endpoint: VmbusGuid, cfg: VmbusChannelConfig, user_data: [u8; 120]) -> Vec<u8> {
-    const SOCKET: u16 = 0x2000;
-    let flags = SOCKET | VMBUS_CHANNEL_NAMED_PIPE_MODE | 1;
-    offer_with(relid, VmbusChannelConfig { instance_id: endpoint, user_data, ..cfg }, flags)
+pub(super) fn offer_socket(
+    relid: u32,
+    endpoint: VmbusGuid,
+    cfg: VmbusChannelConfig,
+    user_data: [u8; 120],
+) -> Vec<u8> {
+    offer_with(relid, VmbusChannelConfig { instance_id: endpoint, user_data, ..cfg }, VMBUS_SOCKET_FLAGS)
 }
 
 fn offer_with(relid: u32, cfg: VmbusChannelConfig, flags: u16) -> Vec<u8> {
@@ -125,10 +128,6 @@ fn offer_with(relid: u32, cfg: VmbusChannelConfig, flags: u16) -> Vec<u8> {
     msg.extend([0, 0, 1, 0]); // no monitor, dedicated interrupt
     msg.extend(relid.to_le_bytes());
     msg
-}
-
-pub(super) fn rescind_offer(relid: u32) -> Vec<u8> {
-    message(RESCIND, &[relid])
 }
 
 #[derive(Clone, Copy)]
@@ -147,18 +146,24 @@ impl Bus {
     /// tell when it takes messages again, so somebody has to try later. After [`VmmError::Busy`] it does tell.
     #[must_use]
     pub fn drain(&mut self, synic: &dyn SynicBackend) -> bool {
-        while let Some((vp, msg)) = self.pending.front() {
+        let was_full = self.pending.len() >= MAX_PENDING;
+        let masked = loop {
+            self.queue_revocations();
+            let Some((vp, msg)) = self.pending.front() else { break false };
             match synic.post_message(*vp, VMBUS_MESSAGE_SINT, HV_MESSAGE_TYPE_VMBUS, msg) {
-                Err(VmmError::Busy) => return false,
-                Err(VmmError::NoDevice) => return true,
+                Err(VmmError::Busy) => break false,
+                Err(VmmError::NoDevice) => break true,
                 _ => drop(self.pending.pop_front()),
             }
+        };
+        if was_full && self.pending.len() < MAX_PENDING {
+            self.dynamic.wake();
         }
-        false
+        masked
     }
 
     pub(super) fn offered(&self, relid: u32) -> bool {
-        self.offers.get(relid.wrapping_sub(1) as usize).is_some_and(|o| o.offered)
+        self.offer(relid).is_some_and(|o| o.offered)
     }
 
     fn initiate(&mut self, connection: u32, msg: &[u8], num_vcpus: u32) -> Result<(), u16> {
@@ -217,12 +222,13 @@ impl Bus {
         if !self.offered(relid) || vp >= num_vcpus {
             return Err(VmmError::bad_argument("invalid VMBus relid or VP"));
         }
-        let offer = &mut self.offers[(relid - 1) as usize];
+        let offer = self.offer(relid).ok_or(VmmError::NoDevice)?;
         if offer.open.is_some() || offer.rescinded {
             return Err(VmmError::Busy);
         }
         let list = self.gpadls.get(relid, gpadl).ok_or(VmmError::NoDevice)?;
-        let rings = Rings::new(list, le32(msg, 24) as usize)?;
+        let data = super::data::Buffers::new(self.gpadls.ready(), relid, gpadl);
+        let rings = Rings::new(list, le32(msg, 24) as usize, data)?;
         let request = OpenRequest {
             relid,
             open_id: le32(msg, 12),
@@ -232,14 +238,16 @@ impl Bus {
             late: self.late.clone(),
             user_data: msg[28..148].try_into().unwrap(),
         };
-        offer.open = Some(Binding::open(
+        let device = offer.device.clone();
+        let binding = Binding::open(
             request,
             rings,
-            offer.device.clone(),
+            device,
             bridge.synic.clone(),
             std::sync::Arc::downgrade(&bridge.bus),
             self.worker.as_ref(),
-        )?);
+        )?;
+        self.offer_mut(relid).unwrap().open = Some(binding);
         Ok(())
     }
 
@@ -276,7 +284,27 @@ impl Bus {
                     self.pending.push_back((vp, offer(i as u32 + 1, entry.device.config())));
                     entry.offered = true;
                 }
+                self.dynamic.enumerated = true;
+                self.dynamic.wake();
                 message(ALL_OFFERS_DELIVERED, &[])
+            }
+            CONNECT_SOCKET
+                if contact.version >= VMBUS_VERSION_WIN10
+                    && msg.len() >= 40
+                    && self.has_socket_provider() =>
+            {
+                let endpoint = VmbusGuid(msg[8..24].try_into().unwrap());
+                let service = VmbusGuid(msg[24..40].try_into().unwrap());
+                // RS5 added an optional silo GUID. This VM has only its parent, no containers.
+                let parent = msg.len() == 40 || (msg.len() >= 56 && msg[40..56] == [0; 16]);
+                if parent && self.connect_socket(service, endpoint) {
+                    // The offer itself completes a successful request.
+                    return Ok(());
+                }
+                if contact.version < VMBUS_VERSION_WIN10_V4_1 {
+                    return Err(HV_STATUS_ACCESS_DENIED);
+                }
+                refused(endpoint, service)
             }
             GPADL_HEADER | GPADL_BODY if msg.len() >= 16 => {
                 let handle = le32(msg, 12);
@@ -316,6 +344,19 @@ impl Bus {
             }
             CLOSE_CHANNEL | RELID_RELEASED | RESCIND if msg.len() >= 12 => {
                 let relid = le32(msg, 8);
+                if relid >= super::dynamic::FIRST {
+                    if kind == RELID_RELEASED {
+                        self.release_dynamic(relid);
+                    } else {
+                        if kind == CLOSE_CHANNEL
+                            && let Some(binding) = self.binding(relid)
+                        {
+                            binding.guest_closing();
+                        }
+                        self.revoke(relid);
+                    }
+                    return Ok(());
+                }
                 self.close(relid);
                 if kind != CLOSE_CHANNEL && self.offered(relid) {
                     let offer = &mut self.offers[(relid - 1) as usize];

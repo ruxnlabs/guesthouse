@@ -611,6 +611,12 @@ impl NativeVmmLaunchPlan {
         push("--acpi", bool01(is_windows));
         push("--smbios", "1".to_owned());
         push("--run-dir", run_dir.display().to_string());
+        if cfg!(target_arch = "x86_64")
+            && is_windows
+            && std::env::var("GUESTHOUSE_VMM_HVSOCK").as_deref() == Ok("1")
+        {
+            push("--hvsock", "1".to_owned());
+        }
         push("--cpus", plan.cores.to_string());
         push("--memory-mb", memory_mb(plan, machine).to_string());
 

@@ -90,6 +90,29 @@ Run `enable` first without confirmation. After reviewing the permissions, repeat
 - A Windows machine with `auto-snapshot` on takes a snapshot first at a start when a change that can leave Windows unable to come up is due, as the app's Start does. See [A snapshot before a risky start](#a-snapshot-before-a-risky-start).
 - `log` says where the log is and shows the end of it. The log is one file for every machine, so the lines aren't sorted by machine.
 
+### Trying Hyper-V sockets on Linux
+
+For a Windows machine using the native x86_64 VMM, set `GUESTHOUSE_VMM_HVSOCK=1` for one start. The default is off. This enables the transport for testing. The app still reaches the agent, clipboard and shared folder as before.
+
+```sh
+GUESTHOUSE_VMM_HVSOCK=1 guesthouse-vm start NAME
+```
+
+When running `guesthouse-vmm` directly, add `--hvsock 1` and give it a private `--run-dir` (mode `0700`). Keep Hyper-V enabled. The sockets work with `--no-net 1`. The VMM binds these Unix stream sockets in that folder with mode `0600` before entering its sandbox. Each accepts only peers running as the same user.
+
+| Socket | Service | Port | Who connects over VMBus |
+| --- | --- | ---: | --- |
+| `hv-agent.sock` | Agent | 8765 | Host to guest |
+| `hv-clipboard.sock` | Clipboard | 8766 | Host to guest |
+| `hv-session.sock` | Windows session helper | 18249 | Host to guest |
+| `hv-share.sock` | Windows Plan 9 share | 50001 | Guest to host |
+
+A Windows program uses `AF_HYPERV` with the port as eight hexadecimal digits followed by `-facb-11e6-bd58-64006a7986d3`. On Linux, connect to the Unix socket and exchange raw bytes. For the first three services start the guest listener first. For the share, connect the local server to `hv-share.sock` first, once per connection, then have the guest connect to `HV_GUID_PARENT`. The VMM refuses other services and share requests without a waiting server. A successful Unix connect only queues the local end. The application still has to check its peer before sending secrets.
+
+A machine accepts up to 32 simultaneous connections. Each Unix socket queues up to 32 more. Every service keeps at least four slots; host-initiated services allow at most four unopened or unreleased offers at once. Each service holds up to 32 live waiting peers before leaving further peers in the socket backlog, while closed waiting peers are dropped promptly. Waiting clients have no VMM timeout; the ten-second open timeout starts only once the VMM sends an offer to the guest, so host programs need a timeout on `connect` (such as `SO_SNDTIMEO` or a nonblocking connect). The VMM allows 60 seconds without progress for a blocked or half-closed stream. Paused time does not count. A guest restart disconnects existing and waiting clients. The [echo test](../shared/vmm/tests/hvsock/README.md) exercises both directions without a network card.
+
+**Check the full response before closing the write side.** Give each request and response a length or an explicit end marker. A Unix socket can report EOF even when Windows closed the channel without a FIN, a timeout expired or the guest restarted. Treat an early EOF as a failed transfer. The VMM logs the first missing guest FIN. For long commands, keep both directions open until the reply is complete.
+
 ## Pausing a machine
 
 ```

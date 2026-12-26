@@ -2,6 +2,9 @@
 //! A Linux host's network cards beside the first Guesthouse-Bus hub: virtio cards for a guest without Guesthouse-Net,
 //! and the private link's card, which is of the same make as the first one.
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod netvsp;
+
 use std::sync::Arc;
 
 use super::{MachineConfig, PciSlotPlan};
@@ -19,7 +22,7 @@ pub(super) fn add_virtio(
     mem: &Arc<GuestMemory>,
     irq_of: impl Fn(PciBdf) -> Arc<dyn IrqChip>,
 ) -> Result<Vec<Arc<HelperNetCard>>, String> {
-    if cfg.bus_net_active() {
+    if cfg.bus_net_active() || cfg.net_card == crate::machine::NetCard::HyperV {
         return Ok(Vec::new());
     }
     let first = (slots.net_bdf, &cfg.net_helper_sock, Some(cfg.mac), "--net-helper-sock");
@@ -150,5 +153,59 @@ mod tests {
         let refused = add_virtio(&cfg, &slots, &PciBus::new(), &mem, |_| Arc::new(FakeIrqSink::new()));
         let Err(why) = refused else { panic!("the machine would start without its network") };
         assert!(why.contains("--net-helper-sock /nowhere/net.sock"), "{why}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn netvsp_puts_both_cards_on_vmbus_without_a_gpu_or_pci_network_slots() {
+        use crate::arch::x86_64::{NoopSmiInjector, NoopSmmMemoryController};
+        use crate::devices::vmbus::VmbusDevice;
+        use crate::machine::linux_x86_64::{Q35HypervPlatformDeps, assemble_q35_platform};
+        use crate::mem::FakeStage2Mapper;
+        use crate::traits::FakeIoeventRegistry;
+
+        let folder = tempfile::tempdir().unwrap();
+        let (_first, first) = helper(folder.path(), "first.sock");
+        let (_link, link) = helper(folder.path(), "link.sock");
+        let cfg = MachineConfig {
+            run_dir: folder.path().to_path_buf(),
+            code_path: folder.path().join("code.fd"),
+            vars_path: folder.path().join("vars.fd"),
+            net_helper_sock: Some(first),
+            link_net_helper_sock: Some(link),
+            link_net_mac: Some(LINK_MAC),
+            net_card: crate::machine::NetCard::HyperV,
+            ..MachineConfig::default()
+        };
+        std::fs::write(&cfg.code_path, vec![0x90; 64 * 1024]).unwrap();
+        std::fs::write(&cfg.vars_path, vec![0xff; 32 * 1024]).unwrap();
+        cfg.validate().unwrap();
+        let platform = assemble_q35_platform(
+            &cfg,
+            Arc::new(GuestMemory::new_split(0, 3 << 30, 4 << 30, 16 << 20).unwrap()),
+            Arc::new(FakeIrqSink::new()),
+            Arc::new(FakeStage2Mapper::with_ipa_limit(1 << 48)),
+            Arc::new(FakeIoeventRegistry::new()),
+            Arc::new(|| 0),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+            None,
+            None,
+            false,
+            false,
+            Arc::new(NoopSmmMemoryController),
+            Arc::new(NoopSmiInjector),
+            Q35HypervPlatformDeps::for_test(None),
+        )
+        .unwrap();
+        assert!(platform.acpi_cfg.vmbus.is_some());
+        assert!(platform.gpupv_global.is_none());
+        assert!(platform.net_cards.is_empty());
+        assert!(platform.slot_plan.net_bdf.is_none() && platform.slot_plan.link_net_bdf.is_none());
+        assert_eq!(platform.netvsp.len(), 2);
+        let id = |i: usize| platform.netvsp[i].device().config().instance_id;
+        assert_ne!(id(0), id(1));
+        platform.start_hyperv_workers().unwrap();
+        platform.shutdown_hyperv_devices();
     }
 }

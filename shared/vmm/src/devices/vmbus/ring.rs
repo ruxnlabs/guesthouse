@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
+use super::data::Buffers;
 use super::gpadl::{Gpadl, PAGE};
 use super::proto::{le16, le32, le64};
 use super::{BufferRange, COMPLETION_REQUESTED, GpaRange, VmbusPacket, VmbusPacketKind, VmmError};
@@ -21,15 +22,16 @@ const FOOTER: usize = 8;
 const TRANSFER_PAGES: u16 = 7;
 // len8 is a u16. This limit is tighter than a multi-MiB allocation cap.
 const MAX_PACKET: usize = u16::MAX as usize * 8;
-const MAX_RANGES: usize = 256;
+pub(super) const MAX_RANGES: usize = 256;
 
 pub(super) struct Rings {
+    pub data: Buffers,
     pub from_guest: Ring,
     pub to_guest: Ring,
 }
 
 impl Rings {
-    pub fn new(list: Arc<Gpadl>, split: usize) -> Result<Self, VmmError> {
+    pub fn new(list: Arc<Gpadl>, split: usize, data: Buffers) -> Result<Self, VmmError> {
         let pages = list.ring_pages()?;
         if split < 2 || split > pages.saturating_sub(2) {
             return Err(VmmError::bad_argument("invalid VMBus downstream ring offset"));
@@ -40,7 +42,7 @@ impl Rings {
             ring.indices()?;
             ring.store(FEATURES, ring.load(FEATURES)? | FEAT_PENDING_SEND_SZ)?;
         }
-        Ok(Self { from_guest, to_guest })
+        Ok(Self { from_guest, to_guest, data })
     }
 }
 
@@ -75,6 +77,10 @@ fn invalid() -> VmmError {
 }
 
 impl Ring {
+    pub fn memory(&self) -> &super::GuestMemory {
+        &self.list.mem
+    }
+
     fn load(&self, field: usize) -> Result<u32, VmmError> {
         self.list.load(self.base + field)
     }
@@ -239,6 +245,18 @@ impl Ring {
         Ok(Some(indices))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.indices().is_ok_and(|indices| indices.used == 0)
+    }
+
+    pub fn used(&self) -> usize {
+        self.indices().map_or(0, |indices| indices.used)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.size
+    }
+
     pub fn can_send(&self, payload_len: usize) -> bool {
         self.packet_size(payload_len).and_then(|bytes| self.reserve(bytes)).is_ok_and(|i| i.is_some())
     }
@@ -251,7 +269,7 @@ impl Ring {
         transaction_id: u64,
         payload: &[u8],
     ) -> Result<Option<bool>, VmmError> {
-        self.send_with(kind as u16, flags, transaction_id, &[], payload)
+        self.send_with(kind as u16, flags, transaction_id, &[], payload, || Ok(()))
     }
 
     /// As [`Self::send`], a packet that tells of data in a buffer the guest has named `buffer`. The guest says
@@ -273,23 +291,25 @@ impl Ring {
             header.extend(range.len.to_le_bytes());
             header.extend(range.offset.to_le_bytes());
         }
-        self.send_with(TRANSFER_PAGES, COMPLETION_REQUESTED, transaction_id, &header, payload)
+        self.send_with(TRANSFER_PAGES, COMPLETION_REQUESTED, transaction_id, &header, payload, || Ok(()))
     }
 
     /// `extra` is the part of the packet's header after the descriptor, in whole qwords.
-    fn send_with(
+    pub fn send_with(
         &self,
         kind: u16,
         flags: u16,
         transaction_id: u64,
         extra: &[u8],
         payload: &[u8],
+        prepare: impl FnOnce() -> Result<(), VmmError>,
     ) -> Result<Option<bool>, VmmError> {
         let _dma = self.list.mem.begin_dma();
         let bytes = self.packet_size(extra.len() + payload.len())?;
         let Some(indices) = self.reserve(bytes)? else {
             return Ok(None);
         };
+        prepare()?;
         let old = indices.write;
         let padded = bytes - FOOTER;
         let mut descriptor = [0; DESCRIPTOR];

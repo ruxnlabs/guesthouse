@@ -163,6 +163,8 @@ pub(crate) fn assemble_q35_platform(
     // 6b. Optional Hyper-V VMBus bridge, `HvTimeSync`, GPU-PV IOMEM window, GPU-PV VMBus channels,
     //     and `gpupv-render` synthetic PCIe device — ALL deferred with zero worker threads pre-jail!
     let mut vmbus: Option<Arc<VmbusBridge>> = None;
+    let mut netvsp = Vec::new();
+    let mut hvsock = None;
     let mut timesync: Option<Arc<HvTimeSync>> = None;
     let mut gpupv_window: Option<Arc<GpupvIomemWindow>> = None;
     let mut gpupv_global: Option<Arc<GpupvChannelDevice>> = None;
@@ -258,6 +260,10 @@ pub(crate) fn assemble_q35_platform(
             gpupv_render = Some(render_dev);
         }
 
+        netvsp = net_cards::netvsp::attach(cfg, &bridge)?;
+        if cfg.hvsock {
+            hvsock = Some(hvsock::Hub::bind(&cfg.run_dir, bridge.clone())?);
+        }
         vmbus = Some(bridge);
         timesync = Some(ts);
     }
@@ -360,6 +366,8 @@ pub(crate) fn assemble_q35_platform(
         sound,
         guesthouse_bus,
         net_cards,
+        netvsp,
+        hvsock,
         link_bus,
         vmbus,
         timesync,
