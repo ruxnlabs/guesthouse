@@ -144,6 +144,59 @@ fn tcp_flags(frames: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[test]
+fn tcp_ingress_keeps_fixed_size_private_pool_buffer_without_shrinking() {
+    use crate::net::dhcp_dns::DNS_IPV6_ULA;
+    use guesthouse_bus_proto::net_tx_ring_offset;
+    let mut nat = Nat::new(false);
+    nat.engine.apply_test_overrides(vec![], Some(vec!["127.0.0.1:53".parse().unwrap()]));
+    let mut ack = nat.tcp_pkt(DNS_IPV6_ULA, DNS_PORT, 40_000, 0, 0x02);
+    nat.answers();
+    ack[TCP_FLAGS] = 0x10;
+
+    let pre = nat.engine.dev.take_pool_buf();
+    let expected_len = pre.len();
+    let expected_ptr = pre.as_ptr();
+    assert!(expected_len >= 2048);
+    nat.engine.dev.put_pool_buf(pre);
+
+    let ring = net_tx_ring_offset(0).unwrap();
+    let desc = GhNetDesc { data_len: ack.len() as u32, arena_next: 128, ..Default::default() };
+    let at = (ring + GH_NET_RING_DESC_OFF) as usize;
+    let entry = nat.shm.ptr_at(at, size_of::<GhNetDesc>()).unwrap();
+    let data = nat.shm.ptr_at(GH_NET_ARENAS_BASE_OFF as usize, ack.len()).unwrap();
+    // SAFETY: the first descriptor is aligned, both ranges are mapped, and the engine is idle.
+    unsafe {
+        std::ptr::write_volatile(entry.cast::<GhNetDesc>(), desc);
+        crate::shm::shm_write_bytes(data, &ack);
+    }
+    nat.shm.ring_hdr_at(ring as usize).head.store(1, Ordering::Release);
+    assert_eq!(nat.engine.drain_guest_tx_batch(), 1);
+    // Guest overwriting SHM after drain cannot tamper with the host-private ingress copy.
+    nat.shm.zero_range(GH_NET_ARENAS_BASE_OFF as usize, ack.len());
+    let (buf, len) = nat.engine.dev.ingress.front().unwrap();
+    assert_eq!(&buf[..*len], &ack[..]);
+    assert_eq!(buf.as_ptr(), expected_ptr);
+    assert_eq!(buf.len(), expected_len, "pooled buffer must not shrink to small frame length");
+
+    // smoltcp must see the exact frame length (`ack.len()`), never the full pooled buffer.
+    {
+        use smoltcp::phy::{Device, RxToken};
+        let (rx_token, _) = nat.engine.dev.receive(nat.engine.smol_now()).unwrap();
+        rx_token.consume(|slice| {
+            assert_eq!(slice.len(), ack.len(), "smoltcp must receive only the valid frame prefix");
+            assert_eq!(slice, &ack[..]);
+        });
+    }
+
+    // Returning `current_rx` on the next receive/clear recycles the buffer intact at full length.
+    nat.engine.dev.clear_ingress();
+    let recycled = nat.engine.dev.take_pool_buf();
+    assert_eq!(recycled.len(), expected_len);
+    nat.engine.dev.put_pool_buf(recycled);
+    let _ = expected_ptr;
+}
+
+#[test]
 fn an_ipv6_connection_to_the_host_or_a_link_is_never_opened() {
     // On Windows a listener on every address would have the firewall ask the person at the PC.
     let everywhere: IpAddr =

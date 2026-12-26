@@ -199,7 +199,7 @@ fn t_net_2_gso_limits_and_batch_segment_cap() {
     for bad_mss in [0u16, 1, (MIN_GSO_MSS - 1) as u16] {
         let res = segment_gso_frame(
             &small_frame,
-            TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: bad_mss },
+            TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: bad_mss, ..Default::default() },
             &mut seg_buf,
             |_| emitted += 1,
         );
@@ -212,7 +212,7 @@ fn t_net_2_gso_limits_and_batch_segment_cap() {
     let oversized_gso = build_tcpv4_superframe(too_many_payload);
     let res = segment_gso_frame(
         &oversized_gso,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: MIN_GSO_MSS as u16 },
+        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4, gso_size: MIN_GSO_MSS as u16, ..Default::default() },
         &mut seg_buf,
         |_| emitted += 1,
     );
@@ -222,7 +222,11 @@ fn t_net_2_gso_limits_and_batch_segment_cap() {
     // Both v4 and v6 GSO flags set simultaneously -> MalformedFrame.
     let res = segment_gso_frame(
         &small_frame,
-        TxFrameMeta { flags: GH_NET_DESC_F_GSO_TCPV4 | GH_NET_DESC_F_GSO_TCPV6, gso_size: 1460 },
+        TxFrameMeta {
+            flags: GH_NET_DESC_F_GSO_TCPV4 | GH_NET_DESC_F_GSO_TCPV6,
+            gso_size: 1460,
+            ..Default::default()
+        },
         &mut seg_buf,
         |_| emitted += 1,
     );

@@ -8,8 +8,9 @@
 //! `irq_pipe`, and send `RESET` / `PING` RPCs over the pre-connected Unix socket.
 
 use super::helper_proto::{
-    NET_HELLO_CLOCK, NET_REP_ERR, NET_REP_OK, NET_REQ_CLOCK, NET_REQ_HELLO, NetHelperRep, NetHelperReq,
-    recv_frame_timeout, reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe,
+    NET_HELLO_CLOCK, NET_HELLO_F_OMIT_TCP_TX_CSUM, NET_HELLO_NO_TCP_TX_CSUM, NET_REP_ERR, NET_REP_OK,
+    NET_REQ_CLOCK, NET_REQ_HELLO, NetHelperRep, NetHelperReq, poll_fd, recv_frame_timeout,
+    reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe,
 };
 use crate::HostCallbacks;
 use crate::os_poll::Poller;
@@ -35,6 +36,7 @@ pub(super) struct NetHelperClient {
     next_seq: u64,
     disconnected: bool,
     has_clock: bool,
+    rx_tcp_csum_omitted: bool,
 }
 
 impl NetHelperClient {
@@ -132,9 +134,19 @@ impl NetHelperClient {
                 next_seq: 1,
                 disconnected: false,
                 has_clock: rep.aux & NET_HELLO_CLOCK != 0,
+                rx_tcp_csum_omitted: rep.aux & NET_HELLO_NO_TCP_TX_CSUM != 0,
             }),
             NET_REP_ERR => {
                 let code = if rep.errno > 0 { rep.errno } else { libc::EIO };
+                if code == libc::EINVAL && (flags & NET_HELLO_F_OMIT_TCP_TX_CSUM) != 0 {
+                    // Wait for the legacy helper to close this pre-HELLO socket after tearing down
+                    // its pending slot so an immediate fallback reconnect cannot race `accept`.
+                    let mut sink = [0u8; 1];
+                    if poll_fd(sock.as_raw_fd(), libc::POLLIN, Duration::from_millis(100)).unwrap_or(false) {
+                        // SAFETY: non-blocking read into 1-byte stack buffer to observe peer EOF.
+                        let _ = unsafe { libc::read(sock.as_raw_fd(), sink.as_mut_ptr().cast(), 1) };
+                    }
+                }
                 Err(io::Error::from_raw_os_error(code))
             }
             other => Err(io::Error::new(
@@ -147,12 +159,18 @@ impl NetHelperClient {
     /// One without a helper, for a test that has the rings to itself.
     #[cfg(test)]
     pub(super) fn of_nobody() -> Self {
-        Self { sock: None, next_seq: 1, disconnected: true, has_clock: false }
+        Self { sock: None, next_seq: 1, disconnected: true, has_clock: false, rx_tcp_csum_omitted: false }
     }
 
     #[cfg(test)]
     pub(super) fn is_disconnected(&self) -> bool {
         self.disconnected
+    }
+
+    /// True when the helper explicitly confirmed in its HELLO reply (`NET_HELLO_NO_TCP_TX_CSUM`)
+    /// that it omits software TCP TX checksums on host->guest frames.
+    pub(super) fn rx_tcp_csum_omitted(&self) -> bool {
+        self.rx_tcp_csum_omitted
     }
 
     fn disconnect(&mut self) {
@@ -382,8 +400,13 @@ mod tests {
     fn old_helpers_get_no_clock_frames() {
         let (client, mut old) = UnixStream::pair().unwrap();
         old.set_nonblocking(true).unwrap();
-        let mut client =
-            NetHelperClient { sock: Some(client.into()), next_seq: 1, disconnected: false, has_clock: false };
+        let mut client = NetHelperClient {
+            sock: Some(client.into()),
+            next_seq: 1,
+            disconnected: false,
+            has_clock: false,
+            rx_tcp_csum_omitted: false,
+        };
         client.set_paused(true);
         client.set_paused(false);
         assert_eq!(old.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -436,6 +459,7 @@ mod tests {
             next_seq: 1,
             disconnected: false,
             has_clock: false,
+            rx_tcp_csum_omitted: false,
         };
         let before_rpc_fds = open_fd_count();
 

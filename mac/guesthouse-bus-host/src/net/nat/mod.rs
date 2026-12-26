@@ -315,7 +315,6 @@ pub(crate) struct NetEngine {
     pings_given_up: Arc<ping::GivenUp>,
 
     tx_scratch: Vec<u8>,
-    seg_scratch: Vec<u8>,
     dgram_scratch: Vec<u8>,
 }
 
@@ -527,7 +526,6 @@ impl NetEngine {
             #[cfg(windows)]
             pings_given_up: Arc::default(),
             tx_scratch: Vec::with_capacity(65_568),
-            seg_scratch: Vec::with_capacity(65_568),
             dgram_scratch: vec![0u8; 65_536],
         };
 
@@ -666,9 +664,13 @@ impl NetEngine {
             #[cfg(windows)]
             self.deliver_carried();
 
-            // 2. Drain guest TX rings directly into engine dispatch (clear cons_sleeping first).
-            self.tx_rings.as_ref().expect("tx_rings present").clear_tx_sleeping();
-            let drained_tx = self.drain_guest_tx_batch();
+            // 2. Drain guest TX rings while there is room for a full batch and the replies to it.
+            let drained_tx = if self.dev.takes_more_of_guest() {
+                self.tx_rings.as_ref().expect("tx_rings present").clear_tx_sleeping();
+                self.drain_guest_tx_batch()
+            } else {
+                0
+            };
 
             // 3. Single batched smoltcp ingress + egress poll for the entire drained batch.
             let now = self.smol_now();
@@ -715,8 +717,12 @@ impl NetEngine {
 
             // A download can keep the guest busy indefinitely. Look for answers, new connections
             // and a stop request even when there is no reason to sleep.
-            let busy = ((drained_tx > 0 || pumped) && self.has_immediate_tx_work())
-                || self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx();
+            let tx_or_rx_ready = if self.dev.takes_more_of_guest() {
+                self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx()
+            } else {
+                self.dev.tx_sink.can_drain_deferred_or_asks()
+            };
+            let busy = ((drained_tx > 0 || pumped) && self.has_immediate_tx_work()) || tx_or_rx_ready;
             if busy && now_std < next_poll {
                 continue;
             }
@@ -814,7 +820,7 @@ impl NetEngine {
         let now = self.smol_now();
         let smol_immediate = self.dev.tx_sink.has_space_for(self.mtu as usize + ETH_HLEN)
             && self.iface.poll_delay(now, &self.sockets).is_some_and(|d| d == SmolDuration::ZERO);
-        smol_immediate || !self.dev.ingress.is_empty()
+        smol_immediate || (!self.dev.ingress.is_empty() && self.dev.tx_sink.can_accept_rx_reply())
     }
 
     fn compute_wait_timeout(&mut self) -> Option<Duration> {

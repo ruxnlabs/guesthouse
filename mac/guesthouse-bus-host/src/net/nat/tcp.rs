@@ -931,6 +931,7 @@ impl NetEngine {
             }
             if self.tcp_tuples.get(&conn.tuple) == Some(&id) {
                 self.tcp_tuples.remove(&conn.tuple);
+                self.dev.tx_sink.sent_end.remove(&conn.tuple);
             }
             self.sockets.remove(conn.smol_handle);
         }

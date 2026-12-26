@@ -21,6 +21,7 @@ pub(super) fn add_virtio(
     bus: &PciBus,
     mem: &Arc<GuestMemory>,
     irq_of: impl Fn(PciBdf) -> Arc<dyn IrqChip>,
+    ioevent: &Arc<dyn IoeventRegistry>,
 ) -> Result<Vec<Arc<HelperNetCard>>, String> {
     if cfg.bus_net_active() || cfg.net_card == crate::machine::NetCard::HyperV {
         return Ok(Vec::new());
@@ -33,7 +34,8 @@ pub(super) fn add_virtio(
         let card = HelperNetCard::connect(&cfg.run_dir, helper, mac, cfg.mtu, cfg.net_host_loopback)
             .map_err(|e| format!("connect {flag} {}: {e}", helper.display()))?;
         let card = Arc::new(card);
-        let device = VirtioPciDevice::new(bdf, card.clone(), Arc::clone(mem), irq_of(bdf));
+        let device = VirtioPciDevice::new(bdf, card.clone(), Arc::clone(mem), irq_of(bdf))
+            .with_ioevent(Arc::clone(ioevent));
         bus.add_device(Arc::new(device))?;
         cards.push(card);
     }
@@ -99,7 +101,8 @@ mod tests {
         let slots = PciSlotPlan::from_config(cfg).unwrap();
         let bus = PciBus::new();
         let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, host_page_size()).unwrap());
-        let cards = add_virtio(cfg, &slots, &bus, &mem, |_| Arc::new(FakeIrqSink::new())).unwrap();
+        let ioevent: Arc<dyn IoeventRegistry> = Arc::new(crate::traits::FakeIoeventRegistry::new());
+        let cards = add_virtio(cfg, &slots, &bus, &mem, |_| Arc::new(FakeIrqSink::new()), &ioevent).unwrap();
         start(&cards).unwrap();
         (slots, bus, cards.len())
     }
@@ -150,7 +153,9 @@ mod tests {
             MachineConfig { net_helper_sock: Some("/nowhere/net.sock".into()), ..MachineConfig::default() };
         let slots = PciSlotPlan::from_config(&cfg).unwrap();
         let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, host_page_size()).unwrap());
-        let refused = add_virtio(&cfg, &slots, &PciBus::new(), &mem, |_| Arc::new(FakeIrqSink::new()));
+        let ioevent: Arc<dyn IoeventRegistry> = Arc::new(crate::traits::FakeIoeventRegistry::new());
+        let refused =
+            add_virtio(&cfg, &slots, &PciBus::new(), &mem, |_| Arc::new(FakeIrqSink::new()), &ioevent);
         let Err(why) = refused else { panic!("the machine would start without its network") };
         assert!(why.contains("--net-helper-sock /nowhere/net.sock"), "{why}");
     }

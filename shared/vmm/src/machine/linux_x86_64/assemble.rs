@@ -155,7 +155,8 @@ pub(crate) fn assemble_q35_platform(
     };
 
     // 6a. Network cards beside that hub.
-    let net_cards = net_cards::add_virtio(cfg, slot_plan, &pci_bus, &mem, |bdf| pci_irqs.for_device(bdf))?;
+    let net_cards =
+        net_cards::add_virtio(cfg, slot_plan, &pci_bus, &mem, |bdf| pci_irqs.for_device(bdf), &ioevent)?;
     let link_irq = |_| Arc::clone(&irq);
     let link_bus =
         net_cards::add_bus_link(cfg, slot_plan, &pci_bus, clock_offset, link_irq, &stage2, &ioevent)?;

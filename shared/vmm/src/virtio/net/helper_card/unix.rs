@@ -27,6 +27,10 @@ impl Wake {
         new_eventfd().map(Self)
     }
 
+    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+
     pub(crate) fn kick(&self) {
         // It can only fail with the count full, and then the thread is already due.
         let _ = (&self.0).write(&1u64.to_ne_bytes());

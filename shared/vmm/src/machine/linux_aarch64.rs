@@ -478,7 +478,7 @@ pub fn assemble_arm64_kvm_platform(
         None
     };
     let irq_of = |bdf| irqs.for_device(bdf);
-    let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of)?;
+    let net_cards = net_cards::add_virtio(cfg, slots, &pci_bus, &mem, irq_of, &deps.ioevent)?;
     let clock = deps.clock_offset.clone();
     let link_bus = net_cards::add_bus_link(cfg, slots, &pci_bus, clock, irq_of, &deps.stage2, &deps.ioevent)?;
     if cfg.nvfwd_sock.is_some() || cfg.virgl_sock.is_some() {

@@ -331,7 +331,6 @@ fn virtio_pci_serializes_concurrent_activate_reset_and_sets_needs_reset_on_failu
 
 #[test]
 fn intx_masks_pending_bits_and_clears_them_on_reset_or_msix_enable() {
-    use crate::gic::{FakeIrqSink, IrqEvent};
     let sink = Arc::new(FakeIrqSink::new());
     let irq = VirtioInterrupt::new(Arc::new(MsixState::new(2, 0, 0, 0, 32)), sink.clone(), 38, 1);
     let spi = |level| IrqEvent::Spi { intid: 38, level };
@@ -368,7 +367,6 @@ fn intx_masks_pending_bits_and_clears_them_on_reset_or_msix_enable() {
 
 #[test]
 fn intx_line_tracks_isr_during_concurrent_notifications_and_acknowledgements() {
-    use crate::gic::{FakeIrqSink, IrqEvent};
     let sink = Arc::new(FakeIrqSink::new());
     let irq = VirtioInterrupt::new(Arc::new(MsixState::new(2, 0, 0, 0, 32)), sink.clone(), 38, 1);
     let mut level = false;

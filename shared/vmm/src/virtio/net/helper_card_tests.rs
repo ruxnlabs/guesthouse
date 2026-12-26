@@ -104,7 +104,8 @@ fn frames_go_both_ways_whole_and_a_reset_card_works_again() {
 #[test]
 fn the_card_offers_nothing_the_helper_does_not_do() {
     let rig = Rig::new();
-    let known = VIRTIO_COMMON_FEATURES | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS;
+    // Bridged helpers never omit RX checksums, so GUEST_CSUM is not offered here.
+    let known = VIRTIO_COMMON_FEATURES | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS;
     assert_eq!(rig.card.device_features(), known);
     let mut mac = [0u8; 6];
     rig.card.read_config(0, &mut mac);
@@ -151,11 +152,17 @@ fn a_frame_waits_for_a_buffer_and_the_guest_is_not_asked_twice() {
 }
 
 /// Buffers outside the guest's memory, frames of no length a frame has, and buffers the wrong way round
-/// send nothing, and the card goes on with the next.
+/// send nothing, and the card goes on with the next without re-sending an earlier frame.
 #[test]
 fn a_chain_with_a_bad_buffer_is_answered_and_sends_nothing() {
     let rig = Rig::new();
     rig.driver_up();
+    // Seed `sending.frame` and `sending.len` with a valid frame first so an unreadable chain
+    // immediately afterward would resend it if `sending.len` were not cleared on read failure.
+    rig.send(1, &[7; 60]);
+    rig.lan_hears(&[7; 60]);
+    rig.wait_used(TX_QUEUE, 1);
+
     let bad = [
         (RAM_END - 20, 64, 0),
         (u64::MAX - 8, 64, 0),
@@ -165,12 +172,12 @@ fn a_chain_with_a_bad_buffer_is_answered_and_sends_nothing() {
         (BUFFERS, 12 + 13, 0),
         (BUFFERS, 64, VRING_DESC_F_WRITE),
     ];
-    for (count, (addr, len, flags)) in (1..).zip(bad) {
+    for (count, (addr, len, flags)) in (2..).zip(bad) {
         rig.describe(RINGS[1], 0, (addr, len, flags, 0));
         rig.offer(TX_QUEUE, count, 0);
         rig.wait_used(TX_QUEUE, count);
     }
-    let next = bad.len() as u16 + 1;
+    let next = bad.len() as u16 + 2;
     rig.send(next, &[9; 60]);
     rig.lan_hears(&[9; 60]);
 
@@ -289,4 +296,430 @@ fn a_silent_helper_holds_up_no_vcpu() {
         }
     }
     assert!(begin.elapsed() < Duration::from_millis(500), "{:?}", begin.elapsed());
+}
+
+#[test]
+fn helper_card_registers_and_unregisters_ioeventfds_across_reset_and_relocation() {
+    use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBus};
+    use crate::pci::ecam::PciEcamDevice;
+    use crate::traits::{FakeIoeventEntry, FakeIoeventRegistry, IoeventAddr, IoeventDataMatch};
+
+    let folder = tempfile::tempdir().unwrap();
+    let socket: PathBuf = folder.path().join("net.sock");
+    let (tap, _lan) = UnixDatagram::pair().unwrap();
+    let net = NetConfig { num_queues: 1, ..NetConfig::default() };
+    let helper = BoundNetHelper::bind_with_tap(
+        NetHelperConfig { socket_path: socket.clone(), net, bridge_interface: None },
+        tap.into(),
+    )
+    .unwrap();
+    let stop = helper.stop_handle();
+    let worker = thread::spawn(move || helper.run().unwrap());
+
+    let card = Arc::new(HelperNetCard::connect(folder.path(), &socket, MAC, 1500, false).unwrap());
+    let wake_fd = card.shared.wake.raw_fd();
+    let reg = Arc::new(FakeIoeventRegistry::new());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, host_page_size()).unwrap());
+    let bdf = PciBdf::new(0, 1, 0);
+    let dev = Arc::new(
+        VirtioPciDevice::new(bdf, card.clone(), mem, Arc::new(FakeIrqSink::new())).with_ioevent(reg.clone()),
+    );
+    let bus = Arc::new(PciBus::new());
+    bus.add_device(dev).unwrap();
+    let ecam = bus.ecam_device();
+    ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+    let bar4_ipa = bus.mapped_bar_ipa(bdf, 4).unwrap();
+    let bar4_rel = bar4_ipa - crate::layout::PCIE_MMIO64_BASE;
+    let mmio64 = bus.mmio64_device();
+
+    assert!(reg.entries().is_empty());
+    mmio64.write(bar4_rel + 0x08, 4, 1);
+    mmio64.write(bar4_rel + 0x0c, 4, 1);
+    mmio64.write(bar4_rel + STATUS, 1, DRIVER_OK);
+    assert_eq!(
+        reg.entries(),
+        vec![
+            FakeIoeventEntry {
+                fd: wake_fd,
+                addr: IoeventAddr::Mmio(bar4_ipa + 0x1000),
+                datamatch: IoeventDataMatch::Any,
+            },
+            FakeIoeventEntry {
+                fd: wake_fd,
+                addr: IoeventAddr::Mmio(bar4_ipa + 0x1004),
+                datamatch: IoeventDataMatch::Any,
+            },
+        ]
+    );
+
+    mmio64.write(bar4_rel + STATUS, 1, 0);
+    assert!(reg.entries().is_empty());
+
+    drop(mmio64);
+    drop(ecam);
+    drop(bus);
+    drop(card);
+    stop.stop();
+    worker.join().unwrap();
+}
+
+#[test]
+fn tx_csum_offload_completes_on_bridged_egress_and_rejects_bad_headers() {
+    let rig = Rig::new();
+    // Negotiate VIRTIO_F_VERSION_1 (bit 32) + VIRTIO_NET_F_CSUM (bit 0).
+    rig.write(STATUS, 1, 0);
+    for ring in RINGS {
+        rig.mem.write_bytes(ring, &[0; 0x3000]).unwrap();
+    }
+    rig.write(STATUS, 1, READY_FOR_FEATURES);
+    rig.write(0x08, 4, 0);
+    rig.write(0x0c, 4, VIRTIO_NET_F_CSUM);
+    rig.write(0x08, 4, 1);
+    rig.write(0x0c, 4, 1);
+    rig.write(STATUS, 1, FEATURES_OK);
+    for (queue, ring) in (0..).zip(RINGS) {
+        rig.write(0x16, 2, queue);
+        rig.write(0x18, 2, u64::from(SIZE));
+        for (register, at) in [(0x20, ring), (0x28, ring + AVAIL), (0x30, ring + USED)] {
+            rig.write(register, 8, at);
+        }
+        rig.write(0x1c, 2, 1);
+    }
+    rig.write(STATUS, 1, DRIVER_OK);
+
+    // Build a VirtIO NEEDS_CSUM IPv4 TCP frame: valid IPv4 header checksum + folded pseudo-header sum.
+    let fold = |mut s: u32| -> u16 {
+        while (s >> 16) != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        s as u16
+    };
+    let sum_words = |b: &[u8]| -> u32 {
+        b.as_chunks::<2>().0.iter().fold(0u32, |a, &c| a + u32::from(u16::from_be_bytes(c)))
+    };
+
+    let mut frame = vec![0u8; 14 + 20 + 24];
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    frame[14] = 0x45;
+    frame[16..18].copy_from_slice(&44u16.to_be_bytes());
+    frame[22] = 64;
+    frame[23] = 6; // TCP
+    frame[26..30].copy_from_slice(&[10, 0, 2, 15]);
+    frame[30..34].copy_from_slice(&[10, 0, 2, 2]);
+    let ip_csum = !fold(sum_words(&frame[14..34]));
+    frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+    frame[34..36].copy_from_slice(&12345u16.to_be_bytes());
+    frame[36..38].copy_from_slice(&80u16.to_be_bytes());
+    frame[46] = 0x50;
+    frame[54..58].copy_from_slice(b"test");
+    let tcp_pseudo = fold(sum_words(&frame[26..34]) + 6 + 24);
+    frame[50..52].copy_from_slice(&tcp_pseudo.to_be_bytes());
+
+    // 1. Out-of-bounds csum_start/csum_offset and bogus gso_size must be dropped before LAN.
+    let mut bad_hdr = [0u8; VIRTIO_NET_HDR_LEN];
+    bad_hdr[0] = super::super::VIRTIO_NET_HDR_F_NEEDS_CSUM;
+    bad_hdr[6..8].copy_from_slice(&50u16.to_le_bytes());
+    bad_hdr[8..10].copy_from_slice(&16u16.to_le_bytes()); // 50 + 16 + 2 > 58
+    let mut bad_buf = bad_hdr.to_vec();
+    bad_buf.extend_from_slice(&frame);
+    rig.mem.write_bytes(BUFFERS, &bad_buf).unwrap();
+    rig.describe(RINGS[1], 0, (BUFFERS, bad_buf.len() as u32, 0, 0));
+    rig.offer(TX_QUEUE, 1, 0);
+    rig.wait_used(TX_QUEUE, 1);
+
+    // 2. Valid outer NEEDS_CSUM frame leaves the bridged helper with valid TCP checksum at (34, 16).
+    let mut good_hdr = [0u8; VIRTIO_NET_HDR_LEN];
+    good_hdr[0] = super::super::VIRTIO_NET_HDR_F_NEEDS_CSUM | 0x80; // unknown flag bit ignored
+    good_hdr[6..8].copy_from_slice(&34u16.to_le_bytes());
+    good_hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+    let mut good_buf = good_hdr.to_vec();
+    good_buf.extend_from_slice(&frame);
+    rig.mem.write_bytes(BUFFERS, &good_buf).unwrap();
+    rig.describe(RINGS[1], 0, (BUFFERS, good_buf.len() as u32, 0, 0));
+    rig.offer(TX_QUEUE, 2, 0);
+    rig.wait_used(TX_QUEUE, 2);
+
+    let mut out = [0u8; 256];
+    let n = rig.lan.recv(&mut out).unwrap();
+    assert_eq!(n, frame.len());
+    assert_eq!(!fold(sum_words(&out[14..34])), 0, "IPv4 header checksum must remain valid");
+    assert_eq!(
+        !fold(sum_words(&out[26..34]) + 6 + 24 + sum_words(&out[34..58])),
+        0,
+        "TCP checksum must validate"
+    );
+
+    // 3. Encapsulated UDP/VXLAN-like frame whose NEEDS_CSUM targets an INNER checksum inside
+    // the UDP payload (csum_start != outer L4): completed at the exact guest-requested location.
+    let mut encap = vec![0u8; 14 + 20 + 8 + 20 + 24];
+    encap[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    encap[14] = 0x45;
+    encap[16..18].copy_from_slice(&72u16.to_be_bytes());
+    encap[22] = 64;
+    encap[23] = 17; // outer UDP
+    encap[26..30].copy_from_slice(&[10, 0, 2, 15]);
+    encap[30..34].copy_from_slice(&[10, 0, 2, 2]);
+    let ocsum = !fold(sum_words(&encap[14..34]));
+    encap[24..26].copy_from_slice(&ocsum.to_be_bytes());
+    encap[34..36].copy_from_slice(&4789u16.to_be_bytes());
+    encap[36..38].copy_from_slice(&4789u16.to_be_bytes());
+    encap[38..40].copy_from_slice(&52u16.to_be_bytes()); // outer UDP len
+    // Inner IPv4 + TCP starting at offset 42 (inner TCP at offset 62).
+    let iip = 42;
+    encap[iip] = 0x45;
+    encap[iip + 2..iip + 4].copy_from_slice(&44u16.to_be_bytes());
+    encap[iip + 9] = 6;
+    encap[iip + 12..iip + 16].copy_from_slice(&[172, 16, 1, 1]);
+    encap[iip + 16..iip + 20].copy_from_slice(&[172, 16, 1, 2]);
+    let icsum = !fold(sum_words(&encap[iip..iip + 20]));
+    encap[iip + 10..iip + 12].copy_from_slice(&icsum.to_be_bytes());
+    let itcp = iip + 20;
+    encap[itcp..itcp + 2].copy_from_slice(&40000u16.to_be_bytes());
+    encap[itcp + 2..itcp + 4].copy_from_slice(&80u16.to_be_bytes());
+    encap[itcp + 12] = 0x50;
+    encap[itcp + 20..itcp + 24].copy_from_slice(b"vxl!");
+    let inner_pseudo = fold(sum_words(&encap[iip + 12..iip + 20]) + 6 + 24);
+    encap[itcp + 16..itcp + 18].copy_from_slice(&inner_pseudo.to_be_bytes());
+
+    let mut encap_hdr = [0u8; VIRTIO_NET_HDR_LEN];
+    encap_hdr[0] = super::super::VIRTIO_NET_HDR_F_NEEDS_CSUM;
+    encap_hdr[6..8].copy_from_slice(&(itcp as u16).to_le_bytes());
+    encap_hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+    let mut encap_buf = encap_hdr.to_vec();
+    encap_buf.extend_from_slice(&encap);
+    rig.mem.write_bytes(BUFFERS, &encap_buf).unwrap();
+    rig.describe(RINGS[1], 0, (BUFFERS, encap_buf.len() as u32, 0, 0));
+    rig.offer(TX_QUEUE, 3, 0);
+    rig.wait_used(TX_QUEUE, 3);
+
+    let n = rig.lan.recv(&mut out).unwrap();
+    assert_eq!(n, encap.len());
+    assert_eq!(
+        !fold(sum_words(&out[iip + 12..iip + 20]) + 6 + 24 + sum_words(&out[itcp..itcp + 24])),
+        0,
+        "inner encapsulated TCP checksum must be completed at exact guest (csum_start, csum_offset)"
+    );
+    assert_eq!(
+        &out[40..42],
+        &[0, 0],
+        "outer UDP checksum must not be rewritten when csum_start targeted inner L4"
+    );
+}
+
+#[test]
+fn nat_rx_uses_needs_csum_with_pseudo_header_when_guest_csum_negotiated_and_completes_after_reset() {
+    use guesthouse_bus_host::{NetHelperServer, NetHostFwd};
+    use std::net::TcpStream;
+
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("nat.sock");
+    let net = NetConfig {
+        num_queues: 1,
+        host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 8080, udp: false }],
+        ..NetConfig::default()
+    };
+    let server =
+        NetHelperServer::start(NetHelperConfig { socket_path: socket.clone(), net, bridge_interface: None })
+            .unwrap();
+    let host_port = server.bound_hostfwd_ports()[0].0;
+    let card = HelperNetCard::connect(folder.path(), &socket, MAC, 1500, false).unwrap();
+    assert_ne!(
+        card.device_features() & VIRTIO_NET_F_GUEST_CSUM,
+        0,
+        "NAT card with helper confirmation must offer VIRTIO_NET_F_GUEST_CSUM"
+    );
+    let guest = Guest::new(card);
+
+    let bring_up = |with_guest_csum: bool| {
+        guest.write(STATUS, 1, 0);
+        for ring in RINGS {
+            guest.mem.write_bytes(ring, &[0; 0x3000]).unwrap();
+        }
+        guest.write(STATUS, 1, READY_FOR_FEATURES);
+        guest.write(0x08, 4, 0);
+        guest.write(0x0c, 4, if with_guest_csum { VIRTIO_NET_F_GUEST_CSUM } else { 0 });
+        guest.write(0x08, 4, 1);
+        guest.write(0x0c, 4, 1);
+        guest.write(STATUS, 1, FEATURES_OK);
+        for (queue, ring) in (0..).zip(RINGS) {
+            guest.write(0x16, 2, queue);
+            guest.write(0x18, 2, u64::from(SIZE));
+            for (register, at) in [(0x20, ring), (0x28, ring + AVAIL), (0x30, ring + USED)] {
+                guest.write(register, 8, at);
+            }
+            guest.write(0x1c, 2, 1);
+        }
+        guest.write(STATUS, 1, DRIVER_OK);
+    };
+
+    let verify_complete_v4_tcp_csum = |eth: &[u8]| {
+        let ihl = usize::from(eth[14] & 0x0f) * 4;
+        let ip_total = usize::from(u16::from_be_bytes([eth[16], eth[17]]));
+        let tcp = &eth[14 + ihl..14 + ip_total];
+        let mut sum = 0u32;
+        for &b in eth[26..34].as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes(b));
+        }
+        sum += 6 + tcp.len() as u32;
+        for &b in tcp.as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes(b));
+        }
+        if tcp.len() % 2 == 1 {
+            sum += u32::from(*tcp.last().unwrap()) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        assert_eq!(!(sum as u16), 0, "TCP checksum must validate");
+    };
+
+    let complete_partial_and_verify = |pkt: &[u8]| {
+        assert_eq!(pkt[0], super::super::VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        let csum_start = u16::from_le_bytes([pkt[6], pkt[7]]);
+        let csum_offset = u16::from_le_bytes([pkt[8], pkt[9]]);
+        assert_eq!(csum_start, 34);
+        assert_eq!(csum_offset, 16);
+        let mut eth = pkt[VIRTIO_NET_HDR_LEN..].to_vec();
+        // Completing a VirtIO NEEDS_CSUM packet sums bytes from csum_start..end (including the
+        // pre-seeded folded pseudo-header sum in the checksum field) and writes the 1's complement.
+        let seg = &mut eth[usize::from(csum_start)..];
+        let mut sum = 0u32;
+        for &b in seg.as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes(b));
+        }
+        if seg.len() % 2 == 1 {
+            sum += u32::from(*seg.last().unwrap()) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let csum = !(sum as u16);
+        let off = usize::from(csum_offset);
+        seg[off..off + 2].copy_from_slice(&csum.to_be_bytes());
+        verify_complete_v4_tcp_csum(&eth);
+    };
+
+    // Helper: send an ARP request for 10.0.2.2 (so NAT replies with ARP AND learns guest MAC),
+    // then connect hostfwd to elicit an inbound TCP SYN from smoltcp -> guest.
+    let recv_arp_and_syn = |with_guest_csum: bool| -> (Option<Vec<u8>>, Vec<u8>) {
+        bring_up(with_guest_csum);
+        for i in 0..4u16 {
+            guest.describe(RINGS[0], i, (BUFFERS + BUFFER * u64::from(i), 2048, VRING_DESC_F_WRITE, 0));
+            guest.offer(RX_QUEUE, i + 1, i);
+        }
+        let mut arp = [0u8; 42];
+        arp[0..6].copy_from_slice(&[0xff; 6]);
+        arp[6..12].copy_from_slice(&MAC);
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+        arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        arp[18] = 6;
+        arp[19] = 4;
+        arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+        arp[22..28].copy_from_slice(&MAC);
+        arp[28..32].copy_from_slice(&[10, 0, 2, 15]);
+        arp[38..42].copy_from_slice(&[10, 0, 2, 2]);
+        guest.send(1, &arp);
+        guest.wait_used(TX_QUEUE, 1);
+
+        let _conn = TcpStream::connect(("127.0.0.1", host_port)).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        let mut seen = 0u16;
+        let mut arp_reply = None;
+        loop {
+            let cur = guest.used(RX_QUEUE);
+            while seen < cur {
+                seen += 1;
+                let len = guest.used_len(RX_QUEUE, seen) as usize;
+                let slot = u64::from((seen - 1) % SIZE);
+                let mut pkt = vec![0u8; len];
+                guest.mem.read_bytes(BUFFERS + BUFFER * slot, &mut pkt).unwrap();
+                if pkt.len() >= VIRTIO_NET_HDR_LEN + 42
+                    && pkt[VIRTIO_NET_HDR_LEN + 12..VIRTIO_NET_HDR_LEN + 14] == [0x08, 0x06]
+                {
+                    arp_reply = Some(pkt);
+                } else if pkt.len() >= VIRTIO_NET_HDR_LEN + 34
+                    && pkt[VIRTIO_NET_HDR_LEN + 12..VIRTIO_NET_HDR_LEN + 14] == [0x08, 0x00]
+                    && pkt[VIRTIO_NET_HDR_LEN + 23] == 6
+                {
+                    return (arp_reply, pkt);
+                }
+            }
+            assert!(Instant::now() < deadline, "did not receive NAT TCP SYN");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // Round 1: GUEST_CSUM negotiated -> TCP uses NEEDS_CSUM + folded pseudo-header sum (never
+    // DATA_VALID on an uncomputed checksum), while non-TCP (ARP) keeps flags = 0.
+    let (arp1, pkt1) = recv_arp_and_syn(true);
+    if let Some(arp) = arp1 {
+        assert_eq!(arp[0], 0, "non-TCP NAT RX frame must use flags = 0");
+        assert_eq!(&arp[6..10], &[0, 0, 0, 0]);
+    }
+    complete_partial_and_verify(&pkt1);
+
+    // Round 2: reset and renegotiate WITHOUT GUEST_CSUM -> header[0] is 0 and TCP checksum is valid!
+    let (_, pkt2) = recv_arp_and_syn(false);
+    assert_eq!(pkt2[0], 0);
+    assert_eq!(&pkt2[6..10], &[0, 0, 0, 0]);
+    verify_complete_v4_tcp_csum(&pkt2[VIRTIO_NET_HDR_LEN..]);
+
+    // Round 3: reset and renegotiate WITH GUEST_CSUM again -> NEEDS_CSUM resumes cleanly.
+    let (_, pkt3) = recv_arp_and_syn(true);
+    complete_partial_and_verify(&pkt3);
+
+    // Compatibility: a legacy VMM using `connect_unwatched` (sets NET_HELLO_F_TCP_TX_CSUM)
+    // still gets software TCP checksums from the helper and `rx_csum_valid_in_shm() == false`.
+    drop(guest);
+    let legacy_bridge = guesthouse_bus_host::net::NetHelperFrameBridge::connect_unwatched(
+        folder.path(),
+        &socket,
+        MAC,
+        1500,
+        false,
+    )
+    .unwrap();
+    assert!(!legacy_bridge.rx_csum_valid_in_shm());
+}
+
+#[test]
+fn bridged_rx_never_advertises_guest_csum_or_marks_data_valid_on_corrupt_lan_tcp() {
+    let rig = Rig::new();
+    assert_eq!(
+        rig.card.device_features() & VIRTIO_NET_F_GUEST_CSUM,
+        0,
+        "bridged card must not offer VIRTIO_NET_F_GUEST_CSUM"
+    );
+
+    rig.driver_up_and_heard();
+    rig.describe(RINGS[0], 0, (BUFFERS, 2048, VRING_DESC_F_WRITE, 0));
+    rig.offer(RX_QUEUE, 1, 0);
+
+    // Send an IPv4 TCP frame from the bridged LAN with a deliberately zeroed (invalid) TCP checksum.
+    let mut frame = vec![0u8; 14 + 20 + 24];
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    frame[14] = 0x45;
+    frame[16..18].copy_from_slice(&44u16.to_be_bytes());
+    frame[22] = 64;
+    frame[23] = 6;
+    frame[26..30].copy_from_slice(&[10, 0, 2, 2]);
+    frame[30..34].copy_from_slice(&[10, 0, 2, 15]);
+    frame[34..36].copy_from_slice(&80u16.to_be_bytes());
+    frame[36..38].copy_from_slice(&12345u16.to_be_bytes());
+    frame[46] = 0x50;
+    frame[50..52].copy_from_slice(&[0x00, 0x00]); // corrupt/zeroed checksum from LAN
+    frame[54..58].copy_from_slice(b"test");
+
+    rig.lan.send(&frame).unwrap();
+    rig.wait_used(RX_QUEUE, 1);
+    let len = rig.used_len(RX_QUEUE, 1) as usize;
+    let mut got = vec![0u8; len];
+    rig.mem.read_bytes(BUFFERS, &mut got).unwrap();
+    assert_eq!(got[0], 0, "bridged LAN frame must never carry DATA_VALID or NEEDS_CSUM");
+    assert_eq!(
+        &got[VIRTIO_NET_HDR_LEN + 50..VIRTIO_NET_HDR_LEN + 52],
+        &[0x00, 0x00],
+        "bridged LAN checksum bytes must not be rewritten"
+    );
 }
