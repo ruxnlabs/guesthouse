@@ -112,13 +112,18 @@ static bool one_byte(enum WMTPixelFormat format)
 	return format == WMTPixelFormatA8Unorm || format == WMTPixelFormatR8Unorm;
 }
 
+// Bit 28 is advertised by hosts with fixed PQ10 scanout (Mesa HDR10_V2); keep
+// local until the pinned kosm_protocol.h advances.
+#define RUXN_KOSM_FEATURE_SURFACE_HDR10_V2 (1u << 28)
+
 // Whether the device shows surfaces of ten bits a channel.
 __declspec(dllexport) BOOL WINAPI RuxnSurfaceHdr10(void)
 {
 	const struct kosm_device_page *dp = wm_kosm_device_page();
 
 	return dp && wm_kosm_version() >= 0x1000cu &&
-	       (dp->caps.features & (KOSM_FEATURE_SURFACE_HDR10 | KOSM_FEATURE_SURFACE_HDR10_V2));
+	       (dp->caps.features &
+		(KOSM_FEATURE_SURFACE_HDR10 | RUXN_KOSM_FEATURE_SURFACE_HDR10_V2));
 }
 
 static ULONG storage_flag(uint32_t format)
