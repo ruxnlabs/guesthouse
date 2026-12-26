@@ -64,10 +64,8 @@ impl Harness {
             bdf: PciBdf::new(0, 6, 0),
             intx_intid: 35,
             cdrom: tmp.as_ref().map(|f| f.path().to_path_buf()),
-            answer_disc: None,
-            usb_stick: None,
             relative_mouse,
-            gamepad: false,
+            ..Default::default()
         };
         let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq.clone()).unwrap();
         (Self::on(xhci.into(), mem, irq), tmp)
@@ -75,6 +73,10 @@ impl Harness {
 
     /// Set up one that is there, as a guest's driver does.
     fn on(xhci: Arc<XhciPci>, mem: Arc<GuestMemory>, irq: Arc<FakeIrqSink>) -> Self {
+        Self::on_with(xhci, mem, irq, u64::from(USBCMD_RS | USBCMD_INTE))
+    }
+
+    fn on_with(xhci: Arc<XhciPci>, mem: Arc<GuestMemory>, irq: Arc<FakeIrqSink>, run: u64) -> Self {
         // Program ERST (1 segment, 64 TRBs).
         let mut erst_ent = [0u8; 16];
         erst_ent[0..8].copy_from_slice(&EVT_RING.to_le_bytes());
@@ -86,7 +88,7 @@ impl Harness {
         xhci.bar_write(0, RT_IR0_BASE + IR_ERSTSZ, 4, 1);
         xhci.bar_write(0, RT_IR0_BASE + IR_ERSTBA_LO, 8, ERST);
         xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IE));
-        xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS | USBCMD_INTE));
+        xhci.bar_write(0, OP_USBCMD, 4, run);
 
         Self { xhci, mem, irq, cmd_off: 0, evt_off: 0 }
     }
@@ -697,15 +699,7 @@ fn a_viewer_on_the_camera_socket_plugs_the_camera_in_and_out() {
     let irq = Arc::new(FakeIrqSink::new());
     let xhci = Arc::new(
         XhciPci::new(
-            XhciConfig {
-                bdf: PciBdf::new(0, 6, 0),
-                intx_intid: 35,
-                cdrom: None,
-                answer_disc: None,
-                usb_stick: None,
-                relative_mouse: false,
-                gamepad: false,
-            },
+            XhciConfig { bdf: PciBdf::new(0, 6, 0), intx_intid: 35, ..Default::default() },
             Arc::clone(&mem),
             irq.clone(),
         )
@@ -931,3 +925,70 @@ fn rt_mfindex_register_tracks_run_halt_and_hcrst() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod passthrough;
+mod pointers;
+
+#[test]
+fn usb_cdrom_rejects_a_second_cbw_before_the_previous_status_is_read() {
+    let iso = vec![0x5a; 4 << 20];
+    let (mut h, _tmp) = Harness::new(Some(&iso));
+    let slot_id = h.setup_slot(5);
+    h.configure_eps(slot_id, (1 << 3) | (1 << 4), true, true);
+
+    let mut cbw = [0u8; 31];
+    cbw[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
+    cbw[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    cbw[8..12].copy_from_slice(&(4u32 << 20).to_le_bytes());
+    cbw[12] = 0x80; // IN
+    cbw[14] = 10;
+    cbw[15] = 0x28; // READ(10)
+    cbw[22..24].copy_from_slice(&2048u16.to_be_bytes());
+    h.mem.write_bytes(RAM_BASE + 0x40000, &cbw).unwrap();
+
+    for nth in 0..MAX_RING_STEPS as u64 {
+        Trb { param: RAM_BASE + 0x40000, status: 31, control: (TRB_NORMAL << 10) | 1 }
+            .write(&h.mem, EP2_OUT_RING + nth * 16);
+    }
+    h.xhci.bar_write(0, DBOFF + u64::from(slot_id) * 4, 4, 4);
+
+    assert_eq!(h.xhci.cd_rd_bytes(), 4 << 20, "one doorbell must execute at most one pending CBW");
+    let stall = h.next_evt().expect("stall event on second CBW");
+    assert_eq!((stall.status >> 24) & 0xff, CC_STALL_ERROR);
+    assert_eq!(stall.param, EP2_OUT_RING + 16);
+
+    // BOT Mass Storage Reset clears the pending command and allows normal reads again.
+    let _ = h.send_ep0_in(slot_id, [0x21, 0xff, 0, 0, 0, 0, 0, 0], 0);
+    h.push_cmd(Trb {
+        param: EP2_OUT_RING | 1,
+        control: (TRB_SET_TR_DEQUEUE << 10) | (4 << 16) | (u32::from(slot_id) << 24),
+        ..Default::default()
+    });
+    assert_eq!((h.next_evt().unwrap().status >> 24) & 0xff, CC_SUCCESS);
+
+    let mut small = [0u8; 31];
+    small[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
+    small[4..8].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+    small[8..12].copy_from_slice(&2048u32.to_le_bytes());
+    small[12] = 0x80;
+    small[14] = 10;
+    small[15] = 0x28;
+    small[23] = 1;
+    h.mem.write_bytes(DATA_BUF, &small).unwrap();
+    Trb { param: DATA_BUF, status: 31, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }
+        .write(&h.mem, EP2_OUT_RING);
+    // Flip cycle bit on the next slot so the ring stops after this single CBW.
+    Trb::default().write(&h.mem, EP2_OUT_RING + 16);
+    h.xhci.bar_write(0, DBOFF + u64::from(slot_id) * 4, 4, 4);
+    assert_eq!((h.next_evt().unwrap().status >> 24) & 0xff, CC_SUCCESS);
+
+    Trb { param: DATA_BUF, status: 2048, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }
+        .write(&h.mem, EP1_IN_RING);
+    Trb { param: DATA_BUF2, status: 13, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }
+        .write(&h.mem, EP1_IN_RING + 16);
+    h.xhci.bar_write(0, DBOFF + u64::from(slot_id) * 4, 4, 3);
+    assert_eq!((h.next_evt().unwrap().status >> 24) & 0xff, CC_SUCCESS);
+    assert_eq!((h.next_evt().unwrap().status >> 24) & 0xff, CC_SUCCESS);
+    let mut csw = [0u8; 13];
+    h.mem.read_bytes(DATA_BUF2, &mut csw).unwrap();
+    assert_eq!(&csw[4..8], &0x5566_7788u32.to_le_bytes());
+    assert_eq!(csw[12], 0);
+}

@@ -74,6 +74,8 @@ pub struct XhciConfig {
     pub usb_stick: Option<PathBuf>,
     /// A mouse that moves by steps, beside the tablet, as QEMU's `usb-mouse`.
     pub relative_mouse: bool,
+    /// Plug the tablet and the mouse in only once an operating system runs the controller.
+    pub pointers_wait_for_system: bool,
     /// Exposes hot-pluggable virtual USB 2.0 HID gamepad ports (`17..=20`).
     pub gamepad: bool,
 }
@@ -88,6 +90,7 @@ impl Default for XhciConfig {
             answer_disc: None,
             usb_stick: None,
             relative_mouse: false,
+            pointers_wait_for_system: false,
             gamepad: false,
         }
     }
@@ -162,6 +165,17 @@ impl Default for SlotState {
     }
 }
 
+/// When the tablet and the mouse are plugged in. OVMF has a driver for neither, but takes 185 ms to bring up
+/// each, nearly all of it fixed waits. It polls the controller, while an operating system's driver enables the
+/// interrupt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pointers {
+    Always,
+    /// Not before the controller runs with its interrupt enabled, and after a reset of the machine not again.
+    WaitForSystem,
+    SystemRuns,
+}
+
 struct XhciState {
     pci_cfg: PciConfigRegs,
     intx_disabled: bool,
@@ -183,6 +197,7 @@ struct XhciState {
     mouse: Option<UsbHidMouse>,
     /// The mouse has the buttons and the wheel, and not the tablet.
     mouse_chosen: bool,
+    pointers: Pointers,
     gamepad_enabled: bool,
     gamepads: [UsbHidGamepad; GAMEPAD_COUNT],
     camera: UsbUvcCamera,
@@ -238,6 +253,7 @@ impl XhciState {
             tablet: UsbHidTablet::new(),
             mouse: relative_mouse.then(UsbHidMouse::new),
             mouse_chosen: false,
+            pointers: Pointers::Always,
             gamepad_enabled: gamepad,
             gamepads: std::array::from_fn(|i| UsbHidGamepad::new(i as u8)),
             camera: UsbUvcCamera::new(),
@@ -249,6 +265,29 @@ impl XhciState {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             worker: PassthroughWorker::default(),
         }
+    }
+
+    fn pointer_ports(&self) -> impl Iterator<Item = usize> + use<> {
+        [Some(PORT_HID_TABLET), self.mouse.is_some().then_some(PORT_HID_MOUSE)].into_iter().flatten()
+    }
+
+    fn unplug_pointers(&mut self) {
+        self.pointers = Pointers::WaitForSystem;
+        for port in self.pointer_ports() {
+            self.ports[port - 1] = PortState::disconnected();
+        }
+    }
+
+    /// The controller runs with its interrupt enabled. Returns whether that plugged the pointers in.
+    fn system_took_over(&mut self) -> bool {
+        if self.pointers != Pointers::WaitForSystem {
+            return false;
+        }
+        self.pointers = Pointers::SystemRuns;
+        for port in self.pointer_ports() {
+            self.ports[port - 1] = PortState::connected(SPEED_HIGH);
+        }
+        true
     }
 
     fn port_count(&self) -> usize {
@@ -561,24 +600,23 @@ impl XhciPci {
             MsixState::new(MSIX_VECTORS, 0, MSIX_TABLE_OFF, 0, MSIX_PBA_OFF)
                 .with_devid(cfg.bdf.requester_id()),
         );
+        let stick = usb_stick.as_ref().map(|stick| Arc::clone(&stick.image));
+        let mut state = XhciState::new(cdrom, answer_disc, usb_stick, cfg.relative_mouse, cfg.gamepad);
+        if cfg.pointers_wait_for_system {
+            state.unplug_pointers();
+        }
         let bars = [BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem64 { prefetchable: false } }];
         Ok(Self {
             bdf: cfg.bdf,
             bars,
             cd_rd_bytes,
-            stick: usb_stick.as_ref().map(|stick| Arc::clone(&stick.image)),
+            stick,
             core: Arc::new(XhciCore {
                 mem,
                 irq_sink,
                 msix,
                 intx_intid: cfg.intx_intid,
-                state: Mutex::new(XhciState::new(
-                    cdrom,
-                    answer_disc,
-                    usb_stick,
-                    cfg.relative_mouse,
-                    cfg.gamepad,
-                )),
+                state: Mutex::new(state),
             }),
         })
     }

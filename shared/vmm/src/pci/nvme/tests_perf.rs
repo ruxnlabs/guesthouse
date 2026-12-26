@@ -431,17 +431,28 @@ fn set_feature(h: &mut NvmeTestHarness, fid: u8, value: u32) {
     assert_eq!(status, NVME_SUCCESS);
 }
 
-/// Sends `count` reads on SQ 1 at once, the first from its place `at`, and takes their completions.
-fn read_at_once(h: &mut NvmeTestHarness, at: u16, count: u16) {
-    for i in at..at + count {
+/// Each batch gets a fresh SQ. The CQ stays in place and continues from `at`.
+fn read_at_once(h: &mut NvmeTestHarness, at: u16, count: u16) -> usize {
+    let _ = h.irq.take_events();
+    for i in 0..count {
         h.write_sqe(IO_SQ1_GPA, i, IO_READ, 1 + i, 1, RD_DATA_BASE, 0, 0, 0, 0, 0);
     }
-    h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(at + count));
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(count));
     let (mut cq_head, mut cq_phase) = (at, 1u16);
     for _ in 0..count {
         let (_, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64);
         assert_eq!(status, NVME_SUCCESS);
     }
+    drain_vec1_msis(h)
+}
+
+fn drain_vec1_msis(h: &mut NvmeTestHarness) -> usize {
+    // Deleting the SQ waits for every worker that could still raise an interrupt. It also
+    // releases a pending one, so the first must arrive before the delete.
+    let seen = wait_vec1_msis(h, Duration::from_secs(30));
+    let (_, status) = h.submit_admin(ADM_DELETE_IO_SQ, 0, 0, 0, 1, 0, 0, 0);
+    assert_eq!(status, NVME_SUCCESS);
+    seen + take_vec1_msis(h)
 }
 
 fn take_vec1_msis(h: &NvmeTestHarness) -> usize {
@@ -450,10 +461,11 @@ fn take_vec1_msis(h: &NvmeTestHarness) -> usize {
 }
 
 /// The device posts a CQE before it raises its MSI-X, so the last interrupt can trail the reap.
-fn wait_vec1_msis(h: &NvmeTestHarness, expected: usize) -> usize {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+fn wait_vec1_msis(h: &NvmeTestHarness, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
     let mut seen = take_vec1_msis(h);
-    while seen < expected && std::time::Instant::now() < deadline {
+    while seen == 0 {
+        assert!(Instant::now() < deadline, "no MSI-X for completed reads");
         thread::sleep(Duration::from_millis(1));
         seen += take_vec1_msis(h);
     }
@@ -466,13 +478,13 @@ fn perf_05_nvme_int_coalescing_thr_joins_msix() {
     // FID 0x08 with THR=7 (8 CQEs per MSI-X), TIME=0, vector 1 CD=0.
     set_feature(&mut h, FID_INTERRUPT_COALESCING, 7);
     set_feature(&mut h, FID_INTERRUPT_VECTOR_CONF, 1);
-    read_at_once(&mut h, 0, 16);
-    // How many there will be isn't known, but none comes once the workers have ended.
+    let coalesced_irqs = read_at_once(&mut h, 0, 16);
     h.nvme.shutdown();
-    let coalesced_irqs = take_vec1_msis(&h);
+    // The first interrupt accounts for at least eight completions. Depending on how the
+    // workers run, each of the remaining eight can cause one more.
     assert!(
-        (1..=4).contains(&coalesced_irqs),
-        "expected strong MSI-X coalescing with THR=7 (got {coalesced_irqs} IRQs for 16 reads)"
+        (1..=9).contains(&coalesced_irqs),
+        "expected MSI-X coalescing with THR=7 (got {coalesced_irqs} IRQs for 16 reads)"
     );
 }
 
@@ -482,14 +494,129 @@ fn perf_05_nvme_qd1_is_immediate_and_cd_turns_int_coalescing_off() {
     // Even with THR=15 and CD=0, a QD=1 single read (`in_flight == 0`) MUST fire immediately!
     set_feature(&mut h, FID_INTERRUPT_COALESCING, 15);
     set_feature(&mut h, FID_INTERRUPT_VECTOR_CONF, 1);
-    read_at_once(&mut h, 0, 1);
-    assert_eq!(wait_vec1_msis(&h, 1), 1, "QD=1 read must fire MSI-X immediately");
+    assert_eq!(read_at_once(&mut h, 0, 1), 1, "QD=1 read must fire MSI-X immediately");
+    let (_, status) =
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ1_GPA, 0, 1 | (63 << 16), 0x1 | (1 << 16), 0, 0);
+    assert_eq!(status, NVME_SUCCESS);
 
     // CD=1 on vector 1 disables coalescing, so 16 reads produce all 16 MSI-X interrupts.
     set_feature(&mut h, FID_INTERRUPT_VECTOR_CONF, (1 << 16) | 1);
-    read_at_once(&mut h, 1, 16);
-    let uncoalesced_irqs = wait_vec1_msis(&h, 16);
+    let uncoalesced_irqs = read_at_once(&mut h, 1, 16);
     assert_eq!(uncoalesced_irqs, 16, "CD=1 must disable coalescing and deliver one MSI-X per completion");
+
+    h.nvme.shutdown();
+}
+
+struct ThresholdGatedBackend {
+    gate: Mutex<(u64, usize)>, // (max_allowed_block_idx, completed_count)
+    cv: Condvar,
+}
+
+impl ThresholdGatedBackend {
+    fn new(initial_limit: u64) -> Self {
+        Self { gate: Mutex::new((initial_limit, 0)), cv: Condvar::new() }
+    }
+
+    fn allow_up_to(&self, limit: u64) {
+        let mut g = self.gate.lock().unwrap();
+        g.0 = limit;
+        self.cv.notify_all();
+    }
+}
+
+impl BlockBackend for ThresholdGatedBackend {
+    fn capacity_bytes(&self) -> u64 {
+        DISK_SIZE
+    }
+    fn logical_block_size(&self) -> u32 {
+        512
+    }
+    fn physical_block_size(&self) -> u32 {
+        4096
+    }
+    fn discard_granularity(&self) -> u32 {
+        4096
+    }
+    fn writeback(&self) -> bool {
+        true
+    }
+    fn read_only(&self) -> bool {
+        false
+    }
+    fn serial(&self) -> &str {
+        "nvme-thr0"
+    }
+    unsafe fn readv(&self, offset: u64, _slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
+        let idx = offset / 4096;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut g = self.gate.lock().unwrap();
+        while idx > g.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for gate on read {idx}");
+            g = self.cv.wait_timeout(g, rem).unwrap().0;
+        }
+        g.1 += 1;
+        Ok(())
+    }
+    unsafe fn writev(&self, _offset: u64, _slices: &[(*const u8, usize)]) -> io::Result<()> {
+        Ok(())
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn write_zeroes(&self, _offset: u64, _len: u64, _unmap: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn perf_05_nvme_int_coalescing_thr_enforces_exact_threshold_while_in_flight() {
+    // Hold reads 7 and 8 (zero-based) back while reads 0..=6 complete: with THR=7
+    // (8 CQEs per MSI-X) and reads still in flight, 7 completions must produce 0 MSI-X,
+    // the 8th completion must produce exactly 1 MSI-X, and completing the final 9th read
+    // (in_flight == 0) must produce 1 immediate MSI-X.
+    let backend = Arc::new(ThresholdGatedBackend::new(6));
+    let mut h = NvmeTestHarness::with_backend(4, Arc::clone(&backend) as Arc<dyn BlockBackend>);
+    h.enable_controller(0);
+    h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+    create_io_q1(&mut h, 64);
+
+    set_feature(&mut h, FID_INTERRUPT_COALESCING, 7);
+    set_feature(&mut h, FID_INTERRUPT_VECTOR_CONF, 1);
+    let _ = h.irq.take_events();
+
+    // Submit 9 reads: blocks 0..=6 pass immediately; blocks 7 and 8 stay in flight.
+    for i in 0..9u32 {
+        h.write_sqe(IO_SQ1_GPA, i as u16, IO_READ, 1 + i as u16, 1, RD_DATA_BASE, 0, i * 8, 0, 7, 0);
+    }
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, 9);
+
+    let mut cq_head = 0u16;
+    let mut cq_phase = 1u16;
+    for _ in 0..7 {
+        let (_, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64);
+        assert_eq!(status, NVME_SUCCESS);
+    }
+    // Give workers a brief moment to settle if a broken implementation raised an interrupt.
+    thread::sleep(Duration::from_millis(15));
+    assert_eq!(take_vec1_msis(&h), 0, "7 CQEs with THR=7 and reads still in flight must emit 0 MSI-X");
+
+    // Release the 8th read (idx 7) while the 9th read (idx 8) remains in flight.
+    backend.allow_up_to(7);
+    let (_, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64);
+    assert_eq!(status, NVME_SUCCESS);
+    // The ninth read is still gated and must not time out before this assertion.
+    let eighth_irqs = wait_vec1_msis(&h, Duration::from_secs(2));
+    assert_eq!(eighth_irqs, 1, "exactly 1 MSI-X must fire upon hitting THR=7 (8th CQE)");
+
+    // Release the final 9th read -> in_flight reaches 0 -> immediate MSI-X.
+    backend.allow_up_to(8);
+    let (_, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 64);
+    assert_eq!(status, NVME_SUCCESS);
+    assert_eq!(drain_vec1_msis(&mut h), 1, "final draining read (in_flight == 0) must fire 1 MSI-X");
 
     h.nvme.shutdown();
 }

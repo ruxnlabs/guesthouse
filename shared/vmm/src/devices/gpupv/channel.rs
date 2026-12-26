@@ -4,10 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,6 +18,7 @@ use super::{
     GPUPV_GLOBAL_CLASS_GUID, GPUPV_GLOBAL_MMIO_MB, GPUPV_VGPU_CLASS_GUID, GpupvChannelConfig,
     GpupvIomemWindow, GpupvRole,
 };
+use crate::devices::connect::connect_once;
 use crate::devices::vmbus::{
     VMBUS_CHANNEL_ENUMERATE_DEVICE_INTERFACE, VmbusChannelConfig, VmbusChannelHandle, VmbusDevice,
     VmbusPacket, VmbusPacketKind,
@@ -37,34 +36,6 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often a wait for the daemon looks whether the relay or the VM has ended.
 const REST_POLL: Duration = Duration::from_millis(50);
-
-/// A blocking AF_UNIX connect can outlive the retry deadline when the daemon's
-/// listen queue is full. On Linux a nonblocking attempt returns EAGAIN then.
-fn connect_once(path: &Path) -> io::Result<UnixStream> {
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: An all-zero sockaddr_un is valid and supplies the trailing NUL.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid GPU-PV socket path"));
-    }
-    addr.sun_family = libc::AF_UNIX as _;
-    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
-        *dst = src as libc::c_char;
-    }
-    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
-    let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
-    // SAFETY: socket returns a new descriptor or -1.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: The new descriptor has a single owner, and the address covers len bytes.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    if unsafe { libc::connect(fd, (&raw const addr).cast(), len as _) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(stream)
-}
 
 /// VMBus callbacks publish the latest ring handle and all lifecycle events in order.
 /// Only the worker touches the rings or the socket, outside this control lock.

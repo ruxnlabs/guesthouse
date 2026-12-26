@@ -431,6 +431,7 @@ pub fn assemble_arm64_kvm_platform(
                     answer_disc: cfg.answer_disc.clone(),
                     usb_stick: cfg.usb_stick.clone(),
                     relative_mouse: true,
+                    pointers_wait_for_system: false,
                     gamepad: false,
                 },
                 mem.clone(),

@@ -387,6 +387,8 @@ impl<'a> Q35Builder<'a> {
                         answer_disc: cfg.answer_disc.clone(),
                         usb_stick: cfg.usb_stick.clone(),
                         relative_mouse: true,
+                        // A kernel started directly has no firmware to spare the wait.
+                        pointers_wait_for_system: cfg!(target_os = "linux") && cfg.kernel.is_none(),
                         gamepad: false,
                     },
                     Arc::clone(&mem),

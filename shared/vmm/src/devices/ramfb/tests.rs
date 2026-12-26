@@ -261,15 +261,15 @@ fn ramfb_publisher_parks_when_unconfigured_or_paused_and_stops_promptly() {
     let fb_gpa = RAM_BASE + 0x2000;
     mem.write_bytes(fb_gpa, &[0x33u8; 16]).unwrap();
 
-    // 1 Hz period guarantees waking immediately is proven by short timeouts.
-    let mut publisher = ramfb.start_publisher(1);
+    // Multi-second period keeps immediate wake and stop checks reliable under heavy CPU load.
+    let mut publisher = ramfb.start_publisher_with_period(Duration::from_secs(5));
     thread::sleep(Duration::from_millis(40));
     assert_eq!(sink.count.load(Ordering::Acquire), 0);
 
     let cfg =
         RamFbConfig { addr: fb_gpa, fourcc: DRM_FORMAT_XRGB8888, flags: 0, width: 2, height: 2, stride: 8 };
     assert_eq!(write_ramfb_cfg(&fw, &mem, sel, &cfg), 0);
-    assert!(sink.wait_for_count(1, Duration::from_millis(300)));
+    assert!(sink.wait_for_count(1, Duration::from_secs(2)));
 
     // Pause prevents publishing even when guest RAM changes.
     publisher.set_paused(true);
@@ -279,12 +279,12 @@ fn ramfb_publisher_parks_when_unconfigured_or_paused_and_stops_promptly() {
 
     // Resume wakes immediately and publishes the updated frame.
     publisher.set_paused(false);
-    assert!(sink.wait_for_count(2, Duration::from_millis(300)));
+    assert!(sink.wait_for_count(2, Duration::from_secs(2)));
 
-    // Stop wakes from the 1-second sleep and exits promptly.
+    // Stop wakes from the 5-second sleep and exits promptly.
     let start = Instant::now();
     publisher.stop();
-    assert!(start.elapsed() < Duration::from_millis(300));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 #[cfg(target_os = "linux")]

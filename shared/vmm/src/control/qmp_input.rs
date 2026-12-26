@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use super::held::InputTarget;
 use super::qmp_words::Talk;
 use super::{bind_socket_0600, configure_client_socket, remove_owned_socket};
+use crate::devices::accept_backoff::{AcceptBackoff, is_accept_retryable_now};
 use crate::os::{EventPoller, PollEvent, WakePipe, verify_peer_euid};
 use crate::traits::VmControlTarget;
 
@@ -111,9 +112,12 @@ fn serve(listener: &UnixListener, poller: &EventPoller, shared: &Shared, target:
     if poller.register(door, door as u64, true, false).is_err() {
         return;
     }
+    let mut accept_backoff = AcceptBackoff::new(true);
     while !shared.stop.load(Ordering::Acquire) {
         target.settle();
-        let count = match poller.wait(&mut events, target.next_try()) {
+        let timeout =
+            accept_backoff.sync_timeout(poller, door, door as u64, client.is_none(), target.next_try());
+        let count = match poller.wait(&mut events, timeout) {
             Ok(count) => count,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -136,16 +140,25 @@ fn serve(listener: &UnixListener, poller: &EventPoller, shared: &Shared, target:
                     // The window closed, or crashed, with these held.
                     target.let_go(gone.talk.held);
                 }
-                // The next in the queue, if there is one, is there at once.
-                if poller.register(door, door as u64, true, false).is_err() {
-                    break;
+            }
+        } else if came(door) {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Ok(new) = Client::from_stream(stream, poller) {
+                            accept_backoff.pause(poller, door);
+                            client = Some(new);
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if is_accept_retryable_now(&e) => continue,
+                    Err(_) => {
+                        accept_backoff.arm(poller, door);
+                        break;
+                    }
                 }
             }
-        } else if came(door)
-            && let Ok(new) = Client::accept(listener, poller)
-        {
-            let _ = poller.deregister(door);
-            client = Some(new);
         }
         told = resets;
     }
@@ -161,8 +174,7 @@ struct Client {
 }
 
 impl Client {
-    fn accept(listener: &UnixListener, poller: &EventPoller) -> io::Result<Self> {
-        let (stream, _) = listener.accept()?;
+    fn from_stream(stream: UnixStream, poller: &EventPoller) -> io::Result<Self> {
         let fd = stream.as_raw_fd();
         verify_peer_euid(fd)?;
         configure_client_socket(&stream)?;

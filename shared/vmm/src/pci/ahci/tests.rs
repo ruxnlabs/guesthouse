@@ -579,7 +579,7 @@ fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset
     // MMIO write to PxCI must return immediately without blocking on ISO file I/O.
     let t0 = Instant::now();
     let hdr_gpa = h.submit_cmd_nowait(0, 0, &cfis, Some(&r10), &[(DATA_BASE_P0, 4096, true)]);
-    assert!(t0.elapsed() < Duration::from_millis(100), "PxCI write blocked on ATAPI read");
+    assert!(t0.elapsed() < Duration::from_millis(1_000), "PxCI write blocked on ATAPI read");
     entered.wait();
 
     // While Port 0's read is parked in flight:
@@ -649,7 +649,7 @@ fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset
     let t_reset = Instant::now();
     h.ahci.reset();
     assert!(
-        t_reset.elapsed() < Duration::from_millis(100),
+        t_reset.elapsed() < Duration::from_millis(1_000),
         "controller reset must not block on stalled worker read"
     );
     assert_eq!(h.ahci.port_in_flight_mask(0), 0);

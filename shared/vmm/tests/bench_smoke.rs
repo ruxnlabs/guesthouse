@@ -453,8 +453,8 @@ fn smoke_pio_and_mmio_dispatch_throughput() {
         mmio_elapsed.as_secs_f64() * 1000.0,
         mmio_ops_s / 1e6,
     );
-    assert!(pio_elapsed < Duration::from_secs(5), "PIO dispatch unexpectedly slow: {pio_elapsed:?}");
-    assert!(mmio_elapsed < Duration::from_secs(5), "MMIO dispatch unexpectedly slow: {mmio_elapsed:?}");
+    assert!(pio_elapsed < LONG, "PIO dispatch unexpectedly slow: {pio_elapsed:?}");
+    assert!(mmio_elapsed < LONG, "MMIO dispatch unexpectedly slow: {mmio_elapsed:?}");
 }
 
 #[test]
@@ -543,7 +543,7 @@ cow_explicit clusters={} wr={:.0} rd={:.0} IOPS (flush {:.2}ms)",
         iops(BATCH_OPS, cow_rd),
         cow_fl.as_secs_f64() * 1000.0,
     );
-    assert!(suite_start.elapsed() < Duration::from_secs(5), "storage smoke batch took too long");
+    assert!(suite_start.elapsed() < LONG, "storage smoke batch took too long");
 }
 
 /// Serializes tests that sample `/proc/self/task/*/status` for the `"ramfb-publisher"` thread.

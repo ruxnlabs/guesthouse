@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
@@ -131,10 +132,31 @@ fn live_kvm_hyperv_cpuid_synic_routes_and_eventfd() {
     .map(|(index, data)| kvm_msr_entry { index, data, ..Default::default() });
     assert_eq!(vcpu.set_msrs(&Msrs::from_entries(&entries).unwrap()).unwrap(), entries.len());
     hv.on_synic_msr(update);
+
+    // Each raise has to arrive on its own, with nothing that lowers the line in between.
+    const SPURIOUS_VECTOR: usize = 0xf0;
+    const REQUESTED: Range<usize> = 0x200..0x280;
+    let mut lapic = vcpu.get_lapic().unwrap();
+    lapic.regs[SPURIOUS_VECTOR..SPURIOUS_VECTOR + 2].copy_from_slice(&[-1, 1]); // Enable the local APIC.
+    vcpu.set_lapic(&lapic).unwrap();
+    let take_interrupt = || {
+        let mut lapic = vcpu.get_lapic().unwrap();
+        let requested = lapic.regs[REQUESTED][0x40 / 32 * 16];
+        lapic.regs[REQUESTED].fill(0);
+        vcpu.set_lapic(&lapic).unwrap();
+        requested
+    };
+    assert_eq!(take_interrupt(), 0);
     hv.post_message(0, 0, 1, b"kvm").unwrap();
-    hv.signal_event_flag(0, 0, 31).unwrap();
+    assert_eq!(take_interrupt(), 1);
+    for flag in [31, 30] {
+        hv.signal_event_flag(0, 0, flag).unwrap();
+        assert_eq!(take_interrupt(), 1, "flag {flag}");
+    }
+    hv.signal_event_flag(0, 0, 30).unwrap();
+    assert_eq!(take_interrupt(), 0, "a flag the guest has yet to take raises nothing");
     assert_eq!(mem.read_u32_le(0x1000), Some(1));
-    assert_eq!(mem.read_u32_le(0x2000), Some(1 << 31));
+    assert_eq!(mem.read_u32_le(0x2000), Some(3 << 30));
     if caps.eventfd {
         let eventfd = create_eventfd();
         hv.register_eventfd(5, eventfd.as_raw_fd()).unwrap();
