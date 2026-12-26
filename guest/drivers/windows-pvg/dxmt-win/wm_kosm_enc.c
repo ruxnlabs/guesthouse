@@ -158,8 +158,19 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 
 	switch (cmd->type) {
 	case WMTRenderCommandNop:
-	case WMTRenderCommandUseResource:
 		break;
+	case WMTRenderCommandUseResource: {
+		const struct wmtcmd_render_useresource *c = (const void *)cmd;
+		uint64_t tok = wm_kosm_tex_surface_token(c->resource);
+
+		if (tok) {
+			if (c->usage & WMTResourceUsageWrite)
+				wm_kosm_cb_note_surface(cb, tok, true);
+			if (c->usage & (WMTResourceUsageRead | WMTResourceUsageSample))
+				wm_kosm_cb_note_surface(cb, tok, false);
+		}
+		break;
+	}
 	case WMTRenderCommandSetVertexBuffer:
 	case WMTRenderCommandSetFragmentBuffer:
 	case WMTRenderCommandSetObjectBuffer:

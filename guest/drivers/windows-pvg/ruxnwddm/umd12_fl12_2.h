@@ -28,9 +28,9 @@
 #define UMD12_KOSM_AS_BOXES		2u
 #define UMD12_KOSM_AS_MAX_COUNT		65535u
 
-static inline int umd12_env_disabled(const char *val, uint32_t len)
+static inline int umd12_env_enabled(const char *val, uint32_t len)
 {
-	return val && len == 1u && val[0] == '0';
+	return val && len == 1u && val[0] == '1';
 }
 
 static inline int umd12_has_kosm_mesh(uint32_t kosm_version, uint32_t kosm_features)
@@ -45,10 +45,15 @@ static inline int umd12_has_kosm_ray_query(uint32_t kosm_version, uint32_t kosm_
 	       (kosm_features & RUXNWDDM_UMD_KOSM_RAY_QUERY) != 0u;
 }
 
+// D3D12 mesh shaders and DXR are not yet implemented in DXMT/airconv
+// (KOSM_FEATURE_MESH / KOSM_FEATURE_RAY_QUERY are used by Vulkan). Keep both
+// disabled by default so UE5/D3D12 titles do not call unimplemented DXR
+// CreateCommandSignature(DISPATCH_RAYS) / CreateStateObject / DispatchMesh
+// paths, and allow opt-in via RUXN_MESH_SHADER=1 / RUXN_RAYTRACING=1.
 static inline uint32_t umd12_select_mesh_tier(const char *env_val, uint32_t env_len,
 					      uint32_t kosm_version, uint32_t kosm_features)
 {
-	if (umd12_env_disabled(env_val, env_len))
+	if (!umd12_env_enabled(env_val, env_len))
 		return UMD12_MESH_TIER_NONE;
 	return umd12_has_kosm_mesh(kosm_version, kosm_features)
 		? UMD12_MESH_TIER_1
@@ -58,7 +63,7 @@ static inline uint32_t umd12_select_mesh_tier(const char *env_val, uint32_t env_
 static inline uint32_t umd12_select_raytracing_tier(const char *env_val, uint32_t env_len,
 						    uint32_t kosm_version, uint32_t kosm_features)
 {
-	if (umd12_env_disabled(env_val, env_len))
+	if (!umd12_env_enabled(env_val, env_len))
 		return UMD12_RT_TIER_NONE;
 	return umd12_has_kosm_ray_query(kosm_version, kosm_features)
 		? UMD12_RT_TIER_1_1

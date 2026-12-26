@@ -219,6 +219,16 @@ static void release_locked(obj_handle_t h)
 void NSObject_release(obj_handle_t obj)
 {
 	CALLED();
+	if (!obj || obj >= __atomic_load_n(&object_count, __ATOMIC_ACQUIRE))
+		return;
+	for (;;) {
+		LONG ref = __atomic_load_n(&objects[obj].references, __ATOMIC_ACQUIRE);
+
+		if (ref <= 1)
+			break;
+		if (InterlockedCompareExchange(&objects[obj].references, ref - 1, ref) == ref)
+			return;
+	}
 	EnterCriticalSection(&lock);
 	release_locked(obj);
 	LeaveCriticalSection(&lock);
@@ -381,6 +391,23 @@ bool wm_kosm_pin_enc(obj_handle_t enc_h, obj_handle_t *cb_h_out, struct wm_kosm_
 	*cb_h_out = e->cmdbuf_h;
 	*enc_out = e;
 	return true;
+}
+
+uint64_t wm_kosm_tex_surface_token(obj_handle_t tex_h)
+{
+	uint64_t token = 0;
+
+	if (!tex_h)
+		return 0;
+	wm_obj_read_lock();
+	{
+		struct object *t = get(tex_h, K_TEXTURE);
+
+		if (t && t->u.kosm.subkind == WK_TEXTURE)
+			token = t->u.kosm.surface_token;
+	}
+	wm_obj_read_unlock();
+	return token;
 }
 
 bool wm_kosm_lookup_tex_meta(obj_handle_t tex_h, uint32_t *id_out, uint32_t *levels_out,

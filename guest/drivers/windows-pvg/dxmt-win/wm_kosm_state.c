@@ -63,6 +63,7 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 	}
 	uint32_t sreg = 0, soff = 0, scap = 0;
 	uint8_t *sva = NULL;
+	uint64_t done_cno = wm_kosm_last_commit();
 
 	if (wm_kosm_stream_chunk_alloc(&sreg, &soff, &scap, (void **)&sva)) {
 		uint8_t *p = sva;
@@ -104,9 +105,10 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 		cm.ref.offset = soff;
 		if (wm_kosm_ring_write(&cm, sizeof(cm))) {
 			wm_kosm_publish();
+			done_cno = cno;
 			wm_kosm_wait_queue(cno, 10000000000ULL);
 		}
-		wm_kosm_stream_chunk_retire(sreg, soff, scap, cno);
+		wm_kosm_stream_chunk_retire(sreg, soff, scap, done_cno);
 	}
 	if (!to_texture) {
 		for (uint64_t z = 0; z < depth; z++)
@@ -116,9 +118,9 @@ void wm_kosm_texture_cpu_copy(obj_handle_t tex_h, struct WMTOrigin origin, struc
 				       (size_t)copy_row);
 	}
 	if (own_reg)
-		wm_kosm_region_free_deferred(reg, reg_ser, wm_kosm_last_commit());
+		wm_kosm_region_free_deferred(reg, reg_ser, done_cno);
 	else
-		wm_kosm_shared_free_deferred(slab, off, alloc_sz, wm_kosm_last_commit());
+		wm_kosm_shared_free_deferred(slab, off, alloc_sz, done_cno);
 }
 
 obj_handle_t wm_kosm_new_sampler(struct WMTSamplerInfo *info)
@@ -587,6 +589,7 @@ obj_handle_t wm_kosm_new_mesh_render_pipeline(const struct WMTMeshRenderPipeline
 	}
 	if (ordered_views_refused(fs, info->raster_sample_count, err_out))
 		return 0;
+	wm_kosm_note_mesh_used();
 	arg = KOSM_PL_WRITE_MASK;
 	if (!pipeline_logic_arg(info->logic_operation_enabled, info->logic_operation, &arg, err_out))
 		return 0;

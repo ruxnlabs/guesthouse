@@ -450,15 +450,44 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	}
 }
 
-// Even unused callbacks must pop their own arguments on 32-bit x86.
+// Forward D3D11.1 DiscardView / DiscardResource to DXMT so Apple Silicon TBDR
+// can skip unnecessary LoadActionLoad / StoreActionStore DRAM traffic on
+// transient depth/stencil and G-buffer targets.
 static void APIENTRY discard(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *object,
 			      const D3D10_DDI_RECT *rects, UINT count)
 {
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(type);
-	UNREFERENCED_PARAMETER(object);
-	UNREFERENCED_PARAMETER(rects);
-	UNREFERENCED_PARAMETER(count);
+	UMD_DEVICE *dev = umd_device(h);
+
+	if (!dev || !dev->context_inner || !object)
+		return;
+	switch (type) {
+	case D3D10DDI_HT_RESOURCE: {
+		UMD_RESOURCE *r = object;
+
+		if (!r->inner)
+			return;
+		umd_lock(dev);
+		ID3D11DeviceContext1_DiscardResource(dev->context_inner, r->inner);
+		umd_unlock(dev);
+		break;
+	}
+	case D3D10DDI_HT_SHADERRESOURCEVIEW:
+	case D3D10DDI_HT_RENDERTARGETVIEW:
+	case D3D10DDI_HT_DEPTHSTENCILVIEW:
+	case D3D11DDI_HT_UNORDEREDACCESSVIEW: {
+		UMD_VIEW *v = object;
+
+		if (!v->inner)
+			return;
+		umd_lock(dev);
+		ID3D11DeviceContext1_DiscardView1(dev->context_inner, v->inner,
+						  (const D3D11_RECT *)rects, count);
+		umd_unlock(dev);
+		break;
+	}
+	default:
+		break;
+	}
 }
 
 static void APIENTRY set_predication(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY query, BOOL value)

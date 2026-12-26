@@ -190,6 +190,7 @@ typedef struct umd12_command_queue {
 	struct umd12_async *async;	// NULL: drained after every submit (umd12_async.c)
 	struct umd12_overlay_slot overlay[UMD12_OWN_SLOTS];
 	ULONG64 active_writes[UMD12_Q_SYNC_MAX];
+	UINT active_write_holds[UMD12_Q_SYNC_MAX];
 	UINT active_write_count;
 	struct umd_frame_cap frame_cap;	// umd_framecap.c
 } UMD12_COMMAND_QUEUE;

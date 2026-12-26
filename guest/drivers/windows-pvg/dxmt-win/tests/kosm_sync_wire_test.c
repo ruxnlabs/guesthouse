@@ -67,6 +67,26 @@ int main(void)
 	assert(q.count == WM_KOSM_MAX_PENDING_CTX_WAITS);
 	assert(!wm_kosm_wait_ctx_push(&q, 5u, 11u, 999u, 0u, 1u, 10u));
 
+	// 7. Surface region open flags: locally owned surfaces pass flags=0 + handle
+	//    (enabling helper-owned IOSurface zero-copy scanout), while imported
+	//    surfaces pass KOSM_REGION_IMPORTED + token.
+	{
+		uint32_t flags = 0xffu, handle = 0xffu;
+		uint64_t token = 0xffull;
+
+		wm_kosm_fill_surface_region_flags(false, 42u, 0x123456789abcdef0ull,
+						  &flags, &handle, &token);
+		assert(flags == 0u);
+		assert(handle == 42u);
+		assert(token == 0ull);
+
+		wm_kosm_fill_surface_region_flags(true, 42u, 0x123456789abcdef0ull,
+						  &flags, &handle, &token);
+		assert(flags == KOSM_REGION_IMPORTED);
+		assert(handle == 0u);
+		assert(token == 0x123456789abcdef0ull);
+	}
+
 	printf("kosm_sync_wire_test: PASS\n");
 	return 0;
 }

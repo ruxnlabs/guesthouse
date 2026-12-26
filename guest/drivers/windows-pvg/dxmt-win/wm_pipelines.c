@@ -318,3 +318,8 @@ WINEMETAL_API bool RuxnKosmMarkSurfaceCommit(uint64_t surface_token, uint64_t co
 {
 	return wm_kosm_mark_surface_commit(surface_token, commit_no);
 }
+
+WINEMETAL_API void RuxnKosmSetSurfaceCommitNotify(wm_kosm_surface_commit_fn fn)
+{
+	wm_kosm_set_surface_commit_notify(fn);
+}

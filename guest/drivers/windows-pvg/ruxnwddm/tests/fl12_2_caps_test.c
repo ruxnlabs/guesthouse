@@ -17,33 +17,38 @@ static void test_auto_selection(void)
 	const uint32_t mesh_only = RUXNWDDM_UMD_KOSM_MESH;
 	const uint32_t mesh_and_rt = RUXNWDDM_UMD_KOSM_MESH | RUXNWDDM_UMD_KOSM_RAY_QUERY;
 
-	// Pre-1.10 host: FL 12_0, no mesh, no RT.
+	// Pre-1.10 host: FL 12_0, no mesh, no RT (even with opt-in).
 	assert(umd12_select_mesh_tier(NULL, 0, ((1u << 16) | 9u), mesh_and_rt) == UMD12_MESH_TIER_NONE);
+	assert(umd12_select_mesh_tier("1", 1, ((1u << 16) | 9u), mesh_and_rt) == UMD12_MESH_TIER_NONE);
 	assert(umd12_select_raytracing_tier(NULL, 0, ((1u << 16) | 9u), mesh_and_rt) == UMD12_RT_TIER_NONE);
+	assert(umd12_select_raytracing_tier("1", 1, ((1u << 16) | 9u), mesh_and_rt) == UMD12_RT_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, ((1u << 16) | 9u), mesh_and_rt,
 					   UMD12_MESH_TIER_NONE, UMD12_RT_TIER_NONE) == UMD12_PIPELINE_LEVEL_12_0);
 
-	// 1.10 host with mesh only: FL 12_1, Mesh Tier 1, RT unsupported.
+	// 1.10 host with mesh only: default FL 12_1, mesh and RT default OFF.
 	uint32_t m10 = umd12_select_mesh_tier(NULL, 0, v10, mesh_only);
 	uint32_t r10 = umd12_select_raytracing_tier(NULL, 0, v10, mesh_only);
-	assert(m10 == UMD12_MESH_TIER_1);
+	assert(m10 == UMD12_MESH_TIER_NONE);
 	assert(r10 == UMD12_RT_TIER_NONE);
+	assert(umd12_select_mesh_tier("1", 1, v10, mesh_only) == UMD12_MESH_TIER_1);
+	assert(umd12_select_raytracing_tier("1", 1, v10, mesh_only) == UMD12_RT_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v10, mesh_only, m10, r10) == UMD12_PIPELINE_LEVEL_12_1);
 
-	// 1.12 host with mesh + ray_query: default FL stays capped at 12_1
-	// while keeping Mesh Tier 1 and DXR Tier 1.1 active.
+	// 1.12 host with mesh + ray_query: default FL 12_1, mesh and RT default OFF
+	// until explicitly enabled via RUXN_MESH_SHADER=1 / RUXN_RAYTRACING=1.
 	uint32_t m12 = umd12_select_mesh_tier(NULL, 0, v12, mesh_and_rt);
 	uint32_t r12 = umd12_select_raytracing_tier(NULL, 0, v12, mesh_and_rt);
-	assert(m12 == UMD12_MESH_TIER_1);
-	assert(r12 == UMD12_RT_TIER_1_1);
+	assert(m12 == UMD12_MESH_TIER_NONE);
+	assert(r12 == UMD12_RT_TIER_NONE);
+	assert(umd12_select_mesh_tier("1", 1, v12, mesh_and_rt) == UMD12_MESH_TIER_1);
+	assert(umd12_select_raytracing_tier("1", 1, v12, mesh_and_rt) == UMD12_RT_TIER_1_1);
 	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m12, r12) == UMD12_PIPELINE_LEVEL_12_1);
 
-	// Disabling raytracing via RUXN_RAYTRACING=0 keeps FL 12_1.
+	// Explicit =0 stays OFF and keeps FL 12_1.
 	uint32_t r_off = umd12_select_raytracing_tier("0", 1, v12, mesh_and_rt);
 	assert(r_off == UMD12_RT_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m12, r_off) == UMD12_PIPELINE_LEVEL_12_1);
 
-	// Disabling mesh via RUXN_MESH_SHADER=0 keeps FL 12_1 on a mesh-capable host.
 	uint32_t m_off = umd12_select_mesh_tier("0", 1, v12, mesh_and_rt);
 	assert(m_off == UMD12_MESH_TIER_NONE);
 	assert(umd12_select_pipeline_level(NULL, 0, v12, mesh_and_rt, m_off, r12) == UMD12_PIPELINE_LEVEL_12_1);

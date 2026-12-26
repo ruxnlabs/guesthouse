@@ -128,8 +128,9 @@ static HRESULT APIENTRY get_caps(D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_
 	case D3D11DDICAPS_THREADING: {
 		D3D11DDI_THREADING_CAPS *caps = args->pData;
 
-		// Optional, says the DDI; command lists stay the runtime's own.
-		if (lab_switch(L"RUXNUMD_THREADS", L"1"))
+		// Enable free-threaded resource/shader creation by default
+		// (opt-out with RUXNUMD_THREADS=0); command lists stay runtime-owned.
+		if (!lab_switch(L"RUXNUMD_THREADS", L"0"))
 			caps->Caps = D3D11DDICAPS_FREETHREADED;
 		umd_log("GetCaps threading", caps->Caps);
 		break;

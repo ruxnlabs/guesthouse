@@ -114,6 +114,11 @@ struct _RUXNWDDM_ADAPTER {
 	PDEVICE_OBJECT pdo;
 	ULONGLONG link_change_id;
 	ULONG link_signature;
+	UCHAR conn_queue[8];
+	UCHAR conn_head;
+	UCHAR conn_tail;
+	UCHAR conn_reported;
+	BOOLEAN hpd_enabled;
 	volatile LONG output_pq;	// active WDDM 2.2 timing, zero after adapter initialization
 	DXGKRNL_INTERFACE dxgk;
 	DXGK_DEVICE_INFO device_info;
@@ -173,6 +178,7 @@ struct _RUXNWDDM_ADAPTER {
 // Negotiated scRGB scanout, modes, and host GPU memory budget.
 BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a);
+void ruxnwddm_queue_connection_change(RUXNWDDM_ADAPTER *a, UCHAR status, BOOLEAN indicate);
 BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
 ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a);
 void kosm_helper_caps(const RUXNWDDM_ADAPTER *a, unsigned int *version, unsigned int *features);

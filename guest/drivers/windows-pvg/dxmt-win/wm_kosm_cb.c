@@ -25,6 +25,23 @@ void wm_kosm_fail_cb(struct wm_kosm_cb *cb, const char *why)
 	}
 }
 
+void wm_kosm_cb_note_surface(struct wm_kosm_cb *cb, uint64_t token, bool is_write)
+{
+	uint64_t *arr;
+	unsigned *cnt;
+
+	if (!cb || !token)
+		return;
+	arr = is_write ? cb->surf_writes : cb->surf_reads;
+	cnt = is_write ? &cb->surf_write_count : &cb->surf_read_count;
+	for (unsigned i = 0; i < *cnt; i++) {
+		if (arr[i] == token)
+			return;
+	}
+	if (*cnt < WM_KOSM_CB_MAX_SURFACES)
+		arr[(*cnt)++] = token;
+}
+
 // Move the embedded first entry to a heap array on the second append.
 // Subsequent growth uses realloc. Leave the old storage intact on failure.
 static void *grow_records(void *records, const void *first, unsigned *cap, unsigned initial, size_t stride)
@@ -326,10 +343,14 @@ void wm_kosm_emit_set_table(struct wm_kosm_enc *e, uint32_t op, uint32_t stages,
 void wm_kosm_emit_set_tex(struct wm_kosm_enc *e, uint32_t table, uint32_t idx, obj_handle_t tex_h)
 {
 	uint32_t tid = 0;
+	uint64_t stok;
 	struct kosm_s_texture *s;
 
 	if (idx >= KOSM_ARG_MAX_TEXTURES || !wm_kosm_lookup_tex_meta(tex_h, &tid, NULL, NULL))
 		return;
+	stok = wm_kosm_tex_surface_token(tex_h);
+	if (stok)
+		wm_kosm_cb_note_surface(e->cb, stok, e->kind == 2);
 	s = wm_kosm_stream_emit_fixed(e->cb, sizeof(*s));
 	if (!s)
 		return;
@@ -418,10 +439,22 @@ void wm_kosm_free_enc(struct wm_kosm_enc *enc)
 
 static uint32_t render_stage_mask(void)
 {
-	return wm_kosm_has_mesh()
+	return (wm_kosm_has_mesh() && wm_kosm_any_mesh_used())
 		? (KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT |
 		   KOSM_MTL_STAGE_OBJECT | KOSM_MTL_STAGE_MESH)
 		: (KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT);
+}
+
+static bool pass_barriers_disabled(void)
+{
+	static int off = -1;
+
+	if (off < 0) {
+		char v[4];
+
+		off = (GetEnvironmentVariableA("RUXN_KOSM_PASS_BARRIERS", v, sizeof(v)) == 1 && v[0] == '0');
+	}
+	return off != 0;
 }
 
 static const uint32_t k_compute_stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT;
@@ -455,6 +488,7 @@ obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo 
 		struct WMTTextureInfo tinfo;
 		if (!ca->texture || !wm_kosm_lookup_tex_meta(ca->texture, &tid, NULL, &tinfo))
 			continue;
+		wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(ca->texture), true);
 		uint32_t fmt = tinfo.pixel_format;
 		e->rt_formats[i] = fmt;
 		cmask |= (1u << i);
@@ -474,6 +508,7 @@ obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo 
 		if (ca->resolve_texture) {
 			uint32_t rid = 0;
 			if (wm_kosm_lookup_tex_meta(ca->resolve_texture, &rid, NULL, NULL)) {
+				wm_kosm_cb_note_surface(cb, wm_kosm_tex_surface_token(ca->resolve_texture), true);
 				a->actions |= KOSM_ATT_RESOLVE;
 				a->resolve_texture = rid;
 				a->resolve_slice = ca->resolve_slice;
@@ -594,17 +629,15 @@ obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo 
 		cb->pending_for_render = 0;
 	}
 
-	EnterCriticalSection(&lock);
+	// new_object() uses leaf obj_lock and autorelease() touches only this
+	// thread's _Thread_local pool, so no global lock is needed per pass.
 	eh = new_object(K_ENCODER);
-	if (eh) {
-		autorelease(eh);
-		objects[eh].u.kosm_enc = e;
-	}
-	LeaveCriticalSection(&lock);
 	if (!eh) {
 		free(e);
 		goto out;
 	}
+	objects[eh].u.kosm_enc = e;
+	autorelease(eh);
 	cb->open_encoder = eh;
 	cb->has_non_empty_encoder = true;
 	e->width = w;
@@ -645,17 +678,13 @@ static obj_handle_t begin_compute_or_blit(obj_handle_t cmdbuf, uint8_t kind, boo
 		cb->pending_for_compute = 0;
 	}
 
-	EnterCriticalSection(&lock);
 	eh = new_object(K_ENCODER);
-	if (eh) {
-		autorelease(eh);
-		objects[eh].u.kosm_enc = e;
-	}
-	LeaveCriticalSection(&lock);
 	if (!eh) {
 		free(e);
 		goto out;
 	}
+	objects[eh].u.kosm_enc = e;
+	autorelease(eh);
 	cb->open_encoder = eh;
 	cb->has_non_empty_encoder = true;
 out:
@@ -681,13 +710,19 @@ static void end_encoding_cb_locked(struct wm_kosm_cb *cb, struct wm_kosm_enc *e,
 	e->ended = true;
 	if (cb->open_encoder == encoder)
 		cb->open_encoder = 0;
-	if (e->kind == 0) {
-		uint32_t rs = render_stage_mask();
-		cb->pending_for_render |= rs;
-		cb->pending_for_compute |= rs;
-	} else if (e->sub_ops > 0) {
-		cb->pending_for_render |= k_compute_stages;
-		cb->pending_for_compute |= k_compute_stages;
+	// Keep intra-CB inter-encoder barriers enabled by default: ruxnd3d12
+	// relies on Metal's tracked hazards across compute/blit/render encoders
+	// without emitting MTLFence on every D3D12 barrier. Allow opt-out via
+	// RUXN_KOSM_PASS_BARRIERS=0 for diagnostics.
+	if (!pass_barriers_disabled()) {
+		if (e->kind == 0) {
+			uint32_t rs = render_stage_mask();
+			cb->pending_for_render |= rs;
+			cb->pending_for_compute |= rs;
+		} else if (e->sub_ops > 0) {
+			cb->pending_for_render |= k_compute_stages;
+			cb->pending_for_compute |= k_compute_stages;
+		}
 	}
 	wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_END_ENCODER, 0);
 }
@@ -755,6 +790,10 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 {
 	struct wm_kosm_cb *cb = NULL;
 	obj_handle_t open_enc = 0;
+	uint64_t notify_reads[WM_KOSM_CB_MAX_SURFACES];
+	uint64_t notify_writes[WM_KOSM_CB_MAX_SURFACES];
+	unsigned n_reads = 0, n_writes = 0;
+	uint64_t committed_cno = 0;
 
 	if (!wm_kosm_pin_cb(cmdbuf, &cb))
 		return;
@@ -805,10 +844,12 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 		cm.c.commit_no = kosm_u64_make(cno);
 		cm.ref.region = cb->chunks[0].region;
 		cm.ref.offset = cb->chunks[0].offset;
-		if (wm_kosm_ring_write(&cm, sizeof(cm)))
+		if (wm_kosm_ring_write(&cm, sizeof(cm))) {
 			cb->commit_no = cno;
-		else
+			committed_cno = cno;
+		} else {
 			wm_kosm_fail_cb(cb, "commit ring write failed");
+		}
 	} else if (!cb->failed) {
 		cb->commit_no = wm_kosm_last_commit();
 	}
@@ -827,8 +868,22 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf)
 	retire_cb_allocations(cb, cb->commit_no ? cb->commit_no : wm_kosm_last_commit());
 	wm_kosm_reap();
 	LeaveCriticalSection(&lock);
+	if (committed_cno) {
+		n_reads = cb->surf_read_count;
+		if (n_reads)
+			memcpy(notify_reads, cb->surf_reads, n_reads * sizeof(notify_reads[0]));
+		n_writes = cb->surf_write_count;
+		if (n_writes)
+			memcpy(notify_writes, cb->surf_writes, n_writes * sizeof(notify_writes[0]));
+	}
 out:
 	LeaveCriticalSection(&cb->cb_lock);
+	if (committed_cno) {
+		for (unsigned i = 0; i < n_reads; i++)
+			wm_kosm_notify_surface_commit(notify_reads[i], false, committed_cno);
+		for (unsigned i = 0; i < n_writes; i++)
+			wm_kosm_notify_surface_commit(notify_writes[i], true, committed_cno);
+	}
 	if (open_enc)
 		NSObject_release(open_enc);
 	NSObject_release(cmdbuf);
