@@ -14,6 +14,7 @@ pub(crate) mod look;
 #[cfg(any(target_os = "linux", windows))]
 mod machine_disk;
 #[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(windows, path = "nbd_windows.rs")]
 mod nbd;
 pub(crate) mod patience;
 mod reflink;

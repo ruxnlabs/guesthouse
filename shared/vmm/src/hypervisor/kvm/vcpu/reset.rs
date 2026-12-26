@@ -26,8 +26,10 @@ impl KvmVmCoordinator {
                 return Err("the VM is shutting down");
             }
             if st.reset.is_some() {
-                if cause == ResetCause::Host && st.reset_waiting_for.is_some() {
-                    return Err(crate::storage::write_errors::FULL);
+                if cause == ResetCause::Host
+                    && let Some(space) = &st.reset_waiting_for
+                {
+                    return Err(space.flush_warning().unwrap_or(crate::storage::write_errors::FULL));
                 }
                 return Ok(());
             }
@@ -35,7 +37,7 @@ impl KvmVmCoordinator {
                 && !space.reset(true)
             {
                 if cause == ResetCause::Host {
-                    return Err(crate::storage::write_errors::FULL);
+                    return Err(space.flush_warning().unwrap_or(crate::storage::write_errors::FULL));
                 }
                 // A vCPU cannot tell the guest to ask again, nor wait here for its own park.
                 st.reset_waiting_for = Some(space.clone());

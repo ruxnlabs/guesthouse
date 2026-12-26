@@ -29,7 +29,7 @@ pub(crate) fn settle(patience: Duration, quiet: impl Fn() -> bool) -> io::Result
 
 /// The flush at the end of the machine. Whether the disk took everything.
 pub(crate) fn last_flush(disk: &dyn BlockBackend) -> bool {
-    let flushed = disk.flush();
+    let flushed = disk.flush_for_host();
     if let Err(e) = &flushed {
         eprintln!("guesthouse-vmm: the last flush of the disk {} failed: {e}", disk.serial());
     }

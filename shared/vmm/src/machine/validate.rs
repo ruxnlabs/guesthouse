@@ -156,6 +156,8 @@ impl MachineConfig {
                 inherited_fds.push(("--disk-spec requests_fd", Some(requests)));
             }
         }
+        let nbd_images = self.disks.iter().filter_map(|disk| disk.nbd_image_fd);
+        inherited_fds.extend(nbd_images.map(|fd| ("--disk-spec fd", Some(fd))));
         let scratch_files = self.disks.iter().filter_map(|disk| disk.scratch_fd);
         inherited_fds.extend(scratch_files.map(|fd| ("--disk-spec scratch_fd", Some(fd))));
         for &(flag, fd_opt) in &inherited_fds {
@@ -477,6 +479,9 @@ impl MachineConfig {
             return Err("--no-net 1 conflicts with --guesthouse-bus containing 'net'".to_string());
         }
         for (idx, disk) in self.disks.iter().enumerate() {
+            if disk.handed.is_some() && disk.nbd_image_fd.is_some() {
+                return Err(format!("disk[{idx}] has both a host drive and an NBD image fd"));
+            }
             if let Some(handed) = disk.handed {
                 let over_pipes = matches!(handed.kind, HandedDriveKind::NbdPipes { .. });
                 if over_pipes && !cfg!(windows) {
@@ -496,6 +501,14 @@ impl MachineConfig {
                 if disk.serial.is_none() {
                     return Err(format!("disk[{idx}] is a handed drive and needs a serial"));
                 }
+            } else if disk.nbd_image_fd.is_some() {
+                if !cfg!(target_os = "linux") {
+                    return Err(format!("disk[{idx}] fd is only taken on Linux"));
+                }
+                if !disk.path.as_os_str().is_empty() {
+                    return Err(format!("disk[{idx}] has both a path and an fd"));
+                }
+                disk.nbd_scratch(self.disk_cow).map_err(|why| format!("disk[{idx}] {why}"))?;
             } else if disk.path.as_os_str().is_empty() {
                 return Err(format!("disk[{idx}] path must not be empty"));
             }

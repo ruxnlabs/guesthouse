@@ -12,7 +12,9 @@ use super::sectors::{Bounce, SectorIo, write_bounced_in};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod space;
-pub(crate) use space::{FULL, Space, Watch};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use space::FULL;
+pub(crate) use space::{Space, Watch};
 
 #[derive(Clone, serde::Serialize)]
 pub(crate) struct WriteError {
@@ -42,6 +44,7 @@ impl DiskErrors {
             inner,
             errors: self.clone(),
             order: Mutex::default(),
+            retry: Mutex::default(),
             lost: AtomicBool::new(false),
         })
     }
@@ -97,6 +100,7 @@ struct Watched {
     /// A partial write may be repeated only before another write can have overwritten it.
     /// Reuse the one aligned copy across requests. A guest may change its own bytes before parking.
     order: Mutex<Bounce>,
+    retry: Mutex<()>,
     lost: AtomicBool,
 }
 
@@ -107,9 +111,36 @@ impl Watched {
             && !self.read_only()
             && let Some(space) = &self.errors.space
         {
-            return space.hold(self, write);
+            return space.hold(self, space::Operation::Write, write);
         }
         result
+    }
+
+    fn flush_image(&self, guest: bool) -> io::Result<()> {
+        if let Err(error) = self.inner.flush() {
+            if !image_full(&error) {
+                return Err(error);
+            }
+            let full = || io::Error::from_raw_os_error(libc::ENOSPC);
+            if let Some(space) = &self.errors.space {
+                space.image_flush_failed();
+                if guest {
+                    // Only one waiter per disk. A flush cannot inherit the retry of a write:
+                    // even a successful second fsync says nothing about discarded pages.
+                    let _turn = self.retry.lock().unwrap();
+                    let _ = space.hold(self, space::Operation::Flush, || match self.inner.flush() {
+                        Err(e) if image_full(&e) => Err(full()),
+                        other => other,
+                    });
+                }
+                self.report("flush", &full());
+            }
+            return Err(full());
+        }
+        if self.lost.load(Ordering::Acquire) {
+            return Err(io::Error::other("a write was still waiting for space when the VM ended"));
+        }
+        Ok(())
     }
 
     fn report(&self, operation: &'static str, cause: &io::Error) {
@@ -173,11 +204,10 @@ impl BlockBackend for Watched {
         unsafe { self.inner.writev(offset, slices) }.inspect_err(|e| self.report("write", e))
     }
     fn flush(&self) -> io::Result<()> {
-        self.inner.flush()?;
-        if self.lost.load(Ordering::Acquire) {
-            return Err(io::Error::other("a write was still waiting for space when the VM ended"));
-        }
-        Ok(())
+        self.flush_image(true)
+    }
+    fn flush_for_host(&self) -> io::Result<()> {
+        self.flush_image(false)
     }
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
         let _order = self.errors.space.as_ref().map(|_| self.order.lock().unwrap());
@@ -188,6 +218,10 @@ impl BlockBackend for Watched {
         self.change(|| self.inner.write_zeroes(offset, len, unmap))
             .inspect_err(|e| self.report("write_zeroes", e))
     }
+}
+
+fn image_full(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<super::nbd::ImageFlushFull>())
 }
 
 #[test]

@@ -696,9 +696,11 @@ Options:
                                   signature, until this process ends (default: 0)
   --disk <path>                   Raw disk image, or on Windows a .vhdx (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
-                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\",
-                                  for a host drive left open, is Linux only. On Windows it is
-                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it
+                                  \"cow\" and \"flush\" are not there on macOS, and {\"fd\",\"kind\":\"block\"|\"nbd\"|\"nbd-image\"} for \"path\",
+                                  for a host drive or an image left open, is Linux only. On Windows it is
+                                  {\"fd\",\"requests_fd\",\"kind\":\"nbd\"}, two pipes to whoever serves it.
+                                  A throwaway nbd-image needs a read-only export, \"cow\":\"overlay\" and a
+                                  nameless file in \"scratch_fd\"
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
@@ -713,6 +715,9 @@ Options:
   --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)
   --on-disk-full <action>         Linux: report (default) or pause on a full host disk
                                   Continue retries held writes, zeroes and discards.
+                                  If space runs out only on flush, even with qcow2,
+                                  the guest gets an error. A retry cannot prove the
+                                  earlier writes reached disk, so the VM ends as unsaved.
   --disk-flush <mode>             Flush mode: barrier | full | none (default: barrier)
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)

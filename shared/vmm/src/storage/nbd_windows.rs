@@ -1,30 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Some of a host drive's partitions as the guest's disk: a client for the `guesthouse-partitions` at
-//! the other end of a socket the launcher handed over, which serves the disk made around them in NBD. On
-//! Windows it is the service, at the other end of two pipes.
-//! It is the same server QEMU's own NBD client uses, so nothing outside the chosen partitions can be
-//! written from here either.
-//!
-//! One request at a time, as the server does them in order anyway. Nothing else is used, so
-//! confinement needs nothing added for it.
+//! The Windows service serves the chosen partitions over two pipes, one request at a time.
+//! Each end stays open while the VMM uses the drive.
 
 use std::io::{self, Read, Write};
-#[cfg(target_os = "linux")]
-use std::os::unix::net::UnixStream as Stream;
-#[cfg(windows)]
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
-#[cfg(target_os = "linux")]
-use std::time::Duration;
 
 use guesthouse_nbd_server::protocol::*;
 
 use super::sectors::{SectorIo, check_sectors, read_bounced, write_bounced, write_zero_sectors};
 use super::{BlockBackend, check_range, checked_len};
 
-/// How long the server gets for each word of the handshake. Afterwards a slow drive may take its time.
-#[cfg(target_os = "linux")]
-const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 /// The answers to `NBD_OPT_GO` are two infos and an ack.
 const MOST_OPTION_REPLIES: usize = 16;
 const MOST_REPLY_BYTES: u32 = 4096;
@@ -33,20 +19,17 @@ const REP_ERR: u32 = 1 << 31;
 
 /// The two pipes to the server. They have no time limits, and need none: it is the service, which started this VMM
 /// and watches it.
-#[cfg(windows)]
 pub struct Stream {
     answers: std::fs::File,
     requests: std::fs::File,
 }
 
-#[cfg(windows)]
 impl Read for Stream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.answers.read(buffer)
     }
 }
 
-#[cfg(windows)]
 impl Write for Stream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.requests.write(buffer)
@@ -59,7 +42,6 @@ impl Write for Stream {
 }
 
 /// Takes over the pipes that the service left open for `handed`.
-#[cfg(windows)]
 pub(super) fn open_handed_drive(
     handed: crate::machine::HandedDrive,
     serial: String,
@@ -74,9 +56,6 @@ pub(super) fn open_handed_drive(
 
 /// What the server's error code says. The protocol's numbers for these are Linux's.
 fn failed(code: u32) -> io::Error {
-    if cfg!(target_os = "linux") {
-        return io::Error::from_raw_os_error(code.min(4095) as i32);
-    }
     let kind = match code {
         EPERM => io::ErrorKind::PermissionDenied,
         EINVAL => io::ErrorKind::InvalidInput,
@@ -180,18 +159,7 @@ pub struct NbdBackend {
 
 impl NbdBackend {
     pub fn connect(mut stream: Stream, serial: String) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            // This also fails on anything that is no socket.
-            stream.set_read_timeout(Some(HANDSHAKE_WAIT))?;
-            stream.set_write_timeout(Some(HANDSHAKE_WAIT))?;
-        }
         let export = handshake(&mut stream)?;
-        #[cfg(target_os = "linux")]
-        {
-            stream.set_read_timeout(None)?;
-            stream.set_write_timeout(None)?;
-        }
         if !export.block.is_power_of_two() || !(512..=4096).contains(&export.block) {
             return Err(broken("a block size no guest takes"));
         }
@@ -345,13 +313,6 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     /// Both ends of a stream, the server's as what it reads and what it writes.
-    #[cfg(target_os = "linux")]
-    fn pair() -> (Stream, Stream, Stream) {
-        let (ours, theirs) = Stream::pair().unwrap();
-        (ours, theirs.try_clone().unwrap(), theirs)
-    }
-
-    #[cfg(windows)]
     fn pair() -> (Stream, io::PipeReader, io::PipeWriter) {
         use std::os::windows::io::OwnedHandle;
         let (answers, write) = io::pipe().unwrap();
@@ -457,7 +418,6 @@ mod tests {
     }
 
     /// So that a file or a drive is never read and written by mistake for one.
-    #[cfg(windows)]
     #[test]
     fn only_the_ends_of_pipes_are_taken_and_each_once() {
         use crate::machine::{HandedDrive, HandedDriveKind};

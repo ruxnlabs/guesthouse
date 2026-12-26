@@ -272,13 +272,15 @@ fn status_with(
     // Last, so a paused machine keeps what was found of it running: its screen and its GPU's words.
     let slot = found.slot.map(slots::number);
     let full =
-        found.qemu.and_then(|vm| crate::vm_control::disk_full::message(context, machine, slot, Some(vm)));
-    if found.state == State::Running && (full.is_some() || crate::pause::noted(context, machine, slot)) {
+        found.qemu.and_then(|vm| crate::vm_control::disk_full::status(context, machine, slot, Some(vm)));
+    if found.state == State::Running
+        && (full.as_ref().is_some_and(|p| p.held) || crate::pause::noted(context, machine, slot))
+    {
         found.state = State::Paused;
     }
     // A start or install still owns the slot. Show why it cannot make progress too.
-    if let Some(why) = full {
-        found.error = format!("{why} {}", found.error).trim_end().to_owned();
+    if let Some(problem) = full {
+        found.error = format!("{} {}", problem.message, found.error).trim_end().to_owned();
     }
     found
 }

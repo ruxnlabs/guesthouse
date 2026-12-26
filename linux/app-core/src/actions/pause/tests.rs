@@ -776,6 +776,11 @@ fn disk_full_is_shown_without_a_note_and_waking_or_automatic_resume_cannot_clear
     assert!(go_on_automatically(&mut task).is_err());
     assert!(vmm.disk_full.load(Ordering::SeqCst));
     pause::remove_note(&context).unwrap();
+    vmm.failed_flush.store(true, Ordering::SeqCst);
     go_on(&mut task).unwrap();
-    assert_eq!(status(&context, &vm).state, State::Running);
+    let resumed = status(&context, &vm);
+    assert_eq!(resumed.state, State::Running);
+    assert!(resumed.error.contains("start it again"), "{}", resumed.error);
+    assert!(!pause::on_purpose(&context, &vm, None));
+    before_shutdown(&mut Task::new(&context, &host, "stop", vm.clone())).unwrap();
 }

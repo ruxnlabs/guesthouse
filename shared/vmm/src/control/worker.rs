@@ -51,9 +51,10 @@ impl OpSender {
     ) -> (Value, bool) {
         #[cfg(target_os = "linux")]
         if matches!(req["op"].as_str(), Some("reset" | "powerdown"))
-            && self.disk_errors.as_ref().and_then(|e| e.space.as_ref()).is_some_and(|s| s.reason().is_some())
+            && let Some(space) = self.disk_errors.as_ref().and_then(|e| e.space.as_ref())
+            && let Some(why) = space.held_message()
         {
-            return (serde_json::json!({"ok": false, "error": crate::storage::write_errors::FULL}), false);
+            return (serde_json::json!({"ok": false, "error": why}), false);
         }
         let (mut reply, quit) = dispatch_rpc_with_fd(req, attached_fd, target);
         if req["op"] == "status" && reply["paused"] == true && self.stopping.load(Ordering::Acquire) {
@@ -64,8 +65,13 @@ impl OpSender {
             && reply["ok"] == true
             && let Some(errors) = &self.disk_errors
         {
-            if let Some(reason) = errors.space.as_ref().and_then(|s| s.reason()) {
-                reply["pause_reason"] = reason;
+            if let Some(space) = &errors.space {
+                if let Some(reason) = space.reason() {
+                    reply["pause_reason"] = reason;
+                }
+                if let Some(warning) = space.flush_warning() {
+                    reply["disk_flush_error"] = warning.into();
+                }
             }
             let failed = errors.snapshot();
             if !failed.is_empty() {

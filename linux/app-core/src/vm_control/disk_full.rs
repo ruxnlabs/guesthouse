@@ -19,6 +19,20 @@ pub(crate) fn message(
     slot: Option<Slot>,
     seen: Option<Seen>,
 ) -> Option<String> {
+    status(context, machine, slot, seen).filter(|problem| problem.held).map(|problem| problem.message)
+}
+
+pub(crate) struct Problem {
+    pub(crate) held: bool,
+    pub(crate) message: String,
+}
+
+pub(crate) fn status(
+    context: &Context,
+    machine: &Machine,
+    slot: Option<Slot>,
+    seen: Option<Seen>,
+) -> Option<Problem> {
     let socket = context.run_folder(slot).join(VMM_CONTROL_SOCKET);
     if !is_there(&socket) {
         return None;
@@ -36,15 +50,26 @@ pub(crate) fn message(
         return None;
     }
     let reply = session.request(&json!({"op":"status"})).ok()?;
-    explain(machine, &reply["pause_reason"])
+    let reason = &reply["pause_reason"];
+    let failed = reply["disk_flush_error"].is_string();
+    if reason["kind"] == "disk_full" {
+        return Some(Problem { held: true, message: explain(machine, reason, failed)? });
+    }
+    // Continue releases the guest. The warning must stay visible without blocking shutdown.
+    failed.then(|| Problem {
+        held: false,
+        message: format!("The host ran out of space while saving a disk. {FLUSH_FAILED}"),
+    })
 }
 
-fn explain(machine: &Machine, reason: &Value) -> Option<String> {
-    if reason["kind"] != "disk_full" {
-        return None;
-    }
+const FLUSH_FAILED: &str = "Earlier writes may be lost. Free space on the host. After continuing, the \
+    guest will see disk errors until you shut down the machine completely and start it again. \
+    Check the disk before restarting.";
+
+fn explain(machine: &Machine, reason: &Value, mut failed: bool) -> Option<String> {
     let mut names = Vec::new();
     for disk in reason["disks"].as_array()?.iter().take(32) {
+        failed |= disk["operation"] == "flush";
         let Some(index) = disk["disk"].as_u64().and_then(|n| usize::try_from(n).ok()) else { continue };
         let path = if index == 0 {
             Some(&machine.disk)
@@ -55,8 +80,19 @@ fn explain(machine: &Machine, reason: &Value) -> Option<String> {
         let name: String = name.chars().take(256).filter(|c| !c.is_control()).collect();
         names.push(format!("disk {index} ({name})"));
     }
-    Some(format!(
-        "The host is out of space for {}. Free space on the host, then continue the machine.",
-        names.join(", ")
-    ))
+    let advice = if failed { FLUSH_FAILED } else { "Free space on the host, then continue the machine." };
+    Some(format!("The host is out of space for {}. {advice}", names.join(", ")))
+}
+
+#[test]
+fn a_full_flush_warns_about_errors_until_a_fresh_start_even_among_held_writes() {
+    let vm = Machine::new("one", "One", "/disk.qcow2", "/vars.fd");
+    let mut reason = json!({"kind":"disk_full","disks":[{"disk":0},{"disk":1,"serial":"data"}]});
+    let write = explain(&vm, &reason, false).unwrap();
+    assert!(write.contains("then continue the machine"));
+    reason["disks"][1]["operation"] = json!("flush");
+    let flush = explain(&vm, &reason, false).unwrap();
+    assert!(flush.contains("disk 1 (data)") && flush.contains("may be lost"), "{flush}");
+    assert!(flush.contains("errors") && flush.contains("start it again"), "{flush}");
+    assert!(!flush.contains("then continue the machine"), "{flush}");
 }

@@ -10,6 +10,9 @@ use std::time::Duration;
 use crate::traits::VmControlTarget;
 
 pub(crate) const FULL: &str = "Free space on the host disk, then continue the machine.";
+const FLUSH_FAILED: &str = "The host ran out of space during a disk flush. Earlier writes may be lost. \
+    Free space on the host. After continuing, the guest will see disk errors until you shut down the \
+    machine completely and start it again. Check the disk before restarting.";
 const RETRY_WAIT: Duration = Duration::from_millis(750);
 
 #[derive(Default)]
@@ -26,14 +29,37 @@ struct State {
     parked: bool,
     ending: bool,
     resetting: bool,
+    image_flush_failed: bool,
+    warned: bool,
+}
+
+impl State {
+    fn advice(&self) -> &'static str {
+        if self.image_flush_failed { FLUSH_FAILED } else { FULL }
+    }
 }
 
 #[derive(serde::Serialize)]
 struct Disk {
     disk: usize,
     serial: String,
+    #[serde(skip_serializing_if = "Operation::is_write")]
+    operation: Operation,
     #[serde(skip)]
     phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Operation {
+    Write,
+    Flush,
+}
+
+impl Operation {
+    fn is_write(&self) -> bool {
+        *self == Self::Write
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,8 +79,19 @@ impl Space {
         })
     }
 
-    pub(crate) fn waiting(&self) -> bool {
-        self.state.lock().unwrap().disks.values().any(|d| d.phase != Phase::Written)
+    pub(super) fn image_flush_failed(&self) {
+        self.state.lock().unwrap().image_flush_failed = true;
+    }
+
+    /// The interrupted flush may be gone from the pause and the last error for its disk
+    /// may have changed. Only reopening the image clears the writeback failure.
+    pub(crate) fn flush_warning(&self) -> Option<&'static str> {
+        self.state.lock().unwrap().image_flush_failed.then_some(FLUSH_FAILED)
+    }
+
+    pub(crate) fn held_message(&self) -> Option<&'static str> {
+        let st = self.state.lock().unwrap();
+        (!st.disks.is_empty()).then(|| st.advice())
     }
 
     pub(crate) fn end(&self) {
@@ -85,7 +122,12 @@ impl Space {
     }
 
     /// Called only on ENOSPC, with no controller lock needed by the pause barrier.
-    pub(super) fn hold(&self, disk: &Watched, mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    pub(super) fn hold(
+        &self,
+        disk: &Watched,
+        operation: Operation,
+        mut attempt: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
         loop {
             if st.ending || st.resetting {
@@ -94,11 +136,13 @@ impl Space {
                 }
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
+            st.warned = false;
             st.disks.insert(
                 disk.disk,
                 Disk {
                     disk: disk.disk,
                     serial: disk.serial().chars().take(64).collect(),
+                    operation,
                     phase: Phase::Waiting,
                 },
             );
@@ -120,7 +164,7 @@ impl Space {
             };
             entry.phase = Phase::Writing;
             drop(st);
-            let result = write();
+            let result = attempt();
             st = self.state.lock().unwrap();
             if !full(&result) {
                 st.disks.get_mut(&disk.disk).unwrap().phase = Phase::Written;
@@ -149,7 +193,7 @@ impl Space {
             return Ok(());
         }
         if automatic || !st.parked || st.ending {
-            return Err(FULL.into());
+            return Err(st.advice().into());
         }
         for disk in st.disks.values_mut() {
             if disk.phase == Phase::Waiting {
@@ -157,21 +201,37 @@ impl Space {
             }
         }
         self.changed.notify_all();
-        let (st, _) = self
+        let (mut st, _) = self
             .changed
             .wait_timeout_while(st, RETRY_WAIT, |s| {
                 !s.ending && s.disks.values().any(|d| matches!(d.phase, Phase::Retry | Phase::Writing))
             })
             .unwrap();
         if st.ending || st.disks.values().any(|d| d.phase != Phase::Written) {
-            return Err(FULL.into());
+            return Err(st.advice().into());
         }
-        drop(st);
-        // The rest of the same request, including FUA, can still be in the controller.
-        settle()?;
-        let mut st = self.state.lock().unwrap();
-        if st.ending || st.disks.values().any(|d| d.phase != Phase::Written) {
-            return Err(FULL.into());
+        if !st.warned && st.disks.values().any(|d| d.operation.is_write()) {
+            drop(st);
+            // A retried write may still have a controller FUA outstanding. A failed
+            // flush alone has no write to settle. The guest must see its error, and
+            // the sticky failure would otherwise prevent it from ever running again.
+            let settled = settle();
+            st = self.state.lock().unwrap();
+            if st.ending || st.disks.values().any(|d| d.phase != Phase::Written) {
+                return Err(st.advice().into());
+            }
+            if let Err(why) = settled {
+                if st.image_flush_failed {
+                    // A second disk may have had a write held at the same time or later.
+                    // Its controller got the barrier, but the image will never report
+                    // a clean stop again. Only another explicit continue can accept this.
+                    st.warned = true;
+                    return Err(format!(
+                        "{why}. {FLUSH_FAILED} Continue again to let the guest handle the error."
+                    ));
+                }
+                return Err(why);
+            }
         }
         st.disks.clear();
         st.parked = false;
@@ -243,10 +303,11 @@ impl DiskErrors {
     /// A snapshot must never take a held request for a successful flush.
     pub(crate) fn flush_time(&self) -> Result<Duration, String> {
         if let Some(space) = &self.space {
-            if space.waiting() {
-                return Err(FULL.into());
+            let st = space.state.lock().unwrap();
+            if st.disks.values().any(|d| d.phase != Phase::Written) {
+                return Err(st.advice().into());
             }
-            if space.reason().is_some() {
+            if !st.disks.is_empty() {
                 return Ok(RETRY_WAIT);
             }
         }

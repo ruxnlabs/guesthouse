@@ -225,7 +225,7 @@ impl NvmePci {
     /// disk.
     pub fn sync(&self, patience: Duration) -> std_io::Result<()> {
         settle(patience, || self.is_quiet())?;
-        self.core.backend.flush()
+        self.core.backend.flush_for_host()
     }
 
     /// Whether the disk has every write the guest has asked for.

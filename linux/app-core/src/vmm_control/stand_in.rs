@@ -17,6 +17,7 @@ pub(crate) struct MockVmmServer {
     pub(crate) disconnects: Arc<AtomicUsize>,
     pub(crate) drop_replies: Arc<AtomicUsize>,
     pub(crate) disk_full: Arc<AtomicBool>,
+    pub(crate) failed_flush: Arc<AtomicBool>,
     pub(crate) fail_stop: Arc<AtomicBool>,
     /// Holds the guest at a stop and hangs up without saying so.
     pub(crate) lose_stop_reply: Arc<AtomicBool>,
@@ -41,6 +42,8 @@ impl MockVmmServer {
         let paused_t = Arc::new(AtomicBool::new(false));
         let disk_full = Arc::new(AtomicBool::new(false));
         let full = disk_full.clone();
+        let failed_flush = Arc::new(AtomicBool::new(false));
+        let failed = failed_flush.clone();
         let fail_stop = Arc::new(AtomicBool::new(false));
         let (lose_stop_reply, ending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (lose_stop_reply_t, ending_t) = (lose_stop_reply.clone(), ending.clone());
@@ -90,13 +93,17 @@ impl MockVmmServer {
                         }),
                         Some("status") => {
                             let is_paused = paused_t.load(Ordering::SeqCst);
-                            json!({
+                            let mut status = json!({
                                 "ok": true,
                                 "running": !is_paused && !ending_t.load(Ordering::SeqCst),
                                 "paused": is_paused,
                                 "online_vcpus": 4,
                                 "total_vcpus": 4,
-                            })
+                            });
+                            if failed.load(Ordering::SeqCst) {
+                                status["disk_flush_error"] = json!("An earlier flush failed.");
+                            }
+                            status
                         }
                         Some("stop") => {
                             if fail_stop_t.load(Ordering::SeqCst) {
@@ -198,6 +205,7 @@ impl MockVmmServer {
             disconnects,
             drop_replies,
             disk_full,
+            failed_flush,
             fail_stop,
             lose_stop_reply,
             ending,

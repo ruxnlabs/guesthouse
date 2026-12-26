@@ -272,7 +272,7 @@ impl VirtioBlkDevice {
             };
             self.workers.lock().unwrap().as_ref().is_none_or(ActiveWorkers::are_quiet)
         })?;
-        self.backend.flush()
+        self.backend.flush_for_host()
     }
 
     /// For the end of the machine, once no vCPU runs. Waits for what the host's disk is still at however long

@@ -12,6 +12,7 @@ pub(crate) struct ShortDisk {
     room: AtomicBool,
     writes: AtomicUsize,
     flushes: AtomicUsize,
+    full_on_flush: bool,
     data: Mutex<Vec<u8>>,
 }
 
@@ -59,7 +60,7 @@ impl BlockBackend for ShortDisk {
     }
     fn flush(&self) -> io::Result<()> {
         self.flushes.fetch_add(1, Ordering::Release);
-        Ok(())
+        if self.full_on_flush { Err(io::Error::from_raw_os_error(libc::ENOSPC)) } else { Ok(()) }
     }
     fn discard(&self, _: u64, _: u64) -> io::Result<()> {
         self.write_zeroes(0, 0, true)
@@ -72,6 +73,23 @@ impl BlockBackend for ShortDisk {
             Err(io::Error::from_raw_os_error(libc::ENOSPC))
         }
     }
+}
+
+#[test]
+fn a_local_flush_error_never_requests_an_image_pause() {
+    let errors = DiskErrors::for_machine(true);
+    let disk = errors.watch(0, Arc::new(ShortDisk { full_on_flush: true, ..Default::default() }));
+    let space = errors.space.unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    let _hold = space
+        .watch(move || {
+            sent.send(()).unwrap();
+            false
+        })
+        .unwrap();
+    assert_eq!(disk.flush().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+    assert!(received.try_recv().is_err());
+    assert!(space.reason().is_none());
 }
 
 impl ShortDisk {
