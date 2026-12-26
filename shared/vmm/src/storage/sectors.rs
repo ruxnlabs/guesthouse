@@ -194,6 +194,21 @@ pub(super) struct SectorsHeld<'a> {
 }
 
 impl SectorLocks {
+    /// A queue worker must finish its current writes before it can wait for
+    /// another range, even if the overlap is with a different queue.
+    #[cfg(target_os = "linux")]
+    pub(super) fn try_hold(&self, start: u64, end: u64) -> Option<SectorsHeld<'_>> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let ticket = held.next;
+        let this = Write { ticket, start, end, alone: true };
+        if held.writes.iter().any(|other| other.keeps_out(&this)) {
+            return None;
+        }
+        held.next += 1;
+        held.writes.push(this);
+        Some(SectorsHeld { locks: self, ticket })
+    }
+
     /// Waits for the writes before this one that must not overlap it.
     pub(super) fn hold(&self, start: u64, end: u64, alone: bool) -> SectorsHeld<'_> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);

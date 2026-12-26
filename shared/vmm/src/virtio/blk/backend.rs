@@ -108,6 +108,14 @@ impl BlockFlushMode {
 /// Pluggable block storage backend shared by raw disk files (`FileBlockBackend`) and
 /// anonymous RAM swap (`RamSwapBackend`).
 pub trait BlockBackend: Send + Sync {
+    /// Only plain Linux images can lend a restricted ring to a queue. Wrappers
+    /// that translate requests must keep receiving them through readv/writev.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    fn raw_image(&self) -> Option<crate::storage::RawImage<'_>> {
+        None
+    }
+
     fn capacity_bytes(&self) -> u64;
     fn logical_block_size(&self) -> u32;
     fn physical_block_size(&self) -> u32;
@@ -283,6 +291,11 @@ impl FileBlockBackend {
 }
 
 impl BlockBackend for FileBlockBackend {
+    #[cfg(target_os = "linux")]
+    fn raw_image(&self) -> Option<crate::storage::RawImage<'_>> {
+        Some(crate::storage::RawImage::file())
+    }
+
     fn capacity_bytes(&self) -> u64 {
         self.capacity
     }

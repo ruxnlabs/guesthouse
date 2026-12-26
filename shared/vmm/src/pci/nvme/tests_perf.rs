@@ -473,6 +473,35 @@ fn wait_vec1_msis(h: &NvmeTestHarness, timeout: Duration) -> usize {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_ready_batch_raises_one_interrupt_unless_the_guest_requests_more() {
+    use super::queues::Completion::Batch;
+    let threshold = Some((FID_INTERRUPT_COALESCING, 7));
+    let disabled = Some((FID_INTERRUPT_VECTOR_CONF, (1 << 16) | 1));
+    for (feature, expected) in [(None, 1), (threshold, 2), (disabled, 16)] {
+        let mut h = paced_harness();
+        if let Some((fid, value)) = feature {
+            set_feature(&mut h, fid, value);
+        }
+        let irq = &h.nvme.core.irq;
+        let db = h.nvme.core.doorbell_snap.load();
+        let cq = db.cqs[1].as_ref().unwrap();
+        let wake = &db.io_sqs[1].as_ref().unwrap().wake;
+        for end in [16, 32, 48] {
+            let head = std::sync::atomic::AtomicU16::new(end);
+            cq.begin_fast_batch();
+            for cid in end - 16..end {
+                let slot = cq.reserve_slot(irq, wake, false).unwrap();
+                cq.begin_fast_op();
+                cq.post_reserved_cqe_io(slot, &h.mem, &head, 1, cid, 0, NVME_SUCCESS, irq, Batch);
+            }
+            cq.end_fast_batch(irq);
+            assert_eq!(take_vec1_msis(&h), expected);
+        }
+    }
+}
+
+#[test]
 fn perf_05_nvme_int_coalescing_thr_joins_msix() {
     let mut h = paced_harness();
     // FID 0x08 with THR=7 (8 CQEs per MSI-X), TIME=0, vector 1 CD=0.

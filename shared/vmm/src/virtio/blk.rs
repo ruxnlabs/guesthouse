@@ -27,7 +27,7 @@ use worker::{BlkIoJob, blk_queue_worker, create_blk_pool};
 
 use crate::mem::GuestMemory;
 use crate::pci::bus::SnapshotCell;
-use crate::storage::look::Look;
+use crate::storage::look::{LOOKS, Look};
 use crate::storage::patience::{last_flush, settle};
 use crate::virtio::VIRTIO_COMMON_FEATURES;
 use crate::virtio::pci::{VirtioActivateContext, VirtioDevice};
@@ -101,9 +101,12 @@ const MAX_BLK_QUEUES: usize = 8;
 
 pub(super) struct QueueWake {
     kicked: AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub(super) ring_kick: crate::storage::uring::RingKick,
     sleeping: AtomicBool,
     pub(super) stop: AtomicBool,
-    mu: Mutex<()>,
+    /// The cursor at which the worker went to sleep, for a pause between publication and a kick.
+    asleep: Mutex<Option<Virtqueue>>,
     cv: Condvar,
 }
 
@@ -111,9 +114,11 @@ impl QueueWake {
     fn new() -> Self {
         Self {
             kicked: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            ring_kick: Default::default(),
             sleeping: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            mu: Mutex::new(()),
+            asleep: Mutex::new(None),
             cv: Condvar::new(),
         }
     }
@@ -122,15 +127,22 @@ impl QueueWake {
     fn kick(&self) {
         self.kicked.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        self.ring_kick.signal();
         if self.sleeping.load(Ordering::Acquire) {
-            let _g = self.mu.lock().unwrap();
+            let _g = self.asleep.lock().unwrap();
             self.cv.notify_one();
         }
     }
 
     fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
-        let _g = self.mu.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            fence(Ordering::SeqCst);
+            self.ring_kick.signal();
+        }
+        let _g = self.asleep.lock().unwrap();
         self.cv.notify_all();
     }
 
@@ -140,9 +152,23 @@ impl QueueWake {
     }
 
     /// Whether the worker sleeps and has nothing to wake up for.
-    fn is_idle(&self) -> bool {
-        let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.sleeping.load(Ordering::Acquire) && !self.kicked.load(Ordering::Acquire)
+    fn is_idle(&self, mem: &GuestMemory) -> bool {
+        let asleep = self.asleep.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.sleeping.load(Ordering::Acquire) || self.kicked.load(Ordering::Acquire) {
+            return false;
+        }
+        if asleep.as_ref().is_some_and(|queue| queue.has_avail(mem)) {
+            self.cv.notify_one();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn arm_for_ring(&self, queue: &Virtqueue, mem: &GuestMemory) -> bool {
+        queue.arm_notification(mem);
+        fence(Ordering::SeqCst);
+        self.is_stopped() || self.kicked.swap(false, Ordering::AcqRel) || queue.has_avail(mem)
     }
 
     pub(super) fn wait_for_work(&self, queue: &Virtqueue, mem: &GuestMemory, look: &mut Look) -> bool {
@@ -158,7 +184,7 @@ impl QueueWake {
         if queue.event_idx && look.out(mem, index, queue.next_avail, there) {
             return !self.is_stopped();
         }
-        let mut g = self.mu.lock().unwrap();
+        let mut g = self.asleep.lock().unwrap();
         loop {
             if self.stop.load(Ordering::Acquire) {
                 return false;
@@ -169,6 +195,9 @@ impl QueueWake {
             if self.kicked.swap(false, Ordering::AcqRel) || queue.has_avail(mem) {
                 self.sleeping.store(false, Ordering::Relaxed);
                 return true;
+            }
+            if LOOKS {
+                *g = Some(queue.clone());
             }
             g = self.cv.wait(g).unwrap();
             self.sleeping.store(false, Ordering::Relaxed);
@@ -193,6 +222,7 @@ impl BlkWakeSnapshot {
 }
 
 struct ActiveWorkers {
+    mem: Arc<GuestMemory>,
     /// One for each queue the guest has set up.
     threads: Vec<(Arc<QueueWake>, JoinHandle<()>)>,
     pool: Arc<BoundedIoPool<BlkIoJob, ()>>,
@@ -202,7 +232,7 @@ impl ActiveWorkers {
     /// Whether the disk has every write the guest has asked for.
     fn are_quiet(&self) -> bool {
         // The threads first, as they are what hands the pool its writes.
-        self.threads.iter().all(|(wake, thread)| wake.is_idle() || thread.is_finished())
+        self.threads.iter().all(|(wake, thread)| wake.is_idle(&self.mem) || thread.is_finished())
             && self.pool.has_written()
     }
 
@@ -390,7 +420,7 @@ impl VirtioDevice for VirtioBlkDevice {
         let limits = DataLimits::negotiated(ctx.features);
         let pool = create_blk_pool(self.backend.serial());
         let mut wakes = Vec::with_capacity(ctx.queues.len());
-        let mut workers = ActiveWorkers { threads: Vec::with_capacity(ctx.queues.len()), pool };
+        let mut workers = ActiveWorkers { mem: ctx.mem, threads: Vec::with_capacity(ctx.queues.len()), pool };
 
         for (q_idx, queue) in ctx.queues.into_iter().enumerate() {
             let wake = Arc::new(QueueWake::new());
@@ -402,7 +432,7 @@ impl VirtioDevice for VirtioBlkDevice {
             }
 
             let backend = Arc::clone(&self.backend);
-            let mem = Arc::clone(&ctx.mem);
+            let mem = Arc::clone(&workers.mem);
             let interrupt = Arc::clone(&ctx.interrupt);
             let counters = Arc::clone(&self.counters);
             let q_pool = Arc::clone(&workers.pool);
@@ -464,7 +494,7 @@ impl VirtioDevice for VirtioBlkDevice {
 
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests_look;
 #[cfg(test)]
 mod tests_perf;

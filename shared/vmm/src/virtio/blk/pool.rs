@@ -330,6 +330,7 @@ impl<J: Send + 'static, S: 'static> BoundedIoPool<J, S> {
         kind: JobKind,
         inflight: Arc<QueueInflight>,
         stop: &AtomicBool,
+        #[cfg(target_os = "linux")] before_block: impl FnOnce(),
     ) -> SubmitOutcome<J> {
         if stop.load(Ordering::Acquire) {
             return SubmitOutcome::Stopped(job);
@@ -337,6 +338,8 @@ impl<J: Send + 'static, S: 'static> BoundedIoPool<J, S> {
 
         if !self.ensure_started() {
             // Graceful fallback when OS refuses thread spawning: execute inline synchronously.
+            #[cfg(target_os = "linux")]
+            before_block();
             let ctx = match kind {
                 JobKind::Read => PoolJobContext { write_ticket: None, flush_barrier: None },
                 JobKind::Write => PoolJobContext {
@@ -356,6 +359,8 @@ impl<J: Send + 'static, S: 'static> BoundedIoPool<J, S> {
             return SubmitOutcome::Accepted;
         }
 
+        #[cfg(target_os = "linux")]
+        let mut before_block = Some(before_block);
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if stop.load(Ordering::Acquire) || st.stopping {
@@ -367,6 +372,16 @@ impl<J: Send + 'static, S: 'static> BoundedIoPool<J, S> {
             };
             if has_space {
                 break;
+            }
+            // A worker occupying this lane can be waiting for our write
+            // ticket or sector range. Finish our ring outside the lock,
+            // then recheck capacity before going to sleep.
+            #[cfg(target_os = "linux")]
+            if let Some(drain) = before_block.take() {
+                drop(st);
+                drain();
+                st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
             }
             st = self.shared.cv_space.wait(st).unwrap_or_else(|e| e.into_inner());
         }
@@ -402,6 +417,12 @@ impl<J: Send + 'static, S: 'static> BoundedIoPool<J, S> {
     pub(crate) fn wake_submitters(&self) {
         let _st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cv_space.notify_all();
+    }
+
+    /// Queue-local Linux writes share the same ordering point as pool writes.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn barrier(&self) -> &Arc<WriteBarrier> {
+        &self.shared.barrier
     }
 
     /// Whether no modifying I/O is on its way to the disk.
@@ -500,5 +521,28 @@ fn worker_loop<J: Send + 'static, S>(shared: Arc<PoolShared<J>>, mut scratch: S,
         // `job` and `ctx` are moved into `exec` and fully dropped BEFORE `_guard` drops and
         // signals `inflight.finish()`, guaranteeing zero lingering `Arc` references.
         exec(job, ctx, &mut scratch);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn only_backpressure_or_inline_execution_drains_the_submitters_writes() {
+    let stop = AtomicBool::new(false);
+    for workers in [0, 2] {
+        let mut pool = BoundedIoPool::new("disk".into(), || (), |(), ctx, _| ctx.wait_flush_barrier());
+        pool.num_threads = workers;
+        let inflight = Arc::new(QueueInflight::new());
+        let mut ticket = Some(pool.barrier().begin_write());
+        // One active flush can wait for our ticket. The others fill its lane.
+        let jobs = if workers == 0 { 1 } else { FLUSH_QUEUE_CAP + 2 };
+        for i in 0..jobs {
+            let result = pool.submit((), JobKind::Flush, inflight.clone(), &stop, || {
+                assert!(workers == 0 || i >= FLUSH_QUEUE_CAP);
+                drop(ticket.take());
+            });
+            assert!(matches!(result, SubmitOutcome::Accepted));
+        }
+        assert!(ticket.is_none());
+        inflight.wait_all_done();
     }
 }

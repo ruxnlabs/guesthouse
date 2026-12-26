@@ -20,13 +20,14 @@ use crate::mem::GuestMemory;
 
 /// Only where it was measured. On the other hosts the threads sleep at once, and the devices offer the guest nothing
 /// new.
-pub(crate) const LOOKS: bool = cfg!(windows);
+pub(crate) const LOOKS: bool = cfg!(any(windows, target_os = "linux"));
 
 /// Linux, reading 4 KiB after 4 KiB, took 22 µs for each at best, with everything that belongs to it.
 const TIME: Duration = Duration::from_micros(50);
 
-/// What it saves to find something. To be told is an exit of the guest, which took 31 µs, and a thread that wakes up.
-const SAVED: Duration = Duration::from_micros(30);
+/// On Windows an exit alone took 31 µs. On Linux charge even successful looks in full: the exit costs much
+/// less there and each VM has its own budget.
+const SAVED: Duration = if cfg!(windows) { Duration::from_micros(30) } else { Duration::ZERO };
 
 /// So many times it goes to sleep at once, at most, after it has looked for nothing again and again.
 const MOST_LEFT_OUT: u32 = 31;
@@ -36,8 +37,7 @@ const MOST_LEFT_OUT: u32 = 31;
 const AHEAD: Duration = Duration::from_millis(1);
 
 /// What the looks of all queues of one machine have cost, beyond what they have saved. However many queues there are,
-/// that is one processor's time at most: when it is used up, their threads go to sleep without a look. Looks that find
-/// something soon cost nothing, as the guest and its disks would need more of the PC without them.
+/// that is one processor's time at most: when it is used up, their threads go to sleep without a look.
 pub(crate) struct Looks {
     since: Instant,
     /// When a single processor would have been done with all of it, in nanoseconds after `since`.
@@ -82,7 +82,7 @@ impl Looks {
     }
 
     /// From now on the looks find what comes however busy the PC is.
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(crate) fn be_patient(&self) {
         self.patient.store(true, Ordering::SeqCst);
     }
@@ -124,14 +124,23 @@ impl Look {
         if !LOOKS || at == self.at {
             return false;
         }
+        let Some(index) = mem.u16_at(index) else { return false };
+        self.until(mem, at, || there(u16::from_le(index.load(Ordering::Relaxed))))
+    }
+
+    /// Also used by NVMe, which reads a full 32-bit doorbell on each look.
+    pub(crate) fn until(&mut self, mem: &GuestMemory, at: u16, there: impl Fn() -> bool) -> bool {
+        if !LOOKS || at == self.at {
+            return false;
+        }
         self.at = at;
-        let found = self.finds(mem, index, there);
+        let found = self.finds(mem, there);
         #[cfg(test)]
         (if found { &mem.looks.found } else { &mem.looks.gave_up }).fetch_add(1, Ordering::SeqCst);
         found
     }
 
-    fn finds(&mut self, mem: &GuestMemory, index: u64, there: impl Fn(u16) -> bool) -> bool {
+    fn finds(&mut self, mem: &GuestMemory, there: impl Fn() -> bool) -> bool {
         if self.left_out < self.leave_out {
             self.left_out += 1;
             return false;
@@ -140,20 +149,16 @@ impl Look {
         if !mem.looks.has_time(started) {
             return false;
         }
-        let Some(index) = mem.u16_at(index) else { return false };
         let time = mem.looks.time();
-        let mut took = Duration::ZERO;
-        let found = loop {
-            if there(u16::from_le(index.load(Ordering::Relaxed))) {
-                break true;
-            }
-            took = mem.looks.now() - started;
-            if took >= time {
-                break false;
+        let (found, took) = loop {
+            let found = there();
+            let took = mem.looks.now() - started;
+            if found || took >= time {
+                break (found, took);
             }
             spin_loop();
         };
-        // More than its time is what Windows gave the processor to somebody else for.
+        // The thread may have been descheduled in the meantime.
         mem.looks.add(started + took, took.min(time), found);
         self.left_out = 0;
         self.leave_out = leave_out(self.leave_out, found.then(|| took >= time * 4 / 5));
@@ -173,7 +178,7 @@ fn leave_out(before: u32, found_late: Option<bool>) -> u32 {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 pub(crate) mod tests {
     use std::cell::Cell;
 
@@ -236,6 +241,8 @@ pub(crate) mod tests {
     #[test]
     fn it_looks_every_time_while_that_finds_something_but_only_once_at_a_place() {
         let mem = ram();
+        // Even the first load can take more than 40 µs under emulation. Here the index is already there.
+        mem.looks.be_patient();
         let mut look = Look::default();
         assert!(!look.out(&mem, 0, 0, |_| true), "nothing has been taken yet");
         for at in 1..100u16 {
@@ -243,7 +250,9 @@ pub(crate) mod tests {
             assert!(look.out(&mem, 0, at, |index| index == at + 1));
             assert!(!look.out(&mem, 0, at, |_| true));
         }
+        mem.looks.patient.store(false, Ordering::SeqCst);
         assert!(!look.out(&mem, 0, 100, |_| false));
+        mem.looks.be_patient();
         assert!(!look.out(&mem, 0, 101, |_| true), "left out");
         assert!(look.out(&mem, 0, 102, |_| true));
         assert!(look.out(&mem, 0, 103, |_| true));
@@ -292,11 +301,10 @@ pub(crate) mod tests {
         };
         let late = Duration::from_micros(45);
         is_about(looked(late, false), 1.0);
-        // A third of these is what they cost.
-        is_about(looked(late, true), 3.0);
-        // What costs less than there is, and what costs nothing, is not held back.
+        // Only Windows credits a find for the exit it saved.
+        is_about(looked(late, true), if cfg!(windows) { 3.0 } else { 1.0 });
         is_about(looked(Duration::from_micros(5), false), 0.8);
-        is_about(looked(SAVED, true), 8.0 * 0.6);
+        is_about(looked(Duration::from_micros(30), true), if cfg!(windows) { 8.0 * 0.6 } else { 1.0 });
 
         let mem = ram();
         mem.looks.add(Duration::from_secs(60), Duration::from_secs(60), false);

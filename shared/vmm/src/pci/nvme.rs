@@ -642,6 +642,8 @@ impl NvmeCore {
 
     /// Whether no worker hands the disk anything more, and the disk has all it was handed.
     fn has_written(&self) -> bool {
+        // The admin worker can be joining a queue it already removed. Its last direct write has no pool ticket.
+        let Ok(_admin) = self.admin_lock.try_lock() else { return false };
         let db = self.doorbells.read().unwrap_or_else(|e| e.into_inner());
         // The workers first, as they are what hands the pool its writes.
         db.io_sqs.iter().flatten().all(IoSqEntry::is_quiet) && self.io_pool.has_written()
@@ -936,7 +938,7 @@ mod tests_io;
 mod tests_perf;
 #[cfg(test)]
 mod tests_poll;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests_shadow;
 #[cfg(test)]
 mod tests_shutdown;

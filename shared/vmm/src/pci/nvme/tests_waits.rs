@@ -193,3 +193,93 @@ fn disk_full_keeps_the_nvme_write_and_its_fua_until_continue() {
     assert_eq!(h.nvme.wr_bytes(), 4096);
     assert!(full.inner.flushes() >= 2);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn deleting_an_sq_waits_for_the_ring_and_the_last_fua() {
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else { return };
+    let mut h = NvmeTestHarness::with_backend(4, disk.clone());
+    h.enable_controller(0);
+    create_io_q1(&mut h, QUEUE);
+    let hold = disk.batches.hold();
+    for i in 0..8 {
+        let flags = if i == 7 { 1 << 30 } else { 0 };
+        h.write_sqe(IO_SQ1_GPA, i, IO_WRITE, i, 1, WR_DATA_BASE, 0, u32::from(i) * 8, 0, 7 | flags, 0);
+    }
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, 8);
+    disk.batches.wait_asked(1);
+    let nvme = h.nvme.clone();
+    thread::scope(|s| {
+        let delete = s.spawn(|| h.submit_admin(ADM_DELETE_IO_SQ, 0, 0, 0, 1, 0, 0, 0));
+        until("queue was not removed", || nvme.core.doorbell_snap.load().io_sqs[1].is_none());
+        assert!(!delete.is_finished());
+        assert!(nvme.sync(Duration::ZERO).is_err());
+        assert_eq!(disk.sync_calls.load(Ordering::Acquire), 0);
+        drop(hold);
+        assert_eq!(delete.join().unwrap(), (0, NVME_SUCCESS));
+    });
+    assert_eq!(nvme.wr_bytes(), 8 * 4096);
+    assert_eq!(disk.sync_calls.load(Ordering::Acquire), 1);
+    assert_eq!(h.submit_admin(ADM_DELETE_IO_CQ, 0, 0, 0, 1, 0, 0, 0), (0, NVME_SUCCESS));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_small_cq_can_make_progress_while_a_batch_holds_the_last_slot() {
+    let Some(disk) = crate::storage::IoUringBlockBackend::for_queue_test() else { return };
+    let mut h = NvmeTestHarness::with_backend(4, disk);
+    h.enable_controller(0);
+    let cq = super::tests::IO_CQ1_GPA;
+    assert_eq!(
+        h.submit_admin(ADM_CREATE_IO_CQ, 0, cq, 0, 1 | (1 << 16), 3 | (1 << 16), 0, 0).1,
+        NVME_SUCCESS
+    );
+    assert_eq!(
+        h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ1_GPA, 0, 1 | (63 << 16), 1 | (1 << 16), 0, 0).1,
+        NVME_SUCCESS
+    );
+    for i in 0..8 {
+        h.write_sqe(IO_SQ1_GPA, i, IO_READ, i, 1, RD_DATA_BASE, 0, 0, 0, 7, 0);
+    }
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, 8);
+    let (mut head, mut phase) = (0, 1);
+    for i in 0..8 {
+        assert_eq!(h.reap_cqe(cq, 1, &mut head, &mut phase, 2), (i, 0, NVME_SUCCESS));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn ready_nvme_reads_interrupt_while_a_pool_read_is_still_pending() {
+    use super::tests::{IO_CQ1_GPA, PRP_LIST1_GPA};
+    use crate::layout::MSI_INTID_BASE;
+    let Some(disk) = HeldDisk::with_ring() else { return };
+    let mut h = NvmeTestHarness::with_backend(4, disk.clone());
+    h.enable_controller(0);
+    h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+    create_io_q1(&mut h, QUEUE);
+    let hold = disk.hold();
+    let _ = h.irq.take_events();
+    for i in 1..16 {
+        h.mem.write_u64_le(PRP_LIST1_GPA + (i - 1) * 8, RD_DATA_BASE + i * 4096).unwrap();
+    }
+    h.write_sqe(IO_SQ1_GPA, 0, IO_READ, 0, 1, RD_DATA_BASE, PRP_LIST1_GPA, 0, 0, 127, 0);
+    for i in 1..=16 {
+        let data = RD_DATA_BASE + 65536 + u64::from(i) * 4096;
+        h.write_sqe(IO_SQ1_GPA, i, IO_READ, i, 1, data, 0, u32::from(i) * 8, 0, 7, 0);
+    }
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, 17);
+    disk.wait_asked(1);
+    let (mut head, mut phase) = (0, 1);
+    for _ in 0..16 {
+        assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut head, &mut phase, QUEUE).2, NVME_SUCCESS);
+    }
+    until("no interrupt before the large read", || {
+        h.irq
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, crate::gic::IrqEvent::Msi { intid, .. } if *intid == MSI_INTID_BASE + 1))
+    });
+    drop(hold);
+    assert_eq!(h.reap_cqe(IO_CQ1_GPA, 1, &mut head, &mut phase, QUEUE), (0, 0, NVME_SUCCESS));
+}

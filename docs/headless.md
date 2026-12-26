@@ -108,7 +108,6 @@ If the host only finds out at a flush that there is no space, the guest still ge
 
 For a Windows machine using the native x86_64 VMM, set `GUESTHOUSE_VMM_HVSOCK=1` for one start. The default is off. This enables the transport for testing. The app still reaches the agent, clipboard and shared folder as before.
 
-
 ```sh
 GUESTHOUSE_VMM_HVSOCK=1 guesthouse-vm start NAME
 ```
