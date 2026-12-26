@@ -145,13 +145,13 @@ pub fn make_seed(context: &Context, machine: &Machine, kernel_package: &str) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::machine::Kind;
     use crate::testing::{Scratch, scratch_context};
     use std::os::unix::fs::MetadataExt;
 
-    fn with_sources(scratch: &Scratch) {
+    pub(crate) fn with_sources(scratch: &Scratch) {
         let template = "username: \"@USER@\"\npassword: \"@PASSWORD_HASH@\"\nkey: \"@SSH_KEY@\"\nkernel: \"@KERNEL_PACKAGE@\"\n";
         scratch.write("program/linux/setup/seed/user-data.template", template);
         scratch.write("program/linux/setup/seed/meta-data", "instance-id: nvfwd-1\n");

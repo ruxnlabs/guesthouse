@@ -154,7 +154,7 @@ fn a_native_machine_s_storage_is_whole() {
 }
 
 #[test]
-fn ubuntu_has_no_disc_drives_extra_disks_or_snapshots_as_in_the_gtk_app() {
+fn qemu_ubuntu_has_no_disc_drives_extra_disks_or_snapshots_in_the_app() {
     let scratch = Scratch::new();
     let app = app_with(&scratch, machines(&scratch));
     let model = crate::view_model::build(&app);
@@ -162,6 +162,21 @@ fn ubuntu_has_no_disc_drives_extra_disks_or_snapshots_as_in_the_gtk_app() {
     assert!(ubuntu.disk.is_some() && ubuntu.copies.is_some());
     assert!(ubuntu.disc.is_none() && ubuntu.drives.is_none());
     assert!(ubuntu.extra_disks.is_none() && ubuntu.snapshots.is_none());
+}
+
+#[test]
+fn native_ubuntu_can_keep_snapshots_but_takes_none_until_asked() {
+    let scratch = Scratch::new();
+    let mut machines = machines(&scratch);
+    machines[1].vmm_backend = guesthouse_app_core::vmm_backend::VmmBackend::Native;
+    machines[1].vars = scratch.write("ubuntu/vars.fd", "firmware").display().to_string();
+    let app = app_with(&scratch, machines);
+    let model = crate::view_model::build(&app);
+    let ubuntu = area(&model, 1);
+    let snapshots = ubuntu.snapshots.as_ref().unwrap();
+    assert!(snapshots.can_take && snapshots.auto.is_none());
+    assert_eq!(snapshots.each_start.as_ref().unwrap().kept, 0);
+    assert!(ubuntu.disc.is_none() && ubuntu.drives.is_none() && ubuntu.extra_disks.is_none());
 }
 
 #[test]

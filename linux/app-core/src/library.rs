@@ -169,7 +169,7 @@ pub fn create_problems(context: &Context, new: &NewMachine, machine: &Machine) -
 /// takes a while and takes the place of the one before, so a caller about to unpack one asks this
 /// first, and a machine that would be refused anyway leaves the driver as it was.
 pub fn refuse_before_its_driver(context: &Context, new: &NewMachine) -> Result<()> {
-    let machine = planned(context, new);
+    let machine = planned(context, new, false);
     match problems(context, new, &machine, Driver::StillToCome)?.into_iter().next() {
         Some(problem) => Err(Failure(problem)),
         None => Ok(()),
@@ -263,7 +263,7 @@ pub fn make_disk(context: &Context, machine: &Machine, gib: u32) -> Result<()> {
 }
 
 /// The machine a new one would be saved as. Nothing is made yet.
-fn planned(context: &Context, new: &NewMachine) -> Machine {
+fn planned(context: &Context, new: &NewMachine, native: bool) -> Machine {
     let id = new_id(context, &new.name);
     let folder = context.paths.machines.join(&id);
     let disk_folder = disk_home(context, new, &id);
@@ -271,9 +271,12 @@ fn planned(context: &Context, new: &NewMachine) -> Machine {
     let firmware = folder.join(FIRMWARE_FILE);
     let windows = new.kind == Kind::Windows;
     let installs = windows || new.kind == Kind::Linux;
-    // Ubuntu's firmware is in QEMU, so it has no settings file.
-    let firmware =
-        if new.kind == Kind::Linux { String::new() } else { firmware.to_string_lossy().into_owned() };
+    // QEMU's Ubuntu installs for SeaBIOS. A native install and the disk it makes both need UEFI.
+    let firmware = if new.kind == Kind::Linux && !native {
+        String::new()
+    } else {
+        firmware.to_string_lossy().into_owned()
+    };
     let amd_gpu = new.amd_gpu.clone().unwrap_or_else(|| crate::linux::amd::default_linux_gpu(context));
     Machine {
         refresh_hz: new
@@ -348,7 +351,9 @@ fn made_for_native(machine: Machine, direct: bool) -> Machine {
     let disk = Path::new(&machine.disk).with_file_name(RAW_DISK_FILE).to_string_lossy().into_owned();
     let backend =
         if machine.kind == Kind::Windows && !direct { VmmBackend::Qemu } else { VmmBackend::Native };
-    Machine { vmm_backend: backend, disk, disk_format: Some(DiskFormat::Raw), ..machine }
+    // The guided Ubuntu profile has no sound setting or audio device on QEMU.
+    let sound = machine.kind != Kind::Linux && machine.sound;
+    Machine { vmm_backend: backend, disk, disk_format: Some(DiskFormat::Raw), sound, ..machine }
 }
 
 /// [`create`] for a machine that has a recipe. The cap is held to the same limit a setting is, and what
@@ -389,7 +394,7 @@ fn planned_with(context: &Context, new: &NewMachine, extras: &Extras) -> Result<
         netvsp: direct,
         vram_gib: extras.vram_gib,
         windows_server: extras.windows_server.clone(),
-        ..planned(context, new)
+        ..planned(context, new, extras.is_native())
     };
     if extras.is_native() {
         crate::native_limits::check_native(context, &machine).map_err(|why| {

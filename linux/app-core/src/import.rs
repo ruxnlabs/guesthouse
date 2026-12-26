@@ -31,7 +31,7 @@ use crate::host::{GIB, free_gib};
 use crate::library::{DISK_FILE, FIRMWARE_FILE, new_id, unused_mac};
 use crate::log::write_log;
 use crate::machine::{Kind, MACHINE_FILE, Machine};
-use crate::native_limits::check_native;
+use crate::native_limits::{check_native, strip_qemu_hint};
 use crate::network::Mode;
 use crate::new_folder::with_a_free_name;
 use crate::render_cards::render_cards;
@@ -96,11 +96,6 @@ fn machine_from(
                 .to_owned(),
         );
     }
-    let vars = if carried.vars.is_empty() || carried.kind == Kind::Linux {
-        String::new()
-    } else {
-        in_folder(FIRMWARE_FILE)
-    };
     if carried.clipboard || carried.linux_gpu {
         notes.push(
             "The shared clipboard and the Linux GPU preview are off until you turn them on here.".to_owned(),
@@ -130,6 +125,8 @@ fn machine_from(
         return Err(Failure::new("The export does not name a raw disk this machine can use."));
     }
     let native = raw && carried.vmm_backend == VmmBackend::Native;
+    let has_vars = if carried.kind == Kind::Linux { native } else { !carried.vars.is_empty() };
+    let vars = if has_vars { in_folder(FIRMWARE_FILE) } else { String::new() };
     // Only what is the guest's own or a choice about how it shows is taken, field by field, so a
     // setting added later is this PC's until it's added here.
     let mut machine = Machine {
@@ -151,7 +148,7 @@ fn machine_from(
         passt: carried.passt,
         mac: unused_mac(context),
         gpu_preview: carried.gpu_preview,
-        sound: carried.sound,
+        sound: carried.sound && !(native && carried.kind == Kind::Linux),
         user: carried.user.clone(),
         window_speed_off: carried.window_speed_off,
         file_drop_off: carried.file_drop_off,
@@ -224,20 +221,12 @@ fn machine_from(
 /// trial cannot switch directly to QEMU without first starting on the native backend.
 fn native_note(context: &Context, machine: &Machine, pending_trial: bool) -> String {
     let missing_vmm = crate::vmm_backend::find_native_vmm_binaries(&context.paths).is_none();
-    // Each way that QEMU is offered in, and what is left of the sentence without it.
-    let strip_qemu_hint = |why: &str| {
-        [
-            (", or use the QEMU backend for this machine.", "."),
-            (", or use the QEMU backend.", "."),
-            (" or use the QEMU backend.", "."),
-            (" or the QEMU backend.", "."),
-            (" Use the QEMU backend for this machine.", ""),
-        ]
-        .iter()
-        .fold(why.to_owned(), |why, (offer, without)| why.replace(offer, without))
-    };
     match check_native(context, machine) {
         Ok(()) => "It runs on the native backend, as it did there.".to_owned(),
+        Err(why) if machine.kind == Kind::Linux => format!(
+            "This Ubuntu machine needs the native backend it was installed on. {}",
+            strip_qemu_hint(&why.0)
+        ),
         Err(why) if machine.kind == Kind::Windows && machine.virtio_disk => {
             let why = strip_qemu_hint(&why.0);
             if missing_vmm {

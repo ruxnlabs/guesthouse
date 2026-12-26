@@ -81,7 +81,7 @@ fn disc_offered(context: &Context, path: &str, wanted: Option<&str>, out: &mut d
     let reason = plain_reason(context, found.kind);
     let verdict = match kind {
         Kind::Windows => format!("{}: {}.", found.title, kind_text(kind)),
-        Kind::Linux => format!("{}: {} {}", found.title, kind_text(kind), ubuntu_note(context)),
+        Kind::Linux => format!("{}. {}", found.title, ubuntu_note(context)),
         Kind::Plain => {
             format!("{}: {}. You install it by hand. {NO_GPU} {reason}", found.title, kind_text(kind))
         }
@@ -474,6 +474,12 @@ pub(super) fn new_machine(
     }
     if machine.vmm_backend == VmmBackend::Native {
         writeln!(plain, "It runs on the native backend, with a raw disk.")?;
+        if machine.kind == Kind::Linux {
+            writeln!(
+                plain,
+                "Ubuntu installs and starts with UEFI. To use QEMU, make a new Ubuntu machine."
+            )?;
+        }
         if machine.netvsp {
             writeln!(
                 plain,

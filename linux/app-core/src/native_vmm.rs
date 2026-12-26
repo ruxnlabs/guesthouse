@@ -179,7 +179,6 @@ pub const VMBUS_MMIO_BASE: u64 = WINDOW_BASE;
 /// VMBus 64 GiB GPU-PV MMIO aperture size (64 GiB, matches `guesthouse-daemon`).
 pub const VMBUS_MMIO_SIZE: u64 = WINDOW_SIZE;
 
-const UBUNTU_INSTALL_CMDLINE: &str = "autoinstall ds=nocloud console=tty0 console=ttyS0,115200";
 const BUS_FS_TAG: &str = "guesthouse-fs";
 const BUS_FS_CACHE_MS: u32 = 5000;
 const GUEST_SSH_PORT: u16 = 22;
@@ -466,7 +465,10 @@ impl NativeVmmLaunchPlan {
             }
         }
         validate_raw_disks(plan, nbd)?;
-        let resolved_firmware = validate_and_resolve_firmware(plan)?;
+        let NativeFirmware { code, vars, smm, made: made_code } = validate_and_resolve_firmware(plan)?;
+        if matches!(plan.boot, Boot::UbuntuInstall(_) | Boot::Ubuntu(_)) && binaries.bus_helper.is_none() {
+            return Err(Failure::new(crate::native_limits::UBUNTU_NETWORK));
+        }
 
         let run_dir = &plan.run_folder;
         let is_windows = machine.kind == Kind::Windows;
@@ -648,25 +650,16 @@ impl NativeVmmLaunchPlan {
         push("--cpus", plan.cores.to_string());
         push("--memory-mb", memory_mb(plan, machine).to_string());
 
-        // Firmware or direct Linux kernel boot + SMM policy.
-        let mut made_code = None;
-        match &plan.boot {
-            Boot::UbuntuInstall(install) => {
-                push("--kernel", install.kernel.display().to_string());
-                push("--initrd", install.initrd.display().to_string());
-                push("--append", UBUNTU_INSTALL_CMDLINE.to_owned());
-                push("--smm", "off".to_owned());
-            }
-            _ => {
-                if let Some(NativeFirmware { code, vars, smm, made }) = resolved_firmware {
-                    made_code = made;
-                    push("--code", code.display().to_string());
-                    if let Some(vars_path) = vars {
-                        push("--vars", vars_path.display().to_string());
-                    }
-                    push("--smm", smm.to_owned());
-                }
-            }
+        push("--code", code.display().to_string());
+        if let Some(vars_path) = vars {
+            push("--vars", vars_path.display().to_string());
+        }
+        push("--smm", smm.to_owned());
+        // Starting the kernel without OVMF would have Ubuntu install a BIOS bootloader.
+        if let Boot::UbuntuInstall(install) = &plan.boot {
+            push("--uefi-kernel", install.kernel.display().to_string());
+            push("--initrd", install.initrd.display().to_string());
+            push("--append", crate::vm_args::UbuntuInstall::COMMAND_LINE.to_owned());
         }
 
         let disks = disk_arguments(plan, is_throwaway, nbd, &extra_disk_specs);

@@ -70,7 +70,8 @@ pub fn fill(app: &App, entry: &Entry, area: &mut StorageArea) {
     });
     area.extra_disks = can_have_extra_disks(machine).then(|| extra_disks(machine, read, off));
     // Ubuntu's are left out for now: a snapshot here keeps a firmware file, and it has none.
-    area.snapshots = (machine.kind != Kind::Linux).then(|| snapshots(machine, read, off));
+    area.snapshots = guesthouse_app_core::auto_snapshot::offers_start_snapshots(machine)
+        .then(|| snapshots(machine, read, off));
     area.asking = app
         .areas
         .storage
@@ -293,7 +294,7 @@ fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
     let why_not = if on_drive {
         Some(ON_DRIVE)
     } else if machine.installing {
-        Some("Windows has not finished installing.")
+        Some("The install has not finished.")
     } else if !off {
         Some(SHUT_DOWN_FIRST)
     } else {

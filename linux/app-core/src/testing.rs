@@ -128,6 +128,25 @@ pub fn with_native_backend(scratch: &Scratch, context: &Context) -> PathBuf {
     name
 }
 
+/// Run each choice in a process of its own so parallel tests keep their usual backend.
+pub fn with_backend_overrides(check: impl FnOnce(crate::vmm_backend::VmmBackend)) {
+    use crate::vmm_backend::{VMM_BACKEND_ENV, VmmBackend};
+
+    if std::env::var_os("GUESTHOUSE_TEST_BACKEND").is_some() {
+        return check(VmmBackend::from_env().unwrap());
+    }
+    for backend in ["native", "qemu", "auto"] {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("GUESTHOUSE_TEST_BACKEND", "1")
+            .env(VMM_BACKEND_ENV, backend)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && output.contains("1 passed"), "{backend}: {output}");
+    }
+}
+
 /// Keep the environment of every other test unchanged, including those for the QEMU default.
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn opted_in_to_native_windows() -> bool {

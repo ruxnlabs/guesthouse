@@ -301,7 +301,7 @@ mod tests {
             let gpu = gpu_boot(&mut task).unwrap();
             assert_eq!(matches!(gpu, UbuntuBoot::Amd(_)), with_gpu, "{what}: {gpu:?} {}", task.error);
             let plan = plan_for(&context, &machine, Boot::OwnLinux { iso: String::new(), gpu });
-            let firmware = validate_and_resolve_firmware(&plan).unwrap().unwrap();
+            let firmware = validate_and_resolve_firmware(&plan).unwrap();
             assert!(firmware.code.is_file(), "{what}: {}", firmware.code.display());
             assert_eq!(firmware.smm, if with_gpu { "off" } else { "on" }, "{what}");
         }

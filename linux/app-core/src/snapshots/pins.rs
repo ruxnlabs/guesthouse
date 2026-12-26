@@ -11,7 +11,7 @@ use std::process::Command;
 
 const NEEDS_A_NAME: &str = "A snapshot needs a name of up to 60 characters.";
 const ALREADY: &str = "There is already a snapshot with that name.";
-const INSTALLING: &str = "Windows has not finished installing here.";
+const INSTALLING: &str = "The install has not finished here.";
 
 /// A stopped machine with a qcow2 disk of its own and a firmware file.
 fn machine(context: &Context, scratch: &Scratch, nvme: bool) -> Machine {
@@ -106,6 +106,10 @@ fn the_name_is_judged_before_the_machine_is() {
     assert_eq!(refused(take_snapshot(&mut task, "new")), INSTALLING);
     assert_eq!(make_snapshot(&mut task, "kept", true).unwrap_err().0, INSTALLING);
     assert_eq!(make_snapshot(&mut task, "", true).unwrap_err().0, NEEDS_A_NAME);
+    task.machine.kind = Kind::Linux;
+    assert_eq!(refused(take_snapshot(&mut task, "new")), INSTALLING);
+    task.machine.kind = Kind::Windows;
+    assert_eq!(refused(take_snapshot(&mut task, "new")), "Windows has not finished installing here.");
 }
 
 #[test]

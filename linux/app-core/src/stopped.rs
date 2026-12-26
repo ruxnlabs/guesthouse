@@ -105,6 +105,17 @@ pub(crate) fn saved(context: &Context, machine: &Machine) -> Result<()> {
     Ok(())
 }
 
+/// The serial marker is written before the installer shuts down. A forced stop can still interrupt it.
+pub(crate) fn ubuntu_powered_off(context: &Context, machine: &Machine) -> Result<()> {
+    match slot_end(context, context.slot.number(), Some(machine)) {
+        Some(NativeEnd::PoweredOff) => Ok(()),
+        Some(NativeEnd::NotSaved) => Err(Failure::new(NOT_SAVED)),
+        _ => Err(Failure::new(
+            "Ubuntu's installer stopped without confirming shutdown. Check the install log.",
+        )),
+    }
+}
+
 /// Setup passed its checks. Only a confirmed shutdown allows an automatic first start.
 pub(crate) fn check_install_end(context: &Context, slot: u8, log_for: Option<&Machine>) -> Result<()> {
     let why = match slot_end(context, slot, log_for) {

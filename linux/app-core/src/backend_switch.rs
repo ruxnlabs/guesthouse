@@ -65,6 +65,9 @@ pub(crate) fn check_off(context: &Context, machine: &Machine) -> Result<()> {
     if crate::processes::another_has_its_disk(context, machine, None) {
         return Err(Failure::new(DISK_IN_USE));
     }
+    if machine.kind == Kind::Linux {
+        return Err(Failure::new(crate::native_limits::UBUNTU_FIRMWARE));
+    }
     if machine.installing {
         return Err(Failure::new(if is_made_for_native(context, machine) {
             "It goes to the native backend by itself once it is installed."

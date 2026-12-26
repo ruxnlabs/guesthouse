@@ -176,9 +176,15 @@ fn snapshots_before_every_start_are_set_by_how_many_to_keep() {
     assert_eq!(load(&context, "plain").unwrap().start_snapshots, 0);
     let saved = fs::read_to_string(load(&context, "plain").unwrap().folder(&context).join("machine.json"));
     assert!(!saved.unwrap().contains("start_snapshots"), "left out of the file when off");
-    make(&context, "ubuntu", "Ubuntu", Kind::Linux);
-    assert!(refused(&context, "set ubuntu start-snapshots 2").contains("Windows and plain machines"));
+    let mut ubuntu = make(&context, "ubuntu", "Ubuntu", Kind::Linux);
+    assert!(refused(&context, "set ubuntu start-snapshots 2").contains("Ubuntu install on QEMU"));
     assert!(!said(&context, "show ubuntu").0.contains("start-snapshots"));
+    ubuntu.vmm_backend = crate::vmm_backend::VmmBackend::Native;
+    ubuntu.disk_format = Some(crate::disk_image::format::DiskFormat::Raw);
+    ubuntu.save(&context).unwrap();
+    assert!(said(&context, "show ubuntu").0.contains("start-snapshots off"));
+    assert_eq!(said(&context, "set ubuntu start-snapshots 2").1, Ok(()));
+    assert_eq!(load(&context, "ubuntu").unwrap().start_snapshots, 2);
 }
 
 #[test]

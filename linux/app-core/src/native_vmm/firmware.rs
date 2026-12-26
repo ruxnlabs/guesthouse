@@ -177,11 +177,8 @@ pub(crate) fn no_own_keys(vars: &Path) -> Result<()> {
     }
 }
 
-/// Validates both firmware code and vars paths for `plan` (no-op for direct Linux kernel boots).
-pub(crate) fn validate_and_resolve_firmware(plan: &VmPlan) -> Result<Option<NativeFirmware>> {
-    if matches!(plan.boot, Boot::UbuntuInstall(_)) {
-        return Ok(None);
-    }
+/// Validates both firmware code and vars paths, including for the Ubuntu installer.
+pub(crate) fn validate_and_resolve_firmware(plan: &VmPlan) -> Result<NativeFirmware> {
     let linux_gpu =
         matches!(linux_gpu_boot(&plan.boot), Some(UbuntuBoot::WithGpu { .. } | UbuntuBoot::Amd(_)));
     let raw_code = native_code(&plan.firmware, plan.tpm.is_some(), linux_gpu)?;
@@ -194,7 +191,7 @@ pub(crate) fn validate_and_resolve_firmware(plan: &VmPlan) -> Result<Option<Nati
         no_own_keys(vars)?;
     }
     let (code, made) = code_to_start(raw_code, &plan.run_folder)?;
-    Ok(Some(NativeFirmware { code, vars, smm: if linux_gpu { "off" } else { "on" }, made }))
+    Ok(NativeFirmware { code, vars, smm: if linux_gpu { "off" } else { "on" }, made })
 }
 
 pub(super) fn build_native_tpm(
@@ -331,7 +328,7 @@ mod tests {
 
         let started = || {
             let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
-            let firmware = validate_and_resolve_firmware(&plan).unwrap().unwrap();
+            let firmware = validate_and_resolve_firmware(&plan).unwrap();
             assert!(!firmware.code.starts_with(&plan.run_folder), "the VM's helpers can write there");
             firmware
         };
@@ -377,8 +374,8 @@ mod tests {
         };
         let refused = start(&own_keys, &with_gpu).unwrap_err();
         assert!(refused.0.contains("Secure Boot is on"), "{refused}");
-        assert_eq!(start(&own_keys, &without).unwrap().unwrap().smm, "on");
-        assert_eq!(start(&no_keys, &with_gpu).unwrap().unwrap().smm, "off");
+        assert_eq!(start(&own_keys, &without).unwrap().smm, "on");
+        assert_eq!(start(&no_keys, &with_gpu).unwrap().smm, "off");
     }
 
     #[test]

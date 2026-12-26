@@ -48,7 +48,10 @@ pub(super) fn check_without_gpu(task: &Task) -> Result<Option<String>> {
     }
     wait_for_memory(task);
     let machine = task.machine_this_run();
-    match plain_room(task.context, u64::from(machine.ram_gib) * GIB, takes_it_whole(&machine)) {
+    let fixed = (machine.kind == crate::machine::Kind::Linux && task.ram_this_run.is_some())
+        .then_some("Ubuntu's installer");
+    let ram = u64::from(machine.ram_gib) * GIB;
+    match crate::host::plain_room_for(task.context, ram, takes_it_whole(&machine), fixed) {
         PlainRoom::Fits => Ok(None),
         PlainRoom::Tight(note) => Ok(Some(note)),
         PlainRoom::None(short) => Err(Failure(short)),

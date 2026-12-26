@@ -797,25 +797,32 @@ fn windows_for_the_native_backend_is_made_on_qemu_and_keeps_the_choice() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
-fn ubuntu_is_not_made_on_the_native_backend() {
+fn guided_ubuntu_only_gets_a_raw_disk_and_uefi_when_native_was_chosen() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
     context.pci_devices = scratch.path("pci");
     crate::testing::with_native_backend(&scratch, &context);
-    scratch.write("firmware/code.fd", "firmware");
+    scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
     let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
     let new = |name: &str| NewMachine { kind: Kind::Linux, ..plain(&scratch, name, None) };
-    let expected = crate::native_limits::NO_UBUNTU.to_owned();
-    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected.clone()));
-    assert_eq!(create_with(&context, &new("Before"), &extras).unwrap_err().0, expected);
+    // A card without a worker here doesn't keep the installer, which uses no GPU, from starting.
     let card = "0000:01:00.0";
     crate::setup::cards::stand_in::fake_pci(&scratch, card, 0x2B85, "0x10de", "0x030000");
     crate::linux::card::stand_in::fake_listed_card(&scratch, card, 0, 128);
-    assert_eq!(create_with(&context, &new("After"), &extras).unwrap_err().0, expected);
-    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), Some(expected));
-    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
-    create_with(&context, &new("After"), &Extras::default()).unwrap();
+    assert_eq!(crate::native_limits::new_ubuntu_problem(&context), None);
+    let made = create_with(&context, &new("Native"), &extras).unwrap();
+    let made = load(&context, &made.id).unwrap();
+    assert_eq!(made.vmm_backend, VmmBackend::Native);
+    assert!(made.owns_files(&context) && made.installing && !made.tpm && !made.sound);
+    assert_eq!(made.disk_format, Some(DiskFormat::Raw));
+    assert!(made.disk.ends_with("/disk.raw"));
+    assert_eq!(fs::read(&made.vars).unwrap(), fs::read(&context.paths.firmware.vars).unwrap());
+    crate::native_limits::check_install(&context, &made).unwrap();
+    let usual = create_with(&context, &new("Usual"), &Extras::default()).unwrap();
+    assert_ne!(usual.vmm_backend, VmmBackend::Native);
+    assert!(usual.disk.ends_with("/disk.qcow2") && usual.vars.is_empty());
 }
 
 /// What the native backend takes: a raw disk that is all holes, and raw firmware settings whatever the
@@ -830,10 +837,6 @@ fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
     assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
     assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     crate::testing::with_native_backend(&scratch, &context);
-    let ubuntu = NewMachine { kind: Kind::Linux, windows_disc: false, ..new.clone() };
-    let refused = create_with(&context, &ubuntu, &extras).unwrap_err().0;
-    assert_eq!(refused, crate::native_limits::NO_UBUNTU);
-    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
     let raw = scratch.write("firmware/keys.fd", vec![7; 1 << 16]);
     let template = scratch.path("firmware/keys.qcow2");
     let made = std::process::Command::new("qemu-img")

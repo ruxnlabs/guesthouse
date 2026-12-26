@@ -118,7 +118,8 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     assert_eq!(flag_value(&native.helpers[2].args, "--share-path"), Some("/home/user/shared"));
     assert_eq!(flag_value(&native.helpers[2].args, "--writable"), Some("0"));
 
-    // Direct Linux kernel install boot uses `--kernel`/`--initrd`/`--append` and `--smm off`.
+    // The live system needs more RAM than this guest, and the same firmware as its disk.
+    let machine = Machine { ram_gib: 2, forwards: vec![], ..machine };
     let install = Boot::UbuntuInstall(UbuntuInstall {
         iso: "/iso/ubuntu.iso".into(),
         seed: PathBuf::from("/vm/seed.iso"),
@@ -127,11 +128,18 @@ fn linux_guest_launch_plan_covers_ovmf_direct_kernel_and_helpers() {
     });
     let install_plan = VmPlan::new(&context, &machine, install, slots::first(), 0);
     let install_native = NativeVmmLaunchPlan::build(&install_plan, &machine, &bins).unwrap();
-    assert_eq!(flag_value(&install_native.args, "--kernel"), Some("/vm/vmlinuz"));
+    assert_eq!(flag_value(&install_native.args, "--memory-mb"), Some("8192"));
+    assert_eq!(flag_value(&install_native.args, "--kernel"), None);
+    assert_eq!(flag_value(&install_native.args, "--uefi-kernel"), Some("/vm/vmlinuz"));
     assert_eq!(flag_value(&install_native.args, "--initrd"), Some("/vm/initrd"));
-    assert!(flag_value(&install_native.args, "--append").unwrap().contains("autoinstall"));
-    assert_eq!(flag_value(&install_native.args, "--code"), None);
-    assert_eq!(flag_value(&install_native.args, "--smm"), Some("off"));
+    assert_eq!(flag_value(&install_native.args, "--append"), Some(UbuntuInstall::COMMAND_LINE));
+    for flag in ["--code", "--vars", "--smm", "--disk", "--disk-controller"] {
+        assert_eq!(flag_value(&install_native.args, flag), flag_value(&native.args, flag), "{flag}");
+    }
+    assert!(install_native.forwards.is_empty());
+    let missing = NativeVmmBinaries { bus_helper: None, ..bins };
+    let refused = NativeVmmLaunchPlan::build(&install_plan, &machine, &missing).unwrap_err();
+    assert_eq!(refused.0, crate::native_limits::UBUNTU_NETWORK);
     assert_eq!(flag_value(&install_native.args, "--cdrom"), Some("/iso/ubuntu.iso"));
     assert_eq!(flag_value(&install_native.args, "--answer-disc"), Some("/vm/seed.iso"));
 }

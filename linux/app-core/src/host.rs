@@ -374,6 +374,16 @@ pub enum PlainRoom {
 /// theirs, so there is only no room if not even half of it fits, or not all of it for a machine that takes its
 /// RAM `whole` as it starts. What can't be asked refuses nothing.
 pub fn plain_room(context: &Context, ram_bytes: u64, whole: bool) -> PlainRoom {
+    plain_room_for(context, ram_bytes, whole, None)
+}
+
+/// A live installer has its own RAM budget. Changing the machine's setting won't make it smaller.
+pub(crate) fn plain_room_for(
+    context: &Context,
+    ram_bytes: u64,
+    whole: bool,
+    fixed: Option<&str>,
+) -> PlainRoom {
     if context.ram_limit.is_some_and(|limit| ram_bytes <= limit * GIB) {
         return PlainRoom::Fits;
     }
@@ -383,16 +393,20 @@ pub fn plain_room(context: &Context, ram_bytes: u64, whole: bool) -> PlainRoom {
     let room = free + field_bytes(&text, "SwapFree").unwrap_or_default();
     let wanted = ram_bytes.div_ceil(GIB);
     if room < if whole { ram_bytes } else { ram_bytes / 2 } {
+        let subject = fixed.unwrap_or("This machine");
+        let less = if fixed.is_some() { "" } else { " Or give it less RAM." };
         return PlainRoom::None(format!(
-            "This machine needs {wanted} GiB of RAM, and {} {NO_ROOM_WORDS} right now, swap included. Close some \
-             programs, like a browser or a game, or stop another VM, and start it again. Or give it less RAM.",
+            "{subject} needs {wanted} GiB of RAM, and {} {NO_ROOM_WORDS} right now, swap included. Close some \
+             programs, like a browser or a game, or stop another VM, and start it again.{less}",
             room / GIB,
         ));
     }
     if free < ram_bytes + FREE_AT_START_GIB * GIB {
+        let subject = fixed.unwrap_or("It");
+        let less = if fixed.is_some() { "" } else { ", or give the machine less" };
         return PlainRoom::Tight(format!(
-            "It has {wanted} GiB of RAM, and this PC had {} GiB free as it started. If both get slow, close some \
-             programs, or give the machine less.",
+            "{subject} has {wanted} GiB of RAM, and this PC had {} GiB free as it started. If both get slow, \
+             close some programs{less}.",
             free / GIB,
         ));
     }

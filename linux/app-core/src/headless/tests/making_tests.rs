@@ -414,3 +414,39 @@ fn a_machine_is_made_for_the_backend_that_is_named() {
     let mac = said(&context, "new Mac --kind macos --backend native").1;
     assert!(failure_of(mac).contains("and nothing else"));
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn ubuntu_refuses_an_overridden_backend_before_making_any_files() {
+    use crate::vmm_backend::VmmBackend;
+
+    crate::testing::with_backend_overrides(|forced| {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        crate::testing::with_native_backend(&scratch, &context);
+        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        scratch.write("program/linux/setup/seed/user-data.template", "template");
+        let disc = make_iso(
+            &scratch,
+            "server",
+            &[
+                ("casper/vmlinuz", b"kernel"),
+                ("casper/initrd", b"ramdisk"),
+                ("pool/main/l/linux-signed/linux-image-7.0.0-30-generic_x.deb", b"package"),
+            ],
+        );
+        let native = forced == VmmBackend::Native;
+        let (other, wanted) = if native { ("qemu", "QEMU") } else { ("native", "the native backend") };
+        let new = |name: &str| said(&context, &format!("new {name} --iso {disc} --kind ubuntu --cores 1"));
+        let (out, result) = new(&format!("Desk --backend {other}"));
+        assert_eq!(
+            failure_of(result),
+            format!("Unset GUESTHOUSE_VMM_BACKEND to install Ubuntu on {wanted}.")
+        );
+        assert!(!out.contains("install desk") && !context.paths.machines.join("desk").exists());
+        assert_eq!(new("Desk").1, Ok(()));
+        let made = load(&context, "desk").unwrap();
+        assert_eq!(made.vmm_backend == VmmBackend::Native, native);
+        assert_eq!(made.vars.is_empty(), !native);
+    });
+}

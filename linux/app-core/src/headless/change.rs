@@ -519,8 +519,8 @@ fn set_field(context: &Context, machine: &mut Machine, key: &str, value: &str) -
             machine.auto_snapshot = Some(on_or_off(key, value)?);
         }
         START_SNAPSHOTS => {
-            if machine.kind == Kind::Linux {
-                return Err(Failure(format!("{key} is for Windows and plain machines.")));
+            if !crate::auto_snapshot::offers_start_snapshots(machine) {
+                return Err(Failure(format!("{key} isn't available for a guided Ubuntu install on QEMU.")));
             }
             machine.start_snapshots = start_snapshots(value)?;
         }

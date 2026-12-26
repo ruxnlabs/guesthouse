@@ -16,7 +16,10 @@ use crate::linux::card::ForwardedCard;
 use crate::linux::driver_host::LoaderHost;
 use crate::linux::driver_image::{Outcome, prepare};
 use crate::linux::gpu_choice::{LinuxGpu, RunsOn, linux_gpu};
-use crate::linux::gpu_off::{GUEST_NO_CARD, GUEST_NO_GL, GUEST_NO_IMAGE, GUEST_TURNED_OFF, GpuOff};
+use crate::linux::gpu_off::{
+    GUEST_NO_CARD, GUEST_NO_DEVICE, GUEST_NO_GL, GUEST_NO_IMAGE, GUEST_NO_NATIVE_GPU, GUEST_TURNED_OFF,
+    GpuOff,
+};
 use crate::linux::layout::ALLOW_LIST;
 use crate::linux::seed::make_seed;
 use crate::linux::{exec_agent, guest_sources, sensor_daemon};
@@ -73,7 +76,15 @@ pub fn install(task: &mut Task) -> Result<()> {
     if let Some(problem) = found.into_iter().next() {
         return Err(Failure(problem));
     }
-    let tight = super::room::check_without_gpu(task)?;
+    // The live system needs room of its own even if the installed guest will be small.
+    let tight = if runs_native(&task.machine) {
+        let previous = task.ram_this_run.replace(UbuntuInstall::RAM_GIB);
+        let room = super::room::check_without_gpu(task);
+        task.ram_this_run = previous;
+        room?
+    } else {
+        super::room::check_without_gpu(task)?
+    };
     if let Some(note) = &tight {
         task.error = [task.error.as_str(), note.as_str()].join(" ").trim().to_owned();
     }
@@ -149,7 +160,11 @@ pub(super) fn wait_for_poweroff(task: &Task) -> Result<()> {
         task.sleep(KEY_POLL);
     }
     // One that is not whole on the disk is no install, whatever its log says.
-    crate::stopped::saved(task.context, &task.machine)
+    if runs_native(&task.machine) {
+        crate::stopped::ubuntu_powered_off(task.context, &task.machine)
+    } else {
+        crate::stopped::saved(task.context, &task.machine)
+    }
 }
 
 /// A boot with no GPU, whose reason reaches the guest.
@@ -176,7 +191,13 @@ pub(super) fn gpu_boot(task: &mut Task) -> Result<UbuntuBoot> {
         }
         LinuxGpu::Nvidia(card) => nvidia_boot(task, card),
     };
-    offered.or_else(|off| {
+    offered.or_else(|mut off| {
+        if runs_native(&task.machine) && task.machine.kind == crate::machine::Kind::Linux {
+            if matches!(off.for_guest, GUEST_NO_DEVICE | GUEST_NO_GL) {
+                off.for_guest = GUEST_NO_NATIVE_GPU;
+            }
+            off.detail = crate::native_limits::strip_qemu_hint(&off.detail);
+        }
         task.error = format!("Starting without the GPU: {}", off.detail);
         refused(task, &off)
     })
@@ -384,6 +405,17 @@ pub fn start(task: &mut Task) -> Result<()> {
             "Port {port} on this PC is in use by another program, and Ubuntu's SSH needs it. Set SSH_PORT to another one."
         )));
     }
+    if crate::auto_snapshot::can_take(&task.machine) {
+        // A retry with Venus is part of the same start. Keep a single snapshot from before either boot.
+        crate::auto_snapshot::around_start(task, boot)?;
+    } else {
+        boot(task)?;
+    }
+    super::copy_identity::renew_if_owed(task);
+    Ok(())
+}
+
+fn boot(task: &mut Task) -> Result<()> {
     let plan = start_vm(task)?;
     // On an AMD card the guest may have Mesa to build, and if native context fails it goes to Venus.
     if let Waited::OnVenusNext(reason) = wait_for_guest(task, &plan) {
@@ -391,8 +423,6 @@ pub fn start(task: &mut Task) -> Result<()> {
         let plan = start_vm(task)?;
         wait_for_guest(task, &plan);
     }
-    // Last, once the start has the guest going: a copy's guest restarts after it.
-    super::copy_identity::renew_if_owed(task);
     Ok(())
 }
 
@@ -429,6 +459,10 @@ pub(super) fn jailed(task: &mut Task, plan: VmPlan) -> Result<VmPlan> {
 #[cfg(test)]
 #[path = "ubuntu_install_pins.rs"]
 mod install_pins;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "ubuntu_native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
@@ -720,7 +754,7 @@ mod tests {
         };
         assert!(task.error.contains("libvirglrenderer.so.1"), "{}", task.error);
         let guest_reason = fs::read_to_string(&reason_file).unwrap();
-        assert!(guest_reason.starts_with(GUEST_NO_GL), "{guest_reason}");
+        assert!(guest_reason.starts_with(GUEST_NO_NATIVE_GPU), "{guest_reason}");
         assert!(!guest_reason.contains('/'), "{guest_reason}");
 
         let recorded = fs::read_to_string(&record).unwrap();

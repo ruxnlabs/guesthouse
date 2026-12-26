@@ -115,8 +115,9 @@ fn usage_lists_every_setting_supported_by_set_and_no_others() {
 }
 
 #[test]
-fn usage_does_not_recommend_ubuntu_desktop_iso_as_plain_vm() {
-    assert!(USAGE.contains("doesn't run Ubuntu's guided server install yet; use QEMU for it"));
+fn usage_explains_the_backend_choice_for_a_guided_ubuntu_install() {
+    assert!(USAGE.contains("Ubuntu Server installs and starts on the chosen backend"));
+    assert!(USAGE.contains("QEMU uses BIOS, native uses UEFI"));
     let lower = USAGE.to_lowercase();
     assert!(!lower.contains("desktop iso") && !lower.contains("as a plain vm"), "{USAGE}");
 }

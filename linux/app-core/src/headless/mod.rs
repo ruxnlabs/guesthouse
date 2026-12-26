@@ -177,7 +177,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              On x86-64 set GUESTHOUSE_VMM_WINDOWS_INSTALL=direct for an experimental
                              native install with the Hyper-V network card. Older Guesthouse versions
                              can't read this machine's settings, even after a switch to QEMU.
-                             It doesn't run Ubuntu's guided server install yet; use QEMU for it
+                             On x86-64, Ubuntu Server installs and starts on the chosen backend.
+                             Choose it when making the machine. QEMU uses BIOS, native uses UEFI.
   new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
   install MACHINE [--no-wait]

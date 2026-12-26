@@ -206,7 +206,19 @@ It's one setting for the whole PC, the app goes by it too, and it counts from th
 
 ## Making a machine
 
-The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. A disc that would be Windows or Ubuntu on a PC with the GPU part is a plain VM on a PC without it, and `new` says so.
+The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. Windows needs the GPU part for its guided install. Ubuntu needs the guest setup files and can start with a plain screen if the GPU is unavailable.
+
+On Linux x86-64 with KVM, you can choose the native backend for a guided Ubuntu Server install. It needs `guesthouse-vmm`, `guesthouse-bus-helper`, OVMF and internet access. For example, with the Ubuntu Server 26.04 live ISO in the current folder, run
+
+```sh
+guesthouse-vm new desk --kind ubuntu --backend native --iso "$PWD/ubuntu-26.04.1-live-server-amd64.iso"
+guesthouse-vm install desk
+guesthouse-vm status desk
+```
+
+The installer uses 8 GiB of RAM and shuts down when it finishes. Guesthouse then starts Ubuntu from its raw disk with the RAM chosen for the machine. The guest installs desktop packages on its first boot and restarts. SSH goes to guest port 22 through a loopback port on this PC, 2228 plus the slot number. To use a different port, set `SSH_PORT` for the install and subsequent commands.
+
+With `install desk --no-wait`, you can close the terminal and follow the same install with `status desk`. If you cut the power during installation, `install desk` starts the install over and replaces the unfinished disk.
 
 To try **Windows Server 2025** with GPU-PV, pass `--windows-server-index INDEX` to `new` with `--iso PATH` and `--kind windows`. Use the numeric WIM image index for x64 Standard or Datacenter with Desktop Experience, including Evaluation. Server Core is outside this path. Supply trusted media that can install without an interactive product key. The selected image must be build 26100.
 
@@ -261,7 +273,9 @@ A program that has to find its copy even if it is ended while the copy is made c
 
 ## Switching between QEMU and the native backend on Linux
 
-`guesthouse-vm backend NAME` shows the saved backend and the disk format. Shut down the guest before switching. In the app, use **Advanced → Backend**. For a machine with raw disks, the following commands use the same main and extra disks throughout.
+`guesthouse-vm backend NAME` shows the saved backend and the disk format. A guided Ubuntu machine stays on the backend chosen when it was made. QEMU, the default, installs for BIOS. The native backend installs for UEFI. To use the other backend, make a new Ubuntu machine.
+
+Shut down the guest before switching. In the app, use **Advanced → Backend**. For a machine with raw disks, the following commands use the same main and extra disks throughout.
 
 ```sh
 guesthouse-vm backend work qemu
@@ -456,11 +470,11 @@ shut down fully and turn the switch off.
 
 ## A snapshot before every start
 
-`set NAME start-snapshots N` has a Windows or plain machine take a snapshot as every `start` begins and keep the last N of them, from 1 to 30; `off` stops it. The app has it as Snapshot Before Every Start in the machine's Snapshots settings. Each is named `Automatic: before a start`, or for the change it is before where the setting above has one due, and the oldest is deleted as a new one comes. Snapshots you took are never touched, and turning it off leaves the ones it took.
+`set NAME start-snapshots N` takes a snapshot before every start and keeps the last N, from 1 to 30. It works for Windows and plain machines and for Ubuntu installed on the native backend. Use `off` to stop it. The app has it as Snapshot Before Every Start in the machine's Snapshots settings. Each is named `Automatic: before a start`, or for the change it is before where the setting above has one due, and the oldest is deleted as a new one comes. Snapshots you took are never touched, and turning it off leaves the ones it took.
 
-The rest is as above. If a start fails, the newest one is offered and `go-back NAME` goes back to it. The next start takes none over it, as the disk may hold part of what the failed start did. A start right after going back takes none. One that can't be taken is said as a note and the start goes on. A snapshot holds what the guest has changed since it was taken, so the disk file is larger for each one kept. On a raw disk each one is a copy of the disk in a file of its own, which takes as much room again on a drive that can't share the blocks. Only the main disk, the firmware settings and the TPM go back: Android's data, a Mac's OpenCore disk and extra disks stay as they are, which `go-back` says. A throwaway, a machine that starts from a drive, and an Ubuntu machine take none. A plain machine's start counts as done once its VM runs, as nothing in its guest says more.
+The rest is as above. If a start fails, the newest one is offered and `go-back NAME` goes back to it. The next start takes none over it, as the disk may hold part of what the failed start did. A start right after going back takes none. One that can't be taken is said as a note and the start goes on. A snapshot holds what the guest has changed since it was taken, so the disk file is larger for each one kept. On a raw disk each one is a copy of the disk in a file of its own, which takes as much room again on a drive that can't share the blocks. Only the main disk, the firmware settings and the TPM go back: Android's data, a Mac's OpenCore disk and extra disks stay as they are, which `go-back` says. A throwaway, a machine that starts from a drive, and Ubuntu on QEMU take none before starting. A plain machine's start counts as done once its VM runs, as nothing in its guest says more.
 
-`snapshots NAME` gives each snapshot's tag in brackets. `take-snapshot NAME SNAPSHOT` takes one by that name, as Take Snapshot does in the app. `go-back NAME SNAPSHOT` goes back to the snapshot of that name, or of that tag when two share a name, and `delete-snapshot NAME SNAPSHOT` deletes it. Both say what is lost and do it only with `--yes`. All three refuse where the app's Snapshots page does: while the machine is running, a throwaway's run included, or busy with a task, and before its install has finished. On a throwaway, which is off, they change its clean state, as [Copies](copies.md) says. An Ubuntu machine takes none, as it has no firmware file for a snapshot to keep.
+`snapshots NAME` gives each snapshot's tag in brackets. `take-snapshot NAME SNAPSHOT` takes one by that name, as Take Snapshot does in the app. `go-back NAME SNAPSHOT` goes back to the snapshot of that name, or of that tag when two share a name, and `delete-snapshot NAME SNAPSHOT` deletes it. Both say what is lost and do it only with `--yes`. All three refuse where the app's Snapshots page does: while the machine is running, a throwaway's run included, or busy with a task, and before its install has finished. On a throwaway, which is off, they change its clean state, as [Copies](copies.md) says. For Ubuntu on the native backend, the snapshot includes the raw disk and its UEFI settings.
 
 A change made to a running Windows with no start after it, such as installing the display driver from the settings, takes no snapshot, as there is no moment to take one. Starting a machine with your own QEMU command from `command` takes none either.
 
@@ -472,7 +486,7 @@ I couldn't run `setup` on a real card, because the PC I tried this on has none. 
 
 ## What it doesn't do yet
 
-I've run a plain machine this way on a PC with no desktop session, from `new` to `remove`. I haven't tried a GPU machine with no window, or an install of Windows or Ubuntu with `install`.
+Headless tests covered a plain machine from `new` to `remove` and a guided Ubuntu Server install on the native backend without a GPU. GPU operation without a window and headless Windows installation remain unverified here.
 
 A plain VM that you install by hand has no screen here either, and a disc that waits for a key, as Windows' does, gets no key. QEMU's own monitor socket in the machine's run folder can send one, but Guesthouse doesn't wrap that yet.
 

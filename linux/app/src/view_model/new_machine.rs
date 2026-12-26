@@ -198,6 +198,10 @@ fn backend(dialog: &Dialog, windows: bool, choice: VmmBackend) -> NewBackendVm {
     }
     let note = match problem {
         Some(problem) => format!("{problem} This one runs on QEMU."),
+        None if dialog.kind() == Some(Kind::Linux) => {
+            let boot = if native { "the native backend with UEFI" } else { "QEMU with BIOS" };
+            format!("Ubuntu installs and starts on {boot}. To change backends, make a new Ubuntu machine.")
+        }
         None if native && windows && guesthouse_app_core::native_limits::direct_windows_install() => {
             format!("{NATIVE_NOTE} Windows installs directly on it with the Hyper-V network card.")
         }

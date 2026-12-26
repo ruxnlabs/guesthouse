@@ -40,11 +40,24 @@ fn it_is_offered_only_where_the_machine_has_another_backend() {
     assert_eq!(offer(&context, &machine), Some(Offer { standing: Standing::Ready, kept: None }));
     let mac = Machine { opencore: "/m/opencore.qcow2".into(), ..machine.clone() };
     assert_eq!(offer(&context, &mac), None);
-    let ubuntu = Machine { kind: Kind::Linux, ..machine };
-    assert_eq!(refusal(&context, &ubuntu), crate::native_limits::NO_UBUNTU);
+}
+
+#[test]
+fn guided_ubuntu_stays_on_the_backend_whose_firmware_it_installed_for() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_native_backend(&scratch, &context);
+    let machine = made(&scratch, &context, Kind::Linux);
     let host = RecordingHost::default();
-    let mut task = Task::new(&context, &host, SWITCH_TASK, ubuntu);
-    assert_eq!(switch(&mut task, VmmBackend::Native).unwrap_err().0, crate::native_limits::NO_UBUNTU);
+    use crate::native_limits::UBUNTU_FIRMWARE;
+    for (from, to) in [(VmmBackend::Qemu, VmmBackend::Native), (VmmBackend::Native, VmmBackend::Qemu)] {
+        let ubuntu = Machine { vmm_backend: from, ..machine.clone() };
+        ubuntu.save(&context).unwrap();
+        assert_eq!(refusal(&context, &ubuntu), UBUNTU_FIRMWARE);
+        let mut task = Task::new(&context, &host, SWITCH_TASK, ubuntu);
+        assert_eq!(switch(&mut task, to).unwrap_err().0, UBUNTU_FIRMWARE);
+        assert_eq!(load(&context, &machine.id).unwrap().vmm_backend, from);
+    }
 }
 
 #[test]

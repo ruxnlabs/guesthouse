@@ -190,7 +190,12 @@ fn snapshot_problem(context: &Context, machine: &Machine) -> Option<Failure> {
     if running {
         return Some(Failure::new("Shut the VM down first."));
     }
-    machine.installing.then(|| Failure::new("Windows has not finished installing here."))
+    machine.installing.then(|| {
+        Failure::new(match machine.kind {
+            crate::machine::Kind::Windows => "Windows has not finished installing here.",
+            _ => "The install has not finished here.",
+        })
+    })
 }
 
 fn change_snapshots(context: &Context, machine: &Machine, arguments: &[&str]) -> Result<()> {
@@ -832,7 +837,7 @@ mod tests {
         assert!(take_snapshot(&mut task, "on").unwrap_err().0.contains("Shut the VM down"));
         fs::remove_dir_all(context.processes.join("61")).unwrap();
         task.machine.installing = true;
-        assert!(take_snapshot(&mut task, "early").unwrap_err().0.contains("finished installing"));
+        assert_eq!(take_snapshot(&mut task, "early").unwrap_err().0, "The install has not finished here.");
         task.machine.installing = false;
         delete(&context, &crate::library::Removal::of(&context, &machine)).unwrap();
         assert!(!machine.folder(&context).exists(), "a machine's snapshots go with it");

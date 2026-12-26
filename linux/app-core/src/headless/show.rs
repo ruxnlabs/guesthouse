@@ -98,7 +98,7 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
     }
     let has = profile::matching(machine, &profile::pc(context, machine));
     line(out, PROFILE, &has.map_or("custom".to_owned(), |which| which.name().to_lowercase()))?;
-    if machine.kind != Kind::Linux {
+    if crate::auto_snapshot::offers_start_snapshots(machine) {
         let kept = match machine.start_snapshots {
             _ if machine.throwaway => "none, as it's a throwaway".to_owned(),
             _ if machine.starts_from_drive() => drive::NOT_USED.to_owned(),
@@ -273,7 +273,7 @@ fn show_json(context: &Context, machine: &Machine) -> Result<Value> {
     put(&mut map, "old_disk", json!(crate::old_disk::old_disk(context, machine).map(|old| old.kept.disk)));
     let matching = profile::matching(machine, &profile::pc(context, machine));
     put(&mut map, "profile", json!(matching.map_or("custom".to_owned(), |p| p.name().to_lowercase())));
-    if machine.kind != Kind::Linux {
+    if crate::auto_snapshot::offers_start_snapshots(machine) {
         put(&mut map, "start_snapshots", json!(machine.start_snapshots));
     }
     if machine.macos() && crate::macos_part::supports_display_modes(&context.paths) {

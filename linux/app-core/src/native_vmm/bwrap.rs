@@ -121,7 +121,7 @@ impl NativeVmmLaunchPlan {
             let flag = self.args[i].as_str();
             let val = self.args[i + 1].as_str();
             match flag {
-                "--code" | "--kernel" | "--initrd" | "--cdrom" | "--answer-disc" => {
+                "--code" | "--kernel" | "--uefi-kernel" | "--initrd" | "--cdrom" | "--answer-disc" => {
                     push_bind("--ro-bind-try", Path::new(val));
                     i += 2;
                 }

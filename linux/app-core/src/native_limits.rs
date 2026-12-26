@@ -5,7 +5,6 @@
 use crate::context::Context;
 use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
-use crate::linux::amd::default_linux_gpu;
 use crate::linux::gpu_choice::{LinuxGpu, RunsOn, linux_gpu};
 use crate::machine::{Kind, Machine};
 use crate::native_vmm::{firmware_there, native_code};
@@ -20,8 +19,10 @@ pub const MAX_RAM_GIB: u32 = 255;
 pub const NO_SNAPSHOTS: &str = "This disk can't hold snapshots, as it is not a file.";
 pub const NO_GROWING: &str = "This disk can't be made larger here, as it is not a file.";
 const NOT_THIS_KIND: &str = "The native backend runs no macOS or Android machines.";
-pub(crate) const NO_UBUNTU: &str =
-    "The native backend doesn't run Ubuntu's guided server install yet. Use QEMU for it.";
+pub(crate) const UBUNTU_FIRMWARE: &str = "Ubuntu's guided install uses BIOS on QEMU and UEFI on the native \
+    backend. To use the other backend, make a new Ubuntu machine on it.";
+pub(crate) const UBUNTU_NETWORK: &str =
+    "Ubuntu needs guesthouse-bus-helper for its network on the native backend.";
 const NO_NEW_WINDOWS: &str = "GUESTHOUSE_VMM_BACKEND keeps Windows Setup from running on QEMU. Make and \
     install the machine without that variable, with --backend native.";
 pub(crate) const QEMU_SETUP: &str = "To make it on QEMU instead, unset GUESTHOUSE_VMM_WINDOWS_INSTALL and \
@@ -31,6 +32,21 @@ const NOT_FROM_DRIVE: &str = "The native backend starts a machine from its disk 
 const NO_PROGRAM: &str =
     "The native backend is not in this build of Guesthouse: guesthouse-vmm was not found.";
 pub(crate) const NO_NETVSP_HELPER: &str = "The Hyper-V network card needs guesthouse-bus-helper.";
+
+/// A machine that cannot switch backends needs the explanation without the suggestion to switch.
+pub(crate) fn strip_qemu_hint(why: &str) -> String {
+    [
+        (", or use the QEMU backend for this machine.", "."),
+        (", or use the QEMU backend.", "."),
+        (" or use the QEMU backend.", "."),
+        (" or the QEMU backend.", "."),
+        (" Use the QEMU backend for this machine.", ""),
+        (" or use QEMU instead.", "."),
+        ("Use the QEMU backend for this machine, or turn its GPU off.", "Turn its GPU off."),
+    ]
+    .iter()
+    .fold(why.to_owned(), |why, (offer, without)| why.replace(offer, without))
+}
 
 /// Whether `disk`, one of the machine's, is raw and something else than a file, such as a drive of this
 /// PC's somebody wrote into the settings. One that is missing is somebody else's to say.
@@ -62,6 +78,7 @@ pub fn check_new(kind: Kind, native: bool) -> Result<()> {
     }
     if native != (forced == VmmBackend::Native) {
         let action = match kind {
+            Kind::Linux => "install Ubuntu",
             Kind::Windows if native && direct_windows_install() => "install Windows directly",
             _ => "start this machine",
         };
@@ -73,13 +90,7 @@ pub fn check_new(kind: Kind, native: bool) -> Result<()> {
 
 /// What this PC lacks for native Ubuntu. The selected backend is checked separately by `check_new`.
 pub fn new_ubuntu_problem(context: &Context) -> Option<String> {
-    let ubuntu = Machine {
-        kind: Kind::Linux,
-        gpu_preview: true,
-        amd_gpu: default_linux_gpu(context),
-        tpm: false,
-        ..Machine::new("", "", "", "")
-    };
+    let ubuntu = Machine { kind: Kind::Linux, installing: true, tpm: false, ..Machine::new("", "", "", "") };
     check_native(context, &ubuntu).err().map(|refused| refused.0)
 }
 
@@ -135,8 +146,8 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
     if machine.macos() || machine.android() {
         return Err(Failure::new(NOT_THIS_KIND));
     }
-    if machine.kind == Kind::Linux {
-        return Err(Failure::new(NO_UBUNTU));
+    if machine.kind == Kind::Linux && !cfg!(target_arch = "x86_64") {
+        return Err(Failure::new("Ubuntu's guided install on the native backend needs an x86-64 PC."));
     }
     check_start_disk(machine)?;
     if !machine.entire_cpu() {
@@ -146,9 +157,21 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
         check_ram(machine.ram_gib)?;
     }
     let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
+    if machine.kind == Kind::Linux && native.bus_helper.is_none() {
+        return Err(Failure::new(UBUNTU_NETWORK));
+    }
+    if machine.kind == Kind::Linux && machine.installing && !context.paths.firmware.vars.is_file() {
+        return Err(Failure::new(
+            "The UEFI firmware settings are missing. Install ovmf, which Fedora calls edk2-ovmf.",
+        ));
+    }
     crate::native_vmm::net::check_selected_card(machine, native.bus_helper.is_some())?;
     // Any start can end up without the GPU, and then takes this one.
     firmware_there(native_code(&context.paths.firmware, machine.tpm, false)?)?;
+    // Guided Ubuntu boots without a GPU when the worker or card isn't available here.
+    if machine.kind == Kind::Linux {
+        return Ok(());
+    }
     // A machine doesn't lose its GPU by a move. One that has none here on QEMU either starts there as well.
     match linux_gpu(context, machine, RunsOn::Native(Some(&native))) {
         LinuxGpu::Off { why, card_is_here: true } => Err(Failure(why.detail)),
@@ -172,10 +195,19 @@ pub fn disk_problem(machine: &Machine) -> Option<String> {
 
 pub(crate) fn disk_problem_on(machine: &Machine, native: bool) -> Option<String> {
     if native != (machine.vmm_backend == VmmBackend::Native) {
+        if machine.kind == Kind::Linux {
+            return Some(format!("Unset {VMM_BACKEND_ENV} to start this machine. {UBUNTU_FIRMWARE}"));
+        }
         return Some(format!(
             "{VMM_BACKEND_ENV} selects a different backend from the machine's settings. Unset it and \
              switch the machine while it is shut down."
         ));
+    }
+    if native
+        && machine.kind == Kind::Linux
+        && (machine.vars.is_empty() || DiskFormat::of_main(machine) != DiskFormat::Raw)
+    {
+        return Some("Ubuntu needs its raw disk and UEFI settings on the native backend.".to_owned());
     }
     if native && crate::qcow2::uses_helper(machine) {
         return crate::qcow2::problem(machine);
@@ -246,6 +278,16 @@ mod tests {
     }
 
     #[test]
+    fn the_firmware_used_to_install_ubuntu_cannot_be_overridden_on_start() {
+        let ubuntu = Machine { kind: Kind::Linux, ..native("/m/disk.raw") };
+        assert_eq!(disk_problem_on(&ubuntu, true), None);
+        let refused = disk_problem_on(&ubuntu, false).unwrap();
+        assert!(refused.contains(VMM_BACKEND_ENV) && refused.contains(UBUNTU_FIRMWARE), "{refused}");
+        let no_vars = Machine { vars: String::new(), ..ubuntu };
+        assert!(disk_problem_on(&no_vars, true).unwrap().contains("UEFI"));
+    }
+
+    #[test]
     fn only_a_raw_disk_that_is_no_file_is_held_back() {
         let scratch = Scratch::new();
         let raw = native(&scratch.write("disk.raw", vec![0; 512]).display().to_string());
@@ -259,16 +301,21 @@ mod tests {
         assert_eq!(check_growing(&device, &device.disk).unwrap_err().0, NO_GROWING);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn native_ubuntu_refusal_only_suggests_qemu_and_not_desktop_plain_workaround() {
+    fn native_ubuntu_needs_a_network_helper_and_the_firmware_before_it_replaces_a_disk() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
-        let ubuntu = Machine { kind: Kind::Linux, ..native("/m/disk.raw") };
-        let why = check_native(&context, &ubuntu).unwrap_err().0;
-        assert_eq!(why, NO_UBUNTU);
-        assert!(why.contains("doesn't run Ubuntu") && why.contains("Use QEMU for it."), "{why}");
-        let lower = why.to_lowercase();
-        assert!(!lower.contains("desktop iso") && !lower.contains("plain vm"), "{why}");
+        crate::testing::with_native_backend(&scratch, &context);
+        let ubuntu = Machine { kind: Kind::Linux, installing: true, tpm: false, ..native("/m/disk.raw") };
+        assert_eq!(new_ubuntu_problem(&context).as_deref(), Some(UBUNTU_NETWORK));
+        assert_eq!(check_install(&context, &ubuntu).unwrap_err().0, UBUNTU_NETWORK);
+        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        assert_eq!(new_ubuntu_problem(&context), None);
+        check_install(&context, &ubuntu).unwrap();
+        std::fs::remove_file(&context.paths.firmware.vars).unwrap();
+        assert!(new_ubuntu_problem(&context).unwrap().contains("firmware"));
+        assert!(check_install(&context, &ubuntu).unwrap_err().0.contains("firmware"));
     }
 
     #[test]
@@ -286,8 +333,6 @@ mod tests {
         check_native(&context, &with_pci).unwrap();
         let mac = Machine { opencore: "/m/opencore.qcow2".into(), ..machine.clone() };
         assert_eq!(check_native(&context, &mac).unwrap_err().0, NOT_THIS_KIND);
-        let ubuntu = Machine { kind: Kind::Linux, ..machine.clone() };
-        assert_eq!(check_native(&context, &ubuntu).unwrap_err().0, NO_UBUNTU);
         let too_many = Machine { cores: MAX_VCPUS + 1, ..machine.clone() };
         assert!(check_native(&context, &too_many).unwrap_err().0.contains("at most 64 vCPUs"));
         assert!(vcpu_problem(&too_many).is_some());

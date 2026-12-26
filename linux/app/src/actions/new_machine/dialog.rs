@@ -39,7 +39,7 @@ impl Pick {
     pub fn note(self) -> &'static str {
         match self {
             Self::Windows => "With the GPU. From a Windows disc.",
-            Self::Ubuntu => "Installs itself, with the GPU.",
+            Self::Ubuntu => "Ubuntu Server installs itself.",
             Self::Android => "Its own image. Play services if you want them.",
             Self::Macos => "Apple's installer is downloaded.",
             Self::Other => "Any disc, installed by hand.",
@@ -55,7 +55,7 @@ impl Pick {
                  its edition and language are read from it. Other Windows discs install by hand as a plain VM \
                  without GPU-PV."
             }
-            Self::Ubuntu => "It installs with no hands, and gets the GPU.",
+            Self::Ubuntu => "Choose an Ubuntu Server ISO for a guided install. GPU support is a preview.",
             _ => "Choose the disc to install from. A system Guesthouse doesn't know runs on the CPU.",
         }
     }

@@ -21,8 +21,7 @@ use crate::arch::x86_64::layout::{
 use crate::arch::x86_64::{
     ApmSmiPort, CmosRtc, Com1Serial, CpuidEntry, FwCfgPio, Ich9LpcBridge, Ich9PmDevice, PORT_APM_CTRL,
     PciLegacyConfigPio, PitSpeakerPort, Q35HostBridge, SmmCoordinator, TPM_PPI_CONFIG_FILE, TpmPpi,
-    X86AcpiConfig, X86PFlash, X86VmbusAcpiConfig, build_fw_cfg_e820, build_x86_acpi_tables, tpm_ppi_config,
-    x86_acpi_ged,
+    X86AcpiConfig, X86PFlash, X86VmbusAcpiConfig, build_fw_cfg_e820, tpm_ppi_config, x86_acpi_ged,
 };
 #[cfg(unix)]
 use crate::devices::SwtpmBackend;

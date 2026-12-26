@@ -10,10 +10,12 @@ use crate::text::qemu_value;
 use guesthouse_daemon::slot::Slot;
 use std::path::Path;
 
-/// The installer asks for a confirmation unless this is on its command line, and the ISO's own menu
-/// doesn't put it there, which is why the kernel is booted directly.
-const INSTALL_COMMAND_LINE: &str = "autoinstall ds=nocloud console=tty0 console=ttyS0,115200";
-const INSTALL_RAM: &str = "8G";
+impl UbuntuInstall {
+    /// The ISO's own menu leaves out `autoinstall`, so the installer would wait for confirmation.
+    pub(crate) const COMMAND_LINE: &str = "autoinstall ds=nocloud console=tty0 console=ttyS0,115200";
+    pub(crate) const RAM_GIB: u32 = 8;
+}
+
 /// The guest's own SSH port, forwarded to the host for each slot.
 const FIRST_SSH_PORT: u16 = 2228;
 const GUEST_SSH_PORT: u16 = 22;
@@ -64,13 +66,13 @@ impl VmPlan {
             "-smp",
             &if self.thread_pairs { self.smp() } else { self.cores.to_string() },
             "-m",
-            INSTALL_RAM,
+            &self.ram,
             "-kernel",
             &install.kernel.to_string_lossy(),
             "-initrd",
             &install.initrd.to_string_lossy(),
             "-append",
-            INSTALL_COMMAND_LINE,
+            UbuntuInstall::COMMAND_LINE,
             "-blockdev",
             &self.image_node("system", DiskOptions::default()),
             "-device",

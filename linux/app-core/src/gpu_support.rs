@@ -9,6 +9,7 @@ use crate::iso::{Iso, read_iso, read_iso_for_plain_windows};
 use crate::linux::layout::SEED_FOLDER;
 use crate::linux::{guest_sources, sensor_daemon};
 use crate::machine::Kind;
+use crate::vmm_backend::VmmBackend;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -76,9 +77,16 @@ pub fn what_machines_are(context: &Context) -> &'static str {
     }
 }
 
-/// What an Ubuntu machine gets here, which depends on the QEMU.
+/// The disc is described before the user chooses a backend. QEMU's devices say nothing about
+/// whether the native backend can give the guest a GPU.
 pub fn ubuntu_note(context: &Context) -> &'static str {
-    if sensor_daemon(context).exists() { UBUNTU_WITH_GPU } else { UBUNTU_WITHOUT_GPU }
+    if sensor_daemon(context).exists() || crate::native_limits::new_ubuntu_problem(context).is_none() {
+        UBUNTU_WITH_GPU
+    } else if VmmBackend::from_env() == Some(VmmBackend::Native) {
+        "Ubuntu Server supports a guided install."
+    } else {
+        UBUNTU_WITHOUT_GPU
+    }
 }
 
 /// Why a disc of this kind is only a plain VM here, if it is.
@@ -190,6 +198,20 @@ mod tests {
         assert_eq!(ubuntu_note(&context), UBUNTU_WITHOUT_GPU);
         scratch.write("bin/nvfwd-sensord", "");
         assert_eq!(ubuntu_note(&context), UBUNTU_WITH_GPU);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_guided_ubuntu_install_offered_on_both_backends_does_not_promise_a_gpu_or_assume_qemu() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        crate::testing::with_native_backend(&scratch, &context);
+        scratch.program("program/guesthouse-bus-helper", "#!/bin/sh\nexit 1\n");
+        let note = ubuntu_note(&context);
+        assert!(
+            note.contains("preview") && note.contains("plain screen") && !note.contains("QEMU"),
+            "{note}"
+        );
     }
 
     #[test]
