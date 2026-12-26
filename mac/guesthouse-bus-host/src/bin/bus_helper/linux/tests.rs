@@ -22,8 +22,27 @@ fn parses_net_flags_and_rejects_invalid_tap_fds() {
     assert!(parse_guestfwd("10.0.2.100:0:/tmp/webdav.sock").is_err());
 
     for bad in [-1, 0, 1, 2, 999_999] {
-        assert!(validate_and_adopt_fd("--tap-fd", bad).is_err(), "fd {bad} must be rejected");
+        assert!(validate_and_adopt_tap_fd(bad).is_err(), "fd {bad} must be rejected");
+        assert!(validate_and_adopt_cut_fd(bad).is_err(), "cut fd {bad} must be rejected");
     }
+
+    let own = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).to_owned()).collect() };
+    let with_cut = parse_net_helper_args(&own(&[
+        "--socket",
+        "/run/net.sock",
+        "--only-through",
+        "wg0",
+        "--dns",
+        "10.64.0.1",
+        "--cut-fd",
+        "14",
+    ]))
+    .unwrap();
+    assert_eq!(with_cut.cut_fd_num, Some(14));
+    assert!(
+        parse_net_helper_args(&own(&["--socket", "/run/net.sock", "--cut-fd", "14"])).is_err(),
+        "--cut-fd without --only-through must be refused"
+    );
 }
 
 #[test]

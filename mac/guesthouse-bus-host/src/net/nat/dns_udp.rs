@@ -190,13 +190,23 @@ impl NetEngine {
             return false;
         }
         self.last_dns_refresh = Some(Instant::now());
-        let changed = take_new_dns(&mut self.upstream_dns, &mut self.dns_in_file, discover());
+        let servers = discover();
+        #[cfg(target_os = "linux")]
+        if self.dns_file.is_some() && servers.is_empty() {
+            // A writer may have truncated the file without filling it yet.
+            return false;
+        }
+        let changed = take_new_dns(&mut self.upstream_dns, &mut self.dns_in_file, servers);
         let servers = &self.upstream_dns;
         self.dns_silent.retain(|server, _| servers.contains(server));
         changed
     }
 
     fn refresh_upstream_dns_now(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = self.dns_file.clone() {
+            return self.refresh_upstream_dns_with(|| super::resolver::read_servers(&file));
+        }
         self.refresh_upstream_dns_with(discover_upstream_dns)
     }
 
@@ -243,10 +253,8 @@ impl NetEngine {
     /// Whether there is a place to send `question` to one more server. The oldest one may have to go for it, and
     /// this question itself only if there is no other.
     fn has_dns_slot(&mut self, question: usize) -> bool {
-        let full = |engine: &Self| {
-            engine.dns_pending.len() >= engine.budget.max_dns
-                || engine.total_nat_sockets() >= engine.budget.total_sockets
-        };
+        let full =
+            |engine: &Self| engine.dns_pending.len() >= engine.budget.max_dns || engine.guest_sockets_full();
         if full(self) {
             self.reap_expired_dgrams();
         }
@@ -256,7 +264,7 @@ impl NetEngine {
         {
             self.remove_dns(oldest_id);
         }
-        self.total_nat_sockets() < self.budget.total_sockets
+        !self.guest_sockets_full()
     }
 
     fn remove_dns(&mut self, id: usize) {

@@ -34,12 +34,9 @@ impl NetEngine {
                 return;
             }
         } else {
-            if self.icmp_by_id.len() >= self.budget.max_icmp
-                || self.total_nat_sockets() >= self.budget.total_sockets
-            {
+            if self.icmp_by_id.len() >= self.budget.max_icmp || self.guest_sockets_full() {
                 self.reap_expired_dgrams();
-                if (self.icmp_by_id.len() >= self.budget.max_icmp
-                    || self.total_nat_sockets() >= self.budget.total_sockets)
+                if (self.icmp_by_id.len() >= self.budget.max_icmp || self.guest_sockets_full())
                     && let Some(oldest_id) =
                         self.icmp_by_id.values().min_by_key(|e| e.last_used).map(|e| e.id)
                     && let Some(old) = self.icmp_by_id.remove(&oldest_id)
@@ -47,7 +44,7 @@ impl NetEngine {
                     self.kq.delete_read(old.fd.as_raw_fd());
                     self.icmp_by_key.remove(&(old.guest_ip, old.target_ip, old.orig_ident));
                 }
-                if self.total_nat_sockets() >= self.budget.total_sockets {
+                if self.guest_sockets_full() {
                     return;
                 }
             }

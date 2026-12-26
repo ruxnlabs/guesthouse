@@ -796,6 +796,7 @@ impl Machine {
             usb_helper: usb_helper.clone(),
             guesthouse_bus: platform.guesthouse_bus.clone(),
             timesync: platform.timesync.clone(),
+            net_cards: platform.net_cards.clone(),
             link_bus: platform.link_bus.clone(),
             ramfb: platform.ramfb.clone(),
             input: MachineInputRouter::with_com1(

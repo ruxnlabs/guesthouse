@@ -60,6 +60,7 @@ pub(crate) struct LinuxControlTarget {
     pub(crate) usb_helper: Option<Arc<guesthouse_bus_host::UsbHelperClient>>,
     pub(crate) guesthouse_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) timesync: Option<Arc<HvTimeSync>>,
+    pub(crate) net_cards: Vec<Arc<crate::virtio::HelperNetCard>>,
     pub(crate) link_bus: Option<Arc<GuesthouseBusPci>>,
     pub(crate) ramfb: Option<Arc<RamFb>>,
     pub(crate) input: MachineInputRouter,
@@ -83,6 +84,15 @@ pub(crate) fn last_saves(
 }
 
 impl LinuxControlTarget {
+    fn pause_network(&self, paused: bool) {
+        for card in &self.net_cards {
+            card.set_paused(paused);
+        }
+        for hub in self.guesthouse_bus.iter().chain(&self.link_bus) {
+            hub.host().set_network_paused(paused);
+        }
+    }
+
     /// Returns `true` when `ramfb` is installed and has an active guest framebuffer configuration.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ramfb_active(&self) -> bool {
@@ -115,6 +125,7 @@ impl VmControlTarget for LinuxControlTarget {
         if let Some(sound) = &self.sound {
             sound.set_paused(true);
         }
+        self.pause_network(true);
         // 2. Flush all block devices and optional OVMF NVRAM.
         let nvme = self.nvme_primary.iter().chain(&self.nvme_extras);
         let stick = self.xhci.as_ref().and_then(|x| x.stick.as_ref());
@@ -151,6 +162,7 @@ impl VmControlTarget for LinuxControlTarget {
         if let Some(sound) = &self.sound {
             sound.set_paused(false);
         }
+        self.pause_network(false);
         // 3. The guest's wall clock is behind now. A `cont` on a running VM must not touch it.
         if was_paused && let Some(ref timesync) = self.timesync {
             timesync.resumed();
@@ -607,6 +619,7 @@ mod tests {
             usb_helper: None,
             guesthouse_bus: None,
             timesync: None,
+            net_cards: Vec::new(),
             link_bus: None,
             ramfb: Some(Arc::clone(&ramfb)),
             input: MachineInputRouter::with_com1(None, None, Arc::clone(&com1)),
@@ -814,6 +827,7 @@ mod tests {
             usb_helper: Some(Arc::clone(&client)),
             guesthouse_bus: None,
             timesync: None,
+            net_cards: Vec::new(),
             link_bus: None,
             ramfb: None,
             input: MachineInputRouter::with_com1(None, Some(Arc::clone(&xhci)), com1),

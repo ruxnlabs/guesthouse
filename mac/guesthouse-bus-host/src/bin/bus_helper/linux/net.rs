@@ -40,7 +40,23 @@ pub(super) fn parse_guestfwd(spec: &str) -> Result<NetGuestFwd, String> {
     Ok(NetGuestFwd { guest_ipv4: ip.to_bits(), guest_port: port, unix_path: PathBuf::from(path_s) })
 }
 
-pub(super) fn validate_and_adopt_fd(flag: &str, raw_fd: RawFd) -> Result<OwnedFd, String> {
+pub(super) fn validate_and_adopt_tap_fd(raw_fd: RawFd) -> Result<OwnedFd, String> {
+    validate_and_adopt_fd("--tap-fd", raw_fd, false)
+}
+
+pub(super) fn validate_and_adopt_cut_fd(raw_fd: RawFd) -> Result<OwnedFd, String> {
+    let fd = validate_and_adopt_fd("--cut-fd", raw_fd, true)?;
+    // SAFETY: `fd` is an open descriptor owned by this helper.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "net-helper: set FD_CLOEXEC on --cut-fd {raw_fd}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(fd)
+}
+
+fn validate_and_adopt_fd(flag: &str, raw_fd: RawFd, reject_dir: bool) -> Result<OwnedFd, String> {
     if raw_fd < 3 {
         return Err(format!("net-helper: {flag} {raw_fd} must be >= 3"));
     }
@@ -58,6 +74,9 @@ pub(super) fn validate_and_adopt_fd(flag: &str, raw_fd: RawFd) -> Result<OwnedFd
             "net-helper: fstat({flag} {raw_fd}) failed: {}",
             std::io::Error::last_os_error()
         ));
+    }
+    if reject_dir && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+        return Err(format!("net-helper: {flag} {raw_fd} must not be a directory"));
     }
     // SAFETY: `raw_fd` was validated as an open inherited descriptor >= 3 owned by this helper.
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
@@ -125,6 +144,7 @@ pub(super) struct NetHelperArgs {
     pub(super) socket_path: PathBuf,
     pub(super) net: NetConfig,
     pub(super) reach: ReachArgs,
+    pub(super) cut_fd_num: Option<RawFd>,
     pub(super) bridge_interface: Option<String>,
     pub(super) tap_fd_num: Option<RawFd>,
     share: Option<(std::net::SocketAddrV4, RawFd)>,
@@ -138,6 +158,7 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
     let mut net = NetConfig::default();
     let mut bridge_interface: Option<String> = None;
     let mut tap_fd_num: Option<RawFd> = None;
+    let mut cut_fd_num: Option<RawFd> = None;
     let mut share = None;
     let mut bridge_helper: Option<PathBuf> = None;
     let mut restrict = false;
@@ -207,6 +228,11 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
                 dns = Some(v.parse().map_err(|_| format!("invalid --dns '{v}'"))?);
             }
             "--ipv6" => ipv6 = Some(parse_bool("--ipv6", next_val("--ipv6", &mut it)?)?),
+            "--cut-fd" => {
+                let v = next_val("--cut-fd", &mut it)?;
+                let fd: RawFd = v.parse().map_err(|_| format!("invalid --cut-fd '{v}'"))?;
+                cut_fd_num = Some(fd);
+            }
             "--require-sandbox" => {
                 require_sandbox = parse_bool("--require-sandbox", next_val("--require-sandbox", &mut it)?)?;
             }
@@ -255,10 +281,14 @@ pub(super) fn parse_net_helper_args(args: &[String]) -> Result<NetHelperArgs, St
             ReachArgs::OnlyThrough { interface, ipv6: ipv6.unwrap_or(false), dns }
         }
     };
+    if cut_fd_num.is_some() && !matches!(reach, ReachArgs::OnlyThrough { .. }) {
+        return Err("net-helper: --cut-fd requires --only-through".to_owned());
+    }
     Ok(NetHelperArgs {
         socket_path,
         net,
         reach,
+        cut_fd_num,
         bridge_interface,
         tap_fd_num,
         share,
@@ -273,6 +303,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         mut socket_path,
         mut net,
         reach,
+        cut_fd_num,
         bridge_interface,
         tap_fd_num,
         share,
@@ -281,12 +312,13 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         detached,
     } = parse_net_helper_args(args)?;
 
-    // Validate and adopt caller-supplied `--tap-fd` BEFORE allocating any descriptors
-    // (including `ArmedSignalPipe::arm()`'s pipe FDs) so an uninherited `--tap-fd 3` or `4`
+    // Validate and adopt caller-supplied descriptors BEFORE allocating any descriptors
+    // (including `ArmedSignalPipe::arm()`'s pipe FDs) so an uninherited `--tap-fd`/`--cut-fd`
     // can never collide with or double-close internally opened descriptors.
-    let adopted_tap = tap_fd_num.map(|fd| validate_and_adopt_fd("--tap-fd", fd)).transpose()?;
+    let adopted_tap = tap_fd_num.map(validate_and_adopt_tap_fd).transpose()?;
+    let adopted_cut = cut_fd_num.map(validate_and_adopt_cut_fd).transpose()?;
     let share = share
-        .map(|(addr, fd)| validate_and_adopt_fd("--share-channel", fd).map(|fd| (addr, fd)))
+        .map(|(addr, fd)| validate_and_adopt_fd("--share-channel", fd, false).map(|fd| (addr, fd)))
         .transpose()?;
 
     socket_path = canonicalize_parent(socket_path);
@@ -329,9 +361,13 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         BoundNetHelper::bind_with_tap(cfg, owned_tap)
             .map_err(|e| format!("bind net-helper (--bridge-helper): {e}"))?
     } else {
-        BoundNetHelper::bind_with_reach(cfg, reach)
+        let mut nat = BoundNetHelper::bind_with_reach(cfg, reach)
             .and_then(BoundNetHelper::with_forwards_until_exit)
-            .map_err(|e| format!("bind net-helper: {e}"))?
+            .map_err(|e| format!("bind net-helper: {e}"))?;
+        if let Some(cut_fd) = adopted_cut {
+            nat = nat.with_cut_fd(cut_fd);
+        }
+        nat
     };
 
     let bound = match share {

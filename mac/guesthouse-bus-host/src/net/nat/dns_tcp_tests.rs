@@ -67,7 +67,7 @@ fn answers_before_close(end: impl FnOnce(&TcpStream)) {
         assert!(started.elapsed() < WAIT, "the last answer did not arrive");
         asked.read();
         let filter = asked.filter();
-        if filter.pending_tx_ids.len() == 1 && filter.s2c_in.len() == 2 + usize::from(ANSWER) {
+        if filter.pending.len() == 1 && filter.s2c_in.len() == 2 + usize::from(ANSWER) {
             break;
         }
     }

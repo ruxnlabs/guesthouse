@@ -327,7 +327,7 @@ fn bridge(
         reset_flag,
         Arc::new(NetStats::default()),
         Box::new(network),
-        mtu,
+        (mtu, setup.mac, false),
     )
     .map_err(|(_, err)| err)?;
     Ok(Box::new(move || _ = engine.run()))

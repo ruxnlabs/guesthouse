@@ -4,6 +4,8 @@
 mod dns;
 mod fragments;
 mod quiet;
+#[cfg(unix)]
+mod rx_full;
 mod v6;
 
 use super::{GuestShm, TempDir, make_callbacks};

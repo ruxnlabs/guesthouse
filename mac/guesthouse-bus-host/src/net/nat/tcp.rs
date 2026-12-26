@@ -3,6 +3,8 @@
 //! `guestfwd` Unix bridge, and zero-copy pumping.
 
 use super::dns_tcp::DnsTcpFilter;
+#[cfg(unix)]
+use super::host_buffers::HostBuffers;
 use super::smol::{ip_addr_to_smol, new_smoltcp_tcp_socket};
 use super::sockets::{
     PeerUid, TcpTarget, accept_tcp, configure_tcp_stream_fd, connect_result, end_sending, open_tcp_client,
@@ -19,7 +21,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 1 MiB RX + 1 MiB TX per active TCP socket for the first 16 connections
 /// (unlocks 6-10+ Gbit/s single-stream throughput over BAR 4 SHM).
@@ -30,8 +32,8 @@ const TCP_BUF_DNS: usize = 16 * 1024;
 const TCP_BUF_LARGE_THRESHOLD: usize = 16;
 const TCP_BUF_MEDIUM_THRESHOLD: usize = 64;
 
-/// Aggregate smoltcp RX+TX buffer memory budget across all active TCP connections (64 MiB).
-const MAX_TOTAL_TCP_BUF_BYTES: usize = 64 * 1024 * 1024;
+/// On Unix, allow 16 large, 48 medium and 1024 small connections, in both directions.
+const MAX_TOTAL_TCP_BUF_BYTES: usize = if cfg!(windows) { 64 } else { 184 } * 1024 * 1024;
 
 /// Maximum bytes pumped per connection per turn before yielding to smoltcp egress.
 const TCP_PUMP_BURST: usize = 1024 * 1024;
@@ -66,6 +68,9 @@ pub(super) struct TcpConn {
     pub(super) host_fd: Option<OwnedFd>,
     pub(super) tuple: TcpFourTuple,
     pub(super) buf_bytes: usize,
+    #[cfg(unix)]
+    pub(super) host_buffers: Option<HostBuffers>,
+    pub(super) unacked_to_guest: usize,
     pub(super) connecting: bool,
     pub(super) pending_syn: Option<PendingSyn>,
     pub(super) is_hostfwd: bool,
@@ -124,14 +129,16 @@ impl NetEngine {
         }
     }
 
-    fn has_tcp_slot(&self, per_dir_buf: usize) -> bool {
-        self.tcp_conns.len() < self.budget.max_tcp
-            && self.total_nat_sockets() < self.budget.total_sockets
-            && self.tcp_buf_bytes.saturating_add(per_dir_buf * 2) <= MAX_TOTAL_TCP_BUF_BYTES
+    fn has_tcp_slot(&self, per_dir_buf: usize, forward: bool) -> bool {
+        let reserve = if forward { 0 } else { self.reserved_forwards() };
+        self.tcp_conns.len() + reserve < self.budget.max_tcp
+            && self.total_nat_sockets() + reserve < self.budget.total_sockets
+            && self.tcp_buf_bytes.saturating_add((per_dir_buf + reserve * TCP_BUF_SMALL) * 2)
+                <= MAX_TOTAL_TCP_BUF_BYTES
     }
 
-    fn has_tcp_capacity(&mut self, per_dir_buf: usize) -> bool {
-        if self.has_tcp_slot(per_dir_buf) {
+    fn has_tcp_capacity(&mut self, per_dir_buf: usize, forward: bool) -> bool {
+        if self.has_tcp_slot(per_dir_buf, forward) {
             return true;
         }
         if self.held.is_some() {
@@ -140,8 +147,8 @@ impl NetEngine {
         }
         self.reap_closed_tcp();
         self.reap_expired_dgrams();
-        self.make_a_tcp_slot(per_dir_buf);
-        self.has_tcp_slot(per_dir_buf)
+        self.make_a_tcp_slot(per_dir_buf, forward);
+        self.has_tcp_slot(per_dir_buf, forward)
     }
 
     /// Both sides have closed it, and at most the answer to the guest's FIN is still to be sent.
@@ -153,8 +160,8 @@ impl NetEngine {
 
     /// Connections that have ended go first, though the guest may miss a last answer: a new one needs the place
     /// more. If there are none, one that was quiet for long goes. A forward's keeps its place until it ends.
-    fn make_a_tcp_slot(&mut self, per_dir_buf: usize) {
-        while !self.has_tcp_slot(per_dir_buf) {
+    fn make_a_tcp_slot(&mut self, per_dir_buf: usize, forward: bool) {
+        while !self.has_tcp_slot(per_dir_buf, forward) {
             let ended = self.tcp_conns.iter().filter(|(_, conn)| self.has_ended(conn));
             let Some((_, id)) = ended.map(|(&id, conn)| (conn.last_activity.elapsed(), id)).max() else {
                 return self.cut_the_quietest_tcp();
@@ -185,7 +192,10 @@ impl NetEngine {
     /// Looks at the listeners again once there is a slot. Slots only come back in a turn of the loop, which
     /// asks for this before it sleeps.
     pub(super) fn resume_forwards(&mut self) {
-        if !self.forwards_paused || !self.has_tcp_slot(self.tcp_buffer_size()) {
+        if !self.forwards_paused
+            || self.retry_accept.is_some()
+            || !self.has_tcp_slot(self.tcp_buffer_size(), true)
+        {
             return;
         }
         for listener in &self.hostfwd_tcp {
@@ -249,7 +259,7 @@ impl NetEngine {
             return;
         };
 
-        if !self.has_tcp_capacity(TCP_BUF_DNS) {
+        if !self.has_tcp_capacity(TCP_BUF_DNS, false) {
             self.enqueue_tcp_ingress(frame);
             return;
         }
@@ -269,6 +279,9 @@ impl NetEngine {
         self.tcp_conns.insert(
             id,
             TcpConn {
+                unacked_to_guest: 0,
+                #[cfg(unix)]
+                host_buffers: None,
                 smol_handle,
                 host_fd: None,
                 tuple,
@@ -283,7 +296,7 @@ impl NetEngine {
                 guest_eof: false,
                 in_ready_queue: false,
                 guest_window: GuestWindow::of_syn(tcp_hdr),
-                dns_filter: Some(DnsTcpFilter::new(upstream)),
+                dns_filter: Some(DnsTcpFilter::new(upstream, &self.upstream_dns)),
                 last_activity: ConnectionInstant::now(),
             },
         );
@@ -340,12 +353,14 @@ impl NetEngine {
         }
 
         let buf_sz = self.tcp_buffer_size();
-        if !self.has_tcp_capacity(buf_sz) {
+        if !self.has_tcp_capacity(buf_sz, false) {
             self.enqueue_tcp_ingress(frame);
             return;
         }
 
         let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(own_uid);
+        #[cfg(unix)]
+        let host_buffers = matches!(target, TcpTarget::V4(..) | TcpTarget::V6(..)).then(HostBuffers::default);
 
         let among_the_first = self.tcp_conns.len() < TCP_BUF_LARGE_THRESHOLD;
         let (host_fd, connecting) = match open_tcp_client(target, self.reach.interface(), among_the_first) {
@@ -372,7 +387,8 @@ impl NetEngine {
             return;
         }
 
-        let mut sock = new_smoltcp_tcp_socket(buf_sz);
+        // Reserve the memory now, but allocate it only after the host accepts the connection.
+        let mut sock = new_smoltcp_tcp_socket(if connecting { 0 } else { buf_sz });
         if !connecting {
             let listen_ip = ip_addr_to_smol(tuple.remote_ip);
             if sock.listen(IpEndpoint::new(listen_ip, tuple.remote_port)).is_err() {
@@ -402,6 +418,9 @@ impl NetEngine {
         self.tcp_conns.insert(
             id,
             TcpConn {
+                unacked_to_guest: 0,
+                #[cfg(unix)]
+                host_buffers,
                 smol_handle,
                 host_fd: Some(host_fd),
                 tuple,
@@ -447,16 +466,31 @@ impl NetEngine {
 
         loop {
             let buf_sz = self.tcp_buffer_size();
-            if !self.has_tcp_capacity(buf_sz) {
+            if !self.has_tcp_capacity(buf_sz, true) {
                 self.pause_forwards();
                 break;
             }
             let host_fd = match accept_tcp(listen_fd) {
                 Ok(host_fd) => host_fd,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(err) => match err.kind() {
+                    io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset => continue,
+                    io::ErrorKind::WouldBlock => break,
+                    _ => {
+                        // Even accept itself can run out of file descriptors (EMFILE/ENFILE/ENOMEM).
+                        self.kq.disable_read(listen_fd, make_tag(TAG_HOSTFWD_TCP, id));
+                        self.retry_accept = Some(Instant::now() + super::REAP_INTERVAL);
+                        break;
+                    }
+                },
             };
             if configure_tcp_stream_fd(host_fd.as_raw_fd()).is_err() {
+                continue;
+            }
+
+            #[cfg(unix)]
+            if HostBuffers::start(host_fd.as_raw_fd()).is_err() {
                 continue;
             }
 
@@ -482,12 +516,16 @@ impl NetEngine {
 
             let total_buf = buf_sz * 2;
             self.tcp_buf_bytes = self.tcp_buf_bytes.saturating_add(total_buf);
+            self.active_tcp_forwards += 1;
             // Arm EVFILT_READ only once the guest completes the handshake (`can_send()`),
             // preventing any polling loop while waiting in SynSent.
             self.tcp_tuples.insert(tuple, id);
             self.tcp_conns.insert(
                 id,
                 TcpConn {
+                    unacked_to_guest: 0,
+                    #[cfg(unix)]
+                    host_buffers: Some(HostBuffers::default()),
                     smol_handle,
                     host_fd: Some(host_fd),
                     tuple,
@@ -526,10 +564,14 @@ impl NetEngine {
             conn.connecting = false;
             let pending = conn.pending_syn.take();
             let smol_handle = conn.smol_handle;
+            let buf_sz = conn.buf_bytes / 2;
             let tuple = conn.tuple;
             let expected_uid = conn.expected_unix_uid;
 
             if connected.is_err() {
+                if self.retry_dns_tcp(id) {
+                    return;
+                }
                 // Async connect failed: release slot and feed saved SYN without listener so
                 // smoltcp replies immediately with TCP RST (or abort if already listening).
                 if let Some(p) = pending {
@@ -556,6 +598,7 @@ impl NetEngine {
             let tag = make_tag(TAG_TCP_CONN, id);
             if let Some(p) = pending {
                 let listen_ip = ip_addr_to_smol(tuple.remote_ip);
+                *self.sockets.get_mut::<tcp::Socket>(smol_handle) = new_smoltcp_tcp_socket(buf_sz);
                 let listen_ok = self
                     .sockets
                     .get_mut::<tcp::Socket>(smol_handle)
@@ -633,6 +676,10 @@ impl NetEngine {
         let mut progress = false;
         let mut fatal = false;
 
+        if sock.send_queue() < conn.unacked_to_guest {
+            conn.last_activity = ConnectionInstant::now();
+        }
+
         // 1. Guest -> Host: zero-extra-copy slice closure directly from smoltcp rx_buffer to send().
         let mut sent_to_host = 0usize;
         while sock.can_recv() && sent_to_host < TCP_PUMP_BURST {
@@ -695,9 +742,9 @@ impl NetEngine {
 
         // 2. Host -> Guest: zero-extra-copy recv() straight into smoltcp tx_buffer.
         let mut hit_rx_burst = false;
+        let mut read_from_host = 0usize;
         if !conn.host_eof {
             if sock.can_send() {
-                let mut read_from_host = 0usize;
                 while sock.can_send() && read_from_host < TCP_PUMP_BURST {
                     let mut would_block = false;
                     let mut eof = false;
@@ -775,6 +822,13 @@ impl NetEngine {
         }
 
         let state = sock.state();
+        conn.unacked_to_guest = sock.send_queue();
+        #[cfg(unix)]
+        if let Some(buffers) = &mut conn.host_buffers {
+            let now = conn.last_activity.duration_since(self.start_time);
+            buffers.moved(fd, sent_to_host + read_from_host, now, &mut self.host_buffer_pool);
+        }
+
         let closed_now =
             state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof);
         let requeue = (sent_to_host >= TCP_PUMP_BURST && sock.can_recv()) || hit_rx_burst;
@@ -806,7 +860,7 @@ impl NetEngine {
                     || matches!(state, TcpState::Listen | TcpState::SynSent | TcpState::SynReceived))
                     && idle >= TCP_HALF_OPEN_TIMEOUT
             };
-            let dns_idle_expired = conn.dns_filter.is_some() && idle >= TCP_HALF_OPEN_TIMEOUT;
+            let dns_idle_expired = conn.dns_filter.as_ref().is_some_and(|filter| idle >= filter.timeout());
             let stale_idle = !conn.is_hostfwd && idle >= TCP_FORGOTTEN_TIMEOUT;
             if clean_done && state == TcpState::TimeWait && self.dev.tx_sink.kept_back {
                 // The answer to the guest's FIN may be among what had no room yet, and it would go with the
@@ -818,8 +872,17 @@ impl NetEngine {
                 to_remove.push((id, true));
             }
         }
+        #[cfg(unix)]
+        for conn in self.tcp_conns.values_mut() {
+            if let (Some(fd), Some(buffers)) = (&conn.host_fd, &mut conn.host_buffers) {
+                buffers.reap(fd.as_raw_fd(), now.duration_since(self.start_time), &mut self.host_buffer_pool);
+            }
+        }
         for &(id, should_abort) in &to_remove {
             if should_abort {
+                if self.retry_dns_tcp(id) {
+                    continue;
+                }
                 let pending = self.tcp_conns.get_mut(&id).and_then(|c| c.pending_syn.take());
                 if let Some(p) = pending {
                     self.remove_tcp_conn(id);
@@ -835,7 +898,7 @@ impl NetEngine {
         self.reap_tcp_scratch = to_remove;
         // A connection waits in a forward's backlog.
         if self.forwards_paused {
-            self.make_a_tcp_slot(self.tcp_buffer_size());
+            self.make_a_tcp_slot(self.tcp_buffer_size(), true);
         }
     }
 
@@ -854,6 +917,13 @@ impl NetEngine {
     pub(super) fn remove_tcp_conn(&mut self, id: usize) {
         self.dev.tx_sink.repeats.forget(id);
         if let Some(conn) = self.tcp_conns.remove(&id) {
+            #[cfg(unix)]
+            if let Some(mut buffers) = conn.host_buffers {
+                buffers.release(&mut self.host_buffer_pool);
+            }
+            if conn.is_hostfwd {
+                self.active_tcp_forwards -= 1;
+            }
             self.tcp_buf_bytes = self.tcp_buf_bytes.saturating_sub(conn.buf_bytes);
             if let Some(fd) = conn.host_fd.as_ref() {
                 self.kq.delete_read(fd.as_raw_fd());
@@ -868,119 +938,5 @@ impl NetEngine {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::net::nat::NetStats;
-    use crate::net::ring::{NetRingSet, init_net_ring};
-    use crate::shm::{Doorbell, PipePair, ShmRegion};
-    use crate::{HostCallbacks, NetConfig};
-    use guesthouse_bus_proto::{
-        GH_BUS_BAR4_NET_SIZE, GH_BUS_MSIX_NET_RX_BASE, GH_BUS_MSIX_NET_TX_BASE, GH_BUS_PAGE_SIZE,
-        GH_NET_MAX_DOORBELL_QUEUES, GH_NET_RING_REGION_SIZE, net_arena_size_for_queues, net_rx_queue,
-        net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
-    };
-    use smoltcp::wire::EthernetAddress;
-    use std::net::Ipv4Addr;
-    use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn guestfwd_async_connect_completion_drops_connection_on_uid_mismatch() {
-        let dir = PathBuf::from(format!("/tmp/knet_tcp_uid_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let cfg = NetConfig { num_queues: 1, ..NetConfig::default() };
-        let arena_size = net_arena_size_for_queues(1).unwrap();
-        let shm = Arc::new(
-            ShmRegion::create_anonymous_unlinked(&dir, "tcp-uid", GH_BUS_BAR4_NET_SIZE as usize).unwrap(),
-        );
-        shm.zero_range(0, (GH_BUS_PAGE_SIZE + GH_NET_MAX_DOORBELL_QUEUES * GH_NET_RING_REGION_SIZE) as usize);
-        init_net_ring(
-            &shm,
-            net_tx_ring_offset(0).unwrap(),
-            net_tx_queue(0).unwrap(),
-            GH_BUS_MSIX_NET_TX_BASE,
-            true,
-        );
-        init_net_ring(
-            &shm,
-            net_rx_ring_offset(0).unwrap(),
-            net_rx_queue(0).unwrap(),
-            GH_BUS_MSIX_NET_RX_BASE,
-            false,
-        );
-        let mut db_arr: [Option<Doorbell>; GH_NET_MAX_DOORBELL_QUEUES as usize] =
-            [const { None }; GH_NET_MAX_DOORBELL_QUEUES as usize];
-        db_arr[0] = Some(Doorbell::new().unwrap());
-        db_arr[4] = Some(Doorbell::new().unwrap());
-        let rings = NetRingSet::new(Arc::clone(&shm), Arc::new(HostCallbacks::default()), 1, arena_size);
-        let mut engine = NetEngine::prepare(
-            &cfg,
-            cfg.mtu,
-            EthernetAddress(cfg.mac),
-            rings,
-            Arc::new(db_arr),
-            Arc::new(PipePair::new().unwrap()),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(NetStats::default()),
-        )
-        .unwrap()
-        .engine;
-
-        // Simulate a guestfwd Unix socket finishing an EINPROGRESS connect whose peer UID
-        // does not match expected_unix_uid: handle_tcp_host_event must close & drop it.
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        peer.set_nonblocking(true).unwrap();
-        let host_fd: OwnedFd = client.into();
-        let raw_fd = host_fd.as_raw_fd();
-        let id = engine.alloc_id();
-        engine.kq.add_write(raw_fd, make_tag(TAG_TCP_CONN, id)).unwrap();
-
-        let tuple = TcpFourTuple {
-            guest_ip: IpAddr::V4(GUEST_IPV4),
-            guest_port: 54_321,
-            remote_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 4)),
-            remote_port: 80,
-        };
-        let smol_handle = engine.sockets.add(new_smoltcp_tcp_socket(16_384));
-        // SAFETY: `geteuid` has no preconditions.
-        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
-        engine.tcp_buf_bytes += 32_768;
-        engine.tcp_tuples.insert(tuple, id);
-        engine.tcp_conns.insert(
-            id,
-            TcpConn {
-                smol_handle,
-                host_fd: Some(host_fd),
-                tuple,
-                buf_bytes: 32_768,
-                connecting: true,
-                pending_syn: None,
-                is_hostfwd: false,
-                expected_unix_uid: Some(wrong_uid),
-                read_armed: false,
-                write_armed: true,
-                host_eof: false,
-                guest_eof: false,
-                in_ready_queue: false,
-                guest_window: GuestWindow::default(),
-                dns_filter: None,
-                last_activity: ConnectionInstant::now(),
-            },
-        );
-
-        engine.handle_tcp_host_event(id, true);
-
-        assert!(engine.tcp_conns.is_empty(), "mismatched guestfwd connection must be removed");
-        assert!(engine.tcp_tuples.is_empty());
-        assert_eq!(engine.tcp_buf_bytes, 0);
-        // Peer must immediately observe EOF because the engine closed host_fd.
-        let mut b = [0u8; 1];
-        assert_eq!(std::io::Read::read(&mut peer, &mut b).unwrap(), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "tcp_tests.rs"]
+mod tests;

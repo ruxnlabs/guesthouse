@@ -82,7 +82,7 @@ use crate::net::helper_client::NetHelperClient;
 #[cfg(unix)]
 use crate::net::helper_client::prepare_irq_loop;
 use crate::net::nat::{NetEngine, NetStats};
-use crate::net::ring::{NetRingSet, init_net_ring};
+use crate::net::ring::{NetRingSet, init_net_ring, write_net_header};
 #[cfg(unix)]
 use crate::shm::kick_doorbell_fd;
 use crate::shm::{Doorbell, PipePair, ShmRegion};
@@ -90,13 +90,12 @@ use crate::worker::ServiceWorker;
 use crate::{HostCallbacks, NetConfig};
 use guesthouse_bus_proto::{
     GH_BUS_BAR4_NET_SIZE, GH_BUS_MSIX_NET_RX_BASE, GH_BUS_MSIX_NET_TX_BASE, GH_BUS_PAGE_SIZE,
-    GH_NET_ARENAS_BASE_OFF, GH_NET_DEFAULT_DNS_IPV4, GH_NET_DEFAULT_GUEST_IPV4, GH_NET_DEFAULT_GW_IPV4,
-    GH_NET_DEFAULT_MASK_IPV4, GH_NET_DEFAULT_MTU, GH_NET_DEFAULT_QUEUES, GH_NET_F_CSUM, GH_NET_F_GRO,
-    GH_NET_F_HOST_LOOPBACK_OFF, GH_NET_F_MTU, GH_NET_F_TSO4, GH_NET_F_TSO6, GH_NET_LINK_UP, GH_NET_MAGIC,
-    GH_NET_MAX_DOORBELL_QUEUES, GH_NET_MAX_MTU, GH_NET_MAX_QUEUES, GH_NET_MIN_MTU, GH_NET_RING_ENTRIES,
-    GH_NET_RING_REGION_SIZE, GH_NET_RINGS_BASE_OFF, GH_NET_VERSION, net_arena_size_for_queues, net_rx_queue,
+    GH_NET_DEFAULT_MTU, GH_NET_DEFAULT_QUEUES, GH_NET_MAX_DOORBELL_QUEUES, GH_NET_MAX_MTU, GH_NET_MAX_QUEUES,
+    GH_NET_MIN_MTU, GH_NET_RING_REGION_SIZE, GH_NET_RINGS_BASE_OFF, net_arena_size_for_queues, net_rx_queue,
     net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
 };
+#[cfg(test)]
+use guesthouse_bus_proto::{GH_NET_ARENAS_BASE_OFF, GH_NET_MAGIC, GH_NET_RING_ENTRIES};
 use smoltcp::wire::EthernetAddress;
 use std::io;
 use std::path::Path;
@@ -164,37 +163,9 @@ fn init_net_shm(run_dir: &Path, cfg: &NetConfig) -> io::Result<InitializedNetShm
     // Zero Page 0 header and the 8 x 32 KiB ring control regions (keep 15 MiB data arenas sparse).
     shm.zero_range(0, (GH_BUS_PAGE_SIZE + GH_NET_MAX_DOORBELL_QUEUES * GH_NET_RING_REGION_SIZE) as usize);
 
-    let mut features = GH_NET_F_CSUM | GH_NET_F_TSO4 | GH_NET_F_TSO6 | GH_NET_F_GRO | GH_NET_F_MTU;
-    if !cfg.host_loopback {
-        features |= GH_NET_F_HOST_LOOPBACK_OFF;
-    }
-
-    let hdr = shm.net_header();
-    hdr.version.store(GH_NET_VERSION, Ordering::Relaxed);
-    hdr.features.store(features, Ordering::Relaxed);
-    hdr.link_state.store(GH_NET_LINK_UP, Ordering::Relaxed);
-    hdr.mtu.store(mtu, Ordering::Relaxed);
-    hdr.num_queues.store(num_queues, Ordering::Relaxed);
-    hdr.ring_entries.store(GH_NET_RING_ENTRIES, Ordering::Relaxed);
-    hdr.set_mac(mac);
-    hdr.tx_arena_size.store(arena_size, Ordering::Relaxed);
-    hdr.rx_arena_size.store(arena_size, Ordering::Relaxed);
-    hdr.guest_ipv4.store(GH_NET_DEFAULT_GUEST_IPV4, Ordering::Relaxed);
-    hdr.gw_ipv4.store(GH_NET_DEFAULT_GW_IPV4, Ordering::Relaxed);
-    hdr.dns_ipv4.store(GH_NET_DEFAULT_DNS_IPV4, Ordering::Relaxed);
-    hdr.mask_ipv4.store(GH_NET_DEFAULT_MASK_IPV4, Ordering::Relaxed);
-
     for q in 0..u32::from(num_queues) {
         let tx_ring = net_tx_ring_offset(q).unwrap_or(GH_NET_RINGS_BASE_OFF);
         let rx_ring = net_rx_ring_offset(q).unwrap_or(GH_NET_RINGS_BASE_OFF);
-        let tx_arena = GH_NET_ARENAS_BASE_OFF + q * arena_size;
-        let rx_arena = GH_NET_ARENAS_BASE_OFF + (u32::from(num_queues) + q) * arena_size;
-
-        hdr.tx_ring_off[q as usize].store(tx_ring, Ordering::Relaxed);
-        hdr.rx_ring_off[q as usize].store(rx_ring, Ordering::Relaxed);
-        hdr.tx_arena_off[q as usize].store(tx_arena, Ordering::Relaxed);
-        hdr.rx_arena_off[q as usize].store(rx_arena, Ordering::Relaxed);
-
         let tx_q = net_tx_queue(q).expect("valid tx queue");
         let rx_q = net_rx_queue(q).expect("valid rx queue");
 
@@ -202,7 +173,7 @@ fn init_net_shm(run_dir: &Path, cfg: &NetConfig) -> io::Result<InitializedNetShm
         init_net_ring(&shm, rx_ring, rx_q, (u32::from(GH_BUS_MSIX_NET_RX_BASE) + q) as u16, false);
     }
 
-    hdr.magic.store(GH_NET_MAGIC, Ordering::Release);
+    write_net_header(shm.net_header(), num_queues, mtu, mac, arena_size, cfg.host_loopback);
 
     Ok(InitializedNetShm { shm, num_queues, mtu, mac, arena_size })
 }
@@ -212,6 +183,8 @@ pub struct NetService {
     shm: Arc<ShmRegion>,
     doorbells: NetDoorbells,
     reset_flag: Arc<AtomicBool>,
+    #[cfg(unix)]
+    paused: Arc<AtomicBool>,
     helper_client: Option<Mutex<NetHelperClient>>,
     #[cfg_attr(not(test), allow(dead_code))]
     stats: Arc<NetStats>,
@@ -305,6 +278,7 @@ impl NetService {
             shm: init.shm,
             doorbells: NetDoorbells::Remote(db_wr),
             reset_flag: Arc::new(AtomicBool::new(false)),
+            paused: Arc::default(),
             helper_client: Some(Mutex::new(client)),
             stats: Arc::new(NetStats::default()),
             bound_hostfwd_ports: Vec::new(),
@@ -370,6 +344,8 @@ impl NetService {
         configure_engine(&mut prepared.engine);
         let bound_hostfwd_ports = prepared.bound_hostfwd_ports;
         let engine = prepared.engine;
+        #[cfg(unix)]
+        let paused = engine.paused.clone();
 
         let worker = ServiceWorker::new("gh-net-io", stop_pipe, move || {
             let _ = engine.run();
@@ -379,6 +355,8 @@ impl NetService {
             shm: init.shm,
             doorbells: NetDoorbells::Local(doorbells),
             reset_flag,
+            #[cfg(unix)]
+            paused,
             helper_client: None,
             stats,
             bound_hostfwd_ports,
@@ -405,6 +383,16 @@ impl NetService {
     #[inline]
     pub fn kick_doorbell(&self, queue_id: u32) {
         self.doorbells.kick(queue_id);
+    }
+
+    #[cfg(unix)]
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(client) = &self.helper_client {
+            client.lock().unwrap_or_else(|e| e.into_inner()).set_paused(paused);
+        } else {
+            self.paused.store(paused, Ordering::Release);
+            self.kick_doorbell(0);
+        }
     }
 
     pub fn reset(&self) {
@@ -469,6 +457,16 @@ impl NetService {
     #[cfg(test)]
     pub(crate) fn smol_poll_count(&self) -> u64 {
         self.stats.smol_polls.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(unix)]
+impl crate::GuesthouseBusHost {
+    /// Stop the network clock as soon as the processors stand, before a slow disk flush.
+    pub fn set_network_paused(&self, paused: bool) {
+        if let Some(net) = &self.net {
+            net.set_paused(paused);
+        }
     }
 }
 

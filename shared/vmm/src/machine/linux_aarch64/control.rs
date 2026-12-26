@@ -36,7 +36,11 @@ impl Arm64LinuxControlTarget {
     }
 
     fn notify_devices(&self, running: bool) {
+        for card in &self.platform.net_cards {
+            card.set_paused(!running);
+        }
         for kb in self.platform.guesthouse_bus.iter().chain(&self.platform.link_bus) {
+            kb.host().set_network_paused(!running);
             kb.vm_state_change(running);
         }
         if let Some(fb) = &self.platform.ramfb {

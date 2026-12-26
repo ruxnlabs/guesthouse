@@ -35,6 +35,10 @@ const CLIENT_CMSG_BUF_BYTES: usize = 1056;
 pub(crate) const NET_REQ_HELLO: u16 = 1;
 pub(crate) const NET_REQ_RESET: u16 = 2;
 pub(crate) const NET_REQ_PING: u16 = 3;
+/// One-way, only after the helper advertised it in the high bit of HELLO's queue count.
+/// Earlier helpers close the socket on an unknown request. Earlier clients ignore `aux`.
+pub(crate) const NET_REQ_CLOCK: u16 = 4;
+pub(crate) const NET_HELLO_CLOCK: u64 = 1 << 63;
 
 /// `HELLO` flag requesting software TCP TX checksums on host->guest frames (for bridges such
 /// as `virtio-net-pci` that do not negotiate `VIRTIO_NET_F_GUEST_CSUM`).

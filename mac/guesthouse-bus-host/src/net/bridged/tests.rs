@@ -490,7 +490,7 @@ fn bridged_engine_batches_rx_tx_completes_gso_and_csum_in_place_and_filters_leng
         Arc::new(AtomicBool::new(false)),
         Arc::new(NetStats::default()),
         backend,
-        1500,
+        (1500, [0; 6], false),
     )
     .unwrap_or_else(|(_, e)| panic!("create BridgedNetEngine: {e}"));
 

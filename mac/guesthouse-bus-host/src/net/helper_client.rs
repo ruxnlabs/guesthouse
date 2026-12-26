@@ -8,8 +8,8 @@
 //! `irq_pipe`, and send `RESET` / `PING` RPCs over the pre-connected Unix socket.
 
 use super::helper_proto::{
-    NET_REP_ERR, NET_REP_OK, NET_REQ_HELLO, NetHelperRep, NetHelperReq, recv_frame_timeout,
-    reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe,
+    NET_HELLO_CLOCK, NET_REP_ERR, NET_REP_OK, NET_REQ_CLOCK, NET_REQ_HELLO, NetHelperRep, NetHelperReq,
+    recv_frame_timeout, reject_symlink_socket_path, send_frame_timeout, set_sock_nosigpipe,
 };
 use crate::HostCallbacks;
 use crate::os_poll::Poller;
@@ -34,6 +34,7 @@ pub(super) struct NetHelperClient {
     sock: Option<OwnedFd>,
     next_seq: u64,
     disconnected: bool,
+    has_clock: bool,
 }
 
 impl NetHelperClient {
@@ -126,7 +127,12 @@ impl NetHelperClient {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid net helper HELLO reply header"));
         }
         match rep.status {
-            NET_REP_OK => Ok(Self { sock: Some(sock), next_seq: 1, disconnected: false }),
+            NET_REP_OK => Ok(Self {
+                sock: Some(sock),
+                next_seq: 1,
+                disconnected: false,
+                has_clock: rep.aux & NET_HELLO_CLOCK != 0,
+            }),
             NET_REP_ERR => {
                 let code = if rep.errno > 0 { rep.errno } else { libc::EIO };
                 Err(io::Error::from_raw_os_error(code))
@@ -141,7 +147,7 @@ impl NetHelperClient {
     /// One without a helper, for a test that has the rings to itself.
     #[cfg(test)]
     pub(super) fn of_nobody() -> Self {
-        Self { sock: None, next_seq: 1, disconnected: true }
+        Self { sock: None, next_seq: 1, disconnected: true, has_clock: false }
     }
 
     #[cfg(test)]
@@ -152,6 +158,20 @@ impl NetHelperClient {
     fn disconnect(&mut self) {
         self.disconnected = true;
         self.sock = None;
+    }
+
+    /// A resume shares the app's two seconds with the devices. Never wait for a reply.
+    pub(super) fn set_paused(&mut self, paused: bool) {
+        const SEND: Duration = Duration::from_millis(100);
+        if self.has_clock
+            && let Some(sock) = &self.sock
+        {
+            let req = NetHelperReq { op: NET_REQ_CLOCK, flags: u8::from(paused), ..NetHelperReq::ping(0) };
+            if send_frame_timeout(sock.as_raw_fd(), &req.to_bytes(), &[], SEND).is_err() {
+                // A short frame would also corrupt the next RPC.
+                self.disconnect();
+            }
+        }
     }
 
     /// Sends a `RESET` RPC to the helper and waits for `OK`.
@@ -359,6 +379,17 @@ mod tests {
     }
 
     #[test]
+    fn old_helpers_get_no_clock_frames() {
+        let (client, mut old) = UnixStream::pair().unwrap();
+        old.set_nonblocking(true).unwrap();
+        let mut client =
+            NetHelperClient { sock: Some(client.into()), next_seq: 1, disconnected: false, has_clock: false };
+        client.set_paused(true);
+        client.set_paused(false);
+        assert_eq!(old.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn vmm_client_96fd_burst_zero_fd_leak_and_disconnects() {
         let exe = std::env::current_exe().expect("current_exe");
         let status = Command::new(exe)
@@ -400,8 +431,12 @@ mod tests {
         //    on an adversarial 96-FD reply, leaving zero leaked FDs.
         let (client_sock, mut peer) = UnixStream::pair().expect("UnixStream::pair");
         set_nonblock(client_sock.as_raw_fd()).unwrap();
-        let mut client =
-            NetHelperClient { sock: Some(OwnedFd::from(client_sock)), next_seq: 1, disconnected: false };
+        let mut client = NetHelperClient {
+            sock: Some(OwnedFd::from(client_sock)),
+            next_seq: 1,
+            disconnected: false,
+            has_clock: false,
+        };
         let before_rpc_fds = open_fd_count();
 
         // Pre-stage a malicious 96-FD reply on the helper side before calling ping().
