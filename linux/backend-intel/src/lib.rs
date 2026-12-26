@@ -626,7 +626,13 @@ impl Backend for IntelBackend {
         const VRAM_MAP_PAGE: u64 = 0x1_0000;
         let size = if self.card.config.has_vram() { size.next_multiple_of(VRAM_MAP_PAGE) } else { size };
         let compressed = kind.0 & protocol::allocation::COMPRESSED_KIND_BIT != 0 && self.compressed_card();
-        let usage = if compressed { BufferUse::CompressedCard } else { BufferUse::Card };
+        let usage = if compressed {
+            BufferUse::CompressedCard
+        } else if kind.0 & protocol::allocation::SCANOUT_KIND_BIT != 0 {
+            BufferUse::Scanout
+        } else {
+            BufferUse::Card
+        };
         match &mut self.work {
             Some(work) => work.allocate(size, usage),
             None => Ok((self.books.new_memory(), size)),

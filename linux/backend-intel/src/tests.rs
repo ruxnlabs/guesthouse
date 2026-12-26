@@ -764,3 +764,40 @@ fn describe_allocation_filters_cacheable_refused_and_integrated_gpus() {
     assert!(!discrete.describe_allocation(&[0u8; 4]).cpu_in_video);
     assert!(!integrated.describe_allocation(&wc_linear).cpu_in_video);
 }
+
+#[test]
+fn scanout_kind_allocates_with_scanout_flag_and_binds_with_pat_scanout() {
+    let mut backend = IntelBackend::from_card(card::tests::battlemage()).unwrap();
+    let xe = xe::fake::FakeXe::default();
+    backend.start_work_on_card(Stage::asked(None), || Ok(Box::new(xe.clone()) as Box<dyn Xe + Send>), None);
+    let space =
+        backend.create_address_space(&[GpuRange { start: 0x1_0000_0000, end: 0x1_0100_0000 }]).unwrap();
+    let (mem, size) =
+        backend.allocate_video_memory(0x7E_9000, MemoryKind(protocol::allocation::SCANOUT_KIND_BIT)).unwrap();
+    assert!(xe.calls().iter().any(|call| matches!(
+        call,
+        xe::fake::Call::CreateBuffer(new)
+            if new.size == size && new.flags & xe::abi::BUFFER_SCANOUT != 0
+    )));
+    backend
+        .map(&MapRequest {
+            space,
+            memory: mem,
+            offset: 0,
+            length: size,
+            address: 0x1_0000_0000,
+            small_pages: false,
+            gpu_cached: false,
+            readable: true,
+            writable: true,
+            executable: false,
+            memory_type: guesthouse_backend::MapMemoryType::Default,
+            driver_protection: 0,
+        })
+        .unwrap();
+    assert!(xe.calls().iter().any(|call| matches!(
+        call,
+        xe::fake::Call::Bind { op, .. }
+            if op.address == 0x1_0000_0000 && op.pat_index == xe::plan::pat::SCANOUT
+    )));
+}

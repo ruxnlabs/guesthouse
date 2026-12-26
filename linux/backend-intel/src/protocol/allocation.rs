@@ -22,6 +22,11 @@ pub const TRAILER_SIZE: usize = 0x28;
 pub const LAST_RESOURCE_TYPE: u32 = 0x22;
 /// GMM_RESOURCE_TYPE's RESOURCE_2D.
 const RESOURCE_2D: u32 = 2;
+/// GMM_RESOURCE_TYPE's RESOURCE_BUFFER.
+const RESOURCE_BUFFER: u32 = 6;
+/// Smallest buffer marked scanout-eligible, covering indirect display ring slots from 800x600 up
+/// while leaving smaller staging and command buffers alone.
+const MIN_SCANOUT_BUFFER_BYTES: u64 = 0x18_0000;
 /// The size given for an allocation whose data says nothing usable, a page.
 const SMALLEST: u64 = 0x1000;
 const PAGE: u64 = 0x1000;
@@ -75,6 +80,8 @@ const TRAILER_VERSION: u32 = 1;
 
 /// Bit set in [`MemoryKind`] when an allocation requests Xe2+ FlatCCS compression.
 pub const COMPRESSED_KIND_BIT: u32 = 1 << 31;
+/// Bit set in [`MemoryKind`] when a linear buffer is eligible for KMS display scanout.
+pub const SCANOUT_KIND_BIT: u32 = 1 << 30;
 
 /// Flags.Gpu bits.
 pub mod gpu_flag {
@@ -82,6 +89,7 @@ pub mod gpu_flag {
     pub const DEPTH: u64 = 1 << 6;
     pub const HIZ: u64 = 1 << 10;
     pub const MCS: u64 = 1 << 15;
+    pub const NO_RESTRICTION: u64 = 1 << 18;
     pub const RENDER_TARGET: u64 = 1 << 23;
     pub const UNIFIED_AUX_SURFACE: u64 = 1 << 37;
 }
@@ -262,11 +270,23 @@ impl Resource {
             self.gpu_flags & (gpu_flag::RENDER_TARGET | gpu_flag::DEPTH | gpu_flag::HIZ | gpu_flag::MCS) != 0;
         let compress = !self.linear()
             && (self.compressed() || (self.info_flags & info_flag::NOT_LOCKABLE != 0 && render_or_depth));
-        let kind_bits =
-            if compress { self.usage | COMPRESSED_KIND_BIT } else { self.usage & !COMPRESSED_KIND_BIT };
         let cpu_cached_or_sysmem = self.info_flags & (info_flag::CACHEABLE | info_flag::EXISTING_SYS_MEM)
             != 0
             || (self.info_flags & info_flag::GTT_MAP_TYPE_MASK) == info_flag::GTT_MAP_CACHED;
+        let scanout = !compress
+            && self.linear()
+            && !cpu_cached_or_sysmem
+            && self.resource_type == RESOURCE_BUFFER
+            && self.gpu_flags == gpu_flag::NO_RESTRICTION
+            && self.info_flags & info_flag::NOT_LOCKABLE != 0
+            && self.size_is_sane()
+            && self.bytes() >= MIN_SCANOUT_BUFFER_BYTES;
+        let mut kind_bits = self.usage & !(COMPRESSED_KIND_BIT | SCANOUT_KIND_BIT);
+        if compress {
+            kind_bits |= COMPRESSED_KIND_BIT;
+        } else if scanout {
+            kind_bits |= SCANOUT_KIND_BIT;
+        }
         // Taken up only with GUESTHOUSE_INTEL_VRAM_LOCK=1; CPU views do not decompress FlatCCS.
         // CPU-cacheable and ExistingSysMem allocations move to cached guest pages instead of
         // losing CACHED_FOR_CPU over the write-combined BAR.
@@ -539,5 +559,46 @@ pub(crate) mod tests {
         let mut oversized = render_target();
         put_qword(&mut oversized, at::SIZE, LARGEST + 1);
         assert!(!Resource::parse(&oversized).unwrap().shape().cpu_in_video);
+    }
+
+    #[test]
+    fn large_non_lockable_linear_buffers_mark_scanout_kind_bit() {
+        let make = |resource_type, gpu_flags, info_flags, size, usage| {
+            let mut data = vec![0u8; OBJECT_SIZE];
+            put_dword(&mut data, at::SURFACE, resource_type);
+            put_qword(&mut data, at::GPU_FLAGS, gpu_flags);
+            put_qword(&mut data, at::INFO_FLAGS, info_flags);
+            put_qword(&mut data, at::SIZE, size);
+            put_dword(&mut data, at::USAGE, usage);
+            Resource::parse(&data).unwrap().shape().kind.0
+        };
+        let slot_info = info_flag::LINEAR | info_flag::NOT_LOCKABLE | (1 << 8);
+        let slot = make(RESOURCE_BUFFER, gpu_flag::NO_RESTRICTION, slot_info, 0x7E_9000, 0x4E);
+        assert_ne!(slot & SCANOUT_KIND_BIT, 0);
+        assert_eq!(slot & COMPRESSED_KIND_BIT, 0);
+
+        for (label, ty, gpu, info, size) in [
+            ("too small", RESOURCE_BUFFER, gpu_flag::NO_RESTRICTION, slot_info, 0x10_0000),
+            ("lockable", RESOURCE_BUFFER, gpu_flag::NO_RESTRICTION, info_flag::LINEAR, 0x7E_9000),
+            (
+                "cacheable",
+                RESOURCE_BUFFER,
+                gpu_flag::NO_RESTRICTION,
+                slot_info | info_flag::CACHEABLE,
+                0x7E_9000,
+            ),
+            (
+                "sysmem",
+                RESOURCE_BUFFER,
+                gpu_flag::NO_RESTRICTION,
+                slot_info | info_flag::EXISTING_SYS_MEM,
+                0x7E_9000,
+            ),
+            ("other gpu flags", RESOURCE_BUFFER, gpu_flag::RENDER_TARGET, slot_info, 0x7E_9000),
+            ("not a buffer", RESOURCE_2D, gpu_flag::NO_RESTRICTION, slot_info, 0x7E_9000),
+        ] {
+            let kind = make(ty, gpu, info, size, SCANOUT_KIND_BIT | 0x4E);
+            assert_eq!(kind & SCANOUT_KIND_BIT, 0, "{label}");
+        }
     }
 }
