@@ -449,7 +449,7 @@ fn a_host_accept_skips_dead_queued_clients_without_wasting_offers() {
     let _live: Vec<_> = (0..MAX_SERVICE_PENDING).map(|_| UnixStream::connect(&address).unwrap()).collect();
     let mut relids = Vec::new();
     for _ in 0..MAX_SERVICE_PENDING {
-        let offer = guest.synic.recv_within(Duration::from_secs(1)).unwrap();
+        let offer = guest.synic.recv_within(Duration::from_secs(5)).unwrap();
         relids.push(u32::from_le_bytes(offer[184..188].try_into().unwrap()));
     }
     assert!(guest.synic.recv_within(Duration::from_millis(80)).is_none());
@@ -463,13 +463,35 @@ fn a_host_accept_skips_dead_queued_clients_without_wasting_offers() {
     reader.shutdown(Shutdown::Write).unwrap();
 
     // Free two slots: all four dead clients must be skipped, yielding only one offer for `reader`.
+    // The worker may offer `reader` as soon as the first slot is released, so collect the two
+    // RESCINDs (type 2) and the single OFFER_CHANNEL (type 1) in any order.
+    let mut rescinds = Vec::new();
+    let mut offers = 0usize;
     for &relid in &relids[..2] {
         assert_eq!(guest.post_words(7, &[relid]), 0);
-        let _ = guest.synic.recv_within(Duration::from_secs(1)).unwrap(); // RESCIND
+        loop {
+            let msg = guest.synic.recv_within(Duration::from_secs(5)).expect("expected RESCIND or OFFER");
+            match u32::from_le_bytes(msg[..4].try_into().unwrap()) {
+                2 => {
+                    rescinds.push(u32::from_le_bytes(msg[8..12].try_into().unwrap()));
+                    break;
+                }
+                1 => offers += 1,
+                other => panic!("unexpected VMBus message type {other}"),
+            }
+        }
         assert_eq!(guest.post_words(13, &[relid]), 0); // RELID_RELEASED
     }
-    let next = guest.synic.recv_within(Duration::from_secs(1)).expect("live queued reader must be offered");
-    assert_eq!(u32::from_le_bytes(next[..4].try_into().unwrap()), 1);
+    while offers == 0 {
+        let msg =
+            guest.synic.recv_within(Duration::from_secs(5)).expect("live queued reader must be offered");
+        match u32::from_le_bytes(msg[..4].try_into().unwrap()) {
+            1 => offers += 1,
+            other => panic!("unexpected VMBus message type {other} while waiting for offer"),
+        }
+    }
+    assert_eq!(rescinds, relids[..2], "expected RESCIND for both closed relids");
+    assert_eq!(offers, 1, "expected exactly one offer for live queued reader");
     assert!(
         guest.synic.recv_within(Duration::from_millis(100)).is_none(),
         "dead queued clients must not consume offers"
