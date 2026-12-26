@@ -42,6 +42,17 @@ pub fn window_role(style: i64, ex: i64, known: bool, owned: bool, fills: bool) -
     (popup, full_screen)
 }
 
+/// What an unowned tool window is: (left out, a stray popup). One with a title bar is a window its program opened, such as
+/// a settings window the program keeps off the task bar, and neither. One that is a captionless WS_POPUP is a program's own
+/// drop-down (Word's dialogs have theirs so): a popup, which only a window of its own program may take (see compute_parents).
+/// Any other is no app window.
+pub fn tool_window_role(style: i64, ex: i64, known: bool, owned: bool) -> (bool, bool) {
+    let caption = (style & WS_CAPTION) == WS_CAPTION;
+    let unowned_tool = (ex & WS_EX_TOOLWINDOW) != 0 && !owned && !known && !caption;
+    let popup = (style & WS_POPUP) != 0;
+    (unowned_tool && !popup, unowned_tool && popup)
+}
+
 /// The size DWM gives the window's picture, or None.
 pub fn thumbnail_size(thumb: isize) -> Option<(i32, i32)> {
     let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
@@ -145,11 +156,8 @@ impl Helper {
         let ex = window_long(h, GWL_EXSTYLE) & MASK32;
         let owner = get_window(h, GW_OWNER);
         let known = is_known_popup_class(&cls);
-        let caption = (st & WS_CAPTION) == WS_CAPTION;
-        // An unowned tool window is no app window. One that is a captionless WS_POPUP is a program's own drop-down (Word's
-        // dialogs have theirs so): a popup, which only a window of its own program may take (see ComputeParents).
-        let stray = (ex & WS_EX_TOOLWINDOW) != 0 && owner == 0 && !known;
-        if stray && (caption || (st & WS_POPUP) == 0) {
+        let (left_out, stray) = tool_window_role(st, ex, known, owner != 0);
+        if left_out {
             return None;
         }
 
