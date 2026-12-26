@@ -8,11 +8,11 @@
 //! Supports clean disconnect detection and crash-restart reconnection.
 
 use crate::HostCallbacks;
-use crate::os_poll::Poller;
+use crate::os_poll::{AcceptListener, Poller};
 use crate::shm::{
     Doorbell, PipePair, ShmRegion, UnixStreamListener, bump_private_epoch, drain_pipe_fd, write_wake_byte,
 };
-use crate::worker::ServiceWorker;
+use crate::worker::{ResetSync, Running, ServiceWorker};
 use guesthouse_bus_proto::{
     GH_BUS_BAR4_VDEC_SIZE, GH_BUS_MSIX_STREAM_VDEC, GH_BUS_RING_F_GUEST_TO_HOST, GH_BUS_RING_F_HOST_TO_GUEST,
     GH_BUS_RING_F_IRQ_COALESCE, GH_BUS_RING_MAGIC, GH_BUS_RING_VERSION, GH_BUS_SVC_STREAM, GH_IRQ_ALWAYS,
@@ -34,6 +34,7 @@ const TAG_LISTENER: usize = 2;
 const TAG_VDEC_IRQ: usize = 3;
 const TAG_CLIENT: usize = 4;
 const TAG_DOORBELL: usize = 5;
+const TAG_RESET: usize = 6;
 
 struct ActiveVdecClient {
     sock: OwnedFd,
@@ -52,6 +53,8 @@ pub struct VdecBridge {
     /// `vdec_ctl_loop` relays wakes exclusively to the currently active client's fresh `kick_tx`.
     doorbell_pipe: Arc<Doorbell>,
     epoch: Arc<AtomicU32>,
+    reset_pipe: Arc<PipePair>,
+    reset_sync: Arc<ResetSync>,
 }
 
 impl VdecBridge {
@@ -85,29 +88,44 @@ impl VdecBridge {
         let doorbell_pipe = Arc::new(Doorbell::new()?);
         let epoch = Arc::new(AtomicU32::new(1));
         let stop_pipe = Arc::new(PipePair::new()?);
+        let reset_pipe = Arc::new(PipePair::new()?);
+        let reset_sync = Arc::new(ResetSync::default());
 
         // Zero only the two 512 B header regions, keeping the 3 MiB ring buffers sparse.
         shm.zero_range(GH_STREAM_VDEC_TX_OFFSET as usize, size_of::<GhRingHdr>());
         shm.zero_range(GH_STREAM_VDEC_RX_OFFSET as usize, size_of::<GhRingHdr>());
-        init_vdec_rings(&shm);
+        init_vdec_rings(&shm, 1, 0);
 
         let listener =
             UnixStreamListener::bind_with_expected_uid(run_dir.join(GH_STREAM_VDEC_SOCK), expected_peer_uid)?;
 
         let kq = Poller::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
-        kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
+        let listener = AcceptListener::register(listener, &kq, TAG_LISTENER)?;
         kq.add_read(doorbell_pipe.read_fd(), TAG_DOORBELL)?;
+        kq.add_read(reset_pipe.read_fd(), TAG_RESET)?;
 
         let worker_shm = Arc::clone(&shm);
         let worker_db = Arc::clone(&doorbell_pipe);
         let worker_epoch = Arc::clone(&epoch);
         let worker_stop = Arc::clone(&stop_pipe);
+        let worker_reset_pipe = Arc::clone(&reset_pipe);
+        let worker_reset_sync = Arc::clone(&reset_sync);
         let worker = ServiceWorker::new("gh-vdec-ctl", stop_pipe, move || {
-            vdec_ctl_loop(kq, listener, worker_db, worker_epoch, worker_stop, worker_shm, callbacks);
+            vdec_ctl_loop(
+                kq,
+                listener,
+                worker_db,
+                worker_epoch,
+                worker_stop,
+                worker_reset_pipe,
+                worker_reset_sync,
+                worker_shm,
+                callbacks,
+            );
         });
 
-        Ok(Self { shm, doorbell_pipe, epoch, worker })
+        Ok(Self { shm, doorbell_pipe, epoch, reset_pipe, reset_sync, worker })
     }
 
     pub(crate) fn start_workers(&self) -> io::Result<()> {
@@ -136,14 +154,15 @@ impl VdecBridge {
     }
 
     pub fn reset(&self) {
-        let tx = self.shm.ring_hdr_at(GH_STREAM_VDEC_TX_OFFSET as usize);
-        let rx = self.shm.ring_hdr_at(GH_STREAM_VDEC_RX_OFFSET as usize);
-        tx.irq_state.store(GH_IRQ_ALWAYS, Ordering::Release);
-        rx.irq_state.store(GH_IRQ_ALWAYS, Ordering::Release);
-        let next_epoch = bump_private_epoch(&self.epoch);
-        tx.epoch.store(next_epoch, Ordering::Release);
-        rx.epoch.store(next_epoch, Ordering::Release);
-        self.doorbell_pipe.kick();
+        if self.worker.started() {
+            let seq = self.reset_sync.request();
+            self.reset_pipe.kick();
+            self.reset_sync.wait(seq);
+        } else {
+            let next_epoch = bump_private_epoch(&self.epoch);
+            init_vdec_rings(&self.shm, next_epoch, 0);
+            self.doorbell_pipe.kick();
+        }
     }
 }
 
@@ -158,7 +177,7 @@ impl Drop for VdecBridge {
     }
 }
 
-fn init_vdec_rings(shm: &ShmRegion) {
+fn init_vdec_rings(shm: &ShmRegion, epoch: u32, host_conn: u32) {
     let tx_q = GH_STREAM_CH_VDEC * 2;
     let rx_q = GH_STREAM_CH_VDEC * 2 + 1;
 
@@ -179,6 +198,8 @@ fn init_vdec_rings(shm: &ShmRegion) {
             doorbell_offset: doorbell_offset(GH_BUS_SVC_STREAM, tx_q).expect("vdec tx doorbell offset"),
             region_size: u64::from(GH_STREAM_VDEC_TX_REGION_SIZE),
         },
+        epoch,
+        host_conn,
     );
 
     init_one_vdec_ring(
@@ -198,10 +219,12 @@ fn init_vdec_rings(shm: &ShmRegion) {
             doorbell_offset: doorbell_offset(GH_BUS_SVC_STREAM, rx_q).expect("vdec rx doorbell offset"),
             region_size: u64::from(GH_STREAM_VDEC_RX_REGION_SIZE),
         },
+        epoch,
+        host_conn,
     );
 }
 
-fn init_one_vdec_ring(hdr: &GhRingHdr, geom: RingGeometry) {
+fn init_one_vdec_ring(hdr: &GhRingHdr, geom: RingGeometry, epoch: u32, host_conn: u32) {
     debug_assert_eq!(geom.validate_byte_stream_in_slice(GH_BUS_BAR4_VDEC_SIZE), Ok(()));
     hdr.head.store(0, Ordering::Relaxed);
     hdr.prod_sleeping.store(0, Ordering::Relaxed);
@@ -212,12 +235,12 @@ fn init_one_vdec_ring(hdr: &GhRingHdr, geom: RingGeometry) {
     hdr.tail.store(0, Ordering::Relaxed);
     hdr.cons_sleeping.store(1, Ordering::Relaxed);
     hdr.irq_state.store(GH_IRQ_ALWAYS, Ordering::Relaxed);
-    hdr.epoch.store(1, Ordering::Relaxed);
+    hdr.epoch.store(epoch, Ordering::Relaxed);
     hdr.cons_flags.store(0, Ordering::Relaxed);
     hdr.cons_irqs.store(0, Ordering::Relaxed);
     hdr.cons_batches.store(0, Ordering::Relaxed);
 
-    hdr.svc_state_store_u32(GH_STREAM_STATE_HOST_CONN_OFF, 0, Ordering::Relaxed);
+    hdr.svc_state_store_u32(GH_STREAM_STATE_HOST_CONN_OFF, host_conn, Ordering::Relaxed);
     hdr.svc_state_store_u32(GH_STREAM_STATE_GUEST_CONN_OFF, 0, Ordering::Relaxed);
     hdr.svc_state_store_u32(GH_STREAM_STATE_DIRECT_SHM_OFF, 1, Ordering::Relaxed);
 
@@ -338,21 +361,29 @@ fn check_client_disconnected(fd: RawFd) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vdec_ctl_loop(
     kq: Poller,
-    listener: UnixStreamListener,
+    mut listener: AcceptListener,
     doorbell_pipe: Arc<Doorbell>,
     epoch: Arc<AtomicU32>,
     stop_pipe: Arc<PipePair>,
+    reset_pipe: Arc<PipePair>,
+    reset_sync: Arc<ResetSync>,
     shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
 ) {
+    let _running = Running(Arc::clone(&reset_sync));
     let mut events = [crate::os_poll::Event::default(); 8];
     let mut active_client: Option<ActiveVdecClient> = None;
     let rx_hdr = shm.ring_hdr_at(GH_STREAM_VDEC_RX_OFFSET as usize);
     let mut cons_irqs = 0u64;
 
-    while let Ok(n) = kq.wait(&mut events, None) {
+    loop {
+        let timeout = listener.sync_timeout(&kq, None);
+        let Ok(n) = kq.wait(&mut events, timeout) else {
+            break;
+        };
         let mut should_stop = false;
         let mut irq_ready = false;
         let mut doorbell_ready = false;
@@ -362,6 +393,15 @@ fn vdec_ctl_loop(
                 TAG_STOP => {
                     stop_pipe.drain();
                     should_stop = true;
+                }
+                TAG_RESET => {
+                    reset_pipe.drain();
+                    let seq = reset_sync.latest_request();
+                    let next_epoch = bump_private_epoch(&epoch);
+                    init_vdec_rings(&shm, next_epoch, u32::from(active_client.is_some()));
+                    cons_irqs = 0;
+                    doorbell_ready = true;
+                    reset_sync.complete(seq);
                 }
                 TAG_DOORBELL => {
                     if doorbell_pipe.drain() {
@@ -385,7 +425,7 @@ fn vdec_ctl_loop(
                     }
                 }
                 TAG_LISTENER => {
-                    while let Ok(Some(client_fd)) = listener.accept_nonblocking() {
+                    while let Some(client_fd) = listener.accept(&kq) {
                         // Allocate fresh per-client kick/irq pipes before revoking any active client.
                         let (Ok(new_kick), Ok(new_irq)) = (PipePair::new(), PipePair::new()) else {
                             drop(client_fd);

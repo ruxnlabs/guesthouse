@@ -11,11 +11,14 @@
 //! - Clean `Drop` closes any client and unlinks `mic.sock`.
 
 use super::helper_proto::{reject_symlink_socket_path, resolve_socket_bind_path, set_sock_nosigpipe};
+use super::manager::TAG_MIC_LISTENER;
 use super::peer_identity::verify_mic_peer;
+use crate::os_poll::{AcceptListener, Poller};
 use crate::shm::UnixStreamListener;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Maximum buffered host-private microphone PCM bytes (64 KiB = 32,768 mono S16_LE samples
 /// ≈ 682 ms at 48 kHz).
@@ -26,7 +29,7 @@ const MIC_MAX_READ_PER_TICK: usize = 256 * 1024;
 
 /// Host-private listener and bounded PCM ring for `<run_dir>/mic.sock`.
 pub(super) struct MicIngest {
-    listener: UnixStreamListener,
+    listener: AcceptListener,
     path: PathBuf,
     expected_uid: libc::uid_t,
     client: Option<OwnedFd>,
@@ -51,7 +54,7 @@ impl MicIngest {
         let listener = UnixStreamListener::bind_with_expected_uid(bind_path, expected_uid)?;
         set_sock_nosigpipe(listener.as_raw_fd())?;
         Ok(Self {
-            listener,
+            listener: AcceptListener::new(listener, TAG_MIC_LISTENER),
             path,
             expected_uid,
             client: None,
@@ -67,9 +70,12 @@ impl MicIngest {
         &self.path
     }
 
-    #[inline]
-    pub(super) fn listener_fd(&self) -> RawFd {
-        self.listener.as_raw_fd()
+    pub(super) fn register(&mut self, kq: &Poller) -> io::Result<()> {
+        self.listener.resume(kq)
+    }
+
+    pub(super) fn sync_timeout(&mut self, kq: &Poller, other: Option<Duration>) -> Option<Duration> {
+        self.listener.sync_timeout(kq, other)
     }
 
     #[inline]
@@ -89,9 +95,9 @@ impl MicIngest {
     /// Returns `Some(client_fd)` if a new active viewer was accepted (caller must register
     /// `client_fd` in `Poller`). Any extra connections while one viewer is already active
     /// are closed immediately and cleanly.
-    pub(super) fn on_listener_readable(&mut self) -> Option<RawFd> {
+    pub(super) fn on_listener_readable(&mut self, kq: &Poller) -> Option<RawFd> {
         let mut accepted_fd = None;
-        while let Ok(Some(peer_fd)) = self.listener.accept_nonblocking() {
+        while let Some(peer_fd) = self.listener.accept(kq) {
             if self.client.is_some() {
                 // Single active viewer client at a time: close additional peers cleanly.
                 drop(peer_fd);

@@ -1,9 +1,129 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Level-triggered readiness with independent read and write tags for each descriptor.
 
-use std::io;
+use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Backoff duration after a transient resource-exhaustion `accept(2)` error (`EMFILE`/`ENFILE`).
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+#[inline]
+fn is_accept_retryable_now(err: &io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset)
+}
+
+#[inline]
+pub(crate) fn combine_timeouts(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Non-blocking [`crate::shm::UnixStreamListener`] paired with level-triggered [`Poller`]
+/// backoff so `EMFILE`/`ENFILE` disarms read interest briefly instead of spinning at 100% CPU.
+pub(crate) struct AcceptListener {
+    listener: crate::shm::UnixStreamListener,
+    tag: usize,
+    watching: bool,
+    retry_at: Option<Instant>,
+}
+
+impl AcceptListener {
+    pub(crate) fn new(listener: crate::shm::UnixStreamListener, tag: usize) -> Self {
+        Self { listener, tag, watching: false, retry_at: None }
+    }
+
+    pub(crate) fn register(
+        listener: crate::shm::UnixStreamListener,
+        kq: &Poller,
+        tag: usize,
+    ) -> io::Result<Self> {
+        kq.add_read(listener.as_raw_fd(), tag)?;
+        Ok(Self { listener, tag, watching: true, retry_at: None })
+    }
+
+    pub(crate) fn arm_backoff(&mut self, kq: &Poller) {
+        if self.watching {
+            kq.delete_read(self.listener.as_raw_fd());
+            self.watching = false;
+        }
+        self.retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+    }
+
+    pub(crate) fn pause(&mut self, kq: &Poller) {
+        self.retry_at = None;
+        if self.watching {
+            kq.delete_read(self.listener.as_raw_fd());
+            self.watching = false;
+        }
+    }
+
+    pub(crate) fn resume(&mut self, kq: &Poller) -> io::Result<()> {
+        self.retry_at = None;
+        if !self.watching {
+            kq.add_read(self.listener.as_raw_fd(), self.tag)?;
+            self.watching = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_timeout(&mut self, kq: &Poller, other: Option<Duration>) -> Option<Duration> {
+        self.sync_if(kq, true, other)
+    }
+
+    pub(crate) fn sync_if(
+        &mut self,
+        kq: &Poller,
+        want_listen: bool,
+        other: Option<Duration>,
+    ) -> Option<Duration> {
+        if !want_listen {
+            return other;
+        }
+        if let Some(deadline) = self.retry_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.retry_at = None;
+                if !self.watching {
+                    if kq.add_read(self.listener.as_raw_fd(), self.tag).is_ok() {
+                        self.watching = true;
+                    } else {
+                        self.retry_at = Some(now + ACCEPT_BACKOFF);
+                        return combine_timeouts(other, Some(ACCEPT_BACKOFF));
+                    }
+                }
+            } else {
+                let rem = deadline.saturating_duration_since(now).max(Duration::from_millis(1));
+                return combine_timeouts(other, Some(rem));
+            }
+        } else if !self.watching {
+            if kq.add_read(self.listener.as_raw_fd(), self.tag).is_ok() {
+                self.watching = true;
+            } else {
+                self.retry_at = Some(Instant::now() + ACCEPT_BACKOFF);
+                return combine_timeouts(other, Some(ACCEPT_BACKOFF));
+            }
+        }
+        other
+    }
+
+    pub(crate) fn accept(&mut self, kq: &Poller) -> Option<OwnedFd> {
+        loop {
+            match self.listener.accept_nonblocking() {
+                Ok(Some(fd)) => return Some(fd),
+                Ok(None) => return None,
+                Err(err) if is_accept_retryable_now(&err) => continue,
+                Err(_) => {
+                    self.arm_backoff(kq);
+                    return None;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Event {

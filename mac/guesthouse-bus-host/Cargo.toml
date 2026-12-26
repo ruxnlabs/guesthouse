@@ -37,8 +37,8 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 # Bounded SCM_RIGHTS messages with ownership of every received descriptor.
 rustix = { version = "1", features = ["net", "process"] }
 
-# The Linux seccomp implementation in guesthouse-jail requires x86_64.
-[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), windows))'.dependencies]
+# Linux seccomp-BPF in guesthouse-jail supports x86_64 and aarch64.
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), windows))'.dependencies]
 guesthouse-jail = { path = "../../shared/jail" }
 
 # WASAPI, which is COM, and named pipes for the sound helper. `windows-core` is what the macro for a COM

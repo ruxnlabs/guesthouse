@@ -41,23 +41,25 @@ mod tests;
 use self::helper_client::AudioHelperClient;
 use self::manager::{
     BackendPreference, ControlSync, ManagerRuntime, SILENCE_TIMEOUT_NS, TAG_CTRL, TAG_DB_CAPTURE,
-    TAG_DB_PLAYBACK, TAG_MIC_LISTENER, TAG_PB_IRQ, TAG_STOP, audio_manager_loop,
+    TAG_DB_PLAYBACK, TAG_PB_IRQ, TAG_STOP, audio_manager_loop,
 };
 use self::mic::MicIngest;
-use self::render::{AudioShm, MonotonicClock, PlaybackRenderState, clamp_audio_rate, init_audio_ring};
+use self::render::{
+    AudioShm, MonotonicClock, PlaybackRenderState, clamp_audio_rate, init_audio_ring, write_audio_header,
+};
 use crate::os_poll::Poller;
 use crate::shm::{Doorbell, PipePair, ShmRegion};
 use crate::worker::ServiceWorker;
 use crate::{AudioConfig, HostCallbacks};
 use guesthouse_bus_proto::{
-    GH_AUDIO_CAP_CAPTURE, GH_AUDIO_CAP_FMT_F32_LE, GH_AUDIO_CAP_FMT_S16_LE, GH_AUDIO_CAP_PLAYBACK,
     GH_AUDIO_CAPTURE_REGION_SIZE, GH_AUDIO_CAPTURE_RING_CAP, GH_AUDIO_CAPTURE_RING_OFF,
-    GH_AUDIO_DEFAULT_CHANNELS, GH_AUDIO_DEFAULT_PERIOD_FRAMES, GH_AUDIO_DEFAULT_RATE, GH_AUDIO_FMT_S16_LE,
-    GH_AUDIO_MAGIC, GH_AUDIO_MAX_VOLUME, GH_AUDIO_NUM_QUEUES, GH_AUDIO_PLAYBACK_REGION_SIZE,
-    GH_AUDIO_PLAYBACK_RING_CAP, GH_AUDIO_PLAYBACK_RING_OFF, GH_AUDIO_QUEUE_CAPTURE, GH_AUDIO_QUEUE_PLAYBACK,
-    GH_AUDIO_VERSION, GH_BUS_BAR4_AUDIO_SIZE, GH_BUS_MSIX_AUDIO_CAPTURE, GH_BUS_MSIX_AUDIO_PLAYBACK,
-    GH_BUS_PAGE_SIZE, GH_BUS_RING_F_GUEST_TO_HOST, GH_BUS_RING_F_HOST_TO_GUEST,
+    GH_AUDIO_DEFAULT_CHANNELS, GH_AUDIO_DEFAULT_RATE, GH_AUDIO_MAX_VOLUME, GH_AUDIO_NUM_QUEUES,
+    GH_AUDIO_PLAYBACK_REGION_SIZE, GH_AUDIO_PLAYBACK_RING_CAP, GH_AUDIO_PLAYBACK_RING_OFF,
+    GH_AUDIO_QUEUE_CAPTURE, GH_AUDIO_QUEUE_PLAYBACK, GH_BUS_BAR4_AUDIO_SIZE, GH_BUS_MSIX_AUDIO_CAPTURE,
+    GH_BUS_MSIX_AUDIO_PLAYBACK, GH_BUS_PAGE_SIZE, GH_BUS_RING_F_GUEST_TO_HOST, GH_BUS_RING_F_HOST_TO_GUEST,
 };
+#[cfg(test)]
+use guesthouse_bus_proto::{GH_AUDIO_DEFAULT_PERIOD_FRAMES, GH_AUDIO_FMT_S16_LE, GH_AUDIO_MAGIC};
 use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -115,37 +117,18 @@ fn init_audio_shm(run_dir: &Path, cfg: &AudioConfig) -> io::Result<(Arc<ShmRegio
         GH_BUS_MSIX_AUDIO_CAPTURE,
     );
 
-    let mut caps = GH_AUDIO_CAP_PLAYBACK | GH_AUDIO_CAP_FMT_S16_LE | GH_AUDIO_CAP_FMT_F32_LE;
-    if cfg.enable_capture {
-        caps |= GH_AUDIO_CAP_CAPTURE;
-    }
-
-    let hdr = shm.audio_header();
-    hdr.version.store(GH_AUDIO_VERSION, Ordering::Relaxed);
-    hdr.capabilities.store(caps, Ordering::Relaxed);
-    hdr.playback_rate.store(rate, Ordering::Relaxed);
-    hdr.playback_channels.store(channels, Ordering::Relaxed);
-    hdr.playback_format.store(GH_AUDIO_FMT_S16_LE, Ordering::Relaxed);
-    hdr.playback_period_frames.store(GH_AUDIO_DEFAULT_PERIOD_FRAMES, Ordering::Relaxed);
-    hdr.capture_rate.store(rate, Ordering::Relaxed);
-    hdr.capture_channels.store(channels, Ordering::Relaxed);
-    hdr.capture_format.store(GH_AUDIO_FMT_S16_LE, Ordering::Relaxed);
-    hdr.capture_period_frames.store(GH_AUDIO_DEFAULT_PERIOD_FRAMES, Ordering::Relaxed);
-    hdr.mixer_volume.store(u32::from(cfg.initial_volume), Ordering::Relaxed);
-    hdr.mixer_muted.store(u32::from(cfg.initial_muted), Ordering::Relaxed);
-    hdr.playback_active.store(0, Ordering::Relaxed);
-    hdr.capture_active.store(0, Ordering::Relaxed);
-    hdr.host_playback_running.store(0, Ordering::Relaxed);
-    hdr.host_capture_running.store(0, Ordering::Relaxed);
-    hdr.playback_ring_off.store(GH_AUDIO_PLAYBACK_RING_OFF, Ordering::Relaxed);
-    hdr.playback_ring_cap.store(GH_AUDIO_PLAYBACK_RING_CAP, Ordering::Relaxed);
-    hdr.capture_ring_off.store(GH_AUDIO_CAPTURE_RING_OFF, Ordering::Relaxed);
-    hdr.capture_ring_cap.store(GH_AUDIO_CAPTURE_RING_CAP, Ordering::Relaxed);
-    hdr.playback_frames_consumed.store(0, Ordering::Relaxed);
-    hdr.playback_underruns.store(0, Ordering::Relaxed);
-    hdr.capture_frames_produced.store(0, Ordering::Relaxed);
-    hdr.capture_overruns.store(0, Ordering::Relaxed);
-    hdr.magic.store(GH_AUDIO_MAGIC, Ordering::Release);
+    write_audio_header(
+        shm.audio_header(),
+        rate,
+        channels,
+        cfg.enable_capture,
+        u32::from(cfg.initial_volume),
+        cfg.initial_muted,
+        0,
+        0,
+        0,
+        0,
+    );
 
     Ok((shm, rate, channels))
 }
@@ -238,7 +221,7 @@ impl AudioService {
     ) -> io::Result<Self> {
         let (shm, rate, channels) = init_audio_shm(run_dir, cfg)?;
 
-        let mic_ingest = if cfg.enable_capture {
+        let mut mic_ingest = if cfg.enable_capture {
             match mic_socket_path {
                 Some(path) if !path.as_os_str().is_empty() => Some(MicIngest::bind(path)?),
                 _ => None,
@@ -259,8 +242,8 @@ impl AudioService {
         kq.add_read(doorbells[GH_AUDIO_QUEUE_PLAYBACK as usize].read_fd(), TAG_DB_PLAYBACK)?;
         kq.add_read(doorbells[GH_AUDIO_QUEUE_CAPTURE as usize].read_fd(), TAG_DB_CAPTURE)?;
         kq.add_read(pb_irq_pipe.read_fd(), TAG_PB_IRQ)?;
-        if let Some(ref mic) = mic_ingest {
-            kq.add_read(mic.listener_fd(), TAG_MIC_LISTENER)?;
+        if let Some(ref mut mic) = mic_ingest {
+            mic.register(&kq)?;
         }
 
         let audio_shm = AudioShm::Region(Arc::clone(&shm));

@@ -100,10 +100,10 @@ impl FsdChild {
         unsafe {
             cmd.pre_exec(move || {
                 // The child must never gain privileges by executing a setuid file.
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 guesthouse_jail::no_new_privileges()?;
-                // guesthouse-jail's Linux seccomp tables are x86_64-only.
-                #[cfg(not(target_arch = "x86_64"))]
+                // guesthouse-jail's Linux seccomp tables support x86_64 and aarch64.
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }

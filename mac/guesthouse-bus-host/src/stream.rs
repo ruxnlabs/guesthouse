@@ -12,7 +12,7 @@
 //!   the guest frees Ch 2 RX space (`prod_sleeping == 1`) or sends Ch 2 TX replies.
 
 use crate::HostCallbacks;
-use crate::os_poll::Poller;
+use crate::os_poll::{AcceptListener, Poller};
 use crate::shm::{
     Doorbell, PipePair, ShmRegion, UnixStreamListener, WakeFifo, bump_private_epoch, shm_read_bytes,
     shm_write_bytes,
@@ -59,11 +59,21 @@ struct ResetSync {
     stopped: bool,
 }
 
+/// A reset waiting on a worker that panicked must wake just as it does on a normal stop.
+struct Running<'a>(&'a (Mutex<ResetSync>, Condvar));
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.0;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+        cv.notify_all();
+    }
+}
+
 struct BridgedChannel {
     ch: u32,
     layout: StreamChannelLayout,
-    listener: UnixStreamListener,
-    listener_paused: bool,
+    listener: AcceptListener,
     client: Option<OwnedFd>,
     read_paused: bool,
     write_armed: bool,
@@ -109,7 +119,8 @@ impl StreamService {
             }
             shm.zero_range(layout.tx_offset as usize, size_of::<GhRingHdr>());
             shm.zero_range(layout.rx_offset as usize, size_of::<GhRingHdr>());
-            init_stream_channel_rings(&shm, layout);
+            let initial_host_conn = u32::from(layout.channel_id == GH_STREAM_CH_DROP);
+            init_stream_channel_rings(&shm, layout, 1, initial_host_conn);
         }
 
         let vdec = VdecBridge::prepare(run_dir, Arc::clone(&callbacks))?;
@@ -146,12 +157,11 @@ impl StreamService {
         let mut bridged = Vec::with_capacity(bridged_specs.len());
         for (ch, sock_name) in bridged_specs {
             let listener = UnixStreamListener::bind(run_dir.join(sock_name))?;
-            kq.add_read(listener.as_raw_fd(), TAG_LISTENER_BASE + ch as usize)?;
+            let listener = AcceptListener::register(listener, &kq, TAG_LISTENER_BASE + ch as usize)?;
             bridged.push(BridgedChannel {
                 ch,
                 layout: STREAM_CHANNEL_LAYOUTS[ch as usize],
                 listener,
-                listener_paused: false,
                 client: None,
                 read_paused: false,
                 write_armed: false,
@@ -291,12 +301,8 @@ impl Drop for StreamService {
     }
 }
 
-fn init_stream_channel_rings(shm: &ShmRegion, layout: &StreamChannelLayout) {
-    let is_drop = layout.channel_id == GH_STREAM_CH_DROP;
-    let direct_shm = u32::from(is_drop);
-    // Ch 2 (`drop`) has no persistent Unix socket client; `guest_files.rs` maps BAR 4
-    // on demand, so `host_connected` stays 1 for the lifetime of the stream service.
-    let initial_host_conn = u32::from(is_drop);
+fn init_stream_channel_rings(shm: &ShmRegion, layout: &StreamChannelLayout, epoch: u32, host_conn: u32) {
+    let direct_shm = u32::from(layout.channel_id == GH_STREAM_CH_DROP);
 
     init_one_stream_ring(
         shm.ring_hdr_at(layout.tx_offset as usize),
@@ -316,7 +322,8 @@ fn init_stream_channel_rings(shm: &ShmRegion, layout: &StreamChannelLayout) {
                 .expect("stream tx doorbell offset"),
             region_size: u64::from(layout.tx_region_size),
         },
-        initial_host_conn,
+        epoch,
+        host_conn,
         direct_shm,
     );
 
@@ -338,12 +345,13 @@ fn init_stream_channel_rings(shm: &ShmRegion, layout: &StreamChannelLayout) {
                 .expect("stream rx doorbell offset"),
             region_size: u64::from(layout.rx_region_size),
         },
-        initial_host_conn,
+        epoch,
+        host_conn,
         direct_shm,
     );
 }
 
-fn init_one_stream_ring(hdr: &GhRingHdr, geom: RingGeometry, initial_host_conn: u32, direct_shm: u32) {
+fn init_one_stream_ring(hdr: &GhRingHdr, geom: RingGeometry, epoch: u32, host_conn: u32, direct_shm: u32) {
     debug_assert_eq!(geom.validate_byte_stream_in_slice(GH_BUS_BAR4_STREAM_SIZE), Ok(()));
     hdr.head.store(0, Ordering::Relaxed);
     hdr.prod_sleeping.store(0, Ordering::Relaxed);
@@ -354,30 +362,16 @@ fn init_one_stream_ring(hdr: &GhRingHdr, geom: RingGeometry, initial_host_conn: 
     hdr.tail.store(0, Ordering::Relaxed);
     hdr.cons_sleeping.store(1, Ordering::Relaxed);
     hdr.irq_state.store(GH_IRQ_ALWAYS, Ordering::Relaxed);
-    hdr.epoch.store(1, Ordering::Relaxed);
+    hdr.epoch.store(epoch, Ordering::Relaxed);
     hdr.cons_flags.store(0, Ordering::Relaxed);
     hdr.cons_irqs.store(0, Ordering::Relaxed);
     hdr.cons_batches.store(0, Ordering::Relaxed);
 
-    hdr.svc_state_store_u32(GH_STREAM_STATE_HOST_CONN_OFF, initial_host_conn, Ordering::Relaxed);
+    hdr.svc_state_store_u32(GH_STREAM_STATE_HOST_CONN_OFF, host_conn, Ordering::Relaxed);
     hdr.svc_state_store_u32(GH_STREAM_STATE_GUEST_CONN_OFF, 0, Ordering::Relaxed);
     hdr.svc_state_store_u32(GH_STREAM_STATE_DIRECT_SHM_OFF, direct_shm, Ordering::Relaxed);
 
     hdr.publish_geometry(&geom);
-}
-
-fn reset_one_stream_ring(hdr: &GhRingHdr, initial_host_conn: u32) {
-    hdr.head.store(0, Ordering::Release);
-    hdr.tail.store(0, Ordering::Release);
-    hdr.prod_sleeping.store(0, Ordering::Release);
-    hdr.cons_sleeping.store(1, Ordering::Release);
-    hdr.irq_state.store(GH_IRQ_ALWAYS, Ordering::Release);
-    hdr.prod_kicks.store(0, Ordering::Relaxed);
-    hdr.prod_full.store(0, Ordering::Relaxed);
-    hdr.cons_irqs.store(0, Ordering::Relaxed);
-    hdr.cons_batches.store(0, Ordering::Relaxed);
-    hdr.svc_state_store_u32(GH_STREAM_STATE_HOST_CONN_OFF, initial_host_conn, Ordering::Release);
-    hdr.svc_state_store_u32(GH_STREAM_STATE_GUEST_CONN_OFF, 0, Ordering::Release);
 }
 
 fn perform_stream_reset(
@@ -395,16 +389,15 @@ fn perform_stream_reset(
         let initial_host_conn = u32::from(layout.channel_id == GH_STREAM_CH_DROP);
         let tx = shm.ring_hdr_at(layout.tx_offset as usize);
         let rx = shm.ring_hdr_at(layout.rx_offset as usize);
-        let publish_epoch = || {
-            let next_epoch = bump_private_epoch(&epochs[layout.channel_id as usize]);
-            tx.epoch.store(next_epoch, Ordering::Release);
-            rx.epoch.store(next_epoch, Ordering::Release);
-        };
-        // Invalidate direct writers before clearing cursors, then publish the reset state.
-        publish_epoch();
-        reset_one_stream_ring(tx, initial_host_conn);
-        reset_one_stream_ring(rx, initial_host_conn);
-        publish_epoch();
+        // Invalidate direct writers, restore even damaged geometry, then publish the new epoch.
+        let epoch = &epochs[layout.channel_id as usize];
+        let invalid = bump_private_epoch(epoch);
+        tx.epoch.store(invalid, Ordering::Release);
+        rx.epoch.store(invalid, Ordering::Release);
+        init_stream_channel_rings(shm, layout, invalid, initial_host_conn);
+        let ready = bump_private_epoch(epoch);
+        tx.epoch.store(ready, Ordering::Release);
+        rx.epoch.store(ready, Ordering::Release);
     }
 }
 
@@ -417,11 +410,8 @@ fn reset_bridged_channels(kq: &Poller, bridged: &mut [BridgedChannel]) {
             }
             drop(old);
         }
-        if bc.listener_paused
-            && kq.add_read(bc.listener.as_raw_fd(), TAG_LISTENER_BASE + bc.ch as usize).is_ok()
-        {
-            bc.listener_paused = false;
-        }
+        // A queued agent listener was disabled for the lifetime of the old connection.
+        let _ = bc.listener.resume(kq);
         bc.read_paused = false;
         bc.write_armed = false;
         bc.tx_tail = 0;
@@ -449,11 +439,20 @@ fn stream_worker_loop(
     vdec_shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
 ) {
+    let _running = Running(&reset_sync);
     let mut events = [crate::os_poll::Event::default(); 32];
     let mut scratch = vec![0u8; STREAM_SCRATCH_BYTES];
     let mut wake_cons_irqs = [0u64; GH_STREAM_CH_COUNT as usize];
 
-    while let Ok(n) = kq.wait(&mut events, None) {
+    loop {
+        let mut timeout = None;
+        for bc in &mut bridged {
+            let want = !queues_clients(bc.ch) || bc.client.is_none();
+            timeout = bc.listener.sync_if(&kq, want, timeout);
+        }
+        let Ok(n) = kq.wait(&mut events, timeout) else {
+            break;
+        };
         if events[..n].iter().any(|ev| ev.tag == TAG_STOP) {
             stop_pipe.drain();
             break;
@@ -524,9 +523,6 @@ fn stream_worker_loop(
     }
 
     reset_bridged_channels(&kq, &mut bridged);
-    let mut st = reset_sync.0.lock().unwrap_or_else(|e| e.into_inner());
-    st.stopped = true;
-    reset_sync.1.notify_all();
 }
 
 fn handle_stream_wake(
@@ -663,10 +659,7 @@ fn disconnect_client(
         drop(old);
         set_bridged_host_conn(shm, epochs, &bc.layout, false, callbacks);
     }
-    if bc.listener_paused && kq.add_read(bc.listener.as_raw_fd(), TAG_LISTENER_BASE + bc.ch as usize).is_ok()
-    {
-        bc.listener_paused = false;
-    }
+    let _ = bc.listener.resume(kq);
 }
 
 fn accept_bridged_clients(
@@ -681,11 +674,10 @@ fn accept_bridged_clients(
         if bc.client.is_some() {
             return;
         }
-        if let Ok(Some(client_fd)) = bc.listener.accept_nonblocking()
+        if let Some(client_fd) = bc.listener.accept(kq)
             && kq.add_read(client_fd.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize).is_ok()
         {
-            kq.disable_read(bc.listener.as_raw_fd(), TAG_LISTENER_BASE + bc.ch as usize);
-            bc.listener_paused = true;
+            bc.listener.pause(kq);
             bc.client = Some(client_fd);
             bc.read_paused = false;
             bc.write_armed = false;
@@ -699,7 +691,7 @@ fn accept_bridged_clients(
         }
         return;
     }
-    while let Ok(Some(client_fd)) = bc.listener.accept_nonblocking() {
+    while let Some(client_fd) = bc.listener.accept(kq) {
         disconnect_client(kq, bc, epochs, shm, callbacks);
         if kq.add_read(client_fd.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize).is_ok() {
             bc.client = Some(client_fd);
@@ -740,23 +732,25 @@ fn pump_tx(
     };
 
     let mut sent_total = 0usize;
+    let mut closed = false;
     loop {
         dekker_clear_sleeping(&tx_hdr.cons_sleeping);
         // Use host-private TX tail cursor instead of reloading `tx_hdr.tail` from SHM.
         let tail = bc.tx_tail;
-        let head = tx_hdr.head.load(Ordering::Acquire);
-        let avail = head.wrapping_sub(tail);
+        let mut avail = tx_hdr.head.load(Ordering::Acquire).wrapping_sub(tail);
 
         if avail == 0 {
             dekker_mark_sleeping(&tx_hdr.cons_sleeping);
-            if tx_hdr.head.load(Ordering::Acquire) != tail {
-                continue;
+            avail = tx_hdr.head.load(Ordering::Acquire).wrapping_sub(tail);
+            if avail == 0 {
+                if bc.write_armed {
+                    kq.delete_write(client_fd);
+                    bc.write_armed = false;
+                }
+                break;
             }
-            if bc.write_armed {
-                kq.delete_write(client_fd);
-                bc.write_armed = false;
-            }
-            break;
+            // Use this observation so a changing head cannot postpone the wake indefinitely.
+            dekker_clear_sleeping(&tx_hdr.cons_sleeping);
         }
         if avail > cap as u64 {
             // Reject out-of-bounds untrusted guest ring indices without panicking.
@@ -798,26 +792,20 @@ fn pump_tx(
             bc.tx_cons_batches = bc.tx_cons_batches.wrapping_add(1);
             tx_hdr.cons_batches.store(bc.tx_cons_batches, Ordering::Relaxed);
             sent_total += written;
-
-            if dekker_try_wake(&tx_hdr.prod_sleeping) && irq_try_fire(&tx_hdr.irq_state) {
-                bc.tx_cons_irqs = bc.tx_cons_irqs.wrapping_add(1);
-                tx_hdr.cons_irqs.store(bc.tx_cons_irqs, Ordering::Relaxed);
-                callbacks.raise_msix(u32::from(bc.layout.msix_vector));
-            }
             continue;
         }
         if n < 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) => {
+                Some(libc::EINTR) if sent_total == 0 => continue,
+                Some(libc::EAGAIN | libc::EINTR) => {
                     if !bc.write_armed && kq.add_write(client_fd, TAG_CLIENT_BASE + bc.ch as usize).is_ok() {
                         bc.write_armed = true;
                     }
                     break;
                 }
                 _ => {
-                    disconnect_client(kq, bc, epochs, shm, callbacks);
+                    closed = true;
                     break;
                 }
             }
@@ -828,6 +816,16 @@ fn pump_tx(
             bc.write_armed = false;
         }
         break;
+    }
+
+    // Even a short burst can have freed the space a sleeping producer needs.
+    if sent_total > 0 && dekker_try_wake(&tx_hdr.prod_sleeping) && irq_try_fire(&tx_hdr.irq_state) {
+        bc.tx_cons_irqs = bc.tx_cons_irqs.wrapping_add(1);
+        tx_hdr.cons_irqs.store(bc.tx_cons_irqs, Ordering::Relaxed);
+        callbacks.raise_msix(u32::from(bc.layout.msix_vector));
+    }
+    if closed {
+        disconnect_client(kq, bc, epochs, shm, callbacks);
     }
 }
 

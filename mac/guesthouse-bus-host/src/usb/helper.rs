@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::proto::{MAX_USB_MSG_BYTES, UsbRequest, UsbResponse, read_frame, write_frame};
 use super::{UsbControlReply, UsbEvent, UsbHostBackend, UsbTransferReply};
 use crate::os_fd::set_sock_nosigpipe;
-use crate::os_poll::{Event, Poller};
+use crate::os_poll::{AcceptListener, Event, Poller};
 use crate::shm::{PipePair, UnixStreamListener, is_peer_eof};
 
 const TAG_STOP: usize = 1;
@@ -65,7 +65,7 @@ pub(super) fn check_socket_path(path: &Path, allow_missing: bool) -> io::Result<
 /// Pre-bound `usb-helper` listener ready to run.
 pub struct BoundUsbHelper {
     socket_path: PathBuf,
-    listener: UnixStreamListener,
+    listener: AcceptListener,
     poller: Poller,
     stop: UsbHelperStop,
     backend: Arc<dyn UsbHostBackend>,
@@ -88,7 +88,7 @@ impl BoundUsbHelper {
         let stop = UsbHelperStop { pipe: Arc::new(PipePair::new()?), backend: Arc::clone(&cfg.backend) };
         let poller = Poller::new()?;
         poller.add_read(stop.pipe.read_fd(), TAG_STOP)?;
-        poller.add_read(listener.as_raw_fd(), TAG_SOCKET)?;
+        let listener = AcceptListener::register(listener, &poller, TAG_SOCKET)?;
         Ok(Self { socket_path: cfg.socket_path, listener, poller, stop, backend: cfg.backend })
     }
 
@@ -111,27 +111,36 @@ impl BoundUsbHelper {
         self.serve(true)
     }
 
-    fn serve(self, one_session: bool) -> io::Result<()> {
-        while wait_for_socket(&self.poller)? {
-            let Ok(Some(peer)) = self.listener.accept_nonblocking() else { continue };
-            // A readiness probe may close at any point in setup. Keep the listener
-            // registered until we know the new socket can be polled.
+    fn serve(mut self, one_session: bool) -> io::Result<()> {
+        loop {
+            let timeout = self.listener.sync_timeout(&self.poller, None);
+            let Some(ready) = wait_for_socket_timeout(&self.poller, timeout)? else {
+                break;
+            };
+            if !ready {
+                continue;
+            }
+            let Some(peer) = self.listener.accept(&self.poller) else { continue };
+            // On macOS a launcher readiness probe may open and immediately close the socket.
+            // On Linux readiness goes via stdin and a VMM may hold its connection open for the
+            // whole VM lifetime without sending any USB request, so every accepted same-UID
+            // connection counts as a session.
             let fd = peer.as_raw_fd();
-            if is_peer_eof(fd)
+            if (!cfg!(target_os = "linux") && is_peer_eof(fd))
                 || set_sock_nosigpipe(fd).is_err()
                 || self.poller.add_read(fd, TAG_SOCKET).is_err()
             {
                 continue;
             }
             // One VMM session at a time. A queued connection must not keep the poller awake.
-            self.poller.delete_read(self.listener.as_raw_fd());
+            self.listener.pause(&self.poller);
             let mut client = ClientStream { stream: UnixStream::from(peer), poller: &self.poller };
             let served = serve_client(&mut client, self.backend.as_ref());
-            if one_session && served {
+            if one_session && (cfg!(target_os = "linux") || served) {
                 break;
             }
             self.poller.delete_read(client.stream.as_raw_fd());
-            self.poller.add_read(self.listener.as_raw_fd(), TAG_SOCKET)?;
+            self.listener.resume(&self.poller)?;
         }
         Ok(())
     }
@@ -165,16 +174,24 @@ impl Drop for UsbHelperServer {
     }
 }
 
+/// Returns `Ok(None)` on `TAG_STOP`, `Ok(Some(true))` on a socket event, or `Ok(Some(false))`
+/// when `timeout` elapsed with no events.
+fn wait_for_socket_timeout(poller: &Poller, timeout: Option<Duration>) -> io::Result<Option<bool>> {
+    let mut events = [Event::default(); 4];
+    let n = poller.wait(&mut events, timeout)?;
+    if events[..n].iter().any(|e| e.tag == TAG_STOP) {
+        return Ok(None);
+    }
+    Ok(Some(n != 0))
+}
+
 /// Only the stop pipe and one socket interest are registered at a time.
 fn wait_for_socket(poller: &Poller) -> io::Result<bool> {
-    let mut events = [Event::default(); 4];
     loop {
-        let n = poller.wait(&mut events, None)?;
-        if events[..n].iter().any(|e| e.tag == TAG_STOP) {
-            return Ok(false);
-        }
-        if n != 0 {
-            return Ok(true);
+        match wait_for_socket_timeout(poller, None)? {
+            None => return Ok(false),
+            Some(true) => return Ok(true),
+            Some(false) => {}
         }
     }
 }

@@ -9,6 +9,7 @@
 
 mod files;
 mod net;
+#[cfg(target_arch = "x86_64")]
 mod swtpm;
 
 use guesthouse_bus_host::audio::AudioService;
@@ -26,7 +27,9 @@ use guesthouse_bus_proto::{
     GhFsRepDesc, GhFsReqDesc, GhNetDesc, GhNetHeader, GhNetRingCtrl, GhRingHdr, fs_slot_offset,
 };
 use std::fs;
-use std::io::{ErrorKind, Read as _, Write as _};
+#[cfg(target_arch = "x86_64")]
+use std::io::Write as _;
+use std::io::{ErrorKind, Read as _};
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, RawFd};
@@ -41,22 +44,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Linux `fchmodat2` (same number on every architecture; `libc` lacks it on some targets).
+#[cfg(target_arch = "x86_64")]
 const SYS_FCHMODAT2: libc::c_long = 452;
 
 /// `chmod`, or `fchmodat` where the kernel has no `chmod` (`aarch64`).
 ///
 /// # Safety
 /// Every path must be a valid NUL-terminated string.
+#[cfg(target_arch = "x86_64")]
 unsafe fn sys_chmod(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_long {
     // SAFETY: the caller passes valid NUL-terminated paths.
-    #[cfg(target_arch = "x86_64")]
-    return unsafe { libc::syscall(libc::SYS_chmod, path, mode) };
-    // SAFETY: the caller passes valid NUL-terminated paths.
-    #[cfg(not(target_arch = "x86_64"))]
-    return unsafe { libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, path, mode) };
+    unsafe { libc::syscall(libc::SYS_chmod, path, mode) }
 }
 
 const HELPER_BIN: &str = env!("CARGO_BIN_EXE_guesthouse-bus-helper");
+#[cfg(target_arch = "x86_64")]
 const SWTPM_PROBE_ENV: &str = "GH_LINUX_SWTPM_JAIL_PROBE";
 
 struct TempDir(PathBuf);
@@ -180,7 +182,7 @@ fn proc_status_field(pid: libc::pid_t, key: &str) -> Option<String> {
 }
 
 fn wait_for_jail_status(child: &mut ChildGuard, expect_seccomp: bool, timeout: Duration) {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return;
     }
     let pid = child.pid();
@@ -206,13 +208,13 @@ fn wait_for_jail_status(child: &mut ChildGuard, expect_seccomp: bool, timeout: D
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn kernel_supports_strict_jail() -> bool {
     let support = guesthouse_jail::Support::probe();
     support.landlock_abi >= 4 && support.seccomp
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn kernel_supports_strict_jail() -> bool {
     false
 }
@@ -449,6 +451,7 @@ fn release_builds_ignore_guesthouse_jail_off_env() {
     assert!(status.success(), "audio-helper did not exit cleanly on SIGTERM: {status}");
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn the_sound_helper_started_for_one_machine_ends_when_its_vmm_disconnects() {
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -505,7 +508,12 @@ fn require_sandbox_zero_without_jail_off_keeps_helpers_jailed() {
         return;
     }
     let dir = TempDir::new("keep-jailed");
-    for (subcommand, sock_name) in [("sound-helper", "sound.sock"), ("usb-helper", "usb.sock")] {
+    let helpers: &[(&str, &str)] = if cfg!(target_arch = "x86_64") {
+        &[("sound-helper", "sound.sock"), ("usb-helper", "usb.sock")]
+    } else {
+        &[("audio-helper", "audio.sock"), ("usb-helper", "usb.sock")]
+    };
+    for &(subcommand, sock_name) in helpers {
         let sock = dir.path().join(sock_name);
         let (mut ready, notify) = UnixStream::pair().unwrap();
         ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

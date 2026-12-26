@@ -200,7 +200,7 @@ fn detached_and_no_pdeathsig_flags_parse_across_all_linux_helpers() {
             .require_sandbox
     );
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         for abi in [0, 4, 6, 8] {
             assert!(check_guestfwd_landlock_abi(abi).is_err(), "ABI {abi} must fail for --guestfwd");
@@ -208,6 +208,37 @@ fn detached_and_no_pdeathsig_flags_parse_across_all_linux_helpers() {
         for abi in [9, 10, 11] {
             assert!(check_guestfwd_landlock_abi(abi).is_ok(), "ABI {abi} must pass for --guestfwd");
         }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn enabled_linux_helper_filters_compile_on_supported_arches() {
+    use guesthouse_jail::{filters, seccomp};
+
+    for (name, filter) in [
+        ("fs-supervisor(ro)", filters::bus_fs_supervisor(false)),
+        ("fs-supervisor(rw)", filters::bus_fs_supervisor(true)),
+        ("audio-helper", filters::bus_audio_helper()),
+        ("usb-helper", filters::bus_usb_helper()),
+        ("net-helper(nat)", filters::bus_net_helper()),
+        ("net-helper(guestfwd)", filters::bus_net_helper_with_guestfwd()),
+        ("net-helper(bridged)", filters::bus_net_helper_bridged()),
+        ("net-helper(only-through-v4)", filters::bus_net_helper_only_through(false, false)),
+        ("net-helper(only-through-v6-gf)", filters::bus_net_helper_only_through(true, true)),
+    ] {
+        seccomp::ready(&filter).unwrap_or_else(|e| panic!("{name} filter failed to compile: {e}"));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_unverified_external_helpers_stay_x86_only() {
+    assert!(!should_jail_x86_only("swtpm-jail", false, 4));
+    assert!(!should_jail_x86_only("sound-helper", false, 4));
+    if jail_wanted() {
+        assert!(should_jail_x86_only("swtpm-jail", true, 4));
+        assert!(should_jail_x86_only("sound-helper", true, 4));
     }
 }
 

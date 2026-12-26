@@ -7,7 +7,6 @@
 
 use super::pace::{FRAME_BYTES, Pace, RATE, Ring};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -246,15 +245,13 @@ pub(super) struct Lines {
     pub(super) microphone: Option<Line>,
 }
 
-/// Where its client looks for the user's PipeWire, the first of these that is set.
-const FOLDER_VARIABLES: [&str; 2] = ["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR"];
-const SOCKET: &str = "pipewire-0";
-
-/// The user's PipeWire, if there is one.
-pub(super) fn socket() -> Option<PathBuf> {
+/// Locate the user's server before applying the sound helper's Landlock plan.
+pub(super) fn socket() -> Option<std::path::PathBuf> {
+    const FOLDER_VARIABLES: [&str; 2] = ["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR"];
+    const SOCKET: &str = "pipewire-0";
     let set = |name| std::env::var_os(name).filter(|folder| !folder.is_empty());
     let folder = FOLDER_VARIABLES.into_iter().find_map(set)?;
-    Some(Path::new(&folder).join(SOCKET)).filter(|socket| socket.exists())
+    Some(std::path::Path::new(&folder).join(SOCKET)).filter(|socket| socket.exists())
 }
 
 /// Connects to the user's PipeWire. Only for a process that has no other thread yet. `sink` is a device to play on in place of the default one.

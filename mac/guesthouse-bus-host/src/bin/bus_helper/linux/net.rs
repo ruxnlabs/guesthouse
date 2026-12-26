@@ -63,7 +63,7 @@ pub(super) fn validate_and_adopt_fd(flag: &str, raw_fd: RawFd) -> Result<OwnedFd
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn obtain_tap_from_bridge_helper(helper: &Path, bridge: &str) -> Result<OwnedFd, String> {
     // Reserve an exclusive unused descriptor slot >= 3 so `guesthouse_jail::launch::open_tap`
     // (`dup2`) atomically replaces it without colliding with any live descriptor.
@@ -93,9 +93,9 @@ fn obtain_tap_from_bridge_helper(helper: &Path, bridge: &str) -> Result<OwnedFd,
     Ok(slot_fd)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn obtain_tap_from_bridge_helper(_helper: &Path, _bridge: &str) -> Result<OwnedFd, String> {
-    Err("net-helper: --bridge-helper requires x86_64 guesthouse-jail support".to_owned())
+    Err("net-helper: --bridge-helper requires x86_64 or aarch64 guesthouse-jail support".to_owned())
 }
 
 /// What the command line says of the guest's reach, before the host is asked for the interface.
@@ -302,7 +302,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
         }
     }
     let apply_jail = should_jail("net-helper", require_sandbox, min_abi);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if apply_jail && is_nat_mode && !guestfwd_paths.is_empty() {
         // `Grant::Socket` (`RESOLVE_UNIX`) is silently skipped on Landlock ABI < 9, so fail closed
         // before binding `net-sup.sock` whenever `--guestfwd` targets are configured under jail.
@@ -342,7 +342,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
     };
 
     if apply_jail {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             use guesthouse_jail::{Grant, Network, Plan, Ports};
 
@@ -396,7 +396,7 @@ pub(super) fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Resu
             };
             apply_landlock_and_seccomp("net-helper", min_abi, &plan, &filter)?;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = (&guestfwd_paths, &jailed_reach, has_udp_hostfwd);
             fail_unsupported_arch("net-helper")?;

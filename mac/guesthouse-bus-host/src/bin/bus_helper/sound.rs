@@ -24,6 +24,8 @@ const PLAYBACK_LINGERS: Duration = Duration::from_secs(3);
 const MICROPHONE_LINGERS: Duration = Duration::from_millis(500);
 const WHILE_RECORDING: Duration = Duration::from_millis(5);
 const WHILE_PLAYING: Duration = Duration::from_millis(500);
+/// Wait briefly before retrying `accept` when descriptors or kernel buffers run short.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
@@ -159,10 +161,31 @@ fn serve(connection: RawFd, lines: &mut Option<Lines>) {
     }
 }
 
+fn is_transient_resource_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM))
+}
+
+fn is_retryable_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+    )
+}
+
 /// The app starts a helper for one VMM. A guest reboot keeps the same sound card and link.
-pub(super) fn run(listener: &OwnedFd, mut lines: Option<Lines>, one_session: bool) -> io::Result<()> {
+pub(super) fn run(listener: &OwnedFd, lines: Option<Lines>, one_session: bool) -> io::Result<()> {
+    run_with_accept(listener.as_raw_fd(), lines, one_session, accept, ACCEPT_RETRY)
+}
+
+fn run_with_accept(
+    listener: RawFd,
+    mut lines: Option<Lines>,
+    one_session: bool,
+    mut next_peer: impl FnMut(RawFd) -> io::Result<OwnedFd>,
+    retry_delay: Duration,
+) -> io::Result<()> {
     loop {
-        match accept(listener.as_raw_fd()) {
+        match next_peer(listener) {
             Ok(connection) if is_own(connection.as_raw_fd()) => {
                 serve(connection.as_raw_fd(), &mut lines);
                 if one_session {
@@ -170,7 +193,8 @@ pub(super) fn run(listener: &OwnedFd, mut lines: Option<Lines>, one_session: boo
                 }
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if is_retryable_accept_error(&error) => {}
+            Err(error) if is_transient_resource_error(&error) => std::thread::sleep(retry_delay),
             Err(error) => return Err(error),
         }
     }
@@ -212,5 +236,36 @@ mod tests {
         played.last = Some(now);
         assert!(played.is_wanted(now + PLAYBACK_LINGERS / 2));
         assert!(!played.is_wanted(now + PLAYBACK_LINGERS));
+    }
+
+    #[test]
+    fn transient_descriptor_shortage_retries_instead_of_ending_sound_helper() {
+        let mut ends = [0; 2];
+        // SAFETY: `socketpair` writes two valid descriptors owned from here on.
+        let [vmm, helper] = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, ends.as_mut_ptr()), 0);
+            ends.map(|end| OwnedFd::from_raw_fd(end))
+        };
+        drop(vmm);
+        let mut helper = Some(helper);
+        let mut attempts = 0usize;
+        let started = Instant::now();
+        run_with_accept(
+            -1,
+            None,
+            true,
+            |_| {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::Error::from_raw_os_error(libc::EMFILE)),
+                    2 => Err(io::Error::from_raw_os_error(libc::ENFILE)),
+                    _ => Ok(helper.take().expect("one connection")),
+                }
+            },
+            Duration::from_millis(10),
+        )
+        .expect("sound helper must survive transient EMFILE/ENFILE");
+        assert_eq!(attempts, 3);
+        assert!(started.elapsed() >= Duration::from_millis(15), "backoff sleep should prevent spinning");
     }
 }

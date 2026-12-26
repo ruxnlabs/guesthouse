@@ -692,3 +692,121 @@ fn agent_sock_queues_concurrent_clients_without_disconnecting() {
     }
     assert_eq!(rx_hdr.svc_state_load_u32(GH_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire), 0);
 }
+
+#[test]
+fn stream_reset_restores_corrupted_ring_headers_and_cursors() {
+    let dir = TempRunDir::new("stream_reset");
+    let msix = MsixRecorder::new();
+    let host = Arc::new(make_host(
+        dir.path(),
+        GH_BUS_HOST_SVC_STREAM,
+        Arc::clone(&msix),
+        Arc::new(AtomicU64::new(0)),
+    ));
+
+    let stream_slice = host
+        .slices()
+        .iter()
+        .find(|s| s.service_id == GH_BUS_SVC_STREAM && s.bar4_offset == GH_BUS_BAR4_STREAM_OFFSET)
+        .expect("stream slice");
+    let vdec_slice = host
+        .slices()
+        .iter()
+        .find(|s| s.service_id == GH_BUS_SVC_STREAM && s.size == GH_BUS_BAR4_VDEC_SIZE)
+        .expect("vdec slice");
+    let view = MappedView::map_fd(stream_slice.fd, stream_slice.size as usize);
+    let vdec_view = MappedView::map_fd(vdec_slice.fd, vdec_slice.size as usize);
+
+    let sock_path = dir.path().join(GH_STREAM_AGENT_SOCK);
+    let mut client = UnixStream::connect(&sock_path).expect("connect agent.sock");
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(msix.wait_at_least(u32::from(GH_BUS_MSIX_STREAM_AGENT), 1, Duration::from_secs(2)) >= 1);
+
+    let tx_db_off = u64::from(doorbell_offset(GH_BUS_SVC_STREAM, GH_STREAM_CH_AGENT * 2).unwrap());
+    let rx_db_off = u64::from(doorbell_offset(GH_BUS_SVC_STREAM, GH_STREAM_CH_AGENT * 2 + 1).unwrap());
+
+    // Advance host-private cursors on the bridged agent channel first.
+    guest_stream_write_all(
+        &view,
+        GH_STREAM_AGENT_TX_OFFSET as usize,
+        GH_STREAM_AGENT_TX_DATA_SIZE as usize,
+        b"before-reset-tx",
+        || host.mmio_write(tx_db_off, 1, 4),
+    );
+    let mut got = [0u8; 15];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"before-reset-tx");
+
+    client.write_all(b"before-reset-rx").unwrap();
+    let rx_before = guest_stream_read_exact(
+        &view,
+        GH_STREAM_AGENT_RX_OFFSET as usize,
+        GH_STREAM_AGENT_RX_DATA_SIZE as usize,
+        15,
+        || host.mmio_write(rx_db_off, 1, 4),
+    );
+    assert_eq!(&rx_before, b"before-reset-rx");
+
+    // Corrupt magic, indices, and capacity across bridged, drop, and vdec rings.
+    let agent_tx = view.ring_hdr(GH_STREAM_AGENT_TX_OFFSET as usize);
+    let agent_rx = view.ring_hdr(GH_STREAM_AGENT_RX_OFFSET as usize);
+    let drop_tx = view.ring_hdr(GH_STREAM_DROP_TX_OFFSET as usize);
+    let drop_rx = view.ring_hdr(GH_STREAM_DROP_RX_OFFSET as usize);
+    let vdec_tx = vdec_view.ring_hdr(GH_STREAM_VDEC_TX_OFFSET as usize);
+    let vdec_rx = vdec_view.ring_hdr(GH_STREAM_VDEC_RX_OFFSET as usize);
+    for hdr in [agent_tx, agent_rx, drop_tx, drop_rx, vdec_tx, vdec_rx] {
+        hdr.magic.store(0xdead_beef, Ordering::Release);
+        hdr.head.store(0x1111_2222, Ordering::Release);
+        hdr.tail.store(0x3333_4444, Ordering::Release);
+        hdr.capacity.store(0, Ordering::Release);
+    }
+
+    host.reset();
+
+    for (hdr, cap, host_conn) in [
+        (agent_tx, GH_STREAM_AGENT_TX_DATA_SIZE, 0),
+        (agent_rx, GH_STREAM_AGENT_RX_DATA_SIZE, 0),
+        (drop_tx, guesthouse_bus_proto::STREAM_CHANNEL_LAYOUTS[GH_STREAM_CH_DROP as usize].tx_data_size, 1),
+        (drop_rx, GH_STREAM_DROP_RX_DATA_SIZE, 1),
+        (vdec_tx, GH_STREAM_VDEC_TX_DATA_SIZE, 0),
+        (vdec_rx, GH_STREAM_VDEC_RX_DATA_SIZE, 0),
+    ] {
+        assert_eq!(hdr.magic.load(Ordering::Acquire), GH_BUS_RING_MAGIC);
+        assert_eq!(hdr.head.load(Ordering::Acquire), 0);
+        assert_eq!(hdr.tail.load(Ordering::Acquire), 0);
+        assert_eq!(hdr.capacity.load(Ordering::Acquire), cap);
+        assert_eq!(hdr.irq_state.load(Ordering::Acquire), GH_IRQ_ALWAYS);
+        assert_eq!(hdr.svc_state_load_u32(GH_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire), host_conn);
+    }
+
+    // A new connection starts at zero and cannot read bytes from the old session.
+    drop(client);
+    let mut client = UnixStream::connect(&sock_path).expect("reconnect agent.sock");
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while agent_tx.svc_state_load_u32(GH_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "agent did not reconnect");
+        std::thread::yield_now();
+    }
+    guest_stream_write_all(
+        &view,
+        GH_STREAM_AGENT_TX_OFFSET as usize,
+        GH_STREAM_AGENT_TX_DATA_SIZE as usize,
+        b"after-reset-tx!",
+        || host.mmio_write(tx_db_off, 1, 4),
+    );
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"after-reset-tx!");
+
+    client.write_all(b"after-reset-rx!").unwrap();
+    let rx_after = guest_stream_read_exact(
+        &view,
+        GH_STREAM_AGENT_RX_OFFSET as usize,
+        GH_STREAM_AGENT_RX_DATA_SIZE as usize,
+        15,
+        || host.mmio_write(rx_db_off, 1, 4),
+    );
+    assert_eq!(&rx_after, b"after-reset-rx!");
+}

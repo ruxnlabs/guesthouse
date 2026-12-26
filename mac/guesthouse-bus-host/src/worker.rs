@@ -3,8 +3,70 @@
 
 use crate::shm::PipePair;
 use std::io;
+#[cfg(unix)]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ResetSyncState {
+    requested: u64,
+    completed: u64,
+    stopped: bool,
+}
+
+/// Synchronizes a reset request with a service worker so ring headers and
+/// worker-private cursors are reinitialized together.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct ResetSync {
+    state: Mutex<ResetSyncState>,
+    cvar: Condvar,
+}
+
+#[cfg(unix)]
+impl ResetSync {
+    pub(crate) fn request(&self) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.requested = st.requested.wrapping_add(1);
+        st.requested
+    }
+
+    pub(crate) fn latest_request(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).requested
+    }
+
+    pub(crate) fn complete(&self, seq: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.completed = seq;
+        self.cvar.notify_all();
+    }
+
+    fn mark_stopped(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopped = true;
+        self.cvar.notify_all();
+    }
+
+    pub(crate) fn wait(&self, seq: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.stopped && st.completed.wrapping_sub(seq) >= (1u64 << 63) {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Held by a worker for as long as it runs, so that a reset doesn't wait for one that has panicked.
+#[cfg(unix)]
+pub(crate) struct Running(pub(crate) Arc<ResetSync>);
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.mark_stopped();
+    }
+}
 
 pub(crate) struct ServiceWorker {
     name: &'static str,
@@ -49,5 +111,22 @@ impl Drop for ServiceWorker {
             self.stop.kick();
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_does_not_wait_for_a_worker_that_panicked() {
+        let sync = Arc::new(ResetSync::default());
+        let running = Running(Arc::clone(&sync));
+        let worker = thread::spawn(move || {
+            let _running = running;
+            panic!("as a fault in the worker would");
+        });
+        sync.wait(sync.request());
+        assert!(worker.join().is_err());
     }
 }
